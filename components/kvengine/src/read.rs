@@ -173,6 +173,18 @@ struct TsFilteredCfIters {
     stable_iters: Vec<Box<dyn table::Iterator>>,
 }
 
+fn snapshot_file_overlaps(
+    txn_status_format: TxnStatusFormatState,
+    may_contain_legacy_txn_status: bool,
+    file_bound: DataBound<'_>,
+    requested_bounds: &[DataBound<'_>],
+) -> bool {
+    (may_contain_legacy_txn_status && txn_status_format.requires_legacy_drain_before_split())
+        || requested_bounds
+            .iter()
+            .any(|bound| bound.overlap_bound(file_bound))
+}
+
 impl TsFilteredCfIters {
     fn into_iters(mut self) -> Vec<Box<dyn table::Iterator>> {
         self.sync_iters.append(&mut self.stable_iters);
@@ -438,6 +450,7 @@ pub struct SnapAccessCore {
     storage_class_spec: StorageClassSpec,
     fts_delta_cache: FtsDeltaCache,
     txn_status_cf_is_empty: bool,
+    txn_status_format: TxnStatusFormatState,
     is_sync: bool,
     read_columnar: bool,
 }
@@ -463,6 +476,13 @@ impl SnapAccessCore {
                 .iter()
                 .all(|level| level.tables.is_empty());
         let storage_class_spec = shard.get_storage_class_spec();
+        let txn_status_format = shard.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                shard.tag(),
+                err
+            )
+        });
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -486,6 +506,7 @@ impl SnapAccessCore {
             storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
             txn_status_cf_is_empty,
+            txn_status_format,
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -1240,6 +1261,9 @@ impl SnapAccessCore {
                 self.storage_class_spec.marshal(),
             );
         }
+        if let Some(value) = self.txn_status_format.encode() {
+            set_shard_property(TXN_STATUS_FORMAT_KEY, &mut properties, value);
+        }
 
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
@@ -1265,7 +1289,12 @@ impl SnapAccessCore {
                     continue;
                 }
             }
-            if !range_bounds.iter().any(|bound| v.overlap_bound(*bound)) {
+            if !snapshot_file_overlaps(
+                self.txn_status_format,
+                !write_cf_only && v.get_cf(EXTRA_CF).is_some(),
+                v.data_bound(),
+                &range_bounds,
+            ) {
                 continue;
             }
             overlapped_count += 1;
@@ -1283,13 +1312,17 @@ impl SnapAccessCore {
                 return false;
             }
             let mut overlap_ids = HashSet::new();
-            for bound in &range_bounds {
-                let (left, right) = bound.get_overlap_data_sets(&lh.tables);
-                if left == right {
-                    continue;
-                }
-                for tbl in &lh.tables[left..right] {
-                    overlap_ids.insert(tbl.id());
+            if cf == EXTRA_CF && self.txn_status_format.requires_legacy_drain_before_split() {
+                overlap_ids.extend(lh.tables.iter().map(|tbl| tbl.id()));
+            } else {
+                for bound in &range_bounds {
+                    let (left, right) = bound.get_overlap_data_sets(&lh.tables);
+                    if left == right {
+                        continue;
+                    }
+                    for tbl in &lh.tables[left..right] {
+                        overlap_ids.insert(tbl.id());
+                    }
                 }
             }
             for tbl in lh.tables.iter() {
@@ -4234,15 +4267,17 @@ mod tests {
 
     use crate::{
         ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, LOCK_CF, STORAGE_CLASS_KEY, Shard,
-        ShardRange, SnapAccess, TXN_STATUS_CF, UserMeta, WRITE_CF,
+        ShardRange, SnapAccess, TXN_STATUS_CF, TXN_STATUS_FORMAT_KEY, TxnStatusFormatState,
+        UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
+        encode_extra_txn_status_key,
         read::MEM_DATA_FORMAT_V2,
         shard::{ShardDataBuilder, get_shard_property, set_shard_property},
         table::{
-            self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
-            TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+            self, DataBound, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction,
+            TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -4278,6 +4313,89 @@ mod tests {
         assert_eq!(snap.get_mem_table_snap_version().into_inner(), 150);
         assert_eq!(snap.get_read_ts(TXN_STATUS_CF, None), 150);
         assert_eq!(snap.get_read_ts(LOCK_CF, None), u64::MAX);
+    }
+
+    #[test]
+    fn test_partial_snapshot_keeps_prefix_unsafe_status_file_until_drain() {
+        let logical_start = b"_sys_user_a";
+        let logical_end = b"_sys_user_admin";
+        let physical = encode_extra_txn_status_key(logical_start, 10);
+        assert!(physical.as_ref() > logical_end.as_slice());
+
+        let requested = [DataBound::new(
+            InnerKey::from_inner_buf(logical_start),
+            InnerKey::from_inner_buf(logical_end),
+            false,
+        )];
+        let physical_bound = DataBound::new(
+            InnerKey::from_inner_buf(&physical),
+            InnerKey::from_inner_buf(&physical),
+            true,
+        );
+        let active = TxnStatusFormatState::Active {
+            activation_version: 10,
+        };
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 10,
+            drained_version: 20,
+        };
+
+        assert!(super::snapshot_file_overlaps(
+            TxnStatusFormatState::Legacy,
+            true,
+            physical_bound,
+            &requested,
+        ));
+        assert!(super::snapshot_file_overlaps(
+            active,
+            true,
+            physical_bound,
+            &requested,
+        ));
+        assert!(!super::snapshot_file_overlaps(
+            drained,
+            true,
+            physical_bound,
+            &requested,
+        ));
+        assert!(!super::snapshot_file_overlaps(
+            active,
+            false,
+            physical_bound,
+            &requested,
+        ));
+    }
+
+    #[test]
+    fn test_remote_snapshot_preserves_txn_status_format_state() {
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            0,
+            opt,
+            &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        shard.activate_txn_status_at(42);
+
+        let snap = SnapAccess::new(&shard).to_change_set(
+            &[(Bytes::new(), Bytes::copy_from_slice(GLOBAL_SHARD_END_KEY))],
+            false,
+        );
+        let property =
+            get_shard_property(TXN_STATUS_FORMAT_KEY, snap.get_snapshot().get_properties());
+        assert_eq!(
+            TxnStatusFormatState::from_property(property.as_deref()).unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 42,
+            }
+        );
+        assert_eq!(snap.get_snapshot().get_table_creates().len(), 0);
+        assert_eq!(snap.get_snapshot().get_l0_creates().len(), 0);
     }
 
     #[test]

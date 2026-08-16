@@ -30,7 +30,8 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
-    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag, WRITE_CF,
+    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
+    TxnStatusFormatState, WRITE_CF,
     dfs::{self, Dfs, FileType},
     encryption_key_from_shard_properties,
     limiter::StoreLimiter,
@@ -96,6 +97,16 @@ use crate::{
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
 };
+
+fn should_restore_file(
+    source_txn_status_format: TxnStatusFormatState,
+    target: &ShardMeta,
+    file: &kvengine::FileMeta,
+) -> bool {
+    target.overlap_bound(file.data_bound())
+        || (source_txn_status_format.requires_legacy_drain_before_split()
+            && file.may_contain_legacy_txn_status())
+}
 
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
@@ -3586,6 +3597,15 @@ impl BackupCluster {
                 kvengine::util::PropertiesHelper::new_from_shard_meta(&meta);
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
             for shard in &shards {
+                let source_txn_status_format =
+                    shard.meta.txn_status_format_state().map_err(|err| {
+                        Error::Incompatible(format!(
+                            "{} source shard {} has invalid transaction-status format: {}",
+                            self.tag(),
+                            shard.region_id,
+                            err
+                        ))
+                    })?;
                 let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
                     if file_meta.is_vector_index_file()
@@ -3594,7 +3614,7 @@ impl BackupCluster {
                     {
                         continue;
                     }
-                    if meta.overlap_bound(file_meta.data_bound()) {
+                    if should_restore_file(source_txn_status_format, &meta, file_meta) {
                         meta.add_file(file_id, file_meta.clone());
                         sstables_cnt += 1;
                         if file_meta.get_level() == 0 && file_meta.is_sst_file() {
@@ -5333,6 +5353,57 @@ mod tests {
     fn test_align_target_regions() {
         test_align_target_regions_helper(false);
         test_align_target_regions_helper(true);
+    }
+
+    #[test]
+    fn test_restore_keeps_prefix_unsafe_status_files_until_drain() {
+        let mut target = ShardMeta::default();
+        target.range = ShardRange::new(b"m", b"z");
+
+        let mut extra = pb::TableCreate::new();
+        extra.set_id(1);
+        extra.set_cf(kvengine::EXTRA_CF as i32);
+        extra.set_level(1);
+        extra.set_smallest(b"a".to_vec());
+        extra.set_biggest(b"b".to_vec());
+        let extra = kvengine::FileMeta::from_table(&extra);
+
+        let active = TxnStatusFormatState::Active {
+            activation_version: 10,
+        };
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 10,
+            drained_version: 20,
+        };
+        assert!(should_restore_file(
+            TxnStatusFormatState::Legacy,
+            &target,
+            &extra
+        ));
+        assert!(should_restore_file(active, &target, &extra));
+        assert!(!should_restore_file(drained, &target, &extra));
+
+        let mut status = pb::TableCreate::new();
+        status.set_id(2);
+        status.set_cf(kvengine::TXN_STATUS_CF as i32);
+        status.set_level(1);
+        status.set_smallest(b"a".to_vec());
+        status.set_biggest(b"b".to_vec());
+        assert!(!should_restore_file(
+            TxnStatusFormatState::Legacy,
+            &target,
+            &kvengine::FileMeta::from_table(&status)
+        ));
+
+        let mut l0 = pb::L0Create::new();
+        l0.set_id(3);
+        l0.set_smallest(b"a".to_vec());
+        l0.set_biggest(b"b".to_vec());
+        assert!(should_restore_file(
+            TxnStatusFormatState::Legacy,
+            &target,
+            &kvengine::FileMeta::from_l0_table(&l0)
+        ));
     }
 
     fn test_align_target_regions_helper(inner_key_off_enabled: bool) {

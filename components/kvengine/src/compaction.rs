@@ -666,6 +666,10 @@ pub struct MajorCompaction {
     blob_tables: Vec<u64>,
     sst_config: TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
+    /// Activation boundary this all-files compaction is attempting to drain.
+    /// Zero means ordinary major compaction.
+    #[serde(default)]
+    txn_status_drain_activation_version: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -1549,6 +1553,13 @@ impl Engine {
             return Ok(None);
         }
         let data = shard.get_data();
+        let txn_status_format = shard.txn_status_format_state().map_err(|err| {
+            CompactionNotRetryable(format!(
+                "{} has invalid transaction-status format: {}",
+                shard.tag(),
+                err
+            ))
+        })?;
         // Tables that full covered by delete-prefixes.
         let mut deletes = vec![];
         // Tables that partially covered by delete-prefixes.
@@ -1556,7 +1567,15 @@ impl Engine {
         let mut col_overlaps = vec![];
         let mut total_size = 0;
         for t in &data.l0_tbls {
-            if del_prefixes.cover_range(t.smallest(), t.biggest()) {
+            if requires_logical_extra_rewrite(
+                txn_status_format,
+                0,
+                -1,
+                t.get_cf(EXTRA_CF).is_some(),
+            ) {
+                overlaps.push((t.id(), 0, -1));
+                total_size += t.size();
+            } else if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                 direct_destroy_stats.input_kv_from_sst += t.kv_size();
                 direct_destroy_stats.input_rows_from_sst += t.entries();
                 let mut delete = pb::TableDelete::default();
@@ -1576,7 +1595,15 @@ impl Engine {
             let scf = data.get_cf(cf);
             for lh in &scf.levels {
                 for t in lh.tables.as_slice() {
-                    if del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                    if requires_logical_extra_rewrite(
+                        txn_status_format,
+                        lh.level as u32,
+                        cf as i32,
+                        false,
+                    ) {
+                        overlaps.push((t.id(), lh.level as u32, cf as i32));
+                        total_size += t.size();
+                    } else if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                         direct_destroy_stats.input_kv_from_sst += t.kv_size;
                         direct_destroy_stats.input_rows_from_sst += t.entries as u64;
                         let mut delete = pb::TableDelete::default();
@@ -1804,9 +1831,24 @@ impl Engine {
         let mut total_size = 0;
         let mut direct_destroy_stats = CompactionFileStats::default();
         let shard_bound = shard.data_bound();
+        let txn_status_format = shard.txn_status_format_state().map_err(|err| {
+            CompactionNotRetryable(format!(
+                "{} has invalid transaction-status format: {}",
+                shard.tag(),
+                err
+            ))
+        })?;
         for t in &data.l0_tbls {
             let table_bound = t.data_bound();
-            if !shard_bound.overlap_bound(table_bound) {
+            if requires_logical_extra_rewrite(
+                txn_status_format,
+                0,
+                -1,
+                t.get_cf(EXTRA_CF).is_some(),
+            ) {
+                overlaps.push((t.id(), 0, -1));
+                total_size += t.size();
+            } else if !shard_bound.overlap_bound(table_bound) {
                 direct_destroy_stats.input_kv_from_sst += t.kv_size();
                 direct_destroy_stats.input_rows_from_sst += t.entries();
                 let mut delete = pb::TableDelete::default();
@@ -1822,7 +1864,15 @@ impl Engine {
         data.for_each_level(|cf, lh| {
             for t in lh.tables.iter() {
                 let table_bound = t.data_bound();
-                if !shard_bound.overlap_bound(table_bound) {
+                if requires_logical_extra_rewrite(
+                    txn_status_format,
+                    lh.level as u32,
+                    cf as i32,
+                    false,
+                ) {
+                    overlaps.push((t.id(), lh.level as u32, cf as i32));
+                    total_size += t.size();
+                } else if !shard_bound.overlap_bound(table_bound) {
                     direct_destroy_stats.input_kv_from_sst += t.kv_size;
                     direct_destroy_stats.input_rows_from_sst += t.entries as u64;
                     let mut delete = pb::TableDelete::default();
@@ -1927,10 +1977,32 @@ impl Engine {
         let mut over_bounds = vec![];
         let mut col_over_bounds = vec![];
         let mut total_size = 0;
+        let txn_status_format = meta.txn_status_format_state().map_err(|err| {
+            CompactionNotRetryable(format!(
+                "{} has invalid transaction-status format: {}",
+                meta.tag(),
+                err
+            ))
+        })?;
         for (&id, f) in &meta.files {
             let shard_bound = meta.range.data_bound();
             let file_bound = f.data_bound();
-            if !shard_bound.overlap_bound(file_bound) {
+            let requires_logical_rewrite = f.is_sst_file()
+                && requires_logical_extra_rewrite(
+                    txn_status_format,
+                    f.level as u32,
+                    f.cf as i32,
+                    f.level == 0,
+                );
+            if requires_logical_rewrite {
+                over_bounds.push((id, f.level as u32, f.cf as i32));
+                total_size += if f.is_l0_sst_with_size() {
+                    f.l0_size
+                } else {
+                    debug_assert!(f.table_meta_off > 0, "f: {:?}", f);
+                    f.table_meta_off
+                } as u64;
+            } else if !shard_bound.overlap_bound(file_bound) {
                 if f.is_columnar_file() {
                     let mut columnar_delete = pb::ColumnarDelete::default();
                     columnar_delete.set_id(id);
@@ -2815,6 +2887,9 @@ impl Engine {
             );
             return None;
         }
+        let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
+        let txn_status_drain_activation_version =
+            shard.txn_status_drain_activation_version(&data, gc_safe_point);
         let mut req = self.new_compact_request_with_shard(shard);
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
@@ -2844,12 +2919,17 @@ impl Engine {
                 "{} trigger_major_compaction skipped, no tables to compact", shard.tag();
                 "is_manual" => is_manual,
             );
-            if is_manual {
-                // Return empty change set to remove the manual compaction property.
+            if is_manual || txn_status_drain_activation_version.is_some() {
+                // An empty ChangeSet can clear a manual request or persist a
+                // drain proof when activation produced no SST data.
                 let mut cs = pb::ChangeSet::new();
                 cs.set_shard_id(shard.id);
                 cs.set_shard_ver(shard.ver);
-                cs.set_major_compaction(pb::MajorCompaction::new());
+                let mut compaction = pb::MajorCompaction::new();
+                if let Some(activation_version) = txn_status_drain_activation_version {
+                    compaction.set_txn_status_drain_activation_version(activation_version);
+                }
+                cs.set_major_compaction(compaction);
                 return Some(Ok(cs));
             } else {
                 return None;
@@ -2870,12 +2950,14 @@ impl Engine {
             estimated_num_files
         );
         let major_compaction = MajorCompaction {
-            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
+            gc_safe_point,
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
             sst_config,
             bt_config,
+            txn_status_drain_activation_version: txn_status_drain_activation_version
+                .unwrap_or_default(),
         };
         shard.record_max_used_gc_safe_point(major_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -5091,16 +5173,23 @@ async fn compact_destroy_range(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    let start = req.inner_start();
+                    let end = req.inner_end();
+                    seek_compaction_range(iter.as_mut(), cf, start);
                     while iter.valid() {
                         let key = iter.key();
-                        if key >= req.inner_end() {
+                        let value = iter.value();
+                        let logical = compaction_logical_key(cf, key.deref(), &value)?;
+                        if cf != EXTRA_CF && logical >= end {
                             break;
                         }
-                        if !del_prefixes.cover_prefix(key) {
-                            builder.add(cf, key, &iter.value(), None)?;
-                            output_rows += 1;
+                        if (logical < start || logical >= end) || del_prefixes.cover_prefix(logical)
+                        {
+                            iter.next_all_version();
+                            continue;
                         }
+                        builder.add(cf, key, &value, None)?;
+                        output_rows += 1;
                         iter.next_all_version();
                     }
                 }
@@ -5125,16 +5214,23 @@ async fn compact_destroy_range(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            let start = req.inner_start();
+            let end = req.inner_end();
+            let cf = cf as usize;
+            seek_compaction_range(iter.as_mut(), cf, start);
             while iter.valid() {
                 let key = iter.key();
-                if key >= req.inner_end() {
+                let value = iter.value();
+                let logical = compaction_logical_key(cf, key.deref(), &value)?;
+                if cf != EXTRA_CF && logical >= end {
                     break;
                 }
-                if !del_prefixes.cover_prefix(key) {
-                    builder.add(key, &iter.value(), None)?;
-                    output_rows += 1;
+                if logical < start || logical >= end || del_prefixes.cover_prefix(logical) {
+                    iter.next_all_version();
+                    continue;
                 }
+                builder.add(key, &value, None)?;
+                output_rows += 1;
                 iter.next_all_version();
             }
             if builder.is_empty() {
@@ -5685,13 +5781,21 @@ async fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    let start = req.inner_start();
+                    let end = req.inner_end();
+                    seek_compaction_range(iter.as_mut(), cf, start);
                     while iter.valid() {
                         let key = iter.key();
-                        if key >= req.inner_end() {
+                        let value = iter.value();
+                        let logical = compaction_logical_key(cf, key.deref(), &value)?;
+                        if cf != EXTRA_CF && logical >= end {
                             break;
                         }
-                        builder.add(cf, key, &iter.value(), None)?;
+                        if logical < start || logical >= end {
+                            iter.next_all_version();
+                            continue;
+                        }
+                        builder.add(cf, key, &value, None)?;
                         output_rows += 1;
                         iter.next_all_version();
                     }
@@ -5717,13 +5821,22 @@ async fn compact_trim_over_bound(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            let start = req.inner_start();
+            let end = req.inner_end();
+            let cf = cf as usize;
+            seek_compaction_range(iter.as_mut(), cf, start);
             while iter.valid() {
                 let key = iter.key();
-                if key >= req.inner_end() {
+                let value = iter.value();
+                let logical = compaction_logical_key(cf, key.deref(), &value)?;
+                if cf != EXTRA_CF && logical >= end {
                     break;
                 }
-                builder.add(key, &iter.value(), None)?;
+                if logical < start || logical >= end {
+                    iter.next_all_version();
+                    continue;
+                }
+                builder.add(key, &value, None)?;
                 output_rows += 1;
                 iter.next_all_version();
             }
@@ -6113,7 +6226,14 @@ fn encode_compacted_txn_status_events(
     let mut events = TxnStatusValue::new(events)
         .map_err(|err| txn_status_compaction_error(key, err))?
         .into_events();
-    events.retain(|event| event.start_ts() >= gc_safe_point);
+    events.retain(|event| match event {
+        // Match legacy EXTRA_CF GC: rollback records at the safe point remain
+        // visible, while committed records whose commit_ts has reached the
+        // safe point are obsolete. A commit's start_ts is not its MVCC record
+        // timestamp and cannot be used for this decision.
+        TxnStatusEvent::Rollback { start_ts } => *start_ts >= gc_safe_point,
+        TxnStatusEvent::Commit { commit_ts, .. } => *commit_ts > gc_safe_point,
+    });
     if events.is_empty() {
         return Ok(None);
     }
@@ -6432,6 +6552,52 @@ fn persist_columnar_file(
     });
 }
 
+fn is_legacy_txn_status_value(value: &table::Value) -> bool {
+    let user_meta = value.user_meta();
+    user_meta.len() == USER_META_SIZE && user_meta[0] == USER_META_FORMAT_V1
+}
+
+fn compaction_logical_key<'a>(
+    cf: usize,
+    physical: &'a [u8],
+    value: &table::Value,
+) -> Result<InnerKey<'a>> {
+    if cf != EXTRA_CF || !is_legacy_txn_status_value(value) {
+        return Ok(InnerKey::from_inner_buf(physical));
+    }
+    if physical.len() < std::mem::size_of::<u64>() {
+        return Err(CompactionNotRetryable(format!(
+            "EXTRA_CF key {:?} is missing its fixed-width timestamp suffix",
+            physical
+        )));
+    }
+    Ok(InnerKey::from_inner_buf(
+        &physical[..physical.len() - std::mem::size_of::<u64>()],
+    ))
+}
+
+/// Legacy transaction-status keys are not ordered by logical key when one API
+/// v2 key prefixes another. Before the shard has a durable drain proof, range
+/// maintenance must rewrite every potentially affected file and classify each
+/// row by its decoded logical key instead of trusting physical SST bounds.
+fn requires_logical_extra_rewrite(
+    state: TxnStatusFormatState,
+    level: u32,
+    cf: i32,
+    l0_has_extra: bool,
+) -> bool {
+    state.requires_legacy_drain_before_split()
+        && ((level == 0 && l0_has_extra) || cf == EXTRA_CF as i32)
+}
+
+fn seek_compaction_range(iter: &mut dyn table::Iterator, cf: usize, start: InnerKey<'_>) {
+    if cf == EXTRA_CF {
+        iter.rewind();
+    } else {
+        iter.seek(start);
+    }
+}
+
 async fn compact_for_cf(
     ctx: &CompactionCtx,
     iter: &mut Box<dyn table::Iterator>,
@@ -6445,7 +6611,10 @@ async fn compact_for_cf(
     blob_tables: &HashMap<u64, BlobTable>,
     id_allocator: &mut LocalIdAllocator,
     stats: &mut CompactionFileStats,
-) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
+) -> Result<(Vec<TableCreate>, Vec<BlobCreate>, bool)> {
+    // The third result reports retained legacy transaction-status rows, not
+    // whether the CF produced any output. Other EXTRA_CF rows do not block a
+    // drain proof.
     let shard_id = ctx.req.shard_id;
     let start = ctx.req.inner_start();
     let end = ctx.req.inner_end();
@@ -6462,7 +6631,7 @@ async fn compact_for_cf(
             stats,
         )
         .await?;
-        return Ok((creates, vec![]));
+        return Ok((creates, vec![], false));
     }
     let fs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
@@ -6506,6 +6675,7 @@ async fn compact_for_cf(
     let mut cnt = 0;
     let mut output_compressed_bytes: u64 = 0;
     let mut output_rows: u64 = 0;
+    let mut retained_legacy_txn_status = false;
     let mut last_key = BytesMut::new();
     // Whether to skip the entry if it has the same key as the last entry iterated.
     // This will be set to true when:
@@ -6513,10 +6683,21 @@ async fn compact_for_cf(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek(start);
-    while iter.valid() && iter.key() < end {
-        let mut val = iter.value();
+    // Legacy EXTRA_CF keys append an unescaped timestamp, so the range helpers
+    // rewind that CF and compare decoded logical keys instead of physical keys.
+    seek_compaction_range(iter.as_mut(), cf, start);
+    while iter.valid() {
         let key = iter.key();
+        let mut val = iter.value();
+        let legacy_txn_status = cf == EXTRA_CF && is_legacy_txn_status_value(&val);
+        let logical = compaction_logical_key(cf, key.deref(), &val)?;
+        if cf != EXTRA_CF && logical >= end {
+            break;
+        }
+        if logical < start || logical >= end {
+            iter.next_all_version();
+            continue;
+        }
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
@@ -6585,7 +6766,7 @@ async fn compact_for_cf(
                 }
             } else {
                 let user_meta = val.user_meta();
-                if user_meta.len() == USER_META_SIZE {
+                if user_meta.len() == USER_META_SIZE && user_meta[0] == USER_META_FORMAT_V1 {
                     let um = UserMeta::from_slice(user_meta);
                     if cf == WRITE_CF && um.commit_ts < gc_safe_point && val.is_value_empty() {
                         if keep_latest_obsolete_tombstone {
@@ -6606,6 +6787,7 @@ async fn compact_for_cf(
                 }
             }
         }
+        retained_legacy_txn_status |= legacy_txn_status;
         if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
             let mut need_recompress_blob = false;
             if val.is_blob_ref() {
@@ -6746,7 +6928,7 @@ async fn compact_for_cf(
     }
     stats.output_compressed_from_sst += output_compressed_bytes;
     stats.output_rows_from_sst += output_rows;
-    Ok((sst_creates, blob_table_creates))
+    Ok((sst_creates, blob_table_creates, retained_legacy_txn_status))
 }
 
 async fn l0_compact(
@@ -6827,7 +7009,7 @@ async fn l0_compact(
             continue;
         }
         let mut iter = table::new_merge_iterator(iters, false);
-        let (sst_creates, bt_creates) = compact_for_cf(
+        let (sst_creates, bt_creates, _) = compact_for_cf(
             ctx,
             &mut iter,
             l0_compaction.gc_safe_point,
@@ -6895,7 +7077,7 @@ async fn l1_plus_compact(
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
     let mut iter = table::new_merge_iterator(vec![upper_iter, lower_iter], false);
 
-    let (sst_creates, _) = compact_for_cf(
+    let (sst_creates, ..) = compact_for_cf(
         ctx,
         &mut iter,
         l1_plus_compaction.gc_safe_point,
@@ -6968,6 +7150,7 @@ async fn major_compact(
             .mut_table_deletes()
             .push(tbl_delete);
     });
+    let mut legacy_txn_status_retained = false;
     for cf in 0..NUM_CFS {
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
@@ -7009,7 +7192,7 @@ async fn major_compact(
             continue;
         }
         let mut iter = table::new_merge_iterator(iters, false);
-        let (sst_creates, blob_table_creates) = compact_for_cf(
+        let (sst_creates, blob_table_creates, retained_legacy_txn_status) = compact_for_cf(
             ctx,
             &mut iter,
             major_compaction.gc_safe_point,
@@ -7024,6 +7207,9 @@ async fn major_compact(
             &mut stats,
         )
         .await?;
+        if cf == EXTRA_CF {
+            legacy_txn_status_retained = retained_legacy_txn_status;
+        }
         for sst_create in sst_creates {
             ret.mut_sstable_change()
                 .mut_table_creates()
@@ -7032,6 +7218,11 @@ async fn major_compact(
         for blob_table_create in blob_table_creates {
             ret.mut_new_blob_tables().push(blob_table_create);
         }
+    }
+    if major_compaction.txn_status_drain_activation_version != 0 && !legacy_txn_status_retained {
+        ret.set_txn_status_drain_activation_version(
+            major_compaction.txn_status_drain_activation_version,
+        );
     }
     stats.observe(COMPACTION_TYPE_MAJOR);
     Ok(ret)
@@ -9226,6 +9417,163 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_extra_range_filter_decodes_prefix_related_logical_keys() {
+        let shorter = crate::encode_extra_txn_status_key(b"_sys_user_a", 10);
+        let longer = crate::encode_extra_txn_status_key(b"_sys_user_admin", 20);
+        assert!(shorter > longer, "test requires reversed physical order");
+        let user_meta = UserMeta::new(10, 20).to_array();
+        let status_value =
+            table::Value::new_with_meta_version(0, 20, user_meta.len() as u8, &user_meta);
+
+        let start = InnerKey::from_inner_buf(b"_sys_user_a");
+        let end = InnerKey::from_inner_buf(b"_sys_user_b");
+        for physical in [&shorter, &longer] {
+            let logical = compaction_logical_key(EXTRA_CF, physical, &status_value).unwrap();
+            assert!(logical >= start && logical < end);
+        }
+        assert!(matches!(
+            compaction_logical_key(EXTRA_CF, b"short", &status_value),
+            Err(CompactionNotRetryable(message)) if message.contains("timestamp suffix")
+        ));
+    }
+
+    #[test]
+    fn test_extra_range_filter_preserves_non_status_key_layout() {
+        let plain_value = table::Value::new_with_version(b"value", 10);
+        let physical = b"plain_extra_key";
+        assert_eq!(
+            compaction_logical_key(EXTRA_CF, physical, &plain_value).unwrap(),
+            InnerKey::from_inner_buf(physical),
+        );
+        assert!(!is_legacy_txn_status_value(&plain_value));
+
+        let mut unknown_meta = [0; USER_META_SIZE];
+        unknown_meta[0] = USER_META_FORMAT_V1 + 1;
+        let unknown_value =
+            table::Value::new_with_meta_version(0, 10, unknown_meta.len() as u8, &unknown_meta);
+        assert_eq!(
+            compaction_logical_key(EXTRA_CF, physical, &unknown_value).unwrap(),
+            InnerKey::from_inner_buf(physical),
+        );
+        assert!(!is_legacy_txn_status_value(&unknown_value));
+    }
+
+    #[test]
+    fn test_undrained_extra_files_require_logical_range_rewrite() {
+        let active = TxnStatusFormatState::Active {
+            activation_version: 10,
+        };
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 10,
+            drained_version: 20,
+        };
+
+        for state in [TxnStatusFormatState::Legacy, active] {
+            assert!(requires_logical_extra_rewrite(state, 0, -1, true));
+            assert!(requires_logical_extra_rewrite(
+                state,
+                1,
+                EXTRA_CF as i32,
+                false
+            ));
+            assert!(!requires_logical_extra_rewrite(state, 0, -1, false));
+            assert!(!requires_logical_extra_rewrite(
+                state,
+                1,
+                WRITE_CF as i32,
+                false
+            ));
+        }
+        assert!(!requires_logical_extra_rewrite(drained, 0, -1, true));
+        assert!(!requires_logical_extra_rewrite(
+            drained,
+            1,
+            EXTRA_CF as i32,
+            false
+        ));
+    }
+
+    #[test]
+    fn test_drain_proof_allows_non_status_extra_output() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let input_id = 10_001;
+        let output_id = 10_002;
+        let sst_config = engine.opts.table_builder_options;
+        let mut builder = sstable::Builder::new(
+            input_id,
+            sst_config.block_size,
+            sst_config.compression_tps[0],
+            sst_config.compression_lvl,
+            ChecksumType::Crc32,
+            None,
+        );
+
+        let plain_key = InnerKey::from_inner_buf(b"a_plain_extra");
+        let plain_value = table::Value::new_with_version(b"plain", 10);
+        builder.add(plain_key, &plain_value, None).unwrap();
+
+        let status_key = crate::encode_extra_txn_status_key(b"b_status", 20);
+        let status_meta = UserMeta::new(20, 30).to_array();
+        let mut status_buf = status_meta.to_vec();
+        status_buf.push(0);
+        let status_value =
+            table::Value::new_with_meta_version(0, 30, status_meta.len() as u8, &status_buf);
+        builder
+            .add(InnerKey::from_inner_buf(&status_key), &status_value, None)
+            .unwrap();
+
+        let mut input = Vec::new();
+        builder.finish(0, &mut input).unwrap();
+        engine
+            .fs
+            .get_runtime()
+            .block_on(
+                engine
+                    .fs
+                    .create(input_id, input.into(), dfs::Options::default()),
+            )
+            .unwrap();
+
+        let req = CompactionRequest {
+            engine_id: engine.get_engine_id(),
+            shard_id: 1,
+            shard_ver: 1,
+            outer_end: GLOBAL_SHARD_END_KEY.to_vec(),
+            file_ids: vec![output_id],
+            ..Default::default()
+        };
+        let ctx = CompactionCtx {
+            req: Arc::new(req),
+            dfs: engine.fs.clone(),
+            compression_lvl: sst_config.compression_lvl,
+            checksum_type: ChecksumType::Crc32,
+            id_allocator: engine.id_allocator.clone(),
+            encryption_key: None,
+            local_dirs: vec![],
+            for_restore: false,
+            columnar_meta_cache: engine.columnar_meta_cache.clone(),
+        };
+        let major = MajorCompaction {
+            gc_safe_point: 100,
+            ln_tables: HashMap::from([(EXTRA_CF, vec![(1, vec![input_id])])]),
+            sst_config,
+            txn_status_drain_activation_version: 42,
+            ..Default::default()
+        };
+        let mut id_allocator = LocalIdAllocator::new(engine.id_allocator.clone(), vec![output_id]);
+        let result = engine
+            .fs
+            .get_runtime()
+            .block_on(major_compact(&ctx, &major, &mut id_allocator))
+            .unwrap();
+
+        assert_eq!(result.get_txn_status_drain_activation_version(), 42);
+        let creates = result.get_sstable_change().get_table_creates();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].get_cf(), EXTRA_CF as i32);
+    }
+
+    #[test]
     fn test_txn_status_truncate_uses_event_ts_and_keeps_prefix_keys_isolated() {
         let output = truncate_txn_status_for_test(
             vec![
@@ -9290,12 +9638,15 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_status_gc_uses_start_ts_and_validates_merged_history() {
+    fn test_txn_status_gc_uses_record_ts_and_validates_merged_history() {
         let key = InnerKey::from_inner_buf(b"_sys_user_a");
         let encoded = encode_compacted_txn_status_events(
             key,
             vec![
                 TxnStatusEvent::commit(10, 1_000),
+                TxnStatusEvent::commit(11, 15),
+                TxnStatusEvent::rollback(14),
+                TxnStatusEvent::rollback(15),
                 TxnStatusEvent::rollback(20),
                 TxnStatusEvent::rollback(20),
             ],
@@ -9305,7 +9656,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             TxnStatusValue::decode(&encoded).unwrap().events(),
-            &[TxnStatusEvent::rollback(20)]
+            &[
+                TxnStatusEvent::rollback(20),
+                TxnStatusEvent::rollback(15),
+                TxnStatusEvent::commit(10, 1_000),
+            ]
         );
 
         assert!(matches!(

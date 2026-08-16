@@ -71,6 +71,9 @@ message MajorCompaction {
   repeated uint64 oldBlobTables = 3;
   bool conflicted = 4;
   bool update_inner_key_offset = 5;
+  // Non-zero only when this compaction proves that all legacy EXTRA_CF
+  // transaction statuses for the named activation boundary were removed.
+  uint64 txn_status_drain_activation_version = 6;
 }
 
 message SchemaMeta {

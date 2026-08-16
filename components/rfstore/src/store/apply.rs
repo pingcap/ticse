@@ -23,8 +23,8 @@ use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
     PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, TxnStatusEvent, UserMeta, WRITE_CF, WriteBatch,
-    encryption_state_from_shard_properties, mvcc,
+    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, TXN_STATUS_CF, TxnStatusEvent, TxnStatusValue, UserMeta,
+    WRITE_CF, WriteBatch, encryption_state_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
@@ -3858,11 +3858,55 @@ fn to_request(
     }
 }
 
+fn txn_status_to_requests(
+    entry: &WriteBatchEntry,
+    buf: &[u8],
+    value: &[u8],
+    requests: &mut Vec<Request>,
+    keyspace_id: u32,
+) {
+    let status = TxnStatusValue::decode(value).unwrap_or_else(|err| {
+        panic!(
+            "TXN_STATUS_CF contains invalid value for key {}: {}",
+            log_wrappers::Value::key(entry.key(buf)),
+            err
+        )
+    });
+    let mut raw_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    raw_key.extend_from_slice(entry.key(buf));
+    let encoded_key = Key::from_raw(&raw_key).into_encoded();
+
+    for event in status.events() {
+        let (ts, write_type) = match event {
+            TxnStatusEvent::Rollback { start_ts } => (*start_ts, WriteType::Rollback),
+            TxnStatusEvent::Commit {
+                start_ts: _,
+                commit_ts,
+            } => (*commit_ts, WriteType::Lock),
+        };
+        let write = Write::new(write_type, event.start_ts().into(), None);
+        let mut put = PutRequest::new();
+        put.set_cf(CF_WRITE.to_string());
+        put.set_key(
+            Key::from_encoded(encoded_key.clone())
+                .append_ts(ts.into())
+                .into_encoded(),
+        );
+        put.set_value(write.as_ref().to_bytes());
+        let mut request = Request::new();
+        request.set_cmd_type(CmdType::Put);
+        request.set_put(put);
+        requests.push(request);
+    }
+}
+
 fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
     let write_cf = wb.get_cf(WRITE_CF);
     let lock_cf = wb.get_cf(LOCK_CF);
     let extra_cf = wb.get_cf(EXTRA_CF);
-    let mut requests = Vec::with_capacity(write_cf.len() + lock_cf.len());
+    let txn_status_cf = wb.get_cf(TXN_STATUS_CF);
+    let mut requests =
+        Vec::with_capacity(write_cf.len() + lock_cf.len() + extra_cf.len() + txn_status_cf.len());
     write_cf.iterate(|entry, buf, value| {
         if is_index_key(entry.key(buf)) {
             // Skip index keys as CDC does not need them.
@@ -3885,6 +3929,12 @@ fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
             return;
         }
         to_request(EXTRA_CF, entry, buf, value, &mut requests, keyspace_id);
+    });
+    txn_status_cf.iterate(|entry, buf, value| {
+        if is_index_key(entry.key(buf)) {
+            return;
+        }
+        txn_status_to_requests(entry, buf, value, &mut requests, keyspace_id);
     });
     requests
 }
@@ -4167,6 +4217,45 @@ mod tests {
             ChangeSetType::from_change_set(&cs),
             ChangeSetType::Compaction { shard_ver: 9 }
         );
+    }
+
+    #[test]
+    fn test_txn_status_cf_projects_all_events_to_cdc_write_records() {
+        let keyspace_id = 42;
+        let logical_key = b"_sys_user_admin";
+        let status = TxnStatusValue::new(vec![
+            TxnStatusEvent::rollback(10),
+            TxnStatusEvent::commit(30, 40),
+        ])
+        .unwrap()
+        .encode();
+        let mut wb = WriteBatch::default();
+        wb.get_cf_mut(TXN_STATUS_CF)
+            .put(InnerKey::from_inner_buf(logical_key), 0, &[], 7, &status);
+
+        let requests = wb_to_requests(&wb, keyspace_id);
+        assert_eq!(requests.len(), 2);
+
+        let mut outer_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        outer_key.extend_from_slice(logical_key);
+        let encoded_key = Key::from_raw(&outer_key).into_encoded();
+        for (request, (record_ts, write_type, start_ts)) in requests
+            .iter()
+            .zip([(40, WriteType::Lock, 30), (10, WriteType::Rollback, 10)])
+        {
+            assert_eq!(request.get_cmd_type(), CmdType::Put);
+            let put = request.get_put();
+            assert_eq!(put.get_cf(), CF_WRITE);
+            assert_eq!(
+                put.get_key(),
+                Key::from_encoded(encoded_key.clone())
+                    .append_ts(record_ts.into())
+                    .as_encoded()
+            );
+            let write = WriteRef::parse(put.get_value()).unwrap();
+            assert_eq!(write.write_type, write_type);
+            assert_eq!(write.start_ts, start_ts.into());
+        }
     }
 
     #[test]

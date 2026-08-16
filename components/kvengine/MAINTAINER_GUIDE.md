@@ -185,9 +185,9 @@ Why:
 
 ### 4.3 MVCC Metadata
 
-- The active format uses three CFs: write, lock, and extra. The binary can
-  represent a reserved fourth `txn_status` CF, but write activation is a
-  separate cluster-wide format transition.
+- The legacy format uses three CFs: write, lock, and extra. The binary reserves
+  a fourth `txn_status` CF; writing it is a separate cluster-wide format
+  transition.
 - Managed CFs (write/extra) require non-zero versions; lock CF uses version 0
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
@@ -244,10 +244,25 @@ Why:
   that cannot read four-CF files are not valid downgrade targets.
 - Activation is not a legacy-drained proof. Existing `raw_key || timestamp`
   records can sort across a logical split boundary when one API v2 key prefixes
-  another. Activated shards therefore reject split until a future persisted
-  drain state proves that memtables, L0, and stable levels contain no legacy
-  transaction-status records. Recovery may still replay a historical split at
-  or before the persisted activation `SnapVersion`.
+  another. The persisted state machine is `Legacy -> Active -> Drained`.
+  `Drained` is encoded as
+  `[2 || activation SnapVersion:u64be || drained SnapVersion:u64be]` and is
+  emitted only by an all-SST major compaction whose request names the current
+  activation boundary and whose output contains no legacy transaction-status
+  record. Other EXTRA_CF records may remain and do not block the proof. Proof
+  generation waits for every unloaded L0 and EXTRA_CF SST to be loaded because
+  restore can defer authoritative legacy inputs outside the in-memory LSM.
+- Native BR restore must not filter a possible legacy-status file by its
+  physical bounds while source state is `Legacy` or `Active`. Such files follow
+  the logically overlapping source shard and are rewritten before a later
+  drain proof can make their bounds authoritative.
+  Preprocess rejects the proof if the boundary changed or the compaction no
+  longer covers every current SST. Merge or restore input that may contain
+  legacy records reopens a drained target to `Active`. Runtime split proposals
+  fail closed in both `Legacy` and `Active`, because the former still creates
+  prefix-unsafe records and the latter can retain pre-activation records. New
+  splits are allowed only in `Drained`. Replay between activation and drain
+  remains blocked, while replay at or before activation remains valid.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -392,11 +407,19 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
+- Before transaction-status state reaches `Drained`, destroy-range and
+  trim-over-bound cannot trust physical EXTRA_CF SST bounds. Every L0 that may
+  contain EXTRA_CF and every stable EXTRA_CF file is rewritten, and legacy
+  status rows are classified by the logical key obtained after removing their
+  fixed timestamp suffix. This also applies when an L0 footer cannot prove its
+  CF contents.
 
 Why:
 
 - Prefix tombstones are cheap to replicate through Raft vs large delete batches;
 - Memtable switch ensures the delete prefix applies deterministically across replicas, even if in-memory state differs.
+- Conservative EXTRA_CF rewriting prevents range maintenance from deleting or
+  retaining prefix-related logical keys based on their reversed physical order.
 
 ## 7. MemTable Lifecycle And Flush Scheduling
 
@@ -880,9 +903,14 @@ Why:
 ### 15.4 Safe Point Integration
 
 - Compaction uses GC safe point to drop old versions.
+- Legacy EXTRA_CF status keys must be scanned across the complete selected
+  input. Compaction strips the fixed eight-byte timestamp suffix and compares
+  the decoded logical key with shard bounds; physical seek/end bounds are
+  invalid because prefix-related logical keys can reverse physical order.
 - `txn_status` is the exception to generic LSM-version GC: its LSM version is a
   Raft SnapVersion. Compaction first validates and merges every value for one
-  exact logical key, then prunes events by `start_ts`. Exact duplicates
+  exact logical key, then prunes Rollback events by `start_ts` and Commit
+  events by `commit_ts`, matching legacy EXTRA_CF visibility. Exact duplicates
   coalesce; malformed values and cross-SnapVersion conflicts fail closed even
   when every conflicting event is older than the safe point.
 - Prefer API v2 safe points; fallback to v1 when allowed.

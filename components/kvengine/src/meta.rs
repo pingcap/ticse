@@ -436,6 +436,26 @@ impl ShardMeta {
         self.replace_txn_status_format_state(next);
     }
 
+    pub fn drain_txn_status_at(&mut self, expected_activation_version: u64, drained_version: u64) {
+        let current = self.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                self.tag(),
+                err
+            )
+        });
+        let next = current
+            .drain_at(expected_activation_version, drained_version)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} rejects transaction-status drain proof: {}",
+                    self.tag(),
+                    err
+                )
+            });
+        self.replace_txn_status_format_state(next);
+    }
+
     /// Replaces format state after a shard lifecycle operation has resolved a
     /// safe activation boundary for the new shard incarnation.
     pub fn replace_txn_status_format_state(&mut self, state: TxnStatusFormatState) {
@@ -621,6 +641,44 @@ impl ShardMeta {
     }
 
     pub fn is_duplicated_major_compaction(&self, comp: &mut pb::MajorCompaction) -> bool {
+        let drain_activation_version = comp.get_txn_status_drain_activation_version();
+        if drain_activation_version != 0 {
+            let state = self.txn_status_format_state().unwrap_or_else(|err| {
+                panic!(
+                    "{} has invalid transaction-status format: {}",
+                    self.tag(),
+                    err
+                )
+            });
+            let activation_matches = matches!(
+                state,
+                TxnStatusFormatState::Active { activation_version }
+                    if activation_version == drain_activation_version
+            );
+            let deleted_ssts: HashSet<_> = comp
+                .get_sstable_change()
+                .get_table_deletes()
+                .iter()
+                .map(|delete| delete.get_id())
+                .collect();
+            let current_ssts: HashSet<_> = self
+                .files
+                .iter()
+                .filter_map(|(id, file)| file.is_sst_file().then_some(*id))
+                .collect();
+            if !activation_matches || deleted_ssts != current_ssts {
+                warn!(
+                    "{} reject stale transaction-status drain proof",
+                    self.tag();
+                    "proof_activation_version" => drain_activation_version,
+                    "state" => ?state,
+                    "proof_sst_count" => deleted_ssts.len(),
+                    "current_sst_count" => current_ssts.len(),
+                );
+                comp.conflicted = true;
+                return true;
+            }
+        }
         let ssts_already_deleted =
             comp.get_sstable_change()
                 .get_table_deletes()
@@ -1058,6 +1116,10 @@ impl ShardMeta {
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
+        let drain_activation_version = comp.get_txn_status_drain_activation_version();
+        if drain_activation_version != 0 {
+            self.drain_txn_status_at(drain_activation_version, self.base_version + cs.sequence);
+        }
         self.del_property(MANUAL_MAJOR_COMPACTION);
     }
 
@@ -1251,6 +1313,12 @@ impl ShardMeta {
                 err
             )
         });
+        let split_version = old.base_version + sequence;
+        let split_txn_status_format = old_txn_status_format
+            .state_for_split_at(split_version)
+            .unwrap_or_else(|| panic!("{}", SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG));
+        let preserve_legacy_txn_status =
+            split_txn_status_format.requires_legacy_drain_before_split();
         let new_shards_len = split.get_new_shards().len();
         let mut new_shards = Vec::with_capacity(new_shards_len);
         let new_ver = old.ver + new_shards_len as u64 - 1;
@@ -1262,6 +1330,7 @@ impl ShardMeta {
             (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
         });
         parent.vector_indexes.clear();
+        parent.replace_txn_status_format_state(split_txn_status_format);
 
         for i in 0..new_shards_len {
             let (start_key, end_key) = get_splitting_start_end(
@@ -1296,7 +1365,7 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            meta.replace_txn_status_format_state(old_txn_status_format);
+            meta.replace_txn_status_format_state(split_txn_status_format);
             if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
                 new_shards.push(meta);
                 continue;
@@ -1324,7 +1393,9 @@ impl ShardMeta {
             let has_columnar_tables = !new_shard.columnar_table_ids.is_empty();
             let new_shard_bound = new_shard.range.data_bound();
             for (fid, fm) in &old.files {
-                if !new_shard_bound.overlap_bound(fm.data_bound()) {
+                if !(new_shard_bound.overlap_bound(fm.data_bound())
+                    || preserve_legacy_txn_status && fm.may_contain_legacy_txn_status())
+                {
                     continue;
                 }
 
@@ -2326,6 +2397,14 @@ impl FileMeta {
 
     pub fn is_sst_file(&self) -> bool {
         self.file_type == FileType::Sst
+    }
+
+    /// Whether this file can contain prefix-unsafe legacy transaction status.
+    ///
+    /// L0 files contain multiple CFs and their metadata does not identify
+    /// which CFs are present. Stable-level SSTs identify their CF directly.
+    pub fn may_contain_legacy_txn_status(&self) -> bool {
+        self.is_sst_file() && (self.level == 0 || self.cf == EXTRA_CF as i8)
     }
 
     pub fn is_columnar_file(&self) -> bool {
@@ -4084,6 +4163,7 @@ mod tests {
 
         let mut parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 20);
         parent.activate_txn_status_at(100);
+        parent.drain_txn_status_at(100, 200);
         let split_key = outer_row_key(keyspace_id, table_id, 50);
         let mut split = kvenginepb::Split::new();
         split.mut_keys().push(split_key);
@@ -4096,9 +4176,24 @@ mod tests {
         assert_eq!(children.len(), 2);
         assert!(children.iter().all(|child| {
             child.txn_status_format_state().unwrap()
-                == TxnStatusFormatState::Active {
+                == TxnStatusFormatState::Drained {
                     activation_version: 100,
+                    drained_version: 200,
                 }
+        }));
+
+        let mut replay_parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 22);
+        replay_parent.activate_txn_status_at(100);
+        let replay_children = replay_parent.apply_split(&split, 50, 40);
+        assert!(replay_children.iter().all(|child| {
+            child.txn_status_format_state().unwrap() == TxnStatusFormatState::Legacy
+                && child
+                    .parent
+                    .as_ref()
+                    .unwrap()
+                    .txn_status_format_state()
+                    .unwrap()
+                    == TxnStatusFormatState::Legacy
         }));
 
         let mut target = new_shard_meta_for_range(keyspace_id, table_id, 0, 50, 30);
@@ -4174,6 +4269,75 @@ mod tests {
     }
 
     #[test]
+    fn test_meta_split_replay_shares_prefix_unsafe_legacy_status_files() {
+        let logical_key: &[u8] = b"k_a";
+        let split_key: &[u8] = b"k_admin";
+        let physical_status_key = encode_extra_txn_status_key(logical_key, 1);
+        assert!(logical_key < split_key);
+        assert!(physical_status_key.as_ref() > split_key);
+
+        let mut parent = ShardMeta::default();
+        parent.engine_id = 1;
+        parent.id = 10;
+        parent.ver = 1;
+        parent.seq = 1;
+        parent.range = ShardRange::new(b"k_", b"k_b");
+        parent.activate_txn_status_at(100);
+
+        let mut legacy_stable = pb::TableCreate::new();
+        legacy_stable.set_id(101);
+        legacy_stable.set_cf(EXTRA_CF as i32);
+        legacy_stable.set_level(1);
+        legacy_stable.set_smallest(physical_status_key.to_vec());
+        legacy_stable.set_biggest(physical_status_key.to_vec());
+        parent.add_file(101, FileMeta::from_table(&legacy_stable));
+
+        let mut legacy_l0 = pb::L0Create::new();
+        legacy_l0.set_id(102);
+        legacy_l0.set_smallest(physical_status_key.to_vec());
+        legacy_l0.set_biggest(physical_status_key.to_vec());
+        parent.add_file(102, FileMeta::from_l0_table(&legacy_l0));
+
+        let mut regular = pb::TableCreate::new();
+        regular.set_id(103);
+        regular.set_cf(WRITE_CF as i32);
+        regular.set_level(1);
+        regular.set_smallest(physical_status_key.to_vec());
+        regular.set_biggest(physical_status_key.to_vec());
+        parent.add_file(103, FileMeta::from_table(&regular));
+
+        let mut split = pb::Split::new();
+        split.mut_keys().push(split_key.to_vec());
+        for shard_id in [11, 10] {
+            let mut properties = pb::Properties::new();
+            properties.set_shard_id(shard_id);
+            split.mut_new_shards().push(properties);
+        }
+
+        let children = parent.apply_split(&split, 50, 40);
+        assert_eq!(children.len(), 2);
+        for child in &children {
+            assert_eq!(
+                child.txn_status_format_state().unwrap(),
+                TxnStatusFormatState::Legacy
+            );
+            assert!(child.files.contains_key(&101));
+            assert!(child.files.contains_key(&102));
+        }
+
+        let left = children
+            .iter()
+            .find(|child| child.range.outer_start.as_ref() == b"k_")
+            .unwrap();
+        let right = children
+            .iter()
+            .find(|child| child.range.outer_start.as_ref() == split_key)
+            .unwrap();
+        assert!(!left.files.contains_key(&103));
+        assert!(right.files.contains_key(&103));
+    }
+
+    #[test]
     fn test_txn_status_activation_boundary_can_precede_persisted_data_sequence() {
         let mut meta = new_shard_meta_for_range(1, 70, 0, 100, 50);
 
@@ -4226,6 +4390,102 @@ mod tests {
         assert_eq!(
             meta.txn_status_format_state().unwrap(),
             TxnStatusFormatState::Active { activation_version }
+        );
+    }
+
+    #[test]
+    fn test_txn_status_drain_proof_requires_matching_activation_and_all_ssts() {
+        let mut meta = ShardMeta::default();
+        meta.id = 1;
+        meta.ver = 1;
+        meta.base_version = 100;
+        meta.activate_txn_status_at(110);
+
+        let mut stale = pb::ChangeSet::new();
+        stale.set_shard_id(meta.id);
+        stale.set_shard_ver(meta.ver);
+        stale.set_sequence(20);
+        stale
+            .mut_major_compaction()
+            .set_txn_status_drain_activation_version(109);
+        assert!(meta.is_duplicated_change_set(&mut stale));
+        assert!(stale.get_major_compaction().get_conflicted());
+
+        let mut l0 = pb::L0Create::new();
+        l0.set_id(7);
+        l0.set_smallest(b"a".to_vec());
+        l0.set_biggest(b"z".to_vec());
+        meta.add_file(7, FileMeta::from_l0_table(&l0));
+        let mut incomplete = pb::ChangeSet::new();
+        incomplete.set_shard_id(meta.id);
+        incomplete.set_shard_ver(meta.ver);
+        incomplete.set_sequence(21);
+        incomplete
+            .mut_major_compaction()
+            .set_txn_status_drain_activation_version(110);
+        assert!(meta.is_duplicated_change_set(&mut incomplete));
+        assert!(incomplete.get_major_compaction().get_conflicted());
+
+        let mut complete = pb::ChangeSet::new();
+        complete.set_shard_id(meta.id);
+        complete.set_shard_ver(meta.ver);
+        complete.set_sequence(22);
+        let major = complete.mut_major_compaction();
+        major.set_txn_status_drain_activation_version(110);
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(7);
+        major.mut_sstable_change().mut_table_deletes().push(delete);
+        assert!(!meta.is_duplicated_change_set(&mut complete));
+        meta.apply_change_set(&complete);
+        assert_eq!(
+            meta.txn_status_format_state().unwrap(),
+            TxnStatusFormatState::Drained {
+                activation_version: 110,
+                drained_version: 122,
+            }
+        );
+    }
+
+    #[test]
+    fn test_txn_status_lifecycle_reopens_drained_state_on_legacy_import() {
+        let keyspace_id = 1;
+        let table_id = 70;
+
+        let mut merge_target = new_shard_meta_for_range(keyspace_id, table_id, 0, 50, 50);
+        merge_target.activate_txn_status_at(100);
+        merge_target.drain_txn_status_at(100, 150);
+        let merge_source = new_shard_meta_for_range(keyspace_id, table_id, 50, 100, 51);
+        merge_target.commit_merge(&merge_source, 200);
+        assert_eq!(
+            merge_target.txn_status_format_state().unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 100,
+            },
+            "legacy merge input must invalidate the prior drain proof"
+        );
+
+        let mut restore_target = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 52);
+        restore_target.activate_txn_status_at(300);
+        restore_target.drain_txn_status_at(300, 350);
+        let mut legacy_snapshot = pb::Snapshot::new();
+        legacy_snapshot.set_outer_start(restore_target.range.outer_start.to_vec());
+        legacy_snapshot.set_outer_end(restore_target.range.outer_end.to_vec());
+        legacy_snapshot.set_inner_key_off(restore_target.inner_key_off as u32);
+        legacy_snapshot
+            .mut_properties()
+            .set_shard_id(restore_target.id);
+        let mut restore = pb::ChangeSet::new();
+        restore.set_shard_id(restore_target.id);
+        restore.set_shard_ver(restore_target.ver);
+        restore.set_sequence(400);
+        restore.set_restore_shard(legacy_snapshot);
+        restore_target.apply_change_set(&restore);
+        assert_eq!(
+            restore_target.txn_status_format_state().unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 300,
+            },
+            "legacy restore input must invalidate the prior drain proof"
         );
     }
 

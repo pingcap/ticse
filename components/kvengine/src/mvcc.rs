@@ -16,7 +16,10 @@ pub const TXN_STATUS_FORMAT_KEY: &str = "_txn_status_format";
 /// v1.
 pub const TXN_STATUS_ACTIVATION_V1: &[u8] = &[TXN_STATUS_FORMAT_V1];
 const TXN_STATUS_FORMAT_V1: u8 = 1;
-const TXN_STATUS_FORMAT_PROPERTY_SIZE: usize = 1 + std::mem::size_of::<u64>();
+const TXN_STATUS_FORMAT_DRAINED_V1: u8 = 2;
+const TXN_STATUS_FORMAT_ACTIVE_PROPERTY_SIZE: usize = 1 + std::mem::size_of::<u64>();
+const TXN_STATUS_FORMAT_DRAINED_PROPERTY_SIZE: usize =
+    TXN_STATUS_FORMAT_ACTIVE_PROPERTY_SIZE + std::mem::size_of::<u64>();
 
 pub const USER_META_FORMAT_V1: u8 = 1;
 
@@ -54,7 +57,13 @@ pub enum TxnStatusWriteFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnStatusFormatState {
     Legacy,
-    Active { activation_version: u64 },
+    Active {
+        activation_version: u64,
+    },
+    Drained {
+        activation_version: u64,
+        drained_version: u64,
+    },
 }
 
 impl TxnStatusFormatState {
@@ -67,7 +76,7 @@ impl TxnStatusFormatState {
         match value {
             None => Ok(Self::Legacy),
             Some(value)
-                if value.len() == TXN_STATUS_FORMAT_PROPERTY_SIZE
+                if value.len() == TXN_STATUS_FORMAT_ACTIVE_PROPERTY_SIZE
                     && value[0] == TXN_STATUS_FORMAT_V1 =>
             {
                 let activation_version = BigEndian::read_u64(&value[1..]);
@@ -75,6 +84,26 @@ impl TxnStatusFormatState {
                     return Err(TxnStatusFormatError::ZeroActivationVersion);
                 }
                 Ok(Self::Active { activation_version })
+            }
+            Some(value)
+                if value.len() == TXN_STATUS_FORMAT_DRAINED_PROPERTY_SIZE
+                    && value[0] == TXN_STATUS_FORMAT_DRAINED_V1 =>
+            {
+                let activation_version = BigEndian::read_u64(&value[1..9]);
+                let drained_version = BigEndian::read_u64(&value[9..]);
+                if activation_version == 0 {
+                    return Err(TxnStatusFormatError::ZeroActivationVersion);
+                }
+                if drained_version <= activation_version {
+                    return Err(TxnStatusFormatError::InvalidDrainBoundary {
+                        activation: activation_version,
+                        drained: drained_version,
+                    });
+                }
+                Ok(Self::Drained {
+                    activation_version,
+                    drained_version,
+                })
             }
             Some(value) => Err(TxnStatusFormatError::InvalidPropertyValue(value.to_vec())),
         }
@@ -96,8 +125,60 @@ impl TxnStatusFormatState {
         }
         Ok(match self {
             Self::Legacy => Self::Active { activation_version },
-            active @ Self::Active { .. } => active,
+            active @ (Self::Active { .. } | Self::Drained { .. }) => active,
         })
+    }
+
+    pub fn activation_version(self) -> Option<u64> {
+        match self {
+            Self::Legacy => None,
+            Self::Active { activation_version }
+            | Self::Drained {
+                activation_version, ..
+            } => Some(activation_version),
+        }
+    }
+
+    /// Records a replicated proof that legacy `EXTRA_CF` status records were
+    /// removed by a major compaction built for the same activation boundary.
+    pub fn drain_at(
+        self,
+        expected_activation_version: u64,
+        drained_version: u64,
+    ) -> Result<Self, TxnStatusFormatError> {
+        let activation_version = self
+            .activation_version()
+            .ok_or(TxnStatusFormatError::DrainBeforeActivation)?;
+        if activation_version != expected_activation_version {
+            return Err(TxnStatusFormatError::DrainActivationMismatch {
+                current: activation_version,
+                proof: expected_activation_version,
+            });
+        }
+        if drained_version <= activation_version {
+            return Err(TxnStatusFormatError::InvalidDrainBoundary {
+                activation: activation_version,
+                drained: drained_version,
+            });
+        }
+        match self {
+            Self::Active { .. } => Ok(Self::Drained {
+                activation_version,
+                drained_version,
+            }),
+            Self::Drained {
+                drained_version: current,
+                ..
+            } if current == drained_version => Ok(self),
+            Self::Drained {
+                drained_version: current,
+                ..
+            } => Err(TxnStatusFormatError::DrainBoundaryChange {
+                current,
+                next: drained_version,
+            }),
+            Self::Legacy => unreachable!(),
+        }
     }
 
     pub fn write_format_at(self, snap_version: u64) -> TxnStatusWriteFormat {
@@ -106,38 +187,76 @@ impl TxnStatusFormatState {
             Self::Active { activation_version } if snap_version <= activation_version => {
                 TxnStatusWriteFormat::LegacyExtraCf
             }
-            Self::Active { .. } => TxnStatusWriteFormat::TxnStatusCf,
+            Self::Drained {
+                activation_version, ..
+            } if snap_version <= activation_version => TxnStatusWriteFormat::LegacyExtraCf,
+            Self::Active { .. } | Self::Drained { .. } => TxnStatusWriteFormat::TxnStatusCf,
         }
     }
 
-    /// Whether split must remain blocked because legacy `EXTRA_CF` records
-    /// may still exist outside the logical-key range they belong to.
+    /// Whether a newly proposed split must remain blocked because legacy
+    /// `EXTRA_CF` records may exist outside the logical-key range they belong
+    /// to.
     ///
     /// Activation only stops later writes from using `raw_key || timestamp`.
     /// It does not prove that older memtable or SST records have been migrated.
-    /// A future persisted drained state may release this gate after verifying
-    /// every storage level; the current format deliberately fails closed.
+    /// Legacy shards still write the prefix-unsafe format, while active shards
+    /// can retain records written before activation. Only a persisted drained
+    /// proof releases this runtime gate.
     pub fn requires_legacy_drain_before_split(self) -> bool {
-        matches!(self, Self::Active { .. })
+        !matches!(self, Self::Drained { .. })
+    }
+
+    /// Returns the format state that existed when a split was applied.
+    ///
+    /// Metadata preprocessing can persist activation or drain state ahead of
+    /// state-machine replay. A historical split must not copy that future
+    /// state into children that never applied the corresponding command.
+    /// Splits after activation but at or before drain remain unsafe because
+    /// prefix-unsafe legacy records can still cross their logical range.
+    pub fn state_for_split_at(self, split_version: u64) -> Option<Self> {
+        match self {
+            Self::Legacy => Some(Self::Legacy),
+            Self::Active { activation_version } => {
+                (split_version <= activation_version).then_some(Self::Legacy)
+            }
+            Self::Drained {
+                activation_version,
+                drained_version,
+            } => {
+                if split_version <= activation_version {
+                    Some(Self::Legacy)
+                } else if split_version <= drained_version {
+                    None
+                } else {
+                    Some(self)
+                }
+            }
+        }
     }
 
     /// Version-aware split gate for replay when metadata is ahead of apply.
-    /// A split at or before the activation entry is historical legacy-format
-    /// work and remains valid; only later splits require a drain proof.
     pub fn requires_legacy_drain_before_split_at(self, split_version: u64) -> bool {
-        matches!(
-            self,
-            Self::Active { activation_version } if split_version > activation_version
-        )
+        self.state_for_split_at(split_version).is_none()
     }
 
-    pub fn encode(self) -> Option<[u8; TXN_STATUS_FORMAT_PROPERTY_SIZE]> {
+    pub fn encode(self) -> Option<Vec<u8>> {
         match self {
             Self::Legacy => None,
             Self::Active { activation_version } => {
-                let mut value = [0; TXN_STATUS_FORMAT_PROPERTY_SIZE];
+                let mut value = vec![0; TXN_STATUS_FORMAT_ACTIVE_PROPERTY_SIZE];
                 value[0] = TXN_STATUS_FORMAT_V1;
                 BigEndian::write_u64(&mut value[1..], activation_version);
+                Some(value)
+            }
+            Self::Drained {
+                activation_version,
+                drained_version,
+            } => {
+                let mut value = vec![0; TXN_STATUS_FORMAT_DRAINED_PROPERTY_SIZE];
+                value[0] = TXN_STATUS_FORMAT_DRAINED_V1;
+                BigEndian::write_u64(&mut value[1..9], activation_version);
+                BigEndian::write_u64(&mut value[9..], drained_version);
                 Some(value)
             }
         }
@@ -146,16 +265,37 @@ impl TxnStatusFormatState {
     pub fn validate_transition(self, next: Self) -> Result<(), TxnStatusFormatError> {
         match (self, next) {
             (Self::Legacy, _) => Ok(()),
-            (Self::Active { .. }, Self::Active { .. }) if self == next => Ok(()),
-            (Self::Active { .. }, Self::Legacy) => Err(TxnStatusFormatError::Downgrade),
+            (Self::Active { .. } | Self::Drained { .. }, Self::Legacy) => {
+                Err(TxnStatusFormatError::Downgrade)
+            }
+            (current, next) if current.activation_version() != next.activation_version() => {
+                Err(TxnStatusFormatError::ActivationBoundaryChange {
+                    current: current.activation_version().unwrap(),
+                    next: next.activation_version().unwrap(),
+                })
+            }
+            (Self::Active { .. }, Self::Active { .. } | Self::Drained { .. }) => Ok(()),
+            (Self::Drained { .. }, Self::Active { .. }) => Ok(()),
             (
-                Self::Active {
-                    activation_version: current,
+                Self::Drained {
+                    drained_version: current,
+                    ..
                 },
-                Self::Active {
-                    activation_version: next,
+                Self::Drained {
+                    drained_version: next,
+                    ..
                 },
-            ) => Err(TxnStatusFormatError::ActivationBoundaryChange { current, next }),
+            ) if current == next => Ok(()),
+            (
+                Self::Drained {
+                    drained_version: current,
+                    ..
+                },
+                Self::Drained {
+                    drained_version: next,
+                    ..
+                },
+            ) => Err(TxnStatusFormatError::DrainBoundaryChange { current, next }),
         }
     }
 
@@ -169,12 +309,19 @@ impl TxnStatusFormatState {
         incoming: Self,
         lifecycle_version: u64,
     ) -> Result<Self, TxnStatusFormatError> {
-        match self {
-            active @ Self::Active { .. } => Ok(active),
-            Self::Legacy => match incoming {
-                Self::Legacy => Ok(Self::Legacy),
-                Self::Active { .. } => self.activate_at(lifecycle_version),
-            },
+        match (self, incoming) {
+            (Self::Legacy, Self::Legacy) => Ok(Self::Legacy),
+            (Self::Legacy, Self::Active { .. } | Self::Drained { .. }) => {
+                self.activate_at(lifecycle_version)
+            }
+            (active @ Self::Active { .. }, _) => Ok(active),
+            (drained @ Self::Drained { .. }, Self::Drained { .. }) => Ok(drained),
+            (
+                Self::Drained {
+                    activation_version, ..
+                },
+                Self::Legacy | Self::Active { .. },
+            ) => Ok(Self::Active { activation_version }),
         }
     }
 
@@ -184,16 +331,38 @@ impl TxnStatusFormatState {
     /// merge boundary before the resulting shard becomes writable.
     pub fn join(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Legacy, state) | (state, Self::Legacy) => state,
+            (Self::Legacy, Self::Legacy) => Self::Legacy,
+            (Self::Legacy, state) | (state, Self::Legacy) => Self::Active {
+                activation_version: state.activation_version().unwrap(),
+            },
             (
                 Self::Active {
                     activation_version: left,
                 },
+                state,
+            ) => Self::Active {
+                activation_version: left.min(state.activation_version().unwrap()),
+            },
+            (
+                state,
                 Self::Active {
                     activation_version: right,
                 },
             ) => Self::Active {
-                activation_version: left.min(right),
+                activation_version: state.activation_version().unwrap().min(right),
+            },
+            (
+                Self::Drained {
+                    activation_version: left_activation,
+                    drained_version: left_drained,
+                },
+                Self::Drained {
+                    activation_version: right_activation,
+                    drained_version: right_drained,
+                },
+            ) => Self::Drained {
+                activation_version: left_activation.min(right_activation),
+                drained_version: left_drained.max(right_drained),
             },
         }
     }
@@ -211,6 +380,18 @@ pub enum TxnStatusFormatError {
     Downgrade,
     #[error("transaction-status activation boundary cannot change from {current} to {next}")]
     ActivationBoundaryChange { current: u64, next: u64 },
+    #[error("transaction-status legacy drain cannot be recorded before activation")]
+    DrainBeforeActivation,
+    #[error(
+        "transaction-status drain proof activation {proof} does not match current activation {current}"
+    )]
+    DrainActivationMismatch { current: u64, proof: u64 },
+    #[error(
+        "transaction-status drain version {drained} must be greater than activation {activation}"
+    )]
+    InvalidDrainBoundary { activation: u64, drained: u64 },
+    #[error("transaction-status drain boundary cannot change from {current} to {next}")]
+    DrainBoundaryChange { current: u64, next: u64 },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
@@ -532,7 +713,9 @@ mod tests {
     #[test]
     fn test_txn_status_format_property_is_strict_and_monotonic() {
         let active = TxnStatusFormatState::Legacy.activate_at(42).unwrap();
+        let drained = active.drain_at(42, 100).unwrap();
         let encoded = active.encode().unwrap();
+        let drained_encoded = drained.encode().unwrap();
         assert_eq!(
             TxnStatusFormatState::from_property(None),
             Ok(TxnStatusFormatState::Legacy)
@@ -540,6 +723,10 @@ mod tests {
         assert_eq!(
             TxnStatusFormatState::from_property(Some(&encoded)),
             Ok(active)
+        );
+        assert_eq!(
+            TxnStatusFormatState::from_property(Some(&drained_encoded)),
+            Ok(drained)
         );
         assert_eq!(
             TxnStatusFormatState::from_property(Some(&[0])),
@@ -570,6 +757,21 @@ mod tests {
             active,
             "duplicate activation must preserve the original replay boundary"
         );
+        assert_eq!(drained.activate_at(200).unwrap(), drained);
+        assert_eq!(
+            active.drain_at(41, 100),
+            Err(TxnStatusFormatError::DrainActivationMismatch {
+                current: 42,
+                proof: 41,
+            })
+        );
+        assert_eq!(
+            active.drain_at(42, 42),
+            Err(TxnStatusFormatError::InvalidDrainBoundary {
+                activation: 42,
+                drained: 42,
+            })
+        );
         assert_eq!(
             TxnStatusFormatState::Legacy
                 .resolve_incoming_at(active, 100)
@@ -579,10 +781,32 @@ mod tests {
             }
         );
         assert_eq!(active.resolve_incoming_at(active, 100).unwrap(), active);
-        assert!(!TxnStatusFormatState::Legacy.requires_legacy_drain_before_split());
+        assert!(TxnStatusFormatState::Legacy.requires_legacy_drain_before_split());
         assert!(active.requires_legacy_drain_before_split());
+        assert_eq!(
+            active.state_for_split_at(42),
+            Some(TxnStatusFormatState::Legacy)
+        );
+        assert_eq!(active.state_for_split_at(43), None);
         assert!(!active.requires_legacy_drain_before_split_at(42));
         assert!(active.requires_legacy_drain_before_split_at(43));
+        assert!(!drained.requires_legacy_drain_before_split());
+        assert_eq!(
+            drained.state_for_split_at(42),
+            Some(TxnStatusFormatState::Legacy)
+        );
+        assert_eq!(drained.state_for_split_at(43), None);
+        assert_eq!(drained.state_for_split_at(100), None);
+        assert_eq!(drained.state_for_split_at(101), Some(drained));
+        assert!(!drained.requires_legacy_drain_before_split_at(42));
+        assert!(drained.requires_legacy_drain_before_split_at(43));
+        assert!(drained.requires_legacy_drain_before_split_at(100));
+        assert!(!drained.requires_legacy_drain_before_split_at(101));
+        assert_eq!(
+            drained.resolve_incoming_at(TxnStatusFormatState::Legacy, 200),
+            Ok(active)
+        );
+        assert_eq!(drained.resolve_incoming_at(drained, 200), Ok(drained));
     }
 
     #[test]

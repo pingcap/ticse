@@ -1,15 +1,22 @@
 # EXTRA_CF Encoding Compatibility And Replacement
 
-This repository supports **two EXTRA_CF key encodings** for transaction status records:
+This repository reads **two legacy EXTRA_CF key encodings** for transaction
+status records:
 
-- **Legacy**: `raw_key + BigEndian(start_ts.reverse_bits())`
-- **Current**: `raw_key + BigEndian(!start_ts)` (TiKV `encode_u64_desc` suffix)
+- **Original legacy**: `raw_key + BigEndian(start_ts.reverse_bits())`
+- **Descending-suffix legacy**: `raw_key + BigEndian(!start_ts)` (TiKV
+  `encode_u64_desc` suffix)
 
 Reads are **backward-compatible** (they try both encodings).
 
 Current write behavior:
-- `encode_extra_txn_status_key` uses the **current** descending-suffix encoding.
-- Read path remains backward-compatible with both legacy and current encodings.
+- A `Legacy` shard, including the activation Raft entry itself, writes the
+  descending-suffix legacy encoding to EXTRA_CF.
+- Entries after the replicated activation boundary write the prefix-safe
+  `txn_status` CF. Its physical key is the complete logical key and its LSM
+  version is the Raft `SnapVersion`; transaction timestamps are in the value.
+- Reads merge `txn_status` and both EXTRA_CF encodings. Conflicting histories
+  fail closed.
 
 ## Correctness Boundary
 
@@ -31,12 +38,12 @@ correct.
 Until the replacement below is active, CSE must not use an EXTRA_CF physical
 range miss to enable `skip_constraint_check`.
 
-## Required Replacement
+## Prefix-Safe Replacement
 
 Do not add another `raw_key || timestamp_transform` variant. A correct format
 must use a transaction-status domain whose physical grouping and shard bounds
-are based on the complete logical key. The preferred design is a dedicated CF
-with this storage contract:
+are based on the complete logical key. The implemented replacement is a
+dedicated CF with this storage contract:
 
 - The physical key is the complete logical raw key, with no timestamp suffix.
   This keeps table and Region bounds in the existing `InnerKey` domain for
@@ -53,7 +60,8 @@ with this storage contract:
   conflict decisions from the status timestamps in each value.
 - Generic `Value.version` TSO pruning and GC do not apply to this CF. Table
   pruning needs a separate status-TS property, and compaction GC must inspect
-  status timestamps in the value.
+  Rollback `start_ts` or Commit `commit_ts` in the value, matching the legacy
+  status record's MVCC timestamp.
 
 An alternative is to fold Lock/Rollback status back into WRITE_CF with an
 explicit record kind and TiKV-compatible overlapped-rollback handling.
@@ -62,22 +70,56 @@ A dedicated domain is required for a rolling migration. A new plain-key record
 inside the existing EXTRA_CF can collide with a legacy shorter key's
 `raw_key || timestamp`, so a value-format marker alone is insufficient.
 
-The rollout must be Raft-controlled and include:
+The Raft-controlled rollout provides:
 
 1. read-old/read-new support on every replica;
 2. a cluster feature gate before any new-format write;
-3. split, merge, flush, compaction, GC, backup/restore, and downgrade coverage;
-4. an online rewrite with durable progress and idempotent replay;
-5. removal of old reads only after the downgrade floor and residue count prove
-   that no legacy records remain.
+3. split, merge, flush, compaction, GC, backup/restore, and downgrade guards;
+4. a full major compaction that emits an idempotent, replicated drain proof;
+5. continued old-format reads after drain, preserving restore compatibility.
+
+## Prefix-safe format activation
+
+Activation is deliberately not automatic at process startup. First deploy a
+binary and remote compactor that support four-CF files to every Store. Then call
+the following authenticated status-server endpoint on every Store:
+
+```bash
+curl -X POST http://127.0.0.1:20180/txn-status/activate-v1 \
+  -H 'content-type: application/json' \
+  -d '{"all-stores-support-v1":true}'
+```
+
+Use `keyspace-id` to scope one keyspace. The operation is idempotent. A follower
+reports `not-leader`; invoke every Store and retry until every local replica
+reports `already-active`. This explicit confirmation is the reader-first
+barrier: setting it before every Store can read four-CF files is unsupported.
+
+Activation records a Raft/SnapVersion boundary per Region. Later writes use the
+prefix-safe CF, while historical replay at or before the boundary remains
+legacy. Split remains blocked until a full major compaction removes all legacy
+status records and persists the `Drained` proof. The state machine is:
+
+```text
+Legacy -> Active { activation_version }
+       -> Drained { activation_version, drained_version }
+```
+
+Before `Drained`, partial snapshots, native BR restore, unloaded-table loading,
+and historical split replay conservatively retain every L0 that may contain
+EXTRA_CF and every stable EXTRA_CF SST. Range maintenance rewrites those files
+and classifies status records by the logical key obtained after removing the
+fixed timestamp suffix. Physical file bounds become authoritative again only
+after the replicated drain proof.
 
 ## Upgrade History
 
 1. **Phase 1 (PR #4464)**: Deployed read-both + write-legacy across all clusters.
-2. **Phase 2 (current)**: Write default switched to `encode_extra_txn_status_key_desc`.
-   Dual-format read logic preserved for historical data compatibility.
-3. **Replacement required**: Move transaction status out of the raw-key-plus-
-   suffix domain before arbitrary API v2 prefix keys are considered supported.
+2. **Phase 2**: Write default switched to `encode_extra_txn_status_key_desc`.
+   Dual-format read logic was preserved for historical data compatibility.
+3. **Phase 3 (current)**: Reader-first activation moves later status writes to
+   the prefix-safe `txn_status` CF. A durable major-compaction proof drains the
+   unsafe EXTRA_CF history before split is re-enabled.
 
 ## Build
 
@@ -85,9 +127,10 @@ The rollout must be Raft-controlled and include:
 
 ## Notes
 
-- Switching write default to the new format changes **on-disk key encoding** for
-  future `EXTRA_CF` writes.
-- Keep the write switch guarded by a cluster-wide rollout check: only switch
-  after all TiKV servers run a version that can decode both encodings.
+- Activation changes the on-disk format for future transaction-status writes
+  from a three-CF L0 to a four-CF L0.
+- Keep activation behind the explicit reader-first rollout check. Older TiKV
+  binaries and remote compactors that cannot read four-CF L0 files are not
+  valid downgrade targets after activation.
 - Rewriting only the legacy timestamp suffix is not enough; both existing
   formats share the raw-key prefix-order defect.

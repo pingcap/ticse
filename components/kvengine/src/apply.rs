@@ -855,6 +855,13 @@ impl EngineCore {
         builder.set_cfs(new_cfs);
         shard.set_data(builder.build());
         self.remove_dfs_files(shard, del_file_is_subrange);
+        let drain_activation_version = comp.get_txn_status_drain_activation_version();
+        if drain_activation_version != 0 {
+            shard.drain_txn_status_at(
+                drain_activation_version,
+                SnapVersion::new(shard.get_base_version(), cs.sequence).into_inner(),
+            );
+        }
         shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
     }
 

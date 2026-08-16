@@ -75,9 +75,11 @@ impl Engine {
             ))
         })?;
         let split_version = old_shard.get_base_version() + sequence;
-        if old_txn_status_format.requires_legacy_drain_before_split_at(split_version) {
-            return Err(Error::Other(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG.into()));
-        }
+        let split_txn_status_format = old_txn_status_format
+            .state_for_split_at(split_version)
+            .ok_or_else(|| Error::Other(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG.into()))?;
+        let preserve_legacy_txn_status =
+            split_txn_status_format.requires_legacy_drain_before_split();
         self.prepare_update_shard_version(&old_shard, sequence, true);
 
         let mut new_shards = vec![];
@@ -150,7 +152,7 @@ impl Engine {
                 }
             }
             new_shard.set_property_opt(STORAGE_CLASS_KEY, sc_spec.as_deref());
-            new_shard.replace_txn_status_format_state(old_txn_status_format);
+            new_shard.replace_txn_status_format_state(split_txn_status_format);
             new_shards.push(Arc::new(new_shard));
         }
         let unconverted_l0s: HashSet<u64> = old_data
@@ -178,7 +180,9 @@ impl Engine {
             let mut new_l0s = vec![];
             let mut new_unconverted_l0s = vec![];
             for l0 in &old_data.l0_tbls {
-                if new_shard.range.data_bound().overlap_bound(l0.data_bound()) {
+                if new_shard.range.data_bound().overlap_bound(l0.data_bound())
+                    || (preserve_legacy_txn_status && l0.get_cf(EXTRA_CF).is_some())
+                {
                     new_l0s.push(l0.clone());
                     if unconverted_l0s.contains(&l0.id()) && !columnar_table_ids.is_empty() {
                         new_unconverted_l0s.push(l0.clone());
@@ -197,7 +201,9 @@ impl Engine {
                 for lh in &old_scf.levels {
                     let mut new_level_tbls = vec![];
                     for tbl in lh.tables.as_slice() {
-                        if new_shard.overlap_bound(tbl.data_bound()) {
+                        if new_shard.overlap_bound(tbl.data_bound())
+                            || (preserve_legacy_txn_status && cf == EXTRA_CF)
+                        {
                             new_level_tbls.push(tbl.clone());
                         }
                     }
@@ -1243,8 +1249,109 @@ mod tests {
                     .unwrap()
                     .txn_status_format_state()
                     .unwrap(),
-                TxnStatusFormatState::Active {
+                TxnStatusFormatState::Legacy
+            );
+        }
+    }
+
+    #[test]
+    fn test_split_replay_shares_prefix_unsafe_legacy_status_memtable() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        let parent = engine.get_shard(1).unwrap();
+        parent.activate_txn_status_at(20);
+
+        let logical_key: &[u8] = b"k_a";
+        let split_key: &[u8] = b"k_admin";
+        let physical_status_key = encode_extra_txn_status_key(logical_key, 1);
+        assert!(logical_key < split_key);
+        assert!(physical_status_key.as_ref() > split_key);
+
+        let mut batch = crate::table::memtable::WriteBatch::new();
+        batch.put(
+            InnerKey::from_inner_buf(&physical_status_key),
+            0,
+            &[],
+            1,
+            b"status",
+        );
+        parent
+            .get_writable_mem_table()
+            .get_cf(EXTRA_CF)
+            .put_batch(&mut batch, None, EXTRA_CF);
+
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(10);
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![split_key.to_vec()]));
+        for shard_id in [2, 1] {
+            let mut child = pb::Properties::new();
+            child.set_shard_id(shard_id);
+            split.mut_new_shards().push(child);
+        }
+        cs.set_split(split);
+
+        engine.split(cs, 1, &[]).unwrap();
+
+        for shard_id in [1, 2] {
+            let child = engine.get_shard(shard_id).unwrap();
+            assert_eq!(
+                child.txn_status_format_state().unwrap(),
+                TxnStatusFormatState::Legacy
+            );
+            assert!(
+                child
+                    .get_data()
+                    .mem_tbls
+                    .iter()
+                    .any(|mem| !mem.get_cf(EXTRA_CF).is_empty()),
+                "{} lost the prefix-unsafe legacy status memtable",
+                child.tag()
+            );
+        }
+    }
+
+    #[test]
+    fn test_split_replay_respects_txn_status_drain_boundary() {
+        fn split_change_set(sequence: u64) -> pb::ChangeSet {
+            let mut cs = pb::ChangeSet::new();
+            cs.set_shard_id(1);
+            cs.set_shard_ver(1);
+            cs.set_sequence(sequence);
+            let mut split = pb::Split::new();
+            split.set_keys(RepeatedField::from_vec(vec![b"k50000".to_vec()]));
+            let mut child = pb::Properties::new();
+            child.set_shard_id(2);
+            let mut old = pb::Properties::new();
+            old.set_shard_id(1);
+            split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
+            cs.set_split(split);
+            cs
+        }
+
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        shard.activate_txn_status_at(20);
+        shard.drain_txn_status_at(20, 30);
+
+        let err = engine.split(split_change_set(25), 1, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG)
+        );
+
+        engine.split(split_change_set(31), 1, &[]).unwrap();
+        for shard_id in [1, 2] {
+            assert_eq!(
+                engine
+                    .get_shard(shard_id)
+                    .unwrap()
+                    .txn_status_format_state()
+                    .unwrap(),
+                TxnStatusFormatState::Drained {
                     activation_version: 20,
+                    drained_version: 30,
                 }
             );
         }

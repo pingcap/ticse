@@ -1137,6 +1137,26 @@ impl Shard {
         self.replace_txn_status_format_state(next);
     }
 
+    pub fn drain_txn_status_at(&self, expected_activation_version: u64, drained_version: u64) {
+        let current = self.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                self.tag(),
+                err
+            )
+        });
+        let next = current
+            .drain_at(expected_activation_version, drained_version)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} rejects transaction-status drain proof: {}",
+                    self.tag(),
+                    err
+                )
+            });
+        self.replace_txn_status_format_state(next);
+    }
+
     /// Replaces format state after a shard lifecycle operation has resolved a
     /// safe activation boundary for the new shard incarnation.
     pub fn replace_txn_status_format_state(&self, state: TxnStatusFormatState) {
@@ -1303,9 +1323,22 @@ impl Shard {
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
+        let preserve_legacy_txn_status = self
+            .txn_status_format_state()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} has invalid transaction-status format: {}",
+                    self.tag(),
+                    err
+                )
+            })
+            .requires_legacy_drain_before_split();
         let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
-            if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
+            if old_mem_tbl.is_force_switch()
+                || old_mem_tbl.has_data_in_bound(self.data_bound())
+                || (preserve_legacy_txn_status && !old_mem_tbl.get_cf(EXTRA_CF).is_empty())
+            {
                 new_mem_tbls.push(old_mem_tbl.new_split());
             }
         }
@@ -1414,6 +1447,52 @@ impl Shard {
 
     fn ready_to_trim_over_bound(trim_over_bound: bool, shard_data: &ShardData) -> bool {
         trim_over_bound && !shard_data.has_mem_over_bound_data()
+    }
+
+    /// Returns the activation boundary when all legacy transaction-status
+    /// inputs are persisted and old enough for a proof-producing major
+    /// compaction. The compactor still verifies that no EXTRA_CF output
+    /// remains before it emits the replicated drain proof.
+    pub(crate) fn txn_status_drain_activation_version(
+        &self,
+        shard_data: &ShardData,
+        gc_safe_point: u64,
+    ) -> Option<u64> {
+        let TxnStatusFormatState::Active { activation_version } =
+            self.txn_status_format_state().unwrap_or_else(|err| {
+                panic!(
+                    "{} has invalid transaction-status format: {}",
+                    self.tag(),
+                    err
+                )
+            })
+        else {
+            return None;
+        };
+        if shard_data.persisted_version.into_inner() < activation_version
+            || shard_data.has_unconverted_l0s()
+            || shard_data
+                .unloaded_tbls
+                .values()
+                .any(FileMeta::may_contain_legacy_txn_status)
+            || shard_data
+                .mem_tbls
+                .iter()
+                .any(|mem| !mem.get_cf(EXTRA_CF).is_empty())
+        {
+            return None;
+        }
+        let l0_is_gc_safe = shard_data.l0_tbls.iter().all(|l0| {
+            l0.get_cf(EXTRA_CF)
+                .as_ref()
+                .is_none_or(|table| table.max_ts < gc_safe_point)
+        });
+        let stable_is_gc_safe = shard_data.cfs[EXTRA_CF]
+            .levels
+            .iter()
+            .flat_map(|level| level.tables.iter())
+            .all(|table| table.max_ts < gc_safe_point);
+        (l0_is_gc_safe && stable_is_gc_safe).then_some(activation_version)
     }
 
     fn ready_to_manual_major_compaction(comp: MajorCompactionType, shard_data: &ShardData) -> bool {
@@ -2310,6 +2389,22 @@ impl Shard {
         {
             return false;
         }
+        let data = self.get_data();
+        if let Some(activation_version) =
+            self.txn_status_drain_activation_version(&data, gc_safe_point)
+        {
+            info!(
+                "{} trigger major compaction to drain legacy transaction statuses",
+                self.tag();
+                "activation_version" => activation_version,
+                "gc_safe_point" => gc_safe_point,
+            );
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major {
+                score: f64::MAX,
+                is_manual: false,
+            });
+            return true;
+        }
         if gc_lock_extra && self.check_need_gc_extra_file(gc_safe_point) {
             return true;
         }
@@ -2321,7 +2416,7 @@ impl Shard {
             return false;
         }
 
-        if self.get_data().has_unconverted_l0s() {
+        if data.has_unconverted_l0s() {
             return false;
         }
 
@@ -5258,6 +5353,78 @@ mod tests {
         assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_txn_status_drain_waits_for_activation_to_be_persisted() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        shard.activate_txn_status_at(5);
+        assert_eq!(
+            shard.txn_status_drain_activation_version(&shard.get_data(), 100),
+            None
+        );
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_persisted_version(SnapVersion::from(5));
+        shard.set_data(builder.build());
+        assert_eq!(
+            shard.txn_status_drain_activation_version(&shard.get_data(), 100),
+            Some(5)
+        );
+
+        let mut extra_table = kvenginepb::TableCreate::new();
+        extra_table.set_id(10);
+        extra_table.set_cf(EXTRA_CF as i32);
+        extra_table.set_level(1);
+        let mut unloaded = HashMap::new();
+        unloaded.insert(10, FileMeta::from_table(&extra_table));
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_unloaded_tbls(unloaded);
+        shard.set_data(builder.build());
+        assert_eq!(
+            shard.txn_status_drain_activation_version(&shard.get_data(), 100),
+            None,
+            "an unloaded EXTRA_CF table can still contain legacy statuses"
+        );
+
+        let mut status_table = kvenginepb::TableCreate::new();
+        status_table.set_id(11);
+        status_table.set_cf(TXN_STATUS_CF as i32);
+        status_table.set_level(1);
+        let mut unloaded = HashMap::new();
+        unloaded.insert(11, FileMeta::from_table(&status_table));
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_unloaded_tbls(unloaded);
+        shard.set_data(builder.build());
+        assert_eq!(
+            shard.txn_status_drain_activation_version(&shard.get_data(), 100),
+            Some(5),
+            "an unloaded prefix-safe status table does not weaken the legacy drain proof"
+        );
+
+        let mut l0 = kvenginepb::L0Create::new();
+        l0.set_id(12);
+        let mut unloaded = HashMap::new();
+        unloaded.insert(12, FileMeta::from_l0_table(&l0));
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_unloaded_tbls(unloaded);
+        shard.set_data(builder.build());
+        assert_eq!(
+            shard.txn_status_drain_activation_version(&shard.get_data(), 100),
+            None,
+            "an unloaded multi-CF L0 can still contain legacy statuses"
+        );
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_unloaded_tbls(HashMap::new());
+        shard.set_data(builder.build());
+
+        shard.drain_txn_status_at(5, 6);
+        assert_eq!(
+            shard.txn_status_drain_activation_version(&shard.get_data(), 100),
+            None
+        );
     }
 
     #[test]

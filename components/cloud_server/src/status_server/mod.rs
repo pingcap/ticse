@@ -3,6 +3,7 @@
 
 mod encryption_meta;
 mod encryption_meta_sync;
+mod txn_status_rollout;
 use std::{
     borrow::Cow,
     convert::{Infallible, TryInto},
@@ -3701,6 +3702,9 @@ impl StatusServer {
                             },
                             (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
                                 Self::sync_latest_encryption_meta(req, ctx).await
+                            },
+                            (Method::POST, "/txn-status/activate-v1") => {
+                                Self::activate_txn_status_v1(req, ctx).await
                             },
                             _ => {
                                 is_unknown_path = true;
