@@ -2434,6 +2434,20 @@ impl<'a> PeerMsgHandler<'a> {
         split_source: &'static str,
         reason: SplitReason,
     ) {
+        if let Some((key, err)) = split_keys.iter().find_map(|key| {
+            _util::check_key_in_region_exclusive(key, self.fsm.peer.region())
+                .err()
+                .map(|err| (key, err))
+        }) {
+            warn!(
+                "skip invalid split key before asking PD for IDs";
+                "tag" => self.peer.tag(),
+                "source" => split_source,
+                "split_key" => log_wrappers::Value::key(key),
+                "err" => ?err,
+            );
+            return;
+        }
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
                 record_txn_file_split_denied(
