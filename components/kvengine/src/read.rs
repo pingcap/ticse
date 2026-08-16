@@ -437,6 +437,7 @@ pub struct SnapAccessCore {
     encryption_meta_bytes: Option<Bytes>,
     storage_class_spec: StorageClassSpec,
     fts_delta_cache: FtsDeltaCache,
+    txn_status_cf_is_empty: bool,
     is_sync: bool,
     read_columnar: bool,
 }
@@ -448,6 +449,19 @@ impl SnapAccessCore {
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
         let is_sync = data.is_sync();
+        let txn_status_cf_is_empty = data
+            .mem_tbls
+            .iter()
+            .all(|mem_tbl| mem_tbl.get_cf(TXN_STATUS_CF).is_empty())
+            && data
+                .l0_tbls
+                .iter()
+                .all(|l0| l0.get_cf(TXN_STATUS_CF).is_none())
+            && data
+                .get_cf(TXN_STATUS_CF)
+                .levels
+                .iter()
+                .all(|level| level.tables.is_empty());
         let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
@@ -471,6 +485,7 @@ impl SnapAccessCore {
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
+            txn_status_cf_is_empty,
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -1090,6 +1105,12 @@ impl SnapAccessCore {
 
     pub fn get_mem_table_snap_version(&self) -> SnapVersion {
         SnapVersion::new(self.base_version, self.write_sequence)
+    }
+
+    /// Returns whether the reserved transaction-status CF has no visible data
+    /// source in this snapshot.
+    pub fn txn_status_cf_is_empty(&self) -> bool {
+        self.txn_status_cf_is_empty
     }
 
     pub fn get_start_key(&self) -> &[u8] {

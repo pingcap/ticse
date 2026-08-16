@@ -761,6 +761,7 @@ async fn test_txn_status_history_reads_all_versions_for_exact_prefix_key() {
     shard.update_write_sequence_on_recover(1);
 
     let snap = SnapAccess::new(&shard);
+    assert!(!snap.txn_status_cf_is_empty());
     let prefix_statuses = snap
         .get_txn_statuses(&outer_prefix_key, false)
         .await

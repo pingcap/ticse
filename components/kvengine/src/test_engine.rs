@@ -30,7 +30,7 @@ use crate::{
     prepare::PrepareOpts,
     shard::{ShardCfBuilder, ShardDataBuilder},
     table::{
-        BIT_DELETE, ChecksumType,
+        BIT_DELETE, ChecksumType, InnerKey,
         file::InMemFile,
         sstable::{BlockCache, SsTable},
     },
@@ -218,6 +218,60 @@ pub fn install_lock_cf_test_table(
     cf_builder.add_table(table, 1);
     let mut cfs = shard.get_data().cfs.clone();
     cfs[LOCK_CF] = cf_builder.build();
+    let mut data_builder = ShardDataBuilder::new(shard.get_data());
+    data_builder.set_cfs(cfs);
+    shard.set_data(data_builder.build());
+}
+
+/// Replaces shard 1's TXN_STATUS_CF with one deterministic SST table.
+///
+/// Keys use the outer API representation. The helper converts them to the
+/// keyspace-normalized physical-key domain before building the table.
+pub fn install_txn_status_cf_test_table(
+    engine: &TestEngine,
+    table_id: u64,
+    entries: &[(Vec<u8>, u64, Vec<TxnStatusEvent>)],
+) {
+    let shard = engine.get_shard(1).unwrap();
+    let mut entries: Vec<_> = entries
+        .iter()
+        .map(|(key, version, events)| {
+            (
+                Bytes::copy_from_slice(InnerKey::from_outer_key(key).as_ref()),
+                *version,
+                TxnStatusValue::new(events.clone()).unwrap().encode(),
+            )
+        })
+        .collect();
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
+
+    let mut table_builder = table::sstable::builder::Builder::new(
+        table_id,
+        engine.opts.table_builder_options.block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    for (key, version, encoded) in entries {
+        let value = table::Value::new_with_meta_version(0, version, 0, &encoded);
+        table_builder
+            .add(InnerKey::from_inner_buf(&key), &value, None)
+            .unwrap();
+    }
+    let mut data_buf = Vec::new();
+    table_builder.finish(0, &mut data_buf).unwrap();
+    let table = SsTable::new(
+        Arc::new(InMemFile::new(table_id, Bytes::from(data_buf))),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap();
+
+    let mut cf_builder = ShardCfBuilder::new(TXN_STATUS_CF);
+    cf_builder.add_table(table, 1);
+    let mut cfs = shard.get_data().cfs.clone();
+    cfs[TXN_STATUS_CF] = cf_builder.build();
     let mut data_builder = ShardDataBuilder::new(shard.get_data());
     data_builder.set_cfs(cfs);
     shard.set_data(data_builder.build());

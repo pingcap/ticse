@@ -1631,7 +1631,7 @@ impl TxnFilePessimisticActionChecker {
     ) -> MvccResult<()> {
         if let Some((ts, write)) = self
             .reader
-            .get_extra_with_raw_key(&self.current_raw_key, self.start_ts)
+            .get_extra_with_raw_key(&self.current_raw_key, self.start_ts)?
         {
             return self.write_conflict_error(
                 self.current_raw_key.clone(),
