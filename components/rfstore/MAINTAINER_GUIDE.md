@@ -834,6 +834,10 @@ Split flow (high level).
   fail closed in `Legacy`, which still writes prefix-unsafe status records, and
   in `Active`, where pre-activation records can remain. Only a proof-producing
   all-SST major compaction moves the shard to `Drained` and releases the gate.
+  That drain compaction is also an apply barrier for split: preprocess can
+  persist `Drained` metadata before asynchronous ChangeSet preparation updates
+  the live kvengine shard, so the applier must wait for the drain ChangeSet
+  before executing a later split. Ordinary compactions do not block split.
   Preprocess remains version-aware so restart can replay a historical split at
   or before activation, rejects replay between activation and drain, and
   permits splits after the drain boundary.
