@@ -20,10 +20,11 @@ use hyper::{
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
+    TXN_STATUS_FORMAT_CAPABILITY_V1,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
-    local_compact,
+    is_compatible_compactor_version, local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
         ChecksumType,
@@ -189,6 +190,14 @@ where
                     let path = req.uri().path().to_owned();
                     match path.as_ref() {
                         "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
+                        "/txn-status/capability-v1" => http_response!(
+                            hyper::StatusCode::OK,
+                            serde_json::json!({
+                                "format-version": TXN_STATUS_FORMAT_CAPABILITY_V1,
+                                "compactor-version": CURRENT_COMPACTOR_VERSION,
+                            })
+                            .to_string()
+                        ),
                         "/compact" => handle_compaction(ctx, req).await,
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
@@ -328,9 +337,9 @@ async fn execute_remote_compaction(
     let checksum_type = ctx.checksum_type;
     let master_key = ctx.master_key.clone();
 
-    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
+    if !is_compatible_compactor_version(comp_req.compactor_version) {
         warn!(
-            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
+            "received incompatible compactor-version({}); worker version is {}. Request: {:?}",
             comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
         );
         let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
@@ -957,6 +966,20 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
+
+    #[test]
+    fn test_remote_compactor_accepts_rolling_upgrade_protocol() {
+        assert!(is_compatible_compactor_version(CURRENT_COMPACTOR_VERSION));
+        assert!(is_compatible_compactor_version(
+            CURRENT_COMPACTOR_VERSION - 1
+        ));
+        assert!(!is_compatible_compactor_version(
+            CURRENT_COMPACTOR_VERSION - 2
+        ));
+        assert!(!is_compatible_compactor_version(
+            CURRENT_COMPACTOR_VERSION + 1
+        ));
+    }
 
     fn topn_request(limit: u64, partitioned: bool) -> Request {
         let mut topn = TopN::default();

@@ -4083,6 +4083,8 @@ mod tests {
         let keyspace_id = 1;
         let table_id = 70;
         let mut parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 20);
+        parent.activate_txn_status_at(100);
+        parent.drain_txn_status_at(100, 200);
         parent.schema.clear(0);
         assert!(
             !parent.schema.is_valid(),

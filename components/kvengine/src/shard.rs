@@ -1159,13 +1159,20 @@ impl Shard {
 
     /// Replaces format state after a shard lifecycle operation has resolved a
     /// safe activation boundary for the new shard incarnation.
-    pub fn replace_txn_status_format_state(&self, state: TxnStatusFormatState) {
+    pub(crate) fn replace_txn_status_format_state(&self, state: TxnStatusFormatState) {
         match state.encode() {
             Some(value) => self.properties.set(TXN_STATUS_FORMAT_KEY, &value),
             None => {
                 self.properties.remove(TXN_STATUS_FORMAT_KEY);
             }
         }
+    }
+
+    /// Overrides the in-memory format state for compatibility-path tests.
+    /// Production lifecycle code must use validated state transitions.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn force_txn_status_format_state_for_test(&self, state: TxnStatusFormatState) {
+        self.replace_txn_status_format_state(state);
     }
 
     pub fn set_property(&self, key: &str, val: &[u8]) {

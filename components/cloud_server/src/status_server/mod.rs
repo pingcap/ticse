@@ -3706,6 +3706,9 @@ impl StatusServer {
                             (Method::POST, "/txn-status/activate-v1") => {
                                 Self::activate_txn_status_v1(req, ctx).await
                             },
+                            (Method::GET, "/txn-status/capability-v1") => {
+                                Ok(Self::txn_status_capability_v1())
+                            },
                             _ => {
                                 is_unknown_path = true;
                                 Ok(make_response(StatusCode::NOT_FOUND, "path not found"))

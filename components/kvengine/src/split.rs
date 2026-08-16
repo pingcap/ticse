@@ -1081,12 +1081,21 @@ fn collect_pending_fts_l0_columnar_ids(
 mod tests {
     use std::{iter::Iterator, sync::Arc};
 
+    use cloud_encryption::EncryptionState;
     use protobuf::{Message, RepeatedField};
 
     use super::*;
-    use crate::table::{
-        DataBound, InnerKey,
-        fts::test_util::{new_ded, new_packed},
+    use crate::{
+        flush::{FlushTask, InitialFlush},
+        meta::ShardMeta,
+        shard::{ShardCfBuilder, ShardDataBuilder},
+        table::{
+            ChecksumType, DataBound, InnerKey, Value,
+            file::InMemFile,
+            fts::test_util::{new_ded, new_packed},
+            memtable::CfTable,
+            sstable::{BlockCache, L0Table, SsTable, builder::Builder},
+        },
     };
 
     #[test]
@@ -1310,6 +1319,133 @@ mod tests {
                 child.tag()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_historical_split_initial_flush_persists_prefix_unsafe_status_files() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        let parent = engine.get_shard(1).unwrap();
+        parent.activate_txn_status_at(20);
+
+        let middle_start: &[u8] = b"_sys_user_";
+        let logical_key: &[u8] = b"_sys_user_a";
+        let middle_end: &[u8] = b"_sys_user_admin";
+        let physical_status_key = encode_extra_txn_status_key(logical_key, 1);
+        let lower_physical_key: &[u8] = b"0";
+        assert!(lower_physical_key < middle_start);
+        assert!(middle_start < logical_key && logical_key < middle_end);
+        assert!(physical_status_key.as_ref() > middle_end);
+
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(SnapVersion::from(5));
+        let mut batch = crate::table::memtable::WriteBatch::new();
+        for key in [lower_physical_key, physical_status_key.as_ref()] {
+            batch.put(InnerKey::from_inner_buf(key), 0, &[], 1, b"status");
+        }
+        mem_table
+            .get_cf(EXTRA_CF)
+            .put_batch(&mut batch, None, EXTRA_CF);
+        let l0_task = FlushTask::new_normal(&parent, mem_table.clone());
+        let mut l0_outputs = engine.build_l0_tables(&mem_table, &l0_task).await.unwrap();
+        assert_eq!(l0_outputs.len(), 1);
+        let (l0_create, l0_data) = l0_outputs.pop().unwrap();
+        let l0_id = l0_create.id;
+        let l0 = L0Table::new(
+            Arc::new(InMemFile::new(l0_id, l0_data)),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap();
+
+        let stable_id = 10_000;
+        let mut stable_builder = Builder::new(
+            stable_id,
+            engine.opts.table_builder_options.block_size,
+            engine.opts.table_builder_options.compression_tps[0],
+            engine.opts.table_builder_options.compression_lvl,
+            ChecksumType::Crc32,
+            None,
+        );
+        for key in [lower_physical_key, physical_status_key.as_ref()] {
+            let value = Value::new_with_meta_version(0, 1, 0, b"status");
+            stable_builder
+                .add(InnerKey::from_inner_buf(key), &value, None)
+                .unwrap();
+        }
+        let mut stable_data = Vec::new();
+        stable_builder.finish(0, &mut stable_data).unwrap();
+        let stable = SsTable::new(
+            Arc::new(InMemFile::new(stable_id, stable_data.into())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+
+        let mut cfs = parent.get_data().cfs.clone();
+        let mut extra_cf = ShardCfBuilder::new(EXTRA_CF);
+        extra_cf.add_table(stable, 1);
+        cfs[EXTRA_CF] = extra_cf.build();
+        let mut parent_data = ShardDataBuilder::new(parent.get_data());
+        parent_data.set_l0_tbls(vec![l0]);
+        parent_data.set_cfs(cfs);
+        parent.set_data(parent_data.build());
+
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(10);
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![
+            middle_start.to_vec(),
+            middle_end.to_vec(),
+        ]));
+        for shard_id in [2, 3, 1] {
+            let mut child = pb::Properties::new();
+            child.set_shard_id(shard_id);
+            split.mut_new_shards().push(child);
+        }
+        cs.set_split(split);
+        engine.split(cs, 1, &[]).unwrap();
+
+        let child = engine.get_shard(3).unwrap();
+        assert_eq!(
+            child.txn_status_format_state().unwrap(),
+            TxnStatusFormatState::Legacy
+        );
+        let child_data = child.get_data();
+        let initial = InitialFlush {
+            mem_tbls: Vec::new(),
+            base_version: child.get_base_version(),
+            data_sequence: child.get_meta_sequence(),
+            columnar_table_ids: child_data.columnar_table_ids.clone(),
+            max_ts: child.get_sst_max_ts(),
+            properties: None,
+            txn_status_format: child.txn_status_format_state().unwrap(),
+            shard_data: child_data,
+        };
+        let initial_cs = engine
+            .flush_initial(FlushTask::new_initial(&child, initial))
+            .await
+            .unwrap();
+        let initial_flush = initial_cs.get_initial_flush();
+        assert!(
+            initial_flush
+                .get_l0_creates()
+                .iter()
+                .any(|create| create.id == l0_id)
+        );
+        assert!(
+            initial_flush
+                .get_table_creates()
+                .iter()
+                .any(|create| create.id == stable_id && create.cf as usize == EXTRA_CF)
+        );
+
+        let reloaded = ShardMeta::new(engine.get_engine_id(), &initial_cs);
+        assert!(reloaded.all_files().contains_key(&l0_id));
+        assert!(reloaded.all_files().contains_key(&stable_id));
     }
 
     #[test]

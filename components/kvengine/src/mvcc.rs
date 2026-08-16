@@ -12,6 +12,9 @@ pub const EXTRA_CF: usize = 2;
 pub const TXN_STATUS_CF: usize = 3;
 
 pub const TXN_STATUS_FORMAT_KEY: &str = "_txn_status_format";
+/// Reader capability advertised by Stores and remote compactors before v1
+/// transaction-status writes may be activated.
+pub const TXN_STATUS_FORMAT_CAPABILITY_V1: u32 = 1;
 /// Replicated command value requesting activation of transaction-status format
 /// v1.
 pub const TXN_STATUS_ACTIVATION_V1: &[u8] = &[TXN_STATUS_FORMAT_V1];

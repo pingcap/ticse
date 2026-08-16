@@ -543,6 +543,16 @@ impl CompactionClient {
 /// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
 /// new feature to remote compactor.
 pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
+/// Oldest request version the current worker can execute without changing its
+/// semantics. Version 3 requests contain only the original three CFs; all v4
+/// request additions are optional or derived by the v4 worker.
+pub const MIN_COMPATIBLE_COMPACTOR_VERSION: u32 = 3;
+
+/// Returns whether this binary can execute a request protocol version without
+/// changing the request's compaction semantics.
+pub fn is_compatible_compactor_version(version: u32) -> bool {
+    (MIN_COMPATIBLE_COMPACTOR_VERSION..=CURRENT_COMPACTOR_VERSION).contains(&version)
+}
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
@@ -592,8 +602,8 @@ pub struct CompactionRequest {
     pub file_ids: Vec<u64>,
 
     pub compaction_tp: CompactionType,
-    /// Required version of remote compactor.
-    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
+    /// Request protocol version. A worker accepts only its explicit compatible
+    /// version window.
     pub compactor_version: u32,
 
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
@@ -4864,7 +4874,7 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if req.compactor_version != CURRENT_COMPACTOR_VERSION {
+    if !is_compatible_compactor_version(req.compactor_version) {
         return Err(CompactionNotRetryable(format!(
             "invalid compactor_version {}",
             req.compactor_version

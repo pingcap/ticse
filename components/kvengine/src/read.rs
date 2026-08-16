@@ -1134,6 +1134,12 @@ impl SnapAccessCore {
         self.txn_status_cf_is_empty
     }
 
+    /// Returns the replicated transaction-status format state captured by
+    /// this snapshot.
+    pub fn txn_status_format_state(&self) -> TxnStatusFormatState {
+        self.txn_status_format
+    }
+
     pub fn get_start_key(&self) -> &[u8] {
         self.data.outer_start.chunk()
     }

@@ -87,13 +87,23 @@ the following authenticated status-server endpoint on every Store:
 ```bash
 curl -X POST http://127.0.0.1:20180/txn-status/activate-v1 \
   -H 'content-type: application/json' \
-  -d '{"all-stores-support-v1":true}'
+  -d '{"all-readers-support-v1":true}'
 ```
 
 Use `keyspace-id` to scope one keyspace. The operation is idempotent. A follower
 reports `not-leader`; invoke every Store and retry until every local replica
-reports `already-active`. This explicit confirmation is the reader-first
-barrier: setting it before every Store can read four-CF files is unsupported.
+reports `already-active`. Before proposing activation, the endpoint enumerates
+every non-TiFlash Store from PD and every remote compactor registered on the
+Store, then requires an exact v1 transaction-status capability and compactor
+protocol match from each reader. An old or unreachable enumerated reader fails
+activation with HTTP 412. The request flag is still an explicit operator
+confirmation that the deployment is complete; it does not replace these online
+checks.
+
+A v4 remote compactor accepts v3 requests during the worker-first rolling
+upgrade because those requests can reference only the original three CFs. Its
+capability endpoint still reports v4, and activation requires that exact report
+before any Store may create four-CF data.
 
 Activation records a Raft/SnapVersion boundary per Region. Later writes use the
 prefix-safe CF, while historical replay at or before the boundary remains

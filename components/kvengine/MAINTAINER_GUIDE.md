@@ -637,6 +637,9 @@ Why:
   when selected inputs contain it. Unknown CF indexes still fail closed.
 - Activation must also advance remote-compactor compatibility and reject
   workers that do not preserve the fourth CF before any four-CF file is live.
+  A current worker may execute an explicitly supported previous request version
+  during worker-first rollout, but its capability endpoint reports only the
+  current protocol and activation requires that exact capability.
 - Each CF has a configured number of levels (CF_LEVELS).
 - L0 files overlap by range; L1+ files are non-overlapping per level.
 

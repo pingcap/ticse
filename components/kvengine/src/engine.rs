@@ -957,6 +957,13 @@ impl EngineCore {
             }
         }
         let columnar_table_ids = data.columnar_table_ids.clone();
+        let txn_status_format = shard.txn_status_format_state().map_err(|err| {
+            Error::Other(box_err!(
+                "{} cannot validate transaction-status initial flush: {}",
+                shard.tag(),
+                err
+            ))
+        })?;
         self.send_flush_msg(FlushMsg::Tasks(vec![FlushTask::new_initial(
             shard,
             InitialFlush {
@@ -967,6 +974,7 @@ impl EngineCore {
                 columnar_table_ids,
                 max_ts,
                 properties,
+                txn_status_format,
             },
         )]));
         Ok(())

@@ -132,6 +132,7 @@ pub(crate) struct InitialFlush {
     pub(crate) columnar_table_ids: Vec<i64>,
     pub(crate) max_ts: u64,
     pub(crate) properties: Option<kvenginepb::Properties>,
+    pub(crate) txn_status_format: TxnStatusFormatState,
 }
 
 impl InitialFlush {
@@ -264,8 +265,12 @@ impl Engine {
             initial_flush.set_properties(filtered_props);
         }
         let mut l0_ids = HashSet::new();
+        let preserve_legacy_txn_status =
+            flush.txn_status_format.requires_legacy_drain_before_split();
         for l0 in &flush.shard_data.l0_tbls {
-            if task.table_double_overbound(l0.smallest(), l0.biggest())
+            let must_preserve = preserve_legacy_txn_status && l0.get_cf(EXTRA_CF).is_some();
+            if !must_preserve
+                && task.table_double_overbound(l0.smallest(), l0.biggest())
                 && !l0.has_data_in_bound(task.range.data_bound())
             {
                 // only double overbound tables may not have any data in the shard range.
@@ -278,7 +283,9 @@ impl Engine {
             let scf = flush.shard_data.get_cf(cf);
             for lvl in &scf.levels {
                 for tbl in lvl.tables.iter() {
-                    if task.table_double_overbound(tbl.smallest(), tbl.biggest())
+                    let must_preserve = preserve_legacy_txn_status && cf == EXTRA_CF;
+                    if !must_preserve
+                        && task.table_double_overbound(tbl.smallest(), tbl.biggest())
                         && !tbl.has_overlap_async(task.range.data_bound()).await
                     {
                         // only double overbound tables may not have any data in the shard range.

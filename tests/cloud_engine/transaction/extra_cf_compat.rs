@@ -279,12 +279,13 @@ fn test_extra_cf_point_lookup_rejects_timestamp_encoding_collision() {
 
     let snapshot = engine.get_snap_access(shard_id).unwrap();
     let mut reader = CloudReader::new(snapshot, false);
-    let record = reader
+    let err = reader
         .get_txn_commit_record(&Key::from_raw(raw_key), TimeStamp::new(requested_start_ts))
-        .expect("point lookup succeeds");
+        .expect_err("a physical suffix collision must fail closed");
 
     assert!(
-        !record.exist(),
-        "a physical suffix collision must not become another transaction's status"
+        err.to_string().contains("does not match value start_ts"),
+        "unexpected collision error: {}",
+        err
     );
 }
