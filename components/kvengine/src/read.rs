@@ -567,6 +567,31 @@ impl SnapAccessCore {
         }
     }
 
+    /// Reads every visible transaction-status event for exactly one logical
+    /// key across all Raft `SnapVersion`-backed LSM versions.
+    #[maybe_async::both]
+    pub async fn get_txn_statuses(
+        &self,
+        key: &[u8],
+        fill_cache: bool,
+    ) -> std::result::Result<Vec<TxnStatusEvent>, TxnStatusCodecError> {
+        let target_key = OwnedInnerKey::from(InnerKey::from_outer_key(key));
+        let mut iter = self
+            .new_iterator_skip_blob(TXN_STATUS_CF, false, true, None, fill_cache)
+            .await;
+        iter.seek(key).await;
+
+        let mut events = Vec::new();
+        while iter.valid() && InnerKey::from_outer_key(iter.key()) == target_key.as_ref() {
+            events.extend(TxnStatusValue::decode(iter.val())?.into_events());
+            iter.next().await;
+        }
+        if events.is_empty() {
+            return Ok(events);
+        }
+        Ok(TxnStatusValue::new(events)?.into_events())
+    }
+
     pub fn new_memtable_iterator(
         &self,
         cf: usize,

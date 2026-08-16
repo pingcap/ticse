@@ -21,6 +21,7 @@ use std::{
     vec,
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
@@ -695,6 +696,89 @@ async fn test_txn_status_skip_blob_iterator_respects_snapshot_version() {
     assert!(iter.valid());
     assert_eq!(iter.version(), 100);
     assert_eq!(iter.val(), b"visible");
+}
+
+#[maybe_async::test]
+async fn test_txn_status_history_reads_all_versions_for_exact_prefix_key() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let shard = engine.get_shard(1).unwrap();
+    let prefix_key = b"_sys_user_a";
+    let longer_key = b"_sys_user_admin";
+    let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+    let mut outer_prefix_key = keyspace_prefix.clone();
+    outer_prefix_key.extend_from_slice(prefix_key);
+    let mut outer_longer_key = keyspace_prefix.clone();
+    outer_longer_key.extend_from_slice(longer_key);
+    let mut outer_missing_key = keyspace_prefix;
+    outer_missing_key.extend_from_slice(b"_sys_user_missing");
+
+    let prefix_new = TxnStatusValue::new(vec![TxnStatusEvent::commit(30, 40)])
+        .unwrap()
+        .encode();
+    let prefix_old = TxnStatusValue::new(vec![TxnStatusEvent::rollback(20)])
+        .unwrap()
+        .encode();
+    let longer = TxnStatusValue::new(vec![TxnStatusEvent::commit(50, 60)])
+        .unwrap()
+        .encode();
+
+    let mut sst_builder = table::sstable::builder::Builder::new(
+        101,
+        engine.opts.table_builder_options.block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    for (key, version, value) in [
+        (prefix_key.as_slice(), 300, prefix_new.as_ref()),
+        (prefix_key.as_slice(), 200, prefix_old.as_ref()),
+        (longer_key.as_slice(), 250, longer.as_ref()),
+    ] {
+        let value = table::Value::new_with_meta_version(0, version, 0, value);
+        sst_builder
+            .add(InnerKey::from_inner_buf(key), &value, None)
+            .unwrap();
+    }
+    let mut data = Vec::new();
+    sst_builder.finish(0, &mut data).unwrap();
+    let table = SsTable::new(
+        Arc::new(InMemFile::new(101, Bytes::from(data)).await),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+
+    let mut status_cf = ShardCfBuilder::new(TXN_STATUS_CF);
+    status_cf.add_table(table, 1);
+    let mut cfs = shard.get_data().cfs.clone();
+    cfs[TXN_STATUS_CF] = status_cf.build();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs(cfs);
+    shard.set_data(builder.build());
+    shard.set_base_version(399);
+    shard.update_write_sequence_on_recover(1);
+
+    let snap = SnapAccess::new(&shard);
+    let prefix_statuses = snap
+        .get_txn_statuses(&outer_prefix_key, false)
+        .await
+        .unwrap();
+    let longer_statuses = snap
+        .get_txn_statuses(&outer_longer_key, false)
+        .await
+        .unwrap();
+    let missing_statuses = snap
+        .get_txn_statuses(&outer_missing_key, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        prefix_statuses,
+        vec![TxnStatusEvent::commit(30, 40), TxnStatusEvent::rollback(20),]
+    );
+    assert_eq!(longer_statuses, vec![TxnStatusEvent::commit(50, 60)]);
+    assert!(missing_statuses.is_empty());
 }
 
 // Basic sanity for SnapAccess::new_delta_iterator over WRITE_CF.

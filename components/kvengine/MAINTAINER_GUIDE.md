@@ -204,16 +204,28 @@ Why:
 - Readers remain backward-compatible with the legacy `reverse_bits` format
   for historical data written before the encoding switch.
 - The reserved transaction-status domain must not reuse
-  `raw_key + timestamp`. Its physical key is the complete logical raw key so
-  existing shard bounds remain valid for arbitrary API v2 keys, including keys
-  that are prefixes of other keys. Status history uses replicated SnapVersion
-  for LSM visibility and keeps transaction timestamps in the value.
+  `raw_key + timestamp`. Its physical key is the complete keyspace-normalized
+  logical key so existing shard bounds remain valid for arbitrary API v2 keys,
+  including keys that are prefixes of other keys. Status history uses
+  replicated SnapVersion for LSM visibility and keeps transaction timestamps in
+  the value.
+- Transaction-status value v1 is `TXST || version:u8 || count:u32be`, followed
+  by fixed-width events `(kind:u8, start_ts:u64be, commit_ts:u64be)`. Events are
+  ordered by descending `start_ts`; exact duplicates are coalesced and
+  conflicting statuses for one `start_ts` fail closed.
 - `txn_status` is intentionally non-managed: its LSM version is not a TSO and
   must not contribute to shard `max_ts`. Activation requires status-specific
   pruning and value-aware GC instead of the generic version-based paths.
 - If one Raft apply batch contains multiple status events for the same raw key,
   the status codec must group them into one deterministically ordered value;
   equal `(raw key, SnapVersion)` entries must never rely on insertion order.
+- Activation is a reader-first format transition. Every Store and remote
+  compactor must understand four-CF files and the status value codec before a
+  Raft-ordered, persisted shard activation epoch can switch writers from legacy
+  EXTRA_CF records to `txn_status`. A node-local setting must never choose the
+  apply format. Readers merge legacy and new histories across the transition.
+  Once a shard persists four-CF data, binaries that cannot read four-CF files
+  are not valid downgrade targets.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
