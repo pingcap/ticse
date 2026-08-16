@@ -1,7 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp, collections::HashMap, iter::Iterator};
+use std::{
+    cmp,
+    collections::{BTreeMap, HashMap},
+    iter::Iterator,
+};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
@@ -23,6 +27,7 @@ pub struct WriteBatch {
     cf_batches: [memtable::WriteBatch; NUM_CFS],
     properties: HashMap<String, Bytes>,
     prepared_txn_file: Option<TxnFile>,
+    pending_txn_statuses: BTreeMap<Bytes, Vec<TxnStatusEvent>>,
     sequence: u64,
     switch_mem_table: bool,
 }
@@ -35,6 +40,7 @@ impl Default for WriteBatch {
             cf_batches,
             properties: HashMap::new(),
             prepared_txn_file: None,
+            pending_txn_statuses: BTreeMap::new(),
             sequence: 0,
             switch_mem_table: false,
         }
@@ -49,6 +55,7 @@ impl WriteBatch {
         self.shard_id = shard_id;
         self.properties.clear();
         self.prepared_txn_file = None;
+        self.pending_txn_statuses.clear();
         self.sequence = 0;
         self.switch_mem_table = false;
     }
@@ -120,6 +127,48 @@ impl WriteBatch {
         self.prepared_txn_file.take()
     }
 
+    /// Records a transaction-status event under the complete logical key.
+    ///
+    /// Events remain pending until `materialize_txn_statuses` assigns the
+    /// replicated Raft `SnapVersion`. No timestamp is appended to the key.
+    pub fn record_txn_status(&mut self, key: &[u8], event: TxnStatusEvent) {
+        let inner_key = InnerKey::from_outer_key(key);
+        self.pending_txn_statuses
+            .entry(Bytes::copy_from_slice(&inner_key))
+            .or_default()
+            .push(event);
+    }
+
+    /// Groups all events for one key into one canonical value at
+    /// `snap_version`.
+    ///
+    /// This method only materializes the reserved CF. `Engine::write_checked`
+    /// continues to reject it until cluster-wide CF activation is complete.
+    #[cfg(test)]
+    fn materialize_txn_statuses(
+        &mut self,
+        snap_version: SnapVersion,
+    ) -> std::result::Result<(), TxnStatusCodecError> {
+        let mut encoded = Vec::with_capacity(self.pending_txn_statuses.len());
+        for (key, events) in &self.pending_txn_statuses {
+            let value = TxnStatusValue::new(events.clone())?.encode();
+            encoded.push((key.clone(), value));
+        }
+
+        let batch = self.get_cf_mut(TXN_STATUS_CF);
+        for (key, value) in encoded {
+            batch.put(
+                InnerKey::from_inner_buf(&key),
+                0,
+                &[],
+                snap_version.into_inner(),
+                &value,
+            );
+        }
+        self.pending_txn_statuses.clear();
+        Ok(())
+    }
+
     pub fn get_property(&self, key: &str) -> Option<&Bytes> {
         self.properties.get(key)
     }
@@ -161,6 +210,12 @@ impl WriteBatch {
     }
 
     fn validate_active_cfs(&self) -> table::Result<()> {
+        if !self.pending_txn_statuses.is_empty() {
+            return Err(table::Error::InactiveCfWrite {
+                cf: TXN_STATUS_CF,
+                active_count: ACTIVE_NUM_CFS,
+            });
+        }
         for cf in ACTIVE_NUM_CFS..NUM_CFS {
             if self.cf_len(cf) != 0 {
                 return Err(table::Error::InactiveCfWrite {
@@ -515,6 +570,8 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    use api_version::ApiV2;
+
     use super::*;
 
     #[test]
@@ -537,5 +594,99 @@ mod tests {
                 active_count: ACTIVE_NUM_CFS,
             })
         ));
+    }
+
+    #[test]
+    fn test_write_batch_validation_rejects_pending_inactive_txn_status() {
+        let mut wb = WriteBatch::default();
+        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+
+        assert!(matches!(
+            wb.validate_active_cfs(),
+            Err(table::Error::InactiveCfWrite {
+                cf: TXN_STATUS_CF,
+                active_count: ACTIVE_NUM_CFS,
+            })
+        ));
+    }
+
+    #[test]
+    fn test_txn_status_batch_preserves_prefix_related_physical_key_order() {
+        let prefix_key = b"_sys_user_a";
+        let longer_key = b"_sys_user_admin";
+        assert!(prefix_key.as_slice() < longer_key.as_slice());
+
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(1);
+        let mut outer_prefix_key = keyspace_prefix.clone();
+        outer_prefix_key.extend_from_slice(prefix_key);
+        let mut outer_longer_key = keyspace_prefix;
+        outer_longer_key.extend_from_slice(longer_key);
+        assert!(
+            encode_extra_txn_status_key(&outer_prefix_key, 1).as_ref()
+                > encode_extra_txn_status_key(&outer_longer_key, 1).as_ref(),
+            "appending a timestamp reverses prefix-related logical key order"
+        );
+
+        let mut wb = WriteBatch::default();
+        wb.record_txn_status(&outer_longer_key, TxnStatusEvent::rollback(10));
+        wb.record_txn_status(&outer_prefix_key, TxnStatusEvent::commit(20, 30));
+        wb.materialize_txn_statuses(SnapVersion::from(7)).unwrap();
+
+        let mut entries = Vec::new();
+        wb.get_cf(TXN_STATUS_CF).iterate(|entry, buf, value| {
+            entries.push((
+                entry.key(buf).to_vec(),
+                entry.version,
+                TxnStatusValue::decode(value).unwrap(),
+            ));
+        });
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, prefix_key);
+        assert_eq!(entries[1].0, longer_key);
+        assert_eq!(entries[0].1, 7);
+        assert_eq!(entries[1].1, 7);
+        assert_eq!(entries[0].2.events(), &[TxnStatusEvent::commit(20, 30)]);
+        assert_eq!(entries[1].2.events(), &[TxnStatusEvent::rollback(10)]);
+    }
+
+    #[test]
+    fn test_txn_status_batch_groups_same_key_events_deterministically() {
+        let mut wb = WriteBatch::default();
+        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.record_txn_status(b"key", TxnStatusEvent::commit(30, 40));
+        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.materialize_txn_statuses(SnapVersion::from(9)).unwrap();
+
+        assert_eq!(wb.cf_len(TXN_STATUS_CF), 1);
+        wb.get_cf(TXN_STATUS_CF).iterate(|entry, buf, value| {
+            assert_eq!(entry.key(buf), b"key");
+            assert_eq!(entry.version, 9);
+            assert_eq!(
+                TxnStatusValue::decode(value).unwrap().events(),
+                &[TxnStatusEvent::commit(30, 40), TxnStatusEvent::rollback(10),]
+            );
+        });
+    }
+
+    #[test]
+    fn test_txn_status_batch_rejects_conflict_before_writing_cf() {
+        let mut wb = WriteBatch::default();
+        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.record_txn_status(b"key", TxnStatusEvent::commit(10, 20));
+
+        assert_eq!(
+            wb.materialize_txn_statuses(SnapVersion::from(9)),
+            Err(TxnStatusCodecError::ConflictingEvents { start_ts: 10 })
+        );
+        assert_eq!(wb.cf_len(TXN_STATUS_CF), 0);
+    }
+
+    #[test]
+    fn test_txn_status_batch_reset_discards_pending_events() {
+        let mut wb = WriteBatch::default();
+        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.reset(1);
+        wb.materialize_txn_statuses(SnapVersion::from(9)).unwrap();
+        assert_eq!(wb.cf_len(TXN_STATUS_CF), 0);
     }
 }

@@ -1,8 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use byteorder::{ByteOrder, LittleEndian};
+use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use bytes::{BufMut, Bytes, BytesMut};
+use thiserror::Error;
 use tikv_util::codec::number::NumberEncoder;
 
 pub const WRITE_CF: usize = 0;
@@ -11,6 +12,14 @@ pub const EXTRA_CF: usize = 2;
 pub const TXN_STATUS_CF: usize = 3;
 
 pub const USER_META_FORMAT_V1: u8 = 1;
+
+const TXN_STATUS_VALUE_MAGIC: &[u8; 4] = b"TXST";
+const TXN_STATUS_VALUE_FORMAT_V1: u8 = 1;
+const TXN_STATUS_VALUE_HEADER_SIZE: usize = TXN_STATUS_VALUE_MAGIC.len() + 1 + 4;
+const TXN_STATUS_EVENT_SIZE: usize = 1 + 8 + 8;
+
+const TXN_STATUS_ROLLBACK: u8 = 0;
+const TXN_STATUS_COMMIT: u8 = 1;
 
 // format(1) + start_ts(8) + commit_ts(8)
 pub const USER_META_SIZE: usize = 1 + std::mem::size_of::<UserMeta>();
@@ -51,6 +60,214 @@ impl UserMeta {
 
     pub fn is_commit(&self) -> bool {
         self.commit_ts > 0
+    }
+}
+
+/// One transaction-status event for a complete logical key.
+///
+/// Status timestamps are encoded in the value of `TXN_STATUS_CF`, never as a
+/// physical-key suffix. This preserves logical key ordering for arbitrary API
+/// v2 keys, including keys where one is a prefix of another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnStatusEvent {
+    Rollback { start_ts: u64 },
+    Commit { start_ts: u64, commit_ts: u64 },
+}
+
+impl TxnStatusEvent {
+    pub fn rollback(start_ts: u64) -> Self {
+        Self::Rollback { start_ts }
+    }
+
+    pub fn commit(start_ts: u64, commit_ts: u64) -> Self {
+        Self::Commit {
+            start_ts,
+            commit_ts,
+        }
+    }
+
+    pub fn start_ts(self) -> u64 {
+        match self {
+            Self::Rollback { start_ts } | Self::Commit { start_ts, .. } => start_ts,
+        }
+    }
+
+    pub fn commit_ts(self) -> u64 {
+        match self {
+            Self::Rollback { .. } => 0,
+            Self::Commit { commit_ts, .. } => commit_ts,
+        }
+    }
+
+    fn kind(self) -> u8 {
+        match self {
+            Self::Rollback { .. } => TXN_STATUS_ROLLBACK,
+            Self::Commit { .. } => TXN_STATUS_COMMIT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum TxnStatusCodecError {
+    #[error("transaction-status value contains no events")]
+    Empty,
+    #[error("transaction-status event has zero start_ts")]
+    ZeroStartTs,
+    #[error("transaction-status commit for start_ts {start_ts} has zero commit_ts")]
+    ZeroCommitTs { start_ts: u64 },
+    #[error("transaction-status commit_ts {commit_ts} is not after start_ts {start_ts}")]
+    CommitTsNotAfterStartTs { start_ts: u64, commit_ts: u64 },
+    #[error("transaction-status rollback for start_ts {start_ts} has commit_ts {commit_ts}")]
+    RollbackHasCommitTs { start_ts: u64, commit_ts: u64 },
+    #[error("conflicting transaction-status events for start_ts {start_ts}")]
+    ConflictingEvents { start_ts: u64 },
+    #[error("too many transaction-status events: {0}")]
+    TooManyEvents(usize),
+    #[error("invalid transaction-status value magic")]
+    InvalidMagic,
+    #[error("unsupported transaction-status value version {0}")]
+    UnsupportedVersion(u8),
+    #[error("invalid transaction-status value length: expected {expected}, got {actual}")]
+    InvalidLength { expected: usize, actual: usize },
+    #[error("invalid transaction-status event kind {0}")]
+    InvalidEventKind(u8),
+    #[error("transaction-status value is not canonically ordered")]
+    NonCanonical,
+}
+
+/// Canonical status history written as one `TXN_STATUS_CF` value for one Raft
+/// apply batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnStatusValue {
+    events: Vec<TxnStatusEvent>,
+}
+
+impl TxnStatusValue {
+    pub fn new(mut events: Vec<TxnStatusEvent>) -> Result<Self, TxnStatusCodecError> {
+        if events.is_empty() {
+            return Err(TxnStatusCodecError::Empty);
+        }
+        if events.len() > u32::MAX as usize {
+            return Err(TxnStatusCodecError::TooManyEvents(events.len()));
+        }
+        for event in &events {
+            if event.start_ts() == 0 {
+                return Err(TxnStatusCodecError::ZeroStartTs);
+            }
+            if matches!(event, TxnStatusEvent::Commit { commit_ts: 0, .. }) {
+                return Err(TxnStatusCodecError::ZeroCommitTs {
+                    start_ts: event.start_ts(),
+                });
+            }
+            if matches!(
+                event,
+                TxnStatusEvent::Commit {
+                    start_ts,
+                    commit_ts,
+                } if commit_ts <= start_ts
+            ) {
+                return Err(TxnStatusCodecError::CommitTsNotAfterStartTs {
+                    start_ts: event.start_ts(),
+                    commit_ts: event.commit_ts(),
+                });
+            }
+        }
+
+        events.sort_unstable_by(|left, right| {
+            right
+                .start_ts()
+                .cmp(&left.start_ts())
+                .then_with(|| left.kind().cmp(&right.kind()))
+                .then_with(|| left.commit_ts().cmp(&right.commit_ts()))
+        });
+        events.dedup();
+        if let Some(events) = events
+            .windows(2)
+            .find(|events| events[0].start_ts() == events[1].start_ts())
+        {
+            return Err(TxnStatusCodecError::ConflictingEvents {
+                start_ts: events[0].start_ts(),
+            });
+        }
+        Ok(Self { events })
+    }
+
+    pub fn events(&self) -> &[TxnStatusEvent] {
+        &self.events
+    }
+
+    pub fn into_events(self) -> Vec<TxnStatusEvent> {
+        self.events
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mut value = BytesMut::with_capacity(
+            TXN_STATUS_VALUE_HEADER_SIZE + self.events.len() * TXN_STATUS_EVENT_SIZE,
+        );
+        value.extend_from_slice(TXN_STATUS_VALUE_MAGIC);
+        value.put_u8(TXN_STATUS_VALUE_FORMAT_V1);
+        value.put_u32(self.events.len() as u32);
+        for event in &self.events {
+            value.put_u8(event.kind());
+            value.put_u64(event.start_ts());
+            value.put_u64(event.commit_ts());
+        }
+        value.freeze()
+    }
+
+    pub fn decode(value: &[u8]) -> Result<Self, TxnStatusCodecError> {
+        if value.len() < TXN_STATUS_VALUE_HEADER_SIZE {
+            return Err(TxnStatusCodecError::InvalidLength {
+                expected: TXN_STATUS_VALUE_HEADER_SIZE,
+                actual: value.len(),
+            });
+        }
+        if &value[..TXN_STATUS_VALUE_MAGIC.len()] != TXN_STATUS_VALUE_MAGIC {
+            return Err(TxnStatusCodecError::InvalidMagic);
+        }
+        let version = value[TXN_STATUS_VALUE_MAGIC.len()];
+        if version != TXN_STATUS_VALUE_FORMAT_V1 {
+            return Err(TxnStatusCodecError::UnsupportedVersion(version));
+        }
+        let count_offset = TXN_STATUS_VALUE_MAGIC.len() + 1;
+        let count = BigEndian::read_u32(&value[count_offset..]) as usize;
+        let expected_len = count
+            .checked_mul(TXN_STATUS_EVENT_SIZE)
+            .and_then(|events_len| TXN_STATUS_VALUE_HEADER_SIZE.checked_add(events_len))
+            .ok_or(TxnStatusCodecError::TooManyEvents(count))?;
+        if value.len() != expected_len {
+            return Err(TxnStatusCodecError::InvalidLength {
+                expected: expected_len,
+                actual: value.len(),
+            });
+        }
+
+        let mut events = Vec::with_capacity(count);
+        let mut offset = TXN_STATUS_VALUE_HEADER_SIZE;
+        for _ in 0..count {
+            let kind = value[offset];
+            let start_ts = BigEndian::read_u64(&value[offset + 1..]);
+            let commit_ts = BigEndian::read_u64(&value[offset + 9..]);
+            let event = match kind {
+                TXN_STATUS_ROLLBACK if commit_ts == 0 => TxnStatusEvent::rollback(start_ts),
+                TXN_STATUS_ROLLBACK => {
+                    return Err(TxnStatusCodecError::RollbackHasCommitTs {
+                        start_ts,
+                        commit_ts,
+                    });
+                }
+                TXN_STATUS_COMMIT => TxnStatusEvent::commit(start_ts, commit_ts),
+                other => return Err(TxnStatusCodecError::InvalidEventKind(other)),
+            };
+            events.push(event);
+            offset += TXN_STATUS_EVENT_SIZE;
+        }
+
+        let canonical = Self::new(events.clone())?;
+        if canonical.events != events {
+            return Err(TxnStatusCodecError::NonCanonical);
+        }
+        Ok(canonical)
     }
 }
 
@@ -108,5 +325,136 @@ mod tests {
         let mut decoded_key = &encoded_key[(len - 8)..];
         let decoded_ts = decode_u64_desc(&mut decoded_key).unwrap();
         assert_eq!(decoded_ts, ts.second() as u64);
+    }
+
+    #[test]
+    fn test_txn_status_value_round_trip_is_canonical() {
+        let value = TxnStatusValue::new(vec![
+            TxnStatusEvent::rollback(20),
+            TxnStatusEvent::commit(30, 40),
+            TxnStatusEvent::rollback(20),
+        ])
+        .unwrap();
+        assert_eq!(
+            value.events(),
+            &[TxnStatusEvent::commit(30, 40), TxnStatusEvent::rollback(20),]
+        );
+        assert_eq!(TxnStatusValue::decode(&value.encode()).unwrap(), value);
+    }
+
+    #[test]
+    fn test_txn_status_value_v1_golden_encoding() {
+        let encoded = TxnStatusValue::new(vec![TxnStatusEvent::commit(1, 2)])
+            .unwrap()
+            .encode();
+        assert_eq!(
+            encoded.as_ref(),
+            &[
+                b'T',
+                b'X',
+                b'S',
+                b'T', // magic
+                1,    // format version
+                0,
+                0,
+                0,
+                1,                 // event count
+                TXN_STATUS_COMMIT, // event kind
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1, // start_ts
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                2, // commit_ts
+            ]
+        );
+    }
+
+    #[test]
+    fn test_txn_status_value_rejects_conflicting_same_transaction() {
+        assert_eq!(
+            TxnStatusValue::new(vec![
+                TxnStatusEvent::rollback(20),
+                TxnStatusEvent::commit(20, 30),
+            ]),
+            Err(TxnStatusCodecError::ConflictingEvents { start_ts: 20 })
+        );
+        assert_eq!(
+            TxnStatusValue::new(vec![
+                TxnStatusEvent::commit(20, 30),
+                TxnStatusEvent::commit(20, 40),
+            ]),
+            Err(TxnStatusCodecError::ConflictingEvents { start_ts: 20 })
+        );
+    }
+
+    #[test]
+    fn test_txn_status_value_rejects_non_increasing_commit_ts() {
+        assert_eq!(
+            TxnStatusValue::new(vec![TxnStatusEvent::commit(20, 20)]),
+            Err(TxnStatusCodecError::CommitTsNotAfterStartTs {
+                start_ts: 20,
+                commit_ts: 20,
+            })
+        );
+        assert_eq!(
+            TxnStatusValue::new(vec![TxnStatusEvent::commit(20, 10)]),
+            Err(TxnStatusCodecError::CommitTsNotAfterStartTs {
+                start_ts: 20,
+                commit_ts: 10,
+            })
+        );
+    }
+
+    #[test]
+    fn test_txn_status_value_rejects_non_canonical_encoding() {
+        let mut encoded = TxnStatusValue::new(vec![
+            TxnStatusEvent::commit(30, 40),
+            TxnStatusEvent::rollback(20),
+        ])
+        .unwrap()
+        .encode()
+        .to_vec();
+        let first = encoded[TXN_STATUS_VALUE_HEADER_SIZE..][..TXN_STATUS_EVENT_SIZE].to_vec();
+        let second = encoded[TXN_STATUS_VALUE_HEADER_SIZE + TXN_STATUS_EVENT_SIZE..].to_vec();
+        encoded[TXN_STATUS_VALUE_HEADER_SIZE..TXN_STATUS_VALUE_HEADER_SIZE + TXN_STATUS_EVENT_SIZE]
+            .copy_from_slice(&second);
+        encoded[TXN_STATUS_VALUE_HEADER_SIZE + TXN_STATUS_EVENT_SIZE..].copy_from_slice(&first);
+
+        assert_eq!(
+            TxnStatusValue::decode(&encoded),
+            Err(TxnStatusCodecError::NonCanonical)
+        );
+    }
+
+    #[test]
+    fn test_txn_status_value_rejects_malformed_header() {
+        assert_eq!(
+            TxnStatusValue::decode(b"TXST"),
+            Err(TxnStatusCodecError::InvalidLength {
+                expected: TXN_STATUS_VALUE_HEADER_SIZE,
+                actual: 4,
+            })
+        );
+
+        let mut unsupported = TxnStatusValue::new(vec![TxnStatusEvent::rollback(1)])
+            .unwrap()
+            .encode()
+            .to_vec();
+        unsupported[TXN_STATUS_VALUE_MAGIC.len()] = 2;
+        assert_eq!(
+            TxnStatusValue::decode(&unsupported),
+            Err(TxnStatusCodecError::UnsupportedVersion(2))
+        );
     }
 }
