@@ -364,7 +364,10 @@ pub(crate) enum ChangeSetType {
     TrimOverBound,
     InitialFlush,
     DestroyRange,
-    Compaction { shard_ver: u64 },
+    Compaction {
+        shard_ver: u64,
+        txn_status_drain: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -443,6 +446,11 @@ impl ChangeSetType {
             // until all scheduled updates are applied, avoiding duplicated indexing.
             ChangeSetType::Compaction {
                 shard_ver: cs.shard_ver,
+                txn_status_drain: cs.has_major_compaction()
+                    && cs
+                        .get_major_compaction()
+                        .get_txn_status_drain_activation_version()
+                        != 0,
             }
         } else {
             ChangeSetType::Normal
@@ -452,7 +460,12 @@ impl ChangeSetType {
     fn should_pause_for_split(&self) -> bool {
         matches!(
             self,
-            ChangeSetType::InitialFlush | ChangeSetType::DestroyRange
+            ChangeSetType::InitialFlush
+                | ChangeSetType::DestroyRange
+                | ChangeSetType::Compaction {
+                    txn_status_drain: true,
+                    ..
+                }
         )
     }
 }
@@ -2483,7 +2496,9 @@ impl Applier {
             .iter()
             .rev()
             .find_map(|scheduled| match scheduled.change_set_type {
-                ChangeSetType::Compaction { shard_ver } => Some((scheduled.sequence, shard_ver)),
+                ChangeSetType::Compaction { shard_ver, .. } => {
+                    Some((scheduled.sequence, shard_ver))
+                }
                 _ => None,
             })
     }
@@ -4207,7 +4222,10 @@ mod tests {
         cs.set_update_vector_index(vec);
         assert_eq!(
             ChangeSetType::from_change_set(&cs),
-            ChangeSetType::Compaction { shard_ver: 7 }
+            ChangeSetType::Compaction {
+                shard_ver: 7,
+                txn_status_drain: false,
+            }
         );
 
         let mut cs = kvenginepb::ChangeSet::default();
@@ -4215,8 +4233,40 @@ mod tests {
         cs.set_fts_update(kvenginepb::FtsUpdate::default());
         assert_eq!(
             ChangeSetType::from_change_set(&cs),
-            ChangeSetType::Compaction { shard_ver: 9 }
+            ChangeSetType::Compaction {
+                shard_ver: 9,
+                txn_status_drain: false,
+            }
         );
+    }
+
+    #[test]
+    fn test_txn_status_drain_compaction_pauses_split_until_applied() {
+        let mut ordinary = kvenginepb::ChangeSet::default();
+        ordinary.set_shard_ver(1);
+        ordinary.set_major_compaction(kvenginepb::MajorCompaction::default());
+        assert!(!ChangeSetType::from_change_set(&ordinary).should_pause_for_split());
+
+        let mut drain = ordinary;
+        drain
+            .mut_major_compaction()
+            .set_txn_status_drain_activation_version(11);
+        let drain_type = ChangeSetType::from_change_set(&drain);
+        assert_eq!(
+            drain_type,
+            ChangeSetType::Compaction {
+                shard_ver: 1,
+                txn_status_drain: true,
+            }
+        );
+
+        let mut applier = Applier::new_for_test();
+        applier.scheduled_change_sets.push_back(ScheduledChangeSet {
+            sequence: 14,
+            change_set_type: drain_type,
+        });
+        applier.maybe_pause_for_split();
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![14]);
     }
 
     #[test]
