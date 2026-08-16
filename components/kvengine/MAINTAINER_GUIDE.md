@@ -195,6 +195,10 @@ Why:
   key encoding. It does not preserve logical range order when one raw key is a
   prefix of another; never infer logical range emptiness from EXTRA_CF physical
   bounds.
+- Legacy exact-key scans accept only physical keys whose length is
+  `raw_key.len() + 8`; other prefix matches belong to adjacent longer raw keys
+  and are skipped. This ownership filter does not restore global range or file
+  ordering for the persisted format.
 - Readers remain backward-compatible with the legacy `reverse_bits` format
   for historical data written before the encoding switch.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
