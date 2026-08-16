@@ -239,3 +239,52 @@ fn test_extra_cf_get_extra_backward_compatible_rollback() {
     assert_eq!(write.write_type, WriteType::Rollback);
     assert_eq!(write.start_ts.into_inner(), start_ts);
 }
+
+#[test]
+fn test_extra_cf_point_lookup_rejects_timestamp_encoding_collision() {
+    let (engine, _tmp_dir) = open_test_engine();
+
+    let shard_id = 1;
+    let pb_cs = make_single_shard_changeset(shard_id, 1);
+    engine
+        .ingest(kvengine::ChangeSet::new(pb_cs), true)
+        .unwrap();
+
+    let raw_key = b"xkey_encoding_collision";
+    let stored_start_ts = 42_u64;
+    let requested_start_ts = !stored_start_ts.reverse_bits();
+    assert_ne!(stored_start_ts, requested_start_ts);
+
+    let legacy_key = kvengine::encode_extra_txn_status_key_revbits(raw_key, stored_start_ts);
+    let requested_key = kvengine::encode_extra_txn_status_key_desc(raw_key, requested_start_ts);
+    assert_eq!(
+        legacy_key, requested_key,
+        "the two timestamp encodings must collide for this regression"
+    );
+
+    let shard = engine.get_shard(shard_id).unwrap();
+    let mut wb = WriteBatch::default();
+    wb.reset(shard_id);
+    wb.set_sequence(shard.get_write_sequence() + 1);
+    let user_meta = UserMeta::new(stored_start_ts, stored_start_ts + 1).to_array();
+    wb.put(
+        EXTRA_CF,
+        legacy_key.as_ref(),
+        &[0],
+        0,
+        &user_meta,
+        stored_start_ts + 1,
+    );
+    engine.write(&mut wb, &[]);
+
+    let snapshot = engine.get_snap_access(shard_id).unwrap();
+    let mut reader = CloudReader::new(snapshot, false);
+    let record = reader
+        .get_txn_commit_record(&Key::from_raw(raw_key), TimeStamp::new(requested_start_ts))
+        .expect("point lookup succeeds");
+
+    assert!(
+        !record.exist(),
+        "a physical suffix collision must not become another transaction's status"
+    );
+}

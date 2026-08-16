@@ -157,6 +157,9 @@ Rules of thumb:
 - kvengine stores `InnerKey` derived from outer keys.
 - In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
   internal ordering.
+- API v2 default keyspace ID `0` still has the four-byte `x000000` transaction
+  prefix. Detect outer-key scope from the encoded outer range, not from
+  `keyspace_id > 0`; ID `0` alone is ambiguous with legacy API v1 data.
 - Range end keys are exclusive; keyspace-boundary end keys need special
   handling.
 - `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
@@ -187,8 +190,11 @@ Why:
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
-- Extra CF txn-status key writer uses TiKV-style descending timestamp encoding
-  `raw_key + BigEndian(!start_ts)`.
+- Extra CF txn-status key writer uses `raw_key + BigEndian(!start_ts)`. This
+  copies TiKV's descending timestamp suffix, but not TiKV's memcomparable user
+  key encoding. It does not preserve logical range order when one raw key is a
+  prefix of another; never infer logical range emptiness from EXTRA_CF physical
+  bounds.
 - Readers remain backward-compatible with the legacy `reverse_bits` format
   for historical data written before the encoding switch.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.

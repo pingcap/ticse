@@ -456,10 +456,18 @@ impl CloudReader {
     // the primary lookup misses.
     fn lookup_extra_user_meta(&self, raw_key: &[u8], start_ts: TimeStamp) -> Option<UserMeta> {
         let start_ts_u64 = start_ts.into_inner();
+        let lookup = |key: &[u8]| {
+            let item = self.snapshot.get(EXTRA_CF, key, 0);
+            if !item.exists() {
+                return None;
+            }
+            let user_meta = UserMeta::from_slice(item.user_meta());
+            (user_meta.start_ts == start_ts_u64).then_some(user_meta)
+        };
+
         let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64);
-        let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
-        if item.exists() {
-            return Some(UserMeta::from_slice(item.user_meta()));
+        if let Some(user_meta) = lookup(&extra_key) {
+            return Some(user_meta);
         }
 
         let candidates = [
@@ -470,9 +478,8 @@ impl CloudReader {
             if candidate.as_ref() == extra_key.as_ref() {
                 continue;
             }
-            let item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
-            if item.exists() {
-                return Some(UserMeta::from_slice(item.user_meta()));
+            if let Some(user_meta) = lookup(candidate.as_ref()) {
+                return Some(user_meta);
             }
         }
         None

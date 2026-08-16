@@ -56,8 +56,10 @@ impl UserMeta {
 
 /// Encode EXTRA_CF key using the default write-path encoding.
 ///
-/// Uses TiKV-style descending timestamp encoding (`!start_ts` as big-endian).
-/// Read path remains backward-compatible with the legacy `reverse_bits` format.
+/// Uses TiKV's descending timestamp suffix (`!start_ts` as big-endian), but
+/// keeps the logical key raw. Unlike a complete TiKV MVCC key, this encoding
+/// is not order-preserving when one raw key is a prefix of another. Read path
+/// remains backward-compatible with the legacy `reverse_bits` format.
 pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
     encode_extra_txn_status_key_desc(key, start_ts)
 }
@@ -72,7 +74,7 @@ pub fn encode_extra_txn_status_key_revbits(key: &[u8], start_ts: u64) -> Bytes {
     buf.freeze()
 }
 
-/// Encode EXTRA_CF key using TiKV-style descending timestamp encoding.
+/// Encode EXTRA_CF key using TiKV's descending timestamp suffix.
 ///
 /// The suffix is `<BigEndian>::(!start_ts)` (see `encode_u64_desc`).
 ///
@@ -80,11 +82,6 @@ pub fn encode_extra_txn_status_key_revbits(key: &[u8], start_ts: u64) -> Bytes {
 /// in the cluster has been upgraded to a version that can decode both legacy
 /// and new EXTRA_CF encodings.
 pub fn encode_extra_txn_status_key_desc(key: &[u8], start_ts: u64) -> Bytes {
-    // Attention: make the encoding format of txn key consistent with the
-    // implementation in TiKV, the format should be `[raw_key +
-    // <BigEndian>::(!ts)]`.
-    //
-    // Ref: https://github.com/tikv/tikv/blob/1deb3a135dc41c3ca227e3d5a29712526b492a4c/components/tikv_util/src/codec/number.rs#L73.
     let mut buf = vec![];
     buf.extend_from_slice(key);
     buf.encode_u64_desc(start_ts).unwrap();
