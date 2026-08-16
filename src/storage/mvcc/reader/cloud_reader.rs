@@ -13,7 +13,7 @@ use crate::storage::{
     config::ExtraCfScanMode,
     kv::Error as KvError,
     mvcc::{
-        Result, TxnCommitRecord,
+        ErrorInner, Result, TxnCommitRecord,
         metrics::{
             EXTRA_CF_CONFLICT_CHECK_COUNTER, EXTRA_CF_PRUNING_DATASETS_COUNTER,
             EXTRA_CF_SCAN_EXAMINED_ENTRIES, ExtraCfConflictOutcomeKind, ExtraCfScanModeKind,
