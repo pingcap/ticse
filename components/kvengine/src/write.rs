@@ -29,11 +29,7 @@ pub struct WriteBatch {
 
 impl Default for WriteBatch {
     fn default() -> Self {
-        let cf_batches = [
-            memtable::WriteBatch::new(),
-            memtable::WriteBatch::new(),
-            memtable::WriteBatch::new(),
-        ];
+        let cf_batches = std::array::from_fn(|_| memtable::WriteBatch::new());
         Self {
             shard_id: 0,
             cf_batches,
@@ -81,6 +77,12 @@ impl WriteBatch {
     }
 
     fn validate_version(&self, cf: usize, version: u64) {
+        assert!(
+            cf < ACTIVE_NUM_CFS,
+            "column family {} is not write-activated; active count is {}",
+            cf,
+            ACTIVE_NUM_CFS,
+        );
         if CF_MANAGED[cf] {
             if version == 0 {
                 panic!("version is zero for managed CF")
@@ -156,6 +158,18 @@ impl WriteBatch {
 
     pub fn cf_len(&self, cf: usize) -> usize {
         self.cf_batches[cf].len()
+    }
+
+    fn validate_active_cfs(&self) -> table::Result<()> {
+        for cf in ACTIVE_NUM_CFS..NUM_CFS {
+            if self.cf_len(cf) != 0 {
+                return Err(table::Error::InactiveCfWrite {
+                    cf,
+                    active_count: ACTIVE_NUM_CFS,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -233,6 +247,7 @@ impl Engine {
         )>,
     > {
         let _t = ENGINE_WRITE_DURATION.start_timer();
+        wb.validate_active_cfs()?;
         ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
         ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
 
@@ -495,5 +510,32 @@ impl Engine {
         self.switch_mem_table(shard, snap_ver, false, write_seq);
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "column family 3 is not write-activated; active count is 3")]
+    fn test_write_batch_put_rejects_inactive_cf() {
+        let mut wb = WriteBatch::default();
+        wb.put(TXN_STATUS_CF, b"key", b"status", 0, &[], 0);
+    }
+
+    #[test]
+    fn test_write_batch_validation_rejects_bypassed_inactive_cf() {
+        let mut wb = WriteBatch::default();
+        wb.get_cf_mut(TXN_STATUS_CF)
+            .put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"status");
+
+        assert!(matches!(
+            wb.validate_active_cfs(),
+            Err(table::Error::InactiveCfWrite {
+                cf: TXN_STATUS_CF,
+                active_count: ACTIVE_NUM_CFS,
+            })
+        ));
     }
 }

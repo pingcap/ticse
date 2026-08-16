@@ -86,11 +86,16 @@ pub use table_stats::*;
 pub use value_cache::*;
 pub use write::*;
 
-pub const NUM_CFS: usize = 3;
-// WRITE_CF, LOCK_CF, EXTRA_CF
-pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
-pub const CF_NAMES: [&str; NUM_CFS] = ["write", "lock", "extra"];
-const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
+/// Column families this binary can read and represent in memory.
+pub const NUM_CFS: usize = 4;
+/// Column families currently enabled on write paths.
+///
+/// Keep this at three until cluster-wide transaction-status CF activation.
+pub const ACTIVE_NUM_CFS: usize = 3;
+// WRITE_CF, LOCK_CF, EXTRA_CF, TXN_STATUS_CF
+pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1, 1];
+pub const CF_NAMES: [&str; NUM_CFS] = ["write", "lock", "extra", "txn_status"];
+const CF_MANAGED: [bool; NUM_CFS] = [true, false, true, false];
 
 pub const COLUMNAR_LEVELS: usize = 3;
 

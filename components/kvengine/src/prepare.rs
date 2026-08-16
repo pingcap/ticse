@@ -863,7 +863,7 @@ impl EngineCore {
             new_fts_levels.mut_l1(move |l1| l1.extend(new_fts_l1_files));
         }
         new_l0s.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
-        let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
+        let mut scfs = new_shard_cfs();
         for cf in 0..NUM_CFS {
             let scf = &mut scf_builders.as_mut_slice()[cf];
             scfs[cf] = scf.build();

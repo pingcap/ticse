@@ -648,6 +648,8 @@ pub enum Error {
         min_supported: usize,
         max_supported: usize,
     },
+    #[error("column family {cf} is not write-activated; active count is {active_count}")]
+    InactiveCfWrite { cf: usize, active_count: usize },
     #[error("IO error: {0}")]
     Io(String),
     #[error("EOF")]

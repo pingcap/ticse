@@ -539,7 +539,12 @@ fn test_lost_tombstone_issue() {
         1,
     );
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    builder.set_cfs([
+        cf_builder.build(),
+        ShardCf::new(1),
+        ShardCf::new(2),
+        ShardCf::new(TXN_STATUS_CF),
+    ]);
     shard.set_data(builder.build());
     let pri = CompactionPriority::L1Plus {
         cf: 0,
@@ -594,7 +599,12 @@ async fn test_read_iterator_all_versions() {
     );
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    builder.set_cfs([
+        cf_builder.build(),
+        ShardCf::new(1),
+        ShardCf::new(2),
+        ShardCf::new(TXN_STATUS_CF),
+    ]);
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard);
@@ -631,6 +641,62 @@ async fn test_read_iterator_all_versions() {
     }
 }
 
+#[maybe_async::test]
+async fn test_txn_status_skip_blob_iterator_respects_snapshot_version() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let inner_key = engine.key_builder.i_to_inner_key(1);
+
+    let mut sst_builder = table::sstable::builder::Builder::new(
+        100,
+        engine.opts.table_builder_options.block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    for (version, value) in [(200, b"future".as_slice()), (100, b"visible".as_slice())] {
+        let value = table::Value::new_with_meta_version(0, version, 0, value);
+        sst_builder.add(inner_key.as_ref(), &value, None).unwrap();
+    }
+    let mut data = Vec::new();
+    sst_builder.finish(0, &mut data).unwrap();
+    let table = SsTable::new(
+        Arc::new(InMemFile::new(100, Bytes::from(data)).await),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+
+    let mut status_cf = ShardCfBuilder::new(TXN_STATUS_CF);
+    status_cf.add_table(table, 1);
+    let mut cfs = shard.get_data().cfs.clone();
+    cfs[TXN_STATUS_CF] = status_cf.build();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs(cfs);
+    shard.set_data(builder.build());
+    shard.set_base_version(149);
+    shard.update_write_sequence_on_recover(1);
+
+    let snap = SnapAccess::new(&shard);
+    assert_eq!(snap.get_mem_table_snap_version().into_inner(), 150);
+    let outer_key = engine.key_builder.i_to_outer_key(1);
+    let item = snap.get(TXN_STATUS_CF, &outer_key, 150).await;
+    assert!(item.is_valid());
+    assert_eq!(item.version, 100);
+    assert_eq!(item.get_value(), b"visible");
+
+    let mut iter = snap
+        .new_iterator_skip_blob(TXN_STATUS_CF, false, false, None, false)
+        .await;
+    iter.seek(&outer_key).await;
+
+    assert!(iter.valid());
+    assert_eq!(iter.version(), 100);
+    assert_eq!(iter.val(), b"visible");
+}
+
 // Basic sanity for SnapAccess::new_delta_iterator over WRITE_CF.
 // Build two versions of the same key range and verify:
 // - since_ts = 0 returns both versions (2x keys)
@@ -659,7 +725,12 @@ fn test_delta_iterator_basic() {
 
     // Wire into shard data (other CFs empty).
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    builder.set_cfs([
+        cf_builder.build(),
+        ShardCf::new(1),
+        ShardCf::new(2),
+        ShardCf::new(TXN_STATUS_CF),
+    ]);
     shard.set_data(builder.build());
 
     // Create snapshot and set a very large managed_ts so parse_item doesn't filter
@@ -751,7 +822,12 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
     );
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([write_cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    builder.set_cfs([
+        write_cf_builder.build(),
+        ShardCf::new(1),
+        ShardCf::new(2),
+        ShardCf::new(TXN_STATUS_CF),
+    ]);
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard);
@@ -1074,10 +1150,10 @@ fn test_lock_cf_repeatable_read() {
         let l0_file3 = new_l0table_file(
             &engine,
             3000,
-            [0, 120, 0],
-            [0, 300, 0],
+            [0, 120, 0, 0],
+            [0, 300, 0, 0],
             3000,
-            [false, false, false],
+            [false, false, false, false],
         );
         let l0_tbl3 = L0Table::new(l0_file3, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
@@ -1085,10 +1161,10 @@ fn test_lock_cf_repeatable_read() {
         let l0_file4 = new_l0table_file(
             &engine,
             4000,
-            [0, 130, 0],
-            [0, 300, 0],
+            [0, 130, 0, 0],
+            [0, 300, 0, 0],
             4000,
-            [false, true, false],
+            [false, true, false, false],
         );
         let l0_tbl4 = L0Table::new(l0_file4, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
@@ -1108,10 +1184,10 @@ fn test_lock_cf_repeatable_read() {
     // Write mem table.
     let mem_tbl_ver5 = load_data_ext(
         &engine,
-        [0, 140, 0],
-        [0, 300, 0],
+        [0, 140, 0, 0],
+        [0, 300, 0, 0],
         5000, // useless
-        [false, false, false],
+        [false, false, false, false],
         &applier_tx,
     ) + base_ver;
 
@@ -1155,10 +1231,10 @@ fn test_lock_cf_repeatable_read() {
         switch_mem_table(&applier_tx);
         load_data_ext(
             &engine,
-            [0, 160, 0],
-            [0, 300, 0],
+            [0, 160, 0, 0],
+            [0, 300, 0, 0],
             7000, // useless
-            [false, false, false],
+            [false, false, false, false],
             &applier_tx,
         );
     }
@@ -1213,7 +1289,12 @@ fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
         );
     }
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    builder.set_cfs([
+        cf_builder.build(),
+        ShardCf::new(1),
+        ShardCf::new(2),
+        ShardCf::new(TXN_STATUS_CF),
+    ]);
     let data = builder.build();
 
     let cf0 = data.get_cf(0);
@@ -1335,11 +1416,12 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
             let id = id_alloc;
             id_alloc += 1;
             let (begins, ends) = if idx % 2 == 0 {
-                ([start, 0, 0], [end, 0, 0])
+                ([start, 0, 0, 0], [end, 0, 0, 0])
             } else {
-                ([0, start, 0], [0, end, 0])
+                ([0, start, 0, 0], [0, end, 0, 0])
             };
-            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_file =
+                new_l0table_file(&engine, id, begins, ends, id, [false, false, false, false]);
             let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
@@ -1365,7 +1447,12 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_range(range.clone());
         builder.set_l0_tbls(l0_tables);
-        builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+        builder.set_cfs([
+            cf_builder.build(),
+            ShardCf::new(1),
+            ShardCf::new(2),
+            ShardCf::new(TXN_STATUS_CF),
+        ]);
         shard.set_data_opt(builder.build(), false);
 
         let key = shard.get_suggest_split_key(1);
@@ -1515,11 +1602,12 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
             let id = id_alloc;
             id_alloc += 1;
             let (begins, ends) = if idx % 2 == 0 {
-                ([start, 0, 0], [end, 0, 0])
+                ([start, 0, 0, 0], [end, 0, 0, 0])
             } else {
-                ([0, start, 0], [0, end, 0])
+                ([0, start, 0, 0], [0, end, 0, 0])
             };
-            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_file =
+                new_l0table_file(&engine, id, begins, ends, id, [false, false, false, false]);
             let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
@@ -1545,7 +1633,12 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_range(range.clone());
         builder.set_l0_tbls(l0_tables);
-        builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+        builder.set_cfs([
+            cf_builder.build(),
+            ShardCf::new(1),
+            ShardCf::new(2),
+            ShardCf::new(TXN_STATUS_CF),
+        ]);
         shard.set_data_opt(builder.build(), false);
 
         let split_keys = shard.get_evenly_split_keys(split_count, 1);
@@ -1603,6 +1696,7 @@ fn test_refresh_stats() {
         write_cf_builder.build(),
         lock_cf_builder.build(),
         extra_cf_builder.build(),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
     shard.refresh_states();
@@ -1642,6 +1736,7 @@ fn test_refresh_stats_with_memtables() {
         write_cf_builder.build(),
         ShardCf::new(LOCK_CF),
         extra_cf_builder,
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
     shard.refresh_states();
@@ -1658,10 +1753,10 @@ fn test_l0table_ignore_lock() {
     let file = new_l0table_file(
         &engine,
         1,
-        [0, 0, 0],
-        [0, 100, 0],
+        [0, 0, 0, 0],
+        [0, 100, 0, 0],
         100,
-        [false, false, false],
+        [false, false, false, false],
     );
 
     let l0table = L0Table::new(
@@ -1699,6 +1794,7 @@ fn test_build_pruned_extra_cf_iters_never_prunes_writable_memtable() {
         ShardCf::new(WRITE_CF),
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
 
@@ -1735,6 +1831,7 @@ fn test_build_pruned_extra_cf_iters_uses_per_cf_memtable_max_ts() {
         ShardCf::new(WRITE_CF),
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
 
@@ -1777,6 +1874,7 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
         ShardCf::new(WRITE_CF),
         ShardCf::new(LOCK_CF),
         extra_cf_builder.build(),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
 
@@ -1828,6 +1926,7 @@ fn test_build_pruned_extra_cf_iters_prunes_sources_when_max_ts_equals_threshold(
         ShardCf::new(WRITE_CF),
         ShardCf::new(LOCK_CF),
         extra_cf_builder.build(),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
 
@@ -1869,6 +1968,7 @@ fn test_build_pruned_extra_cf_iters_skips_non_overlapping_l0_from_candidates() {
         ShardCf::new(WRITE_CF),
         ShardCf::new(LOCK_CF),
         extra_cf_builder.build(),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
 
@@ -1906,6 +2006,7 @@ fn test_build_pruned_extra_cf_iters_keeps_rollback_only_source_with_inflated_max
         ShardCf::new(WRITE_CF),
         ShardCf::new(LOCK_CF),
         extra_cf_builder.build(),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data(builder.build());
 
@@ -2061,6 +2162,7 @@ fn run_randomized_pruned_extra_cf_diff(seed: u64, cases: usize) {
             ShardCf::new(WRITE_CF),
             ShardCf::new(LOCK_CF),
             extra_cf_builder.build(),
+            ShardCf::new(TXN_STATUS_CF),
         ]);
         shard.set_data(builder.build());
 
@@ -2573,7 +2675,10 @@ fn new_l0table_file(
     let fs = engine.fs.clone();
 
     let mut builder = L0Builder::new(id, block_size, version.into(), ChecksumType::Crc32, None);
-    for cf in 0..NUM_CFS {
+    for cf in ACTIVE_NUM_CFS..NUM_CFS {
+        assert_eq!(begin[cf], end[cf], "inactive CF {cf} must be empty");
+    }
+    for cf in 0..ACTIVE_NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_inner_key(i);
             if del[cf] {
@@ -2603,9 +2708,9 @@ fn load_data(
     let mut wb = WriteBatch::new(1);
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
-        for cf in 0..3 {
+        for cf in 0..ACTIVE_NUM_CFS {
             let val = key.repeat(cf + 2);
-            let version = if cf == 1 { 0 } else { version };
+            let version = if cf == LOCK_CF { 0 } else { version };
             wb.put(cf, key.as_bytes(), val.as_bytes(), 0, &[], version);
         }
         if i % 100 == 99 {
@@ -2629,10 +2734,13 @@ fn load_data_ext(
     tx: &mpsc::Sender<ApplyTask>,
 ) -> u64 {
     let mut wb = WriteBatch::new(1);
-    for cf in 0..NUM_CFS {
+    for cf in ACTIVE_NUM_CFS..NUM_CFS {
+        assert_eq!(begin[cf], end[cf], "inactive CF {cf} must be empty");
+    }
+    for cf in 0..ACTIVE_NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_outer_key(i);
-            let version = if cf == 1 { 0 } else { version };
+            let version = if cf == LOCK_CF { 0 } else { version };
             if del[cf] {
                 wb.put(cf, &key, &[], BIT_DELETE, &[], version);
             } else {

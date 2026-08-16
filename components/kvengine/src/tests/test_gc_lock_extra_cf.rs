@@ -7,7 +7,7 @@ use tikv_util::time::Instant;
 use txn_types::{ClusterGcStates, GcState, Lock, TimeStamp};
 
 use crate::{
-    EXTRA_CF, LOCK_CF, WRITE_CF, WriteBatch, dfs,
+    EXTRA_CF, LOCK_CF, TXN_STATUS_CF, WRITE_CF, WriteBatch, dfs,
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table,
     table::{
@@ -28,6 +28,7 @@ fn install_write_cf_table(engine: &TestEngine, table: SsTable, level: usize) {
         write_cf_builder.build(),
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     builder.set_persisted_version(SnapVersion::new(100, 100));
     shard.set_data(builder.build());
@@ -191,6 +192,7 @@ fn test_gc_lock_extra_cf() {
         ShardCf::new(0),
         lock_cf_builder.build(),
         extra_cf_builder.build(),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     builder.set_persisted_version(SnapVersion::new(100, 100));
     shard.set_data(builder.build());

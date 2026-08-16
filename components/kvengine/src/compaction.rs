@@ -111,6 +111,37 @@ const MAX_SKIP_L1_TABLES: usize = 16;
 
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
+#[inline]
+fn ensure_cf_write_active(cf: usize) -> Result<()> {
+    if cf < ACTIVE_NUM_CFS {
+        return Ok(());
+    }
+    Err(table::Error::InactiveCfWrite {
+        cf,
+        active_count: ACTIVE_NUM_CFS,
+    }
+    .into())
+}
+
+fn ensure_l0_write_active(l0: &sstable::L0Table) -> Result<()> {
+    for cf in ACTIVE_NUM_CFS..NUM_CFS {
+        if l0.get_cf(cf).is_some() {
+            return ensure_cf_write_active(cf);
+        }
+    }
+    Ok(())
+}
+
+fn validate_l0_compaction_cf_count(compaction: &L0Compaction) -> Result<()> {
+    let count = compaction.multi_cf_l1_tables.len();
+    if count <= NUM_CFS {
+        return Ok(());
+    }
+    Err(CompactionNotRetryable(format!(
+        "unsupported L0 compaction CF count {count}, max {NUM_CFS}"
+    )))
+}
+
 fn tracked_meta_from_schema_for_new_index(
     schema_file: &SchemaFile,
     table_id: i64,
@@ -1692,6 +1723,9 @@ impl Engine {
             }
         }
         data.for_each_level(|cf, lh| {
+            if cf >= ACTIVE_NUM_CFS {
+                return false;
+            }
             for t in lh.tables.iter() {
                 if truncate_ts < t.max_ts {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
@@ -2273,7 +2307,7 @@ impl Engine {
             total_size += l0.size();
         }
 
-        for cf in 0..NUM_CFS {
+        for cf in 0..ACTIVE_NUM_CFS {
             let lh = data.get_cf(cf).get_level(1);
             let mut l1_tbls = vec![];
             for tbl in lh.tables.as_slice() {
@@ -2786,7 +2820,7 @@ impl Engine {
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         let mut num_ln_files = 0;
-        for (cf, shard_cf) in data.cfs.iter().enumerate() {
+        for (cf, shard_cf) in data.cfs[..ACTIVE_NUM_CFS].iter().enumerate() {
             let mut ssts_for_cf = vec![];
             for lh in &shard_cf.levels {
                 if lh.tables.is_empty() {
@@ -5045,6 +5079,7 @@ async fn compact_destroy_range(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            ensure_l0_write_active(&t)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
@@ -5077,6 +5112,7 @@ async fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
+            ensure_cf_write_active(cf as usize)?;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
@@ -5341,6 +5377,7 @@ async fn compact_truncate_ts(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            ensure_l0_write_active(&t)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
@@ -5373,6 +5410,7 @@ async fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
+            ensure_cf_write_active(cf as usize)?;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
@@ -5620,6 +5658,7 @@ async fn compact_trim_over_bound(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            ensure_l0_write_active(&t)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
@@ -5650,6 +5689,7 @@ async fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
+            ensure_cf_write_active(cf as usize)?;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
@@ -6210,6 +6250,13 @@ async fn compact_for_cf(
     let shard_id = ctx.req.shard_id;
     let start = ctx.req.inner_start();
     let end = ctx.req.inner_end();
+    if cf >= ACTIVE_NUM_CFS {
+        iter.seek(start);
+        if iter.valid() && iter.key() < end {
+            ensure_cf_write_active(cf)?;
+        }
+        return Ok((vec![], vec![]));
+    }
     let fs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
@@ -6500,6 +6547,7 @@ async fn l0_compact(
     l0_compaction: &L0Compaction,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::Compaction> {
+    validate_l0_compaction_cf_count(l0_compaction)?;
     let mut stats = CompactionFileStats::default();
     let req = &ctx.req;
     let fs = &ctx.dfs;
@@ -6537,7 +6585,11 @@ async fn l0_compact(
     let mut all_sst_creates = vec![];
     let mut all_bt_creates = vec![];
     for cf in 0..NUM_CFS {
-        let l1_ids = &l0_compaction.multi_cf_l1_tables[cf];
+        let l1_ids = l0_compaction
+            .multi_cf_l1_tables
+            .get(cf)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let l1_files = load_table_files(
             l1_ids,
             fs.clone(),
@@ -8904,6 +8956,34 @@ mod tests {
             l1_plus_compaction_metrics_type(true, 3, 3),
             COMPACTION_TYPE_L1_PLUS_FILE_GC_L3
         );
+    }
+
+    #[test]
+    fn test_inactive_cf_compaction_write_is_rejected() {
+        ensure_cf_write_active(WRITE_CF).unwrap();
+        assert!(matches!(
+            ensure_cf_write_active(TXN_STATUS_CF),
+            Err(TableError(table::Error::InactiveCfWrite {
+                cf: TXN_STATUS_CF,
+                active_count: ACTIVE_NUM_CFS,
+            }))
+        ));
+    }
+
+    #[test]
+    fn test_l0_compaction_cf_count_compatibility() {
+        let mut compaction = L0Compaction {
+            multi_cf_l1_tables: vec![vec![]; ACTIVE_NUM_CFS],
+            ..Default::default()
+        };
+        validate_l0_compaction_cf_count(&compaction).unwrap();
+
+        compaction.multi_cf_l1_tables = vec![vec![]; NUM_CFS + 1];
+        assert!(matches!(
+            validate_l0_compaction_cf_count(&compaction),
+            Err(CompactionNotRetryable(message))
+                if message.contains("unsupported L0 compaction CF count")
+        ));
     }
 
     #[test]

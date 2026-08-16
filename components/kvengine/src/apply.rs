@@ -265,7 +265,7 @@ pub(crate) fn create_snapshot_tables(
     let mut blob_tbl_map = HashMap::new();
     let mut scf_builders = vec![];
     let mut l0_tbls = vec![];
-    let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
+    let mut scfs = new_shard_cfs();
 
     let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
     for l0_create in snap.get_l0_creates() {

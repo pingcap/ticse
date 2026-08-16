@@ -10,7 +10,7 @@ use kvenginepb::L0Create;
 
 use super::*;
 use crate::{
-    NUM_CFS, WRITE_CF, max_ts_by_cf,
+    ACTIVE_NUM_CFS, NUM_CFS, WRITE_CF, max_ts_by_cf,
     table::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, NO_COMPRESSION, SnapVersion,
         Value, blobtable::BlobRef, file::File, table::Result,
@@ -227,17 +227,19 @@ impl L0TableCore {
         let entries = tbl.entries as u64;
         let kv_size = tbl.kv_size;
         let mut footer = L0Footer::default();
-        footer.num_cfs = NUM_CFS as u32;
+        footer.num_cfs = ACTIVE_NUM_CFS as u32;
         footer.magic = MAGIC_NUMBER_SPLIT_L0;
         footer.snap_version = tbl.snap_version;
         let smallest = tbl.clone_smallest();
         let biggest = tbl.clone_biggest();
         let max_ts = tbl.max_ts;
         let total_blob_size = tbl.total_blob_size();
+        let mut cfs = std::array::from_fn(|_| None);
+        cfs[WRITE_CF] = Some(tbl);
         Ok(Some(Self {
             footer,
             file,
-            cfs: [Some(tbl), None, None],
+            cfs,
             max_ts,
             entries,
             kv_size,
@@ -393,8 +395,27 @@ impl L0Builder {
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
-        let mut builders = Vec::with_capacity(4);
-        for _ in 0..NUM_CFS {
+        Self::new_with_num_cfs(
+            fid,
+            block_size,
+            version,
+            checksum_type,
+            encryption_key,
+            ACTIVE_NUM_CFS,
+        )
+    }
+
+    fn new_with_num_cfs(
+        fid: u64,
+        block_size: usize,
+        version: SnapVersion,
+        checksum_type: ChecksumType,
+        encryption_key: Option<EncryptionKey>,
+        num_cfs: usize,
+    ) -> Self {
+        assert!((MIN_SUPPORTED_NUM_CFS..=NUM_CFS).contains(&num_cfs));
+        let mut builders = Vec::with_capacity(num_cfs);
+        for _ in 0..num_cfs {
             let builder = Builder::new(
                 fid,
                 block_size,
@@ -420,6 +441,12 @@ impl L0Builder {
         val: &Value,
         external_link: Option<BlobRef>,
     ) -> Result<()> {
+        if cf >= self.builders.len() {
+            return Err(Error::InactiveCfWrite {
+                cf,
+                active_count: self.builders.len(),
+            });
+        }
         self.builders[cf].add(key, val, external_link)?;
         self.count += 1;
         Ok(())
@@ -431,7 +458,7 @@ impl L0Builder {
             estimated_size += builder.estimated_size();
         }
         let mut buf = Vec::with_capacity(estimated_size);
-        let mut offsets = Vec::with_capacity(NUM_CFS);
+        let mut offsets = Vec::with_capacity(self.builders.len());
         for builder in &mut self.builders {
             let offset = buf.len() as u32;
             offsets.push(offset);
@@ -443,7 +470,7 @@ impl L0Builder {
             buf.put_u32_le(offset);
         }
         buf.put_u64_le(self.version.into_inner());
-        buf.put_u32_le(NUM_CFS as u32);
+        buf.put_u32_le(self.builders.len() as u32);
         buf.put_u32_le(MAGIC_NUMBER);
         let (smallest, biggest) = self.smallest_biggest();
         let l0_create = new_l0_create_pb(self.fid, smallest, biggest, buf.len() as u32);
@@ -491,7 +518,10 @@ mod tests {
     use cloud_encryption::EncryptionState;
 
     use super::*;
-    use crate::table::{file::InMemFile, sstable::BlockCache};
+    use crate::{
+        TXN_STATUS_CF,
+        table::{file::InMemFile, sstable::BlockCache},
+    };
 
     fn build_l0_bytes() -> Vec<u8> {
         let mut builder = L0Builder::new(1, 1024, 1.into(), ChecksumType::Crc32c, None);
@@ -545,6 +575,49 @@ mod tests {
         let value = Value::new_with_version(b"test_value2", 1);
         builder2.add(0, key, &value, None).unwrap();
         assert!(!builder2.is_empty()); // Ensure the builder is not empty after adding an entry
+    }
+
+    #[test]
+    fn test_l0_writer_keeps_current_cf_count() {
+        let table = open_l0(build_l0_bytes()).unwrap().unwrap();
+        assert_eq!(table.footer.num_cfs as usize, ACTIVE_NUM_CFS);
+        assert!(table.get_cf(TXN_STATUS_CF).is_none());
+
+        let mut builder = L0Builder::new(1, 1024, 1.into(), ChecksumType::Crc32c, None);
+        let value = Value::new_with_version(b"status", 1);
+        assert!(matches!(
+            builder.add(
+                TXN_STATUS_CF,
+                InnerKey::from_inner_buf(b"key"),
+                &value,
+                None,
+            ),
+            Err(Error::InactiveCfWrite {
+                cf: TXN_STATUS_CF,
+                active_count: ACTIVE_NUM_CFS,
+            })
+        ));
+    }
+
+    #[test]
+    fn test_l0_reader_supports_txn_status_cf() {
+        let mut builder =
+            L0Builder::new_with_num_cfs(1, 1024, 1.into(), ChecksumType::Crc32c, None, NUM_CFS);
+        let value = Value::new_with_version(b"status", 1);
+        builder
+            .add(
+                TXN_STATUS_CF,
+                InnerKey::from_inner_buf(b"key"),
+                &value,
+                None,
+            )
+            .unwrap();
+
+        let table = open_l0(builder.finish().unwrap().1.to_vec())
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.footer.num_cfs as usize, NUM_CFS);
+        assert!(table.get_cf(TXN_STATUS_CF).is_some());
     }
 
     #[test]

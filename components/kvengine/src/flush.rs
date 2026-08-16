@@ -472,6 +472,15 @@ impl Engine {
                 (1, WRITE_CF)
             };
         let checksum_type = self.comp_client.checksum_type;
+        for cf in ACTIVE_NUM_CFS..NUM_CFS {
+            if !m.get_cf(cf).is_empty() {
+                return Err(table::Error::InactiveCfWrite {
+                    cf,
+                    active_count: ACTIVE_NUM_CFS,
+                }
+                .into());
+            }
+        }
         let mut l0s = vec![];
         let mut fids = self.id_allocator.alloc_id_async(fid_count as usize).await?;
         let l0_fid = fids.pop().unwrap();
@@ -524,7 +533,7 @@ impl Engine {
             checksum_type,
             encryption_key,
         );
-        for cf in l0_builder_start_cf..NUM_CFS {
+        for cf in l0_builder_start_cf..ACTIVE_NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
                 continue;

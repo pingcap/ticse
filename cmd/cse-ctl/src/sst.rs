@@ -12,7 +12,7 @@ use std::{
 use clap::Args;
 use futures::future::join_all;
 use kvengine::{
-    CF_NAMES, EXTRA_CF, EncryptionState, IoContext, LOCK_CF, NUM_CFS, WRITE_CF,
+    CF_NAMES, EXTRA_CF, EncryptionState, IoContext, LOCK_CF, NUM_CFS, TXN_STATUS_CF, WRITE_CF,
     dfs::{DFSConfig, FileType},
     table::{
         Iterator, Value,
@@ -42,7 +42,8 @@ pub struct ShowSstArgs {
     #[clap(long)]
     pub local: Option<PathBuf>,
     /// Dump entries in the specified CF. `--dump-cf` without a value defaults
-    /// to `0` (WRITE_CF). Supported values: 0=write, 1=lock, 2=extra.
+    /// to `0` (WRITE_CF). Supported values: 0=write, 1=lock, 2=extra,
+    /// 3=txn_status.
     #[clap(long, value_name = "CF")]
     pub dump_cf: Option<Option<DumpCf>>,
 }
@@ -73,17 +74,19 @@ impl FromStr for DumpCf {
 }
 
 fn parse_dump_cf(value: &str) -> Result<usize, String> {
-    let cf = value.parse::<usize>().map_err(|_| {
-        format!(
-            "invalid CF `{value}`, expected 0 ({}) / 1 ({}) / 2 ({})",
-            CF_NAMES[WRITE_CF], CF_NAMES[LOCK_CF], CF_NAMES[EXTRA_CF]
-        )
-    })?;
+    let valid_values = || {
+        CF_NAMES
+            .iter()
+            .enumerate()
+            .map(|(cf, name)| format!("{cf} ({name})"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let cf = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid CF `{value}`, expected {}", valid_values()))?;
     if cf >= NUM_CFS {
-        return Err(format!(
-            "invalid CF `{value}`, expected 0 ({}) / 1 ({}) / 2 ({})",
-            CF_NAMES[WRITE_CF], CF_NAMES[LOCK_CF], CF_NAMES[EXTRA_CF]
-        ));
+        return Err(format!("invalid CF `{value}`, expected {}", valid_values()));
     }
     Ok(cf)
 }
@@ -266,7 +269,7 @@ fn print_sstable_cf_dump(tbl: &SsTable, cf: usize, indent: usize) {
 fn print_cf_dump_body(tbl: &SsTable, cf: usize, indent: usize) {
     match cf {
         WRITE_CF => print_write_cf_dump_body(tbl, indent),
-        LOCK_CF | EXTRA_CF => print_raw_cf_dump_body(tbl, indent),
+        LOCK_CF | EXTRA_CF | TXN_STATUS_CF => print_raw_cf_dump_body(tbl, indent),
         _ => unreachable!("validated by clap"),
     }
 }

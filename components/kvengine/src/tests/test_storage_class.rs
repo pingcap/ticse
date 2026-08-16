@@ -7,7 +7,7 @@ use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
 use test_util::init_log_for_test;
 
 use crate::{
-    LOCK_CF, STORAGE_CLASS_KEY, Shard, ShardRange, StorageClassStats, WRITE_CF,
+    LOCK_CF, STORAGE_CLASS_KEY, Shard, ShardRange, StorageClassStats, TXN_STATUS_CF, WRITE_CF,
     ia::util::IaManagerOptionsBuilder,
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table::sstable::{BlockCache, L0Table},
@@ -31,10 +31,10 @@ fn test_stats_and_gc() {
     let f01 = new_l0table_file(
         &engine,
         1,
-        [0, 0, 0],
-        [200, 200, 0],
+        [0, 0, 0, 0],
+        [200, 200, 0, 0],
         200,
-        [false, false, false],
+        [false, false, false, false],
     );
     let t00 = L0Table::new(
         f01,
@@ -71,7 +71,12 @@ fn test_stats_and_gc() {
 
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_l0_tbls(vec![t00.clone()]);
-        builder.set_cfs([cf_builder.build(), lock_cf_builder.build(), ShardCf::new(2)]);
+        builder.set_cfs([
+            cf_builder.build(),
+            lock_cf_builder.build(),
+            ShardCf::new(2),
+            ShardCf::new(TXN_STATUS_CF),
+        ]);
         shard.set_data(builder.build());
 
         let stats = shard.get_stats();
@@ -103,7 +108,12 @@ fn test_stats_and_gc() {
         let mut lock_cf_builder = ShardCfBuilder::new(LOCK_CF);
         lock_cf_builder.add_table(t_lock.clone(), 2);
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        builder.set_cfs([cf_builder.build(), lock_cf_builder.build(), ShardCf::new(2)]);
+        builder.set_cfs([
+            cf_builder.build(),
+            lock_cf_builder.build(),
+            ShardCf::new(2),
+            ShardCf::new(TXN_STATUS_CF),
+        ]);
         shard.set_data(builder.build());
 
         let ia_kv_size = t11.kv_size + t12.kv_size + t13.kv_size;
@@ -153,7 +163,12 @@ fn test_stats_and_gc() {
         lock_cf_builder.add_table(t_lock.clone(), 2);
 
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        builder.set_cfs([cf_builder.build(), lock_cf_builder.build(), ShardCf::new(2)]);
+        builder.set_cfs([
+            cf_builder.build(),
+            lock_cf_builder.build(),
+            ShardCf::new(2),
+            ShardCf::new(TXN_STATUS_CF),
+        ]);
         shard.set_data(builder.build());
 
         let stats = shard.get_stats();
@@ -234,7 +249,12 @@ fn test_stats_and_gc() {
 
         let mut builder = ShardDataBuilder::new(new_shard.get_data());
         builder.set_l0_tbls(vec![t00.clone()]);
-        builder.set_cfs([cf_builder.build(), lock_cf_builder.build(), ShardCf::new(2)]);
+        builder.set_cfs([
+            cf_builder.build(),
+            lock_cf_builder.build(),
+            ShardCf::new(2),
+            ShardCf::new(TXN_STATUS_CF),
+        ]);
         new_shard.set_data(builder.build());
 
         let total_kv_size = t00.kv_size() / 2 + t11.kv_size + t12.kv_size / 2 + t13.kv_size / 2;
