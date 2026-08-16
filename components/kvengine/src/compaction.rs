@@ -61,7 +61,7 @@ use crate::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
         RemoteCompaction, RemoteCompactorIsBusy, TableError,
     },
-    Iterator, LOCK_CF, WRITE_CF, dfs,
+    Iterator, LOCK_CF, TXN_STATUS_CF, TxnStatusEvent, TxnStatusValue, WRITE_CF, dfs,
     dfs::FileType,
     metrics::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
@@ -112,24 +112,14 @@ const MAX_SKIP_L1_TABLES: usize = 16;
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
 #[inline]
-fn ensure_cf_write_active(cf: usize) -> Result<()> {
-    if cf < ACTIVE_NUM_CFS {
+fn ensure_cf_supported(cf: usize) -> Result<()> {
+    if cf < NUM_CFS {
         return Ok(());
     }
-    Err(table::Error::InactiveCfWrite {
-        cf,
-        active_count: ACTIVE_NUM_CFS,
-    }
-    .into())
-}
-
-fn ensure_l0_write_active(l0: &sstable::L0Table) -> Result<()> {
-    for cf in ACTIVE_NUM_CFS..NUM_CFS {
-        if l0.get_cf(cf).is_some() {
-            return ensure_cf_write_active(cf);
-        }
-    }
-    Ok(())
+    Err(CompactionNotRetryable(format!(
+        "unsupported compaction CF {cf}, max {}",
+        NUM_CFS - 1
+    )))
 }
 
 fn validate_l0_compaction_cf_count(compaction: &L0Compaction) -> Result<()> {
@@ -1717,17 +1707,18 @@ impl Engine {
         let mut col_overlaps = vec![];
         let mut total_size = 0;
         for t in &data.l0_tbls {
-            if truncate_ts < t.max_ts() {
+            // TXN_STATUS_CF is versioned by Raft SnapVersion, not TSO. Any L0
+            // file that represents it must be inspected value-by-value.
+            if t.get_cf(TXN_STATUS_CF).is_some() || truncate_ts < t.max_ts() {
                 overlaps.push((t.id(), 0, -1));
                 total_size += t.size();
             }
         }
         data.for_each_level(|cf, lh| {
-            if cf >= ACTIVE_NUM_CFS {
-                return false;
-            }
             for t in lh.tables.iter() {
-                if truncate_ts < t.max_ts {
+                // A TXN_STATUS_CF table's max version is a Raft SnapVersion,
+                // so it cannot prove that every event predates truncate_ts.
+                if cf == TXN_STATUS_CF || truncate_ts < t.max_ts {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
                     total_size += t.size();
                 }
@@ -2307,7 +2298,15 @@ impl Engine {
             total_size += l0.size();
         }
 
-        for cf in 0..ACTIVE_NUM_CFS {
+        let compaction_cf_count = (ACTIVE_NUM_CFS..NUM_CFS)
+            .rev()
+            .find(|cf| {
+                l0_input_indices
+                    .iter()
+                    .any(|index| data.l0_tbls[*index].get_cf(*cf).is_some())
+            })
+            .map_or(ACTIVE_NUM_CFS, |cf| cf + 1);
+        for cf in 0..compaction_cf_count {
             let lh = data.get_cf(cf).get_level(1);
             let mut l1_tbls = vec![];
             for tbl in lh.tables.as_slice() {
@@ -2820,7 +2819,7 @@ impl Engine {
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         let mut num_ln_files = 0;
-        for (cf, shard_cf) in data.cfs[..ACTIVE_NUM_CFS].iter().enumerate() {
+        for (cf, shard_cf) in data.cfs.iter().enumerate() {
             let mut ssts_for_cf = vec![];
             for lh in &shard_cf.levels {
                 if lh.tables.is_empty() {
@@ -5079,15 +5078,15 @@ async fn compact_destroy_range(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
-            ensure_l0_write_active(&t)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
-            let mut builder = L0Builder::new(
+            let mut builder = L0Builder::new_with_num_cfs(
                 new_id,
                 block_size,
                 t.snap_version(),
                 checksum_type,
                 ctx.encryption_key.clone(),
+                t.persisted_num_cfs(),
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
@@ -5112,7 +5111,7 @@ async fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            ensure_cf_write_active(cf as usize)?;
+            ensure_cf_supported(cf as usize)?;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
@@ -5377,20 +5376,28 @@ async fn compact_truncate_ts(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
-            ensure_l0_write_active(&t)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
-            let mut builder = L0Builder::new(
+            let mut builder = L0Builder::new_with_num_cfs(
                 new_id,
                 block_size,
                 t.snap_version(),
                 checksum_type,
                 ctx.encryption_key.clone(),
+                t.persisted_num_cfs(),
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
                     iter.rewind();
+                    if cf == TXN_STATUS_CF {
+                        output_rows += truncate_txn_status_entries(
+                            iter.as_mut(),
+                            truncate_ts,
+                            |key, value| Ok(builder.add(cf, key.as_ref(), value, None)?),
+                        )?;
+                        continue;
+                    }
                     while iter.valid() {
                         let key = iter.key();
                         let value = iter.value();
@@ -5410,7 +5417,7 @@ async fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            ensure_cf_write_active(cf as usize)?;
+            ensure_cf_supported(cf as usize)?;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
@@ -5425,16 +5432,23 @@ async fn compact_truncate_ts(
             );
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
-            while iter.valid() {
-                let key = iter.key();
-                let value = iter.value();
-                // Keep data in LOCK_CF. Locks would be resolved by TiDB.
-                // TODO: handle async commit
-                if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                    builder.add(key, &value, None)?;
-                    output_rows += 1;
+            if cf as usize == TXN_STATUS_CF {
+                output_rows +=
+                    truncate_txn_status_entries(iter.as_mut(), truncate_ts, |key, value| {
+                        Ok(builder.add(key.as_ref(), value, None)?)
+                    })?;
+            } else {
+                while iter.valid() {
+                    let key = iter.key();
+                    let value = iter.value();
+                    // Keep data in LOCK_CF. Locks would be resolved by TiDB.
+                    // TODO: handle async commit
+                    if cf as usize == LOCK_CF || value.version <= truncate_ts {
+                        builder.add(key, &value, None)?;
+                        output_rows += 1;
+                    }
+                    iter.next_all_version();
                 }
-                iter.next_all_version();
             }
             if builder.is_empty() {
                 continue;
@@ -5658,15 +5672,15 @@ async fn compact_trim_over_bound(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
-            ensure_l0_write_active(&t)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
-            let mut builder = L0Builder::new(
+            let mut builder = L0Builder::new_with_num_cfs(
                 new_id,
                 block_size,
                 t.snap_version(),
                 checksum_tp,
                 ctx.encryption_key.clone(),
+                t.persisted_num_cfs(),
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
@@ -5689,7 +5703,7 @@ async fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            ensure_cf_write_active(cf as usize)?;
+            ensure_cf_supported(cf as usize)?;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
@@ -6022,6 +6036,191 @@ fn persist_blob_table(
     });
 }
 
+fn txn_status_compaction_error(key: InnerKey<'_>, detail: impl std::fmt::Display) -> crate::Error {
+    CompactionNotRetryable(format!(
+        "invalid transaction-status history for key {:?}: {}",
+        key, detail
+    ))
+}
+
+fn decode_txn_status_value(key: InnerKey<'_>, value: table::Value) -> Result<TxnStatusValue> {
+    if value.is_deleted() || value.is_blob_ref() || !value.user_meta().is_empty() {
+        return Err(txn_status_compaction_error(
+            key,
+            "expected a plain, non-tombstone value",
+        ));
+    }
+    if value.version == 0 {
+        return Err(txn_status_compaction_error(key, "zero Raft SnapVersion"));
+    }
+    TxnStatusValue::decode(value.get_value()).map_err(|err| txn_status_compaction_error(key, err))
+}
+
+fn truncate_txn_status_entries<F>(
+    iter: &mut dyn table::Iterator,
+    truncate_ts: u64,
+    mut add: F,
+) -> Result<u64>
+where
+    F: FnMut(&OwnedInnerKey, &table::Value) -> Result<()>,
+{
+    let mut output_rows = 0;
+    while iter.valid() {
+        let key = OwnedInnerKey::from(iter.key());
+        let mut retained_versions = Vec::new();
+        let mut all_events = Vec::new();
+        let mut retained_events = Vec::new();
+        while iter.valid() && iter.key() == key.as_ref() {
+            let value = iter.value();
+            let mut events = decode_txn_status_value(key.as_ref(), value)?.into_events();
+            all_events.extend(events.iter().copied());
+            events.retain(|event| match event {
+                TxnStatusEvent::Rollback { start_ts } => *start_ts <= truncate_ts,
+                TxnStatusEvent::Commit { commit_ts, .. } => *commit_ts <= truncate_ts,
+            });
+            if !events.is_empty() {
+                retained_events.extend(events.iter().copied());
+                let encoded = TxnStatusValue::new(events)
+                    .map_err(|err| txn_status_compaction_error(key.as_ref(), err))?
+                    .encode();
+                retained_versions.push((value.version, encoded));
+            }
+            iter.next_all_version();
+        }
+
+        // Validate the complete merged history before applying the time
+        // boundary, so truncation cannot conceal pre-existing conflicts.
+        TxnStatusValue::new(all_events)
+            .map_err(|err| txn_status_compaction_error(key.as_ref(), err))?;
+        if !retained_events.is_empty() {
+            TxnStatusValue::new(retained_events)
+                .map_err(|err| txn_status_compaction_error(key.as_ref(), err))?;
+        }
+        for (version, encoded) in retained_versions {
+            let value = table::Value::new_with_meta_version(0, version, 0, &encoded);
+            add(&key, &value)?;
+            output_rows += 1;
+        }
+    }
+    Ok(output_rows)
+}
+
+fn encode_compacted_txn_status_events(
+    key: InnerKey<'_>,
+    events: Vec<TxnStatusEvent>,
+    gc_safe_point: u64,
+) -> Result<Option<Bytes>> {
+    let mut events = TxnStatusValue::new(events)
+        .map_err(|err| txn_status_compaction_error(key, err))?
+        .into_events();
+    events.retain(|event| event.start_ts() >= gc_safe_point);
+    if events.is_empty() {
+        return Ok(None);
+    }
+    TxnStatusValue::new(events)
+        .map(|value| Some(value.encode()))
+        .map_err(|err| txn_status_compaction_error(key, err))
+}
+
+async fn compact_txn_status_cf(
+    ctx: &CompactionCtx,
+    iter: &mut Box<dyn table::Iterator>,
+    gc_safe_point: u64,
+    opts: dfs::Options,
+    target_lvl: u32,
+    sst_config: &TableBuilderOptions,
+    id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
+) -> Result<Vec<TableCreate>> {
+    let start = ctx.req.inner_start();
+    let end = ctx.req.inner_end();
+    let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len().max(1));
+    let mut cur_sst_id = id_allocator.alloc_id().await?;
+    let mut builder = sstable::Builder::new(
+        cur_sst_id,
+        sst_config.block_size,
+        sst_config.compression_tps[target_lvl as usize - 1],
+        ctx.compression_lvl,
+        ctx.checksum_type,
+        ctx.encryption_key.clone(),
+    );
+    let mut output_compressed_bytes = 0;
+    let mut output_rows = 0;
+    let mut pending_files = 0;
+
+    iter.seek(start);
+    while iter.valid() && iter.key() < end {
+        let key = OwnedInnerKey::from(iter.key());
+        let mut newest_version = 0;
+        let mut events = Vec::new();
+        while iter.valid() && iter.key() == key.as_ref() {
+            let value = iter.value();
+            newest_version = newest_version.max(value.version);
+            let decoded = decode_txn_status_value(key.as_ref(), value)?;
+            events.extend(decoded.into_events());
+            iter.next_all_version();
+        }
+
+        let Some(encoded) =
+            encode_compacted_txn_status_events(key.as_ref(), events, gc_safe_point)?
+        else {
+            continue;
+        };
+
+        if !builder.is_empty() && builder.estimated_size() > sst_config.max_table_size {
+            pending_files += 1;
+            persist_sst(
+                cur_sst_id,
+                TXN_STATUS_CF,
+                target_lvl,
+                &mut builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                &mut output_compressed_bytes,
+            );
+            cur_sst_id = id_allocator.alloc_id().await?;
+            builder.reset(cur_sst_id);
+        }
+
+        let value = table::Value::new_with_meta_version(0, newest_version, 0, &encoded);
+        builder.add(key.as_ref(), &value, None)?;
+        output_rows += 1;
+    }
+
+    if !builder.is_empty() {
+        pending_files += 1;
+        persist_sst(
+            cur_sst_id,
+            TXN_STATUS_CF,
+            target_lvl,
+            &mut builder,
+            tx,
+            ctx.dfs.clone(),
+            opts,
+            &mut output_compressed_bytes,
+        );
+    }
+
+    let mut errors = Vec::new();
+    let mut creates = Vec::new();
+    for _ in 0..pending_files {
+        match rx.recv().await.unwrap() {
+            Err(err) => errors.push(err),
+            Ok(FilePersistResult::TableCreate(create)) => creates.push(create),
+            Ok(FilePersistResult::BlobTableCreate(_)) => {
+                unreachable!("transaction-status compaction cannot create blob tables")
+            }
+        }
+    }
+    if let Some(err) = errors.pop() {
+        return Err(err.into());
+    }
+    stats.output_compressed_from_sst += output_compressed_bytes;
+    stats.output_rows_from_sst += output_rows;
+    Ok(creates)
+}
+
 const COMPACTION_TYPE_L0: &str = "l0";
 const COMPACTION_TYPE_L0_FILE_GC: &str = "l0_file_gc";
 const COMPACTION_TYPE_L1_PLUS: &str = "l1_plus";
@@ -6250,12 +6449,20 @@ async fn compact_for_cf(
     let shard_id = ctx.req.shard_id;
     let start = ctx.req.inner_start();
     let end = ctx.req.inner_end();
-    if cf >= ACTIVE_NUM_CFS {
-        iter.seek(start);
-        if iter.valid() && iter.key() < end {
-            ensure_cf_write_active(cf)?;
-        }
-        return Ok((vec![], vec![]));
+    ensure_cf_supported(cf)?;
+    if cf == TXN_STATUS_CF {
+        let creates = compact_txn_status_cf(
+            ctx,
+            iter,
+            gc_safe_point,
+            opts,
+            target_lvl,
+            sst_config,
+            id_allocator,
+            stats,
+        )
+        .await?;
+        return Ok((creates, vec![]));
     }
     let fs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
@@ -6615,6 +6822,9 @@ async fn l0_compact(
         if !l1_tbls.is_empty() {
             let iter = ConcatIterator::new_with_tables(l1_tbls, false, false);
             iters.push(Box::new(iter));
+        }
+        if iters.is_empty() {
+            continue;
         }
         let mut iter = table::new_merge_iterator(iters, false);
         let (sst_creates, bt_creates) = compact_for_cf(
@@ -8886,10 +9096,56 @@ mod tests {
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
-    use crate::table::fts::{
-        IntPk, new_tracked_index_meta,
-        test_util::{SchemaBuilder, new_schema_file},
+    use crate::table::{
+        fts::{
+            IntPk, new_tracked_index_meta,
+            test_util::{SchemaBuilder, new_schema_file},
+        },
+        sstable::test_util::{TEST_ID_ALLOC, new_table_builder_for_test},
     };
+
+    fn build_txn_status_iter(
+        entries: Vec<(&'static [u8], u64, Vec<TxnStatusEvent>)>,
+    ) -> Box<dyn table::Iterator> {
+        let id = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed);
+        let mut builder = new_table_builder_for_test(id);
+        for (key, version, events) in entries {
+            let encoded = TxnStatusValue::new(events).unwrap().encode();
+            let value = table::Value::new_with_meta_version(0, version, 0, &encoded);
+            builder
+                .add(InnerKey::from_inner_buf(key), &value, None)
+                .unwrap();
+        }
+        let mut data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut data).unwrap();
+        let table = SsTable::new(
+            Arc::new(InMemFile::new(id, data.into())),
+            BlockCache::None,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap();
+        table.new_iterator(false, false)
+    }
+
+    fn truncate_txn_status_for_test(
+        entries: Vec<(&'static [u8], u64, Vec<TxnStatusEvent>)>,
+        truncate_ts: u64,
+    ) -> Result<Vec<(Vec<u8>, u64, Vec<TxnStatusEvent>)>> {
+        let mut iter = build_txn_status_iter(entries);
+        iter.rewind();
+        let mut output = Vec::new();
+        truncate_txn_status_entries(iter.as_mut(), truncate_ts, |key, value| {
+            output.push((
+                key.to_vec(),
+                value.version,
+                TxnStatusValue::decode(value.get_value())
+                    .map_err(|err| txn_status_compaction_error(key.as_ref(), err))?
+                    .into_events(),
+            ));
+            Ok(())
+        })?;
+        Ok(output)
+    }
 
     // The leftward expansion must stop once folding in the next same-level
     // neighbor would push the merge past `max_expand_size`, mirroring the
@@ -8959,14 +9215,110 @@ mod tests {
     }
 
     #[test]
-    fn test_inactive_cf_compaction_write_is_rejected() {
-        ensure_cf_write_active(WRITE_CF).unwrap();
+    fn test_lifecycle_compaction_accepts_supported_inactive_cf() {
+        ensure_cf_supported(WRITE_CF).unwrap();
+        ensure_cf_supported(TXN_STATUS_CF).unwrap();
         assert!(matches!(
-            ensure_cf_write_active(TXN_STATUS_CF),
-            Err(TableError(table::Error::InactiveCfWrite {
-                cf: TXN_STATUS_CF,
-                active_count: ACTIVE_NUM_CFS,
-            }))
+            ensure_cf_supported(NUM_CFS),
+            Err(CompactionNotRetryable(message))
+                if message.contains("unsupported compaction CF")
+        ));
+    }
+
+    #[test]
+    fn test_txn_status_truncate_uses_event_ts_and_keeps_prefix_keys_isolated() {
+        let output = truncate_txn_status_for_test(
+            vec![
+                (
+                    b"_sys_user_a",
+                    1_000,
+                    vec![
+                        TxnStatusEvent::rollback(110),
+                        TxnStatusEvent::commit(10, 90),
+                    ],
+                ),
+                (b"_sys_user_a", 1, vec![TxnStatusEvent::rollback(20)]),
+                (
+                    b"_sys_user_admin",
+                    900,
+                    vec![TxnStatusEvent::commit(30, 95)],
+                ),
+                (b"_sys_user_admin", 2, vec![TxnStatusEvent::commit(40, 105)]),
+            ],
+            100,
+        )
+        .unwrap();
+
+        assert_eq!(
+            output,
+            vec![
+                (
+                    b"_sys_user_a".to_vec(),
+                    1_000,
+                    vec![TxnStatusEvent::commit(10, 90)],
+                ),
+                (
+                    b"_sys_user_a".to_vec(),
+                    1,
+                    vec![TxnStatusEvent::rollback(20)],
+                ),
+                (
+                    b"_sys_user_admin".to_vec(),
+                    900,
+                    vec![TxnStatusEvent::commit(30, 95)],
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_txn_status_truncate_rejects_cross_version_conflict_before_output() {
+        let err = truncate_txn_status_for_test(
+            vec![
+                (b"_sys_user_a", 200, vec![TxnStatusEvent::rollback(10)]),
+                (b"_sys_user_a", 100, vec![TxnStatusEvent::commit(10, 20)]),
+            ],
+            5,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            CompactionNotRetryable(message)
+                if message.contains("conflicting transaction-status events")
+        ));
+    }
+
+    #[test]
+    fn test_txn_status_gc_uses_start_ts_and_validates_merged_history() {
+        let key = InnerKey::from_inner_buf(b"_sys_user_a");
+        let encoded = encode_compacted_txn_status_events(
+            key,
+            vec![
+                TxnStatusEvent::commit(10, 1_000),
+                TxnStatusEvent::rollback(20),
+                TxnStatusEvent::rollback(20),
+            ],
+            15,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            TxnStatusValue::decode(&encoded).unwrap().events(),
+            &[TxnStatusEvent::rollback(20)]
+        );
+
+        assert!(matches!(
+            encode_compacted_txn_status_events(
+                key,
+                vec![
+                    TxnStatusEvent::rollback(20),
+                    TxnStatusEvent::commit(20, 30),
+                ],
+                100,
+            ),
+            Err(CompactionNotRetryable(message))
+                if message.contains("conflicting transaction-status events")
         ));
     }
 
