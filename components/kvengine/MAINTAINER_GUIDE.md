@@ -209,6 +209,11 @@ Why:
 - If one Raft apply batch contains multiple status events for the same raw key,
   the status codec must group them into one deterministically ordered value;
   equal `(raw key, SnapVersion)` entries must never rely on insertion order.
+- All rfstore transaction-status apply paths and the BTree test projection use
+  `WriteBatch::write_txn_status`. Its key input is the complete outer key and
+  its format argument is explicit. Production apply remains pinned to the
+  legacy format until replicated shard state supplies the activation decision;
+  the inactive-CF guard rejects an early `txn_status` selection.
 - Activation is a reader-first format transition. Every Store and remote
   compactor must understand four-CF files and the status value codec before a
   Raft-ordered, persisted shard activation epoch can switch writers from legacy

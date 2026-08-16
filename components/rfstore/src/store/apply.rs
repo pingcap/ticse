@@ -23,8 +23,8 @@ use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
     PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
-    encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
+    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, TxnStatusEvent, TxnStatusWriteFormat, UserMeta, WRITE_CF,
+    WriteBatch, encryption_state_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
@@ -95,6 +95,9 @@ use crate::{
     },
 };
 
+// Keep production apply on the existing layout until a replicated shard
+// activation epoch selects the prefix-safe format on every replica.
+const TXN_STATUS_WRITE_FORMAT: TxnStatusWriteFormat = TxnStatusWriteFormat::LegacyExtraCf;
 const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
 
 pub(crate) struct PendingCmd {
@@ -750,15 +753,11 @@ impl Applier {
         let user_meta = &UserMeta::new(start_ts, commit_ts).to_array()[..];
         match lock.lock_type {
             LockType::Lock | LockType::Pessimistic => {
-                let op_lock_key = mvcc::encode_extra_txn_status_key(key, start_ts);
-                wb.put(
-                    mvcc::EXTRA_CF,
-                    op_lock_key.chunk(),
-                    &[0],
-                    0,
-                    user_meta,
-                    commit_ts,
-                )
+                wb.write_txn_status(
+                    TXN_STATUS_WRITE_FORMAT,
+                    key,
+                    TxnStatusEvent::commit(start_ts, commit_ts),
+                );
             }
             LockType::Put => {
                 let val = lock.short_value.unwrap();
@@ -860,15 +859,10 @@ impl Applier {
             // up a stale pessimistic lock without creating a write record.
             assert!(delete_lock);
         } else {
-            let rollback_key = mvcc::encode_extra_txn_status_key(key, start_ts);
-            let user_meta = &mvcc::UserMeta::new(start_ts, 0).to_array()[..];
-            wb.put(
-                mvcc::EXTRA_CF,
-                rollback_key.chunk(),
-                &[0],
-                0,
-                user_meta,
-                start_ts,
+            wb.write_txn_status(
+                TXN_STATUS_WRITE_FORMAT,
+                key,
+                TxnStatusEvent::rollback(start_ts),
             );
         }
         if delete_lock {
@@ -899,15 +893,10 @@ impl Applier {
         let start_ts = write.start_ts.into_inner();
         match write.write_type {
             WriteType::Lock => {
-                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
-                let op_lock_key = mvcc::encode_extra_txn_status_key(key, start_ts);
-                wb.put(
-                    mvcc::EXTRA_CF,
-                    op_lock_key.chunk(),
-                    &[0],
-                    0,
-                    &user_meta,
-                    commit_ts,
+                wb.write_txn_status(
+                    TXN_STATUS_WRITE_FORMAT,
+                    key,
+                    TxnStatusEvent::commit(start_ts, commit_ts),
                 );
             }
             WriteType::Rollback => {
@@ -1015,15 +1004,10 @@ impl Applier {
             let is_primary = lock_txn_file.contains_key(InnerKey::from_outer_key(primary_key));
             if is_primary {
                 if txn_file_um.is_rollback() {
-                    let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
-                    let user_meta = UserMeta::new(start_ts, 0).to_array();
-                    wb.put(
-                        EXTRA_CF,
-                        rollback_key.chunk(),
-                        &[0],
-                        0,
-                        &user_meta,
-                        start_ts,
+                    wb.write_txn_status(
+                        TXN_STATUS_WRITE_FORMAT,
+                        primary_key,
+                        TxnStatusEvent::rollback(start_ts),
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
@@ -1043,15 +1027,10 @@ impl Applier {
                     // use async_commit for txn file, so there is no need to
                     // write the secondary locks.
                     if primary_lock.lock_type == LockType::Lock {
-                        let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
-                        let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
-                        wb.put(
-                            EXTRA_CF,
-                            op_lock_key.chunk(),
-                            &[0],
-                            0,
-                            &user_meta,
-                            txn_file_um.commit_ts,
+                        wb.write_txn_status(
+                            TXN_STATUS_WRITE_FORMAT,
+                            primary_key,
+                            TxnStatusEvent::commit(start_ts, txn_file_um.commit_ts),
                         );
                     }
                 }
@@ -1208,8 +1187,11 @@ impl Applier {
                     self.record_write_stat(k, v);
                     let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
                     if is_extra {
-                        let op_lock_key = mvcc::encode_extra_txn_status_key(k, start_ts);
-                        wb.put(mvcc::EXTRA_CF, &op_lock_key, &[0], 0, &user_meta, commit_ts);
+                        wb.write_txn_status(
+                            TXN_STATUS_WRITE_FORMAT,
+                            k,
+                            TxnStatusEvent::commit(start_ts, commit_ts),
+                        );
                     } else {
                         wb.put(mvcc::WRITE_CF, k, v, 0, &user_meta, commit_ts);
                     }
@@ -4099,6 +4081,11 @@ mod tests {
 
     use super::*;
     use crate::store::tests::new_test_engines;
+
+    #[test]
+    fn test_txn_status_write_format_stays_legacy_before_activation() {
+        assert_eq!(TXN_STATUS_WRITE_FORMAT, TxnStatusWriteFormat::LegacyExtraCf);
+    }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);

@@ -127,16 +127,39 @@ impl WriteBatch {
         self.prepared_txn_file.take()
     }
 
-    /// Records a transaction-status event under the complete logical key.
+    /// Writes a transaction-status event using the explicitly selected
+    /// replicated format.
     ///
-    /// Events remain pending until `materialize_txn_statuses` assigns the
-    /// replicated Raft `SnapVersion`. No timestamp is appended to the key.
-    pub fn record_txn_status(&mut self, key: &[u8], event: TxnStatusEvent) {
-        let inner_key = InnerKey::from_outer_key(key);
-        self.pending_txn_statuses
-            .entry(Bytes::copy_from_slice(&inner_key))
-            .or_default()
-            .push(event);
+    /// `key` is the complete outer key, including its API v2 keyspace prefix.
+    /// The batch normalizes it into the table-layer inner-key domain.
+    ///
+    /// `TxnStatusCf` events remain pending until the engine assigns the Raft
+    /// `SnapVersion`. The inactive-CF guard rejects such batches until the
+    /// cluster-wide format transition is implemented.
+    pub fn write_txn_status(
+        &mut self,
+        format: TxnStatusWriteFormat,
+        key: &[u8],
+        event: TxnStatusEvent,
+    ) {
+        match format {
+            TxnStatusWriteFormat::LegacyExtraCf => {
+                let status_key = encode_extra_txn_status_key(key, event.start_ts());
+                let user_meta = UserMeta::new(event.start_ts(), event.commit_ts()).to_array();
+                let version = match event {
+                    TxnStatusEvent::Rollback { start_ts } => start_ts,
+                    TxnStatusEvent::Commit { commit_ts, .. } => commit_ts,
+                };
+                self.put(EXTRA_CF, &status_key, &[0], 0, &user_meta, version);
+            }
+            TxnStatusWriteFormat::TxnStatusCf => {
+                let inner_key = InnerKey::from_outer_key(key);
+                self.pending_txn_statuses
+                    .entry(Bytes::copy_from_slice(&inner_key))
+                    .or_default()
+                    .push(event);
+            }
+        }
     }
 
     /// Groups all events for one key into one canonical value at
@@ -599,7 +622,11 @@ mod tests {
     #[test]
     fn test_write_batch_validation_rejects_pending_inactive_txn_status() {
         let mut wb = WriteBatch::default();
-        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            b"key",
+            TxnStatusEvent::rollback(10),
+        );
 
         assert!(matches!(
             wb.validate_active_cfs(),
@@ -608,6 +635,33 @@ mod tests {
                 active_count: ACTIVE_NUM_CFS,
             })
         ));
+    }
+
+    #[test]
+    fn test_txn_status_legacy_writer_preserves_extra_cf_layout() {
+        fn check(event: TxnStatusEvent, expected_version: u64) {
+            let mut key = ApiV2::get_txn_keyspace_prefix(1);
+            key.extend_from_slice(b"_sys_user_admin");
+            let status_key = encode_extra_txn_status_key(&key, event.start_ts());
+            let expected_inner_key = InnerKey::from_outer_key(&status_key);
+            let expected_user_meta = UserMeta::new(event.start_ts(), event.commit_ts()).to_array();
+
+            let mut wb = WriteBatch::default();
+            wb.write_txn_status(TxnStatusWriteFormat::LegacyExtraCf, &key, event);
+
+            wb.validate_active_cfs().unwrap();
+            assert_eq!(wb.cf_len(EXTRA_CF), 1);
+            assert_eq!(wb.cf_len(TXN_STATUS_CF), 0);
+            wb.get_cf(EXTRA_CF).iterate(|entry, buf, value| {
+                assert_eq!(entry.key(buf), &*expected_inner_key);
+                assert_eq!(entry.user_meta(buf), &expected_user_meta);
+                assert_eq!(entry.version, expected_version);
+                assert_eq!(value, &[0]);
+            });
+        }
+
+        check(TxnStatusEvent::commit(10, 20), 20);
+        check(TxnStatusEvent::rollback(30), 30);
     }
 
     #[test]
@@ -628,8 +682,16 @@ mod tests {
         );
 
         let mut wb = WriteBatch::default();
-        wb.record_txn_status(&outer_longer_key, TxnStatusEvent::rollback(10));
-        wb.record_txn_status(&outer_prefix_key, TxnStatusEvent::commit(20, 30));
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            &outer_longer_key,
+            TxnStatusEvent::rollback(10),
+        );
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            &outer_prefix_key,
+            TxnStatusEvent::commit(20, 30),
+        );
         wb.materialize_txn_statuses(SnapVersion::from(7)).unwrap();
 
         let mut entries = Vec::new();
@@ -652,9 +714,21 @@ mod tests {
     #[test]
     fn test_txn_status_batch_groups_same_key_events_deterministically() {
         let mut wb = WriteBatch::default();
-        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
-        wb.record_txn_status(b"key", TxnStatusEvent::commit(30, 40));
-        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            b"key",
+            TxnStatusEvent::rollback(10),
+        );
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            b"key",
+            TxnStatusEvent::commit(30, 40),
+        );
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            b"key",
+            TxnStatusEvent::rollback(10),
+        );
         wb.materialize_txn_statuses(SnapVersion::from(9)).unwrap();
 
         assert_eq!(wb.cf_len(TXN_STATUS_CF), 1);
@@ -671,8 +745,16 @@ mod tests {
     #[test]
     fn test_txn_status_batch_rejects_conflict_before_writing_cf() {
         let mut wb = WriteBatch::default();
-        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
-        wb.record_txn_status(b"key", TxnStatusEvent::commit(10, 20));
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            b"key",
+            TxnStatusEvent::rollback(10),
+        );
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            b"key",
+            TxnStatusEvent::commit(10, 20),
+        );
 
         assert_eq!(
             wb.materialize_txn_statuses(SnapVersion::from(9)),
@@ -684,7 +766,11 @@ mod tests {
     #[test]
     fn test_txn_status_batch_reset_discards_pending_events() {
         let mut wb = WriteBatch::default();
-        wb.record_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.write_txn_status(
+            TxnStatusWriteFormat::TxnStatusCf,
+            b"key",
+            TxnStatusEvent::rollback(10),
+        );
         wb.reset(1);
         wb.materialize_txn_statuses(SnapVersion::from(9)).unwrap();
         assert_eq!(wb.cf_len(TXN_STATUS_CF), 0);
