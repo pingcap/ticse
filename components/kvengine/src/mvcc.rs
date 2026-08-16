@@ -110,6 +110,27 @@ impl TxnStatusFormatState {
         }
     }
 
+    /// Whether split must remain blocked because legacy `EXTRA_CF` records
+    /// may still exist outside the logical-key range they belong to.
+    ///
+    /// Activation only stops later writes from using `raw_key || timestamp`.
+    /// It does not prove that older memtable or SST records have been migrated.
+    /// A future persisted drained state may release this gate after verifying
+    /// every storage level; the current format deliberately fails closed.
+    pub fn requires_legacy_drain_before_split(self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    /// Version-aware split gate for replay when metadata is ahead of apply.
+    /// A split at or before the activation entry is historical legacy-format
+    /// work and remains valid; only later splits require a drain proof.
+    pub fn requires_legacy_drain_before_split_at(self, split_version: u64) -> bool {
+        matches!(
+            self,
+            Self::Active { activation_version } if split_version > activation_version
+        )
+    }
+
     pub fn encode(self) -> Option<[u8; TXN_STATUS_FORMAT_PROPERTY_SIZE]> {
         match self {
             Self::Legacy => None,
@@ -545,6 +566,10 @@ mod tests {
             }
         );
         assert_eq!(active.resolve_incoming_at(active, 100).unwrap(), active);
+        assert!(!TxnStatusFormatState::Legacy.requires_legacy_drain_before_split());
+        assert!(active.requires_legacy_drain_before_split());
+        assert!(!active.requires_legacy_drain_before_split_at(42));
+        assert!(active.requires_legacy_drain_before_split_at(43));
     }
 
     #[test]

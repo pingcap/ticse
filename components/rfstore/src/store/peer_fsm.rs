@@ -84,7 +84,10 @@ use crate::{
         },
         msg::Callback,
         notify_req_region_removed,
-        peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
+        peer::{
+            ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
+            ensure_txn_status_split_safe,
+        },
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
@@ -2435,6 +2438,13 @@ impl<'a> PeerMsgHandler<'a> {
         reason: SplitReason,
     ) {
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
+            if let Err(err) = ensure_txn_status_split_safe(shard_meta, "schedule_ask_split", None) {
+                warn!("{} skip ask split because transaction-status migration is incomplete", self.peer.tag();
+                    "source" => split_source,
+                    "err" => ?err,
+                );
+                return;
+            }
             if shard_meta.has_txn_file_locks() {
                 record_txn_file_split_denied(
                     "schedule_ask_split",
@@ -2666,6 +2676,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
+            ensure_txn_status_split_safe(shard_meta, "validate_split_region", None)?;
             if shard_meta.has_txn_file_locks() {
                 record_txn_file_split_denied(
                     "validate_split_region",

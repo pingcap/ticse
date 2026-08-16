@@ -822,6 +822,12 @@ Split flow (high level).
 - `schedule_ask_split` is the last leader-local gate before PD split
   scheduling. When it sees txn file locks, it skips the PD request and returns
   without scheduling background work.
+- Transaction-status CF activation also gates split at `schedule_ask_split`,
+  `validate_split_region`, and `preprocess_pending_splits`. Activation stops new
+  legacy writes but does not prove old `raw_key || timestamp` EXTRA_CF records
+  are drained; new split paths fail closed until that proof is persisted.
+  Preprocess remains version-aware so restart can replay a historical split at
+  or before the activation boundary.
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
   longer enqueues active resolve from the split request path.
 - `on_maintenance_tick` is the only periodic scheduling path for active

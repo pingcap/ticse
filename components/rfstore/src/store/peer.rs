@@ -21,7 +21,8 @@ use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
-    STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
+    SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG, STORAGE_CLASS_KEY, ShardMeta,
+    encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -84,7 +85,7 @@ use crate::{
     store::metrics::{
         COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
         RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
-        record_txn_file_split_denied,
+        record_txn_file_split_denied, record_txn_status_split_denied,
     },
 };
 
@@ -103,6 +104,30 @@ pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
 /// TransferLeader message uses this context to indicate it's a reply to the
 /// initial request.
 pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
+
+pub(crate) fn ensure_txn_status_split_safe(
+    shard_meta: &ShardMeta,
+    phase: &'static str,
+    split_version: Option<u64>,
+) -> Result<()> {
+    let state = shard_meta.txn_status_format_state().map_err(|err| {
+        record_txn_status_split_denied(phase);
+        Error::Other(box_err!(
+            "{}: invalid transaction-status state: {}",
+            SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG,
+            err
+        ))
+    })?;
+    let blocked = split_version.map_or_else(
+        || state.requires_legacy_drain_before_split(),
+        |version| state.requires_legacy_drain_before_split_at(version),
+    );
+    if blocked {
+        record_txn_status_split_denied(phase);
+        return Err(Error::Other(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG.into()));
+    }
+    Ok(())
+}
 
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
@@ -3120,6 +3145,11 @@ impl PreprocessRef<'_> {
                 })?;
             return Err(Error::KeyErrors(key_errs));
         }
+        ensure_txn_status_split_safe(
+            shard_meta,
+            "preprocess_pending_splits",
+            Some(shard_meta.base_version + entry.index),
+        )?;
 
         let regions = split_gen_new_region_metas(
             self.store_id(),
