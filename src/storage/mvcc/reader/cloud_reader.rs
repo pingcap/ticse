@@ -1,10 +1,10 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{ops::Deref, sync::Arc};
+use std::{collections::BTreeMap, ops::Deref, sync::Arc};
 
 use bytes::Bytes;
-use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF, table::InnerKey};
+use kvengine::{EXTRA_CF, LOCK_CF, TxnStatusEvent, UserMeta, WRITE_CF, table::InnerKey};
 use raftstore::store::TxnExt;
 use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
@@ -53,6 +53,8 @@ pub struct CloudReader {
     /// Cached EXTRA_CF iterator for reuse across multiple legacy conflict
     /// checks.
     cached_extra_cf_iter: Option<kvengine::read::Iterator>,
+    /// Decoded CF3 history for the most recently inspected logical key.
+    cached_txn_statuses: Option<(Bytes, Vec<TxnStatusEvent>)>,
 }
 
 impl CloudReader {
@@ -71,6 +73,7 @@ impl CloudReader {
             extra_cf_scan_mode,
             statistics: tikv_kv::Statistics::default(),
             cached_extra_cf_iter: None,
+            cached_txn_statuses: None,
         }
     }
 
@@ -141,12 +144,146 @@ impl CloudReader {
         }
     }
 
+    fn txn_status_event_to_user_meta(event: TxnStatusEvent) -> UserMeta {
+        UserMeta::new(event.start_ts(), event.commit_ts())
+    }
+
+    fn user_meta_to_txn_status_event(user_meta: UserMeta) -> TxnStatusEvent {
+        if user_meta.is_rollback() {
+            TxnStatusEvent::rollback(user_meta.start_ts)
+        } else {
+            TxnStatusEvent::commit(user_meta.start_ts, user_meta.commit_ts)
+        }
+    }
+
+    fn load_txn_statuses(&mut self, raw_key: &[u8]) -> Result<&[TxnStatusEvent]> {
+        let is_cached = self
+            .cached_txn_statuses
+            .as_ref()
+            .is_some_and(|(key, _)| key.as_ref() == raw_key);
+        if !is_cached {
+            let statuses = if self.snapshot.txn_status_cf_is_empty() {
+                Vec::new()
+            } else {
+                self.snapshot
+                    .get_txn_statuses(raw_key, self.fill_cache)
+                    .map_err(|err| {
+                        ErrorInner::Other(box_err!(
+                            "invalid TXN_STATUS_CF history for key {}: {}",
+                            log_wrappers::Value::key(raw_key),
+                            err
+                        ))
+                    })?
+            };
+            self.cached_txn_statuses = Some((Bytes::copy_from_slice(raw_key), statuses));
+        }
+        Ok(&self.cached_txn_statuses.as_ref().unwrap().1)
+    }
+
+    fn merge_status_event(
+        statuses: &mut BTreeMap<u64, TxnStatusEvent>,
+        event: TxnStatusEvent,
+        raw_key: &[u8],
+    ) -> Result<()> {
+        match statuses.get(&event.start_ts()) {
+            Some(existing) if *existing == event => Ok(()),
+            Some(existing) => Err(ErrorInner::Other(box_err!(
+                "conflicting transaction status histories for key {}, start_ts {}: {:?} != {:?}",
+                log_wrappers::Value::key(raw_key),
+                event.start_ts(),
+                existing,
+                event
+            ))
+            .into()),
+            None => {
+                statuses.insert(event.start_ts(), event);
+                Ok(())
+            }
+        }
+    }
+
+    fn lookup_txn_status_user_meta(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        Ok(self
+            .load_txn_statuses(raw_key)?
+            .iter()
+            .copied()
+            .find(|event| event.start_ts() == start_ts.into_inner())
+            .map(Self::txn_status_event_to_user_meta))
+    }
+
+    fn merge_legacy_statuses(
+        &self,
+        raw_key: &[u8],
+        statuses: &mut BTreeMap<u64, TxnStatusEvent>,
+    ) -> Result<()> {
+        let mut extra_iter =
+            self.snapshot
+                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
+        extra_iter.seek(raw_key);
+        while extra_iter.valid() && extra_iter.key().starts_with(raw_key) {
+            if !extra_key_matches_raw_key(raw_key, extra_iter.key()) {
+                extra_iter.next();
+                continue;
+            }
+            if !kvengine::table::is_deleted(extra_iter.meta()) {
+                Self::merge_status_event(
+                    statuses,
+                    Self::user_meta_to_txn_status_event(UserMeta::from_slice(
+                        extra_iter.user_meta(),
+                    )),
+                    raw_key,
+                )?;
+            }
+            extra_iter.next();
+        }
+        Ok(())
+    }
+
+    /// Returns a merged transition history when the target key has data in the
+    /// new CF. Legacy-only keys keep using the existing pruned scan paths.
+    fn load_transition_statuses(&mut self, raw_key: &[u8]) -> Result<Option<Vec<TxnStatusEvent>>> {
+        let current = self.load_txn_statuses(raw_key)?.to_vec();
+        if current.is_empty() {
+            return Ok(None);
+        }
+
+        let mut statuses = BTreeMap::new();
+        for event in current {
+            Self::merge_status_event(&mut statuses, event, raw_key)?;
+        }
+        self.merge_legacy_statuses(raw_key, &mut statuses)?;
+        Ok(Some(statuses.into_values().rev().collect()))
+    }
+
+    fn find_status_conflict(statuses: &[TxnStatusEvent], params: &ScanParams) -> Option<UserMeta> {
+        let conflict_threshold = params.conflict_threshold.into_inner();
+        for event in statuses.iter().copied() {
+            let user_meta = Self::txn_status_event_to_user_meta(event);
+            if let Some(self_start_ts) = params.detect_self_rollback {
+                if user_meta.is_rollback() && user_meta.start_ts == self_start_ts.into_inner() {
+                    return Some(user_meta);
+                }
+            }
+            if !user_meta.is_rollback() && user_meta.commit_ts > conflict_threshold {
+                return Some(user_meta);
+            }
+        }
+        None
+    }
+
     fn run_extra_cf_conflict_scan(
         &mut self,
         raw_key: &[u8],
         params: &ScanParams,
         strategy: ExtraCfScanStrategyKind,
     ) -> Result<Option<UserMeta>> {
+        if let Some(statuses) = self.load_transition_statuses(raw_key)? {
+            return Ok(Self::find_status_conflict(&statuses, params));
+        }
         match self.extra_cf_scan_mode {
             ExtraCfScanMode::Legacy => self.scan_extra_cf_for_write_conflict_full(raw_key, params),
             ExtraCfScanMode::Pruned => {
@@ -293,7 +430,7 @@ impl CloudReader {
             }
             data_iter.next().await;
         }
-        match self.get_extra(key, start_ts) {
+        match self.get_extra(key, start_ts)? {
             Some((commit_ts, write)) => Ok(TxnCommitRecord::SingleRecord { commit_ts, write }),
             None => Ok(TxnCommitRecord::None {
                 overlapped_write: None,
@@ -443,35 +580,84 @@ impl CloudReader {
     // EXTRA_CF encoding changed in PR #3484 (reverse-bits -> TiKV-style desc).
     // To avoid missing historical records, try the alternative encoding when
     // the primary lookup misses.
-    fn lookup_extra_user_meta(&self, raw_key: &[u8], start_ts: TimeStamp) -> Option<UserMeta> {
+    fn lookup_legacy_extra_user_meta(
+        &self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
         let start_ts_u64 = start_ts.into_inner();
-        let lookup = |key: &[u8]| {
-            let item = self.snapshot.get(EXTRA_CF, key, 0);
-            if !item.exists() {
-                return None;
-            }
-            let user_meta = UserMeta::from_slice(item.user_meta());
-            (user_meta.start_ts == start_ts_u64).then_some(user_meta)
-        };
-
-        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64);
-        if let Some(user_meta) = lookup(&extra_key) {
-            return Some(user_meta);
-        }
-
         let candidates = [
+            kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64),
             kvengine::encode_extra_txn_status_key_revbits(raw_key, start_ts_u64),
             kvengine::encode_extra_txn_status_key_desc(raw_key, start_ts_u64),
         ];
-        for candidate in candidates {
-            if candidate.as_ref() == extra_key.as_ref() {
+        let mut result: Option<UserMeta> = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if candidates[..index]
+                .iter()
+                .any(|seen| seen.as_ref() == candidate.as_ref())
+            {
                 continue;
             }
-            if let Some(user_meta) = lookup(candidate.as_ref()) {
-                return Some(user_meta);
+            let item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
+            if !item.exists() {
+                continue;
+            }
+
+            let user_meta = UserMeta::from_slice(item.user_meta());
+            if user_meta.start_ts != start_ts_u64 {
+                return Err(ErrorInner::Other(box_err!(
+                    "EXTRA_CF status key start_ts {} does not match value start_ts {} for key {}",
+                    start_ts,
+                    user_meta.start_ts,
+                    log_wrappers::Value::key(raw_key)
+                ))
+                .into());
+            }
+            if let Some(existing) = result {
+                if existing.commit_ts != user_meta.commit_ts {
+                    return Err(ErrorInner::Other(box_err!(
+                        "conflicting EXTRA_CF encodings for key {}, start_ts {}: {:?} != {:?}",
+                        log_wrappers::Value::key(raw_key),
+                        start_ts,
+                        existing,
+                        user_meta
+                    ))
+                    .into());
+                }
+            } else {
+                result = Some(user_meta);
             }
         }
-        None
+        Ok(result)
+    }
+
+    fn lookup_status_user_meta(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        let current = self.lookup_txn_status_user_meta(raw_key, start_ts)?;
+        let legacy = self.lookup_legacy_extra_user_meta(raw_key, start_ts)?;
+        match (current, legacy) {
+            (Some(current), Some(legacy))
+                if current.start_ts == legacy.start_ts
+                    && current.commit_ts == legacy.commit_ts =>
+            {
+                Ok(Some(current))
+            }
+            (Some(current), Some(legacy)) => Err(ErrorInner::Other(box_err!(
+                "conflicting transaction status formats for key {}, start_ts {}: TXN_STATUS_CF {:?} != EXTRA_CF {:?}",
+                log_wrappers::Value::key(raw_key),
+                start_ts,
+                current,
+                legacy
+            ))
+            .into()),
+            (Some(current), None) => Ok(Some(current)),
+            (None, Some(legacy)) => Ok(Some(legacy)),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Check for self-rollback using point lookup optimization.
@@ -481,7 +667,7 @@ impl CloudReader {
         start_ts: TimeStamp,
     ) -> Result<Option<UserMeta>> {
         Ok(self
-            .lookup_extra_user_meta(raw_key, start_ts)
+            .lookup_status_user_meta(raw_key, start_ts)?
             .filter(UserMeta::is_rollback))
     }
 
@@ -596,7 +782,11 @@ impl CloudReader {
 
     // do not use it for conflict check, use `check_write_conflict_in_extra_cf`
     // instead.
-    pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
+    pub fn get_extra(
+        &mut self,
+        key: &Key,
+        start_ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw().unwrap();
         self.get_extra_with_raw_key(&raw_key, start_ts)
     }
@@ -605,16 +795,18 @@ impl CloudReader {
         &mut self,
         raw_key: &[u8],
         start_ts: TimeStamp,
-    ) -> Option<(TimeStamp, Write)> {
-        let user_meta = self.lookup_extra_user_meta(raw_key, start_ts)?;
-        Some(if user_meta.is_rollback() {
+    ) -> Result<Option<(TimeStamp, Write)>> {
+        let Some(user_meta) = self.lookup_status_user_meta(raw_key, start_ts)? else {
+            return Ok(None);
+        };
+        Ok(Some(if user_meta.is_rollback() {
             (start_ts, Write::new(WriteType::Rollback, start_ts, None))
         } else {
             (
                 user_meta.commit_ts.into(),
                 Write::new(WriteType::Lock, start_ts, None),
             )
-        })
+        }))
     }
 
     pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
@@ -1037,30 +1229,28 @@ impl CloudReader {
 
     pub fn get_extras(&mut self, key: &Key) -> Result<Vec<(TimeStamp, Write)>> {
         let raw_key = key.to_raw().unwrap();
-        let mut writes = vec![];
-        let mut extra_iter = self
-            .snapshot
-            .new_iterator(EXTRA_CF, false, false, None, true);
-        extra_iter.seek(&raw_key);
-        while extra_iter.valid() {
-            if !extra_iter.key().starts_with(&raw_key) {
-                break;
-            }
-            if !extra_key_matches_raw_key(&raw_key, extra_iter.key()) {
-                extra_iter.next();
-                continue;
-            }
-
-            let um = UserMeta::from_slice(extra_iter.user_meta());
-            let (ts, write_type) = if um.is_rollback() {
-                (um.start_ts, WriteType::Rollback)
-            } else {
-                (um.commit_ts, WriteType::Lock)
-            };
-            writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
-            extra_iter.next();
+        let mut statuses = BTreeMap::new();
+        for event in self.load_txn_statuses(&raw_key)?.iter().copied() {
+            Self::merge_status_event(&mut statuses, event, &raw_key)?;
         }
-        Ok(writes)
+        self.merge_legacy_statuses(&raw_key, &mut statuses)?;
+
+        Ok(statuses
+            .into_iter()
+            .rev()
+            .map(|(_, event)| {
+                let user_meta = Self::txn_status_event_to_user_meta(event);
+                let (ts, write_type) = if user_meta.is_rollback() {
+                    (user_meta.start_ts, WriteType::Rollback)
+                } else {
+                    (user_meta.commit_ts, WriteType::Lock)
+                };
+                (
+                    ts.into(),
+                    Write::new(write_type, user_meta.start_ts.into(), None),
+                )
+            })
+            .collect())
     }
 
     pub fn take_statistics(&mut self) -> tikv_kv::Statistics {
@@ -1087,9 +1277,43 @@ pub fn parse_write(user_meta: &UserMeta, value: &[u8]) -> (TimeStamp, Write) {
 
 #[cfg(test)]
 mod tests {
-    use kvengine::UserMeta;
+    use std::collections::BTreeMap;
+
+    use api_version::ApiV2;
+    use kvengine::{
+        EXTRA_CF, TxnStatusEvent, UserMeta, WriteBatch,
+        test_engine::{KEYSPACE_ID, install_txn_status_cf_test_table, new_test_engine_api_v2},
+    };
+    use txn_types::{Key, TimeStamp, WriteType};
 
     use super::{CloudReader, ExtraCfScanStrategyKind};
+
+    fn api_v2_key(suffix: &[u8]) -> Vec<u8> {
+        let mut key = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+        key.extend_from_slice(suffix);
+        key
+    }
+
+    fn write_legacy_status(
+        engine: &kvengine::test_engine::TestEngine,
+        key: &[u8],
+        start_ts: u64,
+        commit_ts: u64,
+    ) {
+        let shard = engine.get_shard(1).unwrap();
+        let mut write_batch = WriteBatch::default();
+        write_batch.reset(1);
+        write_batch.set_sequence(shard.get_write_sequence() + 1);
+        write_batch.put(
+            EXTRA_CF,
+            &kvengine::encode_extra_txn_status_key(key, start_ts),
+            &[0],
+            0,
+            &UserMeta::new(start_ts, commit_ts).to_array(),
+            commit_ts.max(start_ts),
+        );
+        engine.write(&mut write_batch, &[]);
+    }
 
     #[test]
     #[should_panic(expected = "legacy rollback flag true != pruned rollback flag false")]
@@ -1098,6 +1322,108 @@ mod tests {
             ExtraCfScanStrategyKind::unified,
             Some(UserMeta::new(10, 0)),
             Some(UserMeta::new(11, 12)),
+        );
+    }
+
+    #[test]
+    fn test_merge_status_event_coalesces_duplicates() {
+        let mut statuses = BTreeMap::new();
+        let event = TxnStatusEvent::commit(10, 20);
+
+        CloudReader::merge_status_event(&mut statuses, event, b"key").unwrap();
+        CloudReader::merge_status_event(&mut statuses, event, b"key").unwrap();
+
+        assert_eq!(statuses, BTreeMap::from([(10, event)]));
+    }
+
+    #[test]
+    fn test_merge_status_event_rejects_cross_format_conflict() {
+        let mut statuses = BTreeMap::from([(10, TxnStatusEvent::rollback(10))]);
+
+        let error =
+            CloudReader::merge_status_event(&mut statuses, TxnStatusEvent::commit(10, 20), b"key")
+                .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting transaction status histories")
+        );
+    }
+
+    #[test]
+    fn test_txn_status_cf_reader_merges_transition_history_and_isolates_prefix_keys() {
+        let (engine, _) = new_test_engine_api_v2();
+        let prefix_key = api_v2_key(b"_sys_user_a");
+        let longer_key = api_v2_key(b"_sys_user_admin");
+        let missing_key = api_v2_key(b"_sys_user_missing");
+        let conflicting_key = api_v2_key(b"_sys_user_conflict");
+
+        write_legacy_status(&engine, &prefix_key, 30, 40);
+        write_legacy_status(&engine, &conflicting_key, 60, 70);
+        install_txn_status_cf_test_table(
+            &engine,
+            100,
+            &[
+                (prefix_key.clone(), 1, vec![TxnStatusEvent::commit(30, 40)]),
+                (longer_key.clone(), 1, vec![TxnStatusEvent::rollback(50)]),
+                (
+                    conflicting_key.clone(),
+                    1,
+                    vec![TxnStatusEvent::rollback(60)],
+                ),
+            ],
+        );
+
+        let snapshot = engine.get_snap_access(1).unwrap();
+        let mut reader = CloudReader::new(snapshot, false);
+
+        let (commit_ts, write) = reader
+            .get_extra(&Key::from_raw(&prefix_key), TimeStamp::new(30))
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit_ts, TimeStamp::new(40));
+        assert_eq!(write.write_type, WriteType::Lock);
+
+        let conflict = reader
+            .find_extra_cf_conflict_record(
+                &Key::from_raw(&prefix_key),
+                TimeStamp::new(100),
+                TimeStamp::new(39),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(conflict.start_ts, 30);
+        assert_eq!(conflict.commit_ts, 40);
+
+        let statuses = reader.get_extras(&Key::from_raw(&prefix_key)).unwrap();
+        assert_eq!(statuses.len(), 1, "duplicate histories must coalesce");
+
+        let (rollback_ts, rollback) = reader
+            .get_extra(&Key::from_raw(&longer_key), TimeStamp::new(50))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rollback_ts, TimeStamp::new(50));
+        assert_eq!(rollback.write_type, WriteType::Rollback);
+        assert!(
+            reader
+                .get_extra(&Key::from_raw(&missing_key), TimeStamp::new(50))
+                .unwrap()
+                .is_none(),
+            "prefix-related and missing keys must not cross-read"
+        );
+
+        let error = reader
+            .find_extra_cf_conflict_record(
+                &Key::from_raw(&conflicting_key),
+                TimeStamp::new(100),
+                TimeStamp::new(69),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting transaction status histories")
         );
     }
 }
