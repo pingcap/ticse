@@ -640,6 +640,14 @@ pub enum Error {
     InvalidFileSize,
     #[error("Invalid magic number")]
     InvalidMagicNumber,
+    #[error(
+        "Invalid L0 column family count {count}; this binary supports {min_supported}..={max_supported}"
+    )]
+    InvalidL0CfCount {
+        count: usize,
+        min_supported: usize,
+        max_supported: usize,
+    },
     #[error("IO error: {0}")]
     Io(String),
     #[error("EOF")]
