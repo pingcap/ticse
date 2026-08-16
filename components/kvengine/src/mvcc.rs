@@ -106,4 +106,20 @@ mod tests {
         let decoded_ts = decode_u64_desc(&mut decoded_key).unwrap();
         assert_eq!(decoded_ts, ts.second() as u64);
     }
+
+    #[test]
+    fn test_extra_txn_status_encoding_is_not_order_preserving_for_prefix_keys() {
+        let shorter = b"_sys_user_a";
+        let longer = b"_sys_user_admin";
+
+        assert!(shorter.as_slice() < longer.as_slice());
+
+        let shorter_physical = encode_extra_txn_status_key_desc(shorter, 0);
+        let longer_physical = encode_extra_txn_status_key_desc(longer, 0);
+
+        // The next byte of `longer` is `d`, while the timestamp suffix of
+        // `shorter` starts with 0xff. Appending a fixed-width timestamp can
+        // therefore reverse the logical order of prefix-related raw keys.
+        assert!(shorter_physical > longer_physical);
+    }
 }
