@@ -20,6 +20,7 @@ use collections::HashSet;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use slog_global::info;
+use tikv_util::box_err;
 
 use crate::{
     table::{
@@ -66,6 +67,17 @@ impl Engine {
         let sequence = cs.get_sequence();
 
         let old_shard = self.get_shard_with_ver(cs.shard_id, cs.shard_ver)?;
+        let old_txn_status_format = old_shard.txn_status_format_state().map_err(|err| {
+            Error::Other(box_err!(
+                "{} cannot validate transaction-status split safety: {}",
+                old_shard.tag(),
+                err
+            ))
+        })?;
+        let split_version = old_shard.get_base_version() + sequence;
+        if old_txn_status_format.requires_legacy_drain_before_split_at(split_version) {
+            return Err(Error::Other(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG.into()));
+        }
         self.prepare_update_shard_version(&old_shard, sequence, true);
 
         let mut new_shards = vec![];
@@ -80,13 +92,6 @@ impl Engine {
         );
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         let sc_spec = old_shard.get_property(STORAGE_CLASS_KEY);
-        let old_txn_status_format = old_shard.txn_status_format_state().unwrap_or_else(|err| {
-            panic!(
-                "{} has invalid transaction-status format: {}",
-                old_shard.tag(),
-                err
-            )
-        });
         for i in 0..=split.keys.len() {
             let new_shard_id = new_shard_props[i].shard_id;
             if new_shard_id != old_shard.id && skip_new_shard_ids.contains(&new_shard_id) {
@@ -1182,9 +1187,39 @@ mod tests {
     }
 
     #[test]
-    fn test_split_inherits_applied_txn_status_activation() {
+    fn test_split_rejects_active_txn_status_until_legacy_drain() {
         let (engine, _applier_tx) = crate::test_engine::new_test_engine();
         engine.get_shard(1).unwrap().activate_txn_status_at(5);
+
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(10);
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![b"k50000".to_vec()]));
+        let mut child = pb::Properties::new();
+        child.set_shard_id(2);
+        let mut old = pb::Properties::new();
+        old.set_shard_id(1);
+        split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
+        cs.set_split(split);
+
+        let err = engine.split(cs, 1, &[]).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG),
+            "unexpected error: {}",
+            err
+        );
+        assert!(engine.get_shard(2).is_none());
+        assert_eq!(engine.get_shard(1).unwrap().ver, 1);
+    }
+
+    #[test]
+    fn test_split_replays_before_txn_status_activation_boundary() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        engine.get_shard(1).unwrap().activate_txn_status_at(20);
 
         let mut cs = pb::ChangeSet::new();
         cs.set_shard_id(1);
@@ -1209,7 +1244,7 @@ mod tests {
                     .txn_status_format_state()
                     .unwrap(),
                 TxnStatusFormatState::Active {
-                    activation_version: 5,
+                    activation_version: 20,
                 }
             );
         }

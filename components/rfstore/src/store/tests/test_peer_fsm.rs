@@ -2559,6 +2559,25 @@ fn test_validate_split_region() {
             res
         );
     }
+
+    // SCENARIO: CF3 activation without a durable legacy-drained proof => fail
+    // closed.
+    {
+        let mut active_meta = base_meta.clone();
+        active_meta.activate_txn_status_at(1);
+        fsm.peer.mut_store().shard_meta = Some(active_meta);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let err = handler
+            .validate_split_region(&valid_epoch, &valid_split_keys)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(kvengine::SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG),
+            "unexpected error: {}",
+            err
+        );
+    }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();

@@ -236,12 +236,18 @@ Why:
   boundary and CF3 only after it, so preprocessed `ShardMeta` may safely persist
   activation ahead of data without changing replayed writes. Activation also
   forces a memtable flush so `data_sequence` eventually covers the boundary.
-  Split and recovery preserve the exact boundary; source-only merge and restore
-  rebase activation to their lifecycle entry while an already-active target
-  keeps its original boundary. Downgrade or boundary mutation is forbidden. A
-  node-local setting must never choose the apply format. Readers merge legacy
-  and new histories across the transition. Once a shard persists four-CF data,
-  binaries that cannot read four-CF files are not valid downgrade targets.
+  Recovery preserves the exact boundary; source-only merge and restore rebase
+  activation to their lifecycle entry while an already-active target keeps its
+  original boundary. Downgrade or boundary mutation is forbidden. A node-local
+  setting must never choose the apply format. Readers merge legacy and new
+  histories across the transition. Once a shard persists four-CF data, binaries
+  that cannot read four-CF files are not valid downgrade targets.
+- Activation is not a legacy-drained proof. Existing `raw_key || timestamp`
+  records can sort across a logical split boundary when one API v2 key prefixes
+  another. Activated shards therefore reject split until a future persisted
+  drain state proves that memtables, L0, and stable levels contain no legacy
+  transaction-status records. Recovery may still replay a historical split at
+  or before the persisted activation `SnapVersion`.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
