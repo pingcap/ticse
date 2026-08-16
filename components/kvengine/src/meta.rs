@@ -35,7 +35,10 @@ use crate::{
     table_id::{
         get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
     },
-    util::{TxnFileLocks, TxnFileRefPropertyHelper, is_matched_vector_index, is_same_vector_index},
+    util::{
+        TxnFileLocks, TxnFileRefPropertyHelper, is_matched_vector_index, is_same_vector_index,
+        txn_status_format_from_split,
+    },
 };
 
 #[derive(Default, Clone, Debug)]
@@ -1314,9 +1317,18 @@ impl ShardMeta {
             )
         });
         let split_version = old.base_version + sequence;
-        let split_txn_status_format = old_txn_status_format
-            .state_for_split_at(split_version)
-            .unwrap_or_else(|| panic!("{}", SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG));
+        let split_txn_status_format = txn_status_format_from_split(split).unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status split proof: {}",
+                old.tag(),
+                err
+            )
+        });
+        assert!(
+            old_txn_status_format.accepts_split_proof(split_txn_status_format, split_version),
+            "{}",
+            SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG
+        );
         let preserve_legacy_txn_status =
             split_txn_status_format.requires_legacy_drain_before_split();
         let new_shards_len = split.get_new_shards().len();
@@ -4127,11 +4139,18 @@ mod tests {
         let split_key = outer_row_key(keyspace_id, table_id, 50);
         let mut split = kvenginepb::Split::new();
         split.mut_keys().push(split_key.clone());
+        let txn_status_format = parent.txn_status_format_state().unwrap().encode().unwrap();
         let mut left_props = kvenginepb::Properties::new();
         left_props.set_shard_id(parent.id + 1);
+        left_props.mut_keys().push(TXN_STATUS_FORMAT_KEY.to_owned());
+        left_props.mut_values().push(txn_status_format.clone());
         split.mut_new_shards().push(left_props);
         let mut right_props = kvenginepb::Properties::new();
         right_props.set_shard_id(parent.id);
+        right_props
+            .mut_keys()
+            .push(TXN_STATUS_FORMAT_KEY.to_owned());
+        right_props.mut_values().push(txn_status_format);
         split.mut_new_shards().push(right_props);
 
         let new_shards = parent.apply_split(&split, 500, 400);
@@ -4167,13 +4186,22 @@ mod tests {
         parent.activate_txn_status_at(100);
         parent.drain_txn_status_at(100, 200);
         let split_key = outer_row_key(keyspace_id, table_id, 50);
-        let mut split = kvenginepb::Split::new();
-        split.mut_keys().push(split_key);
-        for shard_id in [21, 20] {
-            let mut properties = kvenginepb::Properties::new();
-            properties.set_shard_id(shard_id);
-            split.mut_new_shards().push(properties);
-        }
+        let make_split = |state: TxnStatusFormatState| {
+            let mut split = kvenginepb::Split::new();
+            split.mut_keys().push(split_key.clone());
+            for shard_id in [21, 20] {
+                let mut properties = kvenginepb::Properties::new();
+                properties.set_shard_id(shard_id);
+                if let Some(value) = state.encode() {
+                    properties.mut_keys().push(TXN_STATUS_FORMAT_KEY.to_owned());
+                    properties.mut_values().push(value);
+                }
+                split.mut_new_shards().push(properties);
+            }
+            split
+        };
+        let drained = parent.txn_status_format_state().unwrap();
+        let split = make_split(drained);
         let children = parent.apply_split(&split, 500, 400);
         assert_eq!(children.len(), 2);
         assert!(children.iter().all(|child| {
@@ -4186,7 +4214,8 @@ mod tests {
 
         let mut replay_parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 22);
         replay_parent.activate_txn_status_at(100);
-        let replay_children = replay_parent.apply_split(&split, 50, 40);
+        let replay_children =
+            replay_parent.apply_split(&make_split(TxnStatusFormatState::Legacy), 50, 40);
         assert!(replay_children.iter().all(|child| {
             child.txn_status_format_state().unwrap() == TxnStatusFormatState::Legacy
                 && child

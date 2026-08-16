@@ -243,6 +243,27 @@ impl TxnStatusFormatState {
         self.state_for_split_at(split_version).is_none()
     }
 
+    /// Validates the format state captured in a committed split payload.
+    ///
+    /// The current shard property can be ahead of state-machine apply. In
+    /// particular, a later merge or restore can reopen a drained shard and
+    /// replace its current state with `Active`. The split payload is the
+    /// durable record of the state that preprocessing validated at the split
+    /// entry, so replay must use that proof instead of trying to reconstruct
+    /// history from the current property.
+    pub fn accepts_split_proof(self, proof: Self, split_version: u64) -> bool {
+        if proof.state_for_split_at(split_version) != Some(proof) {
+            return false;
+        }
+
+        match (self.activation_version(), proof.activation_version()) {
+            (None, None) => true,
+            (Some(current), None) => split_version <= current,
+            (Some(current), Some(proof)) => current == proof,
+            (None, Some(_)) => false,
+        }
+    }
+
     pub fn encode(self) -> Option<Vec<u8>> {
         match self {
             Self::Legacy => None,
@@ -381,6 +402,12 @@ pub enum TxnStatusFormatError {
     ZeroActivationVersion,
     #[error("transaction-status format cannot be downgraded after activation")]
     Downgrade,
+    #[error("split children carry inconsistent transaction-status format states")]
+    InconsistentSplitState,
+    #[error("split child carries duplicate transaction-status format properties")]
+    DuplicateSplitState,
+    #[error("split child property keys and values have different lengths")]
+    InvalidSplitProperties,
     #[error("transaction-status activation boundary cannot change from {current} to {next}")]
     ActivationBoundaryChange { current: u64, next: u64 },
     #[error("transaction-status legacy drain cannot be recorded before activation")]

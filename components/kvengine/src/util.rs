@@ -12,7 +12,7 @@ use tikv_util::box_err;
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, TXN_STATUS_FORMAT_KEY,
-    TxnStatusFormatState, UserMeta,
+    TxnStatusFormatError, TxnStatusFormatState, UserMeta,
     table::{SnapVersion, TxnFile},
 };
 
@@ -257,6 +257,15 @@ impl PropertiesHelper {
         self.rewrite_range_prefix = rewrite_range_prefix;
     }
 
+    /// Overrides the transaction-status state copied into split children.
+    ///
+    /// Split preprocessing uses this to persist the state at the split's Raft
+    /// version, which can differ from metadata that has already advanced to a
+    /// later activation or drain boundary.
+    pub fn set_txn_status_format(&mut self, txn_status_format: TxnStatusFormatState) {
+        self.txn_status_format = txn_status_format;
+    }
+
     pub fn merge_shard_meta(&mut self, other: &ShardMeta) {
         self.merge(
             other
@@ -325,6 +334,43 @@ impl PropertiesHelper {
             props.mut_values().push(value.to_vec());
         }
     }
+}
+
+/// Reads and validates the transaction-status state captured in a split.
+///
+/// Every child must carry the same state because all children are materialized
+/// from one parent at one Raft version. Missing properties are the legacy
+/// representation used by split records written before format activation.
+pub fn txn_status_format_from_split(
+    split: &kvenginepb::Split,
+) -> Result<TxnStatusFormatState, TxnStatusFormatError> {
+    let mut states = split.get_new_shards().iter().map(|properties| {
+        let keys = properties.get_keys();
+        let values = properties.get_values();
+        if keys.len() != values.len() {
+            return Err(TxnStatusFormatError::InvalidSplitProperties);
+        }
+        let mut property = None;
+        for (key, value) in keys.iter().zip(values) {
+            if key != TXN_STATUS_FORMAT_KEY {
+                continue;
+            }
+            if property.replace(value.as_slice()).is_some() {
+                return Err(TxnStatusFormatError::DuplicateSplitState);
+            }
+        }
+        TxnStatusFormatState::from_property(property)
+    });
+    let first = states
+        .next()
+        .transpose()?
+        .unwrap_or(TxnStatusFormatState::Legacy);
+    for state in states {
+        if state? != first {
+            return Err(TxnStatusFormatError::InconsistentSplitState);
+        }
+    }
+    Ok(first)
 }
 
 pub trait TxnFileRefExt {
@@ -771,6 +817,54 @@ mod tests {
             TxnStatusFormatState::Active {
                 activation_version: 7,
             }
+        );
+
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 7,
+            drained_version: 9,
+        };
+        let mut split_helper = PropertiesHelper::new_from_shard_meta(&source);
+        split_helper.set_txn_status_format(drained);
+        let mut split = kvenginepb::Split::new();
+        for shard_id in [1, 2] {
+            let mut properties = kvenginepb::Properties::new();
+            properties.set_shard_id(shard_id);
+            split_helper.split_to_properties(b"a", b"z", &mut properties);
+            split.mut_new_shards().push(properties);
+        }
+        assert_eq!(txn_status_format_from_split(&split).unwrap(), drained);
+
+        split.mut_new_shards()[1] = kvenginepb::Properties::new();
+        assert_eq!(
+            txn_status_format_from_split(&split).unwrap_err(),
+            TxnStatusFormatError::InconsistentSplitState
+        );
+
+        let mut duplicate = kvenginepb::Split::new();
+        let mut duplicate_properties = kvenginepb::Properties::new();
+        for _ in 0..2 {
+            duplicate_properties
+                .mut_keys()
+                .push(TXN_STATUS_FORMAT_KEY.to_owned());
+            duplicate_properties
+                .mut_values()
+                .push(drained.encode().unwrap());
+        }
+        duplicate.mut_new_shards().push(duplicate_properties);
+        assert_eq!(
+            txn_status_format_from_split(&duplicate).unwrap_err(),
+            TxnStatusFormatError::DuplicateSplitState
+        );
+
+        let mut malformed = kvenginepb::Split::new();
+        let mut malformed_properties = kvenginepb::Properties::new();
+        malformed_properties
+            .mut_keys()
+            .push(TXN_STATUS_FORMAT_KEY.to_owned());
+        malformed.mut_new_shards().push(malformed_properties);
+        assert_eq!(
+            txn_status_format_from_split(&malformed).unwrap_err(),
+            TxnStatusFormatError::InvalidSplitProperties
         );
     }
 }

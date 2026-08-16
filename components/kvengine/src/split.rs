@@ -67,6 +67,9 @@ impl Engine {
         let sequence = cs.get_sequence();
 
         let old_shard = self.get_shard_with_ver(cs.shard_id, cs.shard_ver)?;
+        let split_base_version = pb::get_any_snap_from_changeset(&cs)
+            .map(|snapshot| snapshot.get_base_version())
+            .unwrap_or_else(|| old_shard.get_base_version());
         let old_txn_status_format = old_shard.txn_status_format_state().map_err(|err| {
             Error::Other(box_err!(
                 "{} cannot validate transaction-status split safety: {}",
@@ -74,10 +77,18 @@ impl Engine {
                 err
             ))
         })?;
-        let split_version = old_shard.get_base_version() + sequence;
-        let split_txn_status_format = old_txn_status_format
-            .state_for_split_at(split_version)
-            .ok_or_else(|| Error::Other(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG.into()))?;
+        let split_version = split_base_version + sequence;
+        let split_txn_status_format =
+            crate::util::txn_status_format_from_split(&split).map_err(|err| {
+                Error::Other(box_err!(
+                    "{} cannot decode transaction-status split proof: {}",
+                    old_shard.tag(),
+                    err
+                ))
+            })?;
+        if !old_txn_status_format.accepts_split_proof(split_txn_status_format, split_version) {
+            return Err(Error::Other(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG.into()));
+        }
         let preserve_legacy_txn_status =
             split_txn_status_format.requires_legacy_drain_before_split();
         self.prepare_update_shard_version(&old_shard, sequence, true);
@@ -131,14 +142,11 @@ impl Engine {
             new_shard.parent_id = old_shard.id;
             if new_shard.id == old_shard.id {
                 new_shard.set_active(old_shard.is_active());
-                store_u64(&new_shard.base_version, old_shard.get_base_version());
+                store_u64(&new_shard.base_version, split_base_version);
                 store_u64(&new_shard.meta_seq, sequence);
                 store_u64(&new_shard.write_sequence, sequence);
             } else {
-                store_u64(
-                    &new_shard.base_version,
-                    old_shard.get_base_version() + sequence,
-                );
+                store_u64(&new_shard.base_version, split_base_version + sequence);
                 store_u64(&new_shard.meta_seq, initial_seq);
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
@@ -1450,7 +1458,7 @@ mod tests {
 
     #[test]
     fn test_split_replay_respects_txn_status_drain_boundary() {
-        fn split_change_set(sequence: u64) -> pb::ChangeSet {
+        fn split_change_set(sequence: u64, split_state: TxnStatusFormatState) -> pb::ChangeSet {
             let mut cs = pb::ChangeSet::new();
             cs.set_shard_id(1);
             cs.set_shard_ver(1);
@@ -1461,6 +1469,12 @@ mod tests {
             child.set_shard_id(2);
             let mut old = pb::Properties::new();
             old.set_shard_id(1);
+            if let Some(value) = split_state.encode() {
+                for properties in [&mut child, &mut old] {
+                    properties.mut_keys().push(TXN_STATUS_FORMAT_KEY.to_owned());
+                    properties.mut_values().push(value.clone());
+                }
+            }
             split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
             cs.set_split(split);
             cs
@@ -1471,13 +1485,19 @@ mod tests {
         shard.activate_txn_status_at(20);
         shard.drain_txn_status_at(20, 30);
 
-        let err = engine.split(split_change_set(25), 1, &[]).unwrap_err();
+        let err = engine
+            .split(split_change_set(25, TxnStatusFormatState::Legacy), 1, &[])
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains(SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG)
         );
 
-        engine.split(split_change_set(31), 1, &[]).unwrap();
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 20,
+            drained_version: 30,
+        };
+        engine.split(split_change_set(31, drained), 1, &[]).unwrap();
         for shard_id in [1, 2] {
             assert_eq!(
                 engine
@@ -1491,6 +1511,51 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn test_split_replay_uses_payload_proof_after_future_reopen() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        let parent = engine.get_shard(1).unwrap();
+        parent.set_base_version(1_000);
+        parent.activate_txn_status_at(120);
+
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 120,
+            drained_version: 130,
+        };
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(31);
+        let mut snapshot = pb::Snapshot::new();
+        snapshot.set_base_version(100);
+        cs.set_snapshot(snapshot);
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![b"k50000".to_vec()]));
+        for shard_id in [2, 1] {
+            let mut properties = pb::Properties::new();
+            properties.set_shard_id(shard_id);
+            properties.mut_keys().push(TXN_STATUS_FORMAT_KEY.to_owned());
+            properties.mut_values().push(drained.encode().unwrap());
+            split.mut_new_shards().push(properties);
+        }
+        cs.set_split(split);
+
+        engine.split(cs, 1, &[]).unwrap();
+
+        for shard_id in [1, 2] {
+            assert_eq!(
+                engine
+                    .get_shard(shard_id)
+                    .unwrap()
+                    .txn_status_format_state()
+                    .unwrap(),
+                drained
+            );
+        }
+        assert_eq!(engine.get_shard(1).unwrap().get_base_version(), 100);
+        assert_eq!(engine.get_shard(2).unwrap().get_base_version(), 131);
     }
 
     #[test]

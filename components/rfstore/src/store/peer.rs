@@ -3145,11 +3145,13 @@ impl PreprocessRef<'_> {
                 })?;
             return Err(Error::KeyErrors(key_errs));
         }
-        ensure_txn_status_split_safe(
-            shard_meta,
-            "preprocess_pending_splits",
-            Some(shard_meta.base_version + entry.index),
-        )?;
+        let split_version = shard_meta.base_version + entry.index;
+        ensure_txn_status_split_safe(shard_meta, "preprocess_pending_splits", Some(split_version))?;
+        let split_txn_status_format = shard_meta
+            .txn_status_format_state()
+            .expect("split safety already validated the transaction-status state")
+            .state_for_split_at(split_version)
+            .expect("split safety already validated the drain boundary");
 
         let regions = split_gen_new_region_metas(
             self.store_id(),
@@ -3160,7 +3162,8 @@ impl PreprocessRef<'_> {
         *self.last_committed_split_idx = entry.index;
         let region_id = self.region_id();
         let shard_meta = self.mut_shard_meta();
-        let properties_helper = PropertiesHelper::new_from_shard_meta(shard_meta);
+        let mut properties_helper = PropertiesHelper::new_from_shard_meta(shard_meta);
+        properties_helper.set_txn_status_format(split_txn_status_format);
         let split = build_split_pb(
             region_id,
             &regions,

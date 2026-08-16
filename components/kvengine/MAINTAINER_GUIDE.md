@@ -262,7 +262,13 @@ Why:
   fail closed in both `Legacy` and `Active`, because the former still creates
   prefix-unsafe records and the latter can retain pre-activation records. New
   splits are allowed only in `Drained`. Replay between activation and drain
-  remains blocked, while replay at or before activation remains valid.
+  remains blocked, while replay at or before activation remains valid. Every
+  committed split copies its validated split-time state into all child
+  properties. KvEngine apply uses that replicated proof rather than the live
+  parent property, which may already reflect a later merge/restore reopening;
+  inconsistent child states fail closed. It also computes child SnapVersions
+  from the split change set's snapshot `base_version`, not a potentially
+  rebased live parent.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:

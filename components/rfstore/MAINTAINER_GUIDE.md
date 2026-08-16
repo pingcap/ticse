@@ -840,7 +840,10 @@ Split flow (high level).
   before executing a later split. Ordinary compactions do not block split.
   Preprocess remains version-aware so restart can replay a historical split at
   or before activation, rejects replay between activation and drain, and
-  permits splits after the drain boundary.
+  permits splits after the drain boundary. It records that split-time state in
+  every child property; metadata and KvEngine apply validate the replicated
+  proof, so a later merge/restore reopening cannot erase the history needed by
+  delayed split apply.
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
   longer enqueues active resolve from the split request path.
 - `on_maintenance_tick` is the only periodic scheduling path for active

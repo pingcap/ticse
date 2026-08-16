@@ -108,7 +108,13 @@ before any Store may create four-CF data.
 Activation records a Raft/SnapVersion boundary per Region. Later writes use the
 prefix-safe CF, while historical replay at or before the boundary remains
 legacy. Split remains blocked until a full major compaction removes all legacy
-status records and persists the `Drained` proof. The state machine is:
+status records and persists the `Drained` proof. A committed split copies the
+split-time `Legacy` or `Drained` state into every child property. Metadata and
+KvEngine apply validate that replicated payload instead of reconstructing the
+past from the current shard property; a later merge or restore may already
+have reopened the parent to `Active` when the split is replayed. Child
+SnapVersions likewise use the split payload's snapshot `base_version`, not a
+later rebased live parent. The state machine is:
 
 ```text
 Legacy -> Active { activation_version }
