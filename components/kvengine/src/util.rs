@@ -11,7 +11,8 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
+    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, TXN_STATUS_FORMAT_KEY,
+    TxnStatusFormatState, UserMeta,
     table::{SnapVersion, TxnFile},
 };
 
@@ -196,7 +197,8 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 
 /// Helper for merging or splitting properties.
 ///
-/// Currently only delete prefixes are handled.
+/// Delete prefixes are range-split; transaction-status activation is copied
+/// and merged monotonically.
 ///
 /// Splitting properties is necessary for the following scenarios:
 /// 1. `preprocess_pending_splits` (`build_split_pb`).
@@ -208,6 +210,7 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 ///    merging backup regions).
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
+    txn_status_format: TxnStatusFormatState,
 
     /// Prefix of shard range, see `ShardRange::prefix()`.
     range_prefix: Vec<u8>,
@@ -221,19 +224,30 @@ impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
+            meta.get_property(TXN_STATUS_FORMAT_KEY),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
         )
     }
 
-    fn new(del_prefixes_bytes: Option<Bytes>, keyspace_id: u32, range_prefix: Vec<u8>) -> Self {
+    fn new(
+        del_prefixes_bytes: Option<Bytes>,
+        txn_status_format_bytes: Option<Bytes>,
+        keyspace_id: u32,
+        range_prefix: Vec<u8>,
+    ) -> Self {
         let del_prefixes = if let Some(bs) = del_prefixes_bytes {
             DeletePrefixes::unmarshal(bs.chunk(), keyspace_id)
         } else {
             DeletePrefixes::new_with_keyspace_id(keyspace_id)
         };
+        let txn_status_format = TxnStatusFormatState::from_property(
+            txn_status_format_bytes.as_deref(),
+        )
+        .unwrap_or_else(|err| panic!("invalid transaction-status format property: {}", err));
         Self {
             del_prefixes,
+            txn_status_format,
             range_prefix,
             rewrite_range_prefix: false,
         }
@@ -250,6 +264,16 @@ impl PropertiesHelper {
                 .map(|prop| prop.to_vec()),
             other.range.keyspace_id,
         );
+        let other_property = other.get_property(TXN_STATUS_FORMAT_KEY);
+        let other_format = TxnStatusFormatState::from_property(other_property.as_deref())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} has invalid transaction-status format property: {}",
+                    other.tag(),
+                    err
+                )
+            });
+        self.txn_status_format = self.txn_status_format.join(other_format);
     }
 
     // TODO: pub fn merge_shard(..)
@@ -278,6 +302,7 @@ impl PropertiesHelper {
             );
             meta.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
         }
+        meta.replace_txn_status_format_state(self.txn_status_format);
     }
 
     fn split(&self, start_key: &[u8], end_key: &[u8]) -> DeletePrefixes {
@@ -294,6 +319,10 @@ impl PropertiesHelper {
         if !split_del_prefixes.is_empty() {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
+        }
+        if let Some(value) = self.txn_status_format.encode() {
+            props.mut_keys().push(TXN_STATUS_FORMAT_KEY.to_owned());
+            props.mut_values().push(value.to_vec());
         }
     }
 }
@@ -681,7 +710,8 @@ mod tests {
             .merge_prefix(b"x0101033")
             .merge_prefix(b"x0101066");
 
-        let mut helper = PropertiesHelper::new(Some(dp0.marshal().into()), 1, b"x000".to_vec());
+        let mut helper =
+            PropertiesHelper::new(Some(dp0.marshal().into()), None, 1, b"x000".to_vec());
         helper.set_rewrite_range_prefix(true);
         helper.merge(Some(dp1.marshal()), 1);
         assert_eq!(
@@ -707,6 +737,40 @@ mod tests {
                 b"x020101".to_vec(),
                 b"x0201077".to_vec(),
             ]
+        );
+    }
+
+    #[test]
+    fn test_properties_helper_preserves_txn_status_activation() {
+        let mut source = ShardMeta::default();
+        source.id = 1;
+        source.activate_txn_status_at(7);
+
+        let helper = PropertiesHelper::new_from_shard_meta(&source);
+        let mut split_properties = kvenginepb::Properties::new();
+        helper.split_to_properties(b"a", b"z", &mut split_properties);
+        let format_index = split_properties
+            .get_keys()
+            .iter()
+            .position(|key| key == TXN_STATUS_FORMAT_KEY)
+            .unwrap();
+        assert_eq!(
+            TxnStatusFormatState::from_property(Some(&split_properties.get_values()[format_index]))
+                .unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 7,
+            }
+        );
+
+        let mut merged_helper = PropertiesHelper::new(None, None, 0, Vec::new());
+        merged_helper.merge_shard_meta(&source);
+        let mut target = ShardMeta::default();
+        merged_helper.build_to_shard_meta(&mut target);
+        assert_eq!(
+            target.txn_status_format_state().unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 7,
+            }
         );
     }
 }

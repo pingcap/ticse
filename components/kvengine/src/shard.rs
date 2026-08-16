@@ -234,7 +234,11 @@ pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub fn is_property_need_initial_flush(key: &str) -> bool {
     matches!(
         key,
-        INGEST_ID_KEY | TRIM_OVER_BOUND | MANUAL_MAJOR_COMPACTION | TXN_FILE_REF
+        INGEST_ID_KEY
+            | TRIM_OVER_BOUND
+            | MANUAL_MAJOR_COMPACTION
+            | TXN_FILE_REF
+            | TXN_STATUS_FORMAT_KEY
     )
 }
 
@@ -253,12 +257,13 @@ pub fn is_property_need_flush(key: &str) -> bool {
 // - MANUAL_MAJOR_COMPACTION: safe to ignore.
 #[inline]
 pub fn is_property_must_persist(key: &str) -> bool {
-    matches!(key, TXN_FILE_REF)
+    matches!(key, TXN_FILE_REF | TXN_STATUS_FORMAT_KEY)
 }
 
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
-const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] =
+    &[DEL_PREFIXES_KEY, TXN_FILE_REF, TXN_STATUS_FORMAT_KEY];
 
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
@@ -382,6 +387,13 @@ impl Shard {
             #[cfg(any(test, feature = "testexport"))]
             max_used_gc_safe_point: RwLock::new(0.into()),
         };
+        shard.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format property: {}",
+                shard.tag(),
+                err
+            )
+        });
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
             if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
@@ -1098,7 +1110,68 @@ impl Shard {
         self.properties.get(key)
     }
 
+    pub fn txn_status_format_state(
+        &self,
+    ) -> std::result::Result<TxnStatusFormatState, TxnStatusFormatError> {
+        let property = self.get_property(TXN_STATUS_FORMAT_KEY);
+        TxnStatusFormatState::from_property(property.as_deref())
+    }
+
+    pub fn activate_txn_status_at(&self, activation_version: u64) {
+        let current = self.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                self.tag(),
+                err
+            )
+        });
+        let next = current
+            .activate_at(activation_version)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} rejects transaction-status activation: {}",
+                    self.tag(),
+                    err
+                )
+            });
+        self.replace_txn_status_format_state(next);
+    }
+
+    /// Replaces format state after a shard lifecycle operation has resolved a
+    /// safe activation boundary for the new shard incarnation.
+    pub fn replace_txn_status_format_state(&self, state: TxnStatusFormatState) {
+        match state.encode() {
+            Some(value) => self.properties.set(TXN_STATUS_FORMAT_KEY, &value),
+            None => {
+                self.properties.remove(TXN_STATUS_FORMAT_KEY);
+            }
+        }
+    }
+
     pub fn set_property(&self, key: &str, val: &[u8]) {
+        if key == TXN_STATUS_FORMAT_KEY {
+            let current = self.txn_status_format_state().unwrap_or_else(|err| {
+                panic!(
+                    "{} has invalid transaction-status format: {}",
+                    self.tag(),
+                    err
+                )
+            });
+            let next = TxnStatusFormatState::from_property(Some(val)).unwrap_or_else(|err| {
+                panic!(
+                    "{} rejects transaction-status format property: {}",
+                    self.tag(),
+                    err
+                )
+            });
+            current.validate_transition(next).unwrap_or_else(|err| {
+                panic!(
+                    "{} rejects transaction-status format transition: {}",
+                    self.tag(),
+                    err
+                )
+            });
+        }
         // TODO: remove property if available.
         self.properties.set(key, val);
         // sync shard pending ops when set shard property.
@@ -5187,7 +5260,11 @@ mod tests {
             &'static str, // property_key
             bool,         // need_initial_flush
             bool,         // need_flush
-        )> = vec![(TERM_KEY, false, true), (TXN_FILE_REF, true, true)];
+        )> = vec![
+            (TERM_KEY, false, true),
+            (TXN_FILE_REF, true, true),
+            (TXN_STATUS_FORMAT_KEY, true, true),
+        ];
 
         for (property_key, need_initial_flush, need_flush) in cases {
             assert_eq!(
@@ -5196,5 +5273,6 @@ mod tests {
             );
             assert_eq!(is_property_need_flush(property_key), need_flush);
         }
+        assert!(is_property_must_persist(TXN_STATUS_FORMAT_KEY));
     }
 }

@@ -378,7 +378,7 @@ impl BTreeEngineSnapshot {
     #[cfg(any(test, feature = "testexport"))]
     fn build_kvengine(&self) -> KvEngineBacking {
         use kvengine::{
-            LOCK_CF, TxnStatusEvent, TxnStatusWriteFormat, UserMeta, WRITE_CF, WriteBatch,
+            LOCK_CF, TxnStatusEvent, UserMeta, WRITE_CF, WriteBatch,
             test_engine::{ApplyTask, new_test_engine, new_test_engine_api_v2},
         };
 
@@ -441,18 +441,10 @@ impl BTreeEngineSnapshot {
                     batch.put(WRITE_CF, &raw_key, &[], 0, &user_meta, commit_ts);
                 }
                 WriteType::Lock => {
-                    batch.write_txn_status(
-                        TxnStatusWriteFormat::LegacyExtraCf,
-                        &raw_key,
-                        TxnStatusEvent::commit(start_ts, commit_ts),
-                    );
+                    batch.write_txn_status(&raw_key, TxnStatusEvent::commit(start_ts, commit_ts));
                 }
                 WriteType::Rollback => {
-                    batch.write_txn_status(
-                        TxnStatusWriteFormat::LegacyExtraCf,
-                        &raw_key,
-                        TxnStatusEvent::rollback(start_ts),
-                    );
+                    batch.write_txn_status(&raw_key, TxnStatusEvent::rollback(start_ts));
                 }
             }
         }
