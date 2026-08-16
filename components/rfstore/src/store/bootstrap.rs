@@ -76,6 +76,36 @@ pub fn prepare_bootstrap_cluster(
     region: &metapb::Region,
     peer_id: u64,
 ) -> Result<()> {
+    prepare_bootstrap_cluster_impl(engines, region, peer_id, None)
+}
+
+/// Bootstraps an empty test shard directly in the prefix-safe steady state.
+///
+/// A freshly created test engine cannot contain legacy transaction statuses,
+/// and every component in the test process supports `TXN_STATUS_CF`. Persisting
+/// this state in the initial snapshot keeps generic rfstore tests focused on
+/// their own split/merge behavior. Rollout tests use the production bootstrap
+/// above and exercise `Legacy -> Active -> Drained` explicitly.
+#[cfg(any(test, feature = "testexport"))]
+pub fn prepare_bootstrap_cluster_with_drained_txn_status_for_test(
+    engines: &Engines,
+    region: &metapb::Region,
+    peer_id: u64,
+) -> Result<()> {
+    let state = kvengine::TxnStatusFormatState::Drained {
+        activation_version: RAFT_INIT_LOG_INDEX - 2,
+        drained_version: RAFT_INIT_LOG_INDEX - 1,
+    };
+    let property = state.encode().unwrap();
+    prepare_bootstrap_cluster_impl(engines, region, peer_id, Some(&property))
+}
+
+fn prepare_bootstrap_cluster_impl(
+    engines: &Engines,
+    region: &metapb::Region,
+    peer_id: u64,
+    txn_status_property: Option<&[u8]>,
+) -> Result<()> {
     let mut state = RegionLocalState::default();
     state.set_region(region.clone());
     let mut raft_wb = rfengine::WriteBatch::new();
@@ -88,6 +118,13 @@ pub fn prepare_bootstrap_cluster(
     let snapshot = change_set.change_set.mut_snapshot();
     snapshot.set_outer_start(raw_start_key(region));
     snapshot.set_outer_end(raw_end_key(region));
+    if let Some(value) = txn_status_property {
+        snapshot
+            .mut_properties()
+            .mut_keys()
+            .push(kvengine::TXN_STATUS_FORMAT_KEY.to_owned());
+        snapshot.mut_properties().mut_values().push(value.to_vec());
+    }
     let cs_bin = change_set.write_to_bytes().unwrap();
     raft_wb.set_state(peer_id, region.get_id(), 0, KV_ENGINE_META_KEY, &cs_bin);
     engines.raft.write(raft_wb)?;
