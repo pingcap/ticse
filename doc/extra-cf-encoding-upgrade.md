@@ -36,10 +36,27 @@ range miss to enable `skip_constraint_check`.
 Do not add another `raw_key || timestamp_transform` variant. A correct format
 must use a transaction-status domain whose physical grouping and shard bounds
 are based on the complete logical key. The preferred design is a dedicated CF
-that stores the logical raw key as the physical key and stores status history
-in the LSM version dimension. An alternative is to fold Lock/Rollback status
-back into WRITE_CF with an explicit record kind and PostgreSQL/TiKV-compatible
-overlapped-rollback handling.
+with this storage contract:
+
+- The physical key is the complete logical raw key, with no timestamp suffix.
+  This keeps table and Region bounds in the existing `InnerKey` domain for
+  arbitrary API v2 keys, including prefix-related keys.
+- The LSM version is the replicated Raft/SnapVersion, not `start_ts` or
+  `commit_ts`. Transaction timestamps remain in the value. This avoids
+  dropping a late rollback merely because its TSO is lower than a status that
+  was applied earlier.
+- A Raft batch that contains more than one status for the same logical key must
+  group those statuses in one versioned value or assign a deterministic,
+  collision-free in-batch order. Equal LSM versions must never silently
+  overwrite a status.
+- Readers inspect all visible LSM versions for the exact physical key and make
+  conflict decisions from the status timestamps in each value.
+- Generic `Value.version` TSO pruning and GC do not apply to this CF. Table
+  pruning needs a separate status-TS property, and compaction GC must inspect
+  status timestamps in the value.
+
+An alternative is to fold Lock/Rollback status back into WRITE_CF with an
+explicit record kind and TiKV-compatible overlapped-rollback handling.
 
 A dedicated domain is required for a rolling migration. A new plain-key record
 inside the existing EXTRA_CF can collide with a legacy shorter key's
