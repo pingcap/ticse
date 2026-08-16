@@ -24,6 +24,20 @@ const TXN_STATUS_COMMIT: u8 = 1;
 // format(1) + start_ts(8) + commit_ts(8)
 pub const USER_META_SIZE: usize = 1 + std::mem::size_of::<UserMeta>();
 
+/// Physical format used when applying transaction-status events.
+///
+/// The format must eventually come from replicated shard state. Callers must
+/// not select it from process-local configuration because every replica must
+/// apply one Raft log entry to the same column family and key layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnStatusWriteFormat {
+    /// Existing `raw_key || descending_start_ts` records in `EXTRA_CF`.
+    LegacyExtraCf,
+    /// Prefix-safe records keyed by the complete logical key in
+    /// `TXN_STATUS_CF` and versioned by Raft `SnapVersion`.
+    TxnStatusCf,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
 pub struct UserMeta {
     pub start_ts: u64,
