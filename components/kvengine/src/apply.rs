@@ -1182,6 +1182,13 @@ impl EngineCore {
         debug_assert!(cs.get_restore_version() > 0);
         // TODO: skip duplicated.
 
+        let old_txn_status_format = old_shard.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                old_shard.tag(),
+                err
+            )
+        });
         let snap = cs.get_restore_shard();
         assert_eq!(old_shard.outer_start, snap.outer_start);
         assert_eq!(old_shard.outer_end, snap.outer_end);
@@ -1202,6 +1209,18 @@ impl EngineCore {
             &self.master_key,
             self.encryption_key_manager.clone(),
         );
+        let restored_txn_status_format =
+            new_shard.txn_status_format_state().unwrap_or_else(|err| {
+                panic!(
+                    "{} restore snapshot has invalid transaction-status format: {}",
+                    old_shard.tag(),
+                    err
+                )
+            });
+        let resolved_txn_status_format = old_txn_status_format
+            .resolve_incoming_at(restored_txn_status_format, snap.base_version + cs.sequence)
+            .unwrap();
+        new_shard.replace_txn_status_format_state(resolved_txn_status_format);
         let snap_data = new_shard.get_data();
         let mut builder = ShardDataBuilder::new(snap_data);
         let prepare_type = if self.opts.ignore_columnar_table_load {

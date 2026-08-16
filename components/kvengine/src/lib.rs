@@ -88,9 +88,10 @@ pub use write::*;
 
 /// Column families this binary can read and represent in memory.
 pub const NUM_CFS: usize = 4;
-/// Column families currently enabled on write paths.
+/// Default column families enabled for shards without format activation.
 ///
-/// Keep this at three until cluster-wide transaction-status CF activation.
+/// Activated shards may write all `NUM_CFS` through the transaction-status
+/// materialization path; generic callers remain limited to this count.
 pub const ACTIVE_NUM_CFS: usize = 3;
 // WRITE_CF, LOCK_CF, EXTRA_CF, TXN_STATUS_CF
 pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1, 1];

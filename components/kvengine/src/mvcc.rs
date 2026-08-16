@@ -11,6 +11,13 @@ pub const LOCK_CF: usize = 1;
 pub const EXTRA_CF: usize = 2;
 pub const TXN_STATUS_CF: usize = 3;
 
+pub const TXN_STATUS_FORMAT_KEY: &str = "_txn_status_format";
+/// Replicated command value requesting activation of transaction-status format
+/// v1.
+pub const TXN_STATUS_ACTIVATION_V1: &[u8] = &[TXN_STATUS_FORMAT_V1];
+const TXN_STATUS_FORMAT_V1: u8 = 1;
+const TXN_STATUS_FORMAT_PROPERTY_SIZE: usize = 1 + std::mem::size_of::<u64>();
+
 pub const USER_META_FORMAT_V1: u8 = 1;
 
 const TXN_STATUS_VALUE_MAGIC: &[u8; 4] = b"TXST";
@@ -26,9 +33,9 @@ pub const USER_META_SIZE: usize = 1 + std::mem::size_of::<UserMeta>();
 
 /// Physical format used when applying transaction-status events.
 ///
-/// The format must eventually come from replicated shard state. Callers must
-/// not select it from process-local configuration because every replica must
-/// apply one Raft log entry to the same column family and key layout.
+/// The format comes from replicated shard state and its activation boundary.
+/// Callers must not select it from process-local configuration because every
+/// replica must apply one Raft log entry to the same column family and layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnStatusWriteFormat {
     /// Existing `raw_key || descending_start_ts` records in `EXTRA_CF`.
@@ -36,6 +43,153 @@ pub enum TxnStatusWriteFormat {
     /// Prefix-safe records keyed by the complete logical key in
     /// `TXN_STATUS_CF` and versioned by Raft `SnapVersion`.
     TxnStatusCf,
+}
+
+/// Replicated transaction-status format state for one shard.
+///
+/// The persisted activation boundary is a `SnapVersion`, not just a boolean.
+/// Shard metadata may be durably preprocessed ahead of state-machine apply;
+/// retaining the boundary lets replayed entries at or before activation keep
+/// using the legacy layout while later entries deterministically use CF3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnStatusFormatState {
+    Legacy,
+    Active { activation_version: u64 },
+}
+
+impl TxnStatusFormatState {
+    /// Decodes the canonical persisted shard property.
+    ///
+    /// Missing means legacy. The one-byte [`TXN_STATUS_ACTIVATION_V1`] value is
+    /// a Raft command, not persisted state; canonical state also carries
+    /// the activation `SnapVersion` as big-endian u64.
+    pub fn from_property(value: Option<&[u8]>) -> Result<Self, TxnStatusFormatError> {
+        match value {
+            None => Ok(Self::Legacy),
+            Some(value)
+                if value.len() == TXN_STATUS_FORMAT_PROPERTY_SIZE
+                    && value[0] == TXN_STATUS_FORMAT_V1 =>
+            {
+                let activation_version = BigEndian::read_u64(&value[1..]);
+                if activation_version == 0 {
+                    return Err(TxnStatusFormatError::ZeroActivationVersion);
+                }
+                Ok(Self::Active { activation_version })
+            }
+            Some(value) => Err(TxnStatusFormatError::InvalidPropertyValue(value.to_vec())),
+        }
+    }
+
+    pub fn validate_activation_request(value: &[u8]) -> Result<(), TxnStatusFormatError> {
+        if value == TXN_STATUS_ACTIVATION_V1 {
+            Ok(())
+        } else {
+            Err(TxnStatusFormatError::InvalidActivationRequest(
+                value.to_vec(),
+            ))
+        }
+    }
+
+    pub fn activate_at(self, activation_version: u64) -> Result<Self, TxnStatusFormatError> {
+        if activation_version == 0 {
+            return Err(TxnStatusFormatError::ZeroActivationVersion);
+        }
+        Ok(match self {
+            Self::Legacy => Self::Active { activation_version },
+            active @ Self::Active { .. } => active,
+        })
+    }
+
+    pub fn write_format_at(self, snap_version: u64) -> TxnStatusWriteFormat {
+        match self {
+            Self::Legacy => TxnStatusWriteFormat::LegacyExtraCf,
+            Self::Active { activation_version } if snap_version <= activation_version => {
+                TxnStatusWriteFormat::LegacyExtraCf
+            }
+            Self::Active { .. } => TxnStatusWriteFormat::TxnStatusCf,
+        }
+    }
+
+    pub fn encode(self) -> Option<[u8; TXN_STATUS_FORMAT_PROPERTY_SIZE]> {
+        match self {
+            Self::Legacy => None,
+            Self::Active { activation_version } => {
+                let mut value = [0; TXN_STATUS_FORMAT_PROPERTY_SIZE];
+                value[0] = TXN_STATUS_FORMAT_V1;
+                BigEndian::write_u64(&mut value[1..], activation_version);
+                Some(value)
+            }
+        }
+    }
+
+    pub fn validate_transition(self, next: Self) -> Result<(), TxnStatusFormatError> {
+        match (self, next) {
+            (Self::Legacy, _) => Ok(()),
+            (Self::Active { .. }, Self::Active { .. }) if self == next => Ok(()),
+            (Self::Active { .. }, Self::Legacy) => Err(TxnStatusFormatError::Downgrade),
+            (
+                Self::Active {
+                    activation_version: current,
+                },
+                Self::Active {
+                    activation_version: next,
+                },
+            ) => Err(TxnStatusFormatError::ActivationBoundaryChange { current, next }),
+        }
+    }
+
+    /// Resolves format state when a merge or restore imports another history.
+    ///
+    /// An active target keeps its original replay boundary. A legacy target
+    /// that imports active data starts CF3 writes only after the lifecycle
+    /// entry, because earlier target entries were still encoded as legacy.
+    pub fn resolve_incoming_at(
+        self,
+        incoming: Self,
+        lifecycle_version: u64,
+    ) -> Result<Self, TxnStatusFormatError> {
+        match self {
+            active @ Self::Active { .. } => Ok(active),
+            Self::Legacy => match incoming {
+                Self::Legacy => Ok(Self::Legacy),
+                Self::Active { .. } => self.activate_at(lifecycle_version),
+            },
+        }
+    }
+
+    /// Combines source histories for a later restore operation.
+    ///
+    /// The caller must rebase a source-only activation to the target restore or
+    /// merge boundary before the resulting shard becomes writable.
+    pub fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Legacy, state) | (state, Self::Legacy) => state,
+            (
+                Self::Active {
+                    activation_version: left,
+                },
+                Self::Active {
+                    activation_version: right,
+                },
+            ) => Self::Active {
+                activation_version: left.min(right),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum TxnStatusFormatError {
+    #[error("invalid transaction-status format property value {0:?}")]
+    InvalidPropertyValue(Vec<u8>),
+    #[error("invalid transaction-status activation request {0:?}")]
+    InvalidActivationRequest(Vec<u8>),
+    #[error("transaction-status activation version must be non-zero")]
+    ZeroActivationVersion,
+    #[error("transaction-status format cannot be downgraded after activation")]
+    Downgrade,
+    #[error("transaction-status activation boundary cannot change from {current} to {next}")]
+    ActivationBoundaryChange { current: u64, next: u64 },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
@@ -352,6 +506,58 @@ mod tests {
         // `shorter` starts with 0xff. Appending a fixed-width timestamp can
         // therefore reverse the logical order of prefix-related raw keys.
         assert!(shorter_physical > longer_physical);
+    }
+
+    #[test]
+    fn test_txn_status_format_property_is_strict_and_monotonic() {
+        let active = TxnStatusFormatState::Legacy.activate_at(42).unwrap();
+        let encoded = active.encode().unwrap();
+        assert_eq!(
+            TxnStatusFormatState::from_property(None),
+            Ok(TxnStatusFormatState::Legacy)
+        );
+        assert_eq!(
+            TxnStatusFormatState::from_property(Some(&encoded)),
+            Ok(active)
+        );
+        assert_eq!(
+            TxnStatusFormatState::from_property(Some(&[0])),
+            Err(TxnStatusFormatError::InvalidPropertyValue(vec![0]))
+        );
+        assert_eq!(
+            TxnStatusFormatState::from_property(Some(TXN_STATUS_ACTIVATION_V1)),
+            Err(TxnStatusFormatError::InvalidPropertyValue(vec![1]))
+        );
+        assert_eq!(
+            TxnStatusFormatState::from_property(Some(&[2])),
+            Err(TxnStatusFormatError::InvalidPropertyValue(vec![2]))
+        );
+        assert_eq!(
+            active.validate_transition(TxnStatusFormatState::Legacy),
+            Err(TxnStatusFormatError::Downgrade)
+        );
+        assert_eq!(
+            active.write_format_at(42),
+            TxnStatusWriteFormat::LegacyExtraCf
+        );
+        assert_eq!(
+            active.write_format_at(43),
+            TxnStatusWriteFormat::TxnStatusCf
+        );
+        assert_eq!(
+            active.activate_at(100).unwrap(),
+            active,
+            "duplicate activation must preserve the original replay boundary"
+        );
+        assert_eq!(
+            TxnStatusFormatState::Legacy
+                .resolve_incoming_at(active, 100)
+                .unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 100,
+            }
+        );
+        assert_eq!(active.resolve_incoming_at(active, 100).unwrap(), active);
     }
 
     #[test]

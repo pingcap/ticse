@@ -223,17 +223,25 @@ Why:
   the status codec must group them into one deterministically ordered value;
   equal `(raw key, SnapVersion)` entries must never rely on insertion order.
 - All rfstore transaction-status apply paths and the BTree test projection use
-  `WriteBatch::write_txn_status`. Its key input is the complete outer key and
-  its format argument is explicit. Production apply remains pinned to the
-  legacy format until replicated shard state supplies the activation decision;
-  the inactive-CF guard rejects an early `txn_status` selection.
+  `WriteBatch::write_txn_status`. Its key input is the complete outer key and it
+  records logical events without choosing a physical format. `Engine::write_checked`
+  materializes those events after reading the current applied shard property,
+  so callers cannot diverge on legacy EXTRA_CF versus `txn_status` CF encoding.
 - Activation is a reader-first format transition. Every Store and remote
   compactor must understand four-CF files and the status value codec before a
-  Raft-ordered, persisted shard activation epoch can switch writers from legacy
-  EXTRA_CF records to `txn_status`. A node-local setting must never choose the
-  apply format. Readers merge legacy and new histories across the transition.
-  Once a shard persists four-CF data, binaries that cannot read four-CF files
-  are not valid downgrade targets.
+  Raft-ordered shard activation can switch writers from legacy EXTRA_CF records
+  to `txn_status`. A `[1]` property command requests activation; persisted
+  `_txn_status_format` is `[1 || activation SnapVersion:u64be]`. Missing means
+  legacy and every other value fails closed. Apply uses legacy at or before the
+  boundary and CF3 only after it, so preprocessed `ShardMeta` may safely persist
+  activation ahead of data without changing replayed writes. Activation also
+  forces a memtable flush so `data_sequence` eventually covers the boundary.
+  Split and recovery preserve the exact boundary; source-only merge and restore
+  rebase activation to their lifecycle entry while an already-active target
+  keeps its original boundary. Downgrade or boundary mutation is forbidden. A
+  node-local setting must never choose the apply format. Readers merge legacy
+  and new histories across the transition. Once a shard persists four-CF data,
+  binaries that cannot read four-CF files are not valid downgrade targets.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:

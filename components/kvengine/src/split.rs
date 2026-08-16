@@ -80,6 +80,13 @@ impl Engine {
         );
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         let sc_spec = old_shard.get_property(STORAGE_CLASS_KEY);
+        let old_txn_status_format = old_shard.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                old_shard.tag(),
+                err
+            )
+        });
         for i in 0..=split.keys.len() {
             let new_shard_id = new_shard_props[i].shard_id;
             if new_shard_id != old_shard.id && skip_new_shard_ids.contains(&new_shard_id) {
@@ -138,6 +145,7 @@ impl Engine {
                 }
             }
             new_shard.set_property_opt(STORAGE_CLASS_KEY, sc_spec.as_deref());
+            new_shard.replace_txn_status_format_state(old_txn_status_format);
             new_shards.push(Arc::new(new_shard));
         }
         let unconverted_l0s: HashSet<u64> = old_data
@@ -463,6 +471,23 @@ impl Engine {
         let inner_key_off = old_shard.get_data().inner_key_off;
         self.prepare_update_shard_version(&old_shard, sequence, true);
         let source_snap = source.get_snapshot();
+        let target_txn_status_format = old_shard.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                old_shard.tag(),
+                err
+            )
+        });
+        let source_txn_status_property =
+            get_shard_property(TXN_STATUS_FORMAT_KEY, source_snap.get_properties());
+        let source_txn_status_format =
+            TxnStatusFormatState::from_property(source_txn_status_property.as_deref())
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "source shard {} has invalid transaction-status format: {}",
+                        source.shard_id, err
+                    )
+                });
 
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
@@ -518,6 +543,13 @@ impl Engine {
             &new_shard.base_version,
             max(source_mem_tbl_version, target_mem_tbl_version) - sequence,
         );
+        let merged_txn_status_format = target_txn_status_format
+            .resolve_incoming_at(
+                source_txn_status_format,
+                new_shard.get_base_version() + sequence,
+            )
+            .unwrap();
+        new_shard.replace_txn_status_format_state(merged_txn_status_format);
 
         let data = if !clear_source {
             // merge source DEL_PREFIXES_KEY to new shard
@@ -1147,6 +1179,77 @@ mod tests {
 
         assert!(engine.get_shard(2).is_none());
         assert_eq!(engine.get_shard(1).unwrap().ver, 2);
+    }
+
+    #[test]
+    fn test_split_inherits_applied_txn_status_activation() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        engine.get_shard(1).unwrap().activate_txn_status_at(5);
+
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(10);
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![b"k50000".to_vec()]));
+        let mut child = pb::Properties::new();
+        child.set_shard_id(2);
+        let mut old = pb::Properties::new();
+        old.set_shard_id(1);
+        split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
+        cs.set_split(split);
+
+        engine.split(cs, 1, &[]).unwrap();
+
+        for shard_id in [1, 2] {
+            assert_eq!(
+                engine
+                    .get_shard(shard_id)
+                    .unwrap()
+                    .txn_status_format_state()
+                    .unwrap(),
+                TxnStatusFormatState::Active {
+                    activation_version: 5,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_commit_merge_rebases_source_only_txn_status_activation_after_base_version() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+        let merge_sequence = 10;
+
+        let mut source_pb = pb::ChangeSet::new();
+        source_pb.set_shard_id(2);
+        source_pb.set_shard_ver(1);
+        source_pb.set_sequence(20);
+        let mut source_snap = pb::Snapshot::new();
+        source_snap.set_outer_start(b"m".to_vec());
+        source_snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+        source_snap.set_base_version(1_000);
+        let source_state = TxnStatusFormatState::Legacy.activate_at(1_005).unwrap();
+        let source_properties = source_snap.mut_properties();
+        source_properties.set_shard_id(2);
+        source_properties
+            .mut_keys()
+            .push(TXN_STATUS_FORMAT_KEY.to_owned());
+        source_properties
+            .mut_values()
+            .push(source_state.encode().unwrap().to_vec());
+        source_pb.set_snapshot(source_snap);
+        let source = ChangeSet::new(source_pb);
+
+        engine.commit_merge(1, 1, &source, merge_sequence).unwrap();
+
+        let merged = engine.get_shard(1).unwrap();
+        assert_eq!(merged.get_base_version(), 1_010);
+        assert_eq!(
+            merged.txn_status_format_state().unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: merged.get_base_version() + merge_sequence,
+            }
+        );
     }
 
     #[test]

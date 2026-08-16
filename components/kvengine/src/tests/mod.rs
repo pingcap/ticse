@@ -782,6 +782,64 @@ async fn test_txn_status_history_reads_all_versions_for_exact_prefix_key() {
     assert!(missing_statuses.is_empty());
 }
 
+#[maybe_async::test]
+async fn test_txn_status_activation_boundary_survives_ahead_of_replay() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+    let outer_key = |key: &[u8]| {
+        let mut outer = keyspace_prefix.clone();
+        outer.extend_from_slice(key);
+        outer
+    };
+    let prefix_key = outer_key(b"_sys_user_a");
+    let longer_key = outer_key(b"_sys_user_admin");
+    let active_key = outer_key(b"_sys_user_z");
+
+    // Simulate restart from metadata preprocessed through the activation entry
+    // while durable data still requires replay from an earlier sequence.
+    let shard = engine.get_shard(1).unwrap();
+    let activation_version = shard.get_base_version() + 2;
+    shard.activate_txn_status_at(activation_version);
+
+    let mut before = WriteBatch::new(1);
+    before.write_txn_status(&prefix_key, TxnStatusEvent::commit(10, 20));
+    before.set_sequence(1);
+    engine.write_checked(&mut before, b"").unwrap();
+
+    // The activation entry itself still observes the previously applied
+    // format. Only a later Raft entry may write the new CF.
+    let mut activation = WriteBatch::new(1);
+    activation.write_txn_status(&longer_key, TxnStatusEvent::rollback(30));
+    activation.set_property(TXN_STATUS_FORMAT_KEY, TXN_STATUS_ACTIVATION_V1);
+    activation.set_sequence(2);
+    engine.write_checked(&mut activation, b"").unwrap();
+    assert_eq!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .txn_status_format_state()
+            .unwrap(),
+        TxnStatusFormatState::Active { activation_version }
+    );
+
+    let mut after = WriteBatch::new(1);
+    after.write_txn_status(&active_key, TxnStatusEvent::commit(40, 50));
+    after.set_sequence(3);
+    engine.write_checked(&mut after, b"").unwrap();
+
+    let snap = engine.get_snap_access(1).unwrap();
+    for (key, start_ts) in [(&prefix_key, 10), (&longer_key, 30)] {
+        let status_key = encode_extra_txn_status_key(key, start_ts);
+        let legacy_status = snap.get(EXTRA_CF, &status_key, u64::MAX).await;
+        assert!(legacy_status.is_valid());
+        let active_statuses = snap.get_txn_statuses(key, false).await.unwrap();
+        assert!(active_statuses.is_empty());
+    }
+    let active_statuses = snap.get_txn_statuses(&active_key, false).await.unwrap();
+    assert_eq!(active_statuses, vec![TxnStatusEvent::commit(40, 50)]);
+}
+
 // Basic sanity for SnapAccess::new_delta_iterator over WRITE_CF.
 // Build two versions of the same key range and verify:
 // - since_ts = 0 returns both versions (2x keys)
