@@ -19,6 +19,7 @@ use crate::{
 };
 
 const L0_FOOTER_SIZE: usize = std::mem::size_of::<L0Footer>();
+const MIN_SUPPORTED_NUM_CFS: usize = 3;
 
 #[derive(Default, Clone)]
 pub struct L0Footer {
@@ -132,7 +133,10 @@ impl L0TableCore {
         write_cf_only: bool,
         encryption_state: EncryptionState,
     ) -> Result<Option<Self>> {
-        let footer_off = file.size() - L0_FOOTER_SIZE as u64;
+        let footer_off = file
+            .size()
+            .checked_sub(L0_FOOTER_SIZE as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let mut footer = L0Footer::default();
         let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
@@ -141,19 +145,37 @@ impl L0TableCore {
         } else if footer.magic != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
         }
-        let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
-        let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;
+        let persisted_num_cfs = footer.num_cfs as usize;
+        if !(MIN_SUPPORTED_NUM_CFS..=NUM_CFS).contains(&persisted_num_cfs) {
+            return Err(Error::InvalidL0CfCount {
+                count: persisted_num_cfs,
+                min_supported: MIN_SUPPORTED_NUM_CFS,
+                max_supported: NUM_CFS,
+            });
+        }
+        let cf_offsets_len = 4 * persisted_num_cfs;
+        let cf_offs_off = footer_off
+            .checked_sub(cf_offsets_len as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        let cf_offs_buf = file.read(cf_offs_off, cf_offsets_len)?;
         let mut cf_offs = [0u32; NUM_CFS];
-        for i in 0..NUM_CFS {
+        for i in 0..persisted_num_cfs {
             cf_offs[i] = LittleEndian::read_u32(&cf_offs_buf[i * 4..]);
         }
-        let mut cfs: [Option<SsTable>; NUM_CFS] = [None, None, None];
+        if cf_offs[..persisted_num_cfs]
+            .windows(2)
+            .any(|offsets| offsets[0] > offsets[1])
+            || cf_offs[persisted_num_cfs - 1] as u64 > cf_offs_off
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        let mut cfs: [Option<SsTable>; NUM_CFS] = std::array::from_fn(|_| None);
         let mut entries = 0;
         let mut kv_size = 0;
-        for i in 0..NUM_CFS {
+        for i in 0..persisted_num_cfs {
             let start_off = cf_offs[i] as u64;
             let mut end_off = cf_offs_off;
-            if i + 1 < NUM_CFS {
+            if i + 1 < persisted_num_cfs {
                 end_off = cf_offs[i + 1] as u64;
             }
             if start_off == end_off || write_cf_only && i != WRITE_CF {
@@ -465,7 +487,34 @@ impl L0Builder {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use cloud_encryption::EncryptionState;
+
     use super::*;
+    use crate::table::{file::InMemFile, sstable::BlockCache};
+
+    fn build_l0_bytes() -> Vec<u8> {
+        let mut builder = L0Builder::new(1, 1024, 1.into(), ChecksumType::Crc32c, None);
+        let value = Value::new_with_version(b"test_value", 1);
+        builder
+            .add(
+                WRITE_CF,
+                InnerKey::from_inner_buf(b"test_key"),
+                &value,
+                None,
+            )
+            .unwrap();
+        builder.finish().unwrap().1.to_vec()
+    }
+
+    fn open_l0(bytes: Vec<u8>) -> Result<Option<L0Table>> {
+        L0Table::new(
+            Arc::new(InMemFile::new(1, Bytes::from(bytes))),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+    }
 
     #[test]
     fn test_l0_builder_basic() {
@@ -496,6 +545,47 @@ mod tests {
         let value = Value::new_with_version(b"test_value2", 1);
         builder2.add(0, key, &value, None).unwrap();
         assert!(!builder2.is_empty()); // Ensure the builder is not empty after adding an entry
+    }
+
+    #[test]
+    fn test_l0_reader_rejects_missing_required_cf() {
+        let mut bytes = build_l0_bytes();
+        let third_cf_offset = bytes.len() - L0_FOOTER_SIZE - std::mem::size_of::<u32>();
+        bytes.drain(third_cf_offset..third_cf_offset + std::mem::size_of::<u32>());
+        let num_cfs_offset = bytes.len() - 2 * std::mem::size_of::<u32>();
+        LittleEndian::write_u32(&mut bytes[num_cfs_offset..], 2);
+
+        assert!(matches!(
+            open_l0(bytes),
+            Err(Error::InvalidL0CfCount {
+                count: 2,
+                min_supported: MIN_SUPPORTED_NUM_CFS,
+                max_supported: NUM_CFS,
+            })
+        ));
+    }
+
+    #[test]
+    fn test_l0_reader_rejects_unsupported_cf_count() {
+        let mut bytes = build_l0_bytes();
+        let num_cfs_offset = bytes.len() - 2 * std::mem::size_of::<u32>();
+        LittleEndian::write_u32(&mut bytes[num_cfs_offset..], (NUM_CFS + 1) as u32);
+
+        assert!(matches!(
+            open_l0(bytes),
+            Err(Error::InvalidL0CfCount {
+                count,
+                min_supported,
+                max_supported,
+            }) if count == NUM_CFS + 1
+                && min_supported == MIN_SUPPORTED_NUM_CFS
+                && max_supported == NUM_CFS
+        ));
+    }
+
+    #[test]
+    fn test_l0_reader_rejects_truncated_file() {
+        assert!(matches!(open_l0(Vec::new()), Err(Error::InvalidFileSize)));
     }
 
     #[test]

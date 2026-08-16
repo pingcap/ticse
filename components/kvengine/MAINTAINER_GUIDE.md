@@ -565,12 +565,25 @@ Why:
 
 - An L0 file can contain multiple CFs in a single physical file.
 - Special L0 format is used for "split L0" where only write CF is present.
-- L0 footer stores SnapVersion and CF offsets.
+- A regular L0 footer stores SnapVersion, the persisted CF count, CF offsets,
+  and the format magic number. Readers must use the persisted CF count to
+  locate and decode the offset array; the binary's current `NUM_CFS` is only
+  the maximum format capability.
+- All deployed regular L0 formats contain at least the original three CFs
+  (write, lock, extra). A lower count is corruption, not a historical format,
+  and must be rejected rather than silently dropping transaction state.
+- Writers keep emitting the currently activated CF count. Increasing that
+  count is an on-disk format activation and must be cluster-feature-gated so
+  every reader can open the new files before any writer creates them.
 
 Why:
 
 - Multi-CF L0 reduces file count and keeps flush atomic;
-- Split L0 reduces read overhead when only write CF is populated.
+- Split L0 reduces read overhead when only write CF is populated;
+- Persisting the CF count lets a future binary with more CFs read existing
+  3-CF L0 files, while
+  rejecting files produced by unsupported future formats prevents silent
+  offset misinterpretation during rolling upgrades.
 
 ### 10.3 L1+ SSTable Format
 
