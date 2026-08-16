@@ -498,13 +498,7 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let read_ts = if let Some(ts) = read_ts {
-            ts
-        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
-            self.managed_ts
-        } else {
-            u64::MAX
-        };
+        let read_ts = self.get_read_ts(cf, read_ts);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
@@ -635,7 +629,7 @@ impl SnapAccessCore {
             ts
         } else if CF_MANAGED[cf] && self.managed_ts != 0 {
             self.managed_ts
-        } else if !CF_MANAGED[cf] {
+        } else if cf == TXN_STATUS_CF {
             self.get_mem_table_snap_version().into_inner()
         } else {
             u64::MAX
@@ -758,7 +752,7 @@ impl SnapAccessCore {
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
             #[allow(clippy::if_same_then_else)]
-            let v = if cf == WRITE_CF {
+            let v = if cf == WRITE_CF || cf == TXN_STATUS_CF {
                 lh.get(inner_key, version, key_hash, out_val_owner).await
             } else {
                 lh.get(inner_key, version, key_hash, out_val_owner)
@@ -832,8 +826,8 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
-    // This method is actually sync but mark as async to corporate with
-    // `maybe_async`.
+    // LOCK_CF and EXTRA_CF only use synchronous table sources. WRITE_CF and
+    // TXN_STATUS_CF can contain remote stable-level tables.
     async fn new_table_iterator_async(
         &self,
         cf: usize,
@@ -841,7 +835,7 @@ impl SnapAccessCore {
         fill_cache: bool,
         skip_txn_file_with_start_ts: Option<u64>,
     ) -> Box<dyn table::Iterator> {
-        if cf != WRITE_CF {
+        if cf != WRITE_CF && cf != TXN_STATUS_CF {
             return self.new_table_iterator(cf, reversed, fill_cache, skip_txn_file_with_start_ts);
         }
 
@@ -2483,7 +2477,13 @@ impl SnapAccessCore {
 
     #[inline]
     pub fn is_cf_sync(&self, cf: usize) -> bool {
-        cf != WRITE_CF || self.is_sync()
+        if cf == WRITE_CF {
+            self.is_sync()
+        } else if cf == TXN_STATUS_CF {
+            self.data.get_cf(cf).is_sync()
+        } else {
+            true
+        }
     }
 
     /// Get IA segments which are in DFS. Used to prefetch in parallel.
@@ -4187,8 +4187,8 @@ mod tests {
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, STORAGE_CLASS_KEY, Shard, ShardRange,
-        SnapAccess, UserMeta, WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, LOCK_CF, STORAGE_CLASS_KEY, Shard,
+        ShardRange, SnapAccess, TXN_STATUS_CF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
@@ -4210,6 +4210,29 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
+
+    #[test]
+    fn test_default_read_ts_only_uses_snap_version_for_txn_status() {
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            0,
+            opt,
+            &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        shard.set_base_version(149);
+        shard.update_write_sequence_on_recover(1);
+
+        let snap = SnapAccess::new(&shard);
+        assert_eq!(snap.get_mem_table_snap_version().into_inner(), 150);
+        assert_eq!(snap.get_read_ts(TXN_STATUS_CF, None), 150);
+        assert_eq!(snap.get_read_ts(LOCK_CF, None), u64::MAX);
+    }
 
     #[test]
     fn test_reconstruct_large_remote_memtable_with_crossbeam() {

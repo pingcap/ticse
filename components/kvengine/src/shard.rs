@@ -1474,7 +1474,7 @@ impl Shard {
                 return;
             }
         }
-        for cf in 0..NUM_CFS {
+        for cf in 0..ACTIVE_NUM_CFS {
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
                 // Use `StorageClassSpec::default()`.
@@ -3150,7 +3150,7 @@ pub(crate) struct ShardDataBuilder {
     inner_key_off: Option<usize>,
     mem_tbls: Option<Vec<CfTable>>,
     l0_tbls: Option<Vec<L0Table>>,
-    cfs: Option<[ShardCf; 3]>,
+    cfs: Option<[ShardCf; NUM_CFS]>,
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
     limiter: Option<RegionLimiter>,
     blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
@@ -3205,7 +3205,7 @@ impl ShardDataBuilder {
         self.l0_tbls = Some(l0_tbls);
     }
 
-    pub(crate) fn set_cfs(&mut self, cfs: [ShardCf; 3]) {
+    pub(crate) fn set_cfs(&mut self, cfs: [ShardCf; NUM_CFS]) {
         self.cfs = Some(cfs);
     }
 
@@ -3385,7 +3385,7 @@ impl ShardData {
             vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
             Arc::new(HashMap::new()),
-            [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
+            new_shard_cfs(),
             HashMap::new(),
             vec![],
             limiter,
@@ -3407,7 +3407,7 @@ impl ShardData {
         mem_tbls: Vec<memtable::CfTable>,
         l0_tbls: Vec<L0Table>,
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
-        cfs: [ShardCf; 3],
+        cfs: [ShardCf; NUM_CFS],
         unloaded_tbls: HashMap<u64, FileMeta>,
         lock_txn_files: Vec<TxnFile>,
         limiter: RegionLimiter,
@@ -3460,7 +3460,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) lock_txn_files: Vec<TxnFile>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
-    pub(crate) cfs: [ShardCf; 3],
+    pub(crate) cfs: [ShardCf; NUM_CFS],
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
     pub limiter: RegionLimiter,
@@ -3785,7 +3785,7 @@ impl ShardDataCore {
                     }
                 }
             }
-            stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
+            stats.max_ts = max_ts_by_cf(stats.max_ts, cf, tbl.max_ts);
         });
         if cf == WRITE_CF {
             let (ia_data_size, ia_kv_size) =
@@ -3993,6 +3993,14 @@ pub fn load_bool(ptr: &AtomicBool) -> bool {
 
 pub(crate) struct ShardCfBuilder {
     levels: Vec<LevelHandlerBuilder>,
+}
+
+pub(crate) fn new_shard_cfs() -> [ShardCf; NUM_CFS] {
+    std::array::from_fn(ShardCf::new)
+}
+
+pub(crate) fn new_shard_cf_builders() -> [ShardCfBuilder; NUM_CFS] {
+    std::array::from_fn(ShardCfBuilder::new)
 }
 
 impl ShardCfBuilder {

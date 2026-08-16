@@ -178,7 +178,7 @@ impl Engine {
                     new_blob_tbl_map.insert(blob_tbl.id(), blob_tbl.clone());
                 }
             }
-            let mut new_cfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
+            let mut new_cfs = new_shard_cfs();
             for cf in 0..NUM_CFS {
                 let old_scf = old_data.get_cf(cf);
                 for lh in &old_scf.levels {
@@ -564,11 +564,7 @@ impl Engine {
                 l0_tbls.push(l0.clone())
             }
             l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
-            let mut new_cf_builders = [
-                ShardCfBuilder::new(0),
-                ShardCfBuilder::new(1),
-                ShardCfBuilder::new(2),
-            ];
+            let mut new_cf_builders = new_shard_cf_builders();
             for cf in 0..NUM_CFS {
                 let old_scf = old_data.get_cf(cf);
                 for level in 1..=CF_LEVELS[cf] {
@@ -584,11 +580,7 @@ impl Engine {
                 let cf_builder = &mut new_cf_builders[tbl_create.cf as usize];
                 cf_builder.add_table(tbl, tbl_create.level as usize);
             }
-            let new_cfs = [
-                new_cf_builders[0].build(),
-                new_cf_builders[1].build(),
-                new_cf_builders[2].build(),
-            ];
+            let new_cfs = new_cf_builders.map(|mut builder| builder.build());
             let mut unloaded_tbls = source.unloaded_tables.clone();
             for (&id, tbl) in old_data.unloaded_tbls.iter() {
                 unloaded_tbls.insert(id, tbl.clone());

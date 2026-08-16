@@ -185,7 +185,9 @@ Why:
 
 ### 4.3 MVCC Metadata
 
-- kvengine uses three CFs: write, lock, and extra.
+- The active format uses three CFs: write, lock, and extra. The binary can
+  represent a reserved fourth `txn_status` CF, but write activation is a
+  separate cluster-wide format transition.
 - Managed CFs (write/extra) require non-zero versions; lock CF uses version 0
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
@@ -201,6 +203,17 @@ Why:
   ordering for the persisted format.
 - Readers remain backward-compatible with the legacy `reverse_bits` format
   for historical data written before the encoding switch.
+- The reserved transaction-status domain must not reuse
+  `raw_key + timestamp`. Its physical key is the complete logical raw key so
+  existing shard bounds remain valid for arbitrary API v2 keys, including keys
+  that are prefixes of other keys. Status history uses replicated SnapVersion
+  for LSM visibility and keeps transaction timestamps in the value.
+- `txn_status` is intentionally non-managed: its LSM version is not a TSO and
+  must not contribute to shard `max_ts`. Activation requires status-specific
+  pruning and value-aware GC instead of the generic version-based paths.
+- If one Raft apply batch contains multiple status events for the same raw key,
+  the status codec must group them into one deterministically ordered value;
+  equal `(raw key, SnapVersion)` entries must never rely on insertion order.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -552,7 +565,16 @@ Why:
 
 ### 10.1 Levels And CF Layout
 
-- There are three CFs: write, lock, extra.
+- `NUM_CFS` is the binary's read and in-memory capability;
+  `ACTIVE_NUM_CFS` is the persisted write-format activation boundary.
+- The active format has write, lock, and extra. The reserved fourth
+  `txn_status` CF remains empty until its codec, migration, and cluster feature
+  gate are complete.
+- Capability binaries may open four-CF files for inspection, but direct writes,
+  flushes, and compaction rewrites fail closed for inactive CFs. Reading a file
+  format is not write-format activation.
+- Activation must also advance remote-compactor compatibility and reject
+  workers that do not preserve the fourth CF before any four-CF file is live.
 - Each CF has a configured number of levels (CF_LEVELS).
 - L0 files overlap by range; L1+ files are non-overlapping per level.
 

@@ -948,7 +948,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        STORAGE_CLASS_KEY, ShardCf, ShardCfBuilder, ShardDataBuilder,
+        STORAGE_CLASS_KEY, ShardCf, ShardCfBuilder, ShardDataBuilder, TXN_STATUS_CF,
         ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
         table::{
             ChecksumType, InnerKey, NO_COMPRESSION, Value,
@@ -1295,7 +1295,12 @@ mod tests {
         cf_builder.add_table(t2.clone(), 1);
         cf_builder.add_table(t3.clone(), 1);
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+        builder.set_cfs([
+            cf_builder.build(),
+            ShardCf::new(1),
+            ShardCf::new(2),
+            ShardCf::new(TXN_STATUS_CF),
+        ]);
         shard.set_data(builder.build());
 
         let tmp_dir = TempDir::new().unwrap();
@@ -1382,7 +1387,12 @@ mod tests {
             ia_cf_builder.add_table(ia_t1, 1);
             ia_cf_builder.add_table(ia_t21, 1);
             let mut builder = ShardDataBuilder::new(shard.get_data());
-            builder.set_cfs([ia_cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+            builder.set_cfs([
+                ia_cf_builder.build(),
+                ShardCf::new(1),
+                ShardCf::new(2),
+                ShardCf::new(TXN_STATUS_CF),
+            ]);
             shard.set_data(builder.build());
 
             let mut ia_metas = Vec::new();

@@ -1052,13 +1052,13 @@ impl EngineCore {
                         true,
                     ));
                     if level == 0 {
-                        let mut offsets = vec![buf.len() as u32; NUM_CFS];
+                        let mut offsets = vec![buf.len() as u32; ACTIVE_NUM_CFS];
                         offsets[0] = 0;
                         for offset in offsets {
                             buf.put_u32_le(offset);
                         }
                         buf.put_u64_le(snap_version.into_inner());
-                        buf.put_u32_le(NUM_CFS as u32);
+                        buf.put_u32_le(ACTIVE_NUM_CFS as u32);
                         buf.put_u32_le(MAGIC_NUMBER);
                         let l0_create =
                             new_l0_create_pb(id, res.smallest, res.biggest, buf.len() as u32);
