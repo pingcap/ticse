@@ -14,6 +14,65 @@ use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WA
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+pub struct WriteAdmissionHardCapSettings {
+    pub enabled: bool,
+    pub mode: String,
+    pub max_bytes_per_sec: ReadableSize,
+    pub max_keys_per_sec: u64,
+    pub refill_interval: ReadableDuration,
+    pub byte_burst_seconds: f64,
+    pub key_burst_seconds: f64,
+    pub max_admission_wait: ReadableDuration,
+}
+
+impl Default for WriteAdmissionHardCapSettings {
+    fn default() -> WriteAdmissionHardCapSettings {
+        WriteAdmissionHardCapSettings {
+            enabled: false,
+            mode: "observe".to_owned(),
+            max_bytes_per_sec: ReadableSize::mb(50),
+            max_keys_per_sec: 0,
+            refill_interval: ReadableDuration::millis(100),
+            byte_burst_seconds: 1.0,
+            key_burst_seconds: 1.0,
+            max_admission_wait: ReadableDuration::millis(10),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct WriteAdmissionSettings {
+    pub active_keyspace_ttl: ReadableDuration,
+    pub max_queued_requests: usize,
+    pub max_queued_bytes: ReadableSize,
+    pub max_queued_keys: u64,
+    pub max_queued_requests_per_keyspace: usize,
+    pub max_queued_bytes_per_keyspace: ReadableSize,
+    pub max_queued_keys_per_keyspace: u64,
+    #[online_config(submodule)]
+    pub hard_cap: WriteAdmissionHardCapSettings,
+}
+
+impl Default for WriteAdmissionSettings {
+    fn default() -> WriteAdmissionSettings {
+        WriteAdmissionSettings {
+            active_keyspace_ttl: ReadableDuration::secs(60),
+            max_queued_requests: 10_000,
+            max_queued_bytes: ReadableSize::mb(512),
+            max_queued_keys: 1_000_000,
+            max_queued_requests_per_keyspace: 1_000,
+            max_queued_bytes_per_keyspace: ReadableSize::mb(64),
+            max_queued_keys_per_keyspace: 100_000,
+            hard_cap: WriteAdmissionHardCapSettings::default(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct CpuThrottleSettings {
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
@@ -117,6 +176,8 @@ pub struct Config {
     pub max_transfer_leader_per_second: u64,
     pub enable_qps_bytes_limiter: bool,
     #[online_config(submodule)]
+    pub write_admission: WriteAdmissionSettings,
+    #[online_config(submodule)]
     pub cpu_throttle: CpuThrottleSettings,
 }
 
@@ -150,6 +211,7 @@ impl Default for Config {
             transfer_leader_enabled: false,
             max_transfer_leader_per_second: 64,
             enable_qps_bytes_limiter: true,
+            write_admission: WriteAdmissionSettings::default(),
             cpu_throttle: CpuThrottleSettings::default(),
         }
     }
@@ -205,6 +267,65 @@ impl Config {
         }
         if self.max_transfer_leader_per_second == 0 {
             return Err("max-transfer-leader-per-second cannot be 0".into());
+        }
+        if self.write_admission.max_queued_requests == 0 {
+            return Err("write-admission.max-queued-requests cannot be 0".into());
+        }
+        if self.write_admission.max_queued_requests_per_keyspace == 0 {
+            return Err("write-admission.max-queued-requests-per-keyspace cannot be 0".into());
+        }
+        if self.write_admission.max_queued_bytes.0 == 0 {
+            return Err("write-admission.max-queued-bytes cannot be 0".into());
+        }
+        if self.write_admission.max_queued_bytes_per_keyspace.0 == 0 {
+            return Err("write-admission.max-queued-bytes-per-keyspace cannot be 0".into());
+        }
+        if self.write_admission.active_keyspace_ttl.0 < Duration::from_millis(1) {
+            return Err(
+                "write-admission.active-keyspace-ttl cannot be less than 1 milliseconds".into(),
+            );
+        }
+        if self.write_admission.hard_cap.enabled {
+            match self.write_admission.hard_cap.mode.as_str() {
+                "observe" | "enforce" => {}
+                _ => {
+                    return Err("write-admission.hard-cap.mode must be observe or enforce".into());
+                }
+            }
+            if self.write_admission.hard_cap.max_bytes_per_sec.0 == 0 {
+                return Err(
+                    "write-admission.hard-cap.max-bytes-per-sec cannot be 0 when hard cap is enabled"
+                        .into(),
+                );
+            }
+            if self.write_admission.hard_cap.max_keys_per_sec == 0 {
+                return Err(
+                    "write-admission.hard-cap.max-keys-per-sec cannot be 0 when hard cap is enabled"
+                        .into(),
+                );
+            }
+            if self.write_admission.hard_cap.refill_interval.0 < Duration::from_millis(1) {
+                return Err(
+                    "write-admission.hard-cap.refill-interval cannot be less than 1 milliseconds"
+                        .into(),
+                );
+            }
+            if self.write_admission.hard_cap.max_admission_wait.0 < Duration::from_millis(1) {
+                return Err(
+                    "write-admission.hard-cap.max-admission-wait cannot be less than 1 milliseconds"
+                        .into(),
+                );
+            }
+            if self.write_admission.hard_cap.byte_burst_seconds <= 0.0 {
+                return Err(
+                    "write-admission.hard-cap.byte-burst-seconds must be greater than 0".into(),
+                );
+            }
+            if self.write_admission.hard_cap.key_burst_seconds <= 0.0 {
+                return Err(
+                    "write-admission.hard-cap.key-burst-seconds must be greater than 0".into(),
+                );
+            }
         }
         // CPU throttle validation
         if self.cpu_throttle.enabled {
