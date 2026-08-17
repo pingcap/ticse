@@ -3925,9 +3925,17 @@ fn test_store_usage_stats_excludes_fts_from_row_size() {
     let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
     assert_eq!(
         after.row_size
-            + after.leader_columnar_size
-            + after.leader_fts_size
-            + after.leader_vector_size,
+            + engine_stats
+                .columnar_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats
+                .fts_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats.vector_indexes.data_size,
         engine_stats.total_data_size
     );
     assert_eq!(
@@ -3944,6 +3952,21 @@ fn test_store_usage_stats_excludes_fts_from_row_size() {
     assert_eq!(inactive.row_size, after.row_size);
     assert_eq!(inactive.leader_row_size, 0);
     assert_eq!(inactive.leader_fts_size, 0);
+    assert_eq!(
+        inactive.row_size
+            + engine_stats
+                .columnar_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats
+                .fts_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats.vector_indexes.data_size,
+        engine_stats.total_data_size
+    );
 }
 
 fn search_l2(file: &EDedicatedFile, term: &str) -> Vec<u32> {
