@@ -179,6 +179,12 @@ pub struct BatchExecutorsRunner<SS> {
     /// send a new request with the unprocessed range.
     max_resp_size: u64,
 
+    /// Whether the response may be cut short once it exceeds `max_resp_size`.
+    /// Cutting the response hands the caller a scanned range to resume from,
+    /// so it is only safe for executor trees that can be resumed by that range
+    /// alone, see `can_resume_by_scanned_range_only`.
+    can_page_by_max_resp_size: bool,
+
     /// Optional runtime CPU budget enforced at DAG batch boundaries.
     copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
 
@@ -765,9 +771,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
-        let paging_size_bytes = if paging_size_bytes.is_some()
-            && !can_resume_by_scanned_range_only(req.get_executors())
-        {
+        let can_resume_by_scanned_range = can_resume_by_scanned_range_only(req.get_executors());
+        let paging_size_bytes = if paging_size_bytes.is_some() && !can_resume_by_scanned_range {
             // Byte-budget paging resumes only from the returned scanned range.
             // Executors with cross-batch state cannot be reconstructed from
             // that range alone without losing already buffered rows.
@@ -860,6 +865,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             paging_size,
             paging_size_bytes,
             max_resp_size,
+            can_page_by_max_resp_size: can_resume_by_scanned_range,
             copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
@@ -957,12 +963,30 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             }
 
             if record_len > 0 {
+                let prev_chunks_size = chunks_size;
                 chunks_size += chunk.compute_size() as u64;
                 chunks.push(chunk);
                 record_all += record_len;
                 if chunks_size > self.max_resp_size {
-                    tikv_util::info!("reach max response size, row count {}", record_all);
-                    self.paging_size = Some(record_all as u64);
+                    if self.can_page_by_max_resp_size {
+                        tikv_util::info!("reach max response size, row count {}", record_all);
+                        self.paging_size = Some(record_all as u64);
+                    } else if prev_chunks_size <= self.max_resp_size {
+                        // Cutting the response here would return the scanned range of
+                        // the last consumed key, which is not where this executor tree
+                        // can resume from: executors with cross-batch state (e.g.
+                        // stream aggregation keeps its last group buffered until the
+                        // source is drained) would lose that state and silently return
+                        // a wrong result. Keep collecting until the source drains
+                        // instead, the same as any executor that only outputs on drain.
+                        tikv_util::warn!(
+                            "reach max response size but the executor tree cannot be \
+                             resumed by scanned range, keep collecting";
+                            "row_count" => record_all,
+                            "resp_size" => chunks_size,
+                            "max_resp_size" => self.max_resp_size,
+                        );
+                    }
                 }
             }
 
@@ -1679,6 +1703,146 @@ mod tests {
             let runner = build_runner_for_test_with_paging_size_bytes(dag, Some(100)).unwrap();
             assert_eq!(runner.paging_size_bytes, None);
         }
+    }
+
+    fn stream_aggr_descriptor(group_by: Vec<Expr>) -> Executor {
+        let mut exec = Executor::default();
+        exec.set_tp(ExecType::TypeStreamAgg);
+        let mut aggregation = Aggregation::default();
+        aggregation.set_group_by(group_by.into());
+        exec.set_aggregation(aggregation);
+        exec
+    }
+
+    fn build_dag_for_test(executors: Vec<Executor>) -> DagRequest {
+        let mut dag = DagRequest::default();
+        dag.set_executors(executors.into());
+        dag.set_output_offsets(vec![0]);
+        dag.set_encode_type(EncodeType::TypeChunk);
+        dag
+    }
+
+    #[test]
+    fn test_max_resp_size_paging_requires_range_only_resume_capability() {
+        let table_scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        let group_by = || vec![ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build()];
+
+        for (executors, can_page) in [
+            (vec![table_scan.clone()], true),
+            (
+                vec![
+                    table_scan.clone(),
+                    selection_descriptor(vec![
+                        ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+                    ]),
+                    projection_descriptor(vec![
+                        ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+                    ]),
+                ],
+                true,
+            ),
+            (
+                vec![table_scan.clone(), stream_aggr_descriptor(group_by())],
+                false,
+            ),
+            (vec![table_scan.clone(), limit_descriptor(1)], false),
+        ] {
+            let runner = build_runner_for_test(build_dag_for_test(executors)).unwrap();
+            assert_eq!(runner.can_page_by_max_resp_size, can_page);
+        }
+    }
+
+    #[test]
+    fn test_max_resp_size_cuts_response_for_resumable_executor_tree() {
+        let mut runner = build_runner_for_test(build_dag_for_test(vec![table_scan_descriptor(
+            1,
+            vec![column_with_type(1, FieldTypeTp::Long)],
+        )]))
+        .unwrap();
+        assert!(runner.can_page_by_max_resp_size);
+        // Any non-empty chunk exceeds the limit.
+        runner.max_resp_size = 0;
+
+        let mut mock_executor = MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![
+                build_n_rows_int_result(0, 1),
+                build_n_rows_int_result(10, 1),
+                build_n_rows_int_result(100, 1),
+            ],
+        );
+        let expected_range: IntervalRange = (b"a".to_vec(), b"c".to_vec()).into();
+        mock_executor.scanned_range = Some(expected_range.clone());
+        runner.out_most_executor = Box::new(mock_executor);
+
+        let (resp, range) = block_on(runner.handle_request()).unwrap();
+        // The first batch already exceeds the limit, so the response is cut short
+        // and the caller resumes from the scanned range.
+        assert_eq!(1, resp.get_chunks().len());
+        assert_eq!(Some(expected_range), range);
+    }
+
+    #[test]
+    fn test_max_resp_size_keeps_stream_aggr_buffered_group() {
+        // A cop `SELECT DISTINCT c FROM t` pushed down as StreamAgg emits every
+        // completed group but keeps the last one buffered until its source is
+        // drained. Cutting the response on max_resp_size used to drop that
+        // buffered group: the scanned range points past its keys, so nothing
+        // could produce it again after the executor was destroyed.
+        let mut runner = build_runner_for_test(build_dag_for_test(vec![
+            table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]),
+            stream_aggr_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+            ]),
+        ]))
+        .unwrap();
+        assert!(!runner.can_page_by_max_resp_size);
+        // Any non-empty chunk exceeds the limit.
+        runner.max_resp_size = 0;
+
+        let mut src_executor = MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![
+                // Groups 1 and 2 are complete, group 3 is still buffered.
+                build_int_result_for_test(vec![1, 2, 3]),
+                // Group 3 ends exactly at the batch boundary, group 4 is buffered.
+                build_int_result_for_test(vec![3, 4]),
+                {
+                    let mut result = build_int_result_for_test(vec![4]);
+                    result.is_drained = Ok(BatchExecIsDrain::Drain);
+                    result
+                },
+            ],
+        );
+        src_executor.scanned_range = Some((b"a".to_vec(), b"c".to_vec()).into());
+        runner.out_most_executor = Box::new(
+            BatchStreamAggregationExecutor::new(
+                runner.config.clone(),
+                src_executor,
+                vec![ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build()],
+                vec![],
+            )
+            .unwrap(),
+        );
+
+        let (resp, range) = block_on(runner.handle_request()).unwrap();
+        // No group is lost, especially group 3 which was buffered across the
+        // batch that first exceeded the response size limit.
+        let field_types: Vec<FieldType> = vec![FieldTypeTp::Long.into()];
+        let mut groups = vec![];
+        for chk in resp.get_chunks() {
+            let mut rows_data = chk.get_rows_data();
+            let rows = chunk::Chunk::decode_for_test(&mut rows_data, &field_types).unwrap();
+            for row in chunk::RowIterator::new(&rows) {
+                groups.push(row.get_datum(0, &field_types[0]).unwrap());
+            }
+        }
+        assert_eq!(
+            vec![Datum::I64(1), Datum::I64(2), Datum::I64(3), Datum::I64(4)],
+            groups,
+        );
+        // The source is drained, so there is nothing left to resume from.
+        assert_eq!(None, range);
     }
 
     fn build_simple_result_for_test(cols: Vec<VectorValue>) -> BatchExecuteResult {

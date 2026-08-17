@@ -525,6 +525,67 @@ fn test_group_by(#[case] enable_ia: bool) {
     assert_eq!(row_count, 3);
 }
 
+#[test]
+fn test_max_resp_size_paging() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    // Aggregations always pull `BATCH_MAX_SIZE` (1024) rows at a time, so insert
+    // more than that to make sure the source is not drained by the batch that
+    // first exceeds the response size limit.
+    let row_count = 1100i64;
+    dag_test.insert_rows(row_count);
+    // Any non-empty chunk exceeds the response size limit.
+    dag_test.max_resp_size = 1;
+
+    // A plain scan can be resumed from the returned scanned range, so the
+    // response is still cut short once it exceeds the limit.
+    let req = DagSelect::from(&product)
+        .start_ts(dag_test.get_ts())
+        .build();
+    let cop_resp = dag_test.select_all_response(req, None);
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+    let scanned = DagChunkSpliter::new(resp.take_chunks().into(), 3).count();
+    assert!(
+        scanned > 0 && scanned < row_count as usize,
+        "the response must be cut once it exceeds the max response size, got {} rows",
+        scanned
+    );
+    assert!(
+        cop_resp.has_range(),
+        "a cut response must hand back a resume range"
+    );
+
+    // `SELECT DISTINCT id FROM product` pushed down as a stream aggregation.
+    // Stream aggregation keeps its last group buffered until the source is
+    // drained, so the scanned range does not describe where it can resume from.
+    // Cutting the response here used to drop the buffered group silently.
+    let req = DagSelect::from(&product)
+        .group_by(&[&product["id"]])
+        .stream_agg()
+        .output_offsets(Some(vec![0]))
+        .start_ts(dag_test.get_ts())
+        .build();
+    let cop_resp = dag_test.select_all_response(req, None);
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+    let groups = DagChunkSpliter::new(resp.take_chunks().into(), 1)
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    // The group that is buffered when the response first exceeds the limit is
+    // the one that used to be dropped.
+    assert_eq!(
+        groups.len(),
+        row_count as usize,
+        "no group may be lost at the max response size boundary"
+    );
+    assert_eq!(groups, (0..row_count).map(Datum::I64).collect::<Vec<_>>());
+    assert!(
+        !cop_resp.has_range(),
+        "a drained response must not hand back a resume range"
+    );
+}
+
 #[rstest]
 #[case(false)]
 #[case::ia(true)]
@@ -2517,6 +2578,7 @@ pub(crate) struct DagTest<'a> {
     snap_ctx: SnapCtx,
     mem_limiter: MemoryLimiter,
     pub max_handle_duration: Duration,
+    pub max_resp_size: u64,
 }
 
 impl<'a> DagTest<'a> {
@@ -2585,6 +2647,7 @@ impl<'a> DagTest<'a> {
             snap_ctx,
             mem_limiter,
             max_handle_duration: Duration::from_secs(1),
+            max_resp_size: u64::MAX,
         }
     }
 
@@ -2752,12 +2815,20 @@ impl<'a> DagTest<'a> {
         }
     }
 
-    fn select_all(&mut self, mut req: Request, index_id: Option<i64>) -> tipb::SelectResponse {
+    fn select_all_response(
+        &mut self,
+        mut req: Request,
+        index_id: Option<i64>,
+    ) -> kvproto::coprocessor::Response {
         let ranges = req.mut_ranges();
         for key_range in ranges.iter_mut() {
             encode_key_range(key_range);
         }
-        let cop_resp = self.execute_select_all_generic(req, index_id);
+        self.execute_select_all_generic(req, index_id)
+    }
+
+    fn select_all(&mut self, req: Request, index_id: Option<i64>) -> tipb::SelectResponse {
+        let cop_resp = self.select_all_response(req, index_id);
         let mut resp = tipb::SelectResponse::default();
         resp.merge_from_bytes(cop_resp.get_data()).unwrap();
         resp
@@ -2777,42 +2848,43 @@ impl<'a> DagTest<'a> {
                 req.start_ts,
             )));
             set_tls_tracker_token(tracker);
-            let res =
-                TrackedFuture::new(async move {
-                    let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
+            let res = TrackedFuture::new(async move {
+                let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
+                    &tag,
+                    &self.snap_ctx,
+                    &snapshot.memtable_rows,
+                    &snapshot.cs,
+                    self.mem_limiter.clone(),
+                )
+                .await
+                .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
+
+                if self.snap_ctx.ia_ctx.is_enabled() {
+                    tikv::coprocessor::prefetch_ia_remote_segments(
                         &tag,
                         &self.snap_ctx,
-                        &snapshot.memtable_rows,
-                        &snapshot.cs,
-                        self.mem_limiter.clone(),
+                        &snap_access,
+                        req.get_ranges(),
+                        Deadline::from_now(Duration::from_secs(60)),
                     )
                     .await
-                    .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
+                    .unwrap();
+                }
 
-                    if self.snap_ctx.ia_ctx.is_enabled() {
-                        tikv::coprocessor::prefetch_ia_remote_segments(
-                            &tag,
-                            &self.snap_ctx,
-                            &snap_access,
-                            req.get_ranges(),
-                            Deadline::from_now(Duration::from_secs(60)),
-                        )
-                        .await
-                        .unwrap();
-                    }
+                let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
 
-                    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
-
-                    let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<
-                        RegionSnapshot,
-                    >(
-                        req, None, self.max_handle_duration, u64::MAX, snap
-                    )
-                    .await;
-                    drop(mem_limiter_guard);
-                    res.map(|mut data| data.consume())
-                })
+                let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                    req,
+                    None,
+                    self.max_handle_duration,
+                    self.max_resp_size,
+                    snap,
+                )
                 .await;
+                drop(mem_limiter_guard);
+                res.map(|mut data| data.consume())
+            })
+            .await;
             GLOBAL_TRACKERS.remove(tracker);
             res
         });

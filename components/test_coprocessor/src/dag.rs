@@ -25,6 +25,9 @@ pub struct DagSelect {
     pub limit: Option<u64>,
     pub aggregate: Vec<Expr>,
     pub group_by: Vec<Expr>,
+    /// Whether the aggregation is pushed down as a stream aggregation, which
+    /// requires the input to be ordered by the group by columns.
+    pub stream_agg: bool,
     pub key_ranges: Vec<KeyRange>,
     pub output_offsets: Option<Vec<u32>>,
     pub paging_size: Option<u64>,
@@ -51,6 +54,7 @@ impl DagSelect {
             limit: None,
             aggregate: vec![],
             group_by: vec![],
+            stream_agg: false,
             key_ranges: vec![table.get_record_range_all()],
             output_offsets: None,
             paging_size: None,
@@ -81,6 +85,7 @@ impl DagSelect {
             limit: None,
             aggregate: vec![],
             group_by: vec![],
+            stream_agg: false,
             key_ranges: vec![range],
             output_offsets: None,
             paging_size: None,
@@ -229,6 +234,15 @@ impl DagSelect {
         self
     }
 
+    /// Pushes the aggregation down as a stream aggregation instead of the
+    /// default hash aggregation. The caller must make sure the input is
+    /// ordered by the group by columns.
+    #[must_use]
+    pub fn stream_agg(mut self) -> DagSelect {
+        self.stream_agg = true;
+        self
+    }
+
     #[must_use]
     pub fn output_offsets(mut self, output_offsets: Option<Vec<u32>>) -> DagSelect {
         self.output_offsets = output_offsets;
@@ -306,7 +320,11 @@ impl DagSelect {
     fn build_impl(mut self, ctx: Context, flags: &[u64], start_ts: u64) -> Request {
         if !self.aggregate.is_empty() || !self.group_by.is_empty() {
             let mut exec = Executor::default();
-            exec.set_tp(ExecType::TypeAggregation);
+            exec.set_tp(if self.stream_agg {
+                ExecType::TypeStreamAgg
+            } else {
+                ExecType::TypeAggregation
+            });
             let mut aggr = Aggregation::default();
             if !self.aggregate.is_empty() {
                 aggr.set_agg_func(self.aggregate.into());
