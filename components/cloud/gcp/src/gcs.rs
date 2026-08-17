@@ -423,6 +423,13 @@ fn build_create_hmac_key_request(
             http::header::AUTHORIZATION,
             bearer_header(impersonated_token)?,
         )
+        // Content-Length is required, not optional. The HMAC key parameters travel in the query
+        // string, so the body is empty - but hyper does not add a Content-Length for an empty
+        // body on this path, and storage.googleapis.com answers a POST without one with
+        // "411 Length Required: POST requests require a Content-length header". The request
+        // never reaches the API, so the failure looks like a credentials problem rather than a
+        // malformed request.
+        .header(http::header::CONTENT_LENGTH, "0")
         .body(Body::empty())
         .map_err(|e| CredentialsError::new(format!("build HMAC key request: {e}")))
 }
@@ -1026,6 +1033,9 @@ mod tests {
             create.headers()[http::header::AUTHORIZATION],
             "Bearer impersonated-token"
         );
+        // Without this the request is answered with 411 Length Required and never reaches the
+        // API, which surfaces as a credentials error rather than a malformed request.
+        assert_eq!(create.headers()[http::header::CONTENT_LENGTH], "0");
 
         let credentials = parse_hmac_key_response(
             StatusCode::OK,
