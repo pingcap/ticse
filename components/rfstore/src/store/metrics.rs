@@ -76,9 +76,31 @@ make_static_metric! {
             store_down,
         },
     }
+
+    pub struct SnapshotStatCounterVec: IntCounter {
+        "event" => {
+            collected,
+            drained,
+            dropped,
+            target_timing_attached,
+            target_timing_missing,
+            rpc_attempted,
+            rpc_acknowledged,
+            dropped_before_rpc,
+            rpc_failed,
+        },
+    }
 }
 
 lazy_static! {
+    pub static ref SNAPSHOT_STAT_COUNTER_VEC: SnapshotStatCounterVec =
+        register_static_int_counter_vec!(
+            SnapshotStatCounterVec,
+            "rfstore_snapshot_stat_events_total",
+            "Total number of rfstore snapshot feedback events.",
+            &["event"]
+        )
+        .unwrap();
     pub static ref STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER: IntCounter = register_int_counter!(
         "rfstore_propose_switch_mem_table_counter",
         "Counter of rfstore propose switch mem table",
