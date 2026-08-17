@@ -182,15 +182,10 @@ pub fn restore_keyspace_with_cfg(
     limiter: Option<Arc<ThroughputLimiter>>,
     rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
-    let load_keyspace_id = |name: &str| -> Result<u32> {
-        let keyspace = pd_client.load_keyspace(name.to_owned())?;
-        if keyspace.get_name() != name {
-            return Err(Error::Other(box_err!(
-                "PD returned keyspace {} for requested keyspace {name}",
-                keyspace.get_name()
-            )));
-        }
-        Ok(keyspace.get_id())
+    let load_keyspace_id = |name: &str| {
+        pd_client
+            .load_keyspace(name.to_owned())
+            .map(|keyspace| keyspace.get_id())
     };
 
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;

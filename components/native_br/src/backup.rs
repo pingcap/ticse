@@ -203,33 +203,6 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
     })
 }
 
-/// Installs a service safepoint at the current GC safepoint.
-///
-/// The update is retried at PD's current minimum when GC advances between
-/// reading the GC safepoint and installing the shared native-BR service.
-pub fn pin_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
-    let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
-    loop {
-        match update_service_safe_point(pd_client, safe_point) {
-            Ok(()) => {
-                info!("backup service safe point pinned";
-                    "service_id" => BACKUP_GC_SERVICE_NAME, "safepoint" => safe_point);
-                return Ok(safe_point);
-            }
-            Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
-                requested,
-                current_minimal,
-            })) => {
-                debug_assert_eq!(requested, safe_point.into());
-                safe_point = current_minimal.into_inner();
-                info!("backup service safe point advanced before it was pinned";
-                    "service_id" => BACKUP_GC_SERVICE_NAME, "current" => safe_point);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     match block_on(pd_client.get_min_tso()) {
         Ok(ts) => Ok(ts.into_inner()),
@@ -276,7 +249,7 @@ pub fn backup_cluster_with_ts(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    backup_cluster_with_ts_and_pd_meta_provider_impl(
+    backup_cluster_with_ts_and_pd_meta_provider(
         config,
         backup_type,
         name,
@@ -288,26 +261,6 @@ pub fn backup_cluster_with_ts(
 }
 
 pub fn backup_cluster_with_ts_and_pd_meta_provider(
-    config: BackupConfig,
-    backup_type: BackupType,
-    name: String,
-    pd_client: &dyn PdClient,
-    backup_ts: u64,
-    last_backup_meta: Option<ClusterBackupMeta>,
-    pd_meta_provider: Option<&dyn PdMetaProvider>,
-) -> Result<(String, ClusterBackupMeta)> {
-    backup_cluster_with_ts_and_pd_meta_provider_impl(
-        config,
-        backup_type,
-        name,
-        pd_client,
-        backup_ts,
-        last_backup_meta,
-        pd_meta_provider,
-    )
-}
-
-fn backup_cluster_with_ts_and_pd_meta_provider_impl(
     config: BackupConfig,
     backup_type: BackupType,
     name: String,

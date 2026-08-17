@@ -42,13 +42,6 @@ pub(crate) struct ObjectStorageWorkerHandle {
 }
 
 impl ObjectStorageWorkerHandle {
-    fn send(
-        &self,
-        task: ObjectStorageTask,
-    ) -> std::result::Result<(), SendError<ObjectStorageTask>> {
-        self.task_sender.send(task)
-    }
-
     fn try_send(&self, task: ObjectStorageTask) {
         // The DFS worker logs its exit; repeated send errors would cause a log storm.
         let _ = self.task_sender.send(task);
@@ -510,7 +503,7 @@ impl ServiceWorker {
         self.lightweight.store(enabled, Ordering::SeqCst);
         let task = ObjectStorageTask::SetEnabled { enabled, callback };
         if let Err(SendError(ObjectStorageTask::SetEnabled { callback, .. })) =
-            dfs_worker_handle.send(task)
+            dfs_worker_handle.task_sender.send(task)
         {
             self.lightweight.store(!enabled, Ordering::SeqCst);
             let _ = callback.send(Err(Error::Backup("dfs worker is closed".to_string())));

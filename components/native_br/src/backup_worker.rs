@@ -6,6 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures::executor::block_on;
 use pd_client::PdClient;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
@@ -240,7 +241,25 @@ impl BackupRunner {
     }
 
     fn init_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
-        backup::pin_service_safe_point(pd_client)
+        let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
+        loop {
+            match update_service_safe_point(pd_client, safe_point) {
+                Ok(()) => {
+                    info!("backup service safe point pinned"; "safepoint" => safe_point);
+                    return Ok(safe_point);
+                }
+                Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+                    requested,
+                    current_minimal,
+                })) => {
+                    debug_assert_eq!(requested, safe_point.into());
+                    safe_point = current_minimal.into_inner();
+                    info!("backup service safe point advanced before it was pinned";
+                        "current" => safe_point);
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn handle_instant_backup(&mut self, cb: InstantBackupCallback) {

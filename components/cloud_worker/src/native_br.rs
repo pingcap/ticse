@@ -1095,12 +1095,6 @@ impl BrContext {
         };
         let truncate_ts = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0).into_inner();
         let keyspace = self.pd_client.load_keyspace(keyspace_name.to_owned())?;
-        if keyspace.get_name() != keyspace_name {
-            return Err(Error::CheckError(format!(
-                "PD returned keyspace {} for requested keyspace {keyspace_name}",
-                keyspace.get_name()
-            )));
-        }
         rfengine_cache.register_keyspace(keyspace.get_id(), truncate_ts);
         Ok(())
     }
@@ -4175,32 +4169,16 @@ pub mod test_utils {
             keyspace: String,
             point_in_time: DateTime<Utc>,
         ) -> HttpResult<RestoreProgressResponse> {
-            self.restore_keyspace_to_point_in_time_from(restore_id, keyspace, None, point_in_time)
-                .await
-        }
-
-        /// Starts a point-in-time restore, optionally into a different
-        /// keyspace.
-        pub async fn restore_keyspace_to_point_in_time_from(
-            &self,
-            restore_id: u64,
-            keyspace: String,
-            source_keyspace: Option<String>,
-            point_in_time: DateTime<Utc>,
-        ) -> HttpResult<RestoreProgressResponse> {
-            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-            serializer.extend_pairs([
-                ("cluster_id", self.cluster_id.to_string()),
-                ("keyspace", keyspace),
-                (
-                    "point_in_time",
-                    point_in_time.format(JSON_TIME_FORMAT).to_string(),
-                ),
-            ]);
-            if let Some(source_keyspace) = source_keyspace {
-                serializer.append_pair("source_keyspace", &source_keyspace);
-            }
-            let query = serializer.finish();
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("cluster_id", self.cluster_id.to_string()),
+                    ("keyspace", keyspace),
+                    (
+                        "point_in_time",
+                        point_in_time.format(JSON_TIME_FORMAT).to_string(),
+                    ),
+                ])
+                .finish();
             self.inner
                 .put(
                     format!("api/v1/restore_keyspace/{restore_id}?{query}"),
@@ -4236,7 +4214,13 @@ pub mod test_utils {
         }
 
         pub fn create_lightweight_backup(&self) -> HttpResult<CreateLightweightBackupResponse> {
-            futures::executor::block_on(self.create_lightweight_backup_async())
+            futures::executor::block_on(async {
+                Ok(box_try!(
+                    self.inner
+                        .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
+                        .await
+                ))
+            })
         }
 
         /// Creates a lightweight backup without blocking the calling async
