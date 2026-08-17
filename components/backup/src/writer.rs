@@ -1,10 +1,12 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{fmt::Display, io::Read};
+use std::{
+    fmt::Display,
+    io::{Cursor, Read},
+};
 
 use encryption::{EncrypterReader, Iv};
-use engine_rocks::{RocksSstWriter, RocksSstWriterBuilder};
 use engine_traits::{CF_DEFAULT, CF_WRITE, CfName, SstCompressionType};
 use external_storage_export::{ExternalStorage, UnpinReader};
 use file_system::Sha256Reader;
@@ -13,6 +15,7 @@ use kvproto::{
     brpb::{CipherInfo, File},
     metapb::Region,
 };
+use legacy_sst::{CompressionType, Options, Writer as LegacySstWriter};
 use tikv::{coprocessor::checksum_crc64_xor, storage::txn::TxnEntry};
 use tikv_util::{
     self, box_err,
@@ -47,7 +50,7 @@ impl From<CfNameWrap> for CfName {
 }
 
 struct Writer {
-    writer: RocksSstWriter,
+    writer: LegacySstWriter,
     total_kvs: u64,
     total_bytes: u64,
     checksum: u64,
@@ -55,7 +58,7 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(writer: RocksSstWriter) -> Self {
+    fn new(writer: LegacySstWriter) -> Self {
         Writer {
             writer,
             total_kvs: 0,
@@ -88,9 +91,9 @@ impl Writer {
 
     // FIXME: we cannot get sst_info in [save_and_build_file], which may cause the
     // !Send type [RocksEnternalSstFileInfo] sent between threads.
-    fn finish_read(writer: RocksSstWriter) -> Result<(u64, impl Read)> {
-        let (sst_info, sst_reader) = writer.finish_read()?;
-        Ok((sst_info.file_size(), sst_reader))
+    fn finish_read(writer: LegacySstWriter) -> Result<(u64, impl Read)> {
+        let bytes = writer.finish()?.bytes;
+        Ok((bytes.len() as u64, Cursor::new(bytes)))
     }
 
     async fn save_and_build_file(
@@ -217,18 +220,13 @@ impl BackupWriter {
         sst_max_size: u64,
         cipher: CipherInfo,
     ) -> Result<BackupWriter> {
-        let default = RocksSstWriterBuilder::new()
-            .set_in_memory(true)
-            .set_cf(CF_DEFAULT)
-            .set_compression_type(compression_type)
-            .set_compression_level(compression_level)
-            .build(name)?;
-        let write = RocksSstWriterBuilder::new()
-            .set_in_memory(true)
-            .set_cf(CF_WRITE)
-            .set_compression_type(compression_type)
-            .set_compression_level(compression_level)
-            .build(name)?;
+        let options = Options {
+            compression: to_legacy_compression_type(compression_type),
+            compression_level,
+            ..Options::default()
+        };
+        let default = LegacySstWriter::new(options.clone())?;
+        let write = LegacySstWriter::new(options)?;
         let name = name.to_owned();
         Ok(BackupWriter {
             name,
@@ -318,6 +316,14 @@ impl BackupWriter {
     }
 }
 
+fn to_legacy_compression_type(compression: Option<SstCompressionType>) -> CompressionType {
+    match compression {
+        None | Some(SstCompressionType::Lz4) => CompressionType::Lz4,
+        Some(SstCompressionType::Snappy) => CompressionType::Snappy,
+        Some(SstCompressionType::Zstd) => CompressionType::Zstd,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, path::Path};
@@ -332,35 +338,26 @@ mod tests {
     type CfKvs<'a> = (engine_traits::CfName, &'a [(&'a [u8], &'a [u8])]);
 
     fn check_sst(ssts: &[(engine_traits::CfName, &Path)], kvs: &[CfKvs<'_>]) {
-        let temp = TempDir::new().unwrap();
-        let db = engine_rocks::util::new_engine(
-            temp.path().to_str().unwrap(),
-            &[engine_traits::CF_DEFAULT, engine_traits::CF_WRITE],
-        )
-        .unwrap();
-
-        let opt = engine_rocks::raw::IngestExternalFileOptions::new();
         for (cf, sst) in ssts {
-            let handle = db.as_inner().cf_handle(cf).unwrap();
-            db.as_inner()
-                .ingest_external_file_cf(handle, &opt, &[sst.to_str().unwrap()])
-                .unwrap();
-        }
-        for (cf, kv) in kvs {
+            let kv = kvs
+                .iter()
+                .find(|(expected_cf, _)| expected_cf == cf)
+                .unwrap()
+                .1;
+            let reader = legacy_sst::Reader::open(sst).unwrap();
+            reader.verify_checksum().unwrap();
+            let mut iter = reader.iter();
             let mut map = BTreeMap::new();
-            db.scan(
-                cf,
-                keys::DATA_MIN_KEY,
-                keys::DATA_MAX_KEY,
-                false,
-                |key, value| {
-                    map.insert(key.to_owned(), value.to_owned());
-                    Ok(true)
-                },
-            )
-            .unwrap();
+            if iter.seek_to_first().unwrap() {
+                loop {
+                    map.insert(iter.key().to_owned(), iter.value().to_owned());
+                    if !iter.next().unwrap() {
+                        break;
+                    }
+                }
+            }
             assert_eq!(map.len(), kv.len(), "{} {:?} {:?}", cf, map, kv);
-            for &(k, v) in *kv {
+            for &(k, v) in kv {
                 assert_eq!(v, map.get(k).unwrap().as_slice());
             }
         }
