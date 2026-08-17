@@ -485,7 +485,7 @@ struct MetricCounters {
     queue_task_slice_waits: HistogramVec,
     queue_task_slice_wait_duration: HistogramVec,
     task_slice_schedule_interval: HistogramVec,
-    task_cpu_time: HistogramVec,
+    task_slice_cpu_duration: HistogramVec,
     task_wall_time: CounterVec,
     group_count: IntGauge,
     keyspaces: usize,
@@ -526,7 +526,7 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
-            task_cpu_time: HistogramVec::new(
+            task_slice_cpu_duration: HistogramVec::new(
                 prometheus::HistogramOpts::new(
                     "bench_yatp_fair_pool_keyspace_task_slice_cpu_duration_seconds",
                     "bench yatp fair pool keyspace task cpu time",
@@ -556,7 +556,7 @@ impl MetricCounters {
         let queue_task_slice_waits = self.queue_task_slice_waits.clone();
         let queue_task_slice_wait_duration = self.queue_task_slice_wait_duration.clone();
         let task_slice_schedule_interval = self.task_slice_schedule_interval.clone();
-        let task_cpu_time = self.task_cpu_time.clone();
+        let task_slice_cpu_duration = self.task_slice_cpu_duration.clone();
         let task_wall_time = self.task_wall_time.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
@@ -568,7 +568,7 @@ impl MetricCounters {
                     queue_task_slice_waits.with_label_values(&labels),
                     queue_task_slice_wait_duration.with_label_values(&labels),
                     task_slice_schedule_interval.with_label_values(&labels),
-                    task_cpu_time.with_label_values(&labels),
+                    task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                 )
             },
@@ -583,7 +583,7 @@ impl MetricCounters {
             let keyspace_id = keyspace_id.to_string();
             let labels = ["bench-yatp-fair-pool", keyspace_id.as_str()];
             cpu_seconds.push(
-                self.task_cpu_time
+                self.task_slice_cpu_duration
                     .with_label_values(&labels)
                     .get_sample_sum(),
             );

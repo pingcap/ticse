@@ -753,7 +753,8 @@ struct MultiLevelInnerQueue {
     /// Number of task slices popped from the keyspace fair queue for
     /// scheduling.
     fair_queue_popped_task_count: Arc<AtomicU64>,
-    /// Time origin for lock-free task-slice scheduling interval metrics.
+    /// Fixed time origin captured when this inner queue is created. It is the
+    /// encoding origin for `last_task_slice_pop_time_nanos`.
     task_slice_time_origin: StdInstant,
     /// Latest task-slice pop time as nanoseconds after the origin, plus one.
     /// Zero means this keyspace has not popped a slice yet.
@@ -1116,11 +1117,11 @@ impl KeyspaceInnerMetricsHandle {
     }
 
     #[inline]
-    pub fn observe_task_slice_cpu_time(&self, cpu_time: Duration) {
+    pub fn observe_task_slice_cpu_duration(&self, cpu_duration: Duration) {
         self.renew_active();
         self.metrics
             .keyspace_task_slice_cpu_duration
-            .observe(cpu_time.as_secs_f64());
+            .observe(cpu_duration.as_secs_f64());
     }
 
     #[inline]
@@ -1549,7 +1550,7 @@ mod tests {
         queue_task_slice_waits: HistogramVec,
         queue_task_slice_wait_duration: HistogramVec,
         task_slice_schedule_interval: HistogramVec,
-        task_cpu_time: HistogramVec,
+        task_slice_cpu_duration: HistogramVec,
         task_wall_time: prometheus::CounterVec,
         queue_length_resolve_count: Option<Arc<AtomicUsize>>,
         metrics_remove_count: Option<Arc<AtomicUsize>>,
@@ -1558,7 +1559,7 @@ mod tests {
         let remove_queue_task_slice_waits = queue_task_slice_waits.clone();
         let remove_queue_task_slice_wait_duration = queue_task_slice_wait_duration.clone();
         let remove_task_slice_schedule_interval = task_slice_schedule_interval.clone();
-        let remove_task_cpu_time = task_cpu_time.clone();
+        let remove_task_slice_cpu_duration = task_slice_cpu_duration.clone();
         let remove_task_wall_time = task_wall_time.clone();
         KeyspaceMetrics::new(
             group_count,
@@ -1572,7 +1573,7 @@ mod tests {
                     queue_task_slice_waits.with_label_values(&[pool_name, &keyspace_id]),
                     queue_task_slice_wait_duration.with_label_values(&[pool_name, &keyspace_id]),
                     task_slice_schedule_interval.with_label_values(&[pool_name, &keyspace_id]),
-                    task_cpu_time.with_label_values(&[pool_name, &keyspace_id]),
+                    task_slice_cpu_duration.with_label_values(&[pool_name, &keyspace_id]),
                     task_wall_time.with_label_values(&[pool_name, &keyspace_id]),
                 )
             },
@@ -1586,7 +1587,7 @@ mod tests {
                 let _ = remove_queue_task_slice_waits.remove_label_values(&labels);
                 let _ = remove_queue_task_slice_wait_duration.remove_label_values(&labels);
                 let _ = remove_task_slice_schedule_interval.remove_label_values(&labels);
-                let _ = remove_task_cpu_time.remove_label_values(&labels);
+                let _ = remove_task_slice_cpu_duration.remove_label_values(&labels);
                 let _ = remove_task_wall_time.remove_label_values(&labels);
             },
         )
@@ -2159,7 +2160,7 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = HistogramVec::new(
+        let task_slice_cpu_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_keyspace_fair_queue_task_slice_cpu_duration_seconds",
                 "test keyspace task cpu time",
@@ -2189,7 +2190,7 @@ mod tests {
                 queue_task_slice_waits.clone(),
                 queue_task_slice_wait_duration.clone(),
                 task_slice_schedule_interval,
-                task_cpu_time.clone(),
+                task_slice_cpu_duration.clone(),
                 task_wall_time.clone(),
                 Some(histogram_resolve_count.clone()),
                 None,
@@ -2306,7 +2307,7 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = HistogramVec::new(
+        let task_slice_cpu_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_keyspace_metrics_cleanup_task_slice_cpu_duration_seconds",
                 "test keyspace metrics cleanup task cpu time",
@@ -2336,7 +2337,7 @@ mod tests {
             queue_task_slice_waits,
             queue_task_slice_wait_duration,
             task_slice_schedule_interval,
-            task_cpu_time,
+            task_slice_cpu_duration,
             task_wall_time,
             Some(metrics_resolve_count.clone()),
             Some(metrics_remove_count.clone()),
@@ -2419,7 +2420,7 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = HistogramVec::new(
+        let task_slice_cpu_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_keyspace_fair_pool_task_slice_cpu_duration_seconds",
                 "test keyspace fair pool task cpu time",
@@ -2450,7 +2451,7 @@ mod tests {
                 queue_task_slice_waits.clone(),
                 queue_task_slice_wait_duration.clone(),
                 task_slice_schedule_interval.clone(),
-                task_cpu_time,
+                task_slice_cpu_duration,
                 task_wall_time,
                 None,
                 None,

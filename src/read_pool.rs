@@ -1055,7 +1055,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
                 fairness_recorder.inspect(|r| r.observe_poll_profile(&profile));
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
                 keyspace_inner_metrics.inspect(|h| {
-                    h.observe_task_slice_cpu_time(profile.cpu_time);
+                    h.observe_task_slice_cpu_duration(profile.cpu_time);
                     h.observe_task_wall_time(profile.wall_time);
                 });
                 if req_tracker_observer.enabled() {
