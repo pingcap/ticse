@@ -2149,14 +2149,18 @@ pub enum ReadPoolError {
     Canceled(#[from] oneshot::Canceled),
 }
 
+/// Bucket boundaries shared by production and simulator per-keyspace YATP
+/// task-slice timing histograms.
+pub const YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS: &[f64] = &[
+    0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.012, 0.016, 0.020, 0.050, 0.500, 5.0,
+    15.0,
+];
+
 mod metrics {
     use lazy_static::lazy_static;
     use prometheus::*;
 
-    const YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS: &[f64] = &[
-        0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.012, 0.016, 0.020, 0.050, 0.500,
-        5.0, 15.0,
-    ];
+    use super::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
 
     lazy_static! {
         pub static ref UNIFIED_READ_POOL_RUNNING_TASKS: IntGaugeVec = register_int_gauge_vec!(

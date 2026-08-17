@@ -13,6 +13,7 @@ use prometheus::{
     exponential_buckets,
 };
 use serde::Serialize;
+use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
 use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics};
 
 use crate::config::SimulatorConfig;
@@ -79,25 +80,23 @@ impl KeyspaceMetricStore {
                 "yatp_sim_keyspace_task_slice_wait_duration_seconds",
                 "Task-slice wait duration in the keyspace fair queue",
             )
-            .buckets(exponential_buckets(
-                WAIT_BUCKET_START_SECONDS,
-                WAIT_BUCKET_FACTOR,
-                WAIT_BUCKET_COUNT,
-            )?),
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
         let task_slice_schedule_interval = HistogramVec::new(
             HistogramOpts::new(
                 "yatp_sim_keyspace_task_slice_schedule_interval_seconds",
                 "Interval between consecutive scheduled task slices",
-            ),
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
         let task_slice_cpu_duration = HistogramVec::new(
             HistogramOpts::new(
                 "yatp_sim_keyspace_task_slice_cpu_duration_seconds",
                 "CPU duration of each YATP task slice for each keyspace",
-            ),
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
         let task_wall_time = CounterVec::new(
