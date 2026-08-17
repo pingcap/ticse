@@ -110,8 +110,9 @@ use txn_types::{Key, KvPair, Lock, TimeStamp, TsSet, Value};
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
-        CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics, FlowStatsReporter, Iterator,
-        RocksEngine, ScanMode, Snapshot, StageLatencyStats, Statistics, TestEngineBuilder,
+        BTreeEngine, CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics,
+        FlowStatsReporter, Iterator, ScanMode, Snapshot, StageLatencyStats, Statistics,
+        TestEngineBuilder,
     },
     read_pool::{build_read_pool, build_read_pool_for_test},
     txn::{CloudStore, Latches, Lock as LatchLock, ProcessResult, Scanner, Store},
@@ -129,7 +130,7 @@ use crate::{
         sync_read_pool_metrics_to_current_tracker,
     },
     storage::{
-        config::Config,
+        config::{Config, ReadRescheduleConfig},
         kv::{Modify, WriteData, with_tls_engine},
         lock_manager::{LockManager, MockLockManager},
         metrics::{CommandKind, *},
@@ -196,7 +197,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     // Fields below are storage configurations.
     max_key_size: usize,
-    batch_get_fairness_checkpoint_keys: Arc<atomic::AtomicUsize>,
+    read_reschedule_config: ReadRescheduleConfig,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -227,7 +228,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             enable_get_in_read_pool: self.enable_get_in_read_pool,
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
-            batch_get_fairness_checkpoint_keys: self.batch_get_fairness_checkpoint_keys.clone(),
+            read_reschedule_config: self.read_reschedule_config.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
@@ -315,9 +316,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
-            batch_get_fairness_checkpoint_keys: Arc::new(atomic::AtomicUsize::new(
-                config.batch_get_fairness_checkpoint_keys,
-            )),
+            read_reschedule_config: ReadRescheduleConfig::new(config),
             api_version: config.api_version(),
             resource_tag_factory,
             sync_read_stats_reporter,
@@ -338,9 +337,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.concurrency_manager.clone()
     }
 
-    /// Returns the online BatchGet fairness checkpoint setting.
-    pub fn get_batch_get_fairness_checkpoint_keys(&self) -> Arc<atomic::AtomicUsize> {
-        self.batch_get_fairness_checkpoint_keys.clone()
+    /// Returns the shared online read-reschedule configuration.
+    pub fn get_read_reschedule_config(&self) -> ReadRescheduleConfig {
+        self.read_reschedule_config.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
@@ -718,7 +717,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let res = if snap_store.is_sync() {
+                    let res = if snap_store.is_snapshot_sync() {
                         snap_store.get(&key, &mut statistics)
                     } else {
                         snap_store.get_async(&key, &mut statistics).await
@@ -980,7 +979,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let v = if cloud_store.is_sync() {
+                                let v = if cloud_store.is_snapshot_sync() {
                                     cloud_store.get(&key, &mut stat)
                                 } else {
                                     cloud_store.get_async(&key, &mut stat).await
@@ -1084,11 +1083,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ctx.get_region_id(),
         )
         .unwrap_or(task_id);
-        // Capture the online value once so one request keeps a stable
-        // checkpoint interval while it is running.
-        let batch_get_checkpoint_keys = self
-            .batch_get_fairness_checkpoint_keys
-            .load(Ordering::Relaxed);
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
@@ -1148,15 +1145,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_ts.into_inner(),
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         let mut stats = Statistics::default();
-                        let res = snap_store
-                            .batch_get(
-                                &keys,
-                                &mut statistics,
-                                Some(batch_get_checkpoint_keys),
-                            )
-                            .await;
+                        let res = snap_store.batch_get(&keys, &mut statistics).await;
                         // `Drop` records the query and releases the borrow before
                         // `keys` is moved into the response.
                         drop(query_guard);
@@ -1318,6 +1310,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
 
         let res = self.read_pool.spawn_handle_with_options(
             async move {
@@ -1418,9 +1413,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         start_ts.into_inner(),
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
-                    );
-                    let is_sync = snap_store.is_sync();
-                    let mut scanner = if is_sync {
+                    )
+                    .with_read_reschedule_options(read_reschedule_options);
+                    let mut scanner = if snap_store.is_snapshot_sync() {
                         snap_store.scanner(
                             reverse_scan,
                             key_only,
@@ -1433,7 +1428,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             .scanner_async(reverse_scan, key_only, false, start_key, end_key)
                             .await?
                     };
-                    let res = scanner.scan(limit, sample_step).await;
+                    let res = txn::scan_with_reschedule(
+                        &mut scanner,
+                        limit,
+                        sample_step,
+                        read_reschedule_options.range_scan_reschedule_check_keys,
+                    )
+                    .await;
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -1975,8 +1976,8 @@ pub struct TestStorageBuilder<E: Engine, L: LockManager, F: KvFormat> {
 /// To be convenience for test cases unrelated to RawKV.
 pub type TestStorageBuilderApiV1<E, L> = TestStorageBuilder<E, L, ApiV1>;
 
-impl<F: KvFormat> TestStorageBuilder<RocksEngine, MockLockManager, F> {
-    /// Build `Storage<RocksEngine>`.
+impl<F: KvFormat> TestStorageBuilder<BTreeEngine, MockLockManager, F> {
+    /// Builds storage backed by the in-memory test engine.
     pub fn new(lock_mgr: MockLockManager) -> Self {
         let engine = TestEngineBuilder::new()
             .api_version(F::TAG)
@@ -2621,7 +2622,7 @@ mod tests {
     use api_version::ApiV2;
     use collections::HashMap;
     use cpu_time::ThreadTime;
-    use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
+    use engine_traits::CF_DEFAULT;
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
     use futures::executor::block_on;
@@ -2634,6 +2635,7 @@ mod tests {
     use prometheus::IntGauge;
     use tikv_util::{
         config::ReadableSize,
+        task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
         yatp_pool::{
             DefaultTicker, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit,
             FairQueueAdmissionController, FairQueueAdmissionResult, YatpPoolBuilder,
@@ -2648,10 +2650,8 @@ mod tests {
         *,
     };
     use crate::{
-        config::TitanDbConfig,
         server::lock_manager::waiter_manager,
         storage::{
-            config::BlockCacheConfig,
             kv::{
                 Error as KvError, ErrorInner as EngineErrorInner, ExpectedWrite, MockEngineBuilder,
             },
@@ -3387,37 +3387,7 @@ mod tests {
 
     #[test]
     fn test_scan_with_key_only() {
-        let db_config = crate::config::DbConfig {
-            titan: TitanDbConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let engine = {
-            let path = "".to_owned();
-            let cfg_rocksdb = db_config;
-            let cache = BlockCacheConfig::default().build_shared_cache();
-            let cfs_opts = vec![
-                (
-                    CF_DEFAULT,
-                    cfg_rocksdb
-                        .defaultcf
-                        .build_opt(&cache, None, ApiVersion::V1),
-                ),
-                (CF_LOCK, cfg_rocksdb.lockcf.build_opt(&cache)),
-                (CF_WRITE, cfg_rocksdb.writecf.build_opt(&cache, None)),
-                (CF_RAFT, cfg_rocksdb.raftcf.build_opt(&cache)),
-            ];
-            RocksEngine::new(
-                &path,
-                None,
-                cfs_opts,
-                cache.is_some(),
-                None, // io_rate_limiter
-            )
-        }
-        .unwrap();
+        let engine = TestEngineBuilder::new().build().unwrap();
         let storage =
             TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
                 .build()
@@ -3710,9 +3680,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_get_without_fair_cpu_dispatch_preserves_results() {
-        const CHECKPOINT_KEYS: usize = 2;
-
+    fn test_batch_get_without_reschedule_context_preserves_results() {
         let snap_store = FixtureStore::new(
             vec![
                 (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
@@ -3721,44 +3689,37 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let keys: Vec<_> = (0..CHECKPOINT_KEYS + 1)
-            .map(|index| match index % 3 {
-                0 => Key::from_raw(b"b"),
-                1 => Key::from_raw(b"missing"),
-                _ => Key::from_raw(b"a"),
-            })
-            .collect();
-        // Without an active fair-CPU dispatch, the configured checkpoint
-        // interval is intentionally inert.
-        for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
-            let mut statistics = Vec::new();
-            let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
-                &snap_store,
-                &keys,
-                &mut statistics,
-                checkpoint_keys,
-            ))
-            .unwrap();
+        let keys = vec![
+            Key::from_raw(b"b"),
+            Key::from_raw(b"missing"),
+            Key::from_raw(b"a"),
+        ];
+        let mut statistics = Vec::new();
+        let results = block_on(txn::batch_get_with_reschedule(
+            &snap_store,
+            &keys,
+            &mut statistics,
+            0,
+        ))
+        .unwrap();
 
-            assert_eq!(results.len(), keys.len());
-            assert_eq!(statistics.len(), keys.len());
-            for (index, result) in results.iter().enumerate() {
-                let expected = match index % 3 {
-                    0 => Some(b"bb".as_slice()),
-                    1 => None,
-                    _ => Some(b"aa".as_slice()),
-                };
-                assert_eq!(result.as_ref().unwrap().as_deref(), expected);
-            }
-        }
+        assert_eq!(statistics.len(), keys.len());
+        assert_eq!(
+            results[0].as_ref().unwrap().as_deref(),
+            Some(b"bb".as_slice())
+        );
+        assert!(results[1].as_ref().unwrap().is_none());
+        assert_eq!(
+            results[2].as_ref().unwrap().as_deref(),
+            Some(b"aa".as_slice())
+        );
     }
 
     #[test]
     fn test_batch_get_fair_cpu_debt_yields_and_readmits_before_remaining_key() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 1;
-        const CHECKPOINT_KEYS: usize = 2;
-        const KEY_COUNT: usize = CHECKPOINT_KEYS + 1;
+        const KEY_COUNT: usize = 33;
 
         let state = Arc::new(FairCpuCheckpointTestState::default());
         let controller = Arc::new(FairCpuCheckpointTestController {
@@ -3773,8 +3734,10 @@ mod tests {
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
+            fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
             keyspace_metrics: None,
             running_tasks: IntGauge::new(
                 "batch_get_fair_cpu_test_running_tasks",
@@ -3799,24 +3762,20 @@ mod tests {
         let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
         let (result_tx, result_rx) = channel();
 
-        // Start a batch with one key left after the first checkpoint.
+        // Start a batch with one key left after the first sampled safe point.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
-                // Keep the checkpoint delta above the thread CPU timer resolution.
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
                 {
                     let timer = ThreadTime::now();
-                    while timer.elapsed() < Duration::from_micros(20) {
+                    while timer.elapsed() < Duration::from_millis(2) {
                         std::hint::black_box(());
                     }
                 }
                 let mut statistics = Vec::new();
-                let results = txn::batch_get_with_fair_cpu_checkpoints_async(
-                    &snap_store,
-                    &keys,
-                    &mut statistics,
-                    CHECKPOINT_KEYS,
-                )
-                .await;
+                let results =
+                    txn::batch_get_with_reschedule(&snap_store, &keys, &mut statistics, 32).await;
                 result_tx.send((results, statistics)).unwrap();
             },
             CommandPri::Normal,
@@ -3852,10 +3811,11 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_fair_cpu_debt_yields_after_scanned_entries() {
+    fn test_scan_fair_cpu_debt_yields_at_unified_safe_point() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 2;
-        const SCANNED_ENTRIES_PER_NEXT: usize = 513;
+        const KEY_COUNT: usize = 3;
+        const LIMIT: usize = 2;
 
         let state = Arc::new(FairCpuCheckpointTestState::default());
         let controller = Arc::new(FairCpuCheckpointTestController {
@@ -3870,8 +3830,10 @@ mod tests {
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
+            fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
             keyspace_metrics: None,
             running_tasks: IntGauge::new(
                 "scan_fair_cpu_test_running_tasks",
@@ -3889,32 +3851,30 @@ mod tests {
         };
 
         let mut snap_store = FixtureStore::new(
-            vec![
-                (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
-                (Key::from_raw(b"b"), Ok(b"bb".to_vec())),
-                (Key::from_raw(b"c"), Ok(b"cc".to_vec())),
-            ]
-            .into_iter()
-            .collect(),
+            (0..KEY_COUNT)
+                .map(|index| {
+                    let key = format!("k{index:03}").into_bytes();
+                    (Key::from_raw(&key), Ok(key))
+                })
+                .collect(),
         );
-        let mut scanner = snap_store.scanner(false, false, false, None, None).unwrap();
-        // Model multiple underlying MVCC entries visited for each visible key.
-        scanner.set_scanned_mvcc_entries_per_next(SCANNED_ENTRIES_PER_NEXT);
+        let scanner = snap_store.scanner(false, false, false, None, None).unwrap();
         let (result_tx, result_rx) = channel();
 
-        // The first visible key crosses the entry checkpoint. The task must
-        // yield before sampling skips `b` and scanning `c` completes the result.
+        // The upper scan loop owns this one-next cadence, so it must yield
+        // before the final sampled result.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
-                // Keep the checkpoint delta above the thread CPU timer resolution.
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
                 {
                     let timer = ThreadTime::now();
-                    while timer.elapsed() < Duration::from_micros(20) {
+                    while timer.elapsed() < Duration::from_millis(2) {
                         std::hint::black_box(());
                     }
                 }
                 let mut scanner = scanner;
-                let results = scanner.scan(2, 2).await;
+                let results = txn::scan_with_reschedule(&mut scanner, LIMIT, 2, 1).await;
                 result_tx.send(results).unwrap();
             },
             CommandPri::Normal,
@@ -3938,13 +3898,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), LIMIT);
         let first = results[0].as_ref().unwrap();
-        assert_eq!(first.0.as_slice(), b"a");
-        assert_eq!(first.1.as_slice(), b"aa");
-        let second = results[1].as_ref().unwrap();
-        assert_eq!(second.0.as_slice(), b"c");
-        assert_eq!(second.1.as_slice(), b"cc");
+        assert_eq!(first.0.as_slice(), b"k000");
+        assert_eq!(first.1.as_slice(), b"k000");
+        let last = results.last().unwrap().as_ref().unwrap();
+        assert_eq!(last.0.as_slice(), b"k002");
+        assert_eq!(last.1.as_slice(), b"k002");
         assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
     }
 
@@ -4611,7 +4571,7 @@ mod tests {
         ]);
         // TODO: refactor to use `Api` parameter.
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             true
         );
 
@@ -4621,7 +4581,7 @@ mod tests {
             (b"c".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             true
         );
 
@@ -4631,7 +4591,7 @@ mod tests {
             (b"c3".to_vec(), b"c".to_vec()),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             false
         );
 
@@ -4643,7 +4603,7 @@ mod tests {
             (b"a".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             false
         );
 
@@ -4653,7 +4613,7 @@ mod tests {
             (b"c3".to_vec(), b"c".to_vec()),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             true
         );
 
@@ -4663,7 +4623,7 @@ mod tests {
             (b"a3".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             true
         );
 
@@ -4673,7 +4633,7 @@ mod tests {
             (b"c".to_vec(), b"c3".to_vec()),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             false
         );
 
@@ -4683,7 +4643,7 @@ mod tests {
             (b"c3".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             false
         );
     }
@@ -6619,7 +6579,7 @@ mod tests {
         let key_2 = key_in_keyspace(keyspace_2, b"k2");
         let tidb_key = b"t_a".to_vec();
 
-        let storage = TestStorageBuilder::<RocksEngine, _, ApiV2>::from_engine_and_lock_mgr(
+        let storage = TestStorageBuilder::<BTreeEngine, _, ApiV2>::from_engine_and_lock_mgr(
             TestEngineBuilder::new()
                 .api_version(ApiVersion::V2)
                 .build()
@@ -6680,7 +6640,7 @@ mod tests {
             make_wait_for_entry(30, 3, tidb_key.clone()),
         ];
 
-        let storage_v1 = TestStorageBuilder::<RocksEngine, _, ApiV1>::from_engine_and_lock_mgr(
+        let storage_v1 = TestStorageBuilder::<BTreeEngine, _, ApiV1>::from_engine_and_lock_mgr(
             TestEngineBuilder::new()
                 .api_version(ApiVersion::V1)
                 .build()
@@ -7606,7 +7566,7 @@ mod tests {
         impl<T: 'static + StorageCallbackType + Send> Case<T> {
             fn run(self) {
                 let mut builder =
-                    MockEngineBuilder::from_rocks_engine(TestEngineBuilder::new().build().unwrap());
+                    MockEngineBuilder::from_engine(TestEngineBuilder::new().build().unwrap());
                 for expected_write in self.expected_writes {
                     builder = builder.add_expected_write(expected_write)
                 }
@@ -8107,7 +8067,7 @@ mod tests {
             test_data.into_iter().enumerate()
         {
             // TODO: refactor to use `Api` parameter.
-            let res = StorageApiV1::<RocksEngine, MockLockManager>::check_api_version(
+            let res = StorageApiV1::<BTreeEngine, MockLockManager>::check_api_version(
                 storage_api_version,
                 req_api_version,
                 cmd,
@@ -8163,7 +8123,7 @@ mod tests {
                          range: &[(Option<&[u8]>, Option<&[u8]>)],
                          err| {
             // TODO: refactor to use `Api` parameter.
-            let res = StorageApiV1::<RocksEngine, MockLockManager>::check_api_version_ranges(
+            let res = StorageApiV1::<BTreeEngine, MockLockManager>::check_api_version_ranges(
                 storage_api_version,
                 req_api_version,
                 cmd,

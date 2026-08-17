@@ -199,6 +199,11 @@ lazy_static! {
         &["reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_topn_paging_rewrite_total",
+        "Total number of remote TopN requests whose paging size is rewritten before dispatch",
+    )
+    .unwrap();
     pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_db9_string_output_limit_exceeded_total",
         "Total number of DB9 string output limit errors by evaluation context",

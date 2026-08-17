@@ -22,10 +22,9 @@
 
 ## Workflow Principles
 
-- When working with each components (e.g. components/kvengine), lookup and fully read `MAINTAINER_GUIDE.md` inside (if exists) first, e.g. `components/kvengine/MAINTAINER_GUIDE.md`.
-  It helps you understand the whole codebase architecture.
-  It is critical to learn design decisions and invariants of each component before you plan or start changes to ensure you are on the right track.
-- Update the MAINTAINER_GUIDE.md after your changes if necessary.
+- When working on a component (for example, `components/kvengine`), first locate and fully read its `MAINTAINER_GUIDE.md` if one exists. Use it to understand the component's architecture, design decisions, and invariants before planning or making changes.
+- Keep `MAINTAINER_GUIDE.md` concise and limited to durable, non-obvious architecture, design rationale, invariants, and critical flows. Exclude change history, temporary or debugging details, exhaustive inventories, and information clear from the code.
+- Update it only when existing guidance becomes inaccurate or a lasting architectural concept is introduced. Consolidate or replace content instead of appending history, prefer source links over duplication, and keep its size flat unless architectural complexity genuinely grows.
 - When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
 - When creating git commits, always use `--signoff` (or `-s`).
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.

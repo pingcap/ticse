@@ -28,6 +28,7 @@ use thiserror::Error;
 use tikv_util::{
     fairness::FairnessRecorder,
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
+    task_reschedule::PollRescheduleContextGuard,
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
     yatp_pool::{
@@ -249,6 +250,7 @@ pub enum ReadPool {
         fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
+        fairness_max_time_slice_us: Arc<AtomicU64>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
@@ -363,6 +365,11 @@ impl FairGlobalCpuAdmissionController {
             read_limiter,
         }
     }
+
+    fn update_max_read_cpu_ratio(&self, max_read_cpu_ratio: f64) {
+        self.manager
+            .update_fair_max_read_cpu_ratio(max_read_cpu_ratio);
+    }
 }
 
 impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
@@ -403,6 +410,10 @@ struct KeyspaceFairnessRecorder {
     recorder: Arc<dyn FairnessRecorder<u32>>,
     use_wall_time: bool,
     slice_precharge_us: u64,
+    /// Wall-time slice each poll of this task may run before it cooperatively
+    /// reschedules. Like the other fields, it is snapshotted when the task is
+    /// spawned, so an online change applies to later tasks.
+    max_time_slice: Duration,
 }
 
 impl KeyspaceFairnessRecorder {
@@ -906,12 +917,14 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
         use_wall_time: bool,
         slice_precharge_us: u64,
+        max_time_slice_us: u64,
     ) {
         self.fairness_recorder = fairness_recorder.map(|recorder| KeyspaceFairnessRecorder {
             keyspace_id: self.keyspace_id,
             recorder,
             use_wall_time,
             slice_precharge_us,
+            max_time_slice: Duration::from_micros(max_time_slice_us),
         });
     }
 
@@ -951,17 +964,32 @@ impl<F> ObserveReadPoolTaskFuture<F> {
     }
 
     #[inline]
+    fn poll_delegate<D: Future>(
+        delegate: Pin<&mut D>,
+        cx: &mut Context<'_>,
+        poll_started_at: StdInstant,
+        max_time_slice: Option<Duration>,
+    ) -> Poll<D::Output> {
+        let reschedule_context_guard = max_time_slice
+            .map(|max_time_slice| PollRescheduleContextGuard::new(poll_started_at, max_time_slice));
+        let result = delegate.poll(cx);
+        drop(reschedule_context_guard);
+        result
+    }
+
+    #[inline]
     fn poll_with_profile<D: Future>(
         delegate: Pin<&mut D>,
         cx: &mut Context<'_>,
         req_tracker_observer: &mut TrackerMetricsObserver,
+        max_time_slice: Option<Duration>,
         on_start: impl FnOnce(&mut TrackerMetricsObserver, ThreadTime, StdInstant),
         on_end: impl FnOnce(&mut TrackerMetricsObserver, bool, TaskPollProfile),
     ) -> Poll<D::Output> {
         let cpu_timer = ThreadTime::now();
         let wall_timer = StdInstant::now();
         on_start(req_tracker_observer, cpu_timer, wall_timer);
-        let result = delegate.poll(cx);
+        let result = Self::poll_delegate(delegate, cx, wall_timer, max_time_slice);
         on_end(
             req_tracker_observer,
             result.is_ready(),
@@ -984,12 +1012,18 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             && this.keyspace_inner_metrics.is_none()
             && !this.req_tracker_observer.enabled()
         {
+            // No observer means keyspace fairness is disabled. Preserve the
+            // legacy poll path without installing the new reschedule context.
             return this.delegate.poll(cx);
         }
 
         // Charge this poll to the keyspace's virtual time. The resulting charge
         // affects which keyspace the fair queue dispatches next.
         let fairness_recorder = this.fairness_recorder.as_ref();
+        // Keep the compatibility policy at the read-pool boundary: the new
+        // wall-time reschedule behavior is enabled only with keyspace
+        // fairness. Read-path helpers only inspect whether the context exists.
+        let max_time_slice = fairness_recorder.map(|recorder| recorder.max_time_slice);
 
         // Accumulate actual poll CPU time for CPU-token reconciliation and
         // keyspace resource-usage publishing when the task finishes.
@@ -1005,6 +1039,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             this.delegate.as_mut(),
             cx,
             this.req_tracker_observer,
+            max_time_slice,
             |req_tracker_observer, cpu_timer, wall_timer| {
                 fairness_recorder.inspect(|r| r.precharge());
                 // Capture the request's queue, wake, and poll breakdown in TLS-backed
@@ -1059,6 +1094,7 @@ impl ReadPool {
                 fair_global_cpu_admission_controller,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                fairness_max_time_slice_us,
                 keyspace_metrics,
                 running_tasks,
                 running_threads,
@@ -1069,8 +1105,10 @@ impl ReadPool {
                 remote: pool.remote().clone(),
                 keyspace_fair_queue: keyspace_fair_queue.clone(),
                 fair_global_cpu_admission_enabled: fair_global_cpu_admission_controller.is_some(),
+                fair_global_cpu_admission_controller: fair_global_cpu_admission_controller.clone(),
                 fairness_use_wall_time: fairness_use_wall_time.clone(),
                 fairness_slice_precharge_us: fairness_slice_precharge_us.clone(),
+                fairness_max_time_slice_us: fairness_max_time_slice_us.clone(),
                 keyspace_metrics: keyspace_metrics.clone(),
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
@@ -1116,8 +1154,10 @@ pub enum ReadPoolHandle {
         remote: Remote<TaskCell>,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fair_global_cpu_admission_enabled: bool,
+        fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
+        fairness_max_time_slice_us: Arc<AtomicU64>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
@@ -1197,6 +1237,7 @@ impl ReadPoolHandle {
                 fair_global_cpu_admission_enabled,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                fairness_max_time_slice_us,
                 keyspace_metrics,
                 running_tasks,
                 max_tasks,
@@ -1266,6 +1307,7 @@ impl ReadPoolHandle {
                         Some(queue.get_fairness_recorder()),
                         fairness_use_wall_time.load(Ordering::Relaxed),
                         fairness_slice_precharge_us.load(Ordering::Relaxed),
+                        fairness_max_time_slice_us.load(Ordering::Relaxed),
                     );
                     if *fair_global_cpu_admission_enabled {
                         task_meta.fair_cpu_admission = fair_cpu_admission;
@@ -1275,7 +1317,7 @@ impl ReadPoolHandle {
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
                         let _keyspace_task_permit = keyspace_task_permit;
-                        f.await;
+                        tikv_util::init_task_local(f).await;
                         running_tasks.dec();
                     }),
                     extras,
@@ -1468,6 +1510,26 @@ impl ReadPoolHandle {
         }
     }
 
+    fn set_fairness_max_read_cpu_ratio(&self, max_read_cpu_ratio: f64) {
+        if let ReadPoolHandle::Yatp {
+            fair_global_cpu_admission_controller: Some(controller),
+            ..
+        } = self
+        {
+            controller.update_max_read_cpu_ratio(max_read_cpu_ratio);
+        }
+    }
+
+    fn set_fairness_max_time_slice_us(&self, max_time_slice_us: u64) {
+        if let ReadPoolHandle::Yatp {
+            fairness_max_time_slice_us,
+            ..
+        } = self
+        {
+            fairness_max_time_slice_us.store(max_time_slice_us, Ordering::Relaxed);
+        }
+    }
+
     fn maintain_keyspaces_if_needed(&self) {
         if let ReadPoolHandle::Yatp {
             keyspace_fair_queue,
@@ -1604,9 +1666,9 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let fair_global_cpu_admission_controller = if config.keyspace_fairness.enabled {
         read_limiter.and_then(|limiter| {
             let manager = limiter.get_cpu_throttle_manager()?;
-            Some(Arc::new(FairGlobalCpuAdmissionController::new(
-                manager, limiter,
-            )))
+            let controller = Arc::new(FairGlobalCpuAdmissionController::new(manager, limiter));
+            controller.update_max_read_cpu_ratio(config.keyspace_fairness.max_read_cpu_ratio);
+            Some(controller)
         })
     } else {
         None
@@ -1630,6 +1692,9 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         fairness_use_wall_time: Arc::new(AtomicBool::new(config.keyspace_fairness.use_wall_time)),
         fairness_slice_precharge_us: Arc::new(AtomicU64::new(
             config.keyspace_fairness.slice_precharge_us,
+        )),
+        fairness_max_time_slice_us: Arc::new(AtomicU64::new(
+            config.keyspace_fairness.max_time_slice_us,
         )),
         keyspace_metrics,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
@@ -1836,6 +1901,12 @@ impl Runnable for ReadPoolConfigRunner {
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 self.handle.set_max_tasks_per_keyspace(s);
             }
+            Task::KeyspaceFairnessMaxReadCpuRatio(s) => {
+                self.handle.set_fairness_max_read_cpu_ratio(s);
+            }
+            Task::KeyspaceFairnessMaxTimeSliceUs(s) => {
+                self.handle.set_fairness_max_time_slice_us(s);
+            }
         }
     }
 }
@@ -1929,6 +2000,8 @@ enum Task {
     KeyspaceFairnessUseWallTime(bool),
     KeyspaceFairnessSlicePrechargeUs(u64),
     KeyspaceFairnessMaxTasksPerKeyspace(usize),
+    KeyspaceFairnessMaxReadCpuRatio(f64),
+    KeyspaceFairnessMaxTimeSliceUs(u64),
 }
 
 impl std::fmt::Display for Task {
@@ -1944,6 +2017,12 @@ impl std::fmt::Display for Task {
             }
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 write!(f, "KeyspaceFairnessMaxTasksPerKeyspace({})", *s)
+            }
+            Task::KeyspaceFairnessMaxReadCpuRatio(s) => {
+                write!(f, "KeyspaceFairnessMaxReadCpuRatio({})", *s)
+            }
+            Task::KeyspaceFairnessMaxTimeSliceUs(s) => {
+                write!(f, "KeyspaceFairnessMaxTimeSliceUs({})", *s)
             }
         }
     }
@@ -1998,6 +2077,12 @@ impl ConfigManager for ReadPoolConfigManager {
                 self.scheduler.schedule(Task::AutoAdjust(*b))?;
             }
             if let Some(ConfigValue::Module(keyspace_fairness)) = unified.get("keyspace_fairness") {
+                if let Some(ConfigValue::F64(max_read_cpu_ratio)) =
+                    keyspace_fairness.get("max_read_cpu_ratio")
+                {
+                    self.scheduler
+                        .schedule(Task::KeyspaceFairnessMaxReadCpuRatio(*max_read_cpu_ratio))?;
+                }
                 if let Some(ConfigValue::Bool(use_wall_time)) =
                     keyspace_fairness.get("use_wall_time")
                 {
@@ -2017,6 +2102,12 @@ impl ConfigManager for ReadPoolConfigManager {
                         .schedule(Task::KeyspaceFairnessMaxTasksPerKeyspace(
                             *max_tasks_per_keyspace,
                         ))?;
+                }
+                if let Some(ConfigValue::U64(max_time_slice_us)) =
+                    keyspace_fairness.get("max_time_slice_us")
+                {
+                    self.scheduler
+                        .schedule(Task::KeyspaceFairnessMaxTimeSliceUs(*max_time_slice_us))?;
                 }
             }
         }
@@ -2230,6 +2321,7 @@ mod tests {
     use futures::{channel::oneshot, executor::block_on};
     use kvproto::pdpb::QueryKind;
     use raftstore::store::{ReadStats, WriteStats};
+    use tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US;
     use tracker::{
         GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, clear_tls_tracker_token,
         set_tls_tracker_token,
@@ -2316,9 +2408,11 @@ mod tests {
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: crate::config::FairnessConfig {
                 enabled: true,
+                max_read_cpu_ratio: 0.0,
                 use_wall_time: false,
                 slice_precharge_us: 0,
                 max_tasks_per_keyspace: 10,
+                ..Default::default()
             },
             ..Default::default()
         }
@@ -2370,6 +2464,80 @@ mod tests {
             } => limiter.clone(),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_yatp_tasks_have_isolated_current_regions() {
+        const FIRST_REGION_ID: u64 = 11;
+        const SECOND_REGION_ID: u64 = 22;
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 10,
+            use_tokio: false,
+            ..Default::default()
+        };
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let handle = pool.handle();
+
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let (resume_first_tx, resume_first_rx) = oneshot::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+
+        let first_observed_tx = observed_tx.clone();
+        handle
+            .spawn(
+                async move {
+                    assert_eq!(tikv_util::get_current_region(), 0);
+                    tikv_util::set_current_region(FIRST_REGION_ID);
+                    first_started_tx.send(()).unwrap();
+                    resume_first_rx.await.unwrap();
+                    first_observed_tx
+                        .send(("first", tikv_util::get_current_region()))
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
+                1,
+            )
+            .unwrap();
+        first_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        handle
+            .spawn(
+                async move {
+                    observed_tx
+                        .send(("second_initial", tikv_util::get_current_region()))
+                        .unwrap();
+                    tikv_util::set_current_region(SECOND_REGION_ID);
+                    observed_tx
+                        .send(("second", tikv_util::get_current_region()))
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("second_initial", 0)
+        );
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("second", SECOND_REGION_ID)
+        );
+
+        resume_first_tx.send(()).unwrap();
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("first", FIRST_REGION_ID)
+        );
     }
 
     #[test]
@@ -3255,6 +3423,140 @@ mod tests {
     }
 
     #[test]
+    fn test_reschedule_context_resets_at_pending_boundaries() {
+        // Isolate yatp's reschedule-action TLS from other tests that may run on
+        // this harness thread.
+        thread::spawn(|| {
+            use tikv_util::{
+                task_reschedule::{
+                    is_reschedule_context_active, reschedule_if_time_slice_exhausted,
+                },
+                time::LazyInstant,
+            };
+
+            assert!(!is_reschedule_context_active());
+            let poll_count = Arc::new(AtomicUsize::new(0));
+            let delegate = async {
+                assert!(is_reschedule_context_active());
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
+
+                // The reschedule above returned Pending. Reaching this point
+                // requires a new outer poll with a fresh context.
+                assert!(is_reschedule_context_active());
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
+                WakeOnce::default().await;
+
+                // An unrelated Pending boundary also gets a fresh context.
+                assert!(is_reschedule_context_active());
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
+            };
+            let mut delegate = Box::pin(delegate);
+            let wrapper_poll_count = poll_count.clone();
+            let wrapper = std::future::poll_fn(move |cx| {
+                assert!(!is_reschedule_context_active());
+                let poll_index = wrapper_poll_count.fetch_add(1, Ordering::SeqCst);
+                let poll_started_at = if poll_index == 0 {
+                    StdInstant::now()
+                        .checked_sub(Duration::from_millis(4))
+                        .unwrap()
+                } else {
+                    // Use a synthetic future start to make the assertion
+                    // deterministic even if this test thread is descheduled
+                    // for longer than the production time slice.
+                    StdInstant::now() + Duration::from_secs(1)
+                };
+                let result = ObserveReadPoolTaskFuture::<std::future::Ready<()>>::poll_delegate(
+                    delegate.as_mut(),
+                    cx,
+                    poll_started_at,
+                    Some(Duration::from_micros(DEFAULT_MAX_TIME_SLICE_US)),
+                );
+                assert!(!is_reschedule_context_active());
+                result
+            });
+
+            block_on(wrapper);
+
+            assert_eq!(poll_count.load(Ordering::SeqCst), 3);
+            assert!(!is_reschedule_context_active());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_fairness_recorder_controls_reschedule_context() {
+        use tikv_util::task_reschedule::is_reschedule_context_active;
+
+        let fairness_recorder = Arc::new(TestFairnessRecorder::default());
+        let mut fair_future = ObserveReadPoolTaskFuture::new(
+            async {
+                // Wall-time rescheduling follows the fairness rollout policy,
+                // even without an active fair-CPU permit.
+                assert!(is_reschedule_context_active());
+            },
+            DEFAULT_KEYSPACE_ID,
+        );
+        fair_future.set_fairness_recorder(
+            Some(fairness_recorder as Arc<dyn FairnessRecorder<u32>>),
+            false,
+            0,
+            DEFAULT_MAX_TIME_SLICE_US,
+        );
+        block_on(fair_future);
+
+        let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+        });
+        let mut legacy_future = ObserveReadPoolTaskFuture::new(
+            async {
+                // Other observers do not implicitly enable the new behavior.
+                assert!(!is_reschedule_context_active());
+            },
+            DEFAULT_KEYSPACE_ID,
+        );
+        legacy_future.set_poll_cpu_recorder(Some(
+            poll_cpu_recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>,
+        ));
+        block_on(legacy_future);
+
+        assert!(!is_reschedule_context_active());
+    }
+
+    #[test]
+    fn test_configured_max_time_slice_reaches_the_polled_task() {
+        use tikv_util::{task_reschedule::reschedule_if_time_slice_exhausted, time::LazyInstant};
+
+        // A zero slice is exhausted as soon as the poll starts, and a slice
+        // longer than this test's runtime never is. Asserting both directions
+        // shows the configured value, not a fixed constant, gates the check.
+        for (max_time_slice_us, expect_exhausted) in [(0, true), (u32::MAX as u64, false)] {
+            let fairness_recorder = Arc::new(TestFairnessRecorder::default());
+            let mut f = ObserveReadPoolTaskFuture::new(
+                async move {
+                    let mut now = LazyInstant::default();
+                    assert_eq!(
+                        reschedule_if_time_slice_exhausted(&mut now).await,
+                        expect_exhausted,
+                    );
+                },
+                DEFAULT_KEYSPACE_ID,
+            );
+            f.set_fairness_recorder(
+                Some(fairness_recorder as Arc<dyn FairnessRecorder<u32>>),
+                false,
+                0,
+                max_time_slice_us,
+            );
+            block_on(f);
+        }
+    }
+
+    #[test]
     fn test_read_pool_task_fairness_recorder_observes_precharge_and_cpu_time() {
         const KEYSPACE_ID: u32 = 42;
         const SLICE_PRECHARGE_US: u64 = 7;
@@ -3276,6 +3578,7 @@ mod tests {
             Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             false,
             SLICE_PRECHARGE_US,
+            DEFAULT_MAX_TIME_SLICE_US,
         );
         f.set_poll_cpu_recorder(Some(
             poll_cpu_recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>
@@ -3316,6 +3619,7 @@ mod tests {
             Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             false,
             SLICE_PRECHARGE_US,
+            DEFAULT_MAX_TIME_SLICE_US,
         );
 
         block_on(f);
@@ -3352,6 +3656,7 @@ mod tests {
             Some(wall_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             true,
             0,
+            DEFAULT_MAX_TIME_SLICE_US,
         );
         block_on(f);
 
@@ -3366,6 +3671,7 @@ mod tests {
             Some(cpu_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             false,
             0,
+            DEFAULT_MAX_TIME_SLICE_US,
         );
         block_on(f);
 
@@ -3420,6 +3726,7 @@ mod tests {
                 enabled: true,
                 use_wall_time: true,
                 slice_precharge_us: 123,
+                max_time_slice_us: 1_500,
                 ..Default::default()
             },
             ..config
@@ -3429,12 +3736,14 @@ mod tests {
                 keyspace_fair_queue,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                fairness_max_time_slice_us,
                 keyspace_task_limiter,
                 ..
             } => {
                 assert!(keyspace_fair_queue.is_some());
                 assert!(fairness_use_wall_time.load(Ordering::Relaxed));
                 assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 123);
+                assert_eq!(fairness_max_time_slice_us.load(Ordering::Relaxed), 1_500);
                 assert!(keyspace_task_limiter.is_some());
             }
             _ => unreachable!(),
@@ -3494,6 +3803,64 @@ mod tests {
                 task_finished: true
             }
         ));
+    }
+
+    #[test]
+    fn test_yatp_fairness_installs_reschedule_context() {
+        use tikv_util::task_reschedule::is_reschedule_context_active;
+
+        const KEYSPACE_ID: u32 = 12;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let (read_limiter, _manager) = fair_global_cpu_read_limiter(1_000_000);
+        let pool = build_yatp_read_pool(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            Some(read_limiter),
+        );
+        let handle = pool.handle();
+
+        let (release_tx, release_rx) = oneshot::channel();
+        let (admitted_tx, admitted_rx) = mpsc::channel();
+        handle
+            .spawn_with_options(
+                async move {
+                    admitted_tx.send(is_reschedule_context_active()).unwrap();
+                    release_rx.await.unwrap();
+                    admitted_tx.send(is_reschedule_context_active()).unwrap();
+                },
+                CommandPri::Normal,
+                KEYSPACE_ID,
+                1,
+                ReadPoolTaskOptions::default()
+                    .with_fair_cpu_admission(FairCpuTaskType::DagSelect, None),
+            )
+            .unwrap();
+        assert!(admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+
+        let (without_admission_tx, without_admission_rx) = mpsc::channel();
+        handle
+            .spawn(
+                async move {
+                    without_admission_tx
+                        .send(is_reschedule_context_active())
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                KEYSPACE_ID,
+                2,
+            )
+            .unwrap();
+        // Wall-time rescheduling follows keyspace fairness independently of
+        // fair-CPU admission.
+        assert!(
+            without_admission_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 
     #[test]
@@ -3784,6 +4151,25 @@ mod tests {
     }
 
     #[test]
+    fn test_yatp_read_pool_applies_fairness_max_read_cpu_ratio_at_startup() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
+        let config = UnifiedReadPoolConfig {
+            keyspace_fairness: crate::config::FairnessConfig {
+                max_read_cpu_ratio: 0.3,
+                ..keyspace_fairness_yatp_config().keyspace_fairness
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, Some(read_limiter));
+
+        assert!(pool.handle().uses_fair_global_cpu_gate());
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.3).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn test_yatp_read_pool_keyspace_fairness_config_can_change_online() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = UnifiedReadPoolConfig {
@@ -3819,11 +4205,12 @@ mod tests {
     #[test]
     fn test_read_pool_config_manager_dispatches_keyspace_fairness_online_config() {
         let engine = TestEngineBuilder::new().build().unwrap();
+        let (read_limiter, cpu_manager) = fair_global_cpu_read_limiter(1_000);
         let pool = build_yatp_read_pool(
             &keyspace_fairness_yatp_config(),
             DummyReporter,
             engine,
-            None,
+            Some(read_limiter),
         );
         let handle = pool.handle();
         let observed_handle = handle.clone();
@@ -3835,6 +4222,8 @@ mod tests {
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
         keyspace_fairness.insert("slice_precharge_us".to_owned(), ConfigValue::U64(789));
         keyspace_fairness.insert("max_tasks_per_keyspace".to_owned(), ConfigValue::Usize(3));
+        keyspace_fairness.insert("max_read_cpu_ratio".to_owned(), ConfigValue::F64(0.3));
+        keyspace_fairness.insert("max_time_slice_us".to_owned(), ConfigValue::U64(1_234));
         let mut unified = ConfigChange::default();
         unified.insert(
             "keyspace_fairness".to_owned(),
@@ -3849,15 +4238,33 @@ mod tests {
             ReadPoolHandle::Yatp {
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                fairness_max_time_slice_us,
                 keyspace_task_limiter: Some(limiter),
                 ..
             } => wait_until(Duration::from_secs(5), || {
                 fairness_use_wall_time.load(Ordering::Relaxed)
                     && fairness_slice_precharge_us.load(Ordering::Relaxed) == 789
                     && limiter.max_tasks_per_keyspace() == 3
+                    && cpu_manager.fair_charge_scale() == 2.0
+                    && fairness_max_time_slice_us.load(Ordering::Relaxed) == 1_234
+                    && cpu_manager.fair_charge_scale() == 2.0
             }),
             _ => unreachable!(),
         }
+
+        let mut keyspace_fairness = ConfigChange::default();
+        keyspace_fairness.insert("max_read_cpu_ratio".to_owned(), ConfigValue::F64(0.0));
+        let mut unified = ConfigChange::default();
+        unified.insert(
+            "keyspace_fairness".to_owned(),
+            ConfigValue::Module(keyspace_fairness),
+        );
+        let mut change = ConfigChange::default();
+        change.insert("unified".to_owned(), ConfigValue::Module(unified));
+        manager.dispatch(change).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            cpu_manager.fair_charge_scale() == 1.0
+        });
     }
 
     #[test]

@@ -18,7 +18,7 @@ use protobuf::Message;
 use rand::{Rng, rngs::StdRng};
 use tidb_query_common::storage::{
     Range,
-    scanner::{RangesScanner, RangesScannerOptions},
+    scanner::{RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
 };
 use tidb_query_datatype::{
     FieldTypeAccessor,
@@ -50,7 +50,7 @@ use crate::{
         },
         *,
     },
-    storage::{Snapshot, Statistics, txn::CloudStore},
+    storage::{Snapshot, Statistics, config::ReadRescheduleOptions, txn::CloudStore},
 };
 
 const ANALYZE_VERSION_V1: i32 = 1;
@@ -66,6 +66,7 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     remote_ctx: Option<RemoteContext>,
     remote_req: RemoteRequest,
     remote_exec_details: Option<ExecDetailsV2>,
+    reschedule: ScanRescheduleOptions,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
@@ -77,6 +78,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         req_ctx: &ReqContext,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Result<Self> {
         let remote_ctx = remote_ctx
             .filter(|ctx| ctx.active_worker_addr().is_some())
@@ -106,7 +108,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             start_ts,
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
-        );
+        )
+        .with_read_reschedule_options(read_reschedule_options);
         Ok(Self {
             req,
             storage: Some(TikvStorage::new(store, false)),
@@ -116,6 +119,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             remote_ctx,
             remote_req,
             remote_exec_details: None,
+            reschedule: read_reschedule_options.range_scan(),
         })
     }
 
@@ -260,6 +264,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                         .collect(),
                     scan_backward_in_range: false,
                     is_key_only: true,
+                    reschedule: self.reschedule,
                 });
                 let res = AnalyzeContext::<_, F>::handle_index(
                     req,
@@ -275,7 +280,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 let col_req = self.req.take_col_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = SampleBuilder::new(col_req, None, storage, ranges)?;
+                let mut builder =
+                    SampleBuilder::new(col_req, None, storage, ranges, self.reschedule)?;
                 let res = AnalyzeContext::<_, F>::handle_column(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
@@ -287,8 +293,13 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 let idx_req = self.req.take_idx_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder =
-                    SampleBuilder::<_, F>::new(col_req, Some(idx_req), storage, ranges)?;
+                let mut builder = SampleBuilder::<_, F>::new(
+                    col_req,
+                    Some(idx_req),
+                    storage,
+                    ranges,
+                    self.reschedule,
+                )?;
                 let res = AnalyzeContext::handle_mixed(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
@@ -298,7 +309,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 let col_req = self.req.take_col_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = RowSampleBuilder::<_, F>::new(col_req, storage, ranges)?;
+                let mut builder =
+                    RowSampleBuilder::<_, F>::new(col_req, storage, ranges, self.reschedule)?;
 
                 let res = AnalyzeContext::handle_full_sampling(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
@@ -396,6 +408,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         mut req: AnalyzeColumnsReq,
         storage: TikvStorage<CloudStore<S>>,
         ranges: Vec<KeyRange>,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
         if columns_info.is_empty() {
@@ -415,6 +428,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             ranges,
             snap,
             true,
+            reschedule,
         )?;
         Ok(Self {
             data: table_scanner,
@@ -873,6 +887,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
         common_handle_req: Option<tipb::AnalyzeIndexReq>,
         storage: TikvStorage<CloudStore<S>>,
         ranges: Vec<KeyRange>,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
         if columns_info.is_empty() {
@@ -892,6 +907,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
             ranges,
             snap,
             true,
+            reschedule,
         )?;
         Ok(Self {
             data: table_scanner,
