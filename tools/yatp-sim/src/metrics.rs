@@ -86,10 +86,17 @@ impl KeyspaceMetricStore {
             )?),
             &["keyspace_id"],
         )?;
-        let task_cpu_time = CounterVec::new(
-            prometheus::Opts::new(
-                "yatp_sim_keyspace_task_cpu_seconds_total",
-                "CPU time consumed by YATP task polls for each keyspace",
+        let task_slice_schedule_interval = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_schedule_interval_seconds",
+                "Interval between consecutive scheduled task slices",
+            ),
+            &["keyspace_id"],
+        )?;
+        let task_cpu_time = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_cpu_duration_seconds",
+                "CPU duration of each YATP task slice for each keyspace",
             ),
             &["keyspace_id"],
         )?;
@@ -115,6 +122,7 @@ impl KeyspaceMetricStore {
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
                     queue_task_slice_wait_duration.with_label_values(&labels),
+                    task_slice_schedule_interval.with_label_values(&labels),
                     task_cpu_time.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                 )

@@ -1029,8 +1029,8 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         // keyspace resource-usage publishing when the task finishes.
         let poll_cpu_recorder = this.poll_cpu_recorder.as_ref();
 
-        // Update per-keyspace CPU/wall counters and the activity timestamp used
-        // by KeyspaceMetrics for monitoring.
+        // Update per-keyspace task-slice CPU distribution, wall-time counter,
+        // and the activity timestamp used by KeyspaceMetrics for monitoring.
         let keyspace_inner_metrics = this.keyspace_inner_metrics.as_ref();
 
         // Measure the delegate poll once, then feed the same execution interval
@@ -1055,7 +1055,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
                 fairness_recorder.inspect(|r| r.observe_poll_profile(&profile));
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
                 keyspace_inner_metrics.inspect(|h| {
-                    h.observe_task_cpu_time(profile.cpu_time);
+                    h.observe_task_slice_cpu_time(profile.cpu_time);
                     h.observe_task_wall_time(profile.wall_time);
                 });
                 if req_tracker_observer.enabled() {
@@ -1618,7 +1618,10 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
                     .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAIT_DURATION_HISTOGRAM_VEC
                     .with_label_values(&labels),
-                metrics::YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC.with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
+                    .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
+                    .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.with_label_values(&labels),
             )
         },
@@ -1632,7 +1635,10 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
             let _ = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAIT_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ =
-                metrics::YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC.remove_label_values(&labels);
+                metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
+                    .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
             let _ =
                 metrics::YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.remove_label_values(&labels);
         },
@@ -2220,6 +2226,14 @@ mod metrics {
                 exponential_buckets(1e-5, 4.0, 12).unwrap()
             )
             .unwrap();
+        pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+                "Histogram of per-keyspace task-slice scheduling intervals since the later of the previous pop and current enqueue; the first slice uses its enqueue time.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1e-5, 4.0, 12).unwrap()
+            )
+            .unwrap();
         pub static ref YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC: IntGaugeVec =
             register_int_gauge_vec!(
                 "tikv_yatp_pool_keyspace_fair_queue_group_count",
@@ -2227,11 +2241,12 @@ mod metrics {
                 &["name"]
             )
             .unwrap();
-        pub static ref YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC: CounterVec =
-            register_counter_vec!(
-                "tikv_yatp_pool_keyspace_task_cpu_seconds_total",
-                "Total CPU time consumed by YATP read-pool task polls for each keyspace.",
-                &["name", "keyspace_id"]
+        pub static ref YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                "Histogram of CPU time spent in one YATP read-pool task slice for each keyspace.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1e-6, 4.0, 15).unwrap()
             )
             .unwrap();
         pub static ref YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC: CounterVec =
