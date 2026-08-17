@@ -75,6 +75,9 @@ pub const COS_STORAGE_CLASS_ARCHIVE: &str = "MAZ_ARCHIVE";
 pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING";
 
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
+const GCS_DOMAIN_STRING: &str = "storage.googleapis.com";
+const GCS_DELETED_METADATA_HEADER: &str = "x-goog-meta-deleted";
+const S3_DELETED_METADATA_HEADER: &str = "x-amz-meta-deleted";
 const S3_CHECKSUM_ALGORITHM_CRC32: &str = "CRC32";
 const S3_CHECKSUM_ALGORITHM_HEADER: &str = "x-amz-checksum-algorithm";
 const S3_CHECKSUM_CRC32_HEADER: &str = "x-amz-checksum-crc32";
@@ -113,6 +116,7 @@ pub enum CloudProvider {
     Aliyun,
     Tencentcloud,
     Volcengine,
+    Gcs,
     Unknown,
 }
 
@@ -128,6 +132,8 @@ impl CloudProvider {
             CloudProvider::Tencentcloud
         } else if lower.contains(volcengine::DOMAIN_STRING) {
             CloudProvider::Volcengine
+        } else if lower.contains(GCS_DOMAIN_STRING) {
+            CloudProvider::Gcs
         } else {
             CloudProvider::Unknown
         }
@@ -136,7 +142,7 @@ impl CloudProvider {
     /// Returns the provider-specific header prefix.
     pub fn header_prefix(&self) -> &'static str {
         match self {
-            CloudProvider::Aws | CloudProvider::Volcengine => "x-amz-",
+            CloudProvider::Aws | CloudProvider::Volcengine | CloudProvider::Gcs => "x-amz-",
             CloudProvider::Aliyun => "x-oss-",
             CloudProvider::Tencentcloud => "x-cos-",
             _ => "x-amz-",
@@ -202,6 +208,17 @@ impl CloudProvider {
     }
 }
 
+fn use_gcs_impersonation(
+    endpoint: &str,
+    key_id: &str,
+    project_id: &str,
+    service_account_email: &str,
+) -> bool {
+    key_id.is_empty()
+        && CloudProvider::from_endpoint(endpoint) == CloudProvider::Gcs
+        && (!project_id.is_empty() || !service_account_email.is_empty())
+}
+
 #[derive(Clone)]
 pub struct S3Fs {
     core: Arc<S3FsCore>,
@@ -222,6 +239,8 @@ impl S3Fs {
             endpoint,
             key_id,
             secret_key,
+            String::new(),
+            String::new(),
             region,
             bucket,
             prefix,
@@ -237,6 +256,8 @@ impl S3Fs {
             conf.s3_endpoint,
             conf.s3_key_id,
             conf.s3_secret_key,
+            conf.gcs_project_id,
+            conf.gcs_service_account_email,
             conf.s3_region,
             conf.s3_bucket,
             conf.prefix,
@@ -325,6 +346,8 @@ impl S3FsCore {
         endpoint: String,
         key_id: String,
         secret_key: String,
+        gcs_project_id: String,
+        gcs_service_account_email: String,
         region: String,
         bucket: String,
         prefix: String,
@@ -341,6 +364,15 @@ impl S3FsCore {
             endpoint
         };
         let use_tls = endpoint.starts_with("https");
+        let use_gcs_impersonation = use_gcs_impersonation(
+            &endpoint,
+            &key_id,
+            &gcs_project_id,
+            &gcs_service_account_email,
+        );
+        let gcs_provider = use_gcs_impersonation.then(|| {
+            gcp::GcsS3CredentialsProvider::shared(gcs_project_id, gcs_service_account_email)
+        });
         let default_provider = aws::new_credentials_provider_rusoto_wrapper();
         let static_provider =
             rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
@@ -361,6 +393,8 @@ impl S3FsCore {
                 } else if endpoint.contains(volcengine::DOMAIN_STRING) {
                     let volc_provider = volcengine::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(volc_provider, http_client)
+                } else if let Some(provider) = gcs_provider.clone() {
+                    rusoto_core::Client::new_with(provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -379,6 +413,8 @@ impl S3FsCore {
                 } else if endpoint.contains(volcengine::DOMAIN_STRING) {
                     let volc_provider = volcengine::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(volc_provider, http_client)
+                } else if let Some(provider) = gcs_provider.clone() {
+                    rusoto_core::Client::new_with(provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -389,6 +425,15 @@ impl S3FsCore {
         let mut core =
             Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only);
         core.read_speed_limiter = super::build_read_speed_limiter(max_read_throughput);
+        if let Some(provider) = gcs_provider {
+            core.runtime.as_ref().unwrap().spawn(async move {
+                if let Err(err) =
+                    rusoto_credential::ProvideAwsCredentials::credentials(&provider).await
+                {
+                    warn!("failed to initialize GCS S3 credentials: {}", err);
+                }
+            });
+        }
         core
     }
 
@@ -417,9 +462,16 @@ impl S3FsCore {
             .map(|p| &endpoint[p + 3..])
             .unwrap_or(&endpoint);
         let provider = CloudProvider::from_endpoint(&endpoint);
+        let region = if provider == CloudProvider::Gcs && region.is_empty() {
+            "auto".to_string()
+        } else {
+            region
+        };
         // local deployed s3 service like minio does not support virtual host
         // addressing, it always has a port defined at the end.
-        let virtual_host = !no_schema_endpoint.contains(':');
+        // GCS also supports path-style addressing, which is required for
+        // domain-named buckets.
+        let virtual_host = provider != CloudProvider::Gcs && !no_schema_endpoint.contains(':');
         let hostname = if virtual_host {
             format!("{}.{}", &bucket, no_schema_endpoint)
         } else {
@@ -539,8 +591,22 @@ impl S3FsCore {
         self.provider == CloudProvider::Volcengine
     }
 
+    fn is_on_gcs(&self) -> bool {
+        self.provider == CloudProvider::Gcs
+    }
+
     pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
         self.provider.storage_class_str(storage_class)
+    }
+
+    fn add_tagging_headers(&self, req: &mut SignedRequest, tagging: &Tagging) {
+        if self.is_on_gcs() {
+            for tag in &tagging.tag_set.tag {
+                req.add_header(format!("x-goog-meta-{}", tag.key), &tag.value);
+            }
+        } else {
+            req.add_header("x-amz-tagging", &tagging.to_url_encoded());
+        }
     }
 
     /// Check if HTTP status code is retryable.
@@ -748,6 +814,17 @@ impl S3FsCore {
     }
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
+        if self.is_on_gcs() {
+            let headers = self
+                .head_object(file_key.to_string(), file_key.to_string())
+                .await?;
+            return Ok(headers
+                .get(GCS_DELETED_METADATA_HEADER)
+                .or_else(|| headers.get(S3_DELETED_METADATA_HEADER))
+                .map(|value| value.trim().eq_ignore_ascii_case("true"))
+                == Some(true));
+        }
+
         let mut retry_cnt = 0;
         let file_type = get_file_type_from_key(file_key);
         let start_time_with_retry = Instant::now();
@@ -1152,7 +1229,7 @@ impl S3FsCore {
             let mut req = self.new_request("PUT", &key);
             req.add_header("Content-Length", &format!("{}", data.len()));
             if let Some(tagging) = tagging {
-                req.add_header("x-amz-tagging", &tagging.to_url_encoded());
+                self.add_tagging_headers(&mut req, tagging);
             }
             if let Some(storage_class) = storage_class.as_ref() {
                 if self.is_on_aws()
@@ -1341,7 +1418,8 @@ impl S3FsCore {
 
     /// Copy object from `source_key` to `target_key`.
     ///
-    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
+    /// "raw" means the source key is used directly as the provider's
+    /// copy-source header.
     ///
     /// So this can be used to copy objects across buckets. For now copying a
     /// packed backup uses this.
@@ -1373,11 +1451,18 @@ impl S3FsCore {
         loop {
             let start_time = Instant::now_coarse();
             let mut req = self.new_request("PUT", target_key);
-            req.add_header("x-amz-copy-source", source_key);
-            req.add_header("x-amz-metadata-directive", "REPLACE");
+            if self.is_on_gcs() {
+                req.add_header("x-goog-copy-source", source_key);
+                req.add_header("x-goog-metadata-directive", "REPLACE");
+            } else {
+                req.add_header("x-amz-copy-source", source_key);
+                req.add_header("x-amz-metadata-directive", "REPLACE");
+            }
             if let Some(target_tagging) = target_tagging {
-                req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
-                req.add_header("x-amz-tagging-directive", "REPLACE");
+                self.add_tagging_headers(&mut req, target_tagging);
+                if !self.is_on_gcs() {
+                    req.add_header("x-amz-tagging-directive", "REPLACE");
+                }
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
                 if self.is_on_aws()
@@ -2110,9 +2195,10 @@ impl Dfs for S3Fs {
             || self.is_on_aliyun()
             || self.is_on_tencentcloud()
             || self.is_on_volcengine()
+            || self.is_on_gcs()
         {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud / volcengine",
+                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud / volcengine / GCS",
                 file_id
             )));
         }
@@ -2767,6 +2853,7 @@ mod tests {
     };
 
     use bytes::Buf;
+    use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
     use super::*;
     use crate::{
@@ -3370,9 +3457,222 @@ mod tests {
             CloudProvider::Volcengine
         );
         assert_eq!(
+            CloudProvider::from_endpoint("https://storage.googleapis.com"),
+            CloudProvider::Gcs
+        );
+        assert_eq!(
             CloudProvider::from_endpoint("http://127.0.0.1:9000"),
             CloudProvider::Unknown
         );
+    }
+
+    #[test]
+    fn test_use_gcs_impersonation_only_for_explicit_gcs_config() {
+        assert!(use_gcs_impersonation(
+            "https://storage.googleapis.com",
+            "",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://storage.googleapis.com",
+            "static-key",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://storage.googleapis.com",
+            "",
+            "",
+            "",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://s3.us-west-2.amazonaws.com",
+            "",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://bucket.oss-cn-hangzhou.aliyuncs.com",
+            "",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
+    }
+
+    #[test]
+    fn test_gcs_s3_uses_path_style_and_auto_region() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            String::new(),
+            "domain.example".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        assert_eq!(core.provider, CloudProvider::Gcs);
+        assert!(!core.virtual_host);
+        assert_eq!(core.hostname, "storage.googleapis.com");
+        assert_eq!(
+            core.new_request("GET", "prefix/key").path,
+            "/domain.example/prefix/key"
+        );
+        assert!(matches!(
+            core.region,
+            Region::Custom { ref name, .. } if name == "auto"
+        ));
+    }
+
+    #[test]
+    fn test_gcs_s3_maps_object_tags_to_metadata_without_changing_aws() {
+        let tagging = Tagging::new_single_deleted();
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let gcs = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+        let mut gcs_req = gcs.new_request("PUT", "key");
+        gcs.add_tagging_headers(&mut gcs_req, &tagging);
+        assert_eq!(
+            gcs_req.headers().get("x-goog-meta-deleted").unwrap()[0],
+            b"true"
+        );
+        assert!(!gcs_req.headers().contains_key("x-amz-tagging"));
+        assert!(!gcs_req.headers().contains_key("x-amz-meta-deleted"));
+
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let aws = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://s3.us-west-2.amazonaws.com".to_string(),
+            "us-west-2".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+        let mut aws_req = aws.new_request("PUT", "key");
+        aws.add_tagging_headers(&mut aws_req, &tagging);
+        assert_eq!(
+            aws_req.headers().get("x-amz-tagging").unwrap()[0],
+            b"deleted=true"
+        );
+        assert!(!aws_req.headers().contains_key("x-amz-meta-deleted"));
+    }
+
+    #[test]
+    fn test_gcs_s3_copy_uses_gcs_headers() {
+        let copy = MockRequestDispatcher::with_status(200)
+            .with_body("<CopyObjectResult></CopyObjectResult>")
+            .with_request_checker(|request| {
+                if request.method != "PUT" {
+                    return;
+                }
+                assert_eq!(
+                    request.headers().get("x-goog-copy-source").unwrap()[0],
+                    b"/bucket/prefix/key"
+                );
+                assert_eq!(
+                    request.headers().get("x-goog-metadata-directive").unwrap()[0],
+                    b"REPLACE"
+                );
+                assert_eq!(
+                    request.headers().get("x-goog-meta-deleted").unwrap()[0],
+                    b"true"
+                );
+                assert!(!request.headers().contains_key("x-amz-copy-source"));
+                assert!(!request.headers().contains_key("x-amz-metadata-directive"));
+                assert!(!request.headers().contains_key("x-amz-meta-deleted"));
+            });
+        let head = MockRequestDispatcher::with_status(200).with_header("Content-Length", "1");
+        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![copy, head]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.copy_object(
+                "prefix/key",
+                "prefix/key",
+                Some(&Tagging::new_single_deleted()),
+                None,
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_gcs_s3_reads_deleted_marker_from_metadata() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200).with_header("x-goog-meta-deleted", " TrUe "),
+        );
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        assert!(
+            core.runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.is_removed("prefix/key"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_gcs_s3_forbids_unconditional_permanent_remove() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let fs = S3Fs {
+            core: Arc::new(S3FsCore::new_with_s3_client(
+                s3c,
+                "https://storage.googleapis.com".to_string(),
+                "auto".to_string(),
+                "bucket".to_string(),
+                "prefix".to_string(),
+                ConnOptions::default(),
+                false,
+            )),
+        };
+
+        let err = fs
+            .get_runtime()
+            .block_on(fs.permanently_remove(42, Options::default()))
+            .unwrap_err();
+        assert!(err.to_string().contains("GCS"));
     }
 
     #[test]
