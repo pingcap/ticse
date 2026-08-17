@@ -29,19 +29,21 @@ Tantivy 只返回完整组合查询接受的文档，不提供过滤前的文本
 - 在 O1 阶段剖析 Tantivy 内部 Boolean scorer。
 - 将表 ID、索引 ID、parser 参数或查询文本暴露为指标标签。
 
+
+
 ## 当前执行模型
 
 - `FtsQueryInfo.match_expr` 会被转换为一棵可执行的 Tantivy 查询树。
 - 过滤叶子使用 `FtsScoreMode::Filter`，但仍然属于同一个 BooleanQuery。
 - `IndexReader::search_new` 只返回完整查询树接受的文档。
 - `FtsIndexReader` 合并 FTS L0、L1、L2 和 delta source 的命中结果，
-  并处理跨 source 的 MVCC 可见性。
+并处理跨 source 的 MVCC 可见性。
 - 未被持久化索引覆盖的行由条件式 `FtsBruteForceCondReader` 评估；索引读取链路
-  不可用时由 full fallback `FtsBruteForceReader` 评估。fallback 结果与索引结果合并后，
-  最后执行 row-store join。
+不可用时由 full fallback `FtsBruteForceReader` 评估。fallback 结果与索引结果合并后，
+最后执行 row-store join。
 - CSE FTS reader 已生成并聚合独立的 `FtsRuntimeStats`；专属统计尚未进入
-  `ExecuteStats` 或 `ExecutorExecutionSummary`，需要等待 `tipb` 协议字段和
-  executor 传递链路完成。
+`ExecuteStats` 或 `ExecutorExecutionSummary`，需要等待 `tipb` 协议字段和
+executor 传递链路完成。
 
 关键代码路径：
 
@@ -51,30 +53,34 @@ Tantivy 只返回完整组合查询接受的文档，不提供过滤前的文本
 - Reader 运行统计：`components/kvengine/src/table/fts/stats.rs`
 - 索引结果与 fallback 合并：`components/kvengine/src/read.rs`
 - Cop 执行摘要：`components/tidb_query_common/src/execute_stats.rs` 和
-  `components/tidb_query_executors/src/runner.rs`
+`components/tidb_query_executors/src/runner.rs`
+
+
 
 ## 统计边界
 
 以下定义是 O1 阶段必须遵守的规范。
 
-|字段|单位|定义|CSE 聚合|TiDB 聚合|
-|---|---:|---|---|---|
-|`index_query_time_sum_ns`|纳秒|每个 shard 执行 FTS 索引路径的耗时之和。单个 shard 的计时包含加载或构建 delta FTS source、执行完整 Tantivy 查询、处理索引命中的 MVCC，以及构造索引结果 Block；不包含 `FtsBruteForceReader`、`FtsBruteForceCondReader` 的文档评估和最终 row-store join。|每个实际启动索引路径的 shard 产生一个耗时样本；同一 executor 内使用普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。这是累计的 shard 工作时间，可能大于 SQL 墙钟时间。|
-|`shard_count`|shard 次|本次 FTS 执行涉及的 shard 总数。索引加条件式 fallback 路径和 full fallback 路径都计入；即使 shard 没有输入行也计 1。|每个实际执行的 shard reader 实例加 1，再使用普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`shard_query_time_sum_ns`|纳秒|每个 shard 最外层 FTS reader 的累计活跃执行时间之和。单个 shard 累计其每次 `try_read_block` 从进入到成功或错误返回的完整耗时，覆盖索引路径、merge + MVCC、fallback 处理、回表以及结果物化；不包含相邻调用之间等待上游继续取数的时间，也不包含 reader 构造、预取或调用方保存范围参数的时间。底层物理 range seek 和首批预读属于真实查询工作，延迟到首次 `try_read_block` 内执行并计时。|每个 shard 只在最外层 reader 计时，再使用普通加法求和；不能在嵌套 reader 重复增加。|跨 Cop task、跨 FTS 计划节点求和。这是累计的 shard 活跃时间，可能大于 SQL 墙钟时间。|
-|`full_fallback_shard_count`|shard 次|`shard_count` 中走 full fallback、完全没有启动索引路径的 shard 数。当前 full fallback 由 `FtsBruteForceReader` 实现；使用 `FtsBruteForceCondReader` 的条件式 fallback shard 不计入。|full fallback reader 实例加 1，再使用普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`full_fallback_query_time_sum_ns`|纳秒|`shard_query_time_sum_ns` 中属于 full fallback shard 的累计活跃执行时间。计时边界与 `shard_query_time_sum_ns` 完全相同；当前由 `FtsQueryStatsReader` 包裹 `FtsBruteForceReader` 并累计每次 `try_read_block` 的耗时。|每个 full fallback shard 在最外层 reader 同时增加 shard 总耗时和 full fallback 子集耗时，再使用普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`tantivy_index_count`|实例次|实际参与查询的 Tantivy index 实例次数。每个进入 `FtsIndexReader::collect_hits` 查询循环并调用 `search_new` 的 `SearchSource` 计 1，包括 L0、L1、L2 和 delta source；被范围裁剪或未构造成 `SearchSource` 的实例不计入。|在调用每个 source 的 `search_new` 前加 1，再使用普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`merge_mvcc_time_sum_ns`|纳秒|从读取 `ColumnarMergeReader` 开始，到 `ColumnarMvccReader` 完成可见性过滤并返回 Block 为止的累计耗时。包含各 child reader 的读取时间，不包含后续 brute-force 文档评估和 row-store join。|每次 merge + MVCC 调用的耗时使用普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。这是 inclusive time，不能与 `index_query_time_sum_ns` 相加。|
-|`merge_mvcc_output_count`|行|`ColumnarMvccReader` 完成 read-ts、重复版本、删除标记和 handle range 处理后，实际交给 `FtsBruteForceReader` 或 `FtsBruteForceCondReader` 的可见行数。|普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`index_hit_count`|行|完整下推查询、范围检查和索引 source 间 MVCC 处理之后，实际从 `FtsIndexColumnarReader` 交给 `ColumnarMergeReader` 的索引行数。已经由索引查询物化、但因上游提前结束而未被 Merge 消费的行不计入。|普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`unindexed_read_count`|行|实际从未索引 child reader 交给 `ColumnarMergeReader` 的版本行数。条件式 fallback 中对应 merge 输入 Block 内 score 为 NULL 的行；full fallback 中所有 merge 输入行都计入。child reader 内部预读但尚未交给 Merge 的行不计入。|普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`fallback_eval_count`|行|full fallback `FtsBruteForceReader` 和条件式 `FtsBruteForceCondReader` 中实际调用 brute-force evaluator 的行数。条件路径中携带非 NULL score 的索引行不计入。|普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`fallback_eval_time_sum_ns`|纳秒|`FtsBruteForceReader` 和 `FtsBruteForceCondReader` 的累计 self time。包含识别待评估行、`document_builder.build`、`BruteScoredSearcher::evaluate_document`、匹配过滤、score 处理、本地 TopK 缓冲与选择以及结果裁剪或输出；不包含对 inner reader 的读取时间。调用返回错误前已经发生的 self time 也计入。|每个 fallback reader 暂停统计 inner reader 耗时，只将自身处理片段使用普通加法累计。|跨 Cop task、跨 FTS 计划节点求和。|
-|`fallback_match_count`|行|`fallback_eval_count` 中 brute-force evaluator 返回 `DocumentEvaluation::Match` 的行数。必须在 TopK 或最终输出裁剪之前统计；覆盖 full fallback 和条件式 fallback。|普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`fts_candidate_count`|行|FTS reader 向父节点实际输出的候选行数。在条件式路径启用本地 TopK 时，于该 TopK 之后统计；未启用本地 TopK 时，于匹配过滤之后统计。条件式路径中也等于交给 `FtsJoinReader` 的候选行数；是否发生同等数量的 row-store lookup 取决于 `requires_row_lookup`。不会为了估算上游提前终止后本可输出的行而继续扫描。|普通加法求和。|跨 Cop task、跨 FTS 计划节点求和。|
-|`row_lookup_time_sum_ns`|纳秒|实际调用 `FtsJoinReader::load_row_value` 的累计耗时。单次计时从调用前开始，到该调用成功或返回错误为止；包含 row key 构造、row-store iterator seek 和版本定位，以及必要的 Blob value 读取与解密；不包含 inner reader、行解码和投影物化。未发生回表及 full fallback `FtsBruteForceReader` 路径贡献 0。|每次实际调用 `load_row_value` 的耗时使用普通加法求和，包括调用返回错误前已经发生的时间。|跨 Cop task、跨 FTS 计划节点求和。|
-|`used_row_lookup`|布尔值|是否至少实际调用过一次 `FtsJoinReader::load_row_value`。应在调用前设置；无论结果为 Found、NotFound、Deleted 或错误，都表示已经尝试回表。仅有 `requires_row_lookup = true` 但没有输出行时仍为 false。|逻辑 OR。|跨 Cop task、跨 FTS 计划节点逻辑 OR。|
+
+| 字段                                | 单位      | 定义                                                                                                                                                                                                                                             | CSE 聚合                                                                           | TiDB 聚合                                                                     |
+| --------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `shard_count`                     | shard 次 | 本次 FTS 执行涉及的 shard 总数。索引加条件式 fallback 路径和 full fallback 路径都计入；即使 shard 没有输入行也计 1。                                                                                                                                                              | 每个实际执行的 shard reader 实例加 1，再使用普通加法求和。                                            | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `shard_query_time_sum_ns`         | 纳秒      | 每个 shard 最外层 FTS reader 的累计活跃执行时间之和。单个 shard 累计其每次 `try_read_block` 从进入到成功或错误返回的完整耗时，覆盖索引路径、merge + MVCC、fallback 处理、回表以及结果物化；不包含相邻调用之间等待上游继续取数的时间，也不包含 reader 构造、预取或调用方保存范围参数的时间。底层物理 range seek 和首批预读属于真实查询工作，延迟到首次 `try_read_block` 内执行并计时。 | 每个 shard 只在最外层 reader 计时，再使用普通加法求和；不能在嵌套 reader 重复增加。                            | 跨 Cop task、跨 FTS 计划节点求和。这是累计的 shard 活跃时间，可能大于 SQL 墙钟时间。                     |
+| `tantivy_index_count`             | 实例次     | 实际参与查询的 Tantivy index 实例次数。每个进入 `FtsIndexReader::collect_hits` 查询循环并调用 `search_new` 的 `SearchSource` 计 1，包括 L0、L1、L2 和 delta source；被范围裁剪或未构造成 `SearchSource` 的实例不计入。                                                                          | 在调用每个 source 的 `search_new` 前加 1，再使用普通加法求和。                                      | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `index_query_time_sum_ns`         | 纳秒      | 每个 shard 执行 FTS 索引路径的耗时之和。单个 shard 的计时包含加载或构建 delta FTS source、执行完整 Tantivy 查询、处理索引命中的 MVCC，以及构造索引结果 Block；不包含 `FtsBruteForceReader`、`FtsBruteForceCondReader` 的文档评估和最终 row-store join。                                                        | 每个实际启动索引路径的 shard 产生一个耗时样本；同一 executor 内使用普通加法求和。                                | 跨 Cop task、跨 FTS 计划节点求和。这是累计的 shard 工作时间，可能大于 SQL 墙钟时间。                     |
+| `index_hit_count`                 | 行       | 完整下推查询、范围检查和索引 source 间 MVCC 处理之后，实际从 `FtsIndexColumnarReader` 交给 `ColumnarMergeReader` 的索引行数。已经由索引查询物化、但因上游提前结束而未被 Merge 消费的行不计入。                                                                                                             | 普通加法求和。                                                                          | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `unindexed_read_count`            | 行       | 实际从未索引 child reader 交给 `ColumnarMergeReader` 的版本行数。条件式 fallback 中对应 merge 输入 Block 内 score 为 NULL 的行；full fallback 中所有 merge 输入行都计入。child reader 内部预读但尚未交给 Merge 的行不计入。                                                                        | 普通加法求和。                                                                          | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `fallback_eval_count`             | 行       | full fallback `FtsBruteForceReader` 和条件式 `FtsBruteForceCondReader` 中实际调用 brute-force evaluator 的行数。条件路径中携带非 NULL score 的索引行不计入。                                                                                                                | 普通加法求和。                                                                          | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `fallback_eval_time_sum_ns`       | 纳秒      | `FtsBruteForceReader` 和 `FtsBruteForceCondReader` 的累计 self time。包含识别待评估行、`document_builder.build`、`BruteScoredSearcher::evaluate_document`、匹配过滤、score 处理、本地 TopK 缓冲与选择以及结果裁剪或输出；不包含对 inner reader 的读取时间。调用返回错误前已经发生的 self time 也计入。            | 每个 fallback reader 暂停统计 inner reader 耗时，只将自身处理片段使用普通加法累计。                        | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `fallback_match_count`            | 行       | `fallback_eval_count` 中 brute-force evaluator 返回 `DocumentEvaluation::Match` 的行数。必须在 TopK 或最终输出裁剪之前统计；覆盖 full fallback 和条件式 fallback。                                                                                                          | 普通加法求和。                                                                          | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `merge_mvcc_time_sum_ns`          | 纳秒      | 从读取 `ColumnarMergeReader` 开始，到 `ColumnarMvccReader` 完成可见性过滤并返回 Block 为止的累计耗时。包含各 child reader 的读取时间，不包含后续 brute-force 文档评估和 row-store join。                                                                                                    | 每次 merge + MVCC 调用的耗时使用普通加法求和。                                                   | 跨 Cop task、跨 FTS 计划节点求和。这是 inclusive time，不能与 `index_query_time_sum_ns` 相加。 |
+| `merge_mvcc_output_count`         | 行       | `ColumnarMvccReader` 完成 read-ts、重复版本、删除标记和 handle range 处理后，实际交给 `FtsBruteForceReader` 或 `FtsBruteForceCondReader` 的可见行数。                                                                                                                      | 普通加法求和。                                                                          | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `fts_candidate_count`             | 行       | FTS reader 向父节点实际输出的候选行数。在条件式路径启用本地 TopK 时，于该 TopK 之后统计；未启用本地 TopK 时，于匹配过滤之后统计。条件式路径中也等于交给 `FtsJoinReader` 的候选行数；是否发生同等数量的 row-store lookup 取决于 `requires_row_lookup`。不会为了估算上游提前终止后本可输出的行而继续扫描。                                                | 普通加法求和。                                                                          | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `used_row_lookup`                 | 布尔值     | 是否至少实际调用过一次 `FtsJoinReader::load_row_value`。应在调用前设置；无论结果为 Found、NotFound、Deleted 或错误，都表示已经尝试回表。仅有 `requires_row_lookup = true` 但没有输出行时仍为 false。                                                                                                | 逻辑 OR。                                                                           | 跨 Cop task、跨 FTS 计划节点逻辑 OR。                                                 |
+| `row_lookup_time_sum_ns`          | 纳秒      | 实际调用 `FtsJoinReader::load_row_value` 的累计耗时。单次计时从调用前开始，到该调用成功或返回错误为止；包含 row key 构造、row-store iterator seek 和版本定位，以及必要的 Blob value 读取与解密；不包含 inner reader、行解码和投影物化。未发生回表及 full fallback `FtsBruteForceReader` 路径贡献 0。                            | 每次实际调用 `load_row_value` 的耗时使用普通加法求和，包括调用返回错误前已经发生的时间。                            | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `full_fallback_shard_count`       | shard 次 | `shard_count` 中走 full fallback、完全没有启动索引路径的 shard 数。当前 full fallback 由 `FtsBruteForceReader` 实现；使用 `FtsBruteForceCondReader` 的条件式 fallback shard 不计入。                                                                                           | full fallback reader 实例加 1，再使用普通加法求和。                                            | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `full_fallback_query_time_sum_ns` | 纳秒      | `shard_query_time_sum_ns` 中属于 full fallback shard 的累计活跃执行时间。计时边界与 `shard_query_time_sum_ns` 完全相同；当前由 `FtsQueryStatsReader` 包裹 `FtsBruteForceReader` 并累计每次 `try_read_block` 的耗时。                                                                | 每个 full fallback shard 在最外层 reader 同时增加 shard 总耗时和 full fallback 子集耗时，再使用普通加法求和。 | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+
 
 所有计数器使用 `u64` 和普通算术运算。内部耗时统一使用纳秒。TiDB 可以按可读单位
 展示耗时，但写入 Prometheus 前必须转换为秒。
@@ -86,11 +92,11 @@ Tantivy 只返回完整组合查询接受的文档，不提供过滤前的文本
 `shard_count - full_fallback_shard_count` 计算。各 shard 可以并行执行，因此：
 
 - 平均 shard 索引查询耗时由
-  `index_query_time_sum_ns / (shard_count - full_fallback_shard_count)` 计算；当差值
-  为 0 时该值不可用，不能展示为 0。
+`index_query_time_sum_ns / (shard_count - full_fallback_shard_count)` 计算；当差值
+为 0 时该值不可用，不能展示为 0。
 - 语句端到端耗时继续使用 TiDB 现有执行耗时统计，不能用累计 shard 耗时代替。
 - 累计值和平均值都不能反映最慢 shard。若后续需要分析并行查询的尾延迟，应增加
-  独立的最大 shard 耗时字段，不能从这两个字段推导。
+独立的最大 shard 耗时字段，不能从这两个字段推导。
 
 `index_hit_count` 与 `index_query_time_sum_ns` 都属于索引路径，都不包含 fallback 和
 最终 row-store join，但二者不是逐行一一对应。索引查询会一次性物化命中结果；遇到
@@ -140,9 +146,11 @@ summary 完整且 `shard_count > full_fallback_shard_count` 时，条件式路�
 
 - `index_query_time_sum_ns` 已嵌套在 `merge_mvcc_time_sum_ns` 中，不能再次相加。
 - `merge_mvcc_time_sum_ns`、`fallback_eval_time_sum_ns` 和
-  `row_lookup_time_sum_ns` 覆盖主要阶段，但不包含 `FtsJoinReader` 的行解码、默认值填充
-  和投影物化等非回表处理。
+`row_lookup_time_sum_ns` 覆盖主要阶段，但不包含 `FtsJoinReader` 的行解码、默认值填充
+和投影物化等非回表处理。
 - 因此完整 shard 查询耗时必须直接统计，不能由阶段字段精确推导。
+
+
 
 ### merge + MVCC 阶段
 
@@ -155,8 +163,7 @@ summary 完整且 `shard_count > full_fallback_shard_count` 时，条件式路�
   -> FtsBruteForceCondReader
 ```
 
-full fallback 路径也经过 `ColumnarMergeReader -> ColumnarMvccReader ->
-FtsBruteForceReader`，因此同样上报这组字段。
+full fallback 路径也经过 `ColumnarMergeReader -> ColumnarMvccReader -> FtsBruteForceReader`，因此同样上报这组字段。
 
 `merge_mvcc_time_sum_ns` 首期采用 inclusive time：计时覆盖
 `ColumnarMvccReader::try_read_block` 对 `ColumnarMergeReader` 及其 child reader 的读取，
@@ -165,28 +172,28 @@ FtsBruteForceReader`，因此同样上报这组字段。
 
 - `merge_mvcc_time_sum_ns` 与 `index_query_time_sum_ns` 存在重叠，不能相加得到总耗时。
 - 平均 shard merge + MVCC 耗时由
-  `merge_mvcc_time_sum_ns / shard_count` 计算；shard 数为 0 时不可用。
+`merge_mvcc_time_sum_ns / shard_count` 计算；shard 数为 0 时不可用。
 - `full_fallback_shard_count <= shard_count`。两者之差是启动索引路径并使用条件式
-  fallback 链路的 shard 数。
+fallback 链路的 shard 数。
 - full fallback 比例由 `full_fallback_shard_count / shard_count` 计算；shard 数为
-  0 或 summary 为 partial 时不计算。
+0 或 summary 为 partial 时不计算。
 - 如果后续需要可相加的 operator self time，应另行实现扣除 child reader 耗时的
-  exclusive 计时，不能通过两个 inclusive 字段相减推导。
+exclusive 计时，不能通过两个 inclusive 字段相减推导。
 
 计数必须满足以下关系：
 
 - merge + MVCC 输入行数不再单独上报，严格由
-  `index_hit_count + unindexed_read_count` 派生。
+`index_hit_count + unindexed_read_count` 派生。
 - `merge_mvcc_output_count <= index_hit_count + unindexed_read_count`。
 - 条件式 fallback 中，`fallback_eval_count <= merge_mvcc_output_count`；只有 score
-  为 NULL 的可见行进入 brute-force evaluator。
+为 NULL 的可见行进入 brute-force evaluator。
 - `fallback_match_count <= fallback_eval_count`。fallback 命中率由
-  `fallback_match_count / fallback_eval_count` 计算；评估数为 0 或 summary 为 partial
-  时不计算。
+`fallback_match_count / fallback_eval_count` 计算；评估数为 0 或 summary 为 partial
+时不计算。
 - TopK 前合格行数不单独上报，在完整且成功的 summary 中由
-  `merge_mvcc_output_count - fallback_eval_count + fallback_match_count` 派生。
+`merge_mvcc_output_count - fallback_eval_count + fallback_match_count` 派生。
 - `fts_candidate_count <= TopK 前合格行数 <= merge_mvcc_output_count`；
-  不匹配的 fallback 行和 TopK 淘汰行不会进入 FTS 候选输出。
+不匹配的 fallback 行和 TopK 淘汰行不会进入 FTS 候选输出。
 
 `fallback_match_count` 表示 evaluator 的原始匹配结果，不等于最终由 fallback 路径
 输出的候选行数。匹配行仍可能被 TopK 或上游提前终止裁剪；同时
@@ -242,19 +249,19 @@ source 准备、跨 source MVCC 和结果构造，不能用它除以 `tantivy_in
 - 在 FTS MVCC 可见性处理后统计。
 - TopK 前合格行数使用上述公式派生，可用于观察本地 TopK 输入规模。
 - 条件式 `FtsBruteForceCondReader` 仅在带分数查询满足
-  `0 < top_k < TOPK_BUFFER_LIMIT`（当前 `TOPK_BUFFER_LIMIT = 50,000`）时执行本地
-  全局 TopK；此时 `fts_candidate_count` 是该 TopK 之后实际输出的候选行数。
+`0 < top_k < TOPK_BUFFER_LIMIT`（当前 `TOPK_BUFFER_LIMIT = 50,000`）时执行本地
+全局 TopK；此时 `fts_candidate_count` 是该 TopK 之后实际输出的候选行数。
 - 本地 TopK 在各 shard 内独立执行。跨 shard 汇总后的 `fts_candidate_count` 仍可能大于
-  `top_k`，因为 TiDB 还需要执行全局合并或 TopK。
+`top_k`，因为 TiDB 还需要执行全局合并或 TopK。
 - `top_k >= TOPK_BUFFER_LIMIT` 时条件式 reader 不执行这层缓冲 TopK；full fallback
-  `FtsBruteForceReader` 当前也不执行本地 TopK。上述路径的
-  `fts_candidate_count` 是匹配过滤后实际输出的候选行数，不代表最终 SQL TopK
-  结果数。
+`FtsBruteForceReader` 当前也不执行本地 TopK。上述路径的
+`fts_candidate_count` 是匹配过滤后实际输出的候选行数，不代表最终 SQL TopK
+结果数。
 - 不包含被 TiDB 未下推 `Selection` 删除的行。
 - 条件式路径在最终 row-store projection join 之前统计；full fallback 路径没有独立的
-  `FtsJoinReader`，在匹配过滤并保留投影列后统计。
+`FtsJoinReader`，在匹配过滤并保留投影列后统计。
 - 上游 `LIMIT` 可能提前停止取数；此字段只记录实际输出的行，不包含尚未访问的
-  fallback 行。
+fallback 行。
 
 在条件式路径中，`FtsJoinReader` 从 inner reader 读取
 `fts_candidate_count` 行，并保持行数不变地返回；row lookup 找不到数据时也不会
@@ -262,11 +269,11 @@ source 准备、跨 source MVCC 和结果构造，不能用它除以 `tantivy_in
 `load_row_value` 的次数取决于投影是否需要回表：
 
 - 投影只包含 score 或可以直接从 common handle 恢复的主键列时，
-  `requires_row_lookup = false`，所有行都跳过 row-store lookup，次数为 0。
+`requires_row_lookup = false`，所有行都跳过 row-store lookup，次数为 0。
 - 其他投影令 `requires_row_lookup = true`。生产 FTS 链路中的删除标记已经由
-  `ColumnarMvccReader` 过滤，不会到达 `FtsJoinReader`；因此完整成功执行时，每个
-  `FtsJoinReader` 输入行
-  调用一次 `load_row_value`，次数等于 `fts_candidate_count`。
+`ColumnarMvccReader` 过滤，不会到达 `FtsJoinReader`；因此完整成功执行时，每个
+`FtsJoinReader` 输入行
+调用一次 `load_row_value`，次数等于 `fts_candidate_count`。
 - full fallback `FtsBruteForceReader` 路径没有 `FtsJoinReader`。
 
 `FtsJoinReader` 内部仍保留对删除标记的防御性处理，但这不是当前生产 FTS reader
@@ -322,7 +329,7 @@ O1 阶段暂缓实现。当前 Tantivy 组合查询无法按照 spec 中的含�
 
 - 额外执行一次纯文本查询或纯过滤查询会重复搜索工作，仅为了诊断就改变线上性能。
 - 过滤子查询返回的文档数不等于过滤评估次数，尤其是在 `AND`、`OR` 和
-  `NOT` 组合中。
+`NOT` 组合中。
 - 单独计量过滤子查询耗时，也不能代表它在 Tantivy Boolean scorer 内部的真实成本。
 
 `fallback_eval_time_sum_ns` 不属于上述暂缓字段。它统计 fallback reader 的完整
@@ -410,9 +417,9 @@ message ExecutorExecutionSummary {
 - 旧 CSE + 新 TiDB：FTS summary 缺失；TiDB 展示“无 FTS 执行统计”，不能伪造为 0。
 - 新 CSE + 新 TiDB：TiDB 按本文契约聚合可选明细。
 - “字段缺失”和“存在但全部为 0”含义不同。缺失表示 store 未上报；全 0 表示已上报，
-  但本次 FTS 执行没有产生可计量工作。
+但本次 FTS 执行没有产生可计量工作。
 - 混合版本查询可能只有部分 Cop task 返回明细。TiDB 必须把聚合结果标为 partial；
-  未携带 partial 标志时，不得将不完整值写入慢查询或 Statement Summary。
+未携带 partial 标志时，不得将不完整值写入慢查询或 Statement Summary。
 
 第一版协议实现可以暂不实现 TiDB 展示，但合入前必须包含混合版本测试。
 
@@ -420,11 +427,13 @@ message ExecutorExecutionSummary {
 
 同一个 FTS 计划节点有两个完整上报的 Cop task：
 
-|Task|索引查询耗时累计（ns）|Shard 总数|Shard 查询耗时累计（ns）|Full Fallback Shard 数|Full Fallback 查询耗时累计（ns）|Tantivy index 数|Merge + MVCC 耗时累计（ns）|索引命中|未索引读取|Merge + MVCC 输入（派生）|Merge + MVCC 输出|Fallback 评估|Fallback Eval 耗时累计（ns）|Fallback 匹配|TopK 前合格行（派生）|FTS 输出|回表耗时累计（ns）|发生回表|
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-|A|5,000,000|1|12,000,000|0|0|4|8,000,000|100|60|160|120|20|1,000,000|10|110|50|2,000,000|是|
-|B|7,000,000|1|13,000,000|0|0|6|9,000,000|40|30|70|40|0|500,000|0|40|40|3,000,000|是|
-|计划节点汇总|12,000,000|2|25,000,000|0|0|10|17,000,000|140|90|230|160|20|1,500,000|10|150|90|5,000,000|是|
+
+| Task   | 索引查询耗时累计（ns） | Shard 总数 | Shard 查询耗时累计（ns） | Full Fallback Shard 数 | Full Fallback 查询耗时累计（ns） | Tantivy index 数 | Merge + MVCC 耗时累计（ns） | 索引命中 | 未索引读取 | Merge + MVCC 输入（派生） | Merge + MVCC 输出 | Fallback 评估 | Fallback Eval 耗时累计（ns） | Fallback 匹配 | TopK 前合格行（派生） | FTS 输出 | 回表耗时累计（ns） | 发生回表 |
+| ------ | ------------ | -------- | ---------------- | --------------------- | ------------------------ | --------------- | --------------------- | ---- | ----- | ------------------- | --------------- | ----------- | ---------------------- | ----------- | ------------- | ------ | ---------- | ---- |
+| A      | 5,000,000    | 1        | 12,000,000       | 0                     | 0                        | 4               | 8,000,000             | 100  | 60    | 160                 | 120             | 20          | 1,000,000              | 10          | 110           | 50     | 2,000,000  | 是    |
+| B      | 7,000,000    | 1        | 13,000,000       | 0                     | 0                        | 6               | 9,000,000             | 40   | 30    | 70                  | 40              | 0           | 500,000                | 0           | 40            | 40     | 3,000,000  | 是    |
+| 计划节点汇总 | 12,000,000   | 2        | 25,000,000       | 0                     | 0                        | 10              | 17,000,000            | 140  | 90    | 230                 | 160             | 20          | 1,500,000              | 10          | 150           | 90     | 5,000,000  | 是    |
+
 
 该计划节点的平均 shard 索引查询耗时为 `12,000,000 / 2 = 6,000,000 ns`。
 平均完整 shard 查询耗时为 `25,000,000 / 2 = 12,500,000 ns`。
@@ -449,33 +458,37 @@ Statement Summary 聚合。
 
 ## 产品入口映射
 
-|产品入口|O1 阶段数据|
-|---|---|
-|`EXPLAIN ANALYZE`|每个 FTS 节点展示 `fts_shard_query_time_sum`、`fts_full_fallback_query_time_sum`、`fts_index_query_time_sum`、`fts_shard_count`、`fts_full_fallback_shard_count`、`fts_tantivy_index_count`、`fts_merge_mvcc_time_sum`、`fts_fallback_eval_time_sum`、`fts_row_lookup_time_sum`、`fts_unindexed_read_count`、派生的 merge + MVCC 输入、`fts_merge_mvcc_output_count`、完整查询、full fallback、条件式路径及各阶段的平均 shard 耗时、full fallback 比例和 `fts_tantivy_indexes_per_indexed_shard`、`fts_index_hit_count`、`fts_fallback_eval_count`、`fts_fallback_match_count`、fallback 命中率、派生的 TopK 前合格行数、`fts_candidate_count`、`fts_used_row_lookup`，必要时附加 partial 标志|
-|慢查询|相同累计值和派生值，时间字段转换为秒|
-|Statement Summary|O2 实现；继续复用 TiDB 语句级 FTS 明细，包括 `fts_tantivy_index_count`|
-|`fts_shard_query_duration_seconds`|以秒观察每个已完成 shard 最外层 FTS reader 的累计活跃执行时间；histogram 的 `_sum` 和 `_count` 分别对应 `shard_query_time_sum_ns` 转换后的秒数和 `shard_count`，两者相除得到平均完整 shard 查询耗时|
-|`fts_full_fallback_query_duration_seconds`|以秒观察每个已完成 full fallback shard 最外层 FTS reader 的累计活跃执行时间；histogram 的 `_sum` 和 `_count` 分别对应 `full_fallback_query_time_sum_ns` 转换后的秒数和 `full_fallback_shard_count`|
-|`fts_index_query_duration_seconds`|以秒观察每个已完成索引路径 shard 的耗时；histogram 的 `_sum` 和 `_count` 分别对应累计耗时和 `shard_count - full_fallback_shard_count`|
-|`fts_merge_mvcc_duration_seconds`|以秒观察每个已完成 shard 的 inclusive merge + MVCC 阶段耗时|
-|`fts_fallback_eval_duration_seconds`|以秒观察每个已完成 shard 的 fallback reader self time；包含文档构造、评估、过滤、TopK 和结果裁剪，不包含 inner reader 读取|
-|`fts_row_lookup_duration_seconds`|在每个 shard 查询完成时，以秒记录该 shard 实际回表调用的累计耗时；只在发生回表时记录一次，不在逐行路径中调用 histogram|
-|`fts_unindexed_read_docs_total`|按 `unindexed_read_count` 增加，观察进入 Merge 的未索引版本行数|
-|`fts_tantivy_indexes_per_indexed_shard`|观察每个已完成索引路径 shard 实际查询的 Tantivy index 数量；full fallback shard 不进入分母|
-|`fts_index_hit_docs_total`|按实际进入 Merge 的 `index_hit_count` 增加；不表示索引查询已经物化的全部命中|
-|`fts_fallback_match_docs_total`|按 `fallback_match_count` 增加，观察 brute-force evaluator 的原始匹配量|
-|查询指标|只在 TiDB 语句边界记录一次，不能按 Cop task 重复记录|
+
+| 产品入口                                       | O1 阶段数据                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EXPLAIN ANALYZE`                          | 每个 FTS 节点展示 `fts_shard_query_time_sum`、`fts_full_fallback_query_time_sum`、`fts_index_query_time_sum`、`fts_shard_count`、`fts_full_fallback_shard_count`、`fts_tantivy_index_count`、`fts_merge_mvcc_time_sum`、`fts_fallback_eval_time_sum`、`fts_row_lookup_time_sum`、`fts_unindexed_read_count`、派生的 merge + MVCC 输入、`fts_merge_mvcc_output_count`、完整查询、full fallback、条件式路径及各阶段的平均 shard 耗时、full fallback 比例和 `fts_tantivy_indexes_per_indexed_shard`、`fts_index_hit_count`、`fts_fallback_eval_count`、`fts_fallback_match_count`、fallback 命中率、派生的 TopK 前合格行数、`fts_candidate_count`、`fts_used_row_lookup`，必要时附加 partial 标志 |
+| 慢查询                                        | 相同累计值和派生值，时间字段转换为秒                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Statement Summary                          | O2 实现；继续复用 TiDB 语句级 FTS 明细，包括 `fts_tantivy_index_count`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `fts_shard_query_duration_seconds`         | 以秒观察每个已完成 shard 最外层 FTS reader 的累计活跃执行时间；histogram 的 `_sum` 和 `_count` 分别对应 `shard_query_time_sum_ns` 转换后的秒数和 `shard_count`，两者相除得到平均完整 shard 查询耗时                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `fts_full_fallback_query_duration_seconds` | 以秒观察每个已完成 full fallback shard 最外层 FTS reader 的累计活跃执行时间；histogram 的 `_sum` 和 `_count` 分别对应 `full_fallback_query_time_sum_ns` 转换后的秒数和 `full_fallback_shard_count`                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `fts_index_query_duration_seconds`         | 以秒观察每个已完成索引路径 shard 的耗时；histogram 的 `_sum` 和 `_count` 分别对应累计耗时和 `shard_count - full_fallback_shard_count`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `fts_merge_mvcc_duration_seconds`          | 以秒观察每个已完成 shard 的 inclusive merge + MVCC 阶段耗时                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `fts_fallback_eval_duration_seconds`       | 以秒观察每个已完成 shard 的 fallback reader self time；包含文档构造、评估、过滤、TopK 和结果裁剪，不包含 inner reader 读取                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `fts_row_lookup_duration_seconds`          | 在每个 shard 查询完成时，以秒记录该 shard 实际回表调用的累计耗时；只在发生回表时记录一次，不在逐行路径中调用 histogram                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `fts_unindexed_read_docs_total`            | 按 `unindexed_read_count` 增加，观察进入 Merge 的未索引版本行数                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `fts_tantivy_indexes_per_indexed_shard`    | 观察每个已完成索引路径 shard 实际查询的 Tantivy index 数量；full fallback shard 不进入分母                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `fts_index_hit_docs_total`                 | 按实际进入 Merge 的 `index_hit_count` 增加；不表示索引查询已经物化的全部命中                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `fts_fallback_match_docs_total`            | 按 `fallback_match_count` 增加，观察 brute-force evaluator 的原始匹配量                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| 查询指标                                       | 只在 TiDB 语句边界记录一次，不能按 Cop task 重复记录                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+
+
+
 
 ## 指标标签
 
 允许使用的有限取值：
 
 - `parser`：`standard`、`multilingual`、`ngram`、`exact`、
-  `path_hierarchy`、`mixed`、`unknown`
+`path_hierarchy`、`mixed`、`unknown`
 - `result`：`success`、`error`
 - `error_type`：`invalid_query`、`incompatible_parser`、
-  `index_unavailable`、`schema_mismatch`、`timeout`、`cancelled`、
-  `storage_io`、`internal`
+`index_unavailable`、`schema_mismatch`、`timeout`、`cancelled`、
+`storage_io`、`internal`
 - `level`：`l0`、`l1`、`l2`
 
 基础指标禁止使用 parser 参数、查询文本、keyspace、数据库、表、索引、Region 和
@@ -488,6 +501,8 @@ SQL digest 作为标签。逐索引明细应放在受限诊断 API 或系统表�
 - 慢查询 SQL 文本继续遵循 TiDB 现有慢日志策略；新增 FTS 字段不引入额外文本。
 - 后续如果实现 term 级统计，必须复用元数据权限、限制结果数并设置查询超时。
 
+
+
 ## 性能要求
 
 - 逐文档路径中不能执行 Prometheus label 查找或 histogram observe。
@@ -495,6 +510,8 @@ SQL digest 作为标签。逐索引明细应放在受限诊断 API 或系统表�
 - 统计采集不能额外执行 Tantivy 查询。
 - 不能仅为了可观测性复制查询文本。
 - 开启统计后，目标 FTS benchmark 的吞吐和 P99 回退均小于 2%。
+
+
 
 ## O0 验收标准
 
