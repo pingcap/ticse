@@ -12,8 +12,14 @@ use bytes::{Buf, Bytes};
 use collections::HashSet;
 use futures::executor::block_on;
 use rand::prelude::*;
+use schema::schema::StorageClassSpec;
 use tidb_query_datatype::{
-    codec::table::{encode_row_key, encode_row_key_prefix},
+    FieldTypeAccessor, FieldTypeTp,
+    codec::{
+        data_type::VectorFloat32,
+        mysql::VectorFloat32Encoder,
+        table::{encode_row_key, encode_row_key_prefix},
+    },
     expr::EvalContext,
 };
 
@@ -29,15 +35,17 @@ use crate::{
         ChecksumType, SnapVersion,
         columnar::{
             Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarMetaCache,
-            ColumnarReader, ColumnarRowTableReader, MinMaxIndex,
+            ColumnarReader, ColumnarRowTableReader, MinMaxIndex, new_int_handle_column_info,
+            new_version_column_info,
             tests::{
                 build_table, i_to_common_handle, merge_refs, new_schema, new_schema_with_nullable,
                 verify_with_ref_rows,
             },
         },
         file::{File, InMemFile},
-        schema_file::{SchemaFile, build_schema_file},
+        schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
         sstable::{BlockCache, SsTable},
+        vector_index::{VectorIndexBuilder, VectorIndexFile, VectorIndexes},
     },
     tests::{
         DEF_BLOCK_SIZE, KEYSPACE_ID, Splitter, TestEngine, keyspace_prefix, new_test_engine_opt,
@@ -1416,4 +1424,184 @@ fn test_columnar_not_nullable_to_nullable() {
         .unwrap();
     let mut block = Block::new(&schema);
     block_on(mvcc_reader.read_block(&mut block, usize::MAX)).unwrap();
+}
+
+#[test]
+fn test_store_usage_stats_excludes_columnar_from_row_size() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 40;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = new_schema(table_id, true);
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (col_file, _) = build_table(allocate_id(), &schema, 0, 100, 50);
+    let columnar_size = col_file.size();
+    engine
+        .fs
+        .get_runtime()
+        .block_on(engine.fs.create(
+            col_file.id(),
+            col_file.read(0, col_file.size() as usize).unwrap(),
+            opts,
+        ))
+        .unwrap();
+
+    let before = engine.collect_store_usage_stats();
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(col_file, None, ColumnarMetaCache::default()).unwrap(),
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    shard.set_data(builder.build());
+    shard.set_active(true);
+    shard.refresh_estimated_size_and_entries();
+
+    let after = engine.collect_store_usage_stats();
+    assert_eq!(
+        after.row_size, before.row_size,
+        "row_size must stay row-only when columnar files are added"
+    );
+    assert_eq!(
+        after.leader_columnar_size,
+        before.leader_columnar_size + columnar_size
+    );
+    assert_eq!(after.leader_fts_size, before.leader_fts_size);
+    assert_eq!(after.leader_vector_size, before.leader_vector_size);
+    assert_eq!(after.leader_row_size, after.row_size);
+
+    let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
+    assert_eq!(
+        after.row_size
+            + after.leader_columnar_size
+            + after.leader_fts_size
+            + after.leader_vector_size,
+        engine_stats.total_data_size
+    );
+    assert_eq!(
+        after.leader_columnar_size,
+        engine_stats
+            .columnar_levels
+            .iter()
+            .map(|l| l.data_size)
+            .sum::<u64>()
+    );
+
+    shard.set_active(false);
+    let inactive = engine.collect_store_usage_stats();
+    assert_eq!(inactive.row_size, after.row_size);
+    assert_eq!(inactive.leader_row_size, 0);
+    assert_eq!(inactive.leader_columnar_size, 0);
+    assert_eq!(inactive.leader_fts_size, 0);
+    assert_eq!(inactive.leader_vector_size, 0);
+}
+
+fn build_test_vector_index_file(file_id: u64, table_id: i64) -> (VectorIndexFile, Bytes) {
+    const DIMENSION: usize = 3;
+    let snap_version = SnapVersion::from(1);
+    let mut builder =
+        VectorIndexBuilder::new(DIMENSION, "cosine", snap_version, table_id, 1, 1, false).unwrap();
+    let mut vec_col_info = tipb::ColumnInfo::new();
+    vec_col_info.set_column_id(1);
+    vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+    vec_col_info.set_flen(DIMENSION as isize);
+    let schema = Schema::new(SchemaBuf::new(
+        table_id,
+        new_int_handle_column_info(),
+        new_version_column_info(),
+        vec![vec_col_info],
+        vec![],
+        0,
+        vec![],
+        vec![],
+        StorageClassSpec::default(),
+        None,
+    ));
+    let mut block = Block::new(&schema);
+    for i in 0i64..4 {
+        block.handles.push_value(&i.to_le_bytes());
+        block
+            .versions
+            .push_version(snap_version.into_inner(), false);
+        let vec_f32 = VectorFloat32::copy_from_f32(&[i as f32, (i + 1) as f32, (i + 2) as f32]);
+        let mut buf = vec![];
+        buf.write_vector_float32(vec_f32.as_ref()).unwrap();
+        block.columns[0].push_value(&buf);
+    }
+    builder.add_block(&block, 0).unwrap();
+    let data = Bytes::from(builder.build().unwrap());
+    let vec_file =
+        VectorIndexFile::new(Arc::new(InMemFile::new(file_id, data.clone())), 0, None).unwrap();
+    (vec_file, data)
+}
+
+#[test]
+fn test_store_usage_stats_excludes_vector_from_row_size() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 42;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let file_id = allocate_id();
+    let (vec_file, data) = build_test_vector_index_file(file_id, table_id);
+    let vector_size = data.len() as u64;
+    engine
+        .fs
+        .get_runtime()
+        .block_on(engine.fs.create(
+            file_id,
+            data,
+            dfs::Options::default().with_type(FileType::VectorIndex),
+        ))
+        .unwrap();
+
+    let before = engine.collect_store_usage_stats();
+    let mut vector_indexes = VectorIndexes::default();
+    vector_indexes.add_index_file(vec_file);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_vector_indexes(vector_indexes);
+    shard.set_data(builder.build());
+    shard.set_active(true);
+    shard.refresh_estimated_size_and_entries();
+
+    let after = engine.collect_store_usage_stats();
+    assert_eq!(
+        after.row_size, before.row_size,
+        "row_size must stay row-only when vector index files are added"
+    );
+    assert_eq!(
+        after.leader_vector_size,
+        before.leader_vector_size + vector_size
+    );
+    assert_eq!(after.leader_columnar_size, before.leader_columnar_size);
+    assert_eq!(after.leader_fts_size, before.leader_fts_size);
+    assert_eq!(after.leader_row_size, after.row_size);
+
+    let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
+    assert_eq!(
+        after.row_size
+            + after.leader_columnar_size
+            + after.leader_fts_size
+            + after.leader_vector_size,
+        engine_stats.total_data_size
+    );
+    assert_eq!(
+        after.leader_vector_size,
+        engine_stats.vector_indexes.data_size
+    );
+
+    shard.set_active(false);
+    let inactive = engine.collect_store_usage_stats();
+    assert_eq!(inactive.row_size, after.row_size);
+    assert_eq!(inactive.leader_row_size, 0);
+    assert_eq!(inactive.leader_vector_size, 0);
 }
