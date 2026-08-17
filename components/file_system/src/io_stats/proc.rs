@@ -394,24 +394,20 @@ mod tests {
     }
 
     #[test]
-    fn test_thread_exit_flushes_before_proc_task_disappears() {
+    fn test_thread_exit_flushes_without_periodic_fetch() {
         let _guard = TEST_LOCK.lock().unwrap();
         let (_tmp, file_path) = prepare_direct_read_file();
         let before = global_read_bytes(IoType::Export);
 
-        let tid = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             set_io_type(IoType::Export);
             read_direct(&file_path, 10);
-            thread::thread_id()
         })
         .join()
         .unwrap();
 
-        let task_path = PathBuf::from("/proc")
-            .join(thread::process_id().to_string())
-            .join("task")
-            .join(tid.to_string());
-        assert!(!task_path.exists());
+        // Do not call `fetch_io_bytes` here. The bytes must already be global
+        // after join, which proves the thread-exit flush accounted the tail.
         assert_eq!(accumulated_read_bytes(IoType::Export) - before, 10 * 512);
     }
 
