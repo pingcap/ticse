@@ -6,7 +6,7 @@ This design removes eager `LockInfo` construction from updates to existing share
 
 Shared-lock wrapper mutations currently call `SharedLocks::into_lock_info` while the MVCC command is being prepared. For a wrapper with `H` holders, that conversion walks all holders, parses encoded holders, clones already parsed holders, allocates one nested protobuf per holder, and retains the resulting object until the engine reports the write outcome.
 
-The write path already serializes the same `SharedLocks` value for `CF_LOCK`, so eager notification construction adds a second `O(H)` traversal. Most wrapper mutations have no waiter on the affected key, which makes that work unnecessary. Filtering only on `pending_upgrader` is not sufficient because future complete shared-lock deadlock detection also needs current holder information for ordinary waiters.
+The write path already performs the holder traversals required to serialize the same `SharedLocks` value for `CF_LOCK`, so eager notification construction adds another notification-specific `O(H)` traversal together with holder parsing or cloning and nested protobuf allocation. Most wrapper mutations have no waiter on the affected key, which makes that work unnecessary. Filtering only on `pending_upgrader` is not sufficient because future complete shared-lock deadlock detection also needs current holder information for ordinary waiters.
 
 The current branch already discards `lock_updates` when a prewrite batch is skipped because another mutation is locked. The regression test added by commit `e501b76c07` is a prerequisite that this design must preserve.
 
@@ -78,7 +78,21 @@ The shrink-only path is `FlagsOnlyChanged`. `SHRINK_ONLY` changes wrapper admiss
 
 When materialization is required, `SharedLocks::into_lock_info` consumes `txn_info_segments` with `into_values()`. It parses `Either::Left` values and moves `Either::Right(Lock)` values directly instead of cloning them. This keeps the unavoidable successful-write conversion to one holder traversal.
 
-All state-update producers use a private `MvccTxn::record_lock_state_update` helper. If the last recorded update has the same key, the helper replaces it in `O(1)` and immediately drops the intermediate snapshot. Resolve-lock commonly mutates several holders from one wrapper consecutively, so this adjacent-key fast path prevents those intermediate holder collections from accumulating during command preparation. It is only a memory and CPU optimization: non-adjacent sequences such as `A1, B1, A2` remain possible, and scheduler normalization is still the correctness boundary.
+Every state update is recorded through a private `MvccTxn::record_lock_state_update` helper. If the last recorded update has the same key, the helper replaces it in `O(1)` and immediately drops the intermediate snapshot. Resolve-lock commonly mutates several holders from one wrapper consecutively, so this adjacent-key fast path prevents those intermediate holder collections from accumulating during command preparation. It is only a memory and CPU optimization: non-adjacent sequences such as `A1, B1, A2` remain possible, and scheduler normalization is still the correctness boundary.
+
+Present-state producers call the private helper from semantic methods defined in `storage::mvcc::txn`. Online shared-wrapper deletion also needs to record a `Deleted` state, but its current producers are sibling modules that must not receive access to the generic helper or the underlying `lock_updates` vector. `MvccTxn` therefore provides one narrow semantic API:
+
+```rust
+pub(in crate::storage) fn delete_shared_lock_wrapper(
+    &mut self,
+    key: Key,
+    commit_ts: TimeStamp,
+) -> Option<ReleasedLock>
+```
+
+One invocation marks the shared-lock lifecycle, records the final `Deleted` post-state through `record_lock_state_update`, appends `Modify::Delete(CF_LOCK, key)`, and returns the matching pessimistic `ReleasedLock`. The method performs the same key clones as the current explicit sequence and adds no work proportional to the holder count; it does not add a holder traversal or snapshot allocation. `MvccTxn::lock_updates` and `record_lock_state_update` remain private, while the existing consuming `take_lock_updates` accessor remains the scheduler boundary.
+
+Only online paths that have already identified and emptied a shared wrapper use `delete_shared_lock_wrapper`: commit, shared-lock rollback from check-txn-status, and pessimistic rollback. Ordinary lock deletion, native BR restore, 1PC, txn-file processing, and other generic unlock paths continue to use `unlock_key` without emitting a shared-lock state update. The semantic method does not prove that the prior value was a shared wrapper, force the caller to consume the returned release hint, or prevent future code from incorrectly using `unlock_key`; it only keeps the four required effects together at the intended call sites.
 
 ## Final-state normalization and early filtering
 
@@ -179,7 +193,7 @@ Producer tests verify the following properties:
 - A newly created shared wrapper emits only the existing `new_locks` notification.
 - An existing shared wrapper emits a `Shared` internal snapshot and no eager `LockInfo`.
 - A sole-holder shared-to-exclusive conversion emits an `Exclusive` internal snapshot.
-- A deleted wrapper remains a key-only `Deleted` update.
+- Deleting an online shared wrapper through the semantic API marks the shared-lock lifecycle, records a key-only final `Deleted` update, appends exactly one matching `CF_LOCK` delete, and returns a pessimistic `ReleasedLock` with the same key, transaction start timestamp, and supplied commit timestamp.
 - A shrink-only flags write emits no state update, retains shared-lock lifecycle routing, produces identical durable bytes, and lets `NonHolderExclusive` consume the same un-cloned wrapper for its client error.
 - Consecutive updates to the same key replace the previous recorded update, while non-adjacent duplicate keys remain for scheduler normalization.
 - Serialized `CF_LOCK` bytes remain identical to the bytes produced before the ownership change.
@@ -247,4 +261,4 @@ The implementation must preserve current behavior for newly created wrappers, wr
 
 ## Next steps
 
-After this revised design is approved, create an implementation plan that splits explicit write semantics and ownership conversion, producer adjacent replacement, scheduler final-state normalization and latch enforcement, successful-write materialization, and targeted tests into reviewable steps. Complete shared-lock deadlock detection, semantic holder deltas, recoverable malformed-holder handling, and performance benchmarking require separate work.
+After this revised design is approved, create an implementation plan that splits explicit write semantics and ownership conversion, semantic shared-wrapper deletion, producer adjacent replacement, scheduler final-state normalization and latch enforcement, successful-write materialization, and targeted tests into reviewable steps. Complete shared-lock deadlock detection, semantic holder deltas, recoverable malformed-holder handling, and performance benchmarking require separate work.
