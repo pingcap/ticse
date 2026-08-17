@@ -1220,6 +1220,7 @@ impl ReadPoolHandle {
                 read_pool_high,
                 read_pool_normal,
                 read_pool_low,
+                ..
             } => {
                 let pool = match priority {
                     CommandPri::High => read_pool_high,
@@ -1445,6 +1446,17 @@ impl ReadPoolHandle {
             ReadPoolHandle::Yatp {
                 keyspace_fair_queue: Some(_),
                 fair_global_cpu_admission_enabled: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether this handle schedules work through the keyspace fair queue.
+    pub fn uses_keyspace_fair_queue(&self) -> bool {
+        matches!(
+            self,
+            ReadPoolHandle::Yatp {
+                keyspace_fair_queue: Some(_),
                 ..
             }
         )
@@ -4198,6 +4210,26 @@ mod tests {
         wait_until(Duration::from_secs(5), || {
             cpu_manager.fair_charge_scale() == 1.0
         });
+    }
+
+    #[test]
+    fn test_uses_keyspace_fair_queue_without_global_cpu_gate() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            keyspace_fairness: crate::config::FairnessConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+        let handle = build_yatp_read_pool(&config, DummyReporter, engine, None).handle();
+        assert!(!handle.uses_keyspace_fair_queue());
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let fair_config = keyspace_fairness_yatp_config();
+        let fair_handle = build_yatp_read_pool(&fair_config, DummyReporter, engine, None).handle();
+        assert!(fair_handle.uses_keyspace_fair_queue());
+        assert!(!fair_handle.uses_fair_global_cpu_gate());
     }
 
     #[test]
