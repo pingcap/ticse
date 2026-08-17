@@ -905,6 +905,11 @@ Snapshot feedback to PD.
   drains all pending samples at most once; heartbeat or RPC failure does not
   retry them because `SnapshotStat` has no deduplication identifier. Separate
   counters distinguish drain, RPC attempt, PD acknowledgement, and loss.
+- `rfstore_snapshot_stat_duration_seconds` records completed-sample
+  `execution`, `waiting`, and `total` phases with fixed labels. It observes
+  precise durations before protobuf whole-second truncation and PD's minimum
+  execution-duration adjustment; `execution` is generation plus send, and
+  `waiting` is total minus execution.
 
 Why snapshots are separated.
 - Raft snapshot application must be durable before kvengine ingest.
