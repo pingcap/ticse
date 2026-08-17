@@ -1343,7 +1343,6 @@ dependencies = [
  "concurrency_manager",
  "crc64fast",
  "encryption",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "external_storage",
@@ -1356,6 +1355,7 @@ dependencies = [
  "keys",
  "kvproto",
  "lazy_static",
+ "legacy_sst",
  "log_wrappers",
  "online_config",
  "pd_client",
@@ -1508,27 +1508,6 @@ dependencies = [
  "rustc-hash",
  "shlex 1.3.0",
  "which",
-]
-
-[[package]]
-name = "bindgen"
-version = "0.65.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfdf7b466f9a4903edc73f95d6d2bcd5baf8ae620638762244d3f60143643cc5"
-dependencies = [
- "bitflags 1.3.2",
- "cexpr",
- "clang-sys",
- "lazy_static",
- "lazycell",
- "peeking_take_while",
- "prettyplease 0.2.12",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash",
- "shlex 1.3.0",
- "syn 2.0.104",
 ]
 
 [[package]]
@@ -1690,17 +1669,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bzip2-sys"
-version = "0.1.11+1.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "736a955f3fa7875102d57c82b8cac37ec45224a07fd32d58f9f7a186b6cd4cdc"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
-]
-
-[[package]]
 name = "c2-chacha"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1758,7 +1726,6 @@ dependencies = [
  "api_version",
  "async-trait",
  "criterion 0.3.6",
- "engine_rocks",
  "engine_traits",
  "enum_dispatch",
  "error_code",
@@ -1830,7 +1797,6 @@ dependencies = [
  "concurrency_manager",
  "criterion 0.3.6",
  "crossbeam",
- "engine_rocks",
  "engine_traits",
  "fail 0.5.0",
  "futures 0.3.28",
@@ -2184,6 +2150,7 @@ dependencies = [
  "dashmap 5.5.3",
  "derive_more",
  "fxhash",
+ "gcp",
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
@@ -2229,7 +2196,6 @@ dependencies = [
  "encryption",
  "encryption_conf_change",
  "encryption_export",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -3453,45 +3419,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine_rocks"
-version = "0.0.1"
-dependencies = [
- "api_version",
- "case_macros",
- "collections",
- "derive_more",
- "encryption",
- "engine_traits",
- "fail 0.5.0",
- "file_system",
- "keys",
- "kvproto",
- "lazy_static",
- "log_wrappers",
- "num_cpus",
- "online_config",
- "prometheus",
- "prometheus-static-metric",
- "protobuf 2.8.0",
- "raft",
- "rand 0.8.5",
- "regex",
- "rocksdb",
- "serde",
- "serde_derive",
- "slog",
- "slog-global",
- "slog_derive",
- "tempfile",
- "tikv_alloc",
- "tikv_util",
- "toml",
- "tracker",
- "txn_types",
- "workspace-hack",
-]
-
-[[package]]
 name = "engine_traits"
 version = "0.0.1"
 dependencies = [
@@ -4264,6 +4191,7 @@ name = "gcp"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.13.0",
  "cloud",
  "futures-util",
  "http 0.2.9",
@@ -4280,6 +4208,7 @@ dependencies = [
  "slog-global",
  "tame-gcs",
  "tame-oauth",
+ "thiserror 1.0.69",
  "tikv_util",
  "tokio",
  "url",
@@ -4422,7 +4351,7 @@ version = "0.10.3+1.44.0-patched"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f23adc509a3c4dea990e0ab8d2add4a65389ee69c288b7851d75dd1df7a6d6c6"
 dependencies = [
- "bindgen 0.59.2",
+ "bindgen",
  "cc",
  "cmake",
  "libc",
@@ -5571,7 +5500,6 @@ dependencies = [
  "rand 0.8.5",
  "recovery",
  "regex",
- "rocksdb",
  "rstest",
  "rusoto_core",
  "rusoto_credential",
@@ -5643,6 +5571,21 @@ name = "lazycell"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
+
+[[package]]
+name = "legacy_sst"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "lz4",
+ "proptest",
+ "snap",
+ "thiserror 1.0.69",
+ "twox-hash",
+ "workspace-hack",
+ "xxhash-rust",
+ "zstd 0.13.3",
+]
 
 [[package]]
 name = "levenshtein_automata"
@@ -5774,25 +5717,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "librocksdb_sys"
-version = "0.1.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
-dependencies = [
- "bindgen 0.65.1",
- "bzip2-sys",
- "cc",
- "cmake",
- "libc",
- "libtitan_sys",
- "libz-sys",
- "lz4-sys",
- "openssl-sys",
- "snappy-sys",
- "tikv-jemalloc-sys",
- "zstd-sys",
-]
-
-[[package]]
 name = "libsqlite3-sys"
 version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5800,21 +5724,6 @@ checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
  "pkg-config",
  "vcpkg",
-]
-
-[[package]]
-name = "libtitan_sys"
-version = "0.0.1"
-source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
-dependencies = [
- "bzip2-sys",
- "cc",
- "cmake",
- "libc",
- "libz-sys",
- "lz4-sys",
- "snappy-sys",
- "zstd-sys",
 ]
 
 [[package]]
@@ -7937,7 +7846,6 @@ dependencies = [
  "derivative",
  "encryption",
  "encryption_export",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -7979,7 +7887,6 @@ dependencies = [
  "smallvec",
  "sst_importer",
  "tempfile",
- "test_sst_importer",
  "thiserror 1.0.69",
  "tidb_query_datatype",
  "tikv_alloc",
@@ -8350,7 +8257,6 @@ version = "0.0.1"
 dependencies = [
  "collections",
  "concurrency_manager",
- "engine_rocks",
  "engine_traits",
  "fail 0.5.0",
  "futures 0.3.28",
@@ -8531,7 +8437,6 @@ dependencies = [
  "derivative",
  "dyn-clone",
  "encryption",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -8546,6 +8451,7 @@ dependencies = [
  "kvenginepb",
  "kvproto",
  "lazy_static",
+ "legacy_sst",
  "log_wrappers",
  "maybe-async",
  "memory_trace_macros",
@@ -8639,15 +8545,6 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
-]
-
-[[package]]
-name = "rocksdb"
-version = "0.3.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
-dependencies = [
- "libc",
- "librocksdb_sys",
 ]
 
 [[package]]
@@ -9621,14 +9518,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "snappy-sys"
-version = "0.1.0"
-source = "git+https://github.com/tikv/rust-snappy.git?branch=static-link#8c12738bad811397600455d6982aff754ea2ac44"
-dependencies = [
- "cmake",
- "libc",
- "pkg-config",
-]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "snmalloc-rs"
@@ -9885,7 +9778,6 @@ dependencies = [
  "crc32fast",
  "dashmap 5.5.3",
  "encryption",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "external_storage_export",
@@ -9897,6 +9789,7 @@ dependencies = [
  "keys",
  "kvproto",
  "lazy_static",
+ "legacy_sst",
  "log_wrappers",
  "openssl",
  "prometheus",
@@ -9906,7 +9799,6 @@ dependencies = [
  "slog",
  "slog-global",
  "tempfile",
- "test_sst_importer",
  "test_util",
  "thiserror 1.0.69",
  "tikv_alloc",
@@ -10554,7 +10446,6 @@ dependencies = [
  "api_version",
  "collections",
  "concurrency_manager",
- "engine_rocks",
  "futures 0.3.28",
  "kvproto",
  "protobuf 2.8.0",
@@ -10625,7 +10516,6 @@ dependencies = [
  "concurrency_manager",
  "crossbeam",
  "encryption_export",
- "engine_rocks",
  "engine_traits",
  "fail 0.5.0",
  "file_system",
@@ -10744,10 +10634,9 @@ name = "test_sst_importer"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
- "engine_rocks",
- "engine_traits",
  "keys",
  "kvproto",
+ "legacy_sst",
  "uuid 0.8.2",
  "workspace-hack",
 ]
@@ -10822,7 +10711,6 @@ dependencies = [
  "dashmap 5.5.3",
  "encryption",
  "encryption_conf_change",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "etcd-client",
@@ -11173,7 +11061,6 @@ dependencies = [
  "crossbeam",
  "dashmap 5.5.3",
  "encryption_export",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -11419,7 +11306,6 @@ dependencies = [
  "backtrace",
  "collections",
  "concurrency_manager",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -12152,9 +12038,14 @@ dependencies = [
 
 [[package]]
 name = "twox-hash"
-version = "1.5.0"
+version = "1.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bfd5b7557925ce778ff9b9ef90e3ade34c524b5ff10e239c69a42d546d2af56"
+checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
+dependencies = [
+ "cfg-if 1.0.0",
+ "rand 0.8.5",
+ "static_assertions",
+]
 
 [[package]]
 name = "txn_types"
@@ -12914,6 +12805,7 @@ dependencies = [
  "sqlx-mysql",
  "stable_deref_trait",
  "standback",
+ "static_assertions",
  "strum 0.27.2",
  "syn 1.0.107",
  "syn 2.0.104",
@@ -12927,9 +12819,12 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-core",
+ "twox-hash",
  "typenum",
  "url",
  "uuid 1.2.2",
+ "zstd 0.13.3",
+ "zstd-safe 7.2.1",
  "zstd-sys",
 ]
 
@@ -12990,6 +12885,12 @@ dependencies = [
  "rand 0.8.5",
  "serde",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aee1b19627c7c60102ab80d3a9cbe18de90bfe03bfa6c3715447681f0e8c8af6"
 
 [[package]]
 name = "yada"
