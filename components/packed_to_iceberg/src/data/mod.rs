@@ -8,6 +8,7 @@ use std::{
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use tidb_query_common::execute_stats::ExecuteStats;
+use tidb_query_executors::interface::BatchExecutor;
 
 mod scan;
 mod to_arrow;
@@ -150,9 +151,9 @@ impl<W: Writer> DataFilePipeline<W> {
     }
 }
 
-async fn export_shard<W: ShardWriter>(
+async fn export_shard<W: ShardWriter, E: BatchExecutor>(
     shard_id: u64,
-    mut scanner: scan::ShardBatchScanner,
+    mut scanner: scan::ShardBatchScanner<E>,
     mut writer: W,
 ) -> Result<CompletedShard<W::Output>> {
     let mut executor_stats = ExecuteStats::new(1);

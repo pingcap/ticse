@@ -187,26 +187,11 @@ pub(crate) struct ShardScanTask {
     pub(crate) range: Range,
 }
 
-pub(super) struct ShardBatchScanner {
-    to_arrow: Box<dyn NextArrowBatch>,
+pub(super) struct ShardBatchScanner<E> {
+    to_arrow: ToArrow<E>,
 }
 
-#[async_trait::async_trait]
-trait NextArrowBatch: Send {
-    async fn next_record_batch(&mut self) -> Result<Option<super::to_arrow::ToArrowBatch>>;
-}
-
-#[async_trait::async_trait]
-impl<E> NextArrowBatch for ToArrow<E>
-where
-    E: BatchExecutor + Send,
-{
-    async fn next_record_batch(&mut self) -> Result<Option<super::to_arrow::ToArrowBatch>> {
-        ToArrow::next_record_batch(self).await
-    }
-}
-
-impl ShardBatchScanner {
+impl<E: BatchExecutor> ShardBatchScanner<E> {
     pub(super) async fn next_record_batch(
         &mut self,
     ) -> Result<Option<super::to_arrow::ToArrowBatch>> {
@@ -232,7 +217,10 @@ impl ShardScanner {
     }
 
     /// Open one shard as a pull-based sequence of bounded Arrow batches.
-    pub(super) async fn open_shard(&self, task: ShardScanTask) -> Result<ShardBatchScanner> {
+    pub(super) async fn open_shard(
+        &self,
+        task: ShardScanTask,
+    ) -> Result<ShardBatchScanner<impl BatchExecutor>> {
         let ShardScanTask { meta, range } = task;
         let snapshot_range = self.io.open_shard_snapshot_range(meta, &range).await?;
         let PackedSnapshotRange { snap, range } = snapshot_range;
@@ -241,8 +229,6 @@ impl ShardScanner {
         let executor =
             build_packed_export_executor::<ApiV2, _>(&self.schemas, storage, &range, &snap)?;
         let to_arrow = ToArrow::new(executor, self.schemas.clone(), DATA_FILE_DECODE_BATCH_ROWS)?;
-        Ok(ShardBatchScanner {
-            to_arrow: Box::new(to_arrow),
-        })
+        Ok(ShardBatchScanner { to_arrow })
     }
 }
