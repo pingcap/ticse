@@ -853,6 +853,7 @@ impl MultiLevelInnerQueue {
         }
     }
 
+    #[inline]
     fn task_slice_schedule_interval(
         &self,
         enqueue_time: Option<StdInstant>,
