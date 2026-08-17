@@ -40,8 +40,8 @@ use uuid::Uuid;
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
-    ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
-    util::KeysInfoFormatter,
+    ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, SnapshotApplyTiming,
+    TrimOverBoundParameter, util::KeysInfoFormatter,
 };
 
 #[derive(Debug)]
@@ -59,10 +59,20 @@ pub enum PeerMsg {
     /// group.
     SignificantMsg(SignificantMsg),
     GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
-    ApplySnapshotResult(kvenginepb::ChangeSet),
+    ApplySnapshotResult(
+        kvenginepb::ChangeSet,
+        Option<(
+            Duration, // accumulated target wait
+            Instant,  // result_enqueued_at
+        )>,
+    ),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
         u64, // peer_id
+        Option<(
+            Duration, // accumulated admission and queue wait
+            Instant,  // finished_at
+        )>,
     ),
     PrepareCommitMergeResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -139,7 +149,7 @@ impl PeerMsg {
             PeerMsg::CasualMessage(_) => "CasualMessage",
             PeerMsg::SignificantMsg(_) => "SignificantMsg",
             PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
-            PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
+            PeerMsg::ApplySnapshotResult(..) => "ApplySnapshotResult",
             PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
             PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
@@ -164,7 +174,7 @@ impl PeerMsg {
             PeerMsg::CasualMessage(_) => 6,
             PeerMsg::SignificantMsg(_) => 7,
             PeerMsg::GenerateEngineChangeSet(..) => 8,
-            PeerMsg::ApplySnapshotResult(_) => 9,
+            PeerMsg::ApplySnapshotResult(..) => 9,
             PeerMsg::PrepareChangeSetResult(..) => 10,
             PeerMsg::PrepareCommitMergeResult(..) => 11,
             PeerMsg::PrepareTxnFileResult { .. } => 12,
@@ -198,13 +208,16 @@ pub(crate) enum ApplyMsg {
     },
     Registration(MsgRegistration),
     PendingSplit(PendingSplit),
-    ApplyChangeSet(kvengine::ChangeSet),
+    ApplyChangeSet(kvengine::ChangeSet, Option<SnapshotApplyTiming>),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
         encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
+        /// Set only for snapshots. The timestamp begins after raft persistence,
+        /// immediately before this task enters the apply queue.
+        snapshot_enqueued_at: Option<Instant>,
     },
     PrepareMerge,
     PrepareCommitMerge {

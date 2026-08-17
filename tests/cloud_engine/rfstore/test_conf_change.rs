@@ -751,6 +751,87 @@ fn test_learner_with_slow_snapshot() {
 }
 
 #[test]
+fn test_snapshot_stat_is_reported_in_store_heartbeat() {
+    struct DelaySnapshotAck {
+        delayed: Arc<AtomicUsize>,
+    }
+
+    impl Filter for DelaySnapshotAck {
+        fn before(&self, msgs: &mut Vec<RaftMessage>) -> rfstore::Result<()> {
+            if msgs.iter().any(|msg| {
+                let message = msg.get_message();
+                message.get_msg_type() == MessageType::MsgAppendResponse
+                    && message.get_context().starts_with(b"CSES")
+            }) {
+                thread::sleep(Duration::from_millis(1100));
+                self.delayed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    let mut cluster = new_node_cluster(0, 2);
+    configure_for_snapshot(&mut cluster);
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+    let region_id = cluster.run_conf_change();
+    for i in 0..10 {
+        cluster.must_put(format!("k{i}").as_bytes(), b"value");
+    }
+
+    let delayed = Arc::new(AtomicUsize::new(0));
+    cluster.add_send_filter_on_node(
+        2,
+        Box::new(DelaySnapshotAck {
+            delayed: Arc::clone(&delayed),
+        }),
+    );
+    pd_client.must_add_peer(region_id, new_learner_peer(2, 2));
+    must_get_equal(&cluster.get_engine(2), region_id, b"k0", b"value");
+
+    for _ in 0..500 {
+        if delayed.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep_ms(10);
+    }
+    assert!(delayed.load(Ordering::SeqCst) > 0);
+
+    cluster.must_send_store_heartbeat(1);
+    let mut reported = false;
+    for _ in 0..500 {
+        if pd_client.get_store_stats(1).is_some_and(|stats| {
+            stats
+                .get_snapshot_stats()
+                .iter()
+                .any(|stat| stat.get_region_id() == region_id)
+        }) {
+            reported = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+    assert!(
+        reported,
+        "source store heartbeat did not report snapshot stats"
+    );
+
+    // Completed samples are drained exactly once; the next heartbeat must not
+    // replay the feedback to PD.
+    cluster.must_send_store_heartbeat(1);
+    for _ in 0..500 {
+        if pd_client
+            .get_store_stats(1)
+            .is_some_and(|stats| stats.get_snapshot_stats().is_empty())
+        {
+            return;
+        }
+        sleep_ms(10);
+    }
+    panic!("source store heartbeat replayed drained snapshot stats");
+}
+
+#[test]
 fn test_node_stale_peer() {
     let mut cluster = new_node_cluster(0, 4);
     // To avoid stale peers know they are stale from PD.

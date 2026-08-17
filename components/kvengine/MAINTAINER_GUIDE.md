@@ -1366,6 +1366,11 @@ Why:
   idle permits immediately and records a small shrink debt for active permits,
   which are retired as they finish. New loads cannot bypass queued waiters.
 - Per-request concurrency also limits file load parallelism.
+- Snapshot preparation can provide a request-local admission-wait tracker.
+  It records only intervals where at least one file is blocked by transition
+  rate, global DFS semaphore, or DFS-memory admission and no admitted file is
+  doing active work. It must not sum per-file durations because files load
+  concurrently. Active DFS reads and file preparation are excluded.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in
   body streaming loops).
   - The limiter is per-DFS-client-instance (shared by all callers using the same

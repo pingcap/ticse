@@ -864,7 +864,7 @@ impl RaftWorker {
                     "peer is missing",
                 ));
             }
-            PeerMsg::ApplySnapshotResult(_) => {}
+            PeerMsg::ApplySnapshotResult(..) => {}
             PeerMsg::PrepareChangeSetResult(..) => {}
             PeerMsg::Persisted(_) => {}
             PeerMsg::PrepareCommitMergeResult(..) => {}
