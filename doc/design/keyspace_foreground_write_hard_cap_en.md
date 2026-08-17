@@ -61,7 +61,7 @@ write request
        per-keyspace byte bucket
        per-keyspace key bucket
        per-keyspace pending queue
-       weighted dominant-cost DRR dispatch
+       normalized dominant-cost virtual-time dispatch
   -> create WriteAdmissionPermit
   -> get_task_slot / new_task_context
   -> latch acquire
@@ -106,7 +106,7 @@ This matches the existing `need_flow_control()` semantics and avoids accidentall
 
 1. **Existing hard protection**: keep the current global/per-keyspace pending write bytes, scheduler too-busy checks, and recovery rejection.
 2. **Hard-cap buckets**: each active keyspace owns one byte bucket and one key bucket.
-3. **Active-keyspace scheduler**: queue by keyspace and dispatch across active keyspaces with weighted dominant-cost DRR, so one throttled keyspace cannot block other ready keyspaces and one large-request keyspace does not receive the same resource share as one small-request keyspace merely because both get one dispatch opportunity.
+3. **Active-keyspace scheduler**: queue by keyspace and dispatch the ready keyspace with the smallest normalized dominant-cost virtual time, so one throttled keyspace cannot block other ready keyspaces and large requests pay proportionally more fairness cost than small requests.
 4. **Permit lifecycle**: reserve estimated bytes/keys, then reconcile actual bytes/keys on completion. Estimation error becomes token return or bucket debt.
 
 ### Modes
@@ -142,7 +142,7 @@ allow = try_reserve_hard_cap(estimated_write_bytes, estimated_write_keys)
 
 `try_reserve_hard_cap` must perform the two-bucket check + reserve under the controller lifecycle lock / same admission critical section. The implementation may first check that both buckets have enough tokens and then deduct both, or it may roll back the first reservation if the second bucket reservation fails. Either way, it must not leave a partial state where only the byte bucket or only the key bucket was charged.
 
-Large requests are the only exception to the normal "enough tokens" rule. A request whose estimated byte or key cost is larger than the corresponding per-second refill budget is still a valid request if the existing storage system accepts it. The hard-cap controller does not define a separate single-request size limit. Instead, when the request is the head request for its keyspace, the bucket has no outstanding debt, and the bucket is fully refilled, the controller may reserve the request by letting the bucket balance go negative. The negative balance is bucket debt; later refill repays debt before adding available tokens. While debt exists, subsequent requests from that keyspace cannot keep extending the debt without first waiting for refill.
+Oversized requests are the only exception to the normal "enough tokens" rule. A request whose estimated byte or key cost is larger than the corresponding bucket capacity is still a valid request if the existing storage system accepts it. The hard-cap controller does not define a separate single-request size limit. Instead, when the request is the head request for its keyspace, the bucket has no outstanding debt, and the bucket is fully refilled, the controller may reserve the request by letting the bucket balance go negative. The negative balance is bucket debt; later refill repays debt before adding available tokens. While debt exists, subsequent requests from that keyspace cannot keep extending the debt without first waiting for refill.
 
 In enforce mode, both dimensions are required. `hard-cap.enabled = true` means the byte line and key line are both active hard limits. If a future deployment profile needs only one dimension, it should use an explicit per-dimension switch instead of treating threshold `0` as unlimited.
 
@@ -170,15 +170,20 @@ key-burst-seconds = 1.0
 
 `max-keys-per-sec = 0` is allowed only while `hard-cap.enabled = false`, so the default config can stay dormant. Before enabling hard cap, product or operators must set a positive key cap.
 
+Buckets refill continuously from elapsed time and compute an exact next-ready wake time. `refill-interval` is retained for configuration compatibility and validation, but no longer controls write scheduling; it is not a virtual-time round or quantum and does not change normalized fairness cost.
+
 ### Large Requests
 
 The hard cap is a rate limit, not a request-size limit. v1 does not add a hard-cap-specific max request size config. Request legality remains owned by existing storage mechanisms, for example raft entry size validation for normal proposals and txn-file/chunk handling for large transactions.
 
-When a system-legal request is larger than the current hard-cap refill budget, the controller admits it as a large request only through the queue-head overdraw rule:
+When a system-legal request is larger than the current bucket capacity, the controller admits it only through the queue-head overdraw rule. Monitoring may additionally classify a request as large when it exceeds one second of configured quota:
 
 ```text
 large_byte_request = estimated_write_bytes > max-bytes-per-sec
 large_key_request  = estimated_write_keys  > max-keys-per-sec
+
+byte_overdraw_request = estimated_write_bytes > byte_capacity
+key_overdraw_request  = estimated_write_keys  > key_capacity
 
 if request is keyspace queue head
    AND relevant bucket has no debt
@@ -231,14 +236,19 @@ max-queued-bytes-per-keyspace
 max-queued-keys-per-keyspace
 ```
 
-Each queued item must own all lifecycle state needed to complete or cancel the request:
+Queued state is split by ownership. The scheduler registry owns the non-cloneable execution payload, while the controller queue owns only admission metadata:
 
 ```text
-QueuedWriteAdmission {
-  cid,
+scheduler.queued_write_admission[cid] = QueuedWrite {
   command,
   callback,
   prepared_latches,
+  tracker,
+  trace_context,
+}
+
+controller.QueuedWriteAdmission {
+  cid,
   deadline,
   keyspace_id,
   estimated_write_bytes,
@@ -246,6 +256,8 @@ QueuedWriteAdmission {
   enqueue_time,
 }
 ```
+
+The scheduler must publish `QueuedWrite` before calling controller `submit`. An immediate Admit or Reject removes that entry and returns its ownership to the submitting path; Queued leaves it registered for a later action. This ordering closes the interval in which concurrent permit completion, timer drain, or config update could pop the controller item before its command/callback owner existed. The scheduler-map lock is released before `submit`, so it never nests with the controller lifecycle lock. Every controller action can therefore remove exactly one registered owner before scheduling or rejecting it.
 
 Enqueue increments global and per-keyspace queued request, byte, and key counters. Dispatch, timeout, shutdown, and cancel must each remove those counters exactly once and execute the callback exactly once. The callback must never be left ownerless, and shutdown must fail queued requests instead of dropping them silently.
 
@@ -298,18 +310,17 @@ This separation is required to avoid re-entrant deadlocks and callback ownership
 
 The controller must not place all queued requests into one global FIFO. A global FIFO creates cross-keyspace head-of-line blocking: if the head request belongs to a keyspace without tokens, ready requests from other keyspaces are blocked behind it.
 
-v1 uses active-keyspace admission state plus one pending queue per keyspace. The top-level scheduler is **Weighted Dominant-Cost Deficit Round Robin**:
+v1 uses active-keyspace admission state plus one pending queue per keyspace. The top-level scheduler uses **normalized dominant-cost virtual time**:
 
 ```text
 active_keyspaces: map<keyspace_id, ActiveKeyspaceAdmissionState>
-ready_keyspaces: weighted dominant-cost DRR active-keyspace list
+virtual_time_floor: monotonic join frontier for new/reactivated keyspaces
 
 ActiveKeyspaceAdmissionState {
   pending_queue,
   hard_byte_bucket,
   hard_key_bucket,
-  drr_deficit,      # signed; can become negative after large-request overdraw
-  drr_max_deficit,
+  virtual_time,     # unsigned wide integer; never truncates oversized debt
   pending_bytes,
   pending_keys,
   pending_count,
@@ -323,45 +334,33 @@ Dispatch rules:
 
 - each keyspace owns its byte bucket and key bucket; one keyspace cannot consume another keyspace's hard-cap tokens;
 - within one keyspace, v1 `pending_queue` is FIFO. The hard-cap controller does not reorder requests inside a keyspace by command priority, deadline, or estimated cost. Command priority is preserved for the existing scheduler after admission; it is not used to reorder the per-keyspace hard-cap queue. Later requests from the same keyspace must not bypass the head request;
-- the top-level dispatch loop scans active keyspaces in DRR order. `drr_deficit`, `drr_quantum`, and `dominant_cost` are all measured in the same fixed-point normalized round-quota unit. Each round adds `drr_quantum` to the keyspace deficit, capped by `drr_max_deficit`. A normal keyspace head request can be dispatched only when the request has reached `wait_until`, both byte/key buckets can reserve tokens, and the keyspace deficit is at least the request's dominant cost. A large request whose dominant cost is greater than the positive accumulated deficit may dispatch only when it is the keyspace head, the token buckets are overdraw-ready, and `drr_deficit == drr_max_deficit`; dispatch then subtracts the full dominant cost and may make `drr_deficit` negative. Later DRR rounds repay that negative dispatch debt before the keyspace can dispatch again;
-- if a keyspace head request has not reached `wait_until`, the loop skips that keyspace and records its next wake time instead of blocking other keyspaces. A skipped keyspace must not accumulate unbounded deficit; cap it at `drr_max_deficit`;
-- v1 uses normalized DRR. `DRR_SCALE` represents one round quota. `drr_quantum` defaults to `DRR_SCALE`, meaning each round gives one normalized round quota of dispatch credit. `drr-round-interval` is an internal scheduling interval and should default to `refill-interval` unless implementation evidence shows a smaller dispatch tick is necessary:
+- the top-level dispatch loop scans non-empty keyspaces and chooses the one with the smallest `virtual_time`. The implementation reuses the common minimum-virtual-time selection rule from `tikv_util::fairness`, while the write controller retains ownership of queues, buckets, counters, and its single lifecycle lock;
+- after selecting a keyspace, the controller checks only that keyspace's head request. If its byte or key bucket is blocked, the loop records `min(bucket_ready_at, admission_deadline)`, skips that keyspace for the current scan, and continues looking for another ready keyspace. It returns the earliest recorded wake time only when all non-empty keyspaces are blocked (or after a bounded action batch);
+- token reservation, FIFO pop, virtual-time charge, pending/inflight accounting, and permit creation are one atomic transition under the write-admission lifecycle lock. Returned `Admit` and `Reject` actions, callbacks, and scheduler re-entry execute outside that lock;
+- `VT_SCALE` is one second of normalized service. Costs use configured per-second byte/key quotas directly, independent of the token bucket's continuous refill timing:
 
 ```text
-DRR_SCALE = 1_000_000
+VT_SCALE = 1_000_000
 
-byte_round_quota = max-bytes-per-sec * drr-round-interval
-key_round_quota  = max-keys-per-sec  * drr-round-interval
-
-byte_cost = ceil(estimated_write_bytes * DRR_SCALE / max(byte_round_quota, 1))
-key_cost  = ceil(estimated_write_keys  * DRR_SCALE / max(key_round_quota, 1))
+byte_cost = ceil(estimated_write_bytes * VT_SCALE / max(max-bytes-per-sec, 1))
+key_cost  = ceil(estimated_write_keys  * VT_SCALE / max(max-keys-per-sec, 1))
 
 dominant_cost = max(
   byte_cost,
   key_cost,
 )
 
-drr_quantum = DRR_SCALE
-drr_deficit = min(drr_deficit + drr_quantum, drr_max_deficit)
+virtual_time = saturating_add(virtual_time, dominant_cost)
 ```
 
-- `drr_max_deficit` is the maximum positive dispatch credit a keyspace may accumulate. It is not a single-request size limit. A safe lower bound is one burst worth of normalized cost, so burst-sized requests can dispatch without entering DRR debt:
-
-```text
-burst_cost = max(
-  ceil(byte_capacity * DRR_SCALE / max(byte_round_quota, 1)),
-  ceil(key_capacity  * DRR_SCALE / max(key_round_quota, 1)),
-)
-
-drr_max_deficit >= max(DRR_SCALE, burst_cost)
-```
-
-- implementation should use fixed-point or integer arithmetic with saturating bounds rather than floating-point state on the hot path;
-- when all keyspaces use the same caps, this gives equal dominant-resource fairness. If future per-keyspace cap overrides exist, do not also multiply `drr_quantum` by a weight; the keyspace's refill rates already act as weights through the cost denominator. A keyspace with a higher byte/key cap pays a lower normalized cost for the same request shape, so the same `drr_quantum` naturally buys more dispatch capacity;
+- implementation uses ceiling division, fixed-point `u128` virtual time, and saturating arithmetic rather than floating-point state on the hot path. There is no per-request size limit and no read-path-style one-second maximum virtual-time lag: an oversized write adds its entire dominant cost, and later work from that keyspace carries the complete fairness debt;
+- all enforce-mode admissions, including requests that pass the empty-queue fast path, charge virtual time while reserving tokens. The fast path remains work-conserving: it does not wait behind unrelated keyspaces when the keyspace has no backlog and its own buckets are ready. Once work queues under contention, prior fast-path charges determine its fair position;
+- a new or reactivated keyspace starts at the monotonic system virtual-time floor, defined by the smallest active virtual time without allowing the floor to move backward. It therefore receives neither historical punishment nor unbounded catch-up credit after an idle period;
+- when all keyspaces use the same caps, this gives equal dominant-resource fairness. If future per-keyspace cap overrides exist, the keyspace's refill rates already act as weights through the cost denominator; no second multiplier is applied;
 - each dispatch loop iteration should emit a bounded number of actions to keep the lifecycle lock hold time predictable;
 - if a keyspace already has pending backlog, new requests from the same keyspace must enter its per-keyspace queue and must not bypass through the fast path.
 
-The byte bucket and key bucket still enforce hard limits independently; DRR only orders dispatch across keyspaces and does not turn bytes/sec and keys/sec into one product-visible quota. Large requests cannot be admitted merely by accumulating positive DRR credit forever: positive credit is capped by `drr_max_deficit`, and a large request that exceeds that credit turns into negative DRR debt that must be repaid by future rounds.
+The byte bucket and key bucket still enforce hard limits independently; virtual time only orders dispatch across keyspaces and does not turn bytes/sec and keys/sec into one product-visible quota. Requests larger than bucket capacity may reserve from a full bucket and create token debt. A later request from that keyspace must wait for token debt, while the full virtual-time charge independently preserves cross-keyspace fairness.
 
 The scheduler does not use "least recent consumption first" as the v1 primary policy. That policy depends on a lookback window: a short window causes oscillation, while a long window penalizes tenants for past bursts for too long; an idle tenant that becomes active again may also receive too much priority because its recent consumption is near zero. It also needs sorting or a heap and has no natural stable ordering for the two-dimensional bytes/keys cost. Recent bytes/keys consumption is still useful as a metric, debug signal, or future scheduler tie-breaker, but it is not the v1 primary dispatch algorithm.
 
@@ -369,7 +368,7 @@ The fairness provided by v1 on one TiKV node is:
 
 - hard-cap token isolation: tenant A cannot steal tenant B's byte/key quota;
 - dispatch opportunity isolation: a throttled keyspace at the queue head cannot block ready keyspaces;
-- dominant-cost dispatch fairness: a keyspace with large byte-heavy or key-heavy requests consumes more DRR deficit per dispatch than a keyspace with small requests;
+- dominant-cost dispatch fairness: a keyspace with large byte-heavy or key-heavy requests advances farther in virtual time than a keyspace with small requests;
 - configured-weight fairness: if future per-keyspace cap overrides exist, the byte/key bucket refill rates become the weights.
 
 It does not promise cross-store or cluster-level fairness, and it does not promise low latency when the sum of all keyspace caps exceeds physical node capacity.
@@ -699,12 +698,14 @@ Unit tests:
 12. Queued request timeout / shutdown / cancel release queued counters and execute callback exactly once.
 13. Switching from enforce mode to observe/off drains queued requests, removes queued counters exactly once, creates no new permits for drained requests, and dispatches them outside the lifecycle lock.
 14. Controller entrypoints return explicit actions and never execute callbacks or re-enter the scheduler while holding the lifecycle lock.
-15. Weighted dominant-cost DRR charges byte-heavy requests by the byte dimension and key-heavy requests by the key dimension.
-16. DRR positive deficit is bounded by `drr_max_deficit`; token-blocked or not-ready keyspaces do not accumulate unlimited positive dispatch credit.
-17. A large request can drive `drr_deficit` negative, and later DRR rounds repay that dispatch debt before the keyspace dispatches again.
-18. Repeated large requests from the same keyspace cannot chain unlimited bucket or DRR debt; the next request waits until debt is repaid and the bucket/DRR credit is ready, or fails after `max-admission-wait`.
-19. Per-keyspace cap overrides change normalized dominant cost through the cost denominator; `drr_quantum` stays `DRR_SCALE`, so dispatch share changes without double weighting or bypassing byte/key hard caps.
+15. Normalized dominant cost charges byte-heavy requests by the byte dimension and key-heavy requests by the key dimension, using ceiling division.
+16. Among ready heads, cumulative virtual time selects the next keyspace; a blocked minimum-virtual-time keyspace is skipped without blocking a ready peer.
+17. When all non-empty keyspaces are token-blocked, dispatch returns their earliest bucket/deadline wake time.
+18. An oversized request records its full `u128` virtual-time debt without a one-second lag clamp, and later dispatches repay that ordering debt.
+19. New and reactivated keyspaces join the monotonic virtual-time floor and cannot gain unbounded catch-up priority after idling.
 20. Per-keyspace `pending_queue` is FIFO; later smaller, higher-priority, or earlier-deadline requests from the same keyspace do not bypass the head request inside the hard-cap controller.
+21. Every enforce-mode fast-path admission charges virtual time atomically with token reservation; hot rate updates and observe/enforce/off transitions preserve counters, debt, and permit reconciliation.
+22. Scheduler ownership is registered before controller queue visibility; a concurrent config drain between `submit` returning Queued and the caller handling that result still consumes the command/callback exactly once, while immediate Admit/Reject return tracker/trace/callback ownership and leave no registry entry.
 
 Integration tests:
 
@@ -717,7 +718,7 @@ Integration tests:
 7. Hot update changes byte/key thresholds without restarting TiKV.
 8. One keyspace flooding the hard-cap admission queue only rejects that keyspace, or new requests when the global queue is full; it does not block other ready keyspaces.
 9. High-priority/system/internal write commands bypass hard cap and emit only bypass metrics.
-10. With equal caps and mixed request costs, a keyspace issuing large byte-heavy requests consumes more DRR deficit per dispatch than a keyspace issuing small requests, so dispatch share is cost-aware instead of request-count round-robin.
+10. With equal caps and mixed request costs, a keyspace issuing large byte-heavy requests advances farther in virtual time than a keyspace issuing small requests, so dispatch share is cost-aware instead of request-count round-robin.
 11. With equal byte rates but different key counts, a key-heavy keyspace is charged by the key dimension and cannot dominate small-key tenants through request-count scheduling.
 12. A large txn-file write, for example 200MiB under a 50MiB/s cap, is admitted when the keyspace is idle, creates debt, appears in large-request monitoring, and throttles subsequent writes from the same keyspace until debt is repaid.
 
@@ -726,7 +727,7 @@ Performance checks:
 - hard cap disabled: no measurable scheduler write fast-path regression;
 - hard cap observe mode: only low-cost estimation and shadow accounting are added;
 - hard cap enforce mode but idle: O(1) active-state lookup and cheap token checks;
-- hard cap enforce mode with many active keyspaces: bounded DRR scan/action batch keeps lifecycle lock hold time predictable;
+- hard cap enforce mode with many active keyspaces: the shared fairness rule scans the active-keyspace `HashMap`, while a bounded action batch keeps lifecycle lock hold time predictable;
 - Essential density: active-keyspace admission state handles thousands of configured keyspaces, with resident state bounded by active keyspaces.
 
 ## Future Extensions

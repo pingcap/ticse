@@ -36,6 +36,19 @@ fn now_coarse_seconds() -> u64 {
     Instant::now_coarse().second().max(0) as u64
 }
 
+/// Selects the candidate with the smallest caller-provided virtual time.
+///
+/// This is the common selection rule used by fair schedulers whose state and
+/// synchronization requirements differ. The helper owns no state or locks;
+/// callers keep candidate eligibility, virtual-time charging, and lifecycle
+/// transitions in their own critical section.
+pub fn select_min_virtual_time<T, V: Ord>(
+    candidates: impl IntoIterator<Item = T>,
+    virtual_time: impl FnMut(&T) -> V,
+) -> Option<T> {
+    candidates.into_iter().min_by_key(virtual_time)
+}
+
 /// A concurrent fair queue that partitions tasks by group key.
 ///
 /// Each group owns an inner queue created by `create_group_queue`. [`push`]
@@ -603,10 +616,9 @@ where
         entries: &HashMap<K, FairRegistryEntry<K, V>>,
         cond: impl Fn(K, &V) -> bool,
     ) -> Option<&FairRegistryEntry<K, V>> {
-        entries
-            .values()
-            .filter(|s| cond(s.key, &s.val))
-            .min_by_key(|e| e.virtual_time())
+        select_min_virtual_time(entries.values().filter(|s| cond(s.key, &s.val)), |entry| {
+            entry.virtual_time()
+        })
     }
 
     #[inline]
@@ -943,6 +955,18 @@ mod tests {
         registry.ensure_entry_with_op(2, || (), |_| ());
 
         assert_eq!(entry_vt(&registry, 2), 900);
+    }
+
+    #[test]
+    fn test_select_min_virtual_time_supports_caller_owned_wide_vt() {
+        let candidates = [(1_u32, 20_u128), (2, u64::MAX as u128 + 1), (3, 10)];
+
+        let selected = select_min_virtual_time(
+            candidates.iter().filter(|(key, _)| *key != 1),
+            |candidate| candidate.1,
+        );
+
+        assert_eq!(selected, Some(&(3, 10)));
     }
 
     #[test]

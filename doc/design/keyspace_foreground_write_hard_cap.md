@@ -61,7 +61,7 @@ write request
        per-keyspace byte bucket
        per-keyspace key bucket
        per-keyspace pending queue
-       weighted dominant-cost DRR dispatch
+       normalized dominant-cost virtual-time dispatch
   -> create WriteAdmissionPermit
   -> get_task_slot / new_task_context
   -> latch acquire
@@ -106,7 +106,7 @@ v1 hard cap 只约束普通 foreground tenant writes。以下命令默认 bypass
 
 1. **Existing hard protection**：保留现有 global/per-keyspace pending write bytes、scheduler too-busy、recovery rejection 等极端保护。
 2. **Hard-cap buckets**：每个活跃 keyspace 拥有 byte bucket 和 key bucket。
-3. **Active-keyspace scheduler**：按 keyspace 分组排队，并在 active keyspaces 之间使用 weighted dominant-cost DRR 调度，避免一个被 throttle 的 keyspace 阻塞其他 ready keyspace，也避免大请求 keyspace 仅因为“每轮一次 dispatch 机会”而获得与小请求 keyspace 相同的资源份额。
+3. **Active-keyspace scheduler**：按 keyspace 分组排队，并选择 normalized dominant-cost virtual time 最小且 ready 的 keyspace，避免一个被 throttle 的 keyspace 阻塞其他 ready keyspace，同时让大请求支付与成本成比例的公平性代价。
 4. **Permit lifecycle**：按 estimated bytes/keys reserve，请求结束后按 actual bytes/keys reconcile，把估算误差转成返还或 debt。
 
 ### 运行模式
@@ -142,7 +142,7 @@ allow = try_reserve_hard_cap(estimated_write_bytes, estimated_write_keys)
 
 `try_reserve_hard_cap` 必须在 controller lifecycle lock / 同一 admission 临界区内完成两个 bucket 的 check + reserve。实现可以先判断两个 bucket 是否都足够再一起扣减，也可以在第二个 bucket reserve 失败时回滚第一个 bucket 的 reservation；无论哪种方式，都不能留下只扣 byte 或只扣 key 的半扣状态。
 
-大请求是正常 “token 足够” 规则的唯一例外。如果某个请求的 estimated byte 或 key cost 大于对应的 per-second refill budget，只要现有 storage 系统认为它是合法请求，hard-cap controller 就不额外定义单请求大小上限。相反，当该请求是当前 keyspace 队首请求、bucket 没有历史 debt、且 bucket 已经 refill 到 full 时，controller 可以让 bucket balance 变成负数来 reserve 该请求。负数 balance 就是 bucket debt；后续 refill 必须先偿还 debt，再增加 available tokens。只要 debt 存在，同一 keyspace 的后续请求不能继续无条件扩大 debt，必须先等待 refill。
+超大请求是正常 “token 足够” 规则的唯一例外。如果某个请求的 estimated byte 或 key cost 大于对应的 bucket capacity，只要现有 storage 系统认为它是合法请求，hard-cap controller 就不额外定义单请求大小上限。相反，当该请求是当前 keyspace 队首请求、bucket 没有历史 debt、且 bucket 已经 refill 到 full 时，controller 可以让 bucket balance 变成负数来 reserve 该请求。负数 balance 就是 bucket debt；后续 refill 必须先偿还 debt，再增加 available tokens。只要 debt 存在，同一 keyspace 的后续请求不能继续无条件扩大 debt，必须先等待 refill。
 
 enforce mode 下两个维度都是必需的。`hard-cap.enabled = true` 表示 byte line 和 key line 都是启用的硬限制；如果未来产品形态希望只限制其中一个维度，应建模为显式 per-dimension switch，而不是把阈值 `0` 静默解释为 unlimited。
 
@@ -170,15 +170,20 @@ key-burst-seconds = 1.0
 
 `max-keys-per-sec = 0` 仅在 `hard-cap.enabled = false` 时允许存在，使默认配置可以保持 dormant。启用功能前，产品或 operator 必须设置正数 key cap。
 
+bucket 根据 elapsed time 连续 refill，并计算精确的 next-ready wake time。`refill-interval` 为配置兼容和校验而保留，但不再控制 write scheduling；它不是 virtual-time round 或 quantum，也不改变归一化公平成本。
+
 ### 大请求
 
 hard cap 是速率限制，不是请求大小限制。v1 不新增 hard-cap 专属的单请求最大大小配置。请求合法性仍由现有 storage 机制负责，例如普通 proposal 的 raft entry size validation，以及大事务的 txn-file/chunk 机制。
 
-当一个系统合法请求大于当前 hard-cap refill budget 时，controller 只通过 queue-head overdraw 规则 admit 该请求：
+当一个系统合法请求大于当前 bucket capacity 时，controller 只通过 queue-head overdraw 规则 admit；监控还可以把超过一秒配置 quota 的请求归类为大请求：
 
 ```text
 large_byte_request = estimated_write_bytes > max-bytes-per-sec
 large_key_request  = estimated_write_keys  > max-keys-per-sec
+
+byte_overdraw_request = estimated_write_bytes > byte_capacity
+key_overdraw_request  = estimated_write_keys  > key_capacity
 
 if request is keyspace queue head
    AND relevant bucket has no debt
@@ -231,14 +236,19 @@ max-queued-bytes-per-keyspace
 max-queued-keys-per-keyspace
 ```
 
-queued item 必须拥有完成或取消请求所需的全部生命周期状态：
+queued state 按 ownership 拆分：scheduler registry 拥有不可复制的执行 payload，controller queue 只拥有 admission metadata：
 
 ```text
-QueuedWriteAdmission {
-  cid,
+scheduler.queued_write_admission[cid] = QueuedWrite {
   command,
   callback,
   prepared_latches,
+  tracker,
+  trace_context,
+}
+
+controller.QueuedWriteAdmission {
+  cid,
   deadline,
   keyspace_id,
   estimated_write_bytes,
@@ -246,6 +256,8 @@ QueuedWriteAdmission {
   enqueue_time,
 }
 ```
+
+scheduler 必须在调用 controller `submit` 前发布 `QueuedWrite`。immediate Admit/Reject 会 remove 该 entry，并把 ownership 返回提交路径；Queued 则保留 registry ownership，等待后续 action。这个顺序关闭了并发 permit completion、timer drain 或 config update 在 command/callback owner 尚不存在时就 pop controller item 的窗口。调用 `submit` 前已释放 scheduler-map lock，因此它不会与 controller lifecycle lock 嵌套。每个 controller action 都能在 schedule 或 reject 前 exactly-once remove 已注册 owner。
 
 进入 queue 时增加 global/per-keyspace queued request、byte、key 计数；dispatch、timeout、shutdown、cancel 任一路径都必须 exactly-once 移除计数并执行 callback。不能把 callback 留在无 owner 状态，也不能在 shutdown 时丢弃 queued request 而不返回错误。
 
@@ -298,18 +310,17 @@ WakeAt(deadline)
 
 controller 不能把所有 queued request 放进一个全局 FIFO。全局 FIFO 会产生跨 keyspace 的队头阻塞：如果队首请求属于一个 token 不足的 keyspace，后面属于其他 ready keyspace 的请求也会被卡住。
 
-v1 使用 active-keyspace admission state 加 per-keyspace pending queue。top-level scheduler 使用 **Weighted Dominant-Cost Deficit Round Robin**：
+v1 使用 active-keyspace admission state 加 per-keyspace pending queue。top-level scheduler 使用 **normalized dominant-cost virtual time**：
 
 ```text
 active_keyspaces: map<keyspace_id, ActiveKeyspaceAdmissionState>
-ready_keyspaces: weighted dominant-cost DRR active-keyspace list
+virtual_time_floor: 新建/重新激活 keyspace 的单调 join frontier
 
 ActiveKeyspaceAdmissionState {
   pending_queue,
   hard_byte_bucket,
   hard_key_bucket,
-  drr_deficit,      # signed; large-request overdraw 后可以为负
-  drr_max_deficit,
+  virtual_time,     # 宽无符号整数；不截断超大请求 debt
   pending_bytes,
   pending_keys,
   pending_count,
@@ -323,45 +334,33 @@ ActiveKeyspaceAdmissionState {
 
 - 每个 keyspace 拥有自己的 byte bucket 和 key bucket。一个 keyspace 不能消耗另一个 keyspace 的 hard-cap token。
 - 同一个 keyspace 内，v1 `pending_queue` 使用 FIFO。hard-cap controller 不按 command priority、deadline 或 estimated cost 在 keyspace 内部重排请求。command priority 在 admission 后交给现有 scheduler 使用，不用于重排 per-keyspace hard-cap queue。后来的同 keyspace 请求不能绕过队首请求。
-- top-level dispatch 按 DRR 顺序扫描 active keyspaces。`drr_deficit`、`drr_quantum` 和 `dominant_cost` 都使用同一个 fixed-point normalized round-quota unit。每一轮给 keyspace deficit 增加 `drr_quantum`，并用 `drr_max_deficit` 限制正向上限。普通 keyspace 队首请求只有在已经到达 `wait_until`、byte/key bucket 都能 reserve token、且该 keyspace deficit 不小于该请求 dominant cost 时才能 dispatch。对于 dominant cost 大于已累积正向 deficit 的大请求，只有当它是 keyspace 队首、token buckets 已经 overdraw-ready、且 `drr_deficit == drr_max_deficit` 时才能 dispatch；dispatch 后扣除完整 dominant cost，`drr_deficit` 可以变成负数。后续 DRR rounds 必须先偿还这笔 dispatch debt，该 keyspace 才能继续 dispatch。
-- 某个 keyspace 队首请求还没到 `wait_until` 时，只跳过该 keyspace 并记录下一次 wake time，不能阻塞其他 ready keyspace。被跳过的 keyspace 不能无限累积 deficit；deficit 必须被 `drr_max_deficit` 限制。
-- v1 使用 normalized DRR。`DRR_SCALE` 表示一个 round quota。`drr_quantum` 默认等于 `DRR_SCALE`，表示每轮给一个 normalized round quota 的 dispatch credit。`drr-round-interval` 是内部调度 interval，默认应使用 `refill-interval`，除非实现证据证明需要更小的 dispatch tick：
+- top-level dispatch 扫描非空 keyspace，选择 `virtual_time` 最小者。实现复用 `tikv_util::fairness` 的通用最小 virtual-time 选择规则，但 queue、bucket、counter 和单一 lifecycle lock 仍由 write controller 拥有。
+- 选中 keyspace 后只检查该 keyspace 的队首请求。如果 byte 或 key bucket blocked，本轮扫描记录 `min(bucket_ready_at, admission_deadline)`，跳过该 keyspace，并继续寻找其他 ready keyspace。只有所有非空 keyspace 都 blocked（或达到 bounded action batch）时，才返回记录到的最早 wake time。
+- token reservation、FIFO pop、virtual-time charge、pending/inflight accounting 和 permit creation 在 write-admission lifecycle lock 内作为一个原子 transition 完成。返回的 `Admit`/`Reject` action、callback 和 scheduler re-entry 均在锁外执行。
+- `VT_SCALE` 表示一秒 normalized service。cost 直接使用配置的每秒 byte/key quota，与 token bucket 的连续 refill timing 解耦：
 
 ```text
-DRR_SCALE = 1_000_000
+VT_SCALE = 1_000_000
 
-byte_round_quota = max-bytes-per-sec * drr-round-interval
-key_round_quota  = max-keys-per-sec  * drr-round-interval
-
-byte_cost = ceil(estimated_write_bytes * DRR_SCALE / max(byte_round_quota, 1))
-key_cost  = ceil(estimated_write_keys  * DRR_SCALE / max(key_round_quota, 1))
+byte_cost = ceil(estimated_write_bytes * VT_SCALE / max(max-bytes-per-sec, 1))
+key_cost  = ceil(estimated_write_keys  * VT_SCALE / max(max-keys-per-sec, 1))
 
 dominant_cost = max(
   byte_cost,
   key_cost,
 )
 
-drr_quantum = DRR_SCALE
-drr_deficit = min(drr_deficit + drr_quantum, drr_max_deficit)
+virtual_time = saturating_add(virtual_time, dominant_cost)
 ```
 
-- `drr_max_deficit` 是 keyspace 可累积的最大正向 dispatch credit，不是单请求大小上限。一个安全下界是一整个 burst 的 normalized cost，使 burst-sized request 可以不进入 DRR debt 就完成 dispatch：
-
-```text
-burst_cost = max(
-  ceil(byte_capacity * DRR_SCALE / max(byte_round_quota, 1)),
-  ceil(key_capacity  * DRR_SCALE / max(key_round_quota, 1)),
-)
-
-drr_max_deficit >= max(DRR_SCALE, burst_cost)
-```
-
-- 热路径实现应使用 fixed-point 或 integer arithmetic，并使用 saturating bounds，避免在状态中保存 floating-point 值。
-- 所有 keyspace cap 相同时，该算法提供 equal dominant-resource fairness。未来如果存在 per-keyspace cap override，不要再额外把 `drr_quantum` 乘以某个 weight；该 keyspace 的 refill rate 已经通过 cost denominator 体现权重。cap 更高的 keyspace 对相同 request shape 支付更低的归一化 cost，因此同样的 `drr_quantum` 自然能购买更多 dispatch capacity。
+- 热路径使用 ceiling division、fixed-point `u128` virtual time 和 saturating arithmetic，不保存 floating-point 状态。没有单请求大小上限，也不照搬 read path 的一秒 maximum virtual-time lag：超大 write 增加完整 dominant cost，后续同 keyspace work 必须携带完整公平性 debt。
+- enforce mode 下所有 admission（包括 empty-queue fast path）都在 reserve token 时 charge virtual time。fast path 仍然 work-conserving：本 keyspace 无 backlog 且自己的 bucket ready 时，不等待无关 keyspace；一旦在 contention 下排队，之前 fast-path charge 会决定公平位置。
+- 新建或重新激活的 keyspace 从单调 system virtual-time floor 开始；该 floor 由 active keyspace 最小 virtual time 推进且不会后退。因此 idle keyspace 既不会承受无限历史惩罚，也不会积累无界追赶 credit。
+- 所有 keyspace cap 相同时，该算法提供 equal dominant-resource fairness。未来如果存在 per-keyspace cap override，refill rate 已通过 cost denominator 体现权重，不再叠加第二个 multiplier。
 - 每次 dispatch loop iteration 应产出有上限的 actions 数量，保持 lifecycle lock 持有时间可预测。
 - 如果某 keyspace 已有 pending backlog，同 keyspace 新请求必须进入该 per-keyspace queue，不能通过 fast path 绕过队列。
 
-byte bucket 和 key bucket 仍然分别执行硬限制；DRR 只用于跨 keyspace 调度顺序，不把 bytes/sec 和 keys/sec 合并成产品可见的单一 quota。大请求不能通过无限累积正向 DRR credit 被 admitted：正向 credit 被 `drr_max_deficit` 限制，超过该 credit 的大请求会转成负向 DRR debt，并由未来 rounds 偿还。
+byte bucket 和 key bucket 仍然分别执行硬限制；virtual time 只决定跨 keyspace 调度顺序，不把 bytes/sec 和 keys/sec 合并成产品可见的单一 quota。大于 bucket capacity 的请求可以从 full bucket reserve 并形成 token debt；同 keyspace 后续请求必须等待 token debt，而完整 virtual-time charge 独立保持跨 keyspace 公平性。
 
 不采用“最近窗口最少消耗者优先”作为 v1 主调度策略。该策略依赖回看窗口：窗口太短容易抖动，窗口太长会让 tenant 因过去 burst 被惩罚过久；idle tenant 重新 active 时也可能因为近期消耗接近 0 而获得过强优先级。它还需要排序或 heap，并且 bytes/keys 两个维度很难自然合并成一个稳定的“最近消耗最低”排序值。最近窗口 bytes/keys 消耗可以作为 metrics、debug 信号，或未来调度器的 tie-breaker，但不作为 v1 主调度算法。
 
@@ -369,7 +368,7 @@ byte bucket 和 key bucket 仍然分别执行硬限制；DRR 只用于跨 keyspa
 
 - hard-cap token 隔离：tenant A 不能偷 tenant B 的 byte/key quota；
 - 调度机会隔离：一个被 throttle 的 keyspace 不会因为位于全局队首而阻塞其他 ready keyspace；
-- dominant-cost dispatch fairness：大 bytes 或大 keys 请求每次 dispatch 消耗更多 DRR deficit，因此不会与小请求按 request count 获得相同资源份额；
+- dominant-cost dispatch fairness：大 bytes 或大 keys 请求会比小请求推进更多 virtual time，因此不会按 request count 获得相同资源份额；
 - 配置权重公平：如果未来存在 per-keyspace cap override，byte/key bucket 的 refill rate 就是该 keyspace 的权重。
 
 它不承诺跨 store 或集群级公平，也不承诺当所有 keyspace cap 之和超过节点物理写容量时还能保持低延迟。
@@ -699,12 +698,14 @@ hard cap 不替代 pending/inflight caps。token bucket 控制长期速率；pen
 12. queued request timeout / shutdown / cancel 都 exactly-once 释放 queued counters 并执行 callback。
 13. 从 enforce mode 切到 observe/off 时，drain queued requests，exactly-once 移除 queued counters，不为 drained requests 创建新 permit，并在 lifecycle lock 外 dispatch。
 14. controller entrypoints 返回显式 actions，且持有 lifecycle lock 时不执行 callback、不 re-enter scheduler。
-15. weighted dominant-cost DRR 对 bytes-heavy 请求按 byte 维度计费，对 keys-heavy 请求按 key 维度计费。
-16. DRR 正向 deficit 被 `drr_max_deficit` 限制；token-blocked 或 not-ready keyspace 不会无限累积正向 dispatch credit。
-17. 大请求可以把 `drr_deficit` 打成负数，后续 DRR rounds 必须先偿还这笔 dispatch debt，该 keyspace 才能继续 dispatch。
-18. 同一 keyspace 不能连续无限扩大 bucket 或 DRR debt；下一个请求必须等 debt 偿还且 bucket/DRR credit ready，或在 `max-admission-wait` 后失败。
-19. per-keyspace cap override 通过 cost denominator 改变归一化 dominant cost；`drr_quantum` 保持 `DRR_SCALE`，从而改变 dispatch share，但不产生双重加权，也不绕过 byte/key hard cap。
+15. normalized dominant cost 使用 ceiling division，对 bytes-heavy 请求按 byte 维度计费，对 keys-heavy 请求按 key 维度计费。
+16. 在 ready 队首中按累计 virtual time 选择；minimum-VT keyspace blocked 时会被跳过，不阻塞 ready peer。
+17. 所有非空 keyspace 都 token-blocked 时，dispatch 返回 bucket/deadline 的最早 wake time。
+18. 超大请求把完整 `u128` virtual-time debt 记账，不受一秒 lag clamp 截断，后续 dispatch 偿还该排序 debt。
+19. 新建和重新激活 keyspace 从单调 virtual-time floor 加入，idle 后不会获得无界追赶优先级。
 20. per-keyspace `pending_queue` 使用 FIFO；同 keyspace 内后来的更小、更高优先级或更早 deadline 请求，都不能在 hard-cap controller 内绕过队首请求。
+21. enforce-mode fast path 每次 admission 都与 token reservation 原子 charge virtual time；hot rate update 及 observe/enforce/off transition 保留 counter、debt 和 permit reconciliation 正确性。
+22. scheduler ownership 在 controller queue 可见前完成注册；即使 config drain 并发发生在 `submit` 返回 Queued 与 caller 处理结果之间，也会 exactly-once 消费 command/callback；immediate Admit/Reject 则返还 tracker/trace/callback ownership，且不残留 registry entry。
 
 集成测试：
 
@@ -717,7 +718,7 @@ hard cap 不替代 pending/inflight caps。token bucket 控制长期速率；pen
 7. hot update 修改 byte/key thresholds 不需要 TiKV 重启。
 8. 单 keyspace 灌满 hard-cap admission queue 时，只拒绝该 keyspace 或 global queue 满时的新请求，不阻塞其他 ready keyspace。
 9. high-priority/system/internal write 命令 bypass hard cap，且只记录 bypass metrics。
-10. equal caps 且请求成本混合时，发送大 bytes-heavy 请求的 keyspace 每次 dispatch 消耗更多 DRR deficit，小请求 keyspace 不会被 request-count round-robin 不公平压制。
+10. equal caps 且请求成本混合时，发送大 bytes-heavy 请求的 keyspace 每次 dispatch 推进更多 virtual time，小请求 keyspace 不会被 request-count round-robin 不公平压制。
 11. bytes rate 相近但 key count 差异很大时，keys-heavy keyspace 按 key 维度计费，不能通过 request-count scheduling 压制 small-key tenants。
 12. 大 txn-file 写入，例如 50MiB/s cap 下的 200MiB request，在 keyspace idle 时可以 admitted，产生 debt，出现在 large-request 监控中，并在 debt 偿还前 throttle 同 keyspace 后续写入。
 
@@ -726,7 +727,7 @@ hard cap 不替代 pending/inflight caps。token bucket 控制长期速率；pen
 - hard cap 关闭：scheduler write fast path 无可测回退；
 - hard cap observe mode：只增加低成本估算和 shadow accounting；
 - hard cap enforce mode 但 idle：O(1) active-state lookup 和低成本 token check；
-- hard cap enforce mode 且 active keyspace 较多时：bounded DRR scan/action batch 保持 lifecycle lock 持有时间可预测；
+- hard cap enforce mode 且 active keyspace 较多时：通用 fairness 规则扫描 active-keyspace `HashMap`，bounded action batch 保持 lifecycle lock 持有时间可预测；
 - Essential 密度：active-keyspace admission state 可以承受数千个 configured keyspaces，常驻状态受 active keyspaces 数量约束。
 
 ## 未来扩展计划
