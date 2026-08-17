@@ -146,19 +146,21 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 - merge + MVCC 统计覆盖条件式 fallback、full fallback、零输入 shard、删除标记、
   多版本和 handle range 场景。
 - 测试验证派生的 merge + MVCC 输入等于索引命中数与未索引读取数之和，且输出不大于
-  该派生输入；fallback 评估数和最终 FTS 输出均不大于 merge + MVCC 输出。
+  该派生输入；fallback 评估数和 FTS 候选输出均不大于 merge + MVCC 输出。
 - 测试覆盖索引命中已物化、但因上游提前结束未被 Merge 消费的场景，确保未消费行
   不进入 `index_hit_count`。
 - 测试验证 fallback 匹配数不大于评估数，并覆盖匹配后被 TopK 裁剪的场景。
-- 测试验证 `fallback_processing_time_sum_ns` 不包含 inner reader 耗时，并覆盖文档构造、
+- 测试验证 `fallback_eval_time_sum_ns` 不包含 inner reader 耗时，并覆盖文档构造、
   evaluator、匹配过滤、本地 TopK、零次评估和返回错误场景。
 - 测试验证 TopK 前合格行数可由 merge + MVCC 输出、fallback 评估数和匹配数准确
-  派生，并满足 `output_count <= TopK 前合格行数 <= merge_mvcc_output_count`。
+  派生，并满足 `fts_candidate_count <= TopK 前合格行数 <= merge_mvcc_output_count`。
 - 测试分别覆盖条件式本地 TopK、超过 `TOPK_BUFFER_LIMIT` 和 full fallback，验证
-  `output_count` 只反映实际执行路径的输出，不被误解为统一的最终 SQL TopK 行数。
-- 测试验证条件式路径的 `output_count` 等于 `FtsJoinReader` 输入候选行数，并覆盖无需
-  row lookup 的投影，以及 MVCC 删除标记不会进入 `FtsJoinReader`。完整成功执行时，验证
-  `requires_row_lookup = true` 的 lookup 次数等于 `output_count`，否则为 0。
+  `fts_candidate_count` 只反映实际执行路径的候选输出，不被误解为统一的最终 SQL
+  TopK 行数。
+- 测试验证条件式路径的 `fts_candidate_count` 等于 `FtsJoinReader` 输入候选行数，
+  并覆盖无需 row lookup 的投影，以及 MVCC 删除标记不会进入 `FtsJoinReader`。
+  完整成功执行时，验证 `requires_row_lookup = true` 的 lookup 次数等于
+  `fts_candidate_count`，否则为 0。
 - 测试覆盖回表成功、NotFound、Deleted、回表错误、零输出、无需回表投影和全量
   fallback，验证回表耗时边界正确，且 `used_row_lookup` 只反映实际发生过的调用。
 - 测试验证 full fallback shard 数不大于 shard 总数，full fallback 查询耗时不大于
@@ -190,7 +192,7 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
   单独累加一个输入字段。
 - fallback 评估数和匹配数分别求和；完整 summary 的命中率根据两者总和计算，不能
   直接平均各 Cop task 的命中率。
-- 平均 shard fallback 处理耗时使用累计处理时间除以 `shard_count`；summary 为 partial
+- 平均 shard fallback eval 耗时使用累计处理时间除以 `shard_count`；summary 为 partial
   或 shard 数为 0 时不生成平均值。不能除以 `fallback_eval_count` 冒充单行评估耗时。
 - 使用完整 shard 查询累计时间除以 `shard_count` 得到平均完整 shard 查询耗时；
   summary 为 partial 或 shard 数为 0 时不生成平均值。
@@ -241,14 +243,14 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 
 - 在 FTS 计划节点显示完整 shard 查询累计耗时、full fallback 查询累计耗时、索引查询
   累计耗时、shard 总数、full fallback shard 数、Tantivy index 数、merge + MVCC 累计
-  耗时、fallback 处理累计耗时、回表累计耗时、未索引读取数、派生输入行数、输出行数、
+  耗时、fallback eval 累计耗时、回表累计耗时、未索引读取数、派生输入行数、候选行数、
   完整查询、full fallback、条件式路径及各阶段的平均 shard 耗时、full fallback 比例、
   每个索引路径 shard 平均 Tantivy index 数、索引命中数、fallback 评估数、fallback
-  匹配数及命中率、派生的 TopK 前合格行数、FTS 输出行数和是否发生回表。
+  匹配数及命中率、派生的 TopK 前合格行数、FTS 候选行数和是否发生回表。
 - 明确区分完整查询及阶段累计耗时、平均 shard 耗时与计划节点墙钟耗时。
 - 明确提示 merge + MVCC 使用 inclusive time，与索引查询耗时重叠、不能相加。
 - 明确提示回表耗时只覆盖实际的 `load_row_value` 调用，不包含行解码和投影物化。
-- 明确提示 fallback 处理耗时是 reader self time，不包含 inner reader 读取。
+- 明确提示 fallback eval 耗时是 reader self time，不包含 inner reader 读取。
 - 明确展示 partial 统计。
 - 保持现有 executor 时间和行数字段不变。
 
@@ -267,10 +269,10 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 
 - 增加语句级 FTS 完整 shard 查询累计耗时、full fallback 查询累计耗时、索引查询累计
   耗时、shard 总数、full fallback shard 数、Tantivy index 数、merge + MVCC 累计耗时、
-  fallback 处理累计耗时、回表累计耗时、未索引读取数、派生输入行数、输出行数、索引
-  命中、fallback 评估、fallback 匹配、派生的 TopK 前合格行数、FTS 输出行数、是否发生
+  fallback eval 累计耗时、回表累计耗时、未索引读取数、派生输入行数、候选行数、索引
+  命中、fallback 评估、fallback 匹配、派生的 TopK 前合格行数、FTS 候选行数、是否发生
   回表和 partial 状态；完整查询、full fallback、条件式路径、索引查询、merge + MVCC
-  和 fallback 处理的平均 shard 耗时、full fallback 比例、fallback 命中率和每个索引
+  和 fallback eval 的平均 shard 耗时、full fallback 比例、fallback 命中率和每个索引
   路径 shard 平均 Tantivy index 数由累计值计算。
 - 计数使用 64 位整数，慢日志耗时字段使用秒。
 - 在本地和集群慢查询系统表中暴露相同字段。
@@ -326,7 +328,7 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 - 增加每个索引路径 shard 查询的 Tantivy index 数量，包括平均值和高分位值。
 - 增加 full fallback shard 比例。
 - 增加 fallback 评估数、匹配数和根据累计值计算的命中率。
-- 增加每个 FTS shard 的 fallback reader self time，以及平均 shard 处理耗时。
+- 增加每个 FTS shard 的 fallback reader self time，以及平均 shard eval 耗时。
 - 根据 merge + MVCC 输出、fallback 评估数和匹配数派生 TopK 前合格行数，并与实际
   输出行数对比。
 - 增加 FTS 索引总空间，以及按层级展示的文件数和空间。

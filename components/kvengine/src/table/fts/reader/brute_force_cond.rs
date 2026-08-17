@@ -399,17 +399,17 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
                     let processing_start = Instant::now();
                     if read_rows > 0 {
                         let transform_result = self.transform_block();
-                        self.runtime_stats.fallback_processing_time_sum_ns +=
+                        self.runtime_stats.fallback_eval_time_sum_ns +=
                             crate::table::fts::elapsed_ns(processing_start);
                         let kept = transform_result?;
                         if kept > 0 {
                             let processing_start = Instant::now();
                             self.feed_block_to_topk(topk_limit);
-                            self.runtime_stats.fallback_processing_time_sum_ns +=
+                            self.runtime_stats.fallback_eval_time_sum_ns +=
                                 crate::table::fts::elapsed_ns(processing_start);
                         }
                     } else {
-                        self.runtime_stats.fallback_processing_time_sum_ns +=
+                        self.runtime_stats.fallback_eval_time_sum_ns +=
                             crate::table::fts::elapsed_ns(processing_start);
                     }
                     if drained {
@@ -422,13 +422,13 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
                 self.topk_emit_pos = 0;
                 self.topk_ready = true;
                 block.reset();
-                self.runtime_stats.fallback_processing_time_sum_ns +=
+                self.runtime_stats.fallback_eval_time_sum_ns +=
                     crate::table::fts::elapsed_ns(processing_start);
             }
 
             let processing_start = Instant::now();
             if self.topk_emit_pos >= self.topk_results.len() {
-                self.runtime_stats.fallback_processing_time_sum_ns +=
+                self.runtime_stats.fallback_eval_time_sum_ns +=
                     crate::table::fts::elapsed_ns(processing_start);
                 return Ok((0, true));
             }
@@ -441,8 +441,8 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
             }
             self.topk_emit_pos += emit;
             let drained = self.topk_emit_pos >= self.topk_results.len();
-            self.runtime_stats.output_count += emit as u64;
-            self.runtime_stats.fallback_processing_time_sum_ns +=
+            self.runtime_stats.fts_candidate_count += emit as u64;
+            self.runtime_stats.fallback_eval_time_sum_ns +=
                 crate::table::fts::elapsed_ns(processing_start);
             return Ok((emit, drained));
         }
@@ -454,7 +454,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
         if read_rows == 0 {
             let processing_start = Instant::now();
             block.reset();
-            self.runtime_stats.fallback_processing_time_sum_ns +=
+            self.runtime_stats.fallback_eval_time_sum_ns +=
                 crate::table::fts::elapsed_ns(processing_start);
             return Ok((0, drained));
         }
@@ -463,10 +463,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
         if transform_result.is_ok() {
             self.project_result_block(block);
         }
-        self.runtime_stats.fallback_processing_time_sum_ns +=
+        self.runtime_stats.fallback_eval_time_sum_ns +=
             crate::table::fts::elapsed_ns(processing_start);
         let kept = transform_result?;
-        self.runtime_stats.output_count += kept as u64;
+        self.runtime_stats.fts_candidate_count += kept as u64;
         Ok((kept, drained))
     }
 
@@ -757,8 +757,8 @@ mod tests {
         let stats = reader.fts_runtime_stats();
         assert_eq!(stats.fallback_eval_count, 3);
         assert_eq!(stats.fallback_match_count, 1);
-        assert_eq!(stats.output_count, 3);
-        assert!(stats.fallback_processing_time_sum_ns > 0);
+        assert_eq!(stats.fts_candidate_count, 3);
+        assert!(stats.fallback_eval_time_sum_ns > 0);
     }
 
     #[tokio::test]
@@ -909,7 +909,7 @@ mod tests {
         let stats = reader.fts_runtime_stats();
         assert_eq!(stats.fallback_eval_count, 4);
         assert_eq!(stats.fallback_match_count, 2);
-        assert_eq!(stats.output_count, 4);
+        assert_eq!(stats.fts_candidate_count, 4);
     }
 
     #[test]
@@ -999,7 +999,7 @@ mod tests {
         let stats = reader.fts_runtime_stats();
         assert_eq!(stats.fallback_eval_count, 0);
         assert_eq!(stats.fallback_match_count, 0);
-        assert_eq!(stats.output_count, 3);
+        assert_eq!(stats.fts_candidate_count, 3);
     }
 
     #[tokio::test]
@@ -1030,7 +1030,7 @@ mod tests {
         let stats = reader.fts_runtime_stats();
         assert_eq!(stats.fallback_eval_count, 5);
         assert_eq!(stats.fallback_match_count, 5);
-        assert_eq!(stats.output_count, 3);
+        assert_eq!(stats.fts_candidate_count, 3);
     }
 
     #[tokio::test]

@@ -40,11 +40,11 @@ pub struct FtsRuntimeStats {
     /// Number of rows evaluated by a fallback evaluator.
     pub fallback_eval_count: u64,
     /// Cumulative fallback reader self time, excluding inner-reader reads.
-    pub fallback_processing_time_sum_ns: u64,
+    pub fallback_eval_time_sum_ns: u64,
     /// Number of fallback evaluations that matched before result trimming.
     pub fallback_match_count: u64,
-    /// Number of rows emitted by the FTS filter stage.
-    pub output_count: u64,
+    /// Number of candidate rows emitted by the FTS filter stage.
+    pub fts_candidate_count: u64,
     /// Cumulative time spent in exact row lookup calls.
     pub row_lookup_time_sum_ns: u64,
     /// Whether at least one exact row lookup call was made.
@@ -65,9 +65,9 @@ impl FtsRuntimeStats {
         self.index_hit_count += other.index_hit_count;
         self.unindexed_read_count += other.unindexed_read_count;
         self.fallback_eval_count += other.fallback_eval_count;
-        self.fallback_processing_time_sum_ns += other.fallback_processing_time_sum_ns;
+        self.fallback_eval_time_sum_ns += other.fallback_eval_time_sum_ns;
         self.fallback_match_count += other.fallback_match_count;
-        self.output_count += other.output_count;
+        self.fts_candidate_count += other.fts_candidate_count;
         self.row_lookup_time_sum_ns += other.row_lookup_time_sum_ns;
         self.used_row_lookup |= other.used_row_lookup;
     }
@@ -409,9 +409,9 @@ mod tests {
             index_hit_count: 9,
             unindexed_read_count: 10,
             fallback_eval_count: 11,
-            fallback_processing_time_sum_ns: 12,
+            fallback_eval_time_sum_ns: 12,
             fallback_match_count: 13,
-            output_count: 14,
+            fts_candidate_count: 14,
             row_lookup_time_sum_ns: 15,
             used_row_lookup: false,
         };
@@ -427,9 +427,9 @@ mod tests {
             index_hit_count: 10,
             unindexed_read_count: 11,
             fallback_eval_count: 12,
-            fallback_processing_time_sum_ns: 13,
+            fallback_eval_time_sum_ns: 13,
             fallback_match_count: 14,
-            output_count: 15,
+            fts_candidate_count: 15,
             row_lookup_time_sum_ns: 16,
             used_row_lookup: true,
         });
@@ -448,9 +448,9 @@ mod tests {
                 index_hit_count: 19,
                 unindexed_read_count: 21,
                 fallback_eval_count: 23,
-                fallback_processing_time_sum_ns: 25,
+                fallback_eval_time_sum_ns: 25,
                 fallback_match_count: 27,
-                output_count: 29,
+                fts_candidate_count: 29,
                 row_lookup_time_sum_ns: 31,
                 used_row_lookup: true,
             }
