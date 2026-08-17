@@ -36,7 +36,9 @@ use std::{
 
 pub use direct::{DirectWriter, open_direct_file};
 pub use file::{File, OpenOptions};
-pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
+pub use io_stats::{
+    get_io_type, init as init_io_stats_collector, register_io_stats_for_current_thread, set_io_type,
+};
 pub use metrics_manager::{BytesFetcher, MetricsManager};
 use online_config::ConfigValue;
 use openssl::{

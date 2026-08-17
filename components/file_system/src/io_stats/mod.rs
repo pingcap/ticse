@@ -27,6 +27,9 @@ mod stub {
         IO_TYPE.with(|io_type| io_type.get())
     }
 
+    /// Explicit registration is only required by the procfs collector.
+    pub fn register_io_stats_for_current_thread() {}
+
     pub fn fetch_io_bytes() -> [IoBytes; IoType::COUNT] {
         Default::default()
     }

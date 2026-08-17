@@ -150,6 +150,9 @@ pub fn get_io_type() -> IoType {
     unsafe { *IDX.with(|idx| IO_TYPE_ARRAY[idx.0]) }
 }
 
+/// Explicit registration is only required by the procfs collector.
+pub fn register_io_stats_for_current_thread() {}
+
 pub fn fetch_io_bytes() -> [IoBytes; IoType::COUNT] {
     let mut bytes = Default::default();
     unsafe {

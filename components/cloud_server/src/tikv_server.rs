@@ -32,6 +32,7 @@ use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdCli
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
+    register_io_stats_for_current_thread,
 };
 use fs2::FileExt;
 use futures::executor::block_on;
@@ -275,6 +276,7 @@ impl TikvServer {
                         tikv_alloc::add_thread_memory_accessor();
                     };
                     tikv_alloc::thread_allocate_exclusive_arena().unwrap();
+                    register_io_stats_for_current_thread();
                 })
                 .before_stop(|| {
                     tikv_alloc::remove_thread_memory_accessor();
@@ -520,6 +522,9 @@ impl TikvServer {
         let memory_limit = self.config.memory_usage_limit.unwrap().0;
         let high_water = (self.config.memory_usage_high_water * memory_limit as f64) as u64;
         register_memory_usage_high_water(high_water);
+        // Initialize proc accounting before runtime pools are created so the
+        // common thread-start hook covers their default-I/O intervals.
+        let fetcher = self.init_io_utility();
 
         self.check_conflict_addr();
         self.init_fs();
@@ -532,7 +537,6 @@ impl TikvServer {
         });
 
         self.register_services();
-        let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
         self.run_server(server_config);

@@ -18,6 +18,7 @@ use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
+use file_system::register_io_stats_for_current_thread;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use health_controller::space_usage::reset_update_storage_stats_interval;
@@ -259,6 +260,7 @@ impl ServerCluster {
                         tikv_alloc::add_thread_memory_accessor();
                     }
                     tikv_alloc::thread_allocate_exclusive_arena().unwrap();
+                    register_io_stats_for_current_thread();
                 })
                 .before_stop(|| {
                     tikv_alloc::remove_thread_memory_accessor();
