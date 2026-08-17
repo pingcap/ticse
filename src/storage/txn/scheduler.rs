@@ -1343,6 +1343,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
         );
         drop(lock_guards);
+        let write_succeeded = result.is_ok();
 
         if result.is_ok() && !known_txn_status.is_empty() {
             // Update cache before calling the callback.
@@ -1391,7 +1392,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             assert!(pipelined || async_apply_prewrite);
         }
 
-        self.on_acquired_locks_finished(new_acquired_locks);
+        if write_succeeded {
+            self.on_acquired_locks_finished(new_acquired_locks);
+        }
 
         if do_wake_up {
             let keyspace_id = tctx.lock.keyspace_id;
@@ -2853,6 +2856,127 @@ mod tests {
                 .remove_by_token(&wait_key, token),
         );
         scheduler.inner.lock_mgr.simulate_timeout_all();
+    }
+
+    #[test]
+    fn test_new_acquired_locks_publish_only_after_confirmed_write() {
+        enum WriteOutcome {
+            Success,
+            DeterminedError,
+            Undetermined,
+        }
+
+        for (outcome, should_publish) in [
+            (WriteOutcome::Success, true),
+            (WriteOutcome::DeterminedError, false),
+            (WriteOutcome::Undetermined, false),
+        ] {
+            let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
+            let key = Key::from_raw(b"new-acquired-lock-write-outcome");
+
+            let wait_token = scheduler.inner.lock_mgr.allocate_token();
+            let req_states = Arc::new(LockWaitContextSharedState::new_dummy(
+                wait_token,
+                key.clone(),
+            ));
+            let waiter_cb: PessimisticLockKeyCallback = Box::new(|_, _| {});
+            let entry = Box::new(LockWaitEntry {
+                key: key.clone(),
+                lock_hash: key.gen_hash(),
+                parameters: PessimisticLockParameters {
+                    primary: b"waiter-primary".to_vec(),
+                    start_ts: 20.into(),
+                    for_update_ts: 21.into(),
+                    wait_timeout: Some(WaitTimeout::Default),
+                    ..Default::default()
+                },
+                should_not_exist: false,
+                is_shared_lock: false,
+                is_lock_upgrade: false,
+                lock_wait_token: wait_token,
+                req_states,
+                legacy_wake_up_index: None,
+                key_cb: Some(waiter_cb.into()),
+            });
+            let mut current_lock = kvrpcpb::LockInfo::default();
+            current_lock.set_key(key.to_raw().unwrap());
+            current_lock.set_lock_version(10);
+            current_lock.set_lock_type(kvrpcpb::Op::PessimisticLock);
+            assert!(
+                scheduler
+                    .inner
+                    .lock_wait_queues
+                    .push_lock_wait(entry, current_lock)
+            );
+
+            let cid = scheduler.inner.gen_id();
+            let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
+            let tag = cmd.tag();
+            let (callback, callback_future) = paired_future_callback();
+            let mut tctx = scheduler.inner.new_task_context(
+                Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
+                SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(callback)),
+                None,
+            );
+            assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+            tctx.task.take();
+            assert!(
+                scheduler
+                    .inner
+                    .get_task_slot(cid)
+                    .insert(cid, tctx)
+                    .is_none()
+            );
+
+            let mut holder = kvrpcpb::LockInfo::default();
+            holder.set_key(key.to_raw().unwrap());
+            holder.set_lock_version(30);
+            holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+            let mut shared_wrapper = kvrpcpb::LockInfo::default();
+            shared_wrapper.set_key(key.to_raw().unwrap());
+            shared_wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
+            shared_wrapper.set_shared_lock_infos(vec![holder].into());
+
+            let write_result = match outcome {
+                WriteOutcome::Success => Ok(()),
+                WriteOutcome::DeterminedError => {
+                    let mut region_error = kvproto::errorpb::Error::default();
+                    region_error.mut_region_not_found().set_region_id(42);
+                    Err(tikv_kv::ErrorInner::Request(region_error).into())
+                }
+                WriteOutcome::Undetermined => Err(tikv_kv::ErrorInner::Undetermined(
+                    "test undetermined result".to_owned(),
+                )
+                .into()),
+            };
+
+            scheduler.on_write_finished(
+                cid,
+                Some(ProcessResult::Res),
+                write_result,
+                vec![],
+                false,
+                false,
+                vec![shared_wrapper],
+                vec![],
+                vec![],
+                tag,
+            );
+
+            assert_eq!(block_on(callback_future).unwrap().is_ok(), should_publish);
+            assert_eq!(
+                scheduler.inner.lock_mgr.update_wait_for_event_count(),
+                usize::from(should_publish)
+            );
+            assert!(!scheduler.inner.get_task_slot(cid).contains_key(&cid));
+            assert!(
+                scheduler
+                    .inner
+                    .lock_wait_queues
+                    .remove_by_token(&key, wait_token)
+                    .is_some()
+            );
+        }
     }
 
     #[test]

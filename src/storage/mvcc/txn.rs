@@ -306,6 +306,7 @@ impl MvccTxn {
         // Reset per-batch shared-lock provenance when the txn state is rebuilt.
         self.shared_lock_lifecycle = false;
         self.locks_for_1pc.clear();
+        self.new_locks.clear();
         self.lock_updates.clear();
         self.guards.clear();
         self.backup_ts.take();
@@ -1895,6 +1896,26 @@ pub(crate) mod tests {
         assert_eq!(new_locks.len(), 1);
         assert!(new_locks[0].is_shared_lock());
         assert!(txn.take_lock_updates().is_empty());
+    }
+
+    #[test]
+    fn test_clear_discards_new_shared_lock_notification() {
+        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
+        let shared_locks = shared_locks_for_notification_test(60);
+
+        txn.put_shared_locks(
+            Key::from_raw(b"k-discarded-shared-wrapper"),
+            &shared_locks,
+            true,
+        );
+
+        assert_eq!(txn.modifies.len(), 1);
+        assert_eq!(txn.new_locks.len(), 1);
+
+        txn.clear();
+
+        assert!(txn.take_new_locks().is_empty());
+        assert!(txn.into_modifies().is_empty());
     }
 
     #[test]
