@@ -245,6 +245,8 @@ Key steps.
 - Initialize flow control and store limiter.
 - Build IO rate limiter and set the IO budget.
 - Create master key for encryption from security config.
+- For either active cold-region policy, record the lease guard timestamp before
+  engine recovery and wait out any remainder before creating `RaftBatchSystem`.
 - Open rfengine and kvengine (see Engine initialization).
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).
@@ -381,6 +383,8 @@ Key wiring steps.
 Why this structure.
 - LockManager and concurrency manager must be in place before storage.
 - The coprocessor endpoint needs the read pool and resource control.
+- Install the coprocessor resource controller before building its remote context, because
+  load-aware remote dispatch captures the controller's total CPU monitor at construction.
 - Importer and backup services depend on storage and router.
 
 Resource metering detail.
@@ -750,6 +754,8 @@ Failure handling.
 - Resolve failure clears pending messages and increments metrics.
 - Tombstone errors remove the connection and mark store as tombstoned.
 - Connection timeouts broadcast unreachable to rfstore.
+- Cold-region store-down recovery does not consume connection reachability;
+  it uses PD Store heartbeat metadata instead.
 - Disconnection triggers backoff and stream rebuild.
 
 Why fallback exists.

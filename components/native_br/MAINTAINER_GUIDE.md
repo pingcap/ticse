@@ -256,6 +256,23 @@ In the worker:
 - Errors are returned to all batched requests.
 - The worker itself keeps running; it is meant to be long-lived.
 
+## Offline packed backup
+
+`PackContext::create_from_config`, used by the CLI and worker, resolves the
+requested keyspace from `ClusterBackupMeta` without contacting live PD and
+accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
+`create_from_env` constructor relies on its caller to provide an offline client
+and a validated keyspace. New manifests retain the raw backed-up PD keyspace
+metadata while continuing to populate the legacy ID and name fields.
+Bulk metadata lookup for descriptive listing skips records that cannot be
+parsed and returns their count; exact-target lookup remains fail-closed.
+
+Offline file IDs come from a local TSO. New KVEngine files are written to the
+`new_tables` overlay, leaving source backup objects unchanged. For normal
+backups, packing disables online WAL fallback and aborts before publishing the
+manifest when DFS does not cover the backup offset. Archive-backed packing
+relies on the archive index's completeness invariant.
+
 ## Full restore: store and PD recovery
 
 Full restore is less frequent but has strict correctness requirements.
@@ -330,6 +347,17 @@ Cross-keyspace restore rewrites the keyspace prefix in range boundaries
 and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
+
+For metadata-based CMEK, restore outside the same-cluster in-place path
+republishes the source encryption meta under a new file ID allocated by the
+target PD before sending snapshots.
+The keyspace lineage and key material are unchanged; only the current meta file
+ID advances. This keeps the restored file ID newer than metadata previously
+allocated by the target PD, which preserves TiFlash's monotonic file-ID
+expectation when an empty target was initialized with CMEK before restore.
+Target lifecycle and encryption-mode compatibility remain control-plane
+responsibilities. After snapshots are retained, the existing restore flow
+synchronizes the target CMEK config from the republished metadata.
 
 ### BackupCluster: shared state and invariants
 
@@ -501,17 +529,37 @@ attempts (splits, merges, leadership changes).
 For each target region, a new `ShardMeta` is constructed:
 - File lists are filtered by overlap with the target range.
 - Properties are merged with a helper to keep metadata consistent.
-- Schema files are rewritten with `restore_version` and target keyspace ID.
+- The schema version effective at `truncate_ts` is read from the backup
+  keyspace's TiDB meta KV using MVCC snapshot reads.
+- If that version matches the backup schema file with the largest file ID, the
+  file is reused after rewriting `restore_version` and target keyspace ID.
+- If the versions differ, the schema is fully rebuilt from the backup meta KV
+  at `truncate_ts`.
+- One prepared schema file is shared by all target regions.
 
 Why rewrite schema files?
 - Schema versioning is used to guard columnar and indexing metadata.
-- A restore must produce a consistent schema view for the target keyspace.
+- A restore must produce the schema view at `truncate_ts`, not the newer view
+  represented by the backup-time schema file.
 
 Columnar and vector index metadata:
 - Columnar L0 lists are filtered to only include files in range.
 - Vector index files are grouped by table/column/index ID.
 - Missing columnar or vector files can trigger a reset to avoid
   restoring inconsistent metadata.
+- PiTR decides derived-metadata retention before truncate rewrites allocate new
+  file IDs. A Shard keeps columnar metadata only when its columnar table IDs
+  match schema-at-T and every source columnar file ID is at or before
+  `truncate_ts`; otherwise columnar, FTS, and vector metadata are reset
+  together.
+- With reusable columnar state, FTS is retained as a Shard-wide unit only when
+  its tracked definitions match schema-at-T and all source FTS files are at or
+  before `truncate_ts`. Vector retention is decided independently for each
+  logical `(table_id, index_id, column_id)` index.
+- A target Region may reuse a range-filtered subset of one backup Shard.
+  Derived metadata is conservatively reset when it spans multiple backup
+  Shards, because their coverage watermarks cannot be combined here without
+  reconstructing pending work.
 
 ### Snapshot restore requests
 
@@ -542,6 +590,8 @@ After a successful restore, all referenced SST/metadata files are
 explicitly "retained" in object storage.
 This is a guard against external cleanup policies that might
 otherwise delete files still needed by CSE nodes.
+The newly written schema-at-T file is retained explicitly because it is not
+part of the source shard file inventory.
 
 ## WAL collection and replay
 
@@ -645,6 +695,11 @@ Empty archive input is a no-op, not an archive failure:
 - An archive candidate is considered to have cluster data only when its
   collected file map is non-empty. Empty candidates are kept as scan state
   but never write archive packages or indexes.
+- A full-range candidate that returns `RejectReplayRestore` is skipped at the
+  calendar-date level. The last usable backup remains the comparison base, no
+  archive package or index is written for the rejected candidate, and the
+  existing next-backup lookup selects a later date. All other candidate errors
+  remain fatal.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.
@@ -686,6 +741,9 @@ Rotation is **not** optional:
 Restoration uses the map as a lookup table:
 - If a file is missing from the normal backup path, restore from archive.
 - This is used in keyspace restore when older backups were archived.
+- Archive inventories exclude columnar, vector, and FTS files. Restore still
+  fetches all required row/schema/transaction files and resets the affected
+  Shard's complete derived state for rebuilding.
 
 Columnar files are special:
 - If columnar or vector index files are missing, restore resets
@@ -872,6 +930,7 @@ If you change any of these, re-evaluate correctness carefully:
 - A restore must not mix shards from different keyspace ranges.
 - Lock resolution must happen before truncate_ts is applied.
 - Shard ranges must cover the keyspace range without gaps.
-- Schema files must be rewritten when keyspace ID changes.
+- Restored schema files must represent the backup meta KV snapshot at
+  `truncate_ts` and use the target keyspace ID.
 
 Violating these invariants can lead to silent data loss.

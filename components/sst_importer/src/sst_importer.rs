@@ -17,15 +17,14 @@ use std::{
 
 use dashmap::DashMap;
 use encryption::{DataKeyManager, to_engine_encryption_method};
-use engine_rocks::{RocksEngine, RocksSstReader, RocksSstWriterBuilder, get_env};
 use engine_traits::{
-    CF_DEFAULT, CF_WRITE, CfName, EncryptionKeyManager, FileEncryptionInfo, IterOptions,
-    SstCompressionType, SstMetaInfo, name_to_cf, util::check_key_in_range,
+    CF_DEFAULT, CF_WRITE, CfName, EncryptionKeyManager, FileEncryptionInfo, SstCompressionType,
+    SstMetaInfo, name_to_cf, util::check_key_in_range,
 };
 use external_storage_export::{
     ExternalStorage, RestoreConfig, compression_reader_dispatcher, encrypt_wrap_reader,
 };
-use file_system::{OpenOptions, get_io_rate_limiter};
+use file_system::OpenOptions;
 use kvproto::{
     brpb::{CipherInfo, StorageBackend},
     import_sstpb::*,
@@ -49,8 +48,9 @@ use crate::{
     caching::cache_map::CacheMap,
     import_file::{ImportDir, ImportFile},
     import_mode::ImportModeSwitcher,
+    legacy_sst_reader,
     metrics::*,
-    sst_writer::TxnSstWriter,
+    sst_writer::{LegacySstFileWriter, TxnSstWriter},
     util,
 };
 
@@ -200,7 +200,7 @@ impl SstImporter {
         self.dir.validate(meta, self.key_manager.clone())
     }
 
-    pub fn get_reader(&self, meta: &SstMeta) -> Result<RocksSstReader> {
+    pub fn get_reader(&self, meta: &SstMeta) -> Result<legacy_sst::Reader> {
         self.dir.get_reader(meta, self.key_manager.clone())
     }
 
@@ -208,22 +208,6 @@ impl SstImporter {
     pub fn check_api_version(&self, metas: &[SstMeta]) -> Result<bool> {
         self.dir
             .check_api_version(metas, self.key_manager.clone(), self.api_version)
-    }
-
-    pub fn ingest(&self, metas: &[SstMetaInfo], engine: &RocksEngine) -> Result<()> {
-        match self
-            .dir
-            .ingest(metas, engine, self.key_manager.clone(), self.api_version)
-        {
-            Ok(..) => {
-                info!("ingest"; "metas" => ?metas);
-                Ok(())
-            }
-            Err(e) => {
-                error!(%e; "ingest failed"; "metas" => ?metas, );
-                Err(e)
-            }
-        }
     }
 
     pub fn verify_checksum(&self, metas: &[SstMeta]) -> Result<()> {
@@ -899,10 +883,8 @@ impl SstImporter {
         .await?;
 
         // now validate the SST file.
-        let env = get_env(self.key_manager.clone(), get_io_rate_limiter())?;
-        // Use abstracted SstReader after Env is abstracted.
         let dst_file_name = path.temp.to_str().unwrap();
-        let sst_reader = RocksSstReader::open_with_env(dst_file_name, Some(env))?;
+        let sst_reader = legacy_sst_reader::open(&path.temp, self.key_manager.as_deref())?;
         sst_reader.verify_checksum()?;
 
         info!("downloaded file and verified";
@@ -953,7 +935,7 @@ impl SstImporter {
         let start_rename_rewrite = Instant::now();
         // read the first and last keys from the SST, determine if we could
         // simply move the entire SST instead of iterating and generate a new one.
-        let mut iter = sst_reader.iter(IterOptions::default())?;
+        let mut iter = sst_reader.iter();
         let direct_retval = (|| -> Result<Option<_>> {
             if rewrite_rule.old_key_prefix != rewrite_rule.new_key_prefix
                 || rewrite_rule.new_timestamp != 0
@@ -1036,11 +1018,12 @@ impl SstImporter {
         // blocked for a long time due to IO, especially, when encryption at rest
         // is enabled, and it leads to gRPC keepalive timeout.
         let cf_name = name_to_cf(meta.get_cf_name()).unwrap();
-        let mut sst_writer = RocksSstWriterBuilder::new()
-            .set_cf(cf_name)
-            .set_compression_type(self.compression_types.get(cf_name).copied())
-            .build(path.save.to_str().unwrap())
-            .unwrap();
+        let mut sst_writer = LegacySstFileWriter::new(
+            path.save.clone(),
+            self.compression_types.get(cf_name).copied(),
+            0,
+            self.key_manager.clone(),
+        )?;
 
         while iter.valid()? {
             let mut old_key = Cow::Borrowed(keys::origin_key(iter.key()));
@@ -1142,20 +1125,22 @@ impl SstImporter {
         let mut default_meta = meta.clone();
         default_meta.set_cf_name(CF_DEFAULT.to_owned());
         let default_path = self.dir.join(&default_meta)?;
-        let default = RocksSstWriterBuilder::new()
-            .set_cf(CF_DEFAULT)
-            .set_compression_type(self.compression_types.get(CF_DEFAULT).copied())
-            .build(default_path.temp.to_str().unwrap())
-            .unwrap();
+        let default = LegacySstFileWriter::new(
+            default_path.temp.clone(),
+            self.compression_types.get(CF_DEFAULT).copied(),
+            0,
+            self.key_manager.clone(),
+        )?;
 
         let mut write_meta = meta;
         write_meta.set_cf_name(CF_WRITE.to_owned());
         let write_path = self.dir.join(&write_meta)?;
-        let write = RocksSstWriterBuilder::new()
-            .set_cf(CF_WRITE)
-            .set_compression_type(self.compression_types.get(CF_WRITE).copied())
-            .build(write_path.temp.to_str().unwrap())
-            .unwrap();
+        let write = LegacySstFileWriter::new(
+            write_path.temp.clone(),
+            self.compression_types.get(CF_WRITE).copied(),
+            0,
+            self.key_manager.clone(),
+        )?;
 
         Ok(TxnSstWriter::new(
             default,
@@ -1205,18 +1190,22 @@ fn is_after_end_bound<K: AsRef<[u8]>>(value: &[u8], bound: &Bound<K>) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         io::{self, BufWriter, Write},
         ops::Sub,
+        path::PathBuf,
     };
 
-    use engine_rocks::{RocksSstWriter, collect_db, collect_sst};
-    use engine_traits::{CF_DEFAULT, DATA_CFS, EncryptionMethod, Error as TraitError};
+    use engine_traits::{CF_DEFAULT, EncryptionMethod, Error as TraitError};
     use external_storage_export::read_external_storage_info_buff;
     use file_system::File;
     use keys::rewrite::rewrite_prefix;
+    use legacy_sst::{
+        Options as LegacySstOptions, Reader as LegacySstReader, Writer as LegacySstWriter,
+        collect_sst,
+    };
     use openssl::hash::{Hasher, MessageDigest};
     use tempfile::Builder;
-    use test_sst_importer::*;
     use test_util::new_test_key_manager;
     use tikv_util::{codec::stream_event::EventEncoder, stream::block_on_external_io};
     use txn_types::{Value, WriteType};
@@ -1224,6 +1213,69 @@ mod tests {
 
     use super::*;
     use crate::{import_file::ImportPath, *};
+
+    struct TestSstWriter {
+        inner: LegacySstWriter,
+        path: PathBuf,
+    }
+
+    struct TestSstInfo {
+        file_size: u64,
+    }
+
+    impl TestSstInfo {
+        fn file_size(&self) -> u64 {
+            self.file_size
+        }
+    }
+
+    impl TestSstWriter {
+        fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+            Ok(self.inner.put(key, value)?)
+        }
+
+        fn finish(self) -> Result<TestSstInfo> {
+            let bytes = self.inner.finish()?.bytes;
+            fs::write(&self.path, &bytes)?;
+            Ok(TestSstInfo {
+                file_size: bytes.len() as u64,
+            })
+        }
+    }
+
+    fn new_sst_writer(path: &str) -> TestSstWriter {
+        TestSstWriter {
+            inner: LegacySstWriter::new(LegacySstOptions::default()).unwrap(),
+            path: PathBuf::from(path),
+        }
+    }
+
+    fn new_sst_reader(path: &str) -> LegacySstReader {
+        LegacySstReader::open(path).unwrap()
+    }
+
+    fn calc_data_crc32(data: &[u8]) -> u32 {
+        let mut digest = crc32fast::Hasher::new();
+        digest.update(data);
+        digest.finalize()
+    }
+
+    fn gen_sst_file(path: impl AsRef<Path>, range: (u8, u8)) -> (SstMeta, Vec<u8>) {
+        let mut writer = new_sst_writer(path.as_ref().to_str().unwrap());
+        for key in range.0..range.1 {
+            writer.put(&keys::data_key(&[key]), &[key]).unwrap();
+        }
+        writer.finish().unwrap();
+        let data = fs::read(path).unwrap();
+        let mut meta = SstMeta::default();
+        meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+        meta.mut_range().set_start(vec![range.0]);
+        meta.mut_range().set_end(vec![range.1]);
+        meta.set_crc32(calc_data_crc32(&data));
+        meta.set_length(data.len() as u64);
+        meta.set_cf_name(CF_DEFAULT.to_owned());
+        (meta, data)
+    }
 
     fn do_test_import_dir(key_manager: Option<Arc<DataKeyManager>>) {
         let temp_dir = Builder::new().prefix("test_import_dir").tempdir().unwrap();
@@ -1263,12 +1315,7 @@ mod tests {
             check_file_not_exists(&path.clone, key_manager.as_deref());
         }
 
-        // Test ImportDir::ingest()
-
-        let db_path = temp_dir.path().join("db");
-        let env = get_env(key_manager.clone(), None /* io_rate_limiter */).unwrap();
-        let db = new_test_engine_with_env(db_path.to_str().unwrap(), &[CF_DEFAULT], env);
-
+        // Test listing uploaded SSTs.
         let cases = [(0, 10), (5, 15), (10, 20), (0, 100)];
 
         let mut ingested = Vec::new();
@@ -1280,15 +1327,11 @@ mod tests {
             let mut f = dir.create(&meta, key_manager.clone()).unwrap();
             f.append(&data).unwrap();
             f.finish().unwrap();
-            let info = SstMetaInfo {
-                total_bytes: 0,
-                total_kvs: 0,
-                meta: meta.to_owned(),
-            };
-            let api_version = info.meta.api_version;
-            dir.ingest(&[info], &db, key_manager.clone(), api_version)
-                .unwrap();
-            check_db_range(&db, range);
+            let reader = dir.get_reader(&meta, key_manager.clone()).unwrap();
+            assert_eq!(
+                reader.table_stats().unwrap().entry_count,
+                (range.1 - range.0) as u64
+            );
 
             ingested.push(meta);
         }
@@ -1400,7 +1443,7 @@ mod tests {
         write_fn: F,
     ) -> Result<(tempfile::TempDir, StorageBackend, SstMeta)>
     where
-        F: FnOnce(&mut RocksSstWriter) -> Result<()>,
+        F: FnOnce(&mut TestSstWriter) -> Result<()>,
     {
         let ext_sst_dir = tempfile::tempdir()?;
         let mut sst_writer =
@@ -2021,9 +2064,9 @@ mod tests {
         assert_eq!(sst_file_metadata.len(), meta.get_length());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2053,8 +2096,6 @@ mod tests {
         )
         .unwrap();
 
-        let env = get_env(Some(key_manager), None /* io_rate_limiter */).unwrap();
-
         let range = importer
             .download(
                 DownloadRequestType::Legacy,
@@ -2078,9 +2119,9 @@ mod tests {
         assert_eq!(sst_file_metadata.len(), meta.get_length());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), Some(env));
+        let sst_reader = importer.get_reader(&meta).unwrap();
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2125,9 +2166,9 @@ mod tests {
         assert!(sst_file_path.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2169,9 +2210,9 @@ mod tests {
         assert!(sst_file_path.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2212,9 +2253,9 @@ mod tests {
         assert!(sst_file_path.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2244,7 +2285,7 @@ mod tests {
     }
 
     #[test]
-    fn test_download_sst_then_ingest() {
+    fn test_download_sst_then_validate() {
         for cf in &[CF_DEFAULT, CF_WRITE] {
             // creates a sample SST file.
             let (_ext_sst_dir, backend, mut meta) = create_sample_external_sst_file().unwrap();
@@ -2271,16 +2312,9 @@ mod tests {
             assert_eq!(range.get_start(), b"t9102_r01");
             assert_eq!(range.get_end(), b"t9102_r13");
 
-            // performs the ingest
-            let ingest_dir = tempfile::tempdir().unwrap();
-            let db = new_test_engine(ingest_dir.path().to_str().unwrap(), DATA_CFS);
-
             meta.set_length(0); // disable validation.
             meta.set_crc32(0);
             let meta_info = importer.validate(&meta).unwrap();
-            importer
-                .ingest(std::slice::from_ref(&meta_info), &db)
-                .unwrap();
             // key1 = "zt9102_r01", value1 = "abc", len = 13
             // key2 = "zt9102_r04", value2 = "xyz", len = 13
             // key3 = "zt9102_r07", value3 = "pqrst", len = 15
@@ -2291,11 +2325,12 @@ mod tests {
             assert_eq!(meta_info.total_bytes, 86);
             assert_eq!(meta_info.total_kvs, 4);
 
-            // verifies the DB content is correct.
-            let mut iter = db.iterator(cf).unwrap();
+            // Verifies the downloaded SST content is correct.
+            let sst_reader = importer.get_reader(&meta).unwrap();
+            let mut iter = sst_reader.iter();
             iter.seek_to_first().unwrap();
             assert_eq!(
-                collect_db(iter),
+                collect_sst(iter),
                 vec![
                     (b"zt9102_r01".to_vec(), b"abc".to_vec()),
                     (b"zt9102_r04".to_vec(), b"xyz".to_vec()),
@@ -2338,9 +2373,9 @@ mod tests {
         assert!(sst_file_path.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2381,9 +2416,9 @@ mod tests {
         assert!(sst_file_path.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2415,6 +2450,7 @@ mod tests {
             Limiter::new(f64::INFINITY),
         );
         match &result {
+            Err(Error::LegacySst(legacy_sst::Error::Corruption(_))) => {}
             Err(Error::EngineTraits(TraitError::Engine(s)))
                 if s.state().starts_with("Corruption:") => {}
             _ => panic!("unexpected download result: {:?}", result),
@@ -2512,9 +2548,9 @@ mod tests {
         assert_eq!(sst_file_metadata.len(), meta.get_length());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2569,9 +2605,9 @@ mod tests {
         assert!(sst_file_metadata.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2623,9 +2659,9 @@ mod tests {
         assert!(sst_file_metadata.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek_to_first().unwrap();
         assert_eq!(
             collect_sst(iter),
@@ -2665,7 +2701,7 @@ mod tests {
         let sst_file_path = importer.dir.join(&meta).unwrap().save;
         assert!(sst_file_path.is_file());
 
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         assert_eq!(sst_reader.compression_name(), "Snappy");
     }
 
@@ -2708,7 +2744,7 @@ mod tests {
             let sst_file_path = importer.dir.join(&meta).unwrap().save;
             assert!(sst_file_path.is_file());
 
-            let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+            let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
             let expected_compression_name = match &*meta.cf_name {
                 CF_DEFAULT => "ZSTD",
                 CF_WRITE => "LZ4", // Lz4 is the default if unspecified.
@@ -2768,9 +2804,9 @@ mod tests {
         assert!(sst_file_metadata.is_file());
 
         // verifies the SST content is correct.
-        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap());
         sst_reader.verify_checksum().unwrap();
-        let mut iter = sst_reader.iter(IterOptions::default()).unwrap();
+        let mut iter = sst_reader.iter();
         iter.seek(&[]).unwrap();
         assert_eq!(
             collect_sst(iter),

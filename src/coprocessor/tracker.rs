@@ -444,7 +444,7 @@ mod tests {
 
     use kvproto::kvrpcpb;
     use pd_client::BucketMeta;
-    use tikv_kv::RocksEngine;
+    use tikv_kv::BTreeEngine;
 
     use super::{ReqContext, ReqTag, TLS_COP_METRICS, TimeStamp, Tracker};
     use crate::{coprocessor::ReqContextInner, storage::Statistics};
@@ -473,7 +473,7 @@ mod tests {
             ];
             inner.into()
         };
-        let mut track: Tracker<RocksEngine> =
+        let mut track: Tracker<BTreeEngine> =
             Tracker::new(req_ctx, ReqTag::test, Duration::default());
         let mut bucket = BucketMeta::default();
         bucket.region_id = 1;

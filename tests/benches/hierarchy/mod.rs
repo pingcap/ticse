@@ -13,7 +13,7 @@ use tikv::storage::Engine;
 
 use self::{
     engine::bench_engine,
-    engine_factory::{BTreeEngineFactory, EngineFactory, RocksEngineFactory},
+    engine_factory::{BTreeEngineFactory, EngineFactory, StorageBTreeEngineFactory},
     mvcc::bench_mvcc,
     storage::bench_storage,
     txn::bench_txn,
@@ -61,19 +61,19 @@ pub fn load_configs<E: Engine, F: EngineFactory<E>>(engine_factory: F) -> Vec<Be
 fn main() {
     let mut c = Criterion::default().configure_from_args();
     let btree_engine_configs = load_configs(BTreeEngineFactory {});
-    let rocks_engine_configs = load_configs(RocksEngineFactory {});
+    let storage_btree_engine_configs = load_configs(StorageBTreeEngineFactory {});
 
     bench_engine(&mut c, &btree_engine_configs);
-    bench_engine(&mut c, &rocks_engine_configs);
+    bench_engine(&mut c, &storage_btree_engine_configs);
 
     bench_mvcc(&mut c, &btree_engine_configs);
-    bench_mvcc(&mut c, &rocks_engine_configs);
+    bench_mvcc(&mut c, &storage_btree_engine_configs);
 
     bench_txn(&mut c, &btree_engine_configs);
-    bench_txn(&mut c, &rocks_engine_configs);
+    bench_txn(&mut c, &storage_btree_engine_configs);
 
     bench_storage(&mut c, &btree_engine_configs);
-    bench_storage(&mut c, &rocks_engine_configs);
+    bench_storage(&mut c, &storage_btree_engine_configs);
 
     c.final_summary();
 }

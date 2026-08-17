@@ -212,6 +212,17 @@ fn test_dispatch_change_kvengine() {
     );
 
     cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-topn-max-pushdown-rows",
+            "12345",
+        ))
+        .unwrap();
+    assert_eq!(
+        track.value().remote_coprocessor_topn_max_pushdown_rows,
+        12_345
+    );
+
+    cfg_controller
         .update(change("kvengine.compaction-old-data-ratio", "0.5"))
         .unwrap();
     assert_eq!(track.value().compaction_old_data_ratio, 0.5);

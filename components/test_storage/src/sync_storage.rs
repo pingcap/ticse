@@ -12,7 +12,7 @@ use kvproto::{
 };
 use tikv::storage::{
     Engine, KvGetStatistics, PrewriteResult, Result, Storage, TestEngineBuilder, TxnStatus,
-    config::Config, kv::RocksEngine, lock_manager::MockLockManager, test_util::GetConsumer,
+    config::Config, kv::BTreeEngine, lock_manager::MockLockManager, test_util::GetConsumer,
     txn::commands,
 };
 use tikv_util::time::Instant;
@@ -32,7 +32,7 @@ pub struct SyncTestStorageBuilder<E: Engine, F: KvFormat> {
 /// To be convenience for test cases unrelated to RawKV.
 pub type SyncTestStorageBuilderApiV1<E> = SyncTestStorageBuilder<E, ApiV1>;
 
-impl<F: KvFormat> SyncTestStorageBuilder<RocksEngine, F> {
+impl<F: KvFormat> SyncTestStorageBuilder<BTreeEngine, F> {
     pub fn new() -> Self {
         Self {
             _engine: TestEngineBuilder::new()
@@ -45,7 +45,7 @@ impl<F: KvFormat> SyncTestStorageBuilder<RocksEngine, F> {
     }
 }
 
-impl Default for SyncTestStorageBuilder<RocksEngine, ApiV1> {
+impl Default for SyncTestStorageBuilder<BTreeEngine, ApiV1> {
     fn default() -> Self {
         Self::new()
     }

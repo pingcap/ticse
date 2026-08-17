@@ -13,7 +13,6 @@ use kvengine::{
     dfs::{Dfs, FileType, Options},
     encryption_key_from_shard_properties,
 };
-use lazy_static::lazy_static;
 use load_data::dispatcher::get_shard_meta;
 use pd_client::PdClient;
 use tikv_util::{box_err, info, warn};
@@ -35,32 +34,34 @@ struct CachedKeyspaceEncryptionInfo {
     cached_at: tikv_util::time::Instant,
 }
 
-lazy_static! {
-    static ref KEYSPACE_ENCRYPTION_INFO_CACHE: DashMap<u32, CachedKeyspaceEncryptionInfo> =
-        DashMap::new();
+#[derive(Default)]
+pub(crate) struct KeyspaceEncryptionInfoCache {
+    entries: DashMap<u32, CachedKeyspaceEncryptionInfo>,
 }
 
-// NOTE: This cache is only for next-gen keyspace encryption
-// (`ENCRYPTION_META_KEY` / PD file-id based lookup). Legacy encryption keys
-// (`ENCRYPTION_KEY`) are per-shard and are not cached.
-fn get_cached_keyspace_encryption_info(keyspace_id: u32) -> Option<KeyspaceEncryptionInfo> {
-    let entry = KEYSPACE_ENCRYPTION_INFO_CACHE.get(&keyspace_id)?;
-    if entry.cached_at.saturating_elapsed() > KEYSPACE_INFO_CACHE_TTL {
-        // Treat expired entries as cache misses; a subsequent
-        // `set_cached_keyspace_encryption_info` will overwrite stale data.
-        return None;
+impl KeyspaceEncryptionInfoCache {
+    // NOTE: This cache is only for next-gen keyspace encryption
+    // (`ENCRYPTION_META_KEY` / PD file-id based lookup). Legacy encryption keys
+    // (`ENCRYPTION_KEY`) are per-shard and are not cached.
+    fn get(&self, keyspace_id: u32) -> Option<KeyspaceEncryptionInfo> {
+        let entry = self.entries.get(&keyspace_id)?;
+        if entry.cached_at.saturating_elapsed() > KEYSPACE_INFO_CACHE_TTL {
+            // Treat expired entries as cache misses; a subsequent `set` will
+            // overwrite stale data.
+            return None;
+        }
+        Some(entry.info.clone())
     }
-    Some(entry.info.clone())
-}
 
-fn set_cached_keyspace_encryption_info(keyspace_id: u32, info: KeyspaceEncryptionInfo) {
-    KEYSPACE_ENCRYPTION_INFO_CACHE.insert(
-        keyspace_id,
-        CachedKeyspaceEncryptionInfo {
-            info,
-            cached_at: tikv_util::time::Instant::now_coarse(),
-        },
-    );
+    fn set(&self, keyspace_id: u32, info: KeyspaceEncryptionInfo) {
+        self.entries.insert(
+            keyspace_id,
+            CachedKeyspaceEncryptionInfo {
+                info,
+                cached_at: tikv_util::time::Instant::now_coarse(),
+            },
+        );
+    }
 }
 
 async fn get_encryption_meta_by_keyspace_id(
@@ -99,6 +100,7 @@ async fn get_encryption_meta_by_keyspace_id(
 }
 
 async fn load_encryption_key_from_shard_meta(
+    cache: &KeyspaceEncryptionInfoCache,
     keyspace_id: u32,
     pd_client: Arc<dyn PdClient>,
     encryption_key_manager: Arc<EncryptionKeyManager>,
@@ -132,7 +134,7 @@ async fn load_encryption_key_from_shard_meta(
 
     match encryption_key.as_ref() {
         None => {
-            set_cached_keyspace_encryption_info(keyspace_id, KeyspaceEncryptionInfo::Unencrypted);
+            cache.set(keyspace_id, KeyspaceEncryptionInfo::Unencrypted);
             info!(
                 "CMEK config not found for keyspace";
                 "keyspace_id" => keyspace_id,
@@ -152,10 +154,7 @@ async fn load_encryption_key_from_shard_meta(
                 "keyspace_id" => keyspace_id,
                 "key_id" => ?key.get_key_id(),
             );
-            set_cached_keyspace_encryption_info(
-                keyspace_id,
-                KeyspaceEncryptionInfo::Encrypted(key.clone()),
-            );
+            cache.set(keyspace_id, KeyspaceEncryptionInfo::Encrypted(key.clone()));
         }
     }
 
@@ -181,6 +180,7 @@ async fn load_encryption_key_from_shard_meta(
 /// TODO: backfill PD `current_file_id` for such cases to simplify the worker
 /// logic and eventually remove the shard-meta fallback.
 pub(crate) async fn load_encryption_key_for_keyspace(
+    cache: &KeyspaceEncryptionInfoCache,
     keyspace_id: u32,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
@@ -189,7 +189,7 @@ pub(crate) async fn load_encryption_key_for_keyspace(
 ) -> Result<Option<EncryptionKey>> {
     // Fast path: keyspace-level cache only covers next-gen keyspace encryption
     // meta.
-    if let Some(info) = get_cached_keyspace_encryption_info(keyspace_id) {
+    if let Some(info) = cache.get(keyspace_id) {
         return Ok(match info {
             KeyspaceEncryptionInfo::Unencrypted => None,
             KeyspaceEncryptionInfo::Encrypted(key) => Some(key),
@@ -202,7 +202,7 @@ pub(crate) async fn load_encryption_key_for_keyspace(
 
     match selection {
         KeyspaceEncryptionMetaId::Unencrypted => {
-            set_cached_keyspace_encryption_info(keyspace_id, KeyspaceEncryptionInfo::Unencrypted);
+            cache.set(keyspace_id, KeyspaceEncryptionInfo::Unencrypted);
             info!(
                 "CMEK encryption not enabled for keyspace";
                 "keyspace_id" => keyspace_id,
@@ -223,10 +223,7 @@ pub(crate) async fn load_encryption_key_for_keyspace(
                 "key_id" => ?key.get_key_id(),
                 "current_file_id" => current_file_id,
             );
-            set_cached_keyspace_encryption_info(
-                keyspace_id,
-                KeyspaceEncryptionInfo::Encrypted(key.clone()),
-            );
+            cache.set(keyspace_id, KeyspaceEncryptionInfo::Encrypted(key.clone()));
             return Ok(Some(key));
         }
         KeyspaceEncryptionMetaId::UnavailableInPd => {
@@ -235,10 +232,30 @@ pub(crate) async fn load_encryption_key_for_keyspace(
     }
 
     load_encryption_key_from_shard_meta(
+        cache,
         keyspace_id,
         pd_client,
         encryption_key_manager,
         legacy_master_key,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keyspace_encryption_info_cache_isolated_between_workers() {
+        let first_worker_cache = KeyspaceEncryptionInfoCache::default();
+        let second_worker_cache = KeyspaceEncryptionInfoCache::default();
+
+        first_worker_cache.set(1, KeyspaceEncryptionInfo::Unencrypted);
+
+        assert!(matches!(
+            first_worker_cache.get(1),
+            Some(KeyspaceEncryptionInfo::Unencrypted)
+        ));
+        assert!(second_worker_cache.get(1).is_none());
+    }
 }
