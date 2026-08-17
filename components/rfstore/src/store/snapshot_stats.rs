@@ -5,7 +5,7 @@ use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use kvproto::pdpb::SnapshotStat;
 use tikv_util::time::Instant;
 
-use super::metrics::SNAPSHOT_STAT_COUNTER_VEC;
+use super::metrics::{SNAPSHOT_STAT_COUNTER_VEC, SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC};
 
 const SNAPSHOT_TIMING_CONTEXT_MAGIC: &[u8; 4] = b"CSES";
 const SNAPSHOT_TIMING_CONTEXT_VERSION: u8 = 1;
@@ -99,12 +99,14 @@ pub(crate) fn build_snapshot_stat(
         return None;
     }
 
-    let waiting_duration = pending
+    let explicit_wait_duration = pending
         .source_wait_duration
         .saturating_add(target_wait_duration);
     let send_duration = total_duration
         .saturating_sub(pending.generate_duration)
-        .saturating_sub(waiting_duration);
+        .saturating_sub(explicit_wait_duration);
+    let execution_duration = pending.generate_duration.saturating_add(send_duration);
+    let waiting_duration = total_duration.saturating_sub(execution_duration);
 
     let mut stat = SnapshotStat::default();
     stat.set_region_id(region_id);
@@ -112,6 +114,15 @@ pub(crate) fn build_snapshot_stat(
     stat.set_send_duration_sec(send_duration.as_secs());
     stat.set_total_duration_sec(total_duration.as_secs());
     stat.set_transport_size(pending.transport_size);
+    SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC
+        .execution
+        .observe(execution_duration.as_secs_f64());
+    SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC
+        .waiting
+        .observe(waiting_duration.as_secs_f64());
+    SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC
+        .total
+        .observe(total_duration.as_secs_f64());
     Some(stat)
 }
 
@@ -153,6 +164,13 @@ mod tests {
 
     #[test]
     fn test_snapshot_stat_excludes_waiting_from_send_duration() {
+        let execution_sum = SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC
+            .execution
+            .get_sample_sum();
+        let waiting_sum = SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC
+            .waiting
+            .get_sample_sum();
+        let total_sum = SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC.total.get_sample_sum();
         let started_at = Instant::now_coarse();
         let pending = PendingSnapshotTiming {
             snapshot_index: 42,
@@ -175,6 +193,22 @@ mod tests {
         assert_eq!(stat.get_send_duration_sec(), 10);
         assert_eq!(stat.get_total_duration_sec(), 20);
         assert_eq!(stat.get_transport_size(), 1024);
+        assert_eq!(
+            SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC
+                .execution
+                .get_sample_sum(),
+            execution_sum + 12.0
+        );
+        assert_eq!(
+            SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC
+                .waiting
+                .get_sample_sum(),
+            waiting_sum + 8.0
+        );
+        assert_eq!(
+            SNAPSHOT_STAT_DURATION_HISTOGRAM_VEC.total.get_sample_sum(),
+            total_sum + 20.0
+        );
     }
 
     #[test]
