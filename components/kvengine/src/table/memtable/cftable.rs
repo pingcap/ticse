@@ -43,7 +43,7 @@ impl Default for CfTable {
 
 impl CfTable {
     pub fn new() -> Self {
-        Self::with_implementation(MemTableImplementation::Arena)
+        Self::with_implementation(MemTableImplementation::default())
     }
 
     pub(crate) fn with_implementation(implementation: MemTableImplementation) -> Self {
@@ -124,7 +124,7 @@ impl Default for CfTableCore {
 
 impl CfTableCore {
     pub fn new() -> Self {
-        Self::with_implementation(MemTableImplementation::Arena)
+        Self::with_implementation(MemTableImplementation::default())
     }
 
     fn with_implementation(implementation: MemTableImplementation) -> Self {
@@ -249,15 +249,14 @@ impl CfTableCore {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::table::{InnerKey, memtable::WriteBatch};
 
     #[test]
     fn test_memtable_implementation_selection_and_split() {
-        let arena = CfTable::new();
-        assert_eq!(arena.implementation(), MemTableImplementation::Arena);
-
-        let crossbeam = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        let crossbeam = CfTable::new();
         assert_eq!(
             crossbeam.implementation(),
             MemTableImplementation::Crossbeam
@@ -270,12 +269,26 @@ mod tests {
             crossbeam.new_split().implementation(),
             MemTableImplementation::Crossbeam
         );
+
+        let arena = CfTable::with_implementation(MemTableImplementation::Arena);
+        assert_eq!(arena.implementation(), MemTableImplementation::Arena);
+        assert_eq!(
+            arena.new_empty_like().implementation(),
+            MemTableImplementation::Arena
+        );
+        assert_eq!(
+            arena.new_split().implementation(),
+            MemTableImplementation::Arena
+        );
+        assert!(!SkipList::default().supports_get_hint());
     }
 
     /// Test basic operations on an empty CfTable
-    #[test]
-    fn test_empty_cftable() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_empty_cftable(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Test empty state
         assert!(table.is_empty());
@@ -289,9 +302,11 @@ mod tests {
     }
 
     /// Test version management
-    #[test]
-    fn test_version_management() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_version_management(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Set and verify version
         table.set_snap_version(SnapVersion::from(42));
@@ -308,9 +323,11 @@ mod tests {
     }
 
     /// Test force switch functionality
-    #[test]
-    fn test_force_switch() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_force_switch(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
         assert!(!table.is_force_switch());
 
         table.set_force_switch();
@@ -322,9 +339,11 @@ mod tests {
     }
 
     /// Test data operations across different CFs
-    #[test]
-    fn test_cf_operations() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_cf_operations(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Write data to different CFs
         let mut kv_size = 0;
@@ -364,9 +383,11 @@ mod tests {
     }
 
     /// Test data bound checking
-    #[test]
-    fn test_data_bound_checking() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_data_bound_checking(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Insert test data
         let cf = WRITE_CF;
@@ -392,9 +413,11 @@ mod tests {
     }
 
     /// Test properties management
-    #[test]
-    fn test_properties() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_properties(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Initially no properties
         assert!(table.get_properties().is_none());
@@ -409,9 +432,11 @@ mod tests {
     }
 
     /// Test data max timestamp
-    #[test]
-    fn test_data_max_ts() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_data_max_ts(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Write data with different timestamps to different CFs
         let write_cf = table.get_cf(WRITE_CF);

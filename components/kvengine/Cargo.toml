@@ -87,7 +87,6 @@ quick_cache = { workspace = true }
 rand = { workspace = true }
 recovery = { workspace = true }
 regex = { workspace = true }
-rocksdb = { workspace = true }
 rusoto_core = { workspace = true }
 rusoto_credential = { workspace = true }
 rusoto_mock = { workspace = true }

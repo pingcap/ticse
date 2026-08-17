@@ -17,7 +17,6 @@ collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crossbeam = { workspace = true }
 encryption_export = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 fail = { workspace = true }
 file_system = { workspace = true }

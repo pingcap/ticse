@@ -3880,6 +3880,72 @@ fn search_packed(file: &PackedFile, table_id: i64, index_id: i64, term: &str) ->
     })
 }
 
+#[test]
+fn test_store_usage_stats_excludes_fts_from_row_size() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 41;
+    let index_id = 1;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let l0_id = id();
+    let l0_file = put_packed(
+        &engine,
+        l0_id,
+        new_packed(l0_id, 500).lp(table_id, index_id, |d| {
+            d(8, 220, false, "store usage doc");
+            d(11, 210, false, "store usage doc");
+        }),
+    );
+    let fts_size = l0_file.file().size();
+
+    let before = engine.collect_store_usage_stats();
+    let mut levels = FtsLevels::default();
+    levels.track_index(table_id, index_id);
+    levels.mut_l0(|files| files.push(l0_file));
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_fts_levels(levels);
+    shard.set_data(builder.build());
+    shard.set_active(true);
+    shard.refresh_estimated_size_and_entries();
+
+    let after = engine.collect_store_usage_stats();
+    assert_eq!(
+        after.row_size, before.row_size,
+        "row_size must stay row-only when FTS files are added"
+    );
+    assert_eq!(after.leader_fts_size, before.leader_fts_size + fts_size);
+    assert_eq!(after.leader_columnar_size, before.leader_columnar_size);
+    assert_eq!(after.leader_vector_size, before.leader_vector_size);
+    assert_eq!(after.leader_row_size, after.row_size);
+
+    let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
+    assert_eq!(
+        after.row_size
+            + after.leader_columnar_size
+            + after.leader_fts_size
+            + after.leader_vector_size,
+        engine_stats.total_data_size
+    );
+    assert_eq!(
+        after.leader_fts_size,
+        engine_stats
+            .fts_levels
+            .iter()
+            .map(|l| l.data_size)
+            .sum::<u64>()
+    );
+
+    shard.set_active(false);
+    let inactive = engine.collect_store_usage_stats();
+    assert_eq!(inactive.row_size, after.row_size);
+    assert_eq!(inactive.leader_row_size, 0);
+    assert_eq!(inactive.leader_fts_size, 0);
+}
+
 fn search_l2(file: &EDedicatedFile, term: &str) -> Vec<u32> {
     block_on(async {
         let dedicated = file.as_int().unwrap();
