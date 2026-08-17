@@ -105,7 +105,9 @@ pub fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalFieldTyp
                 PhysicalFieldType::I64
             }
         }
-        FieldTypeTp::Bit | FieldTypeTp::Year => PhysicalFieldType::U64,
+        // TiDB encodes BIT, YEAR and ENUM with unsigned integer semantics in
+        // the proto / columnar path, so exact FTS can index them natively.
+        FieldTypeTp::Bit | FieldTypeTp::Year | FieldTypeTp::Enum => PhysicalFieldType::U64,
         FieldTypeTp::Float | FieldTypeTp::Double => PhysicalFieldType::F64,
         FieldTypeTp::Date
         | FieldTypeTp::DateTime
@@ -134,7 +136,6 @@ pub fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalFieldTyp
         | FieldTypeTp::Null
         | FieldTypeTp::NewDecimal
         | FieldTypeTp::Json
-        | FieldTypeTp::Enum
         | FieldTypeTp::Set
         | FieldTypeTp::Geometry
         | FieldTypeTp::TiDbVectorFloat32 => {
@@ -227,6 +228,25 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn enum_exact_values_resolve_and_decode_as_u64() -> Result<()> {
+        let column = column(FieldTypeTp::Enum, Collation::Utf8Mb4GeneralCi);
+        assert_eq!(exact_physical_field_type(&column)?, PhysicalFieldType::U64);
+
+        let OwnedValue::U64(empty) = exact_value_from_column_buffer(&column, &0_u64.to_le_bytes())?
+        else {
+            panic!("expected u64 exact value for enum");
+        };
+        assert_eq!(empty, 0);
+
+        let OwnedValue::U64(named) = exact_value_from_column_buffer(&column, &7_u64.to_le_bytes())?
+        else {
+            panic!("expected u64 exact value for enum");
+        };
+        assert_eq!(named, 7);
         Ok(())
     }
 

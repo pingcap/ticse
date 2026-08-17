@@ -219,6 +219,12 @@ mod tests {
                 PhysicalFieldType::F64,
             ),
             (
+                FieldTypeTp::Enum,
+                false,
+                Collation::Utf8Mb4GeneralCi,
+                PhysicalFieldType::U64,
+            ),
+            (
                 FieldTypeTp::VarString,
                 false,
                 Collation::Utf8Mb4GeneralCi,
