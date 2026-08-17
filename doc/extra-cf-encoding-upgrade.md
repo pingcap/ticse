@@ -93,17 +93,20 @@ curl -X POST http://127.0.0.1:20180/txn-status/activate-v1 \
 Use `keyspace-id` to scope one keyspace. The operation is idempotent. A follower
 reports `not-leader`; invoke every Store and retry until every local replica
 reports `already-active`. Before proposing activation, the endpoint enumerates
-every non-TiFlash Store from PD and every remote compactor registered on the
-Store, then requires an exact v1 transaction-status capability and compactor
-protocol match from each reader. An old or unreachable enumerated reader fails
-activation with HTTP 412. The request flag is still an explicit operator
-confirmation that the deployment is complete; it does not replace these online
-checks.
+every non-TiFlash Store from PD. Each Store capability endpoint reports its
+effective `compaction-request-version` and probes every remote compactor
+registered on that Store. Activation requires an exact v1 transaction-status
+capability and v4 compactor protocol from every Store and worker. An old,
+misconfigured, or unreachable reader fails activation with HTTP 412. The
+request flag is still an explicit operator confirmation that the deployment is
+complete; it does not replace these online checks.
 
 A v4 remote compactor accepts v3 requests during the worker-first rolling
 upgrade because those requests can reference only the original three CFs. Its
 capability endpoint still reports v4, and activation requires that exact report
-before any Store may create four-CF data.
+before any Store may create four-CF data. Active/Drained shards and requests
+that carry CF3 or a drain proof are always labelled v4; a v3-labelled request
+with those fields fails closed at the worker.
 
 Activation records a Raft/SnapVersion boundary per Region. Later writes use the
 prefix-safe CF, while historical replay at or before the boundary remains
@@ -112,8 +115,10 @@ status records and persists the `Drained` proof. A committed split copies the
 split-time `Legacy` or `Drained` state into every child property. Metadata and
 KvEngine apply validate that replicated payload instead of reconstructing the
 past from the current shard property; a later merge or restore may already
-have reopened the parent to `Active` when the split is replayed. Child
-SnapVersions likewise use the split payload's snapshot `base_version`, not a
+have reopened the parent to `Active` when the split is replayed. In that case
+children remain `Active`, preserve all possible legacy files, and require a new
+drain proof rather than inheriting the stale `Drained` proof. Child SnapVersions
+likewise use the split payload's snapshot `base_version`, not a
 later rebased live parent. The state machine is:
 
 ```text

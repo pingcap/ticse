@@ -1329,8 +1329,19 @@ impl ShardMeta {
             "{}",
             SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG
         );
+        // A later merge/restore may have imported legacy files and reopened a
+        // shard after this historical split entry. In that case the split-time
+        // drain proof no longer describes the live files: children must remain
+        // Active and prove another all-file drain before trusting file bounds.
+        let child_txn_status_format = if old_txn_status_format.requires_legacy_drain_before_split()
+            && !split_txn_status_format.requires_legacy_drain_before_split()
+        {
+            old_txn_status_format
+        } else {
+            split_txn_status_format
+        };
         let preserve_legacy_txn_status =
-            split_txn_status_format.requires_legacy_drain_before_split();
+            child_txn_status_format.requires_legacy_drain_before_split();
         let new_shards_len = split.get_new_shards().len();
         let mut new_shards = Vec::with_capacity(new_shards_len);
         let new_ver = old.ver + new_shards_len as u64 - 1;
@@ -1342,7 +1353,7 @@ impl ShardMeta {
             (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
         });
         parent.vector_indexes.clear();
-        parent.replace_txn_status_format_state(split_txn_status_format);
+        parent.replace_txn_status_format_state(child_txn_status_format);
 
         for i in 0..new_shards_len {
             let (start_key, end_key) = get_splitting_start_end(
@@ -1377,7 +1388,7 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            meta.replace_txn_status_format_state(split_txn_status_format);
+            meta.replace_txn_status_format_state(child_txn_status_format);
             if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
                 new_shards.push(meta);
                 continue;
@@ -4366,6 +4377,65 @@ mod tests {
             .unwrap();
         assert!(!left.files.contains_key(&103));
         assert!(right.files.contains_key(&103));
+    }
+
+    #[test]
+    fn test_meta_split_replay_preserves_future_imported_legacy_status_files() {
+        let logical_key: &[u8] = b"k_a";
+        let split_key: &[u8] = b"k_admin";
+        let physical_status_key = encode_extra_txn_status_key(logical_key, 1);
+        assert!(logical_key < split_key);
+        assert!(physical_status_key.as_ref() > split_key);
+
+        let mut parent = ShardMeta::default();
+        parent.engine_id = 1;
+        parent.id = 20;
+        parent.ver = 1;
+        parent.seq = 1;
+        parent.base_version = 1_000;
+        parent.range = ShardRange::new(b"k_", b"k_b");
+        parent.activate_txn_status_at(120);
+
+        let mut legacy_stable = pb::TableCreate::new();
+        legacy_stable.set_id(201);
+        legacy_stable.set_cf(EXTRA_CF as i32);
+        legacy_stable.set_level(1);
+        legacy_stable.set_smallest(physical_status_key.to_vec());
+        legacy_stable.set_biggest(physical_status_key.to_vec());
+        parent.add_file(201, FileMeta::from_table(&legacy_stable));
+
+        let mut legacy_l0 = pb::L0Create::new();
+        legacy_l0.set_id(202);
+        legacy_l0.set_smallest(physical_status_key.to_vec());
+        legacy_l0.set_biggest(physical_status_key.to_vec());
+        parent.add_file(202, FileMeta::from_l0_table(&legacy_l0));
+
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 120,
+            drained_version: 130,
+        };
+        let mut split = pb::Split::new();
+        split.mut_keys().push(split_key.to_vec());
+        for shard_id in [21, 20] {
+            let mut properties = pb::Properties::new();
+            properties.set_shard_id(shard_id);
+            properties.mut_keys().push(TXN_STATUS_FORMAT_KEY.to_owned());
+            properties.mut_values().push(drained.encode().unwrap());
+            split.mut_new_shards().push(properties);
+        }
+
+        let children = parent.apply_split(&split, 31, 1);
+        assert_eq!(children.len(), 2);
+        for child in children {
+            assert_eq!(
+                child.txn_status_format_state().unwrap(),
+                TxnStatusFormatState::Active {
+                    activation_version: 120,
+                }
+            );
+            assert!(child.files.contains_key(&201));
+            assert!(child.files.contains_key(&202));
+        }
     }
 
     #[test]

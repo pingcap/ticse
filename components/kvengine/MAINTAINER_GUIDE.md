@@ -266,9 +266,12 @@ Why:
   committed split copies its validated split-time state into all child
   properties. KvEngine apply uses that replicated proof rather than the live
   parent property, which may already reflect a later merge/restore reopening;
-  inconsistent child states fail closed. It also computes child SnapVersions
-  from the split change set's snapshot `base_version`, not a potentially
-  rebased live parent.
+  inconsistent child states fail closed. If the current live state was reopened
+  to `Active` by a later merge/restore, children remain `Active` and preserve
+  possible legacy files even when the historical split proof was `Drained`;
+  another all-file compaction must establish a new proof before file bounds are
+  trusted. Child SnapVersions use the split change set's snapshot
+  `base_version`, not a potentially rebased live parent.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -643,9 +646,12 @@ Why:
   when selected inputs contain it. Unknown CF indexes still fail closed.
 - Activation must also advance remote-compactor compatibility and reject
   workers that do not preserve the fourth CF before any four-CF file is live.
-  A current worker may execute an explicitly supported previous request version
-  during worker-first rollout, but its capability endpoint reports only the
-  current protocol and activation requires that exact capability.
+  Every Store capability endpoint reports its effective request version and
+  probes all remote compactors registered on that Store. A current worker may
+  execute an explicitly supported previous request version during worker-first
+  rollout, but activation requires v4 from every Store and worker. Active or
+  drained shards and requests carrying CF3 or a drain proof always use v4;
+  workers reject those payloads when labelled v3.
 - Each CF has a configured number of levels (CF_LEVELS).
 - L0 files overlap by range; L1+ files are non-overlapping per level.
 

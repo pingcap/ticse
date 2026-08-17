@@ -6,7 +6,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use hyper::{Body, Request, Response, StatusCode, Uri, http::uri::PathAndQuery};
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, TXN_STATUS_ACTIVATION_V1, TXN_STATUS_FORMAT_CAPABILITY_V1,
-    TXN_STATUS_FORMAT_KEY, TxnStatusFormatState, new_change_set,
+    TXN_STATUS_FORMAT_KEY, TXN_STATUS_MIN_COMPACTOR_VERSION, TxnStatusFormatState, new_change_set,
 };
 use pd_client::util::get_all_stores_except_tiflash_async;
 use rfstore::{
@@ -31,9 +31,13 @@ struct TxnStatusReaderCapability {
 
 impl TxnStatusReaderCapability {
     fn current() -> Self {
+        Self::with_compactor_version(CURRENT_COMPACTOR_VERSION)
+    }
+
+    fn with_compactor_version(compactor_version: u32) -> Self {
         Self {
             format_version: TXN_STATUS_FORMAT_CAPABILITY_V1,
-            compactor_version: CURRENT_COMPACTOR_VERSION,
+            compactor_version,
         }
     }
 }
@@ -65,8 +69,11 @@ struct TxnStatusActivationResponse {
 }
 
 impl StatusServer {
-    pub(super) fn txn_status_capability_v1() -> Response<Body> {
-        json_response(StatusCode::OK, &TxnStatusReaderCapability::current())
+    pub(super) async fn txn_status_capability_v1(ctx: StatusContext) -> Response<Body> {
+        match verify_local_reader_capability(ctx).await {
+            Ok(capability) => json_response(StatusCode::OK, &capability),
+            Err(err) => make_response(StatusCode::PRECONDITION_FAILED, err),
+        }
     }
 
     pub(super) async fn activate_txn_status_v1(
@@ -212,6 +219,38 @@ impl StatusServer {
     }
 }
 
+async fn verify_local_reader_capability(
+    ctx: StatusContext,
+) -> Result<TxnStatusReaderCapability, String> {
+    let compactor_version = ctx.kvengine.opts.compaction_request_version;
+    let capability = store_reader_capability(compactor_version)?;
+
+    let security_mgr = SecurityManager::new(&ctx.security_config)
+        .map_err(|err| format!("create local compactor capability probe client: {err}"))?;
+    let client = security_mgr
+        .http_client(hyper::Client::builder())
+        .map_err(|err| format!("create local compactor capability probe client: {err}"))?;
+    verify_remote_compactor_capabilities(&client, ctx.kvengine.comp_client.get_remote_compactors())
+        .await?;
+    Ok(capability)
+}
+
+fn store_reader_capability(compactor_version: u32) -> Result<TxnStatusReaderCapability, String> {
+    if compactor_version < TXN_STATUS_MIN_COMPACTOR_VERSION {
+        return Err(format!(
+            "Store compaction-request-version {compactor_version} is below transaction-status minimum {TXN_STATUS_MIN_COMPACTOR_VERSION}"
+        ));
+    }
+    let capability = TxnStatusReaderCapability::with_compactor_version(compactor_version);
+    if capability != TxnStatusReaderCapability::current() {
+        return Err(format!(
+            "Store reported {capability:?}, expected {:?}",
+            TxnStatusReaderCapability::current()
+        ));
+    }
+    Ok(capability)
+}
+
 async fn verify_reader_capabilities(ctx: StatusContext) -> Result<(), String> {
     let security_mgr = SecurityManager::new(&ctx.security_config)
         .map_err(|err| format!("create capability probe client: {err}"))?;
@@ -222,8 +261,7 @@ async fn verify_reader_capabilities(ctx: StatusContext) -> Result<(), String> {
         .await
         .map_err(|err| format!("list Stores for capability check: {err}"))?;
 
-    let mut targets =
-        Vec::with_capacity(stores.len() + ctx.kvengine.comp_client.get_remote_compactors().len());
+    let mut targets = Vec::with_capacity(stores.len());
     for store in stores {
         if store.status_address.is_empty() {
             return Err(format!(
@@ -236,11 +274,25 @@ async fn verify_reader_capabilities(ctx: StatusContext) -> Result<(), String> {
             .map_err(|err| format!("build capability URI for Store {}: {err}", store.id))?;
         targets.push((format!("Store {}", store.id), uri));
     }
-    for remote_url in ctx.kvengine.comp_client.get_remote_compactors() {
+    verify_capability_targets(&client, targets).await
+}
+
+async fn verify_remote_compactor_capabilities(
+    client: &HttpClient,
+    remote_urls: Vec<String>,
+) -> Result<(), String> {
+    let mut targets = Vec::with_capacity(remote_urls.len());
+    for remote_url in remote_urls {
         let uri = remote_compactor_capability_uri(&remote_url)?;
         targets.push((format!("remote compactor {remote_url}"), uri));
     }
+    verify_capability_targets(client, targets).await
+}
 
+async fn verify_capability_targets(
+    client: &HttpClient,
+    targets: Vec<(String, Uri)>,
+) -> Result<(), String> {
     let mut checks = FuturesUnordered::new();
     for (target, uri) in targets {
         let client = client.clone();
@@ -363,13 +415,16 @@ mod tests {
         .unwrap_err();
     }
 
-    #[tokio::test]
-    async fn test_capability_endpoint_reports_current_reader_protocols() {
-        let response = StatusServer::txn_status_capability_v1();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        let capability: TxnStatusReaderCapability = serde_json::from_slice(&body).unwrap();
-        assert_eq!(capability, TxnStatusReaderCapability::current());
+    #[test]
+    fn test_capability_tracks_effective_compaction_request_version() {
+        let err = store_reader_capability(TXN_STATUS_MIN_COMPACTOR_VERSION - 1).unwrap_err();
+        assert!(err.contains("below transaction-status minimum"));
+        assert_eq!(
+            store_reader_capability(CURRENT_COMPACTOR_VERSION).unwrap(),
+            TxnStatusReaderCapability::current()
+        );
+        let err = store_reader_capability(CURRENT_COMPACTOR_VERSION + 1).unwrap_err();
+        assert!(err.contains("expected"));
     }
 
     #[test]
@@ -408,5 +463,32 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("HTTP 404"), "unexpected error: {}", err);
         missing_server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_each_store_checks_its_own_remote_compactor_set() {
+        let client = capability_client().await;
+        let current = serde_json::to_string(&TxnStatusReaderCapability::current()).unwrap();
+        let old = serde_json::to_string(&TxnStatusReaderCapability::with_compactor_version(
+            TXN_STATUS_MIN_COMPACTOR_VERSION - 1,
+        ))
+        .unwrap();
+        let (current_uri, current_server) =
+            serve_capability_response(StatusCode::OK, current).await;
+        let (old_uri, old_server) = serve_capability_response(StatusCode::OK, old).await;
+
+        verify_remote_compactor_capabilities(&client, vec![current_uri.to_string()])
+            .await
+            .unwrap();
+        let err = verify_remote_compactor_capabilities(
+            &client,
+            vec![current_uri.to_string(), old_uri.to_string()],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("expected"), "unexpected error: {}", err);
+
+        current_server.abort();
+        old_server.abort();
     }
 }

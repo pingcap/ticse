@@ -17,6 +17,8 @@ use hyper::{
     server::accept::Accept,
     service::{make_service_fn, service_fn},
 };
+#[cfg(test)]
+use kvengine::is_compatible_compactor_version;
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
@@ -24,7 +26,7 @@ use kvengine::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
-    is_compatible_compactor_version, local_compact,
+    local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
         ChecksumType,
@@ -337,9 +339,9 @@ async fn execute_remote_compaction(
     let checksum_type = ctx.checksum_type;
     let master_key = ctx.master_key.clone();
 
-    if !is_compatible_compactor_version(comp_req.compactor_version) {
+    if !comp_req.has_compatible_protocol_version() {
         warn!(
-            "received incompatible compactor-version({}); worker version is {}. Request: {:?}",
+            "received incompatible compactor-version({}); worker version is {} or request requires transaction-status protocol v4. Request: {:?}",
             comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
         );
         let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");

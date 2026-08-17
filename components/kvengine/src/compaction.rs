@@ -61,7 +61,8 @@ use crate::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
         RemoteCompaction, RemoteCompactorIsBusy, TableError,
     },
-    Iterator, LOCK_CF, TXN_STATUS_CF, TxnStatusEvent, TxnStatusValue, WRITE_CF, dfs,
+    Iterator, LOCK_CF, TXN_STATUS_CF, TxnStatusEvent, TxnStatusFormatState, TxnStatusValue,
+    WRITE_CF, dfs,
     dfs::FileType,
     metrics::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
@@ -129,6 +130,20 @@ fn validate_l0_compaction_cf_count(compaction: &L0Compaction) -> Result<()> {
     }
     Err(CompactionNotRetryable(format!(
         "unsupported L0 compaction CF count {count}, max {NUM_CFS}"
+    )))
+}
+
+fn validate_l0_compactor_version(
+    req: &CompactionRequest,
+    l0_table: &sstable::L0Table,
+) -> Result<()> {
+    let num_cfs = l0_table.persisted_num_cfs();
+    if req.compactor_version >= TXN_STATUS_MIN_COMPACTOR_VERSION || num_cfs <= ACTIVE_NUM_CFS {
+        return Ok(());
+    }
+    Err(CompactionNotRetryable(format!(
+        "compactor protocol v{} cannot read L0 input with {num_cfs} persisted CFs",
+        req.compactor_version
     )))
 }
 
@@ -405,7 +420,10 @@ impl CompactionClient {
         }
     }
 
-    pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+    pub(crate) async fn compact(&self, mut req: CompactionRequest) -> Result<pb::ChangeSet> {
+        if req.requires_txn_status_compactor_v4() {
+            req.require_txn_status_compactor_v4();
+        }
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
                 current_data_key_from_encryption_meta_bytes(
@@ -543,6 +561,9 @@ impl CompactionClient {
 /// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
 /// new feature to remote compactor.
 pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
+/// First compactor protocol that understands `TXN_STATUS_CF` and the drain
+/// proof carried by major compaction.
+pub const TXN_STATUS_MIN_COMPACTOR_VERSION: u32 = 4;
 /// Oldest request version the current worker can execute without changing its
 /// semantics. Version 3 requests contain only the original three CFs; all v4
 /// request additions are optional or derived by the v4 worker.
@@ -642,6 +663,42 @@ impl std::fmt::Debug for CompactionRequest {
 }
 
 impl CompactionRequest {
+    /// Returns whether this request contains transaction-status fields that a
+    /// v3 compactor cannot interpret safely.
+    pub fn requires_txn_status_compactor_v4(&self) -> bool {
+        match &self.compaction_tp {
+            CompactionType::Major(major) => {
+                major.txn_status_drain_activation_version != 0
+                    || major
+                        .ln_tables
+                        .get(&TXN_STATUS_CF)
+                        .is_some_and(|levels| levels.iter().any(|(_, files)| !files.is_empty()))
+            }
+            // The scheduler adds one slot per CF present in the selected L0
+            // inputs. The txn-status slot is therefore a protocol signal even
+            // when there is no overlapping txn-status L1 file.
+            CompactionType::L0(l0) => l0.multi_cf_l1_tables.len() > TXN_STATUS_CF,
+            CompactionType::L1Plus(l1_plus) => l1_plus.cf == TXN_STATUS_CF as isize,
+            CompactionType::InPlaceWithColumnar(inplace) => inplace
+                .file_ids
+                .iter()
+                .any(|(_, _, cf)| *cf == TXN_STATUS_CF as i32),
+            _ => false,
+        }
+    }
+
+    /// Returns whether this binary can execute the labelled request protocol
+    /// without silently dropping transaction-status data or proof fields.
+    pub fn has_compatible_protocol_version(&self) -> bool {
+        is_compatible_compactor_version(self.compactor_version)
+            && (!self.requires_txn_status_compactor_v4()
+                || self.compactor_version >= TXN_STATUS_MIN_COMPACTOR_VERSION)
+    }
+
+    fn require_txn_status_compactor_v4(&mut self) {
+        self.compactor_version = self.compactor_version.max(TXN_STATUS_MIN_COMPACTOR_VERSION);
+    }
+
     pub fn inner_start(&self) -> InnerKey<'_> {
         InnerKey::from_outer_key(&self.outer_start)
     }
@@ -1492,7 +1549,7 @@ impl Engine {
             .unwrap_or_default()
             .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
-        self.new_compact_request(
+        let mut request = self.new_compact_request(
             shard.engine_id,
             shard.id,
             shard.ver,
@@ -1500,7 +1557,14 @@ impl Engine {
             inner_key_off,
             exported_encryption_key,
             exported_encryption_meta,
-        )
+        );
+        if !matches!(
+            shard.txn_status_format_state(),
+            Ok(TxnStatusFormatState::Legacy)
+        ) {
+            request.require_txn_status_compactor_v4();
+        }
+        request
     }
 
     pub(crate) fn new_compact_request_with_meta(&self, meta: &ShardMeta) -> CompactionRequest {
@@ -1514,7 +1578,7 @@ impl Engine {
             .get(ENCRYPTION_META_KEY)
             .unwrap_or_default()
             .to_vec();
-        self.new_compact_request(
+        let mut request = self.new_compact_request(
             meta.engine_id,
             meta.id,
             meta.ver,
@@ -1522,7 +1586,14 @@ impl Engine {
             meta.inner_key_off,
             exported_encryption_key,
             exported_encryption_meta,
-        )
+        );
+        if !matches!(
+            meta.txn_status_format_state(),
+            Ok(TxnStatusFormatState::Legacy)
+        ) {
+            request.require_txn_status_compactor_v4();
+        }
+        request
     }
 
     fn new_compact_request(
@@ -4583,18 +4654,27 @@ async fn load_table_files_from_dfs(
     Ok(files)
 }
 
+fn open_l0_table_for_compaction(
+    file: Arc<dyn File>,
+    encryption_key: Option<EncryptionKey>,
+    req: &CompactionRequest,
+) -> Result<sstable::L0Table> {
+    let encryption_state = encryption_key.to_encryption_state();
+    let table = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
+        .unwrap()
+        .unwrap();
+    validate_l0_compactor_version(req, &table)?;
+    Ok(table)
+}
+
 fn files_to_l0_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
-) -> Vec<sstable::L0Table> {
+    req: &CompactionRequest,
+) -> Result<Vec<sstable::L0Table>> {
     files
         .into_iter()
-        .map(|f| {
-            let encryption_state = encryption_key.to_encryption_state();
-            sstable::L0Table::new(f, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap()
-        })
+        .map(|file| open_l0_table_for_compaction(file, encryption_key.clone(), req))
         .collect()
 }
 
@@ -4874,10 +4954,10 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if !is_compatible_compactor_version(req.compactor_version) {
+    if !req.has_compatible_protocol_version() {
         return Err(CompactionNotRetryable(format!(
-            "invalid compactor_version {}",
-            req.compactor_version
+            "invalid compactor_version {} for compaction request",
+            req.compactor_version,
         )));
     }
     let mut cs = pb::ChangeSet::new();
@@ -5166,10 +5246,7 @@ async fn compact_destroy_range(
         deletes.push(delete);
         let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap();
+            let t = open_l0_table_for_compaction(file, ctx.encryption_key.clone(), req)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new_with_num_cfs(
@@ -5478,10 +5555,7 @@ async fn compact_truncate_ts(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap();
+            let t = open_l0_table_for_compaction(file, ctx.encryption_key.clone(), req)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new_with_num_cfs(
@@ -5774,10 +5848,7 @@ async fn compact_trim_over_bound(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap();
+            let t = open_l0_table_for_compaction(file, ctx.encryption_key.clone(), req)?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new_with_num_cfs(
@@ -6959,7 +7030,7 @@ async fn l0_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone(), req)?;
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables.
     for l0_tbl in &l0_tbls {
@@ -7142,7 +7213,7 @@ async fn major_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone(), req)?;
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables (sum across all CFs).
     for l0_tbl in &l0_tbls {
@@ -7421,7 +7492,7 @@ async fn columnar_major_compact_for_add_tables(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone(), ctx.req.as_ref())?;
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     let mut tbls = vec![];
     for l0_tbl in &l0_tbls {
@@ -7762,7 +7833,7 @@ async fn convert_row_file_to_columnar_file(
         ctx.for_restore,
     )
     .await?;
-    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone(), ctx.req.as_ref())?;
     for l0_tbl in &l0_tbls {
         if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
             stats.input_kv_from_sst += tbl.kv_size;
@@ -9328,6 +9399,52 @@ mod tests {
         table.new_iterator(false, false)
     }
 
+    fn build_four_cf_l0_file_for_protocol_test() -> Arc<dyn File> {
+        let id = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed);
+        let mut builder =
+            L0Builder::new_with_num_cfs(id, 1024, 1.into(), ChecksumType::Crc32, None, NUM_CFS);
+        let value = table::Value::new_with_version(b"status", 1);
+        builder
+            .add(WRITE_CF, InnerKey::from_inner_buf(b"key"), &value, None)
+            .unwrap();
+        let (_, data) = builder.finish().unwrap();
+        let file: Arc<dyn File> = Arc::new(InMemFile::new(id, data));
+        let table = sstable::L0Table::new(
+            file.clone(),
+            BlockCache::None,
+            false,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(table.persisted_num_cfs(), NUM_CFS);
+        assert!(table.get_cf(TXN_STATUS_CF).is_none());
+        file
+    }
+
+    fn assert_v3_request_rejects_four_cf_l0_input(compaction_tp: CompactionType) {
+        let request = CompactionRequest {
+            compactor_version: TXN_STATUS_MIN_COMPACTOR_VERSION - 1,
+            compaction_tp,
+            ..Default::default()
+        };
+        assert!(request.has_compatible_protocol_version());
+
+        let l0_files = vec![build_four_cf_l0_file_for_protocol_test()];
+        assert!(matches!(
+            files_to_l0_tables(l0_files, None, &request),
+            Err(CompactionNotRetryable(_))
+        ));
+    }
+
+    fn inplace_l0_compaction_for_protocol_test(spec: InPlaceCompaction) -> CompactionType {
+        CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx {
+            file_ids: vec![(100, 0, -1)],
+            spec,
+            ..Default::default()
+        })
+    }
+
     fn truncate_txn_status_for_test(
         entries: Vec<(&'static [u8], u64, Vec<TxnStatusEvent>)>,
         truncate_ts: u64,
@@ -9412,6 +9529,121 @@ mod tests {
         assert_eq!(
             l1_plus_compaction_metrics_type(true, 3, 3),
             COMPACTION_TYPE_L1_PLUS_FILE_GC_L3
+        );
+    }
+
+    #[test]
+    fn test_v3_request_rejects_txn_status_payloads() {
+        let mut request = CompactionRequest {
+            compactor_version: TXN_STATUS_MIN_COMPACTOR_VERSION - 1,
+            ..Default::default()
+        };
+
+        let mut major = MajorCompaction::default();
+        major.txn_status_drain_activation_version = 10;
+        request.compaction_tp = CompactionType::Major(major);
+        assert!(request.requires_txn_status_compactor_v4());
+        assert!(!request.has_compatible_protocol_version());
+
+        let mut major = MajorCompaction::default();
+        major.ln_tables.insert(TXN_STATUS_CF, vec![(1, vec![100])]);
+        request.compaction_tp = CompactionType::Major(major);
+        assert!(!request.has_compatible_protocol_version());
+
+        let mut l0 = L0Compaction::default();
+        l0.multi_cf_l1_tables.resize(ACTIVE_NUM_CFS, Vec::new());
+        request.compaction_tp = CompactionType::L0(l0);
+        assert!(request.has_compatible_protocol_version());
+        let CompactionType::L0(l0) = &mut request.compaction_tp else {
+            unreachable!();
+        };
+        l0.multi_cf_l1_tables.resize(NUM_CFS, Vec::new());
+        assert!(!request.has_compatible_protocol_version());
+
+        request.compaction_tp = CompactionType::L1Plus(L1PlusCompaction {
+            cf: TXN_STATUS_CF as isize,
+            ..Default::default()
+        });
+        assert!(!request.has_compatible_protocol_version());
+
+        request.compaction_tp = CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx {
+            file_ids: vec![(102, 0, TXN_STATUS_CF as i32)],
+            ..Default::default()
+        });
+        assert!(!request.has_compatible_protocol_version());
+
+        request.require_txn_status_compactor_v4();
+        assert_eq!(request.compactor_version, TXN_STATUS_MIN_COMPACTOR_VERSION);
+        assert!(request.has_compatible_protocol_version());
+    }
+
+    #[test]
+    fn test_v3_l0_request_rejects_four_cf_l0_input() {
+        assert_v3_request_rejects_four_cf_l0_input(CompactionType::L0(L0Compaction::default()));
+    }
+
+    #[test]
+    fn test_v3_major_request_rejects_four_cf_l0_input() {
+        assert_v3_request_rejects_four_cf_l0_input(CompactionType::Major(
+            MajorCompaction::default(),
+        ));
+    }
+
+    #[test]
+    fn test_v3_columnar_request_rejects_four_cf_l0_input() {
+        assert_v3_request_rejects_four_cf_l0_input(CompactionType::Columnar(
+            ColumnarCompaction::default(),
+        ));
+    }
+
+    #[test]
+    fn test_v3_columnar_major_request_rejects_four_cf_l0_input() {
+        assert_v3_request_rejects_four_cf_l0_input(CompactionType::ColumnarMajor(
+            ColumnarMajorCompaction::default(),
+        ));
+    }
+
+    #[test]
+    fn test_v3_destroy_range_request_rejects_four_cf_l0_input() {
+        assert_v3_request_rejects_four_cf_l0_input(inplace_l0_compaction_for_protocol_test(
+            InPlaceCompaction::DestroyRange(b"prefix".to_vec()),
+        ));
+    }
+
+    #[test]
+    fn test_v3_truncate_ts_request_rejects_four_cf_l0_input() {
+        assert_v3_request_rejects_four_cf_l0_input(inplace_l0_compaction_for_protocol_test(
+            InPlaceCompaction::TruncateTs(100),
+        ));
+    }
+
+    #[test]
+    fn test_v3_trim_over_bound_request_rejects_four_cf_l0_input() {
+        assert_v3_request_rejects_four_cf_l0_input(inplace_l0_compaction_for_protocol_test(
+            InPlaceCompaction::TrimOverBound,
+        ));
+    }
+
+    #[test]
+    fn test_active_shard_forces_txn_status_compactor_v4() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.compaction_request_version = TXN_STATUS_MIN_COMPACTOR_VERSION - 1;
+            });
+        let shard = engine.get_shard(1).unwrap();
+        assert_eq!(
+            engine
+                .new_compact_request_with_shard(&shard)
+                .compactor_version,
+            TXN_STATUS_MIN_COMPACTOR_VERSION - 1
+        );
+
+        shard.activate_txn_status_at(10);
+        assert_eq!(
+            engine
+                .new_compact_request_with_shard(&shard)
+                .compactor_version,
+            TXN_STATUS_MIN_COMPACTOR_VERSION
         );
     }
 
