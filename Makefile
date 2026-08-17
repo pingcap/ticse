@@ -525,7 +525,7 @@ pre-test:
 	@which cargo-nextest &> /dev/null || cargo install -q cargo-nextest@0.9.85 --locked
 
 UNIT_TEST_PACKAGES := \
-	kvengine rfstore rfengine \
+	file_system kvengine rfstore rfengine \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
@@ -542,11 +542,16 @@ FAILPOINT_CRATES := $(shell for f in $$(grep -rlE '^failpoints[[:space:]]*=' --i
 	done)
 UNIT_TEST_FAILPOINT_FEATURES := $(foreach c,$(filter $(FAILPOINT_CRATES),$(UNIT_TEST_PACKAGES)),$(c)/failpoints)
 
+# The proc I/O accounting tests require Linux procfs and O_DIRECT. Keep them in
+# the existing unit-test build graph without enabling unrelated file_system tests.
+UNIT_TEST_FILTER := not package(file_system) or test(/^io_stats::proc::tests::/)
+
 test-cloud-engine: pre-test
 	cargo nextest run -P ci \
 		$(UNIT_TEST_PACKAGES_STR) \
 		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
-		--tests
+		--tests \
+		-E '$(UNIT_TEST_FILTER)'
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
