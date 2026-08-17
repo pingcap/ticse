@@ -356,7 +356,26 @@ impl SkipListCore {
         self.put_batch_impl(batch, snap, cf);
     }
 
+    /// Inserts a batch while preserving delete markers even when no local
+    /// snapshot is available to prove that an older value exists.
+    ///
+    /// This is used when reconstructing a remotely captured memtable. Dropping
+    /// a tombstone there could expose an older value from a referenced SST.
+    pub fn put_batch_preserve_tombstones(&self, batch: &mut WriteBatch, cf: usize) {
+        self.put_batch_impl_with_tombstone_policy(batch, None, cf, true);
+    }
+
     fn put_batch_impl(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+        self.put_batch_impl_with_tombstone_policy(batch, snap, cf, false);
+    }
+
+    fn put_batch_impl_with_tombstone_policy(
+        &self,
+        batch: &mut WriteBatch,
+        snap: Option<&SnapAccess>,
+        cf: usize,
+        preserve_tombstones: bool,
+    ) {
         let mut hint = self.hint.lock().unwrap();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
@@ -366,13 +385,15 @@ impl SkipListCore {
                 let key = entry.key(&batch.buf);
                 // Do not call `contains_in_older_table` for async table as it is expensive and
                 // requires async execution.
-                if snap
-                    .map(|snap| {
-                        !snap.is_cf_sync(cf)
-                            || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
-                    })
-                    .unwrap_or_default()
+                if preserve_tombstones
+                    || snap
+                        .map(|snap| {
+                            !snap.is_cf_sync(cf)
+                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                        })
+                        .unwrap_or_default()
                 {
+                    batch_max_ts = batch_max_ts.max(entry.version);
                     self.put_with_hint(&batch.buf, entry, &mut hint);
                 } else {
                     self.delete_with_hint(key, &mut hint);

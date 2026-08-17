@@ -1120,6 +1120,9 @@ Storage engine operations.
   `healthy`. Runtime enable and disable use `POST /config` with the
   `rfengine.lightweight-backup` field; there is no DFS-worker-specific POST.
 - Restore shard (ChangeSet based).
+- Online snapshot Store prepare and full-CF Region capture.
+- Metadata-only typed Region file-reference dumps.
+- Source-keyspace `RestoreShard` fence leases.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
 
@@ -1138,6 +1141,37 @@ Design note.
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
 The DFS file read path uses a semaphore to bound concurrency.
+Online `capture` and `file_refs` dumps share a separate per-Store semaphore
+sized to half of the Store's CPU quota, rounded down with a minimum concurrency
+of one, and a 512 MiB response limit. Capture also uses a 1 GiB weighted memory
+budget, charging twice the captured memtable skiplist KV bytes in 16 MiB units.
+The memory permit remains attached to the response body until it is consumed
+or dropped. These endpoints do not consume the legacy snapshot-cache
+concurrency budget. Their CPU-intensive snapshot and response construction
+runs on the Tokio blocking pool instead of occupying the status server's async
+workers.
+
+Online snapshot control endpoints:
+- `POST /kvengine/online-snapshot/prepare` advances the Store backup-ts
+  boundary and returns success only after old tracked transactions drain.
+  Branch timestamps must exclude the zero and maximum sentinels.
+- `GET /kvengine/online-snapshot/capture/<region>` requires that Store prepare
+  and returns V3 full-CF memtable data without entering the legacy snapshot
+  cache path.
+- `GET /kvengine/online-snapshot/file-refs/<region>` returns typed references
+  from one stable `SnapAccess` without entering the snapshot dump path.
+- `PUT`/`DELETE /restore-shard/fence/<keyspace>` install or remove an
+  owner/TTL-scoped fence. Installation first blocks new requests and waits for
+  existing `RestoreShard` activity to drain. A `renew=true` request succeeds
+  only when the same owner's unexpired fence still exists; a Store restart or
+  lease gap is therefore reported to the branch attempt instead of silently
+  creating a new fence. Caller-controlled waits are capped at ten minutes and
+  TTLs at one day; fence expiration uses checked timer arithmetic.
+
+Successful prepare and fence control requests use the HTTP status as their
+complete acknowledgement and return an empty body. Capture responses likewise
+do not echo request identity in headers; consumers validate the structured
+payload and the V3 memtable format instead.
 
 Why.
 - DFS file reads can be large and block the runtime.

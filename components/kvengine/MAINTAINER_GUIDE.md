@@ -490,8 +490,33 @@ Why:
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
 - Remote ChangeSet snapshots carry storage-class properties so worker-side
   preparation preserves IA/Auto-IA read and throttling policy.
-- Memtable data supports multiple formats (V1/V2) for compatibility.
+- Memtable data supports multiple formats (V1/V2/V3) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
+- V3 is reserved for online snapshot branch capture. It serializes every CF,
+  every version visible at the captured apply boundary, raw value metadata,
+  and tombstones, then appends WRITE_CF txn file refs. Because `LOCK_CF` uses
+  physical `SnapVersion`s and the writable memtable remains shared, V3 filters
+  lock versions newer than the captured `base_version + write_sequence` while
+  retaining older versions of the same key. Unresolved txn-file locks remain
+  separate from memtables, so online snapshot metadata derives `TXN_FILE_REF`
+  from the same captured `ShardData` and recovery reloads those lock files
+  before lock resolution.
+  Restore insertion must preserve tombstones so an old immutable value cannot
+  reappear. Reconstruction uses the default Crossbeam backend for every CF, so
+  large captured values remain supported and all CFs retain one backend.
+- Online metadata uses a dedicated marshal path that records the captured
+  `base_version`, the same `write_sequence` in `Snapshot.data_sequence`, and
+  range-filtered pending delete prefixes. Legacy marshal intentionally leaves
+  the data sequence unset.
+- Full-CF capture exposes the cumulative memtable skiplist KV bytes as a cheap,
+  conservative input to Store-side memory admission. It excludes txn-file
+  contents because the payload carries only their references.
+- `SnapAccess::get_all_files_with_type` is the authoritative shard-level
+  referenced-file enumeration used by metadata-only online dumps. Txn chunks
+  are enumerated directly from the captured `ShardData`: unresolved lock txn
+  files and WRITE_CF memtable txn files. Neither snapshot construction nor file
+  enumeration reparses the `TXN_FILE_REF` property. New immutable file types
+  must be added there and to DFS GC together.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
 - With IA enabled, relax table size estimation to avoid double-counting.
 
