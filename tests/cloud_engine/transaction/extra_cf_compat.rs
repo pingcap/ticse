@@ -128,6 +128,118 @@ fn make_single_shard_changeset(shard_id: u64, sequence: u64) -> PbChangeSet {
     cs
 }
 
+fn put_extra_cf_records(
+    engine: &Engine,
+    shard_id: u64,
+    sequence: u64,
+    records: &[(&[u8], u64, u64)],
+) {
+    let mut wb = WriteBatch::default();
+    wb.reset(shard_id);
+    wb.set_sequence(sequence);
+    for (raw_key, start_ts, commit_ts) in records {
+        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, *start_ts);
+        let user_meta = UserMeta::new(*start_ts, *commit_ts).to_array();
+        wb.put(
+            EXTRA_CF,
+            extra_key.as_ref(),
+            &[0],
+            0,
+            &user_meta,
+            *commit_ts,
+        );
+    }
+    engine.write(&mut wb, &[]);
+}
+
+#[test]
+fn test_extra_cf_prefix_neighbors_are_skipped() {
+    let (engine, _tmp_dir) = open_test_engine();
+
+    let shard_id = 1;
+    let pb_cs = make_single_shard_changeset(shard_id, 1);
+    engine
+        .ingest(kvengine::ChangeSet::new(pb_cs), true)
+        .unwrap();
+
+    // The API v2 keyspace prefix has already been stripped before keys reach
+    // CloudReader. Use the inner transaction keys here as the engine does.
+    let target_key = b"t_sys_user_legacy_a";
+    let longer_key = b"t_sys_user_legacy_admin";
+    let target_start_ts = 100;
+    let target_commit_ts = 120;
+    let longer_start_ts = 200;
+    let longer_commit_ts = 240;
+
+    let target_extra_key = kvengine::encode_extra_txn_status_key(target_key, target_start_ts);
+    let longer_extra_key = kvengine::encode_extra_txn_status_key(longer_key, longer_start_ts);
+    assert!(longer_extra_key.as_ref() < target_extra_key.as_ref());
+
+    put_extra_cf_records(
+        &engine,
+        shard_id,
+        2,
+        &[(longer_key, longer_start_ts, longer_commit_ts)],
+    );
+
+    let snapshot = engine.get_snap_access(shard_id).unwrap();
+    let mut reader = CloudReader::new(snapshot.clone(), false);
+    assert!(
+        reader
+            .get_extras(&Key::from_raw(target_key))
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut reader = CloudReader::new(snapshot, false);
+    assert!(
+        reader
+            .find_extra_cf_conflict_record(
+                &Key::from_raw(target_key),
+                None,
+                Some(TimeStamp::new(target_commit_ts - 1)),
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    drop(engine);
+
+    let (engine, _tmp_dir) = open_test_engine();
+    let pb_cs = make_single_shard_changeset(shard_id, 1);
+    engine
+        .ingest(kvengine::ChangeSet::new(pb_cs), true)
+        .unwrap();
+    put_extra_cf_records(
+        &engine,
+        shard_id,
+        2,
+        &[
+            (longer_key, longer_start_ts, longer_commit_ts),
+            (target_key, target_start_ts, target_commit_ts),
+        ],
+    );
+
+    let snapshot = engine.get_snap_access(shard_id).unwrap();
+    let mut reader = CloudReader::new(snapshot.clone(), false);
+    let extras = reader.get_extras(&Key::from_raw(target_key)).unwrap();
+    assert_eq!(extras.len(), 1);
+    assert_eq!(extras[0].0.into_inner(), target_commit_ts);
+    assert_eq!(extras[0].1.start_ts.into_inner(), target_start_ts);
+
+    let mut reader = CloudReader::new(snapshot, false);
+    let conflict = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(target_key),
+            None,
+            Some(TimeStamp::new(target_commit_ts - 1)),
+        )
+        .unwrap()
+        .expect("target conflict should be found after skipping its longer neighbor");
+    assert_eq!(conflict.start_ts, target_start_ts);
+    assert_eq!(conflict.commit_ts, target_commit_ts);
+}
+
 #[test]
 fn test_extra_cf_get_extra_backward_compatible() {
     let (engine, _tmp_dir) = open_test_engine();

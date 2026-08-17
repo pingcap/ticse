@@ -10,7 +10,7 @@ use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write,
 
 use crate::storage::{
     kv::Error as KvError,
-    mvcc::{ErrorInner, Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS},
+    mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS},
 };
 
 // Context for scanning in-memory pessimistic locks.
@@ -21,20 +21,9 @@ pub struct InMemoryLockContext {
     pub version: u64,
 }
 
-fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
-    if extra_key.len() == raw_key.len() + 8 {
-        return Ok(());
-    }
-
-    Err(ErrorInner::Other(box_err!(
-        "key prefix violation implies possible interleaving in EXTRA CF: expected raw_key({} bytes) + timestamp(8 bytes) = {} bytes, found {} bytes, raw_key: {}, found key: {}",
-        raw_key.len(),
-        raw_key.len() + 8,
-        extra_key.len(),
-        log_wrappers::Value::key(raw_key),
-        log_wrappers::Value::value(extra_key)
-    ))
-    .into())
+#[inline]
+fn extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> bool {
+    extra_key.len() == raw_key.len() + std::mem::size_of::<u64>()
 }
 
 pub struct CloudReader {
@@ -205,18 +194,17 @@ impl CloudReader {
         extra_iter.seek(&raw_key);
 
         let mut iterations = 0usize;
-        // Raw keys can interleave in the EXTRA CF.
-        // This loop handles it well by checking the prefix and the length match.
-        // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
-        // property that all TiDB keys are mem-comparable, i.e. their order won't change
-        // when appending a ts. In other words, no key can be a prefix of
-        // another key.
+        // API v2 accepts arbitrary raw keys, so a longer raw key can share this
+        // prefix and sort before the target's timestamp-suffixed entries.
         while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
-            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
+            iterations += 1;
+            if !extra_key_matches_raw_key(&raw_key, extra_iter.key()) {
+                extra_iter.next();
+                continue;
+            }
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
             let record_start_ts = TimeStamp::new(um.start_ts);
-            iterations += 1;
 
             // Priority 1: Check for self-rollback (exact match)
             // Note: Self-rollback does not necessarily precede newer writes
@@ -671,7 +659,10 @@ impl CloudReader {
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
             }
-            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
+            if !extra_key_matches_raw_key(&raw_key, extra_iter.key()) {
+                extra_iter.next();
+                continue;
+            }
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
             let (ts, write_type) = if um.is_rollback() {
