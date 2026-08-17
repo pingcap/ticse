@@ -711,7 +711,9 @@ where
     F: FnOnce(&mut E) -> R,
 {
     TLS_ENGINE_ANY.with(|e| {
-        let engine = &mut *(*e.get() as *mut E);
+        let engine = *e.get();
+        debug_assert!(!engine.is_null(), "TLS engine is not initialized");
+        let engine = &mut *(engine as *mut E);
         f(engine)
     })
 }
