@@ -1,11 +1,18 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    collections::HashSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{JoinHandle, sleep},
     time::Duration,
 };
 
+use cloud_worker::native_br::{
+    RestoreProgressResponse, RestoreState, test_utils::NativeBrSvcClient,
+};
 use engine_traits::ObjectCache;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
@@ -19,24 +26,29 @@ use native_br::{
 };
 use pd_client::{PdClient, pd_control::PdControl};
 use rand::Rng;
+use security::SecurityManager;
 use test_cloud_server::{
     client::ClusterClient,
-    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
+    keyspace::{ClusterKeyspaceClient, KeyspaceBackup, KeyspaceManager},
     try_wait_result,
 };
 use test_pd_client::TestPdClient;
-use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
+use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 use crate::{
-    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, RESTORE_COUNTER,
-    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
+    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER,
+    ONLINE_SNAPSHOT_RESTORE_COUNTER, RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER,
+    create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
 // Use small duration to cover scene of error tolerance more easily.
 const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(1);
 const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
+const ONLINE_SNAPSHOT_CAPTURE_STEP: &str = "capture online snapshot";
+const ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -74,6 +86,79 @@ pub(crate) fn do_restore_keyspace(
         limiter,
         rfengine_cache,
     )
+}
+
+fn do_restore_keyspace_from_online_snapshot(
+    br_client: &NativeBrSvcClient,
+    runtime: &Runtime,
+    keyspace_manager: &KeyspaceManager,
+    source_keyspace: u32,
+    target_keyspace: u32,
+    restore_id: u64,
+    timeout: Duration,
+) -> crate::Result<(RestoreProgressResponse, KeyspaceBackup)> {
+    let source_name = keyspace_manager
+        .get_keyspace_meta(source_keyspace)
+        .unwrap()
+        .name();
+    let target_name = keyspace_manager
+        .get_keyspace_meta(target_keyspace)
+        .unwrap()
+        .name();
+
+    // Quiesce source test workloads only until tikv-api has chosen branch_ts.
+    // The production capture and restore continue after this guard is released.
+    let source_lock = keyspace_manager.get_keyspace_lock(source_keyspace);
+    let mut source_guard = Some(runtime.block_on(source_lock.mutex_lock()));
+    let mut expected = keyspace_manager.backup_keyspace(source_keyspace, 0);
+
+    runtime.block_on(br_client.restore_keyspace_from_online_snapshot(
+        restore_id,
+        source_name,
+        target_name.clone(),
+    ))?;
+
+    let start = Instant::now();
+    while start.saturating_elapsed() < timeout {
+        let progress =
+            runtime.block_on(br_client.get_restore_progress(restore_id, target_name.clone()))?;
+        let capture_started = progress.progress.step == ONLINE_SNAPSHOT_CAPTURE_STEP
+            || progress.progress.progress > 10
+            || progress.status == RestoreState::Succeed;
+        if capture_started {
+            // All source writes that committed before branch_ts are now reflected
+            // in `expected`; later writes are truncated from the branch.
+            drop(source_guard.take());
+        }
+
+        match progress.status {
+            RestoreState::Succeed => {
+                if progress.restore_ts == 0 {
+                    return Err(box_err!(
+                        "online snapshot restore {} succeeded without restore_ts",
+                        restore_id
+                    ));
+                }
+                expected.backup_ts = progress.restore_ts;
+                return Ok((progress, expected));
+            }
+            RestoreState::Error => {
+                return Err(box_err!(
+                    "online snapshot restore {} failed: {}",
+                    restore_id,
+                    progress.error
+                ));
+            }
+            RestoreState::Pending | RestoreState::Init | RestoreState::Running => {}
+        }
+        sleep(ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL);
+    }
+
+    Err(box_err!(
+        "online snapshot restore {} did not finish within {:?}",
+        restore_id,
+        timeout
+    ))
 }
 
 pub(crate) fn spawn_backup(
@@ -170,9 +255,10 @@ fn is_backup_error_retryable(err: &Error) -> bool {
     }
 }
 
-pub(crate) fn check_br() {
+pub(crate) fn check_br(online_snapshot_restore_ratio: f64) {
     let total_backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
+    let online_snapshot_restore_count = ONLINE_SNAPSHOT_RESTORE_COUNTER.load(Ordering::SeqCst);
 
     assert!(
         // The total_backup_count is unstable and lower than expected.
@@ -186,6 +272,40 @@ pub(crate) fn check_br() {
         "restore count too small: {}",
         total_restore_count
     );
+    if online_snapshot_restore_ratio == 1.0 {
+        assert!(
+            online_snapshot_restore_count > 0,
+            "online snapshot restore was not exercised when its ratio is 1"
+        );
+    }
+}
+
+struct OnlineSnapshotSourceGuard {
+    source_keyspace: u32,
+    active_sources: Arc<Mutex<HashSet<u32>>>,
+}
+
+impl OnlineSnapshotSourceGuard {
+    fn try_acquire(active_sources: Arc<Mutex<HashSet<u32>>>, source_keyspace: u32) -> Option<Self> {
+        if !active_sources.lock().unwrap().insert(source_keyspace) {
+            return None;
+        }
+        Some(Self {
+            source_keyspace,
+            active_sources,
+        })
+    }
+}
+
+impl Drop for OnlineSnapshotSourceGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .active_sources
+            .lock()
+            .unwrap()
+            .remove(&self.source_keyspace);
+        debug_assert!(removed);
+    }
 }
 
 pub(crate) fn spawn_restore_keyspace(
@@ -201,9 +321,14 @@ pub(crate) fn spawn_restore_keyspace(
     enable_cmek: bool,
     timeout: Duration,
     rfengine_cache: Option<RfEngineCache>,
+    tikv_worker_endpoints: Vec<String>,
+    security_manager: Arc<SecurityManager>,
+    online_snapshot_restore_ratio: f64,
+    active_online_snapshot_sources: Arc<Mutex<HashSet<u32>>>,
 ) -> JoinHandle<()> {
     let dfs = dfs.clone();
     std::thread::spawn(move || {
+        assert!((0.0..=1.0).contains(&online_snapshot_restore_ratio));
         let mut rng = rand::thread_rng();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -212,6 +337,12 @@ pub(crate) fn spawn_restore_keyspace(
             .build()
             .unwrap();
         let reporter = Arc::new(DummyStepReporter::default());
+        let br_client = NativeBrSvcClient::new(
+            pd_client.get_cluster_id().unwrap(),
+            tikv_worker_endpoints,
+            security_manager,
+        )
+        .unwrap();
 
         let start_time = Instant::now();
         sleep(Duration::from_secs(3));
@@ -228,7 +359,21 @@ pub(crate) fn spawn_restore_keyspace(
             }
 
             let source_keyspace = backup.keyspace_id;
-            let branching = source_keyspace > 0 && rng.gen_bool(0.5);
+            let online_snapshot =
+                source_keyspace > 0 && rng.gen_bool(online_snapshot_restore_ratio);
+            let online_snapshot_source_guard = if online_snapshot {
+                let Some(guard) = OnlineSnapshotSourceGuard::try_acquire(
+                    active_online_snapshot_sources.clone(),
+                    source_keyspace,
+                ) else {
+                    sleep(Duration::from_millis(100).min(remaining));
+                    continue;
+                };
+                Some(guard)
+            } else {
+                None
+            };
+            let branching = online_snapshot || (source_keyspace > 0 && rng.gen_bool(0.5));
             let (target_keyspace, target_keyspace_lock_guard) = if branching {
                 let (new_keyspace, lock_guard) = runtime.block_on(create_new_keyspace(
                     &pd_client,
@@ -241,102 +386,152 @@ pub(crate) fn spawn_restore_keyspace(
                 ));
                 assert!(lock_guard.is_some());
                 info!(
-                    "branching restore {}->{}, create new keyspace",
-                    source_keyspace, new_keyspace
+                    "branching restore, create new keyspace";
+                    "online_snapshot" => online_snapshot,
+                    "source_keyspace" => source_keyspace,
+                    "target_keyspace" => new_keyspace,
                 );
                 (new_keyspace, lock_guard)
             } else {
                 (source_keyspace, None)
             };
             let backup_name = backup.backup_name().to_string();
-            let backup_meta = get_cluster_backup_meta(dfs.as_ref(), backup_name.clone());
-            let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
+            let backup_meta = (!online_snapshot)
+                .then(|| get_cluster_backup_meta(dfs.as_ref(), backup_name.clone()));
+            let tag = if online_snapshot {
+                format!("{}->{}[online-snapshot]", source_keyspace, target_keyspace)
+            } else {
+                format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name)
+            };
 
             let mut config = restore_config.clone();
-            config.timeout_fetch_wal = if config.tolerate_err > backup_meta.tolerated_err as usize {
-                FETCH_WAL_TIMEOUT_TOLERATE_ERR
-            } else {
-                FETCH_WAL_TIMEOUT
-            };
-            let config_tolerate_err = config.tolerate_err;
+            if let Some(backup_meta) = &backup_meta {
+                config.timeout_fetch_wal =
+                    if config.tolerate_err > backup_meta.tolerated_err as usize {
+                        FETCH_WAL_TIMEOUT_TOLERATE_ERR
+                    } else {
+                        FETCH_WAL_TIMEOUT
+                    };
+            }
+            let tolerated_err_limit = config.tolerate_err;
+            let online_restore_id = online_snapshot
+                .then(|| ONLINE_SNAPSHOT_RESTORE_TASK_ID.fetch_add(1, Ordering::Relaxed));
 
-            // TODO: test without blocking write workloads.
             let mut restored_keyspace = None;
-            'inner_retry: for _ in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
-                if remaining_timeout(start_time, timeout).is_none() {
+            'inner_retry: for retry in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
+                let Some(remaining) = remaining_timeout(start_time, timeout) else {
                     break 'next_restore;
-                }
+                };
                 let _guard = target_keyspace_lock_guard.is_none().then(|| {
                     let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                     runtime.block_on(lock.mutex_lock())
                 });
 
                 // The process of destroying ranges is not determined. So skip verifying the
-                // destroying ranges.
-                runtime
-                    .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
-                    .unwrap_or_else(|err| {
-                        panic!(
-                            "{} verify_keyspace_with_ref_store (before restore): {:?}",
-                            tag, err
-                        )
-                    });
+                // destroying ranges. A failed online attempt may have restored a
+                // partial target, so only verify its initial empty state.
+                if !online_snapshot || retry == 0 {
+                    runtime
+                        .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "{} verify_keyspace_with_ref_store (before restore): {:?}",
+                                tag, err
+                            )
+                        });
+                }
 
-                // We always perform PiTR here. Snapshot restore will block write workload
-                // during the whole backup process, which is not efficient.
-                // And actually there are only trivial differences between PiTR and snapshot
-                // restore.
-                restored_keyspace = match do_restore_keyspace(
-                    pd_client.clone(),
-                    pd_control.clone(),
-                    &runtime,
-                    config.clone(),
-                    source_keyspace,
-                    target_keyspace,
-                    &backup_name,
-                    backup.backup_ts,
-                    reporter.clone(),
-                    object_cache.clone(),
-                    limiter.clone(),
-                    rfengine_cache.clone(),
-                ) {
-                    Ok(res) => Some(res),
-                    Err(Error::BackupEmptyForKeyspace(_)) => {
-                        // Empty backup will happen on newly created keyspace. Retry.
-                        warn!("{} backup is empty, retry", tag);
-                        continue 'next_restore;
+                if online_snapshot {
+                    let restore_id = online_restore_id.unwrap();
+                    match do_restore_keyspace_from_online_snapshot(
+                        &br_client,
+                        &runtime,
+                        &keyspace_manager,
+                        source_keyspace,
+                        target_keyspace,
+                        restore_id,
+                        remaining,
+                    ) {
+                        Ok((progress, expected)) => {
+                            restored_keyspace = Some(restore_keyspace::RestoredKeyspace {
+                                keyspace_id: source_keyspace,
+                                target_keyspace_id: target_keyspace,
+                                ts: progress.restore_ts,
+                                restore_bytes: progress.restore_bytes,
+                                resolved_ts: progress.restore_ts.into(),
+                                ..Default::default()
+                            });
+                            keyspace_manager.restore_keyspace(&tag, expected, target_keyspace);
+                        }
+                        Err(err) => {
+                            warn!(
+                                "online snapshot attempt failed, retry from the beginning";
+                                "tag" => &tag,
+                                "restore_id" => restore_id,
+                                "retry" => retry,
+                                "err" => ?err,
+                            );
+                            let Some(remaining) = remaining_timeout(start_time, timeout) else {
+                                break 'next_restore;
+                            };
+                            sleep(Duration::from_millis(250).min(remaining));
+                            continue 'inner_retry;
+                        }
                     }
-                    Err(Error::WalChunkIntegrityError(msg)) => {
-                        // TODO: retry on next backup.
-                        warn!(
-                            "{} backup is broken: WAL chunk integrity error ({}), retry",
-                            tag, msg
-                        );
-                        // TODO: assert!(enable_oss_chaos);
-                        BROKEN_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
-                        continue 'next_restore;
-                    }
-                    Err(Error::RejectReplayRestore) => {
-                        warn!("{} backup is rejected for replay restore, retry", tag);
-                        continue 'next_restore;
-                    }
-                    Err(Error::RfengineHttpRequestError(err)) => {
-                        // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
-                        // as there are chances that restoration is performed across the restart of
-                        // more than one store.
-                        warn!("{} meet RfengineHttpError, retry", tag; "err" => ?err);
-                        continue 'inner_retry;
-                    }
-                    Err(Error::SpitRegionsError(err)) => {
-                        // `split_regions_with_retry` is not stable itself. Retry.
-                        // TODO: improve the stability of `split_regions_with_retry`, and remove
-                        // this retry.
-                        warn!("{} meet SpitRegionsError, retry", tag; "err" => ?err);
-                        continue 'inner_retry;
-                    }
-                    Err(err) => panic!("{} restore failed: {:?}", tag, err),
-                };
-                keyspace_manager.restore_keyspace(&tag, backup, target_keyspace);
+                } else {
+                    restored_keyspace = match do_restore_keyspace(
+                        pd_client.clone(),
+                        pd_control.clone(),
+                        &runtime,
+                        config.clone(),
+                        source_keyspace,
+                        target_keyspace,
+                        &backup_name,
+                        backup.backup_ts,
+                        reporter.clone(),
+                        object_cache.clone(),
+                        limiter.clone(),
+                        rfengine_cache.clone(),
+                    ) {
+                        Ok(res) => Some(res),
+                        Err(Error::BackupEmptyForKeyspace(_)) => {
+                            // Empty backup will happen on newly created keyspace. Retry.
+                            warn!("{} backup is empty, retry", tag);
+                            continue 'next_restore;
+                        }
+                        Err(Error::WalChunkIntegrityError(msg)) => {
+                            // TODO: retry on next backup.
+                            warn!(
+                                "{} backup is broken: WAL chunk integrity error ({}), retry",
+                                tag, msg
+                            );
+                            // TODO: assert!(enable_oss_chaos);
+                            BROKEN_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
+                            continue 'next_restore;
+                        }
+                        Err(Error::RejectReplayRestore) => {
+                            warn!("{} backup is rejected for replay restore, retry", tag);
+                            continue 'next_restore;
+                        }
+                        Err(Error::RfengineHttpRequestError(err)) => {
+                            // We would still meet `RfengineHttpError` even thought `tolerate_err` >
+                            // 0, as there are chances that restoration
+                            // is performed across the restart of
+                            // more than one store.
+                            warn!("{} meet RfengineHttpError, retry", tag; "err" => ?err);
+                            continue 'inner_retry;
+                        }
+                        Err(Error::SpitRegionsError(err)) => {
+                            // `split_regions_with_retry` is not stable itself. Retry.
+                            // TODO: improve the stability of `split_regions_with_retry`, and remove
+                            // this retry.
+                            warn!("{} meet SpitRegionsError, retry", tag; "err" => ?err);
+                            continue 'inner_retry;
+                        }
+                        Err(err) => panic!("{} restore failed: {:?}", tag, err),
+                    };
+                    keyspace_manager.restore_keyspace(&tag, backup.clone(), target_keyspace);
+                }
 
                 // To find data corruption early, and generate read workload as well.
                 // The retry should not be necessary.
@@ -368,16 +563,20 @@ pub(crate) fn spawn_restore_keyspace(
             }
             drop(target_keyspace_lock_guard);
             let restored_keyspace = restored_keyspace.unwrap_or_else(|| {
-                panic!("{} RfengineHttpError retry limit exceeded", tag);
+                panic!("{} restore retry limit exceeded", tag);
             });
             info!("{} restore keyspace success", tag; "res" => ?restored_keyspace);
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            if online_snapshot {
+                ONLINE_SNAPSHOT_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            }
 
-            assert!(restored_keyspace.tolerated_err <= config_tolerate_err);
+            assert!(restored_keyspace.tolerated_err <= tolerated_err_limit);
             if restored_keyspace.tolerated_err > 0 {
                 RESTORE_TOLERATED_ERR_COUNTER
                     .fetch_add(restored_keyspace.tolerated_err, Ordering::Relaxed);
             }
+            drop(online_snapshot_source_guard);
 
             let Some(remaining) = remaining_timeout(start_time, timeout) else {
                 break;

@@ -118,6 +118,7 @@ lazy_static::lazy_static! {
     pub static ref BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BACKUP_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref ONLINE_SNAPSHOT_RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BROKEN_BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref LOAD_DATA_COUNTER: AtomicUsize = AtomicUsize::new(0);

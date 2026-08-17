@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
@@ -41,7 +41,7 @@ use kvengine::{
     },
 };
 use kvenginepb as pb;
-use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
+use kvproto::{metapb, metapb::PeerRole, pdpb, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
 use pd_client::{
     PdClient,
@@ -106,12 +106,40 @@ const REPLICAS: usize = 3; // Number of replicas for each region.
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
+pub(crate) const SCAN_REGION_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
 
-const PACKED_STORE_ID: u64 = 0;
-const PACKED_PEER_ID: u64 = 0;
+const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
+const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
+
+#[derive(Clone)]
+struct SnapshotNoopRecovery;
+
+impl kvengine::RecoverHandler for SnapshotNoopRecovery {
+    fn recover(
+        &self,
+        _: &kvengine::Engine,
+        _: &Arc<kvengine::Shard>,
+        _: &ShardMeta,
+        _: bool,
+    ) -> kvengine::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_packed_restore_table_filter(shards_need_truncate: HashSet<u64>) -> LoadTableFilterFn {
+    Arc::new(move |shard_id, _: &_| shards_need_truncate.contains(&shard_id))
+}
+
+fn build_lock_resolving_restore_table_filter(
+    shards_need_truncate: HashSet<u64>,
+) -> LoadTableFilterFn {
+    Arc::new(move |shard_id, table: &kvengine::FileMeta| {
+        shards_need_truncate.contains(&shard_id) || table.has_locks()
+    })
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -146,6 +174,7 @@ pub enum RestoreStep {
     Pending,
     Init,
     InstantBackup,
+    CaptureOnlineSnapshot,
     RemoveTiFlashReplicas,
     LoadBackupMeta,
     ExtractBackupShards,
@@ -164,6 +193,62 @@ pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_step(&self, step: RestoreStep);
 
     fn report_pending_restore_data_size(&self, _data_size: i64) {}
+}
+
+/// Selects the subset of restored files that must be retained explicitly.
+///
+/// Online snapshot restore uses this after the last target `RestoreShard` to
+/// subtract files that are still referenced by the live source keyspace. An
+/// error must be treated as an optimization failure and fall back to retaining
+/// every target file.
+pub(crate) trait RetainFileFilter {
+    fn filter_files(&self, target_files: Vec<TableFile>) -> Result<Vec<TableFile>>;
+}
+
+/// In-memory hard deadline for one restore attempt.
+///
+/// It is deliberately not serializable: an interrupted online snapshot task
+/// restarts from a new branch timestamp and creates a new deadline.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RestoreDeadline {
+    expires_at: StdInstant,
+}
+
+impl RestoreDeadline {
+    pub(crate) fn after(timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(box_err!(
+                "online snapshot attempt timeout must be greater than zero"
+            ));
+        }
+        let expires_at = StdInstant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| -> Error { box_err!("online snapshot attempt deadline overflowed") })?;
+        Ok(Self { expires_at })
+    }
+
+    pub(crate) fn remaining(&self, phase: &str) -> Result<Duration> {
+        let remaining = self.expires_at.saturating_duration_since(StdInstant::now());
+        if remaining.is_zero() {
+            Err(box_err!(
+                "online snapshot attempt deadline exceeded before {}",
+                phase
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    pub(crate) fn cap_timeout(&self, timeout: Duration, phase: &str) -> Result<Duration> {
+        Ok(cmp::min(timeout, self.remaining(phase)?))
+    }
+}
+
+fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Result<()> {
+    if let Some(deadline) = deadline {
+        deadline.remaining(phase)?;
+    }
+    Ok(())
 }
 
 pub fn restore_keyspace_with_cfg(
@@ -264,56 +349,88 @@ pub fn load_norm_backup_meta(
     }
 }
 
-async fn patch_target_keyspace_encryption_from_exported_meta(
+fn target_keyspace_encryption_config_patch(
+    exported_encryption_meta: Option<&[u8]>,
+    has_exported_encryption_key: bool,
+) -> Result<(Option<String>, &'static str)> {
+    if exported_encryption_meta.is_some() && has_exported_encryption_key {
+        return Err(Error::Other(box_err!(
+            "restored shard contains both ENCRYPTION_META_KEY and ENCRYPTION_KEY"
+        )));
+    }
+
+    let (encryption_config, mode) = if let Some(exported_encryption_meta) = exported_encryption_meta
+    {
+        let mut meta = pb::EncryptionMeta::default();
+        meta.merge_from_bytes(exported_encryption_meta)
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to parse exported ENCRYPTION_META_KEY: {}",
+                    err
+                ))
+            })?;
+        let master_key = meta.get_master_key();
+        (
+            Some(KeyspaceEncryptionConfig::enabled(
+                (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
+                (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
+                (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
+                (!master_key.get_endpoint().is_empty()).then(|| master_key.get_endpoint().into()),
+                master_key_encryption_context(master_key),
+            )),
+            "metadata",
+        )
+    } else if has_exported_encryption_key {
+        (
+            Some(KeyspaceEncryptionConfig::enabled(
+                None,
+                None,
+                None,
+                None,
+                Default::default(),
+            )),
+            "legacy",
+        )
+    } else {
+        (None, "disabled")
+    };
+
+    let config_value = encryption_config
+        .map(|config| {
+            config.to_pd_config_value().map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to serialize keyspace encryption config: {}",
+                    err
+                ))
+            })
+        })
+        .transpose()?;
+    Ok((config_value, mode))
+}
+
+async fn patch_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
     source_keyspace_id: u32,
     target_keyspace_id: u32,
     exported_encryption_meta: Option<&[u8]>,
-) -> Result<bool> {
-    let Some(exported_encryption_meta) = exported_encryption_meta else {
-        info!(
-            "skip patching keyspace encryption config because backup has no exported ENCRYPTION_META_KEY";
-            "source_keyspace_id" => source_keyspace_id,
-            "target_keyspace_id" => target_keyspace_id,
-        );
-        return Ok(false);
-    };
-    let mut meta = pb::EncryptionMeta::default();
-    meta.merge_from_bytes(exported_encryption_meta)
-        .map_err(|err| {
-            Error::Other(box_err!(
-                "failed to parse exported ENCRYPTION_META_KEY: {}",
-                err
-            ))
-        })?;
-    let master_key = meta.get_master_key();
-    let encryption_config = KeyspaceEncryptionConfig::enabled(
-        (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
-        (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
-        (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
-        (!master_key.get_endpoint().is_empty()).then(|| master_key.get_endpoint().into()),
-        master_key_encryption_context(master_key),
-    );
-
+    has_exported_encryption_key: bool,
+) -> Result<&'static str> {
+    let (encryption_config, mode) = target_keyspace_encryption_config_patch(
+        exported_encryption_meta,
+        has_exported_encryption_key,
+    )?;
     let mut config = std::collections::HashMap::new();
-    config.insert(
-        KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(),
-        Some(encryption_config.to_pd_config_value().map_err(|err| {
-            Error::Other(box_err!(
-                "failed to serialize keyspace encryption config: {}",
-                err
-            ))
-        })?),
-    );
+    config.insert(KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(), encryption_config);
     pd_client
         .patch_keyspace_config(target_keyspace_id, config, None)
         .await?;
     info!(
-        "patched target keyspace encryption config from exported ENCRYPTION_META_KEY";
+        "patched target keyspace encryption config";
         "source_keyspace_id" => source_keyspace_id,
         "target_keyspace_id" => target_keyspace_id,
+        "mode" => mode,
     );
-    Ok(true)
+    Ok(mode)
 }
 
 /// Republishes source encryption metadata under a newer file ID without
@@ -344,20 +461,23 @@ fn sync_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
     cluster: &BackupCluster,
 ) -> Result<()> {
-    // Keep the target keyspace's PD encryption config aligned with the restored
-    // ENCRYPTION_META_KEY.
+    // Future target files must use the same encryption mode as the restored
+    // shards. Metadata mode uses the republished ENCRYPTION_META_KEY, while
+    // legacy and plaintext sources keep their original mode.
     let exported_encryption_meta = cluster.get_restore_encryption_meta();
-    if runtime.block_on(patch_target_keyspace_encryption_from_exported_meta(
+    let has_exported_encryption_key = cluster.get_keyspace_exported_encryption_key().is_some();
+    let mode = runtime.block_on(patch_target_keyspace_encryption_config(
         pd_client,
         cluster.keyspace_id,
         cluster.target_keyspace_id,
         exported_encryption_meta.as_deref(),
-    ))? {
-        step!(
-            "Patched target keyspace {} encryption config from exported ENCRYPTION_META_KEY",
-            cluster.target_keyspace_id
-        );
-    }
+        has_exported_encryption_key,
+    ))?;
+    step!(
+        "Patched target keyspace {} encryption config to {} mode",
+        cluster.target_keyspace_id,
+        mode
+    );
     Ok(())
 }
 
@@ -481,6 +601,21 @@ pub fn restore_keyspace(
         cluster.shards_count()
     );
 
+    resolve_flush_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter, None, None)
+}
+
+fn resolve_flush_and_restore_cluster(
+    cluster: &mut BackupCluster,
+    config: RestoreConfig,
+    runtime: &Runtime,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    retain_file_filter: Option<&dyn RetainFileFilter>,
+    deadline: Option<RestoreDeadline>,
+) -> Result<RestoredKeyspace> {
+    let keyspace_tag = cluster.tag.clone();
+    let truncate_ts = cluster.truncate_ts;
+
     // Resolve locks
     // In order to avoid data inconsistency, it is necessary to commit all locks of
     // secondary keys of a committed transaction that are in the backup.
@@ -488,6 +623,7 @@ pub fn restore_keyspace(
     // committed record of primary key is compacted after restoration.
     // This is likely to happen because the timestamp of restored data is generally
     // smaller than the GC safepoint at that time.
+    check_restore_deadline(deadline, "lock resolution")?;
     reporter.report_step(RestoreStep::ResolveLocks);
     let lock_resolver = LockResolver::new(
         &keyspace_tag,
@@ -508,28 +644,103 @@ pub fn restore_keyspace(
 
     // Trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
+    check_restore_deadline(deadline, "memtable flush")?;
     reporter.report_step(RestoreStep::FlushShards);
-    let flush_cnt = cluster.flush_shards(config.timeout_wait_flush.0)?;
+    let flush_timeout = match deadline {
+        Some(deadline) => deadline.cap_timeout(config.timeout_wait_flush.0, "memtable flush")?,
+        None => config.timeout_wait_flush.0,
+    };
+    let flush_cnt = cluster.flush_shards(flush_timeout)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
-    let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter)?;
+    let mut res = prepare_and_restore_cluster(
+        cluster,
+        config,
+        runtime,
+        reporter,
+        limiter,
+        retain_file_filter,
+        deadline,
+    )?;
     res.resolved_ts = resolved_ts.unwrap_or_else(|| TimeStamp::from(truncate_ts));
     Ok(res)
 }
 
+/// Restores a set of already validated online source snapshots through the
+/// common native-BR lock/flush/truncate/RestoreShard pipeline.
+pub(crate) fn restore_captured_online_snapshots(
+    keyspace_id: u32,
+    target_keyspace_id: u32,
+    snapshots: Vec<OnlineSnapshotShard>,
+    working_path: PathBuf,
+    dfs: Arc<dyn Dfs>,
+    config: RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+    pd_control: PdControl,
+    runtime: &Runtime,
+    branch_ts: u64,
+    master_key: Option<MasterKey>,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    retain_file_filter: Option<&dyn RetainFileFilter>,
+    deadline: RestoreDeadline,
+) -> Result<RestoredKeyspace> {
+    if keyspace_id == target_keyspace_id {
+        return Err(box_err!(
+            "online snapshot branch requires different source and target keyspaces"
+        ));
+    }
+    if ApiV2::is_default_keyspace(keyspace_id) || ApiV2::is_default_keyspace(target_keyspace_id) {
+        return Err(Error::RestoreWithDefaultKeyspace);
+    }
+
+    deadline.remaining("online snapshot materialization")?;
+    reporter.report_step(RestoreStep::ExtractBackupShards);
+    let mut cluster = BackupCluster::of_online_snapshots(
+        keyspace_id,
+        snapshots,
+        working_path,
+        pd_client,
+        Some(pd_control),
+        dfs,
+        config.clone(),
+        target_keyspace_id,
+        branch_ts,
+        master_key,
+    )?;
+    step!(
+        "Keyspace {} restore {} shards from online snapshots at {}",
+        cluster.tag(),
+        cluster.shards_count(),
+        branch_ts
+    );
+    resolve_flush_and_restore_cluster(
+        &mut cluster,
+        config,
+        runtime,
+        reporter,
+        limiter,
+        retain_file_filter,
+        Some(deadline),
+    )
+}
+
 /// This should be call after all data are loaded into the KVEngine.
 /// Rfengine won't be involved in this function.
-pub fn prepare_and_restore_cluster(
+pub(crate) fn prepare_and_restore_cluster(
     cluster: &mut BackupCluster,
     config: RestoreConfig,
     runtime: &Runtime,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     limiter: Option<Arc<ThroughputLimiter>>,
+    retain_file_filter: Option<&dyn RetainFileFilter>,
+    deadline: Option<RestoreDeadline>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
+    check_restore_deadline(deadline, "schema preparation")?;
     cluster.prepare_schema_at_truncate_ts(runtime)?;
     cluster.prepare_derived_metadata_retention();
-
+    check_restore_deadline(deadline, "timestamp truncation")?;
     reporter.report_step(RestoreStep::TruncateTs);
     let truncate_ts_cnt = runtime.block_on(cluster.truncate_ts())?;
     step!(
@@ -543,6 +754,7 @@ pub fn prepare_and_restore_cluster(
 
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
+    check_restore_deadline(deadline, "target Region split")?;
     reporter.report_step(RestoreStep::SplitRegions);
     cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
@@ -563,8 +775,11 @@ pub fn prepare_and_restore_cluster(
     ));
     let mut restore_bytes = 0;
     let mut rng = rand::thread_rng();
+    let mut restored_target_files = Vec::new();
+    let mut restored_target_file_ids = HashSet::default();
     // NOTE: must call `bo::on_error` before every "continue".
     loop {
+        check_restore_deadline(deadline, "RestoreShard retry")?;
         let mut target_regions = match runtime.block_on(get_target_regions(
             cluster.pd_client.as_ref(),
             &target_keyspace_start,
@@ -610,6 +825,7 @@ pub fn prepare_and_restore_cluster(
             sstables_cnt,
             target_shards.len(),
         );
+        let target_shards_for_retain = retain_file_filter.is_some().then(|| target_shards.clone());
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
         let mut snapshots = cluster.generate_snapshots(target_shards);
@@ -629,9 +845,23 @@ pub fn prepare_and_restore_cluster(
             &config,
             &mut bo,
             &limiter,
+            deadline,
         )?;
         reporter.report_step(RestoreStep::RestoreSnapshotsFinished);
         restore_bytes += ret.restore_bytes;
+        if let Some(target_shards) = target_shards_for_retain {
+            for target_shard in target_shards {
+                let start = target_shard.range.outer_start.to_vec();
+                let end = target_shard.range.outer_end.to_vec();
+                if success_ranges.covered(&start, &end) {
+                    for file in BackupCluster::get_shard_files(target_shard.id, &target_shard) {
+                        if restored_target_file_ids.insert((file.ftype, file.id)) {
+                            restored_target_files.push(file);
+                        }
+                    }
+                }
+            }
+        }
         step!(
             "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
             ret,
@@ -647,15 +877,34 @@ pub fn prepare_and_restore_cluster(
         );
     }
 
+    check_restore_deadline(deadline, "file retention")?;
     reporter.report_step(RestoreStep::RetainSstFiles);
-    let mut files = cluster.get_all_shard_files(None, None);
+    let mut all_files = if retain_file_filter.is_some() {
+        restored_target_files
+    } else {
+        cluster.get_all_shard_files(None, None)
+    };
     append_restored_schema_file_to_retain(
         cluster
             .restored_schema
             .as_ref()
             .expect("schema must be prepared before retaining restored files"),
-        &mut files,
+        &mut all_files,
     );
+    let files = match retain_file_filter {
+        Some(filter) => match filter.filter_files(all_files.clone()) {
+            Ok(files) => files,
+            Err(err) => {
+                warn!(
+                    "Keyspace {} selective retain validation failed, retain all target files: {:?}",
+                    keyspace_tag, err
+                );
+                all_files
+            }
+        },
+        None => all_files,
+    };
+    check_restore_deadline(deadline, "file retention")?;
     match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
@@ -668,6 +917,7 @@ pub fn prepare_and_restore_cluster(
             step!("Keyspace {keyspace_tag} retain {file_cnt} files successfully");
         }
     }
+    check_restore_deadline(deadline, "file retention completion")?;
 
     sync_target_keyspace_encryption_config(runtime, cluster.pd_client.clone(), cluster)?;
 
@@ -727,6 +977,15 @@ pub struct BackupShard {
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
     raft_state: RaftState,
+}
+
+/// A source leader snapshot captured by the online branch protocol.
+#[derive(Clone)]
+pub(crate) struct OnlineSnapshotShard {
+    pub(crate) leader: metapb::Peer,
+    pub(crate) region: metapb::Region,
+    pub(crate) change_set: pb::ChangeSet,
+    pub(crate) mem_table_data: Vec<u8>,
 }
 
 impl fmt::Debug for BackupShard {
@@ -945,7 +1204,7 @@ impl schema::KvScanner for BackupSchemaReader {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
     backup_shards_id: Vec<u64>,
@@ -1007,6 +1266,8 @@ pub struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id -> StorePeer{store_id, peer_id}. Used to resolve locks.
     shards_store_map: Option<Arc<HashMap<u64 /* shard_id */, StorePeer>>>,
+    // Static source Region metadata used by online snapshot lock resolution.
+    static_region_metas: HashMap<u64, (metapb::Region, metapb::Peer)>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
     // Set<shard_id>.
@@ -1106,6 +1367,7 @@ impl BackupCluster {
         self.raw_metas.clear();
         self.store_shards.clear();
         self.shards_store_map = None;
+        self.static_region_metas.clear();
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
@@ -1213,6 +1475,7 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
@@ -1379,8 +1642,9 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    pub fn of_packed(
-        packed_backup: &PackedBackup,
+    fn new_snapshot_restore_cluster(
+        source_cluster_id: u64,
+        keyspace_id: u32,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         pd_control: Option<PdControl>,
@@ -1390,21 +1654,20 @@ impl BackupCluster {
         truncate_ts: u64,
         master_key: Option<MasterKey>,
     ) -> Result<Self> {
-        let (keyspace_start, keyspace_end) =
-            ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
-        let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
+        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
-        let mut cluster = Self {
-            tag: tag.clone(),
+        Ok(Self {
+            tag,
             path,
             pd_client: pd_client.clone(),
             pd_control,
             dfs,
             security_conf,
             master_key,
-            source_cluster_id: packed_backup.cluster_id,
-            keyspace_id: packed_backup.keyspace_id,
+            source_cluster_id,
+            keyspace_id,
             target_keyspace_id,
             keyspace_start,
             keyspace_end,
@@ -1417,6 +1680,7 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
@@ -1427,82 +1691,199 @@ impl BackupCluster {
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
-            txn_chunk_ids_in_wal: None,
+            txn_chunk_ids_in_wal: Some(vec![]),
             load_all_tables: false,
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             override_dfs: None,
-        };
+        })
+    }
 
-        let shards = packed_backup
-            .shards
-            .iter()
-            .map(|s| {
+    fn initialize_snapshot_shards<'a>(
+        &mut self,
+        change_sets: impl IntoIterator<Item = &'a pb::ChangeSet>,
+    ) -> Result<()> {
+        let shards = change_sets
+            .into_iter()
+            .map(|change_set| {
                 (
-                    s.shard_id,
+                    change_set.shard_id,
                     BackupShard {
-                        region_id: s.shard_id,
-                        store_id: PACKED_STORE_ID,
-                        peer_id: PACKED_PEER_ID,
+                        region_id: change_set.shard_id,
+                        store_id: SNAPSHOT_RESTORE_STORE_ID,
+                        peer_id: SNAPSHOT_RESTORE_PEER_ID,
                         need_flush: false,
-                        meta: ShardMeta::new(PACKED_STORE_ID, s),
-                        raw_meta: Some(s.clone()),
+                        meta: ShardMeta::new(SNAPSHOT_RESTORE_STORE_ID, change_set),
+                        raw_meta: Some(change_set.clone()),
                         raft_state: RaftState::default(),
                     },
                 )
             })
             .collect::<HashMap<_, _>>();
+        if shards.is_empty() {
+            return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+        }
         let shard_ids = shards
             .keys()
             .copied()
-            .sorted_by_key(|v| shards.get(v).unwrap().lower_bound())
+            .sorted_by_key(|shard_id| shards.get(shard_id).unwrap().lower_bound())
             .collect::<Vec<_>>();
-        cluster.raw_metas = shards
+        self.raw_metas = shards
             .iter()
-            .map(|(k, v)| (*k, v.raw_meta.clone().unwrap()))
+            .map(|(shard_id, shard)| (*shard_id, shard.raw_meta.clone().unwrap()))
             .collect();
-        cluster.shards = shards.clone();
-        cluster
-            .store_shards
-            .insert(PACKED_STORE_ID, shard_ids.clone());
-        cluster.sorted_shards = shard_ids;
-        cluster.shards_need_truncate.extend(
-            cluster
-                .shards
+        self.shards = shards;
+        self.store_shards
+            .insert(SNAPSHOT_RESTORE_STORE_ID, shard_ids.clone());
+        self.sorted_shards = shard_ids;
+        self.shards_need_truncate.extend(
+            self.shards
                 .iter()
-                .filter(|(_, shard)| shard.meta.max_ts >= cluster.truncate_ts)
+                .filter(|(_, shard)| shard.meta.max_ts >= self.truncate_ts)
                 .map(|(&shard_id, _)| shard_id),
         );
+        Ok(())
+    }
 
-        #[derive(Clone)]
-        struct NoopRecovery;
-        impl kvengine::RecoverHandler for NoopRecovery {
-            fn recover(
-                &self,
-                _: &kvengine::Engine,
-                _: &Arc<kvengine::Shard>,
-                _: &ShardMeta,
-                _: bool,
-            ) -> kvengine::Result<()> {
-                Ok(())
-            }
-        }
-
-        cluster.setup_kv_engine_with(
-            None,
-            &cluster.generate_store_config(PACKED_STORE_ID),
-            NoopRecovery,
+    pub fn of_packed(
+        packed_backup: &PackedBackup,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+    ) -> Result<Self> {
+        let mut cluster = Self::new_snapshot_restore_cluster(
+            packed_backup.cluster_id,
+            packed_backup.keyspace_id,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
         )?;
-        // NOTE: should we save the txn_chunks_ids_in_wal to the pack metadata?
-        cluster.txn_chunk_ids_in_wal = Some(vec![]);
-        let mut applied_shards = cluster
+        cluster.initialize_snapshot_shards(packed_backup.get_shards())?;
+        cluster.verify_snapshot_shards()?;
+        let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
+        let table_filter = cluster.packed_restore_table_filter();
+        cluster.setup_kv_engine_with(
+            SNAPSHOT_RESTORE_STORE_ID,
+            &config,
+            SnapshotNoopRecovery,
+            table_filter,
+        )?;
+        cluster.shards = cluster
             .meta_applier
             .as_ref()
             .unwrap()
             .take_shards()
             .unwrap();
-        cluster.shards = mem::take(&mut applied_shards);
+        Ok(cluster)
+    }
 
-        cluster.verify_shards()?;
+    /// Builds the normal restore-side temporary KVEngine directly from online
+    /// source snapshots, without reconstructing per-Store rfengines.
+    fn of_online_snapshots(
+        keyspace_id: u32,
+        snapshots: Vec<OnlineSnapshotShard>,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+    ) -> Result<Self> {
+        if snapshots.is_empty() {
+            return Err(Error::BackupEmptyForKeyspace(keyspace_id));
+        }
+
+        let source_cluster_id = pd_client.get_cluster_id()?;
+        let mut cluster = Self::new_snapshot_restore_cluster(
+            source_cluster_id,
+            keyspace_id,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
+        )?;
+        cluster
+            .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
+        cluster.verify_snapshot_shards()?;
+
+        let mut shard_store_map = HashMap::with_capacity(snapshots.len());
+        let mut static_region_metas = HashMap::with_capacity(snapshots.len());
+        for snapshot in &snapshots {
+            let shard_id = snapshot.change_set.get_shard_id();
+            shard_store_map.insert(
+                shard_id,
+                StorePeer {
+                    store_id: snapshot.leader.get_store_id(),
+                    peer_id: snapshot.leader.get_id(),
+                },
+            );
+            static_region_metas
+                .insert(shard_id, (snapshot.region.clone(), snapshot.leader.clone()));
+        }
+        cluster.shards_store_map = Some(Arc::new(shard_store_map));
+        cluster.static_region_metas = static_region_metas;
+
+        let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
+        let table_filter = cluster.lock_resolving_restore_table_filter();
+        cluster.setup_kv_engine_with(
+            SNAPSHOT_RESTORE_STORE_ID,
+            &config,
+            SnapshotNoopRecovery,
+            table_filter,
+        )?;
+
+        let engine = cluster.get_kvengine();
+        for snapshot in snapshots {
+            let shard_id = snapshot.change_set.get_shard_id();
+            let shard_ver = snapshot.change_set.get_shard_ver();
+            let snap = snapshot.change_set.get_snapshot();
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                engine.get_encryption_key_manager(),
+                &engine.get_master_key(),
+                Some(keyspace_id),
+            )
+            .map_err(|err| -> Error {
+                box_err!(
+                    "failed to resolve encryption key for online snapshot shard {}: {}",
+                    shard_id,
+                    err
+                )
+            })?;
+            let mem_tbls =
+                cluster
+                    .dfs
+                    .get_runtime()
+                    .block_on(kvengine::SnapAccess::construct_memtables(
+                        shard_id,
+                        shard_ver,
+                        &snapshot.mem_table_data,
+                        &engine.get_txn_chunk_manager(),
+                        encryption_key,
+                    ))?;
+            let needs_flush = mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty());
+            engine
+                .get_shard_with_ver(shard_id, shard_ver)?
+                .install_memtables_for_restore(mem_tbls)?;
+            if needs_flush {
+                cluster.shards_need_flush.insert(shard_id);
+            }
+        }
         Ok(cluster)
     }
 
@@ -1654,17 +2035,37 @@ impl BackupCluster {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-        self.setup_kv_engine_with(Some(store_id), &conf, recoverer)
+        let table_filter = self.lock_resolving_restore_table_filter();
+        self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)
+    }
+
+    fn packed_restore_table_filter(&self) -> Option<LoadTableFilterFn> {
+        if self.load_all_tables {
+            None
+        } else {
+            Some(build_packed_restore_table_filter(
+                self.shards_need_truncate.clone(),
+            ))
+        }
+    }
+
+    fn lock_resolving_restore_table_filter(&self) -> Option<LoadTableFilterFn> {
+        if self.load_all_tables {
+            None
+        } else {
+            Some(build_lock_resolving_restore_table_filter(
+                self.shards_need_truncate.clone(),
+            ))
+        }
     }
 
     fn setup_kv_engine_with(
         &mut self,
-        store_id: Option<u64>,
+        store_id: u64,
         conf: &TikvConfig,
         recoverer: impl kvengine::RecoverHandler + 'static,
+        table_filter: Option<LoadTableFilterFn>,
     ) -> Result<()> {
-        let restoring_packed_backup = store_id.is_none();
-        let store_id = store_id.unwrap_or(PACKED_STORE_ID);
         if self.kv_engine.is_none() {
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -1733,7 +2134,9 @@ impl BackupCluster {
             self.kv_engine = Some(kv_engine);
         }
 
-        // Load L0 & LOCK_CF of all shards for scanning locks.
+        // Load immutable tables selected by the source path. Normal and online
+        // restores include L0 and LOCK_CF tables for lock resolution; packed
+        // backups have already resolved locks.
         // TODO: L0 & LOCK_CF with `max_ts` < `safe_ts` can be skipped.
         // (Currently there is no `max_ts` for LOCK_CF of L0)
         let store_shards = self.store_shards.get(&store_id).unwrap().to_owned();
@@ -1760,25 +2163,6 @@ impl BackupCluster {
                 }
             }
 
-            let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
-                None
-            } else if restoring_packed_backup {
-                // We have to load shards needing to be truncated.
-                // As its `max-ts` is in the footer, or we have no way to know whether a file is
-                // needed to be truncated.
-                let shard_need_truncate = self.shards_need_truncate.clone();
-                let table_filter = move |shard_id, _: &_| shard_need_truncate.contains(&shard_id);
-                Some(Arc::new(table_filter))
-            } else {
-                // Load the following tables from DFS:
-                // 1. Tables of shards need truncate, to get the `max_ts`.
-                // 2. Tables has locks (L0 or LOCK_CF) to replay commit requests.
-                let shard_need_truncate = self.shards_need_truncate.clone();
-                let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
-                    shard_need_truncate.contains(&shard_id) || tb.has_locks()
-                };
-                Some(Arc::new(table_filter))
-            };
             tikv_util::init_task_local_sync(|| {
                 kv_engine.load_shards(metas, recoverer, table_filter)
             })?;
@@ -2068,7 +2452,10 @@ impl BackupCluster {
                 .map(|(&shard_id, _)| shard_id),
         );
 
-        self.verify_shards()
+        if is_full_range {
+            self.verify_full_shards();
+        }
+        Ok(())
     }
 
     fn get_shard_files(shard_id: u64, meta: &ShardMeta) -> Vec<TableFile> {
@@ -2533,9 +2920,9 @@ impl BackupCluster {
         Ok(has_new_peer)
     }
 
-    // Not necessary as `find_intact_shards` already check the shards.
-    // TODO: remove when `find_intact_shards` is stable.
-    fn verify_shards(&self) -> Result<()> {
+    /// Strictly verifies that a canonical snapshot shard list covers the source
+    /// keyspace without gaps or overlaps.
+    fn verify_snapshot_shards(&self) -> Result<()> {
         debug_assert!(!self.sorted_shards.is_empty());
         if self.is_full_range() {
             self.verify_full_shards();
@@ -2635,6 +3022,7 @@ impl BackupCluster {
         RegionMetaGetter {
             shard_store_map: self.shards_store_map.as_ref().unwrap().clone(),
             raft_engines: Arc::new(self.raft_engines.clone()),
+            static_regions: Arc::new(self.static_region_metas.clone()),
         }
     }
 
@@ -4127,24 +4515,69 @@ impl kvengine::MetaIterator for MetaIterator {
     }
 }
 
+/// Scans a bounded key range and requires the returned Regions to form an
+/// exact, contiguous cover of that range.
+pub(crate) async fn scan_regions(
+    pd_client: &dyn PdClient,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> Result<Vec<pdpb::Region>> {
+    let encoded_start_key = Key::from_raw(start_key).into_encoded();
+    let encoded_end_key = Key::from_raw(end_key).into_encoded();
+    let mut regions = Vec::new();
+    let mut next_key = encoded_start_key;
+    while next_key < encoded_end_key && !next_key.is_empty() {
+        let scanned_regions = pd_client
+            .scan_regions(
+                next_key.clone(),
+                encoded_end_key.clone(),
+                SCAN_REGION_BATCH_SIZE,
+            )
+            .await?;
+        if scanned_regions.is_empty() {
+            break;
+        }
+        for scanned_region in scanned_regions {
+            let region = scanned_region.get_region();
+            if region.get_start_key() != next_key.as_slice() {
+                return Err(box_err!(
+                    "Region {} leaves a gap or overlap in Region scan",
+                    region.get_id()
+                ));
+            }
+            let region_end = region.get_end_key();
+            if region_end.is_empty() || region_end <= next_key.as_slice() {
+                return Err(box_err!(
+                    "Region {} does not advance Region scan",
+                    region.get_id()
+                ));
+            }
+            next_key = region_end.to_vec();
+            regions.push(scanned_region);
+        }
+    }
+    if !regions.is_empty() && next_key != encoded_end_key {
+        return Err(box_err!(
+            "Regions do not align with the requested range boundaries"
+        ));
+    }
+    Ok(regions)
+}
+
 async fn get_target_regions(
     pd_client: &dyn PdClient,
     start_key: &[u8],
     end_key: &[u8],
 ) -> Result<Vec<RawRegion>> {
-    let encoded_start_key = Key::from_raw(start_key).into_encoded();
-    let encoded_end_key = Key::from_raw(end_key).into_encoded();
-
-    let mut regions = vec![];
-    let mut next_key = encoded_start_key.clone();
-    while next_key < encoded_end_key && !next_key.is_empty() {
-        let region = pd_client.get_region_async(&next_key).await?;
-        next_key = region.get_end_key().to_vec();
-        regions.push(region.into());
-    }
+    let scanned_regions = scan_regions(pd_client, start_key, end_key).await?;
+    let regions = scanned_regions
+        .into_iter()
+        .map(|mut scanned_region| scanned_region.take_region().into())
+        .collect::<Vec<_>>();
     debug!("target_regions: {:?}", regions);
-
-    verify_regions_boundary(start_key, end_key, &regions)?;
+    if regions.is_empty() {
+        return Err(box_err!("no region"));
+    }
     Ok(regions)
 }
 
@@ -4162,40 +4595,6 @@ async fn get_target_regions_with_retry(
     .await
 }
 
-fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegion]) -> Result<()> {
-    if regions.is_empty() {
-        return Err(box_err!("no region"));
-    }
-
-    let first_region = regions.first().unwrap();
-    let last_region = regions.last().unwrap();
-    if first_region.get_start_key() != start_key {
-        return Err(box_err!(
-            "unexpected start key of first region: {:?}, start_key: {:?}",
-            first_region,
-            start_key
-        ));
-    } else if last_region.get_end_key() != end_key {
-        return Err(box_err!(
-            "unexpected end key of last region: {:?}, end_key: {:?}",
-            last_region,
-            end_key
-        ));
-    }
-
-    for region in regions.windows(2) {
-        if region[0].get_end_key() != region[1].get_start_key() {
-            return Err(box_err!(
-                "region boundary not match: {:?}, {:?}",
-                region[0],
-                region[1]
-            ));
-        }
-    }
-
-    Ok(())
-}
-
 fn restore_snapshots(
     tag: &str,
     runtime: &Runtime,
@@ -4206,6 +4605,7 @@ fn restore_snapshots(
     config: &RestoreConfig,
     bo: &mut Backoff,
     limiter: &Option<Arc<ThroughputLimiter>>,
+    deadline: Option<RestoreDeadline>,
 ) -> Result<RestoredSnapshots> {
     let (snapshots_size, need_calibrate) = estimate_snapshot_size(&snapshots, limiter, REPLICAS);
     debug_assert_eq!(snapshots.len(), snapshots_size.len());
@@ -4252,6 +4652,7 @@ fn restore_snapshots(
                 limiter,
                 snapshot_size,
                 need_calibrate,
+                deadline,
             )
             .await
         };
@@ -4323,6 +4724,7 @@ async fn request_restore_snapshot(
     limiter: Option<Arc<ThroughputLimiter>>,
     snapshot_size: SnapshotSize,
     restore_size_need_calibrate: bool,
+    deadline: Option<RestoreDeadline>,
 ) -> Result<RestoreShardResponse> {
     let security_mgr = pd_client.get_security_mgr();
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
@@ -4331,6 +4733,7 @@ async fn request_restore_snapshot(
     let start_time = Instant::now();
     defer! { metrics::NATIVE_BR_RESTORE_SNAPSHOT_REQUEST_SECS.observe(start_time.saturating_elapsed_secs()) }
     'retry: while start_time.saturating_elapsed() < timeout {
+        check_restore_deadline(deadline, "RestoreShard request")?;
         retry_cnt += 1;
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
             Some((region, leader)) => (region, leader),
@@ -4409,7 +4812,11 @@ async fn request_restore_snapshot(
             .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
             .body(Body::from(post_data.clone()))
             .unwrap();
-        match send_request_to_store(req, &store, &client, timeout / 2).await {
+        let request_timeout = match deadline {
+            Some(deadline) => deadline.cap_timeout(timeout / 2, "RestoreShard request")?,
+            None => timeout / 2,
+        };
+        match send_request_to_store(req, &store, &client, request_timeout).await {
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 metrics::NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES.inc_by(resp.restore_bytes);
@@ -4762,6 +5169,32 @@ mod tests {
     }
 
     #[test]
+    fn test_online_restore_loads_lock_files_but_packed_restore_skips_them() {
+        let shards_need_truncate = HashSet::from_iter([1]);
+        let packed_filter = build_packed_restore_table_filter(shards_need_truncate.clone());
+        let online_filter = build_lock_resolving_restore_table_filter(shards_need_truncate);
+
+        let lock_file = kvengine::FileMeta::from_l0_table(&pb::L0Create::default());
+        let mut regular_table = pb::TableCreate::default();
+        regular_table.set_cf(WRITE_CF as i32);
+        regular_table.set_level(1);
+        let regular_file = kvengine::FileMeta::from_table(&regular_table);
+        let mut lock_table = pb::TableCreate::default();
+        lock_table.set_cf(kvengine::LOCK_CF as i32);
+        lock_table.set_level(1);
+        let lock_cf_file = kvengine::FileMeta::from_table(&lock_table);
+
+        assert!(packed_filter(1, &regular_file));
+        assert!(online_filter(1, &regular_file));
+        assert!(!packed_filter(2, &lock_file));
+        assert!(online_filter(2, &lock_file));
+        assert!(!packed_filter(2, &lock_cf_file));
+        assert!(online_filter(2, &lock_cf_file));
+        assert!(!packed_filter(2, &regular_file));
+        assert!(!online_filter(2, &regular_file));
+    }
+
+    #[test]
     fn test_regenerate_encryption_meta_only_advances_file_id() {
         let source = new_test_encryption_meta(1, 100, 7);
         let encryption_meta = regenerate_encryption_meta(&source, 200).unwrap();
@@ -4787,6 +5220,42 @@ mod tests {
 
         regenerate_encryption_meta(&source, 100).unwrap_err();
         regenerate_encryption_meta(&source, 99).unwrap_err();
+    }
+
+    #[test]
+    fn test_target_keyspace_encryption_patch_matches_restored_shard_mode() {
+        let (config, mode) = target_keyspace_encryption_config_patch(None, false).unwrap();
+        assert_eq!(config, None);
+        assert_eq!(mode, "disabled");
+
+        let (config, mode) = target_keyspace_encryption_config_patch(None, true).unwrap();
+        let config = KeyspaceEncryptionConfig::from_pd_config_value(&config.unwrap()).unwrap();
+        assert_eq!(
+            config.intended_encryption_method().unwrap(),
+            Some(cloud_encryption::EncryptionMethod::Legacy)
+        );
+        assert_eq!(mode, "legacy");
+
+        let mut meta = pb::EncryptionMeta::default();
+        let mut master_key = pb::MasterKey::default();
+        master_key.set_cmek_id("test-cmek".to_owned());
+        master_key.set_vendor("test-kms".to_owned());
+        master_key.set_region("test-region".to_owned());
+        meta.set_master_key(master_key);
+        let meta = meta.write_to_bytes().unwrap();
+
+        let (config, mode) = target_keyspace_encryption_config_patch(Some(&meta), false).unwrap();
+        let config = KeyspaceEncryptionConfig::from_pd_config_value(&config.unwrap()).unwrap();
+        assert_eq!(
+            config.intended_encryption_method().unwrap(),
+            Some(cloud_encryption::EncryptionMethod::Metadata)
+        );
+        assert_eq!(config.cmek_id.as_deref(), Some("test-cmek"));
+        assert_eq!(config.vendor.as_deref(), Some("test-kms"));
+        assert_eq!(config.region.as_deref(), Some("test-region"));
+        assert_eq!(mode, "metadata");
+
+        target_keyspace_encryption_config_patch(Some(&meta), true).unwrap_err();
     }
 
     #[test]

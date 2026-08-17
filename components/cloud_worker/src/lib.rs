@@ -1168,6 +1168,7 @@ impl Config {
             store_concurrency: self.native_br.restore_store_concurrency,
             tolerate_err,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
+            online_snapshot_attempt_timeout: self.native_br.online_snapshot_attempt_timeout,
             lower_memory: self.native_br.lower_memory,
             cache_for_decompressed_wal_chunks: self
                 .native_br
