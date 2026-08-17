@@ -23,7 +23,7 @@ use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{Body, Request, http};
 use kvengine::{
-    ShardStats, dfs,
+    ShardStats, TxnStatusFormatState, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
@@ -84,6 +84,7 @@ const TIKV_WORKER_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10)
 const TXN_CHUNK_MGR_GC_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 const TXN_CHUNK_MGR_GC_TTL: ReadableDuration = ReadableDuration::secs(10);
 const TXN_CHUNK_TARGET_BLOCK_SIZE: usize = 8092;
+const TXN_STATUS_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const BLOCK_SIZE_DEF: u64 = 4096;
 
@@ -849,6 +850,175 @@ impl ServerCluster {
         node_status_addr(node_id)
     }
 
+    fn txn_status_activation_complete_on_node(&self, node_id: u16) -> bool {
+        let uri = self
+            .security_mgr
+            .build_uri(format!(
+                "{}/txn-status/activate-v1",
+                self.status_addr(node_id)
+            ))
+            .unwrap();
+        let client = self
+            .security_mgr
+            .http_client(hyper::Client::builder())
+            .unwrap();
+        let request = Request::post(uri)
+            .body(Body::from(r#"{"all-readers-support-v1":true}"#))
+            .unwrap();
+        let dfs = self.get_dfs().unwrap();
+        let runtime = dfs.get_runtime();
+        let _enter = runtime.enter();
+        let response = match block_on(client.request(request)) {
+            Ok(response) => response,
+            Err(err) => {
+                warn!(
+                    "request transaction-status activation failed";
+                    "node_id" => node_id,
+                    "err" => ?err,
+                );
+                return false;
+            }
+        };
+        let status = response.status();
+        let body = match block_on(hyper::body::to_bytes(response.into_body())) {
+            Ok(body) => body,
+            Err(err) => {
+                warn!(
+                    "read transaction-status activation response failed";
+                    "node_id" => node_id,
+                    "err" => ?err,
+                );
+                return false;
+            }
+        };
+        if !status.is_success() {
+            warn!(
+                "transaction-status activation was rejected";
+                "node_id" => node_id,
+                "status" => ?status,
+                "body" => %body.to_str_lossy(),
+            );
+            return false;
+        }
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(response) => response
+                .get("complete")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            Err(err) => {
+                warn!(
+                    "decode transaction-status activation response failed";
+                    "node_id" => node_id,
+                    "body" => %body.to_str_lossy(),
+                    "err" => ?err,
+                );
+                false
+            }
+        }
+    }
+
+    fn txn_status_format_states(&self) -> Vec<(u16, u64, String)> {
+        let mut states = Vec::new();
+        for node_id in self.get_nodes() {
+            let engine = self.get_kvengine(node_id);
+            for id_ver in engine.get_all_shard_id_vers() {
+                let Some(shard) = engine.get_shard(id_ver.id) else {
+                    continue;
+                };
+                if !shard.is_active() {
+                    continue;
+                }
+                let state = shard.txn_status_format_state().map_or_else(
+                    |err| format!("invalid: {err}"),
+                    |state| format!("{state:?}"),
+                );
+                states.push((node_id, shard.id, state));
+            }
+        }
+        states.sort_unstable();
+        states
+    }
+
+    fn all_active_shards_have_drained_txn_status(&self) -> bool {
+        let mut observed = false;
+        for node_id in self.get_nodes() {
+            let engine = self.get_kvengine(node_id);
+            for id_ver in engine.get_all_shard_id_vers() {
+                let Some(shard) = engine.get_shard(id_ver.id) else {
+                    continue;
+                };
+                if !shard.is_active() {
+                    continue;
+                }
+                observed = true;
+                if !matches!(
+                    shard.txn_status_format_state(),
+                    Ok(TxnStatusFormatState::Drained { .. })
+                ) {
+                    return false;
+                }
+            }
+        }
+        observed
+    }
+
+    /// Advances a fresh, current-version test cluster through the same
+    /// reader-first activation and authoritative drain used in production.
+    pub fn activate_and_drain_txn_status_v1(&self, timeout: Duration) {
+        let nodes = self.get_nodes();
+        TryWaiter::timeout_dur(timeout)
+            .interval_dur(Duration::from_millis(100))
+            .must_wait(
+                || {
+                    let mut complete = true;
+                    for node_id in &nodes {
+                        complete &= self.txn_status_activation_complete_on_node(*node_id);
+                    }
+                    complete
+                },
+                || {
+                    format!(
+                        "transaction-status activation did not complete: {:?}",
+                        self.txn_status_format_states()
+                    )
+                },
+            );
+
+        let region_ids: Vec<_> = self
+            .get_pd_client_ext()
+            .get_all_regions()
+            .into_iter()
+            .map(|region| region.id)
+            .collect();
+        let mut attempts = 0;
+        TryWaiter::timeout_dur(timeout)
+            .interval_dur(Duration::from_millis(100))
+            .must_wait(
+                || {
+                    if self.all_active_shards_have_drained_txn_status() {
+                        return true;
+                    }
+                    if attempts % 10 == 0 {
+                        for region_id in &region_ids {
+                            self.request_major_compaction(
+                                MajorCompactionTarget::Region(*region_id),
+                                true,
+                                Duration::from_secs(5),
+                            );
+                        }
+                    }
+                    attempts += 1;
+                    false
+                },
+                || {
+                    format!(
+                        "transaction-status legacy inputs were not drained: {:?}",
+                        self.txn_status_format_states()
+                    )
+                },
+            );
+    }
+
     pub async fn new_txn_client(&self) -> ClusterTxnClient {
         let pd_endpoints = self.pd_endpoints().to_vec();
         let client = tikv_client::TransactionClient::new_with_config_api_v2_no_prefix(
@@ -1482,6 +1652,7 @@ pub struct ServerClusterBuilder<F> {
     pd_server_cnt: usize,
     tikv_worker_cnt: usize,
     skip_wait_pd: bool,
+    activate_txn_status_v1: bool,
     before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
@@ -1495,6 +1666,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             pd_server_cnt: 0,
             tikv_worker_cnt: 0,
             skip_wait_pd: false,
+            activate_txn_status_v1: true,
             before_run_server: None,
         }
     }
@@ -1506,6 +1678,13 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
 
     pub fn skip_wait_pd(mut self, wait: bool) -> Self {
         self.skip_wait_pd = wait;
+        self
+    }
+
+    /// Keeps a test cluster on the legacy transaction-status writer. Use this
+    /// only for compatibility tests that explicitly exercise the old layout.
+    pub fn legacy_txn_status_format(mut self) -> Self {
+        self.activate_txn_status_v1 = false;
         self
     }
 
@@ -1532,14 +1711,20 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
 
     pub fn build(mut self) -> ServerCluster {
         let pd = self.build_pd();
-        ServerCluster::new_opt(
+        let activate_txn_status_v1 =
+            self.activate_txn_status_v1 && !self.skip_wait_pd && !self.nodes.is_empty();
+        let cluster = ServerCluster::new_opt(
             self.nodes,
             self.update_conf,
             pd,
             self.memory_capacity_ratio,
             self.skip_wait_pd,
             self.before_run_server,
-        )
+        );
+        if activate_txn_status_v1 {
+            cluster.activate_and_drain_txn_status_v1(TXN_STATUS_ROLLOUT_TIMEOUT);
+        }
+        cluster
     }
 
     pub fn build_ext(mut self) -> ServerClusterExt {
@@ -1562,6 +1747,9 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
                 alloc_node_id_vec(self.tikv_worker_cnt),
                 TikvWorkerOptions::default(),
             );
+        }
+        if self.activate_txn_status_v1 && !self.skip_wait_pd && !cluster.get_nodes().is_empty() {
+            cluster.activate_and_drain_txn_status_v1(TXN_STATUS_ROLLOUT_TIMEOUT);
         }
         ServerClusterExt {
             cluster,

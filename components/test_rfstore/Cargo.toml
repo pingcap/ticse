@@ -51,7 +51,7 @@ reqwest = { workspace = true }
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rfengine = { workspace = true }
-rfstore = { workspace = true }
+rfstore = { workspace = true, features = ["testexport"] }
 rstest = "0.18"
 security = { workspace = true }
 serde = { workspace = true }

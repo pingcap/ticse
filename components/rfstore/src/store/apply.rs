@@ -23,8 +23,8 @@ use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
     PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
-    encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
+    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, TXN_STATUS_CF, TxnStatusEvent, TxnStatusValue, UserMeta,
+    WRITE_CF, WriteBatch, encryption_state_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
@@ -364,7 +364,10 @@ pub(crate) enum ChangeSetType {
     TrimOverBound,
     InitialFlush,
     DestroyRange,
-    Compaction { shard_ver: u64 },
+    Compaction {
+        shard_ver: u64,
+        txn_status_drain: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -443,6 +446,11 @@ impl ChangeSetType {
             // until all scheduled updates are applied, avoiding duplicated indexing.
             ChangeSetType::Compaction {
                 shard_ver: cs.shard_ver,
+                txn_status_drain: cs.has_major_compaction()
+                    && cs
+                        .get_major_compaction()
+                        .get_txn_status_drain_activation_version()
+                        != 0,
             }
         } else {
             ChangeSetType::Normal
@@ -452,7 +460,12 @@ impl ChangeSetType {
     fn should_pause_for_split(&self) -> bool {
         matches!(
             self,
-            ChangeSetType::InitialFlush | ChangeSetType::DestroyRange
+            ChangeSetType::InitialFlush
+                | ChangeSetType::DestroyRange
+                | ChangeSetType::Compaction {
+                    txn_status_drain: true,
+                    ..
+                }
         )
     }
 }
@@ -750,15 +763,7 @@ impl Applier {
         let user_meta = &UserMeta::new(start_ts, commit_ts).to_array()[..];
         match lock.lock_type {
             LockType::Lock | LockType::Pessimistic => {
-                let op_lock_key = mvcc::encode_extra_txn_status_key(key, start_ts);
-                wb.put(
-                    mvcc::EXTRA_CF,
-                    op_lock_key.chunk(),
-                    &[0],
-                    0,
-                    user_meta,
-                    commit_ts,
-                )
+                wb.write_txn_status(key, TxnStatusEvent::commit(start_ts, commit_ts));
             }
             LockType::Put => {
                 let val = lock.short_value.unwrap();
@@ -860,16 +865,7 @@ impl Applier {
             // up a stale pessimistic lock without creating a write record.
             assert!(delete_lock);
         } else {
-            let rollback_key = mvcc::encode_extra_txn_status_key(key, start_ts);
-            let user_meta = &mvcc::UserMeta::new(start_ts, 0).to_array()[..];
-            wb.put(
-                mvcc::EXTRA_CF,
-                rollback_key.chunk(),
-                &[0],
-                0,
-                user_meta,
-                start_ts,
-            );
+            wb.write_txn_status(key, TxnStatusEvent::rollback(start_ts));
         }
         if delete_lock {
             wb.delete(mvcc::LOCK_CF, key, 0);
@@ -899,16 +895,7 @@ impl Applier {
         let start_ts = write.start_ts.into_inner();
         match write.write_type {
             WriteType::Lock => {
-                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
-                let op_lock_key = mvcc::encode_extra_txn_status_key(key, start_ts);
-                wb.put(
-                    mvcc::EXTRA_CF,
-                    op_lock_key.chunk(),
-                    &[0],
-                    0,
-                    &user_meta,
-                    commit_ts,
-                );
+                wb.write_txn_status(key, TxnStatusEvent::commit(start_ts, commit_ts));
             }
             WriteType::Rollback => {
                 if commit_ts != start_ts {
@@ -1015,16 +1002,7 @@ impl Applier {
             let is_primary = lock_txn_file.contains_key(InnerKey::from_outer_key(primary_key));
             if is_primary {
                 if txn_file_um.is_rollback() {
-                    let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
-                    let user_meta = UserMeta::new(start_ts, 0).to_array();
-                    wb.put(
-                        EXTRA_CF,
-                        rollback_key.chunk(),
-                        &[0],
-                        0,
-                        &user_meta,
-                        start_ts,
-                    );
+                    wb.write_txn_status(primary_key, TxnStatusEvent::rollback(start_ts));
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
                     let primary_lock =
@@ -1043,15 +1021,9 @@ impl Applier {
                     // use async_commit for txn file, so there is no need to
                     // write the secondary locks.
                     if primary_lock.lock_type == LockType::Lock {
-                        let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
-                        let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
-                        wb.put(
-                            EXTRA_CF,
-                            op_lock_key.chunk(),
-                            &[0],
-                            0,
-                            &user_meta,
-                            txn_file_um.commit_ts,
+                        wb.write_txn_status(
+                            primary_key,
+                            TxnStatusEvent::commit(start_ts, txn_file_um.commit_ts),
                         );
                     }
                 }
@@ -1208,8 +1180,7 @@ impl Applier {
                     self.record_write_stat(k, v);
                     let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
                     if is_extra {
-                        let op_lock_key = mvcc::encode_extra_txn_status_key(k, start_ts);
-                        wb.put(mvcc::EXTRA_CF, &op_lock_key, &[0], 0, &user_meta, commit_ts);
+                        wb.write_txn_status(k, TxnStatusEvent::commit(start_ts, commit_ts));
                     } else {
                         wb.put(mvcc::WRITE_CF, k, v, 0, &user_meta, commit_ts);
                     }
@@ -2525,7 +2496,9 @@ impl Applier {
             .iter()
             .rev()
             .find_map(|scheduled| match scheduled.change_set_type {
-                ChangeSetType::Compaction { shard_ver } => Some((scheduled.sequence, shard_ver)),
+                ChangeSetType::Compaction { shard_ver, .. } => {
+                    Some((scheduled.sequence, shard_ver))
+                }
                 _ => None,
             })
     }
@@ -3900,11 +3873,55 @@ fn to_request(
     }
 }
 
+fn txn_status_to_requests(
+    entry: &WriteBatchEntry,
+    buf: &[u8],
+    value: &[u8],
+    requests: &mut Vec<Request>,
+    keyspace_id: u32,
+) {
+    let status = TxnStatusValue::decode(value).unwrap_or_else(|err| {
+        panic!(
+            "TXN_STATUS_CF contains invalid value for key {}: {}",
+            log_wrappers::Value::key(entry.key(buf)),
+            err
+        )
+    });
+    let mut raw_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    raw_key.extend_from_slice(entry.key(buf));
+    let encoded_key = Key::from_raw(&raw_key).into_encoded();
+
+    for event in status.events() {
+        let (ts, write_type) = match event {
+            TxnStatusEvent::Rollback { start_ts } => (*start_ts, WriteType::Rollback),
+            TxnStatusEvent::Commit {
+                start_ts: _,
+                commit_ts,
+            } => (*commit_ts, WriteType::Lock),
+        };
+        let write = Write::new(write_type, event.start_ts().into(), None);
+        let mut put = PutRequest::new();
+        put.set_cf(CF_WRITE.to_string());
+        put.set_key(
+            Key::from_encoded(encoded_key.clone())
+                .append_ts(ts.into())
+                .into_encoded(),
+        );
+        put.set_value(write.as_ref().to_bytes());
+        let mut request = Request::new();
+        request.set_cmd_type(CmdType::Put);
+        request.set_put(put);
+        requests.push(request);
+    }
+}
+
 fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
     let write_cf = wb.get_cf(WRITE_CF);
     let lock_cf = wb.get_cf(LOCK_CF);
     let extra_cf = wb.get_cf(EXTRA_CF);
-    let mut requests = Vec::with_capacity(write_cf.len() + lock_cf.len());
+    let txn_status_cf = wb.get_cf(TXN_STATUS_CF);
+    let mut requests =
+        Vec::with_capacity(write_cf.len() + lock_cf.len() + extra_cf.len() + txn_status_cf.len());
     write_cf.iterate(|entry, buf, value| {
         if is_index_key(entry.key(buf)) {
             // Skip index keys as CDC does not need them.
@@ -3927,6 +3944,12 @@ fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
             return;
         }
         to_request(EXTRA_CF, entry, buf, value, &mut requests, keyspace_id);
+    });
+    txn_status_cf.iterate(|entry, buf, value| {
+        if is_index_key(entry.key(buf)) {
+            return;
+        }
+        txn_status_to_requests(entry, buf, value, &mut requests, keyspace_id);
     });
     requests
 }
@@ -4199,7 +4222,10 @@ mod tests {
         cs.set_update_vector_index(vec);
         assert_eq!(
             ChangeSetType::from_change_set(&cs),
-            ChangeSetType::Compaction { shard_ver: 7 }
+            ChangeSetType::Compaction {
+                shard_ver: 7,
+                txn_status_drain: false,
+            }
         );
 
         let mut cs = kvenginepb::ChangeSet::default();
@@ -4207,8 +4233,79 @@ mod tests {
         cs.set_fts_update(kvenginepb::FtsUpdate::default());
         assert_eq!(
             ChangeSetType::from_change_set(&cs),
-            ChangeSetType::Compaction { shard_ver: 9 }
+            ChangeSetType::Compaction {
+                shard_ver: 9,
+                txn_status_drain: false,
+            }
         );
+    }
+
+    #[test]
+    fn test_txn_status_drain_compaction_pauses_split_until_applied() {
+        let mut ordinary = kvenginepb::ChangeSet::default();
+        ordinary.set_shard_ver(1);
+        ordinary.set_major_compaction(kvenginepb::MajorCompaction::default());
+        assert!(!ChangeSetType::from_change_set(&ordinary).should_pause_for_split());
+
+        let mut drain = ordinary;
+        drain
+            .mut_major_compaction()
+            .set_txn_status_drain_activation_version(11);
+        let drain_type = ChangeSetType::from_change_set(&drain);
+        assert_eq!(
+            drain_type,
+            ChangeSetType::Compaction {
+                shard_ver: 1,
+                txn_status_drain: true,
+            }
+        );
+
+        let mut applier = Applier::new_for_test();
+        applier.scheduled_change_sets.push_back(ScheduledChangeSet {
+            sequence: 14,
+            change_set_type: drain_type,
+        });
+        applier.maybe_pause_for_split();
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![14]);
+    }
+
+    #[test]
+    fn test_txn_status_cf_projects_all_events_to_cdc_write_records() {
+        let keyspace_id = 42;
+        let logical_key = b"_sys_user_admin";
+        let status = TxnStatusValue::new(vec![
+            TxnStatusEvent::rollback(10),
+            TxnStatusEvent::commit(30, 40),
+        ])
+        .unwrap()
+        .encode();
+        let mut wb = WriteBatch::default();
+        wb.get_cf_mut(TXN_STATUS_CF)
+            .put(InnerKey::from_inner_buf(logical_key), 0, &[], 7, &status);
+
+        let requests = wb_to_requests(&wb, keyspace_id);
+        assert_eq!(requests.len(), 2);
+
+        let mut outer_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        outer_key.extend_from_slice(logical_key);
+        let encoded_key = Key::from_raw(&outer_key).into_encoded();
+        for (request, (record_ts, write_type, start_ts)) in requests
+            .iter()
+            .zip([(40, WriteType::Lock, 30), (10, WriteType::Rollback, 10)])
+        {
+            assert_eq!(request.get_cmd_type(), CmdType::Put);
+            let put = request.get_put();
+            assert_eq!(put.get_cf(), CF_WRITE);
+            assert_eq!(
+                put.get_key(),
+                Key::from_encoded(encoded_key.clone())
+                    .append_ts(record_ts.into())
+                    .as_encoded()
+            );
+            let write = WriteRef::parse(put.get_value()).unwrap();
+            assert_eq!(write.write_type, write_type);
+            assert_eq!(write.start_ts, start_ts.into());
+        }
     }
 
     #[test]

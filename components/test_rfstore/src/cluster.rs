@@ -34,7 +34,7 @@ use rfstore::{
         bootstrap_store,
         config_manager::RfstoreConfigManager,
         initial_region, load_apply_state, load_last_peer_state, load_last_raft_state,
-        load_raft_truncated_state, prepare_bootstrap_cluster,
+        load_raft_truncated_state, prepare_bootstrap_cluster_with_drained_txn_status_for_test,
         state::{RaftApplyState, RaftState, RaftTruncatedState},
         transport::CasualRouter,
     },
@@ -701,7 +701,7 @@ impl<T: Simulator> Cluster<T> {
         }
 
         for (&id, engines) in &self.engines {
-            prepare_bootstrap_cluster(engines, &region, id)?;
+            prepare_bootstrap_cluster_with_drained_txn_status_for_test(engines, &region, id)?;
         }
 
         self.bootstrap_cluster(region);
@@ -730,7 +730,12 @@ impl<T: Simulator> Cluster<T> {
         let peer_id = 1;
 
         let region = initial_region(node_id, region_id, peer_id);
-        prepare_bootstrap_cluster(&self.engines[&node_id], &region, peer_id).unwrap();
+        prepare_bootstrap_cluster_with_drained_txn_status_for_test(
+            &self.engines[&node_id],
+            &region,
+            peer_id,
+        )
+        .unwrap();
         self.bootstrap_cluster(region);
         region_id
     }

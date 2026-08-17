@@ -1,7 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp, collections::HashMap, iter::Iterator};
+use std::{
+    cmp,
+    collections::{BTreeMap, HashMap},
+    iter::Iterator,
+};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
@@ -23,22 +27,20 @@ pub struct WriteBatch {
     cf_batches: [memtable::WriteBatch; NUM_CFS],
     properties: HashMap<String, Bytes>,
     prepared_txn_file: Option<TxnFile>,
+    pending_txn_statuses: BTreeMap<Bytes, Vec<TxnStatusEvent>>,
     sequence: u64,
     switch_mem_table: bool,
 }
 
 impl Default for WriteBatch {
     fn default() -> Self {
-        let cf_batches = [
-            memtable::WriteBatch::new(),
-            memtable::WriteBatch::new(),
-            memtable::WriteBatch::new(),
-        ];
+        let cf_batches = std::array::from_fn(|_| memtable::WriteBatch::new());
         Self {
             shard_id: 0,
             cf_batches,
             properties: HashMap::new(),
             prepared_txn_file: None,
+            pending_txn_statuses: BTreeMap::new(),
             sequence: 0,
             switch_mem_table: false,
         }
@@ -53,6 +55,7 @@ impl WriteBatch {
         self.shard_id = shard_id;
         self.properties.clear();
         self.prepared_txn_file = None;
+        self.pending_txn_statuses.clear();
         self.sequence = 0;
         self.switch_mem_table = false;
     }
@@ -81,6 +84,12 @@ impl WriteBatch {
     }
 
     fn validate_version(&self, cf: usize, version: u64) {
+        assert!(
+            cf < ACTIVE_NUM_CFS,
+            "column family {} is not write-activated; active count is {}",
+            cf,
+            ACTIVE_NUM_CFS,
+        );
         if CF_MANAGED[cf] {
             if version == 0 {
                 panic!("version is zero for managed CF")
@@ -116,6 +125,65 @@ impl WriteBatch {
     /// Takes the attached prepared txn file, if any.
     pub fn take_prepared_txn_file(&mut self) -> Option<TxnFile> {
         self.prepared_txn_file.take()
+    }
+
+    /// Records a transaction-status event for later materialization.
+    ///
+    /// `key` is the complete outer key, including its API v2 keyspace prefix.
+    /// `key` stays in the complete outer-key domain until
+    /// `Engine::write_checked` selects the format from replicated shard
+    /// state and the current `SnapVersion`. Callers cannot choose a format,
+    /// which keeps every transaction apply path consistent even when
+    /// metadata is ahead of replay.
+    pub fn write_txn_status(&mut self, key: &[u8], event: TxnStatusEvent) {
+        self.pending_txn_statuses
+            .entry(Bytes::copy_from_slice(key))
+            .or_default()
+            .push(event);
+    }
+
+    /// Groups all events for one key into one canonical value at
+    /// `snap_version`.
+    fn materialize_txn_statuses(
+        &mut self,
+        format: TxnStatusWriteFormat,
+        snap_version: SnapVersion,
+    ) -> std::result::Result<(), TxnStatusCodecError> {
+        let mut statuses = Vec::with_capacity(self.pending_txn_statuses.len());
+        for (key, events) in &self.pending_txn_statuses {
+            statuses.push((key.clone(), TxnStatusValue::new(events.clone())?));
+        }
+
+        match format {
+            TxnStatusWriteFormat::LegacyExtraCf => {
+                for (key, status) in statuses {
+                    for &event in status.events() {
+                        let status_key = encode_extra_txn_status_key(&key, event.start_ts());
+                        let user_meta =
+                            UserMeta::new(event.start_ts(), event.commit_ts()).to_array();
+                        let version = match event {
+                            TxnStatusEvent::Rollback { start_ts } => start_ts,
+                            TxnStatusEvent::Commit { commit_ts, .. } => commit_ts,
+                        };
+                        self.put(EXTRA_CF, &status_key, &[0], 0, &user_meta, version);
+                    }
+                }
+            }
+            TxnStatusWriteFormat::TxnStatusCf => {
+                let batch = self.get_cf_mut(TXN_STATUS_CF);
+                for (key, status) in statuses {
+                    batch.put(
+                        InnerKey::from_outer_key(&key),
+                        0,
+                        &[],
+                        snap_version.into_inner(),
+                        &status.encode(),
+                    );
+                }
+            }
+        }
+        self.pending_txn_statuses.clear();
+        Ok(())
     }
 
     pub fn get_property(&self, key: &str) -> Option<&Bytes> {
@@ -157,6 +225,20 @@ impl WriteBatch {
     pub fn cf_len(&self, cf: usize) -> usize {
         self.cf_batches[cf].len()
     }
+
+    fn validate_active_cfs(&self) -> table::Result<()> {
+        // CF3 is writable only through `materialize_txn_statuses`, after this
+        // guard validates that no caller supplied unvalidated physical bytes.
+        for cf in ACTIVE_NUM_CFS..NUM_CFS {
+            if self.cf_len(cf) != 0 {
+                return Err(table::Error::InactiveCfWrite {
+                    cf,
+                    active_count: ACTIVE_NUM_CFS,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Engine {
@@ -172,7 +254,7 @@ impl Engine {
     ) {
         let data = shard.get_data();
         let mem_table = data.get_writable_mem_table();
-        if !force && mem_table.size() == 0 {
+        if !force && mem_table.size() == 0 && mem_table.unpersisted_props_size() == 0 {
             return;
         }
         mem_table.set_snap_version(snap_version);
@@ -233,18 +315,32 @@ impl Engine {
         )>,
     > {
         let _t = ENGINE_WRITE_DURATION.start_timer();
-        ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
-        ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
-
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
         });
         let sequence = wb.sequence;
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
+        // Resolve every fallible read prerequisite before materialization so a
+        // retry cannot retain bytes encoded with a stale shard format.
+        let snap = shard.try_new_snap_access()?;
+        let format_property = shard.get_property(TXN_STATUS_FORMAT_KEY);
+        let format_state = TxnStatusFormatState::from_property(format_property.as_deref())
+            .map_err(|err| table::Error::Other(err.to_string()))?;
+        let format = format_state.write_format_at(snap_version.into_inner());
+        if let Some(next_property) = wb.get_property(TXN_STATUS_FORMAT_KEY) {
+            TxnStatusFormatState::validate_activation_request(next_property)
+                .map_err(|err| table::Error::Other(err.to_string()))?;
+        }
+        wb.validate_active_cfs()?;
+        wb.materialize_txn_statuses(format, snap_version)
+            .map_err(|err| table::Error::Other(err.to_string()))?;
+        debug_assert!(wb.pending_txn_statuses.is_empty());
+        ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
+        ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
+
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
-        let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
             mem_tbl
@@ -313,6 +409,12 @@ impl Engine {
 
                     data = shard.get_data();
                     mem_tbl = data.get_writable_mem_table();
+                }
+                TXN_STATUS_FORMAT_KEY => {
+                    shard.activate_txn_status_at(snap_version.into_inner());
+                    // Flush the boundary so data_sequence can advance past the
+                    // activation entry and Raft GC can eventually truncate it.
+                    wb.set_switch_mem_table();
                 }
                 ENCRYPTION_META_KEY => {
                     if v.is_empty() {
@@ -495,5 +597,237 @@ impl Engine {
         self.switch_mem_table(shard, snap_ver, false, write_seq);
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api_version::ApiV2;
+
+    use super::*;
+    use crate::test_engine::new_test_engine;
+
+    #[test]
+    #[should_panic(expected = "column family 3 is not write-activated; active count is 3")]
+    fn test_write_batch_put_rejects_inactive_cf() {
+        let mut wb = WriteBatch::default();
+        wb.put(TXN_STATUS_CF, b"key", b"status", 0, &[], 0);
+    }
+
+    #[test]
+    fn test_write_batch_validation_rejects_bypassed_inactive_cf() {
+        let mut wb = WriteBatch::default();
+        wb.get_cf_mut(TXN_STATUS_CF)
+            .put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"status");
+
+        assert!(matches!(
+            wb.validate_active_cfs(),
+            Err(table::Error::InactiveCfWrite {
+                cf: TXN_STATUS_CF,
+                active_count: ACTIVE_NUM_CFS,
+            })
+        ));
+    }
+
+    #[test]
+    fn test_write_batch_validation_allows_deferred_legacy_txn_status() {
+        let mut wb = WriteBatch::default();
+        wb.write_txn_status(b"key", TxnStatusEvent::rollback(10));
+
+        wb.validate_active_cfs().unwrap();
+    }
+
+    #[test]
+    fn test_engine_rejects_direct_txn_status_cf_before_materialization() {
+        let (engine, _) = new_test_engine();
+        for (sequence, activate) in [(1, false), (2, true)] {
+            if activate {
+                let mut activation = WriteBatch::new(1);
+                activation.set_property(TXN_STATUS_FORMAT_KEY, TXN_STATUS_ACTIVATION_V1);
+                activation.set_sequence(sequence - 1);
+                engine.write_checked(&mut activation, b"").unwrap();
+            }
+
+            let mut wb = WriteBatch::new(1);
+            wb.write_txn_status(b"key", TxnStatusEvent::rollback(10));
+            wb.get_cf_mut(TXN_STATUS_CF).put(
+                InnerKey::from_inner_buf(b"invalid"),
+                0,
+                &[],
+                1,
+                b"status",
+            );
+            wb.set_sequence(sequence);
+
+            assert!(matches!(
+                engine.write_checked(&mut wb, b""),
+                Err(Error::TableError(table::Error::InactiveCfWrite {
+                    cf: TXN_STATUS_CF,
+                    active_count: ACTIVE_NUM_CFS,
+                }))
+            ));
+            assert_eq!(wb.pending_txn_statuses.len(), 1);
+            assert_eq!(wb.cf_len(EXTRA_CF), 0);
+        }
+    }
+
+    #[test]
+    fn test_engine_rejects_malformed_format_and_allows_duplicate_activation() {
+        let (engine, _) = new_test_engine();
+        let mut malformed = WriteBatch::new(1);
+        malformed.set_property(TXN_STATUS_FORMAT_KEY, &[2]);
+        malformed.set_sequence(1);
+        let err = engine.write_checked(&mut malformed, b"").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid transaction-status activation request [2]")
+        );
+        assert_eq!(
+            engine
+                .get_shard(1)
+                .unwrap()
+                .txn_status_format_state()
+                .unwrap(),
+            TxnStatusFormatState::Legacy
+        );
+
+        for sequence in [1, 2] {
+            let mut activation = WriteBatch::new(1);
+            activation.set_property(TXN_STATUS_FORMAT_KEY, TXN_STATUS_ACTIVATION_V1);
+            activation.set_sequence(sequence);
+            engine.write_checked(&mut activation, b"").unwrap();
+        }
+        let shard = engine.get_shard(1).unwrap();
+        let data = shard.get_data();
+        assert!(data.mem_tbls.len() >= 2);
+        let persisted_properties = data.mem_tbls.last().unwrap().get_properties().unwrap();
+        let format_index = persisted_properties
+            .get_keys()
+            .iter()
+            .position(|key| key == TXN_STATUS_FORMAT_KEY)
+            .unwrap();
+        let persisted_state = TxnStatusFormatState::from_property(Some(
+            &persisted_properties.get_values()[format_index],
+        ))
+        .unwrap();
+        assert_eq!(
+            persisted_state,
+            TxnStatusFormatState::Active {
+                activation_version: shard.get_base_version() + 1,
+            }
+        );
+        assert_eq!(shard.txn_status_format_state().unwrap(), persisted_state);
+    }
+
+    #[test]
+    fn test_txn_status_legacy_writer_preserves_extra_cf_layout() {
+        fn check(event: TxnStatusEvent, expected_version: u64) {
+            let mut key = ApiV2::get_txn_keyspace_prefix(1);
+            key.extend_from_slice(b"_sys_user_admin");
+            let status_key = encode_extra_txn_status_key(&key, event.start_ts());
+            let expected_inner_key = InnerKey::from_outer_key(&status_key);
+            let expected_user_meta = UserMeta::new(event.start_ts(), event.commit_ts()).to_array();
+
+            let mut wb = WriteBatch::default();
+            wb.write_txn_status(&key, event);
+            wb.materialize_txn_statuses(TxnStatusWriteFormat::LegacyExtraCf, SnapVersion::from(1))
+                .unwrap();
+
+            wb.validate_active_cfs().unwrap();
+            assert_eq!(wb.cf_len(EXTRA_CF), 1);
+            assert_eq!(wb.cf_len(TXN_STATUS_CF), 0);
+            wb.get_cf(EXTRA_CF).iterate(|entry, buf, value| {
+                assert_eq!(entry.key(buf), &*expected_inner_key);
+                assert_eq!(entry.user_meta(buf), &expected_user_meta);
+                assert_eq!(entry.version, expected_version);
+                assert_eq!(value, &[0]);
+            });
+        }
+
+        check(TxnStatusEvent::commit(10, 20), 20);
+        check(TxnStatusEvent::rollback(30), 30);
+    }
+
+    #[test]
+    fn test_txn_status_batch_preserves_prefix_related_physical_key_order() {
+        let prefix_key = b"_sys_user_a";
+        let longer_key = b"_sys_user_admin";
+        assert!(prefix_key.as_slice() < longer_key.as_slice());
+
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(1);
+        let mut outer_prefix_key = keyspace_prefix.clone();
+        outer_prefix_key.extend_from_slice(prefix_key);
+        let mut outer_longer_key = keyspace_prefix;
+        outer_longer_key.extend_from_slice(longer_key);
+        assert!(
+            encode_extra_txn_status_key(&outer_prefix_key, 1).as_ref()
+                > encode_extra_txn_status_key(&outer_longer_key, 1).as_ref(),
+            "appending a timestamp reverses prefix-related logical key order"
+        );
+
+        let mut wb = WriteBatch::default();
+        wb.write_txn_status(&outer_longer_key, TxnStatusEvent::rollback(10));
+        wb.write_txn_status(&outer_prefix_key, TxnStatusEvent::commit(20, 30));
+        wb.materialize_txn_statuses(TxnStatusWriteFormat::TxnStatusCf, SnapVersion::from(7))
+            .unwrap();
+
+        let mut entries = Vec::new();
+        wb.get_cf(TXN_STATUS_CF).iterate(|entry, buf, value| {
+            entries.push((
+                entry.key(buf).to_vec(),
+                entry.version,
+                TxnStatusValue::decode(value).unwrap(),
+            ));
+        });
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, prefix_key);
+        assert_eq!(entries[1].0, longer_key);
+        assert_eq!(entries[0].1, 7);
+        assert_eq!(entries[1].1, 7);
+        assert_eq!(entries[0].2.events(), &[TxnStatusEvent::commit(20, 30)]);
+        assert_eq!(entries[1].2.events(), &[TxnStatusEvent::rollback(10)]);
+    }
+
+    #[test]
+    fn test_txn_status_batch_groups_same_key_events_deterministically() {
+        let mut wb = WriteBatch::default();
+        wb.write_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.write_txn_status(b"key", TxnStatusEvent::commit(30, 40));
+        wb.write_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.materialize_txn_statuses(TxnStatusWriteFormat::TxnStatusCf, SnapVersion::from(9))
+            .unwrap();
+
+        assert_eq!(wb.cf_len(TXN_STATUS_CF), 1);
+        wb.get_cf(TXN_STATUS_CF).iterate(|entry, buf, value| {
+            assert_eq!(entry.key(buf), b"key");
+            assert_eq!(entry.version, 9);
+            assert_eq!(
+                TxnStatusValue::decode(value).unwrap().events(),
+                &[TxnStatusEvent::commit(30, 40), TxnStatusEvent::rollback(10),]
+            );
+        });
+    }
+
+    #[test]
+    fn test_txn_status_batch_rejects_conflict_before_writing_cf() {
+        let mut wb = WriteBatch::default();
+        wb.write_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.write_txn_status(b"key", TxnStatusEvent::commit(10, 20));
+
+        assert_eq!(
+            wb.materialize_txn_statuses(TxnStatusWriteFormat::TxnStatusCf, SnapVersion::from(9)),
+            Err(TxnStatusCodecError::ConflictingEvents { start_ts: 10 })
+        );
+        assert_eq!(wb.cf_len(TXN_STATUS_CF), 0);
+    }
+
+    #[test]
+    fn test_txn_status_batch_reset_discards_pending_events() {
+        let mut wb = WriteBatch::default();
+        wb.write_txn_status(b"key", TxnStatusEvent::rollback(10));
+        wb.reset(1);
+        wb.materialize_txn_statuses(TxnStatusWriteFormat::TxnStatusCf, SnapVersion::from(9))
+            .unwrap();
+        assert_eq!(wb.cf_len(TXN_STATUS_CF), 0);
     }
 }

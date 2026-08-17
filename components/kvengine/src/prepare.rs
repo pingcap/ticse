@@ -41,7 +41,7 @@ use crate::{
     meta::FileMeta,
     metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC},
     table::{
-        BoundedDataSet, Error as TableError,
+        BoundedDataSet, DataBound, Error as TableError,
         file::{FdCache, File, InMemFile, LocalFile},
         fts::FtsCache,
         get_local_dir,
@@ -63,6 +63,16 @@ pub struct PrepareOpts<'a> {
     // encryption_state will be ignored if cs is snapshot or restore_shard.
     pub encryption_state: EncryptionState,
     pub meta_pack_reader: Option<&'a MetaPackReader>,
+}
+
+fn unloaded_table_belongs_to_shard(
+    shard_bound: DataBound<'_>,
+    txn_status_format: TxnStatusFormatState,
+    table: &FileMeta,
+) -> bool {
+    shard_bound.overlap_bound(table.data_bound())
+        || (txn_status_format.requires_legacy_drain_before_split()
+            && table.may_contain_legacy_txn_status())
 }
 
 impl EngineCore {
@@ -766,11 +776,21 @@ impl EngineCore {
         let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
         let data = shard.get_data();
         let mut builder = ShardDataBuilder::new(data.clone());
+        let txn_status_format = shard.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                shard.tag(),
+                err
+            )
+        });
+        let shard_bound = shard.data_bound();
 
         let load_tables = data
             .unloaded_tbls
             .iter()
-            .filter(|&(_, tbl)| shard.overlap_bound(tbl.data_bound()))
+            .filter(|&(_, tbl)| {
+                unloaded_table_belongs_to_shard(shard_bound, txn_status_format, tbl)
+            })
             .map(|(id, tbl)| (*id, tbl.clone()))
             .collect();
         info!("{} load_unloaded_tables: {:?}", tag, load_tables);
@@ -863,7 +883,7 @@ impl EngineCore {
             new_fts_levels.mut_l1(move |l1| l1.extend(new_fts_l1_files));
         }
         new_l0s.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
-        let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
+        let mut scfs = new_shard_cfs();
         for cf in 0..NUM_CFS {
             let scf = &mut scf_builders.as_mut_slice()[cf];
             scfs[cf] = scf.build();
@@ -1564,9 +1584,66 @@ mod tests {
     #[cfg(feature = "failpoints")]
     use crate::limiter::DfsLoadLimiter;
     use crate::table::{
+        DataBound, InnerKey,
         columnar::{new_common_handle_column_info, new_version_column_info},
         schema_file::{Schema, SchemaBuf, build_schema_file},
     };
+
+    #[test]
+    fn test_unloaded_table_selection_keeps_prefix_unsafe_legacy_status_files() {
+        let shard_bound = DataBound::new(
+            InnerKey::from_inner_buf(b"k_"),
+            InnerKey::from_inner_buf(b"k_admin"),
+            false,
+        );
+        let split_key: &[u8] = b"k_admin";
+        let physical_status_key = encode_extra_txn_status_key(b"k_a", 1);
+        assert!(physical_status_key.as_ref() > split_key);
+
+        let mut extra = kvenginepb::TableCreate::new();
+        extra.set_id(1);
+        extra.set_cf(EXTRA_CF as i32);
+        extra.set_level(1);
+        extra.set_smallest(physical_status_key.to_vec());
+        extra.set_biggest(physical_status_key.to_vec());
+        let extra = FileMeta::from_table(&extra);
+
+        let mut l0 = kvenginepb::L0Create::new();
+        l0.set_id(2);
+        l0.set_smallest(physical_status_key.to_vec());
+        l0.set_biggest(physical_status_key.to_vec());
+        let l0 = FileMeta::from_l0_table(&l0);
+
+        let mut write = kvenginepb::TableCreate::new();
+        write.set_id(3);
+        write.set_cf(WRITE_CF as i32);
+        write.set_level(1);
+        write.set_smallest(physical_status_key.to_vec());
+        write.set_biggest(physical_status_key.to_vec());
+        let write = FileMeta::from_table(&write);
+
+        for state in [
+            TxnStatusFormatState::Legacy,
+            TxnStatusFormatState::Active {
+                activation_version: 10,
+            },
+        ] {
+            assert!(unloaded_table_belongs_to_shard(shard_bound, state, &extra));
+            assert!(unloaded_table_belongs_to_shard(shard_bound, state, &l0));
+            assert!(!unloaded_table_belongs_to_shard(shard_bound, state, &write));
+        }
+
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 10,
+            drained_version: 20,
+        };
+        assert!(!unloaded_table_belongs_to_shard(
+            shard_bound,
+            drained,
+            &extra
+        ));
+        assert!(!unloaded_table_belongs_to_shard(shard_bound, drained, &l0));
+    }
 
     #[test]
     fn test_tmp_file_path() {

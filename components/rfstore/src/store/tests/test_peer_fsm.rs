@@ -92,6 +92,13 @@ fn build_test_env_with_region(
     (fsm, raft_ctx, tmp_dir)
 }
 
+fn mark_txn_status_drained(fsm: &mut PeerFsm) {
+    let mut shard_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    shard_meta.activate_txn_status_at(1);
+    shard_meta.drain_txn_status_at(1, 2);
+    fsm.peer.mut_store().shard_meta = Some(shard_meta);
+}
+
 fn set_region_epoch(region: &mut metapb::Region, version: u64, conf_ver: u64) {
     let mut epoch = metapb::RegionEpoch::new();
     epoch.set_version(version);
@@ -1710,6 +1717,7 @@ fn test_split_source_schedules_expected_reason() {
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
         pd_scheduler: Some(pd_scheduler.clone()),
     });
+    mark_txn_status_drained(&mut fsm);
     let (tx, rx) = tikv_util::mpsc::unbounded();
     assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
 
@@ -1784,6 +1792,7 @@ fn test_load_split_revalidates_current_peer_state() {
         },
         current_region.clone(),
     );
+    mark_txn_status_drained(&mut fsm);
     let (tx, rx) = tikv_util::mpsc::unbounded();
     assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
 
@@ -1853,6 +1862,7 @@ fn test_only_load_split_rejects_out_of_region_keys_early() {
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
         pd_scheduler: Some(pd_scheduler.clone()),
     });
+    mark_txn_status_drained(&mut fsm);
     let (tx, rx) = tikv_util::mpsc::unbounded();
     assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
 
@@ -1941,6 +1951,7 @@ fn test_half_split_region() {
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
         pd_scheduler: Some(pd_scheduler.clone()),
     });
+    mark_txn_status_drained(&mut fsm);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
 
     let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -2485,7 +2496,7 @@ fn test_reject_merge_when_pending_encryption_meta_change() {
 fn test_validate_split_region() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
-    let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    let mut base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
     let valid_split_keys = vec![encode_bytes(b"valid_key")];
 
@@ -2549,7 +2560,15 @@ fn test_validate_split_region() {
     // ─────────────────────────────────────────────────────────────────────────────
     {
         let start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
-        set_txn_file_lock(&mut fsm, &base_meta, start_ts, make_txn_file_lock(start_ts));
+        let mut drained_meta = base_meta.clone();
+        drained_meta.activate_txn_status_at(1);
+        drained_meta.drain_txn_status_at(1, 2);
+        set_txn_file_lock(
+            &mut fsm,
+            &drained_meta,
+            start_ts,
+            make_txn_file_lock(start_ts),
+        );
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
@@ -2558,6 +2577,58 @@ fn test_validate_split_region() {
             "unexpected result: {:?}",
             res
         );
+    }
+
+    // SCENARIO: Legacy format can still create prefix-unsafe status records,
+    // so a newly proposed split must fail closed before activation and drain.
+    {
+        // ShardMeta clones share their Properties map. Reset the fixture after
+        // the drained txn-file-lock scenario above.
+        base_meta.replace_txn_status_format_state(kvengine::TxnStatusFormatState::Legacy);
+        fsm.peer.mut_store().shard_meta = Some(base_meta.clone());
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let err = handler
+            .validate_split_region(&valid_epoch, &valid_split_keys)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(kvengine::SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    // SCENARIO: CF3 activation without a durable legacy-drained proof => fail
+    // closed.
+    {
+        let mut active_meta = base_meta.clone();
+        active_meta.activate_txn_status_at(1);
+        fsm.peer.mut_store().shard_meta = Some(active_meta);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let err = handler
+            .validate_split_region(&valid_epoch, &valid_split_keys)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(kvengine::SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    // SCENARIO: A durable all-SST drain proof releases the runtime split gate.
+    {
+        let mut drained_meta = base_meta;
+        drained_meta.activate_txn_status_at(1);
+        drained_meta.drain_txn_status_at(1, 2);
+        fsm.peer.mut_store().shard_meta = Some(drained_meta);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler
+            .validate_split_region(&valid_epoch, &valid_split_keys)
+            .unwrap();
     }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));

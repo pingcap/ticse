@@ -362,6 +362,14 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref TXN_STATUS_SPLIT_DENIED_REGIONS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_status_split_denied_regions_total",
+            "Total number of regions where split was denied pending legacy transaction-status drain",
+            &["phase"]
+        )
+        .unwrap();
+
     pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
         register_static_int_counter_vec!(
             RaftRouterDroppedCounterVec,
@@ -380,4 +388,11 @@ pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usiz
     TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL
         .with_label_values(&[phase])
         .inc_by(lock_count as u64);
+}
+
+#[inline]
+pub(crate) fn record_txn_status_split_denied(phase: &'static str) {
+    TXN_STATUS_SPLIT_DENIED_REGIONS_TOTAL
+        .with_label_values(&[phase])
+        .inc();
 }

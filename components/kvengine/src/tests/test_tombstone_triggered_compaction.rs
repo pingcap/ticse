@@ -17,7 +17,7 @@ use tikv_util::{config::VersionTrack, time::Instant};
 use txn_types::{ClusterGcStates, GcState};
 
 use crate::{
-    EXTRA_CF, Engine, LOCK_CF, ObsoleteFileBuckets, Shard, WRITE_CF,
+    EXTRA_CF, Engine, LOCK_CF, ObsoleteFileBuckets, Shard, TXN_STATUS_CF, WRITE_CF,
     compaction::{
         CompactionPriority, FileGcCompactionTriggerLimiter, file_gc_priority_score, file_gc_ratio,
         l0_file_gc_ratio,
@@ -278,6 +278,7 @@ fn install_layout(
         write_cf_builder.build(),
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     builder.set_persisted_version(SnapVersion::new(100, 100));
     shard.set_data(builder.build());
@@ -1755,6 +1756,7 @@ fn install_single_l0(shard: &Shard, l0: L0Table) {
         ShardCfBuilder::new(WRITE_CF).build(),
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     builder.set_persisted_version(SnapVersion::new(100, 100));
     shard.set_data(builder.build());
@@ -1811,6 +1813,7 @@ fn install_write_cf_levels(shard: &Shard, write_cf: Vec<(usize, Vec<SsTable>)>) 
         write_cf_builder.build(),
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     builder.set_persisted_version(SnapVersion::new(100, 100));
     shard.set_data(builder.build());

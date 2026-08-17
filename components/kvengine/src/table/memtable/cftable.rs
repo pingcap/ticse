@@ -131,11 +131,9 @@ impl CfTableCore {
         let arena =
             (implementation == MemTableImplementation::Arena).then(|| Arc::new(Arena::new()));
         Self {
-            tbls: [
-                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
-                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
-                SkipListExt::new(SkipList::with_implementation(implementation, arena)),
-            ],
+            tbls: std::array::from_fn(|_| {
+                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone()))
+            }),
             implementation,
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),

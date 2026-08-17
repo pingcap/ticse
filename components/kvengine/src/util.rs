@@ -11,7 +11,8 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
+    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, TXN_STATUS_FORMAT_KEY,
+    TxnStatusFormatError, TxnStatusFormatState, UserMeta,
     table::{SnapVersion, TxnFile},
 };
 
@@ -196,7 +197,8 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 
 /// Helper for merging or splitting properties.
 ///
-/// Currently only delete prefixes are handled.
+/// Delete prefixes are range-split; transaction-status activation is copied
+/// and merged monotonically.
 ///
 /// Splitting properties is necessary for the following scenarios:
 /// 1. `preprocess_pending_splits` (`build_split_pb`).
@@ -208,6 +210,7 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 ///    merging backup regions).
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
+    txn_status_format: TxnStatusFormatState,
 
     /// Prefix of shard range, see `ShardRange::prefix()`.
     range_prefix: Vec<u8>,
@@ -221,19 +224,30 @@ impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
+            meta.get_property(TXN_STATUS_FORMAT_KEY),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
         )
     }
 
-    fn new(del_prefixes_bytes: Option<Bytes>, keyspace_id: u32, range_prefix: Vec<u8>) -> Self {
+    fn new(
+        del_prefixes_bytes: Option<Bytes>,
+        txn_status_format_bytes: Option<Bytes>,
+        keyspace_id: u32,
+        range_prefix: Vec<u8>,
+    ) -> Self {
         let del_prefixes = if let Some(bs) = del_prefixes_bytes {
             DeletePrefixes::unmarshal(bs.chunk(), keyspace_id)
         } else {
             DeletePrefixes::new_with_keyspace_id(keyspace_id)
         };
+        let txn_status_format = TxnStatusFormatState::from_property(
+            txn_status_format_bytes.as_deref(),
+        )
+        .unwrap_or_else(|err| panic!("invalid transaction-status format property: {}", err));
         Self {
             del_prefixes,
+            txn_status_format,
             range_prefix,
             rewrite_range_prefix: false,
         }
@@ -243,6 +257,15 @@ impl PropertiesHelper {
         self.rewrite_range_prefix = rewrite_range_prefix;
     }
 
+    /// Overrides the transaction-status state copied into split children.
+    ///
+    /// Split preprocessing uses this to persist the state at the split's Raft
+    /// version, which can differ from metadata that has already advanced to a
+    /// later activation or drain boundary.
+    pub fn set_txn_status_format(&mut self, txn_status_format: TxnStatusFormatState) {
+        self.txn_status_format = txn_status_format;
+    }
+
     pub fn merge_shard_meta(&mut self, other: &ShardMeta) {
         self.merge(
             other
@@ -250,6 +273,16 @@ impl PropertiesHelper {
                 .map(|prop| prop.to_vec()),
             other.range.keyspace_id,
         );
+        let other_property = other.get_property(TXN_STATUS_FORMAT_KEY);
+        let other_format = TxnStatusFormatState::from_property(other_property.as_deref())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} has invalid transaction-status format property: {}",
+                    other.tag(),
+                    err
+                )
+            });
+        self.txn_status_format = self.txn_status_format.join(other_format);
     }
 
     // TODO: pub fn merge_shard(..)
@@ -278,6 +311,7 @@ impl PropertiesHelper {
             );
             meta.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
         }
+        meta.replace_txn_status_format_state(self.txn_status_format);
     }
 
     fn split(&self, start_key: &[u8], end_key: &[u8]) -> DeletePrefixes {
@@ -295,7 +329,48 @@ impl PropertiesHelper {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
         }
+        if let Some(value) = self.txn_status_format.encode() {
+            props.mut_keys().push(TXN_STATUS_FORMAT_KEY.to_owned());
+            props.mut_values().push(value.to_vec());
+        }
     }
+}
+
+/// Reads and validates the transaction-status state captured in a split.
+///
+/// Every child must carry the same state because all children are materialized
+/// from one parent at one Raft version. Missing properties are the legacy
+/// representation used by split records written before format activation.
+pub fn txn_status_format_from_split(
+    split: &kvenginepb::Split,
+) -> Result<TxnStatusFormatState, TxnStatusFormatError> {
+    let mut states = split.get_new_shards().iter().map(|properties| {
+        let keys = properties.get_keys();
+        let values = properties.get_values();
+        if keys.len() != values.len() {
+            return Err(TxnStatusFormatError::InvalidSplitProperties);
+        }
+        let mut property = None;
+        for (key, value) in keys.iter().zip(values) {
+            if key != TXN_STATUS_FORMAT_KEY {
+                continue;
+            }
+            if property.replace(value.as_slice()).is_some() {
+                return Err(TxnStatusFormatError::DuplicateSplitState);
+            }
+        }
+        TxnStatusFormatState::from_property(property)
+    });
+    let first = states
+        .next()
+        .transpose()?
+        .unwrap_or(TxnStatusFormatState::Legacy);
+    for state in states {
+        if state? != first {
+            return Err(TxnStatusFormatError::InconsistentSplitState);
+        }
+    }
+    Ok(first)
 }
 
 pub trait TxnFileRefExt {
@@ -681,7 +756,8 @@ mod tests {
             .merge_prefix(b"x0101033")
             .merge_prefix(b"x0101066");
 
-        let mut helper = PropertiesHelper::new(Some(dp0.marshal().into()), 1, b"x000".to_vec());
+        let mut helper =
+            PropertiesHelper::new(Some(dp0.marshal().into()), None, 1, b"x000".to_vec());
         helper.set_rewrite_range_prefix(true);
         helper.merge(Some(dp1.marshal()), 1);
         assert_eq!(
@@ -707,6 +783,88 @@ mod tests {
                 b"x020101".to_vec(),
                 b"x0201077".to_vec(),
             ]
+        );
+    }
+
+    #[test]
+    fn test_properties_helper_preserves_txn_status_activation() {
+        let mut source = ShardMeta::default();
+        source.id = 1;
+        source.activate_txn_status_at(7);
+
+        let helper = PropertiesHelper::new_from_shard_meta(&source);
+        let mut split_properties = kvenginepb::Properties::new();
+        helper.split_to_properties(b"a", b"z", &mut split_properties);
+        let format_index = split_properties
+            .get_keys()
+            .iter()
+            .position(|key| key == TXN_STATUS_FORMAT_KEY)
+            .unwrap();
+        assert_eq!(
+            TxnStatusFormatState::from_property(Some(&split_properties.get_values()[format_index]))
+                .unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 7,
+            }
+        );
+
+        let mut merged_helper = PropertiesHelper::new(None, None, 0, Vec::new());
+        merged_helper.merge_shard_meta(&source);
+        let mut target = ShardMeta::default();
+        merged_helper.build_to_shard_meta(&mut target);
+        assert_eq!(
+            target.txn_status_format_state().unwrap(),
+            TxnStatusFormatState::Active {
+                activation_version: 7,
+            }
+        );
+
+        let drained = TxnStatusFormatState::Drained {
+            activation_version: 7,
+            drained_version: 9,
+        };
+        let mut split_helper = PropertiesHelper::new_from_shard_meta(&source);
+        split_helper.set_txn_status_format(drained);
+        let mut split = kvenginepb::Split::new();
+        for shard_id in [1, 2] {
+            let mut properties = kvenginepb::Properties::new();
+            properties.set_shard_id(shard_id);
+            split_helper.split_to_properties(b"a", b"z", &mut properties);
+            split.mut_new_shards().push(properties);
+        }
+        assert_eq!(txn_status_format_from_split(&split).unwrap(), drained);
+
+        split.mut_new_shards()[1] = kvenginepb::Properties::new();
+        assert_eq!(
+            txn_status_format_from_split(&split).unwrap_err(),
+            TxnStatusFormatError::InconsistentSplitState
+        );
+
+        let mut duplicate = kvenginepb::Split::new();
+        let mut duplicate_properties = kvenginepb::Properties::new();
+        for _ in 0..2 {
+            duplicate_properties
+                .mut_keys()
+                .push(TXN_STATUS_FORMAT_KEY.to_owned());
+            duplicate_properties
+                .mut_values()
+                .push(drained.encode().unwrap());
+        }
+        duplicate.mut_new_shards().push(duplicate_properties);
+        assert_eq!(
+            txn_status_format_from_split(&duplicate).unwrap_err(),
+            TxnStatusFormatError::DuplicateSplitState
+        );
+
+        let mut malformed = kvenginepb::Split::new();
+        let mut malformed_properties = kvenginepb::Properties::new();
+        malformed_properties
+            .mut_keys()
+            .push(TXN_STATUS_FORMAT_KEY.to_owned());
+        malformed.mut_new_shards().push(malformed_properties);
+        assert_eq!(
+            txn_status_format_from_split(&malformed).unwrap_err(),
+            TxnStatusFormatError::InvalidSplitProperties
         );
     }
 }

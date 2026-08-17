@@ -14,6 +14,9 @@ pub const MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG: &str =
 pub const MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG: &str =
     "fail to merge source region with unconverted l0s";
 
+pub const SPLIT_WITH_UNDRAINED_TXN_STATUS_ERR_MSG: &str =
+    "split is disabled until legacy EXTRA_CF transaction statuses are authoritatively drained";
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]

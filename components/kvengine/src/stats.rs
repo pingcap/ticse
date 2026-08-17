@@ -865,7 +865,7 @@ pub struct LevelStatsLite {
     pub lv1plus_min_max_lock_ts: u64,
     // The following are for EXTRA_CF & level 1 only.
     pub lv1_min_max_extra_ts: u64,
-    // The following is for WRITE_CF & EXTRA_CF
+    // The following is for WRITE_CF & EXTRA_CF.
     pub max_ts: u64,
     // The following is for Columnar.
     pub columnar_size: u64,
@@ -1323,7 +1323,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LOCK_CF;
+    use crate::{LOCK_CF, TXN_STATUS_CF};
 
     #[test]
     fn test_max_ts_by_cf() {
@@ -1331,9 +1331,11 @@ mod tests {
             (100, WRITE_CF, 200, 200),
             (100, LOCK_CF, 200, 100),
             (100, EXTRA_CF, 200, 200),
+            (100, TXN_STATUS_CF, 200, 100),
             (200, WRITE_CF, 100, 200),
             (200, LOCK_CF, 100, 200),
             (200, EXTRA_CF, 100, 200),
+            (200, TXN_STATUS_CF, 100, 200),
         ];
         for (max_ts, cf, cf_max_ts, expected) in cases {
             assert_eq!(max_ts_by_cf(max_ts, cf, cf_max_ts), expected,);

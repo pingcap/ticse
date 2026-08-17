@@ -132,6 +132,7 @@ pub(crate) struct InitialFlush {
     pub(crate) columnar_table_ids: Vec<i64>,
     pub(crate) max_ts: u64,
     pub(crate) properties: Option<kvenginepb::Properties>,
+    pub(crate) txn_status_format: TxnStatusFormatState,
 }
 
 impl InitialFlush {
@@ -264,8 +265,12 @@ impl Engine {
             initial_flush.set_properties(filtered_props);
         }
         let mut l0_ids = HashSet::new();
+        let preserve_legacy_txn_status =
+            flush.txn_status_format.requires_legacy_drain_before_split();
         for l0 in &flush.shard_data.l0_tbls {
-            if task.table_double_overbound(l0.smallest(), l0.biggest())
+            let must_preserve = preserve_legacy_txn_status && l0.get_cf(EXTRA_CF).is_some();
+            if !must_preserve
+                && task.table_double_overbound(l0.smallest(), l0.biggest())
                 && !l0.has_data_in_bound(task.range.data_bound())
             {
                 // only double overbound tables may not have any data in the shard range.
@@ -278,7 +283,9 @@ impl Engine {
             let scf = flush.shard_data.get_cf(cf);
             for lvl in &scf.levels {
                 for tbl in lvl.tables.iter() {
-                    if task.table_double_overbound(tbl.smallest(), tbl.biggest())
+                    let must_preserve = preserve_legacy_txn_status && cf == EXTRA_CF;
+                    if !must_preserve
+                        && task.table_double_overbound(tbl.smallest(), tbl.biggest())
                         && !tbl.has_overlap_async(task.range.data_bound()).await
                     {
                         // only double overbound tables may not have any data in the shard range.
@@ -454,6 +461,17 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
+    fn l0_cf_count_for_memtable(m: &CfTable) -> usize {
+        (ACTIVE_NUM_CFS..NUM_CFS)
+            .rev()
+            .find(|cf| !m.get_cf(*cf).is_empty())
+            .map_or(ACTIVE_NUM_CFS, |cf| cf + 1)
+    }
+
+    fn flush_keeps_latest_version_only(cf: usize) -> bool {
+        cf == LOCK_CF
+    }
+
     pub(crate) async fn build_l0_tables(
         &self,
         m: &CfTable,
@@ -472,6 +490,7 @@ impl Engine {
                 (1, WRITE_CF)
             };
         let checksum_type = self.comp_client.checksum_type;
+        let l0_cf_count = Self::l0_cf_count_for_memtable(m);
         let mut l0s = vec![];
         let mut fids = self.id_allocator.alloc_id_async(fid_count as usize).await?;
         let l0_fid = fids.pop().unwrap();
@@ -517,21 +536,23 @@ impl Engine {
                 l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder)?);
             }
         }
-        let mut l0_builder = sstable::L0Builder::new(
+        let mut l0_builder = sstable::L0Builder::new_with_num_cfs(
             l0_fid,
             self.opts.table_builder_options.block_size,
             m.get_snap_version(),
             checksum_type,
             encryption_key,
+            l0_cf_count,
         );
-        for cf in l0_builder_start_cf..NUM_CFS {
+        for cf in l0_builder_start_cf..l0_cf_count {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
                 continue;
             }
             let mut it = skl.new_iterator(false);
-            // If CF is not managed, we only need to keep the latest version.
-            let rc = !CF_MANAGED[cf];
+            // LOCK_CF stores replaceable state. TXN_STATUS_CF is also
+            // non-managed, but every SnapVersion may carry distinct history.
+            let keep_latest_only = Self::flush_keeps_latest_version_only(cf);
             let mut prev_key = BytesMut::new();
             it.seek(start);
             while it.valid() {
@@ -539,13 +560,13 @@ impl Engine {
                 if key >= end {
                     break;
                 }
-                if rc && prev_key == key.deref() {
+                if keep_latest_only && prev_key == key.deref() {
                     // For read committed CF, we can discard all the old
                     // versions.
                 } else {
                     let v = it.value();
                     l0_builder.add(cf, key, &v, None)?;
-                    if rc {
+                    if keep_latest_only {
                         prev_key.truncate(0);
                         prev_key.extend_from_slice(key.deref());
                     }
@@ -867,6 +888,77 @@ mod tests {
     use cloud_encryption::EncryptionKeyManager;
 
     use super::*;
+    use crate::{
+        table::{file::InMemFile, sstable::BlockCache},
+        test_engine::new_test_engine,
+    };
+
+    #[test]
+    fn test_l0_cf_count_tracks_present_reserved_cfs() {
+        let mem_table = CfTable::new();
+        assert_eq!(Engine::l0_cf_count_for_memtable(&mem_table), ACTIVE_NUM_CFS);
+
+        let mut batch = memtable::WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"status");
+        mem_table
+            .get_cf(TXN_STATUS_CF)
+            .put_batch(&mut batch, None, TXN_STATUS_CF);
+        assert_eq!(Engine::l0_cf_count_for_memtable(&mem_table), NUM_CFS);
+    }
+
+    #[test]
+    fn test_txn_status_flush_preserves_all_snap_versions() {
+        assert!(Engine::flush_keeps_latest_version_only(LOCK_CF));
+        assert!(!Engine::flush_keeps_latest_version_only(WRITE_CF));
+        assert!(!Engine::flush_keeps_latest_version_only(EXTRA_CF));
+        assert!(!Engine::flush_keeps_latest_version_only(TXN_STATUS_CF));
+    }
+
+    #[tokio::test]
+    async fn test_txn_status_flush_writes_every_snap_version_to_four_cf_l0() {
+        let (engine, _apply_tx) = new_test_engine();
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(SnapVersion::from(20));
+        let mut batch = memtable::WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"_sys_user_a"), 0, &[], 10, b"old");
+        batch.put(InnerKey::from_inner_buf(b"_sys_user_a"), 0, &[], 20, b"new");
+        mem_table
+            .get_cf(TXN_STATUS_CF)
+            .put_batch(&mut batch, None, TXN_STATUS_CF);
+
+        let task = FlushTask {
+            id_ver: IdVer::new(1, 1),
+            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            normal: Some(mem_table.clone()),
+            initial: None,
+            encryption_state: EncryptionState::Disabled,
+        };
+        let mut outputs = engine.build_l0_tables(&mem_table, &task).await.unwrap();
+        assert_eq!(outputs.len(), 1);
+        let (create, data) = outputs.pop().unwrap();
+        let l0 = sstable::L0Table::new(
+            Arc::new(InMemFile::new(create.id, data)),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(l0.persisted_num_cfs(), NUM_CFS);
+
+        let mut iter = l0
+            .get_cf(TXN_STATUS_CF)
+            .as_ref()
+            .unwrap()
+            .new_iterator(false, false);
+        iter.rewind();
+        let mut versions = Vec::new();
+        while iter.valid() {
+            versions.push(iter.value().version);
+            iter.next_all_version();
+        }
+        assert_eq!(versions, vec![20, 10]);
+    }
 
     fn pending_encryption_state() -> EncryptionState {
         EncryptionState::Pending {

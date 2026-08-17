@@ -3,11 +3,12 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use kvengine::TxnStatusFormatState;
 use kvproto::kvrpcpb::{self, PrewriteRequestPessimisticAction, WriteConflictReason};
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use rand_xorshift::XorShiftRng;
 use test_cloud_server::{
-    ServerCluster, alloc_node_id_vec,
+    ServerCluster, ServerClusterBuilder, alloc_node_id_vec,
     client::{ClusterClient, Error, PrewriteOptions, TxnMutations},
     util::Mutation,
 };
@@ -110,14 +111,16 @@ fn test_extra_cf_scan_mode_is_isolated_per_storage() {
 
 fn new_cluster_with_extra_cf_scan_mode(mode: ExtraCfScanMode) -> (ServerCluster, ClusterClient) {
     let nodes = alloc_node_id_vec(1);
-    let cluster = ServerCluster::new(nodes, |_, cfg| {
+    let cluster = ServerClusterBuilder::new(nodes, |_, cfg| {
         cfg.storage.check_backup_ts = false;
         cfg.storage.extra_cf_scan_mode = mode.as_str().to_owned();
-    });
+    })
+    .build();
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
+    force_legacy_writer_after_safe_test_split(&cluster);
     (cluster, client)
 }
 
@@ -142,14 +145,16 @@ fn acquire_pessimistic_lock_error(client: &mut ClusterClient, key: &[u8]) -> kvr
 }
 
 fn run_seeded_scenarios(nodes: &[u16], seed: u64) {
-    let mut cluster = ServerCluster::new(nodes.to_vec(), |_, cfg| {
+    let mut cluster = ServerClusterBuilder::new(nodes.to_vec(), |_, cfg| {
         cfg.storage.check_backup_ts = false;
         cfg.storage.extra_cf_scan_mode = ExtraCfScanMode::Both.as_str().to_owned();
-    });
+    })
+    .build();
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
+    force_legacy_writer_after_safe_test_split(&cluster);
 
     let mut rng = rng_from_seed(seed);
     run_optimistic_extra_cf_conflict(&mut client, &mut rng);
@@ -497,4 +502,27 @@ fn seeded_key(rng: &mut XorShiftRng, label: &str, idx: usize) -> Vec<u8> {
     let mut key = i_to_key(0)[..4].to_vec();
     key.extend(format!("ecfd_{}_{}_{}", label, idx, rng.next_u32()).as_bytes());
     key
+}
+
+fn force_legacy_writer_after_safe_test_split(cluster: &ServerCluster) {
+    for node_id in cluster.get_nodes() {
+        let engine = cluster.get_kvengine(node_id);
+        for id_ver in engine.get_all_shard_id_vers() {
+            let Some(shard) = engine.get_shard(id_ver.id) else {
+                continue;
+            };
+            if !shard.is_active() {
+                continue;
+            }
+            assert!(
+                matches!(
+                    shard.txn_status_format_state(),
+                    Ok(TxnStatusFormatState::Drained { .. })
+                ),
+                "test-only legacy writer override requires a safely drained shard: node_id={node_id}, shard_id={}",
+                shard.id,
+            );
+            shard.force_txn_status_format_state_for_test(TxnStatusFormatState::Legacy);
+        }
+    }
 }

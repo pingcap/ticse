@@ -18,8 +18,8 @@ use tidb_query_datatype::{
 };
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, SnapAccess, WRITE_CF,
-    WriteBatch,
+    DEL_PREFIXES_KEY, DeletePrefixes, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, SnapAccess,
+    TXN_STATUS_CF, WRITE_CF, WriteBatch,
     compaction::CompactionPriority,
     dfs,
     dfs::FileType,
@@ -442,7 +442,12 @@ fn test_columnar_major_compaction() {
     write_cf.set_level(level_handler_2);
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    builder.set_cfs([
+        write_cf,
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
+    ]);
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
     builder.set_persisted_version(SnapVersion::new(0, 1));
     shard.set_data(builder.build());
@@ -702,7 +707,12 @@ fn test_columnar_major_compaction_multiple_tables() {
 
     let shard = engine.get_shard(7).unwrap();
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    builder.set_cfs([
+        write_cf,
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
+    ]);
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
     shard.set_data(builder.build());
     shard.initial_flushed.store(true, Ordering::SeqCst);

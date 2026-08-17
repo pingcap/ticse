@@ -21,7 +21,7 @@ use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
-    IoContext, WRITE_CF,
+    IoContext, TXN_STATUS_CF, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
@@ -262,7 +262,7 @@ impl SsTable {
 
     #[inline]
     pub fn is_cf_sync(&self, cf: usize) -> bool {
-        cf != WRITE_CF || self.is_sync()
+        (cf != WRITE_CF && cf != TXN_STATUS_CF) || self.is_sync()
     }
 
     pub fn get_remote_segments(

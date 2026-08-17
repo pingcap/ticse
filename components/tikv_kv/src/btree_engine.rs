@@ -378,7 +378,7 @@ impl BTreeEngineSnapshot {
     #[cfg(any(test, feature = "testexport"))]
     fn build_kvengine(&self) -> KvEngineBacking {
         use kvengine::{
-            EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF, WriteBatch,
+            LOCK_CF, TxnStatusEvent, UserMeta, WRITE_CF, WriteBatch,
             test_engine::{ApplyTask, new_test_engine, new_test_engine_api_v2},
         };
 
@@ -441,13 +441,10 @@ impl BTreeEngineSnapshot {
                     batch.put(WRITE_CF, &raw_key, &[], 0, &user_meta, commit_ts);
                 }
                 WriteType::Lock => {
-                    let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
-                    batch.put(EXTRA_CF, &extra_key, &[0], 0, &user_meta, commit_ts);
+                    batch.write_txn_status(&raw_key, TxnStatusEvent::commit(start_ts, commit_ts));
                 }
                 WriteType::Rollback => {
-                    let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
-                    let rollback_meta = UserMeta::new(start_ts, 0).to_array();
-                    batch.put(EXTRA_CF, &extra_key, &[0], 0, &rollback_meta, start_ts);
+                    batch.write_txn_status(&raw_key, TxnStatusEvent::rollback(start_ts));
                 }
             }
         }
@@ -704,6 +701,55 @@ pub mod tests {
         let mut api_v2_key = vec![b'x', 0, 0, 1];
         api_v2_key.extend_from_slice(b"key");
         check(ApiVersion::V2, &api_v2_key);
+    }
+
+    #[test]
+    fn test_projected_kvengine_txn_status_preserves_legacy_layout() {
+        let mut engine = BTreeEngine::new_with_api_version(ALL_CFS, ApiVersion::V2);
+        let mut commit_key = vec![b'x', 0, 0, 1];
+        commit_key.extend_from_slice(b"_sys_user_a");
+        let mut rollback_key = vec![b'x', 0, 0, 1];
+        rollback_key.extend_from_slice(b"_sys_user_admin");
+        let commit_start_ts = 10.into();
+        let commit_ts = 20.into();
+        let rollback_start_ts = 30.into();
+
+        write_modifies(
+            &engine,
+            vec![
+                Modify::Put(
+                    CF_WRITE,
+                    Key::from_raw(&commit_key).append_ts(commit_ts),
+                    Write::new(WriteType::Lock, commit_start_ts, None)
+                        .as_ref()
+                        .to_bytes(),
+                ),
+                Modify::Put(
+                    CF_WRITE,
+                    Key::from_raw(&rollback_key).append_ts(rollback_start_ts),
+                    Write::new(WriteType::Rollback, rollback_start_ts, None)
+                        .as_ref()
+                        .to_bytes(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let projected = snapshot.get_kvengine_snap().unwrap();
+        for (key, start_ts, expected_commit_ts) in [
+            (&commit_key, commit_start_ts, commit_ts),
+            (&rollback_key, rollback_start_ts, 0.into()),
+        ] {
+            let status_key = kvengine::encode_extra_txn_status_key(key, start_ts.into_inner());
+            let item = projected
+                .core
+                .get(kvengine::EXTRA_CF, &status_key, u64::MAX);
+            assert_eq!(item.get_value(), &[0]);
+            let user_meta = kvengine::UserMeta::from_slice(item.user_meta());
+            assert_eq!(user_meta.start_ts, start_ts.into_inner());
+            assert_eq!(user_meta.commit_ts, expected_commit_ts.into_inner());
+        }
     }
 
     #[test]

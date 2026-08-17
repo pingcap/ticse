@@ -157,6 +157,9 @@ Rules of thumb:
 - kvengine stores `InnerKey` derived from outer keys.
 - In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
   internal ordering.
+- API v2 default keyspace ID `0` still has the four-byte `x000000` transaction
+  prefix. Detect outer-key scope from the encoded outer range, not from
+  `keyspace_id > 0`; ID `0` alone is ambiguous with legacy API v1 data.
 - Range end keys are exclusive; keyspace-boundary end keys need special
   handling.
 - `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
@@ -182,15 +185,93 @@ Why:
 
 ### 4.3 MVCC Metadata
 
-- kvengine uses three CFs: write, lock, and extra.
+- The legacy format uses three CFs: write, lock, and extra. The binary reserves
+  a fourth `txn_status` CF; writing it is a separate cluster-wide format
+  transition.
 - Managed CFs (write/extra) require non-zero versions; lock CF uses version 0
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
-- Extra CF txn-status key writer uses TiKV-style descending timestamp encoding
-  `raw_key + BigEndian(!start_ts)`.
+- Extra CF txn-status key writer uses `raw_key + BigEndian(!start_ts)`. This
+  copies TiKV's descending timestamp suffix, but not TiKV's memcomparable user
+  key encoding. It does not preserve logical range order when one raw key is a
+  prefix of another; never infer logical range emptiness from EXTRA_CF physical
+  bounds.
+- Legacy exact-key scans accept only physical keys whose length is
+  `raw_key.len() + 8`; other prefix matches belong to adjacent longer raw keys
+  and are skipped. This ownership filter does not restore global range or file
+  ordering for the persisted format.
 - Readers remain backward-compatible with the legacy `reverse_bits` format
   for historical data written before the encoding switch.
+- The reserved transaction-status domain must not reuse
+  `raw_key + timestamp`. Its physical key is the complete keyspace-normalized
+  logical key so existing shard bounds remain valid for arbitrary API v2 keys,
+  including keys that are prefixes of other keys. Status history uses
+  replicated SnapVersion for LSM visibility and keeps transaction timestamps in
+  the value.
+- Transaction-status value v1 is `TXST || version:u8 || count:u32be`, followed
+  by fixed-width events `(kind:u8, start_ts:u64be, commit_ts:u64be)`. Events are
+  ordered by descending `start_ts`; exact duplicates are coalesced and
+  conflicting statuses for one `start_ts` fail closed.
+- `txn_status` is intentionally non-managed: its LSM version is not a TSO and
+  must not contribute to shard `max_ts`. Activation requires status-specific
+  pruning and value-aware GC instead of the generic version-based paths.
+- Non-managed does not imply replaceable. Flush may collapse old versions for
+  `LOCK_CF`, but it must retain every `txn_status` SnapVersion because each
+  apply version can contribute distinct commit or rollback history.
+- If one Raft apply batch contains multiple status events for the same raw key,
+  the status codec must group them into one deterministically ordered value;
+  equal `(raw key, SnapVersion)` entries must never rely on insertion order.
+- All rfstore transaction-status apply paths and the BTree test projection use
+  `WriteBatch::write_txn_status`. Its key input is the complete outer key and it
+  records logical events without choosing a physical format. `Engine::write_checked`
+  materializes those events after reading the current applied shard property,
+  so callers cannot diverge on legacy EXTRA_CF versus `txn_status` CF encoding.
+- Activation is a reader-first format transition. Every Store and remote
+  compactor must understand four-CF files and the status value codec before a
+  Raft-ordered shard activation can switch writers from legacy EXTRA_CF records
+  to `txn_status`. A `[1]` property command requests activation; persisted
+  `_txn_status_format` is `[1 || activation SnapVersion:u64be]`. Missing means
+  legacy and every other value fails closed. Apply uses legacy at or before the
+  boundary and CF3 only after it, so preprocessed `ShardMeta` may safely persist
+  activation ahead of data without changing replayed writes. Activation also
+  forces a memtable flush so `data_sequence` eventually covers the boundary.
+  Recovery preserves the exact boundary; source-only merge and restore rebase
+  activation to their lifecycle entry while an already-active target keeps its
+  original boundary. Downgrade or boundary mutation is forbidden. A node-local
+  setting must never choose the apply format. Readers merge legacy and new
+  histories across the transition. Once a shard persists four-CF data, binaries
+  that cannot read four-CF files are not valid downgrade targets.
+- Activation is not a legacy-drained proof. Existing `raw_key || timestamp`
+  records can sort across a logical split boundary when one API v2 key prefixes
+  another. The persisted state machine is `Legacy -> Active -> Drained`.
+  `Drained` is encoded as
+  `[2 || activation SnapVersion:u64be || drained SnapVersion:u64be]` and is
+  emitted only by an all-SST major compaction whose request names the current
+  activation boundary and whose output contains no legacy transaction-status
+  record. Other EXTRA_CF records may remain and do not block the proof. Proof
+  generation waits for every unloaded L0 and EXTRA_CF SST to be loaded because
+  restore can defer authoritative legacy inputs outside the in-memory LSM.
+- Native BR restore must not filter a possible legacy-status file by its
+  physical bounds while source state is `Legacy` or `Active`. Such files follow
+  the logically overlapping source shard and are rewritten before a later
+  drain proof can make their bounds authoritative.
+  Preprocess rejects the proof if the boundary changed or the compaction no
+  longer covers every current SST. Merge or restore input that may contain
+  legacy records reopens a drained target to `Active`. Runtime split proposals
+  fail closed in both `Legacy` and `Active`, because the former still creates
+  prefix-unsafe records and the latter can retain pre-activation records. New
+  splits are allowed only in `Drained`. Replay between activation and drain
+  remains blocked, while replay at or before activation remains valid. Every
+  committed split copies its validated split-time state into all child
+  properties. KvEngine apply uses that replicated proof rather than the live
+  parent property, which may already reflect a later merge/restore reopening;
+  inconsistent child states fail closed. If the current live state was reopened
+  to `Active` by a later merge/restore, children remain `Active` and preserve
+  possible legacy files even when the historical split proof was `Drained`;
+  another all-file compaction must establish a new proof before file bounds are
+  trusted. Child SnapVersions use the split change set's snapshot
+  `base_version`, not a potentially rebased live parent.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -335,11 +416,19 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
+- Before transaction-status state reaches `Drained`, destroy-range and
+  trim-over-bound cannot trust physical EXTRA_CF SST bounds. Every L0 that may
+  contain EXTRA_CF and every stable EXTRA_CF file is rewritten, and legacy
+  status rows are classified by the logical key obtained after removing their
+  fixed timestamp suffix. This also applies when an L0 footer cannot prove its
+  CF contents.
 
 Why:
 
 - Prefix tombstones are cheap to replicate through Raft vs large delete batches;
 - Memtable switch ensures the delete prefix applies deterministically across replicas, even if in-memory state differs.
+- Conservative EXTRA_CF rewriting prevents range maintenance from deleting or
+  retaining prefix-related logical keys based on their reversed physical order.
 
 ## 7. MemTable Lifecycle And Flush Scheduling
 
@@ -542,7 +631,27 @@ Why:
 
 ### 10.1 Levels And CF Layout
 
-- There are three CFs: write, lock, extra.
+- `NUM_CFS` is the binary's read and in-memory capability;
+  `ACTIVE_NUM_CFS` is the persisted write-format activation boundary.
+- The active format has write, lock, and extra. The reserved fourth
+  `txn_status` CF remains empty until its codec, migration, and cluster feature
+  gate are complete.
+- Direct foreground writes must reject inactive CFs. Lifecycle operations are
+  different: a capability binary must preserve any supported inactive CF that
+  is already present in a memtable or input file. Reading and preserving an
+  existing file format is not write-format activation.
+- A flush emits the active three-CF footer unless an inactive supported CF
+  actually contains data. L0 destroy/truncate/trim rewrites preserve the input
+  file's persisted CF count, and L0/major compaction includes `txn_status` only
+  when selected inputs contain it. Unknown CF indexes still fail closed.
+- Activation must also advance remote-compactor compatibility and reject
+  workers that do not preserve the fourth CF before any four-CF file is live.
+  Every Store capability endpoint reports its effective request version and
+  probes all remote compactors registered on that Store. A current worker may
+  execute an explicitly supported previous request version during worker-first
+  rollout, but activation requires v4 from every Store and worker. Active or
+  drained shards and requests carrying CF3 or a drain proof always use v4;
+  workers reject those payloads when labelled v3.
 - Each CF has a configured number of levels (CF_LEVELS).
 - L0 files overlap by range; L1+ files are non-overlapping per level.
 
@@ -555,12 +664,28 @@ Why:
 
 - An L0 file can contain multiple CFs in a single physical file.
 - Special L0 format is used for "split L0" where only write CF is present.
-- L0 footer stores SnapVersion and CF offsets.
+- A regular L0 footer stores SnapVersion, the persisted CF count, CF offsets,
+  and the format magic number. Readers must use the persisted CF count to
+  locate and decode the offset array; the binary's current `NUM_CFS` is only
+  the maximum format capability.
+- All deployed regular L0 formats contain at least the original three CFs
+  (write, lock, extra). A lower count is corruption, not a historical format,
+  and must be rejected rather than silently dropping transaction state.
+- Writers keep emitting the currently activated CF count. Increasing that
+  count is an on-disk format activation and must be cluster-feature-gated so
+  every reader can open the new files before any writer creates them.
+- Lifecycle rewrites preserve the input footer's supported CF count. They must
+  not shrink a four-CF file to three CFs, and they must not inflate an ordinary
+  three-CF file merely because the binary can read four.
 
 Why:
 
 - Multi-CF L0 reduces file count and keeps flush atomic;
-- Split L0 reduces read overhead when only write CF is populated.
+- Split L0 reduces read overhead when only write CF is populated;
+- Persisting the CF count lets a future binary with more CFs read existing
+  3-CF L0 files, while
+  rejecting files produced by unsupported future formats prevents silent
+  offset misinterpretation during rolling upgrades.
 
 ### 10.3 L1+ SSTable Format
 
@@ -793,6 +918,16 @@ Why:
 ### 15.4 Safe Point Integration
 
 - Compaction uses GC safe point to drop old versions.
+- Legacy EXTRA_CF status keys must be scanned across the complete selected
+  input. Compaction strips the fixed eight-byte timestamp suffix and compares
+  the decoded logical key with shard bounds; physical seek/end bounds are
+  invalid because prefix-related logical keys can reverse physical order.
+- `txn_status` is the exception to generic LSM-version GC: its LSM version is a
+  Raft SnapVersion. Compaction first validates and merges every value for one
+  exact logical key, then prunes Rollback events by `start_ts` and Commit
+  events by `commit_ts`, matching legacy EXTRA_CF visibility. Exact duplicates
+  coalesce; malformed values and cross-SnapVersion conflicts fail closed even
+  when every conflicting event is older than the safe point.
 - Prefer API v2 safe points; fallback to v1 when allowed.
 - Keyspace id is derived from shard range prefix.
 
@@ -878,6 +1013,14 @@ Why:
 ### 16.5 Trim And Truncate Operations
 
 - `truncate_ts` removes data newer than a threshold (restore use-case).
+- For `txn_status`, truncate never compares Raft SnapVersion with the threshold.
+  It keeps rollbacks whose `start_ts <= truncate_ts` and commits whose
+  `commit_ts <= truncate_ts`, re-encoding each retained source value at its
+  original SnapVersion. Input selection conservatively includes every
+  `txn_status` table because its table `max_ts` is not a TSO.
+- Transaction-status lifecycle rewrites accept only plain canonical values:
+  tombstones, blob references, user metadata, zero SnapVersion, malformed
+  payloads, and conflicting histories are corruption and fail closed.
 - `trim_over_bound` removes data outside shard range.
 - Both are implemented as specialized compactions to keep metadata consistent.
 

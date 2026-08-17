@@ -805,6 +805,13 @@ Proposal execution.
 - It checks `cmd_epoch_checker` only after applied index reaches current term.
 - Admin proposals are rejected if the peer has not applied current term.
 
+CDC apply projection.
+- Applied write batches project both legacy EXTRA_CF transaction statuses and
+  canonical `txn_status` CF values into equivalent TiKV write-CF records for
+  CDC. One canonical value can contain multiple commit or rollback events, and
+  every event must be projected; activation must not make status history
+  disappear from downstream observation.
+
 Proposal callbacks.
 - Proposals carry callbacks with optional proposed and committed hooks.
 - Stale proposals are notified when terms advance or leadership changes.
@@ -822,6 +829,21 @@ Split flow (high level).
 - `schedule_ask_split` is the last leader-local gate before PD split
   scheduling. When it sees txn file locks, it skips the PD request and returns
   without scheduling background work.
+- Transaction-status format state gates split at `schedule_ask_split`,
+  `validate_split_region`, and `preprocess_pending_splits`. Runtime proposals
+  fail closed in `Legacy`, which still writes prefix-unsafe status records, and
+  in `Active`, where pre-activation records can remain. Only a proof-producing
+  all-SST major compaction moves the shard to `Drained` and releases the gate.
+  That drain compaction is also an apply barrier for split: preprocess can
+  persist `Drained` metadata before asynchronous ChangeSet preparation updates
+  the live kvengine shard, so the applier must wait for the drain ChangeSet
+  before executing a later split. Ordinary compactions do not block split.
+  Preprocess remains version-aware so restart can replay a historical split at
+  or before activation, rejects replay between activation and drain, and
+  permits splits after the drain boundary. It records that split-time state in
+  every child property; metadata and KvEngine apply validate the replicated
+  proof, so a later merge/restore reopening cannot erase the history needed by
+  delayed split apply.
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
   longer enqueues active resolve from the split request path.
 - `on_maintenance_tick` is the only periodic scheduling path for active

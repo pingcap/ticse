@@ -265,7 +265,7 @@ pub(crate) fn create_snapshot_tables(
     let mut blob_tbl_map = HashMap::new();
     let mut scf_builders = vec![];
     let mut l0_tbls = vec![];
-    let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
+    let mut scfs = new_shard_cfs();
 
     let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
     for l0_create in snap.get_l0_creates() {
@@ -855,6 +855,13 @@ impl EngineCore {
         builder.set_cfs(new_cfs);
         shard.set_data(builder.build());
         self.remove_dfs_files(shard, del_file_is_subrange);
+        let drain_activation_version = comp.get_txn_status_drain_activation_version();
+        if drain_activation_version != 0 {
+            shard.drain_txn_status_at(
+                drain_activation_version,
+                SnapVersion::new(shard.get_base_version(), cs.sequence).into_inner(),
+            );
+        }
         shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
     }
 
@@ -1182,6 +1189,13 @@ impl EngineCore {
         debug_assert!(cs.get_restore_version() > 0);
         // TODO: skip duplicated.
 
+        let old_txn_status_format = old_shard.txn_status_format_state().unwrap_or_else(|err| {
+            panic!(
+                "{} has invalid transaction-status format: {}",
+                old_shard.tag(),
+                err
+            )
+        });
         let snap = cs.get_restore_shard();
         assert_eq!(old_shard.outer_start, snap.outer_start);
         assert_eq!(old_shard.outer_end, snap.outer_end);
@@ -1202,6 +1216,18 @@ impl EngineCore {
             &self.master_key,
             self.encryption_key_manager.clone(),
         );
+        let restored_txn_status_format =
+            new_shard.txn_status_format_state().unwrap_or_else(|err| {
+                panic!(
+                    "{} restore snapshot has invalid transaction-status format: {}",
+                    old_shard.tag(),
+                    err
+                )
+            });
+        let resolved_txn_status_format = old_txn_status_format
+            .resolve_incoming_at(restored_txn_status_format, snap.base_version + cs.sequence)
+            .unwrap();
+        new_shard.replace_txn_status_format_state(resolved_txn_status_format);
         let snap_data = new_shard.get_data();
         let mut builder = ShardDataBuilder::new(snap_data);
         let prepare_type = if self.opts.ignore_columnar_table_load {
