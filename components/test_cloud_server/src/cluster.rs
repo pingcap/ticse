@@ -1112,7 +1112,7 @@ impl ServerCluster {
         // worker itself should use the normal client defaults, like other CloudWorkers.
         let mut dfs = tikv_config.dfs.clone();
         dfs.conn_options = DFSConnOptions::default();
-        let mut config = cloud_worker::Config {
+        let config = cloud_worker::Config {
             addr: tikv_worker_addr(worker_id),
             cop_addr: String::new(),
             pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
@@ -1123,10 +1123,6 @@ impl ServerCluster {
             memory_upper_threshold: TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF,
             ..Default::default()
         };
-
-        // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
-        // The value is not used as replication worker is disabled.
-        config.replication_worker.merged_engine.block_cache_size = (1024 * 1024).into();
 
         let mut worker = CloudWorker::new(config, None, 2, self.get_pure_pd_client());
         worker.start();

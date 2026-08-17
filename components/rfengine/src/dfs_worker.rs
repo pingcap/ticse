@@ -629,13 +629,12 @@ impl ObjectStorageWorker {
     }
 
     fn start(&mut self) {
-        self.healthy.set_unhealthy();
+        // The normal lifecycle starts only after construction or `stop`, so this state
+        // is already clean. Reset it defensively to keep each enable generation
+        // independent: stale upload results or snapshot state must not affect
+        // initialization or recover the newly enabled worker to healthy.
+        self.reset_lifecycle_state();
         self.reset(self.service_worker_epoch.load(Ordering::SeqCst));
-        self.background_uploads.clear();
-        self.upload_results.clear();
-        self.snapshot_state = SnapshotState::Idle;
-        self.persisted_snap_delayed_to_epoch = 0;
-        self.skip_sync_before_epoch = 0;
 
         match self.init() {
             Ok(()) => {
@@ -664,16 +663,18 @@ impl ObjectStorageWorker {
     }
 
     fn stop(&mut self) {
+        self.reset_lifecycle_state();
+        // To clean up buffered wals.
+        self.reset(self.epoch_id);
+    }
+
+    fn reset_lifecycle_state(&mut self) {
         self.healthy.set_unhealthy();
-        self.buf.clear();
-        self.async_wal_file = None;
         self.background_uploads.clear();
         self.upload_results.clear();
         self.snapshot_state = SnapshotState::Idle;
         self.persisted_snap_delayed_to_epoch = 0;
         self.skip_sync_before_epoch = 0;
-        self.start_off = 0;
-        self.sync_off = 0;
     }
 
     fn try_wait_uploads(&mut self) {

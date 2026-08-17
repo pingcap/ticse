@@ -1718,7 +1718,6 @@ pub mod v1x {
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
-    use rfengine::service_worker::DfsWorkerStatus;
     use rfenginepb::ClusterBackupMeta;
     use serde::{
         Deserialize, Deserializer, Serialize,
@@ -3275,26 +3274,34 @@ pub mod v1x {
 
     const DFS_WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+    #[derive(Deserialize)]
+    struct StoreConfigResponse {
+        rfengine: StoreRfengineConfig,
+    }
+
+    #[derive(Deserialize)]
+    struct StoreRfengineConfig {
+        #[serde(rename = "lightweight-backup")]
+        lightweight_backup: bool,
+    }
+
     async fn store_dfs_worker_is_disabled(
         store: Store,
         security_mgr: Arc<security::SecurityManager>,
         client: security::HttpClient,
     ) -> bool {
-        let uri =
-            match security_mgr.build_uri(format!("{}/rfengine/dfs_worker", store.status_address)) {
-                Ok(uri) => uri,
-                Err(_) => return false,
-            };
-        let request = match Request::get(uri).body(Body::empty()) {
-            Ok(request) => request,
-            Err(_) => return false,
-        };
-        match send_request_to_store(request, &store, &client, DFS_WORKER_REQUEST_TIMEOUT).await {
-            Ok((_, body)) => {
-                serde_json::from_slice::<DfsWorkerStatus>(&body).is_ok_and(|status| !status.enabled)
-            }
-            Err(_) => false,
+        let disabled = async {
+            let uri = security_mgr
+                .build_uri(format!("{}/config", store.status_address))
+                .map_err(|err| Error::Other(box_err!("failed to build config URI: {}", err)))?;
+            let request = Request::get(uri).body(Body::empty())?;
+            let (_, body) =
+                send_request_to_store(request, &store, &client, DFS_WORKER_REQUEST_TIMEOUT).await?;
+            let config: StoreConfigResponse = serde_json::from_slice(&body)?;
+            Ok::<_, Error>(!config.rfengine.lightweight_backup)
         }
+        .await;
+        disabled.unwrap_or(false)
     }
 
     pub(super) async fn all_dfs_workers_disabled(pdc: &Arc<dyn PdClient>) -> Result<bool> {

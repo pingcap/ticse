@@ -540,8 +540,7 @@ fn prepare_cluster(
         .pd(pd_wrapper)
         .build();
     if !use_builtin_dfs {
-        let mut worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT + 1);
-        let tikv_api_worker_id = worker_ids.pop().unwrap();
+        let worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT);
         cluster.start_tikv_workers(
             worker_ids,
             TikvWorkerOptions {
@@ -551,7 +550,7 @@ fn prepare_cluster(
             },
         );
         cluster.start_tikv_api_worker(
-            tikv_api_worker_id,
+            alloc_node_id(),
             NativeBrConfig {
                 instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
                 backup_interval: ReadableDuration::ZERO,

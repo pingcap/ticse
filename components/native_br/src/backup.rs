@@ -211,7 +211,11 @@ pub fn pin_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
     let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
     loop {
         match update_service_safe_point(pd_client, safe_point) {
-            Ok(()) => return Ok(safe_point),
+            Ok(()) => {
+                info!("backup service safe point pinned";
+                    "service_id" => BACKUP_GC_SERVICE_NAME, "safepoint" => safe_point);
+                return Ok(safe_point);
+            }
             Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
                 requested,
                 current_minimal,
