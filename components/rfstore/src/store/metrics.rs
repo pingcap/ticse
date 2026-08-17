@@ -362,6 +362,14 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref LEGACY_EXTRA_CF_SPLIT_REJECTED_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_legacy_extra_cf_split_rejected_total",
+            "Total number of split requests rejected while legacy EXTRA_CF status keys are unsafe",
+            &["phase", "reason"]
+        )
+        .unwrap();
+
     pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
         register_static_int_counter_vec!(
             RaftRouterDroppedCounterVec,
@@ -380,4 +388,14 @@ pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usiz
     TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL
         .with_label_values(&[phase])
         .inc_by(lock_count as u64);
+}
+
+#[inline]
+pub(crate) fn record_legacy_extra_cf_split_rejected(
+    phase: &'static str,
+    reason: kvengine::LegacyExtraCfSplitKeyError,
+) {
+    LEGACY_EXTRA_CF_SPLIT_REJECTED_TOTAL
+        .with_label_values(&[phase, reason.metric_label()])
+        .inc();
 }

@@ -13,13 +13,16 @@ use std::{
 
 use api_version::{
     ApiV2, KeyMode, KvFormat,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{
+        KEYSPACE_PREFIX_LEN, is_tidb_split_key, is_txn_keyspace_boundary, is_whole_keyspace_range,
+    },
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use slog_global::info;
+use tikv_util::box_err;
 
 use crate::{
     table::{
@@ -49,6 +52,73 @@ pub struct CheckMergeResult {
     pub inconsistent_storage_class_spec: bool,
 }
 
+/// Fixed rejection reasons for split keys that cannot safely be used while
+/// transaction statuses still use the legacy EXTRA_CF physical-key layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LegacyExtraCfSplitKeyError {
+    #[error("split key has invalid memcomparable encoding")]
+    InvalidEncoding,
+    #[error("split key is outside the Region")]
+    OutOfRegion,
+    #[error("split keys are duplicated or unordered")]
+    Unordered,
+    #[error("split key is not safe for legacy EXTRA_CF ordering")]
+    LegacyExtraCfUnsafe,
+}
+
+impl LegacyExtraCfSplitKeyError {
+    /// Returns the stable, low-cardinality metric label for this reason.
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::InvalidEncoding => "invalid_encoding",
+            Self::OutOfRegion => "out_of_region",
+            Self::Unordered => "unordered",
+            Self::LegacyExtraCfUnsafe => "legacy_extra_cf_unsafe",
+        }
+    }
+}
+
+/// Validates raw split keys before a Region split can mutate shard metadata.
+///
+/// Basic range and ordering checks always apply. When `safe_split_only` is
+/// true, every split key must be an exact API v2 transaction keyspace boundary
+/// or a TiDB `m`/`t` range split key. These layouts are safe for legacy
+/// `raw_key || timestamp` EXTRA_CF records because their key encoding cannot
+/// make a valid status key cross a Region boundary. This relies on the
+/// deployment invariant that each API v2 keyspace belongs to one workload:
+/// TiDB owns `m`/`t`, while new db9 key families use `_` or `d` prefixes.
+pub fn validate_legacy_extra_cf_split_keys(
+    region_start: &[u8],
+    region_end: &[u8],
+    split_keys: &[Vec<u8>],
+    safe_split_only: bool,
+) -> std::result::Result<(), LegacyExtraCfSplitKeyError> {
+    if split_keys.is_empty() {
+        return Err(LegacyExtraCfSplitKeyError::InvalidEncoding);
+    }
+
+    let mut previous: Option<&[u8]> = None;
+    for split_key in split_keys {
+        if split_key.is_empty() {
+            return Err(LegacyExtraCfSplitKeyError::InvalidEncoding);
+        }
+        if split_key.as_slice() <= region_start
+            || (!region_end.is_empty() && split_key.as_slice() >= region_end)
+        {
+            return Err(LegacyExtraCfSplitKeyError::OutOfRegion);
+        }
+        if previous.is_some_and(|previous| split_key.as_slice() <= previous) {
+            return Err(LegacyExtraCfSplitKeyError::Unordered);
+        }
+        if safe_split_only && !is_txn_keyspace_boundary(split_key) && !is_tidb_split_key(split_key)
+        {
+            return Err(LegacyExtraCfSplitKeyError::LegacyExtraCfUnsafe);
+        }
+        previous = Some(split_key);
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Applies a split change set and materializes the resulting shard views.
     ///
@@ -66,6 +136,26 @@ impl Engine {
         let sequence = cs.get_sequence();
 
         let old_shard = self.get_shard_with_ver(cs.shard_id, cs.shard_ver)?;
+        if self.opts.legacy_extra_cf_safe_split_only {
+            if let Err(reason) = validate_legacy_extra_cf_split_keys(
+                old_shard.outer_start.chunk(),
+                old_shard.outer_end.chunk(),
+                split.get_keys(),
+                true,
+            ) {
+                warn!(
+                    "reject unsafe split before shard mutation";
+                    "shard_id" => old_shard.id,
+                    "phase" => "engine_split",
+                    "reason" => reason.metric_label(),
+                    "split_key_count" => split.keys.len(),
+                );
+                return Err(Error::Other(box_err!(
+                    "legacy EXTRA_CF split rejected: {}",
+                    reason
+                )));
+            }
+        }
         self.prepare_update_shard_version(&old_shard, sequence, true);
 
         let mut new_shards = vec![];
@@ -1154,6 +1244,76 @@ mod tests {
         engine.split(cs, 1, &skip_new_shard_ids).unwrap();
 
         assert!(engine.get_shard(2).is_none());
+        assert_eq!(engine.get_shard(1).unwrap().ver, 2);
+    }
+
+    fn split_change_set(key: Vec<u8>) -> pb::ChangeSet {
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(1);
+
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![key]));
+        let mut child = pb::Properties::new();
+        child.set_shard_id(2);
+        let mut old = pb::Properties::new();
+        old.set_shard_id(1);
+        split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
+        cs.set_split(split);
+        cs
+    }
+
+    #[test]
+    fn test_split_rejects_db9_key_while_legacy_extra_cf_is_unsafe() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine_default_options(false);
+
+        let err = engine
+            .split(split_change_set(b"x\0\0\x01d_1_t3_row".to_vec()), 1, &[])
+            .unwrap_err();
+
+        assert!(err.to_string().contains("legacy EXTRA_CF split rejected"));
+        assert!(engine.get_shard(2).is_none());
+        assert_eq!(engine.get_shard(1).unwrap().ver, 1);
+    }
+
+    #[test]
+    fn test_split_allows_api_v2_keyspace_boundary() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine_default_options(false);
+
+        engine
+            .split(split_change_set(b"x\0\0\x01".to_vec()), 1, &[])
+            .unwrap();
+
+        assert!(engine.get_shard(2).is_some());
+        assert_eq!(engine.get_shard(1).unwrap().ver, 2);
+    }
+
+    #[test]
+    fn test_split_allows_tidb_user_keyspace_key() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine_default_options(false);
+
+        engine
+            .split(
+                split_change_set(b"x\0\0\x03\x74\x80\x00\x00\x00\xfe".to_vec()),
+                1,
+                &[],
+            )
+            .unwrap();
+
+        assert!(engine.get_shard(2).is_some());
+        assert_eq!(engine.get_shard(1).unwrap().ver, 2);
+    }
+
+    #[test]
+    fn test_split_allows_tidb_meta_range_end() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine_default_options(false);
+
+        engine
+            .split(split_change_set(b"x\0\0\x03n".to_vec()), 1, &[])
+            .unwrap();
+
+        assert!(engine.get_shard(2).is_some());
         assert_eq!(engine.get_shard(1).unwrap().ver, 2);
     }
 

@@ -725,6 +725,13 @@ pub struct Config {
     // Maximum number of split_keys in a split region request.
     pub split_region_max_keys: usize,
 
+    /// While the legacy EXTRA_CF transaction-status layout is in use, allow
+    /// only API v2 keyspace boundaries and TiDB-owned key-range splits. This
+    /// startup-only guard prevents physical status keys from crossing Region
+    /// boundaries in new db9 keyspaces.
+    #[online_config(skip)]
+    pub legacy_extra_cf_safe_split_only: bool,
+
     // Interval (ms) to do maintenance task like
     //  - switch mem-table
     //  - shrink lock_cache
@@ -914,6 +921,7 @@ impl Default for Config {
             region_bucket_size: ReadableSize::mb(96),
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
+            legacy_extra_cf_safe_split_only: true,
             maintenance_tick_interval: ReadableDuration::minutes(1),
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
@@ -1461,6 +1469,16 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+    }
+
+    #[test]
+    fn test_legacy_extra_cf_safe_split_defaults_on_and_is_startup_only() {
+        let cfg = Config::default();
+        assert!(cfg.legacy_extra_cf_safe_split_only);
+
+        let mut disabled = cfg.clone();
+        disabled.legacy_extra_cf_safe_split_only = false;
+        assert!(cfg.diff(&disabled).is_empty());
     }
 
     #[test]

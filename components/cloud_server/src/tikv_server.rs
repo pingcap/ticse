@@ -1587,6 +1587,7 @@ impl TikvServer {
         );
         kv_opts.read_columnar = conf.kvengine.read_columnar;
         kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
+        kv_opts.legacy_extra_cf_safe_split_only = conf.raft_store.legacy_extra_cf_safe_split_only;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
         kv_opts.fts_build_options = conf.kvengine.fts_build_options;

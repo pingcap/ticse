@@ -243,11 +243,33 @@ fn is_valid_ts(ts: TimeStamp) -> bool {
 }
 
 #[inline]
+/// Returns whether `key` is exactly an API v2 transaction keyspace boundary.
+pub fn is_txn_keyspace_boundary(key: &[u8]) -> bool {
+    key.len() == KEYSPACE_PREFIX_LEN && key[0] == TXN_KEY_PREFIX
+}
+
+/// Returns whether `key` is a TiDB split key inside an API v2 keyspace.
+///
+/// TiDB owns the `m` and `t` ranges in each of its keyspaces. The exact `n`
+/// and `u` keys are their exclusive end boundaries. TiDB's keys within those
+/// ranges use prefix-free memcomparable layouts, so appending an EXTRA_CF
+/// timestamp cannot move a valid status key across one of these split keys.
+#[inline]
+pub fn is_tidb_split_key(key: &[u8]) -> bool {
+    if ApiV2::get_u32_keyspace_id_by_key(key).is_none() {
+        return false;
+    }
+    match &key[KEYSPACE_PREFIX_LEN..] {
+        [prefix, ..] if matches!(*prefix, TIDB_META_KEY_PREFIX | TIDB_TABLE_KEY_PREFIX) => true,
+        [end] if *end == TIDB_META_KEY_PREFIX + 1 || *end == TIDB_TABLE_KEY_PREFIX + 1 => true,
+        _ => false,
+    }
+}
+
+#[inline]
 pub fn is_whole_keyspace_range(mut start: &[u8], mut end: &[u8]) -> bool {
-    start.len() == KEYSPACE_PREFIX_LEN
-        && end.len() == KEYSPACE_PREFIX_LEN
-        && start[0] == TXN_KEY_PREFIX
-        && end[0] == TXN_KEY_PREFIX
+    is_txn_keyspace_boundary(start)
+        && is_txn_keyspace_boundary(end)
         && start.get_u32() + 1 == end.get_u32()
 }
 
@@ -266,7 +288,10 @@ mod tests {
 
     use crate::{
         ApiV2,
-        api_v2::{TXN_KEY_PREFIX, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
+        api_v2::{
+            TXN_KEY_PREFIX, is_one_or_multi_whole_keyspace_range, is_tidb_split_key,
+            is_txn_keyspace_boundary, is_whole_keyspace_range,
+        },
     };
 
     #[test]
@@ -353,6 +378,42 @@ mod tests {
                 "case {}",
                 i
             );
+        }
+    }
+
+    #[test]
+    fn test_is_txn_keyspace_boundary() {
+        assert!(is_txn_keyspace_boundary(b"x\0\0\0"));
+        assert!(is_txn_keyspace_boundary(b"x\xff\xff\xff"));
+        assert!(!is_txn_keyspace_boundary(b""));
+        assert!(!is_txn_keyspace_boundary(b"x\0\0"));
+        assert!(!is_txn_keyspace_boundary(b"x\0\0\0a"));
+        assert!(!is_txn_keyspace_boundary(b"r\0\0\0"));
+    }
+
+    #[test]
+    fn test_is_tidb_split_key() {
+        for key in [
+            b"x\0\0\x01m".as_slice(),
+            b"x\0\0\x01meta".as_slice(),
+            b"x\0\0\x01n".as_slice(),
+            b"x\0\0\x01t".as_slice(),
+            b"x\0\0\x01table".as_slice(),
+            b"x\0\0\x01u".as_slice(),
+            b"x\xff\xff\xfet".as_slice(),
+        ] {
+            assert!(is_tidb_split_key(key), "key: {:?}", key);
+        }
+
+        for key in [
+            b"x\0\0\x01".as_slice(),
+            b"x\0\0\x01_".as_slice(),
+            b"x\0\0\x01d_table".as_slice(),
+            b"x\0\0\x01n_suffix".as_slice(),
+            b"x\0\0\x01u_suffix".as_slice(),
+            b"m\0\0\x01t".as_slice(),
+        ] {
+            assert!(!is_tidb_split_key(key), "key: {:?}", key);
         }
     }
 

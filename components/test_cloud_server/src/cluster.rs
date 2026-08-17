@@ -1605,6 +1605,9 @@ pub fn new_test_config(
     config.raft_store.raft_election_timeout_ticks = 10;
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
+    // Most integration tests exercise ordinary within-keyspace splits. Tests
+    // for the production safety default enable this guard explicitly.
+    config.raft_store.legacy_extra_cf_safe_split_only = false;
     config.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
     config.raft_store.raft_log_gc_no_kv_count = 1;
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);

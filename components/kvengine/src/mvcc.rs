@@ -109,4 +109,12 @@ mod tests {
         let decoded_ts = decode_u64_desc(&mut decoded_key).unwrap();
         assert_eq!(decoded_ts, ts.second() as u64);
     }
+
+    #[test]
+    fn test_legacy_extra_cf_suffix_can_cross_logical_split_key() {
+        let status_key = encode_extra_txn_status_key(b"_sys_user_a", 1);
+
+        assert!(b"_sys_user_a"[..] < b"_sys_user_admin"[..]);
+        assert!(status_key.as_ref().cmp(b"_sys_user_admin").is_gt());
+    }
 }

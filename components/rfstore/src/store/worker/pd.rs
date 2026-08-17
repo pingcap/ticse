@@ -75,7 +75,7 @@ use resource_metering::{
 };
 use slog::Level;
 use tikv_util::{
-    GLOBAL_SERVER_READINESS,
+    GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::decode_bytes,
     config::Tracker,
     debug, defer, error, info,
@@ -102,8 +102,12 @@ use crate::{
     store::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
         Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
-        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
+        SplitSource, SplitValidator, StoreInfo, StoreMsg,
+        cmd_resp::message_error,
+        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
+        metrics::record_legacy_extra_cf_split_rejected,
+        raw_end_key, raw_start_key,
+        util::validate_encoded_legacy_extra_cf_split_keys,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -1515,10 +1519,26 @@ impl PdRunner {
         kv: kvengine::Engine,
     ) {
         let is_load_split = reason == SplitReason::Load;
-        if split_keys.is_empty() {
-            info!("empty split key, skip ask batch split";
-                "region" => tag);
-            Self::record_load_split_failed(is_load_split);
+        let callback = if is_load_split {
+            Self::load_base_split_callback(callback)
+        } else {
+            callback
+        };
+        if let Err(reason) = validate_encoded_legacy_extra_cf_split_keys(
+            &region,
+            &split_keys,
+            kv.opts.legacy_extra_cf_safe_split_only,
+        ) {
+            record_legacy_extra_cf_split_rejected("before_pd", reason);
+            warn!(
+                "reject split before requesting PD IDs";
+                "region" => tag,
+                "reason" => reason.metric_label(),
+                "split_key_count" => split_keys.len(),
+            );
+            let err: Box<dyn std::error::Error + Send + Sync> =
+                box_err!("split rejected before requesting PD IDs: {}", reason);
+            callback.invoke_with_response(message_error(err));
             return;
         }
         if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
@@ -1626,11 +1646,6 @@ impl PdRunner {
             return;
         }
 
-        let callback = if is_load_split {
-            Self::load_base_split_callback(callback)
-        } else {
-            callback
-        };
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
