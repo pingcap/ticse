@@ -2,7 +2,6 @@
 /components/batch-system/src/config.rs @tikv/tikv-configuration-reviewer
 /components/cdc/src/config.rs @tikv/tikv-configuration-reviewer
 /components/encryption/src/config.rs @tikv/tikv-configuration-reviewer
-/components/engine_rocks/src/config.rs @tikv/tikv-configuration-reviewer
 /components/engine_traits/src/config.rs @tikv/tikv-configuration-reviewer
 /components/pd_client/src/config.rs @tikv/tikv-configuration-reviewer
 /components/raftstore/src/coprocessor/config.rs @tikv/tikv-configuration-reviewer

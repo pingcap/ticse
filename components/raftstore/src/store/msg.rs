@@ -20,7 +20,7 @@ use smallvec::{SmallVec, smallvec};
 use tikv_util::{deadline::Deadline, escape, memory::HeapSize, time::Instant};
 use tracker::{TrackerToken, get_tls_tracker_token};
 
-use super::{RegionSnapshot, local_metrics::TimeTracker};
+use super::local_metrics::TimeTracker;
 use crate::store::{
     SnapKey,
     fsm::apply::ChangeObserver,
@@ -31,7 +31,6 @@ use crate::store::{
 #[derive(Debug)]
 pub struct ReadResponse {
     pub response: RaftCmdResponse,
-    pub snapshot: Option<RegionSnapshot>,
     pub txn_extra_op: TxnExtraOp,
 }
 
@@ -47,7 +46,6 @@ impl Clone for ReadResponse {
     fn clone(&self) -> ReadResponse {
         ReadResponse {
             response: self.response.clone(),
-            snapshot: self.snapshot.clone(),
             txn_extra_op: self.txn_extra_op,
         }
     }
@@ -121,7 +119,6 @@ impl Callback {
             Callback::Read { cb, .. } => {
                 let resp = ReadResponse {
                     response: resp,
-                    snapshot: None,
                     txn_extra_op: TxnExtraOp::Noop,
                 };
                 cb(resp);

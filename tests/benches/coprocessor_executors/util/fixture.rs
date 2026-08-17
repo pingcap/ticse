@@ -19,7 +19,7 @@ use tidb_query_datatype::{
     expr::{EvalContext, EvalWarnings},
 };
 use tidb_query_executors::interface::*;
-use tikv::storage::{RocksEngine, Statistics};
+use tikv::storage::{BTreeEngine, Statistics};
 use tipb::FieldType;
 
 use crate::util::bencher::Bencher;
@@ -238,7 +238,7 @@ impl FixtureBuilder {
         self
     }
 
-    pub fn build_store(self, table: &Table, columns: &[&str]) -> Store<RocksEngine> {
+    pub fn build_store(self, table: &Table, columns: &[&str]) -> Store<BTreeEngine> {
         assert!(!columns.is_empty());
         assert_eq!(self.columns.len(), columns.len());
         let mut store = Store::new();

@@ -29,7 +29,6 @@ use api_version::{KvFormat, dispatch_api_version};
 use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
-use engine_rocks::from_rocks_compression_type;
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
@@ -130,6 +129,9 @@ use crate::{
 };
 
 const RESERVED_OPEN_FDS: u64 = 1000;
+const LEGACY_DEFAULT_DB_OPEN_FDS: u64 = 40960;
+const MIN_OPEN_FDS: u64 =
+    RESERVED_OPEN_FDS + LEGACY_DEFAULT_DB_OPEN_FDS + LEGACY_DEFAULT_DB_OPEN_FDS;
 
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
@@ -586,20 +588,13 @@ impl TikvServer {
     ///   to PD
     /// - If some critical configs (like data dir) are differrent from last run
     /// - If the config can't pass `validate()`
-    /// - If the max open file descriptor limit is not high enough to support
-    ///   the main database and the raft database.
+    /// - If the open file descriptor limit cannot cover descriptors reserved by
+    ///   the server.
     pub fn init_config(mut config: TikvConfig) -> ConfigController {
         validate_and_persist_config(&mut config, true);
 
         ensure_dir_exist(&config.storage.data_dir).unwrap();
-        if !config.rocksdb.wal_dir.is_empty() {
-            ensure_dir_exist(&config.rocksdb.wal_dir).unwrap();
-        }
-
         ensure_dir_exist(&config.raft_store.raftdb_path).unwrap();
-        if !config.raftdb.wal_dir.is_empty() {
-            ensure_dir_exist(&config.raftdb.wal_dir).unwrap();
-        }
 
         check_system_config(&config);
 
@@ -970,7 +965,7 @@ impl TikvServer {
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
-                storage.get_read_reschedule_config(),
+                storage.get_runtime_config(),
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );
@@ -1089,7 +1084,7 @@ impl TikvServer {
                 self.config.rocksdb.writecf.bottommost_level_compression,
             ),
         ] {
-            importer.set_compression_type(cf_name, from_rocks_compression_type(*compression_type));
+            importer.set_compression_type(cf_name, compression_type.to_sst_compression_type());
         }
         let importer = Arc::new(importer);
 
@@ -1851,15 +1846,16 @@ impl TikvServer {
 
             let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
 
-            // Calculate global CPU quota using the same formula as subscriber:
-            // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
-            // This ensures baseline alignment between ratio calculation and fair
-            // allocation.
+            // Global CPU quota shares one formula with the subscriber so the
+            // startup and online paths cannot drift apart. The bucket is always
+            // sized from `max_read_cpu_ratio`; the keyspace-fair read-pool
+            // override changes the fair-gate charge scale instead of resizing.
             let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
             let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
             let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
-            let global_cpu_us =
-                (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
+            let global_cpu_us = config
+                .resource_control
+                .global_cpu_us_per_interval(refill_interval_ms);
 
             // Parse keyspace quotas from config string
             // Note: parse_keyspace_quotas already converts millicores to us per interval
@@ -2112,31 +2108,26 @@ fn pre_start() {
 
 fn check_system_config(config: &TikvConfig) {
     info!("beginning system configuration check");
-    let mut rocksdb_max_open_files = config.rocksdb.max_open_files;
-    if config.rocksdb.titan.enabled {
-        // Titan engine maintains yet another pool of blob files and uses the same max
-        // number of open files setup as rocksdb does. So we double the max required
-        // open files here
-        rocksdb_max_open_files *= 2;
-    }
-    if let Err(e) = tikv_util::config::check_max_open_fds(
-        RESERVED_OPEN_FDS + (rocksdb_max_open_files + config.raftdb.max_open_files) as u64,
-    ) {
+    // Keep the previous default RocksDB + raftdb threshold during the engine
+    // migration. It is a safer floor than checking only the server reserve.
+    // TODO: Derive this limit from kvengine, rfengine, and IA file-cache
+    // capacities once they expose one authoritative FD budget.
+    if let Err(e) = tikv_util::config::check_max_open_fds(MIN_OPEN_FDS) {
         fatal!("{}", e);
     }
 
-    // Check RocksDB data dir
+    // Check kvengine data dir.
     if let Err(e) = tikv_util::config::check_data_dir(&config.storage.data_dir) {
         warn!(
-            "check: rocksdb-data-dir";
+            "check: kvengine-data-dir";
             "path" => &config.storage.data_dir,
             "err" => %e
         );
     }
-    // Check raft data dir
+    // Check rfengine data dir.
     if let Err(e) = tikv_util::config::check_data_dir(&config.raft_store.raftdb_path) {
         warn!(
-            "check: raftdb-path";
+            "check: rfengine-data-dir";
             "path" => &config.raft_store.raftdb_path,
             "err" => %e
         );

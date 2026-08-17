@@ -7,6 +7,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
+    sys::SysQuota,
 };
 
 use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
@@ -32,6 +33,9 @@ pub struct CpuThrottleSettings {
     /// capacity were decoupled; increasing it permits proportionally larger
     /// bursts.
     pub burst_window: ReadableDuration,
+    /// Enable dynamic refill-rate adjustment for the legacy admission path.
+    /// The keyspace-fair global CPU gate disables this to avoid applying a
+    /// second feedback controller to the same global bucket.
     pub enable_dynamic_adjustment: bool,
     pub high_watermark: f64,
     pub low_watermark: f64,
@@ -143,6 +147,13 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip_serializing)]
     pub read_enabled: bool,
+    /// Startup-only maximum CPU ratio for read operations.
+    ///
+    /// This sizes the global CPU token bucket and is therefore excluded from
+    /// online updates. Change it in the static configuration and restart the
+    /// process. The keyspace-fair read pool can override it online through
+    /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
+    #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
     #[online_config(skip)]
     #[doc(hidden)]
@@ -200,6 +211,22 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Startup global CPU budget in microseconds per refill interval.
+    ///
+    /// This is the token-space budget the global bucket is built from. It is
+    /// intentionally derived from `max_read_cpu_ratio` only: the keyspace-fair
+    /// read-pool override never resizes the bucket, it scales each charge.
+    pub fn global_cpu_us_per_interval(&self, refill_interval_ms: u64) -> u64 {
+        Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio, refill_interval_ms)
+    }
+
+    /// Shared formula used by both startup and online paths so they cannot
+    /// drift apart.
+    pub fn global_cpu_us_per_interval_for(ratio: f64, refill_interval_ms: u64) -> u64 {
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        (cpu_cores * ratio * refill_interval_ms as f64 * 1000.0) as u64
+    }
+
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.window_size.0 < Duration::from_millis(1) {
@@ -459,7 +486,23 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
+    use online_config::ConfigValue;
+
     use super::*;
+
+    #[test]
+    fn test_max_read_cpu_ratio_online_config_metadata() {
+        let config = Config::default();
+        let mut changed = config.clone();
+        changed.max_read_cpu_ratio = 0.9;
+
+        let diff = config.diff(&changed);
+        assert!(!diff.contains_key("max_read_cpu_ratio"));
+        assert_eq!(
+            config.typed().get("max_read_cpu_ratio"),
+            Some(&ConfigValue::Skip)
+        );
+    }
 
     #[test]
     fn test_deprecated_read_limiter_config_is_parse_only() {

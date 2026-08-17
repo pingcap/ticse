@@ -184,8 +184,8 @@ pub struct Config {
     #[online_config(skip)]
     pub flush_split_l0: bool,
 
-    /// Use the Crossbeam-backed memtable instead of the original Arena
-    /// implementation. This is a startup-only rollout switch.
+    /// Use Crossbeam-backed memtables for serving shards. Set to false to use
+    /// Arena for those memtables. This is a startup-only rollout switch.
     #[online_config(skip)]
     pub enable_crossbeam_memtable: bool,
 
@@ -323,7 +323,7 @@ impl Default for Config {
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
-            enable_crossbeam_memtable: false,
+            enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
@@ -509,13 +509,13 @@ mod tests {
     }
 
     #[test]
-    fn test_crossbeam_memtable_is_disabled_and_startup_only() {
+    fn test_crossbeam_memtable_is_enabled_and_startup_only() {
         let cfg = Config::default();
-        assert!(!cfg.enable_crossbeam_memtable);
+        assert!(cfg.enable_crossbeam_memtable);
 
-        let mut enabled = cfg.clone();
-        enabled.enable_crossbeam_memtable = true;
-        assert!(cfg.diff(&enabled).is_empty());
+        let mut disabled = cfg.clone();
+        disabled.enable_crossbeam_memtable = false;
+        assert!(cfg.diff(&disabled).is_empty());
     }
 
     // Lock the names of online-configurable fields. Renaming or removing
