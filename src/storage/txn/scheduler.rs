@@ -2678,7 +2678,7 @@ mod tests {
             lock_manager::{
                 MockLockManager, WaitTimeout, lock_wait_context::LockWaitContextSharedState,
             },
-            mvcc::{self, Mutation},
+            mvcc::{self, Mutation, MvccTxn},
             test_util::latest_feature_gate,
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
             types::PessimisticLockParameters,
@@ -2726,6 +2726,15 @@ mod tests {
             ),
             engine,
         )
+    }
+
+    fn lazy_deleted_update(key: Key) -> LockStateUpdate {
+        let mut txn = MvccTxn::new(
+            TimeStamp::zero(),
+            ConcurrencyManager::new(TimeStamp::zero()),
+        );
+        txn.delete_shared_lock_wrapper(key, TimeStamp::zero());
+        txn.take_lock_updates().pop().unwrap()
     }
 
     fn new_test_scheduler_with_pending_write_threshold(
@@ -3091,7 +3100,7 @@ mod tests {
             true,
             false,
             vec![],
-            vec![LockStateUpdate::Deleted(key.clone())],
+            vec![lazy_deleted_update(key.clone())],
             vec![],
             tag,
         );

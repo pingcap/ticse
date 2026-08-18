@@ -80,7 +80,9 @@ use crate::storage::{
         lock_wait_context::{LockWaitContextSharedState, PessimisticLockKeyCallback},
     },
     metrics::*,
-    mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockStateUpdate},
+    mvcc::{
+        Error as MvccError, ErrorInner as MvccErrorInner, LockStateUpdate, MaterializedLockState,
+    },
     txn::{Error as TxnError, ErrorInner as TxnErrorInner},
     types::PessimisticLockParameters,
 };
@@ -783,9 +785,8 @@ impl<L: LockManager> LockWaitQueues<L> {
         let mut pending_wakeups = vec![];
 
         for update in updates {
-            match update {
-                LockStateUpdate::Present(lock_info) => {
-                    let key = Key::from_raw(lock_info.get_key());
+            match update.materialize() {
+                MaterializedLockState::Present { key, lock_info } => {
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
                         key_state.current_lock = lock_info;
                         if let Some(pending_upgrader) = key_state.pending_upgrader {
@@ -803,7 +804,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                         }
                     }
                 }
-                LockStateUpdate::Deleted(key) => {
+                MaterializedLockState::Deleted(key) => {
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
                         if let Some(pending_upgrader) = key_state.pending_upgrader.take() {
                             pending_wakeups.push((
@@ -836,10 +837,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         let mut pending_retries = Vec::new();
 
         for update in updates {
-            let key = match update {
-                LockStateUpdate::Present(lock_info) => Key::from_raw(lock_info.get_key()),
-                LockStateUpdate::Deleted(key) => key,
-            };
+            let key = update.into_key();
             if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
                 if let Some(pending) = key_state.pending_upgrader.take() {
                     pending_retries.push((key, pending.token));
@@ -906,12 +904,15 @@ mod tests {
         time::Duration,
     };
 
+    use concurrency_manager::ConcurrencyManager;
+    use txn_types::PessimisticLock;
+
     use super::*;
     use crate::storage::{
         ErrorInner as StorageErrorInner, PessimisticLockKeyResult, StorageCallback,
         errors::SharedError,
         lock_manager::{MockLockManager, WaitTimeout, lock_wait_context::LockWaitContext},
-        mvcc::LockStateUpdate,
+        mvcc::{Lock, LockStateUpdate, LockType, MvccTxn, SharedLockWriteKind, SharedLocks},
         txn::ErrorInner as TxnErrorInner,
     };
 
@@ -919,6 +920,74 @@ mod tests {
         token: LockWaitToken,
         wake_up_rx: Receiver<Result<PessimisticLockKeyResult, SharedError>>,
         cancel_cb: Box<dyn FnOnce()>,
+    }
+
+    fn lazy_shared_update(key: &[u8], holders: &[u64]) -> LockStateUpdate {
+        let mut shared_locks = SharedLocks::new();
+        for start_ts in holders {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Pessimistic,
+                    key.to_vec(),
+                    (*start_ts).into(),
+                    1000,
+                    None,
+                    (*start_ts).into(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        let mut txn = MvccTxn::new(
+            TimeStamp::zero(),
+            ConcurrencyManager::new(TimeStamp::zero()),
+        );
+        txn.put_shared_locks(
+            Key::from_raw(key),
+            shared_locks,
+            SharedLockWriteKind::ExistingHolderStateChanged,
+        );
+        txn.take_lock_updates().pop().unwrap()
+    }
+
+    fn lazy_exclusive_update(key: &[u8], start_ts: u64) -> LockStateUpdate {
+        let mut txn = MvccTxn::new(
+            TimeStamp::zero(),
+            ConcurrencyManager::new(TimeStamp::zero()),
+        );
+        txn.put_pessimistic_lock_with_shared_lifecycle(
+            Key::from_raw(key),
+            PessimisticLock {
+                primary: key.to_vec().into(),
+                start_ts: start_ts.into(),
+                ttl: 1000,
+                for_update_ts: start_ts.into(),
+                min_commit_ts: TimeStamp::zero(),
+                last_change_ts: TimeStamp::zero(),
+                versions_to_last_change: 0,
+            },
+        );
+        txn.take_lock_updates().pop().unwrap()
+    }
+
+    fn lazy_deleted_update(key: &[u8]) -> LockStateUpdate {
+        let mut txn = MvccTxn::new(
+            TimeStamp::zero(),
+            ConcurrencyManager::new(TimeStamp::zero()),
+        );
+        txn.delete_shared_lock_wrapper(Key::from_raw(key), TimeStamp::zero());
+        txn.take_lock_updates().pop().unwrap()
+    }
+
+    fn assert_shared_lock_holders(lock_info: kvrpcpb::LockInfo, expected_holders: &[u64]) {
+        assert!(lock_info.is_shared_lock());
+        let mut actual_holders = lock_info
+            .get_shared_lock_infos()
+            .iter()
+            .map(|holder| holder.get_lock_version())
+            .collect::<Vec<_>>();
+        actual_holders.sort_unstable();
+        assert_eq!(actual_holders, expected_holders);
     }
 
     impl TestLockWaitEntryHandle {
@@ -1720,10 +1789,9 @@ mod tests {
         queues.update_lock_wait(vec![durable_view]);
         let refresh_count = lock_mgr.update_wait_for_event_count();
 
-        let confirmed_view = queues.make_shared_wrapper(b"k-partial-shrink", &[10, 40]);
-        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(confirmed_view.clone())]);
+        queues.apply_lock_state_updates(vec![lazy_shared_update(b"k-partial-shrink", &[10, 40])]);
 
-        assert_eq!(queues.current_lock(b"k-partial-shrink"), confirmed_view);
+        assert_shared_lock_holders(queues.current_lock(b"k-partial-shrink"), &[10, 40]);
         assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
         assert_eq!(queues.get_queue_length_of_key(b"k-partial-shrink"), 2);
         let pending = queues.pending_upgrader(b"k-partial-shrink").unwrap();
@@ -1749,13 +1817,7 @@ mod tests {
         let waiter = queues.mock_lock_wait(b"k-ready", 20, 5, false);
         let refresh_count = lock_mgr.update_wait_for_event_count();
 
-        let mut lock_info = queues.make_lock_info_pb(b"k-ready", 0);
-        lock_info.set_lock_type(kvrpcpb::Op::SharedLock);
-        let mut holder = queues.make_lock_info_pb(b"k-ready", 10);
-        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
-        lock_info.set_shared_lock_infos(vec![holder].into());
-
-        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(lock_info)]);
+        queues.apply_lock_state_updates(vec![lazy_shared_update(b"k-ready", &[10])]);
 
         let err = upgrader
             .wait_for_result_timeout(Duration::from_secs(1))
@@ -1776,7 +1838,7 @@ mod tests {
         let upgrader = queues.mock_upgrade_wait(b"k-delete", 10, 5);
         let waiter = queues.mock_lock_wait(b"k-delete", 20, 5, false);
 
-        queues.apply_lock_state_updates(vec![LockStateUpdate::Deleted(Key::from_raw(b"k-delete"))]);
+        queues.apply_lock_state_updates(vec![lazy_deleted_update(b"k-delete")]);
 
         let err = upgrader
             .wait_for_result_timeout(Duration::from_secs(1))
@@ -1793,9 +1855,7 @@ mod tests {
     fn test_pending_upgrader_reports_shared_lock_lost_on_holder_removal() {
         let queues = LockWaitQueues::new(MockLockManager::new());
         let upgrader = queues.mock_upgrade_wait(b"k-holder-removed", 10, 5);
-        let confirmed = queues.make_shared_wrapper(b"k-holder-removed", &[20]);
-
-        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(confirmed)]);
+        queues.apply_lock_state_updates(vec![lazy_shared_update(b"k-holder-removed", &[20])]);
 
         let err = upgrader.wait_for_result().unwrap_err();
         expect_shared_lock_lost(&err.0, 10, b"k-holder-removed");
@@ -1807,9 +1867,7 @@ mod tests {
     fn test_pending_upgrader_reports_shared_lock_lost_on_non_shared_replacement() {
         let queues = LockWaitQueues::new(MockLockManager::new());
         let upgrader = queues.mock_upgrade_wait(b"k-replaced", 10, 5);
-        let confirmed = queues.make_lock_info_pb(b"k-replaced", 20);
-
-        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(confirmed)]);
+        queues.apply_lock_state_updates(vec![lazy_exclusive_update(b"k-replaced", 20)]);
 
         let err = upgrader.wait_for_result().unwrap_err();
         expect_shared_lock_lost(&err.0, 10, b"k-replaced");
@@ -1828,8 +1886,7 @@ mod tests {
         queues.update_lock_wait(vec![durable_view.clone()]);
         let refresh_count = lock_mgr.update_wait_for_event_count();
 
-        let staged = queues.make_shared_wrapper(b"k-uncertain-present", &[10]);
-        queues.retry_pending_upgraders(vec![LockStateUpdate::Present(staged.clone())]);
+        queues.retry_pending_upgraders(vec![lazy_shared_update(b"k-uncertain-present", &[10])]);
 
         let err = upgrader
             .wait_for_result_timeout(Duration::from_secs(1))
@@ -1854,8 +1911,8 @@ mod tests {
         // A later confirmed event converges queue state and can drive a pending
         // upgrader. It must not replace the ordinary waiter's original detector and
         // cleanup snapshot.
-        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(staged.clone())]);
-        assert_eq!(queues.current_lock(b"k-uncertain-present"), staged);
+        queues.apply_lock_state_updates(vec![lazy_shared_update(b"k-uncertain-present", &[10])]);
+        assert_shared_lock_holders(queues.current_lock(b"k-uncertain-present"), &[10]);
         assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
         assert!(
             waiter
@@ -1880,9 +1937,7 @@ mod tests {
         queues.update_lock_wait(vec![durable_view.clone()]);
         let refresh_count = lock_mgr.update_wait_for_event_count();
 
-        queues.retry_pending_upgraders(vec![LockStateUpdate::Deleted(Key::from_raw(
-            b"k-uncertain-delete",
-        ))]);
+        queues.retry_pending_upgraders(vec![lazy_deleted_update(b"k-uncertain-delete")]);
 
         let err = upgrader.wait_for_result().unwrap_err();
         expect_write_conflict(&err.0, 0, 0);
@@ -1903,9 +1958,7 @@ mod tests {
         let popped = queues.must_pop(b"k-early-release", 20, 0);
         assert_eq!(popped.lock_wait_token, upgrader.token);
 
-        queues.retry_pending_upgraders(vec![LockStateUpdate::Deleted(Key::from_raw(
-            b"k-early-release",
-        ))]);
+        queues.retry_pending_upgraders(vec![lazy_deleted_update(b"k-early-release")]);
 
         LockWaitQueues::<MockLockManager>::finish_pending_upgrader(
             popped,
@@ -1920,11 +1973,9 @@ mod tests {
     fn test_duplicate_undetermined_updates_retry_pending_upgrader_once() {
         let queues = LockWaitQueues::new(MockLockManager::new());
         let upgrader = queues.mock_upgrade_wait(b"k-duplicate-uncertain", 10, 5);
-        let staged = queues.make_shared_wrapper(b"k-duplicate-uncertain", &[10]);
-
         queues.retry_pending_upgraders(vec![
-            LockStateUpdate::Present(staged.clone()),
-            LockStateUpdate::Present(staged),
+            lazy_shared_update(b"k-duplicate-uncertain", &[10]),
+            lazy_shared_update(b"k-duplicate-uncertain", &[10]),
         ]);
 
         let err = upgrader.wait_for_result().unwrap_err();

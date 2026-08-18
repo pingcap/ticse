@@ -19,6 +19,7 @@ pub use txn_types::{
     Value, Write, WriteRef, WriteType,
 };
 
+pub(crate) use self::txn::{MaterializedLockState, SharedLockWriteKind};
 pub use self::{
     metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM},
     reader::*,

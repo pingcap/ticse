@@ -168,7 +168,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     let locked_raw_key = k.to_raw()?;
                     shared_locks.set_shrink_only();
                     txn.clear();
-                    txn.put_shared_locks(k, &shared_locks, false);
+                    txn.put_shared_lock_flags(k, &shared_locks);
                     old_values.clear();
                     res.0.clear();
                     shrink_error = Some(match reason {
