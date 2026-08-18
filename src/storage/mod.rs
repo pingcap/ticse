@@ -876,6 +876,27 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
     }
 
+    fn batch_get_command_load_split_ranges(
+        requests: &[GetRequest],
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let region_id = requests.first()?.get_context().get_region_id();
+        if requests
+            .iter()
+            .any(|req| req.get_context().get_region_id() != region_id)
+        {
+            return None;
+        }
+        Some(
+            requests
+                .iter()
+                .map(|req| {
+                    let key = req.get_key().to_vec();
+                    (key.clone(), key)
+                })
+                .collect(),
+        )
+    }
+
     /// Executes a batch of single-key Get requests from one keyspace.
     ///
     /// Each request has its own context and `start_ts`. Only writes committed
@@ -891,7 +912,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         begin_instant: Instant,
     ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
-        // all requests in a batch have the same region, epoch, term, replica_read
         let first_ctx = requests[0].get_context();
         let priority = first_ctx.get_priority();
         assert!(
@@ -909,22 +929,31 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         .unwrap_or(task_id);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        let load_based_split_enabled = is_load_based_split_enabled();
 
         // The resource tags of these batched requests are not the same, and it is quite
         // expensive to distinguish them, so we can find random one of them as a
         // representative.
         let rand_index = rand::thread_rng().gen_range(0..requests.len());
         let rand_ctx = requests[rand_index].get_context();
-        let raw_rand_key = requests[rand_index].get_key().to_vec();
+        let raw_key_ranges = if load_based_split_enabled {
+            // ReqBatcher normally partitions by Region in this mode. A batch built
+            // immediately before an online enable may still span Regions; omit its
+            // ranges so it cannot attribute the shared future's CPU to one of them.
+            Self::batch_get_command_load_split_ranges(&requests).unwrap_or_default()
+        } else {
+            let raw_rand_key = requests[rand_index].get_key().to_vec();
+            vec![(raw_rand_key.clone(), raw_rand_key)]
+        };
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(rand_ctx, vec![(raw_rand_key.clone(), raw_rand_key)]);
+            .new_tag_with_key_ranges(rand_ctx, raw_key_ranges);
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
-                let defer_read_query = is_load_based_split_enabled();
+                let defer_read_query = load_based_split_enabled;
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
                     .get(CMD)
@@ -4117,6 +4146,33 @@ mod tests {
         req.set_key(key.to_owned());
         req.set_version(start_ts);
         req
+    }
+
+    #[test]
+    fn test_batch_get_command_load_split_ranges_require_one_region() {
+        let mut first = create_get_request(b"first", 1);
+        first.mut_context().set_region_id(11);
+        let mut second = create_get_request(b"second", 1);
+        second.mut_context().set_region_id(11);
+
+        assert_eq!(
+            StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
+                first.clone(),
+                second.clone(),
+            ]),
+            Some(vec![
+                (b"first".to_vec(), b"first".to_vec()),
+                (b"second".to_vec(), b"second".to_vec()),
+            ])
+        );
+
+        second.mut_context().set_region_id(22);
+        assert!(
+            StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
+                first, second,
+            ])
+            .is_none()
+        );
     }
 
     #[test]
