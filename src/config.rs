@@ -5363,6 +5363,31 @@ mod tests {
     }
 
     #[test]
+    fn test_explicit_adaptive_config_overrides() {
+        let content = r#"
+            [import]
+            num-threads = 13
+
+            [rfengine]
+            rlog-soft-memory-limit = "1GB"
+            compaction-concurrency = 7
+            snapshot-rlog-multipart-upload-concurrency = 7
+        "#;
+        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+
+        cfg.import.validate().unwrap();
+        let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
+        cfg.rfengine
+            .validate(tmp_dir.path().to_str().unwrap())
+            .unwrap();
+
+        assert_eq!(cfg.import.num_threads, 13);
+        assert_eq!(cfg.rfengine.rlog_soft_memory_limit, ReadableSize::gb(1));
+        assert_eq!(cfg.rfengine.compaction_concurrency, 7);
+        assert_eq!(cfg.rfengine.snapshot_rlog_multipart_upload_concurrency, 7);
+    }
+
+    #[test]
     fn test_config_template_no_superfluous_keys() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5419,6 +5444,7 @@ mod tests {
         cfg.raftdb.titan.max_background_gc = default_cfg.raftdb.titan.max_background_gc;
         cfg.backup.num_threads = default_cfg.backup.num_threads;
         cfg.backup_stream.num_threads = default_cfg.backup_stream.num_threads;
+        cfg.import.num_threads = default_cfg.import.num_threads;
 
         // There is another set of config values that we can't directly compare:
         // When the default values are `None`, but are then resolved to `Some(_)` later

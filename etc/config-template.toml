@@ -1506,6 +1506,8 @@
 
 [import]
 ## Number of threads to handle RPC requests.
+## When omitted, the default is the process-visible CPU quota, limited to [1, 8].
+## An explicitly configured value overrides the calculated default.
 # num-threads = 8
 
 ## Stream channel window size, stream will be blocked on channel full.

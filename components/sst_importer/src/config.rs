@@ -3,7 +3,13 @@
 
 use std::{error::Error, result::Result};
 
-use tikv_util::config::ReadableDuration;
+use tikv_util::{config::ReadableDuration, sys::SysQuota};
+
+const MAX_DEFAULT_IMPORT_THREADS: usize = 8;
+
+fn default_num_threads(cpu_cores_quota: f64) -> usize {
+    (cpu_cores_quota.floor() as usize).clamp(1, MAX_DEFAULT_IMPORT_THREADS)
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -22,11 +28,29 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            num_threads: 8,
+            num_threads: default_num_threads(SysQuota::cpu_cores_quota()),
             stream_channel_window: 128,
             import_mode_timeout: ReadableDuration::minutes(10),
             memory_use_ratio: 0.3,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_num_threads() {
+        assert_eq!(
+            Config::default().num_threads,
+            default_num_threads(SysQuota::cpu_cores_quota())
+        );
+        assert_eq!(default_num_threads(0.5), 1);
+        assert_eq!(default_num_threads(3.0), 3);
+        assert_eq!(default_num_threads(7.0), 7);
+        assert_eq!(default_num_threads(15.0), 8);
+        assert_eq!(default_num_threads(31.0), 8);
     }
 }
 
