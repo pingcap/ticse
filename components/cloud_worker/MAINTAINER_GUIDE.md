@@ -317,6 +317,14 @@ based on size or policy.
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
 - `cop_max_resp_size` limits response size during execution.
+- TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`
+  while it still has the parsed DAG, sending `TopN.limit - 1` as the page for a
+  larger non-partition TopN. The worker's `cop_topn_max_pushdown_rows` is a
+  rolling-upgrade compatibility override for older TiKV requests carrying the
+  `u32::MAX` paging sentinel. It defaults to zero, which returns before parsing
+  the nested DAG. A finite page from a newer TiKV also skips worker parsing.
+  Rewritten responses stop at the row cap, `cop_max_resp_size`, or source drain,
+  whichever comes first; the byte cap is checked after a complete batch.
 - If the request includes `DFS_REMOTE_CACHE_ADDR_HEADER`,
   the worker wraps S3Fs with `RemoteCachedDfs`.
 - The remote cache path uses `cop_remote_dfs_cache_ttl`
@@ -673,8 +681,9 @@ and store them in DFS for later commit.
 
 1. Client sends `/txn_chunk` POST with keyspace id.
 2. Worker acquires per-keyspace permit.
-3. Worker fetches keyspace shard meta from PD / the CSE node.
-4. Worker derives encryption key from shard properties (if any).
+3. Worker resolves the keyspace encryption state through PD and DFS, falling
+   back to shard metadata when PD has no encryption-meta file id.
+4. Worker decrypts the selected encryption key (if any).
 5. Worker validates checksum and parses entries.
 6. Worker builds a `TxnChunk` file with target block size.
 7. Worker stores the file to DFS with type `TxnChunk`.
@@ -687,13 +696,17 @@ and store them in DFS for later commit.
 
 ### Encryption key handling
 
-- Key is retrieved from shard properties.
+- The normal next-generation CMEK path selects the current encryption-meta file
+  through PD and reads its stable `EncryptionMeta` from DFS.
+- Shard metadata is used only when PD reports the encryption-meta file id as
+  unavailable.
 - Master key decrypts the exported key.
-- The derived key is cached per keyspace.
+- Only next-generation keyspace-level encryption results are cached per worker
+  and keyspace; legacy per-shard keys are not cached by keyspace.
 
 Reasoning:
-- Avoid repeated PD or CSE-node lookups.
-- Keep encryption consistent with store metadata.
+- Avoid repeated PD/DFS or fallback CSE-node lookups.
+- Use encryption metadata that has rolled out consistently across regions.
 
 ### Integrity checks
 
@@ -1140,6 +1153,9 @@ The worker exposes multiple signals:
 
 Key metric groups:
 - Remote coprocessor durations and sizes.
+- `tikv_worker_remote_cop_topn_paging_rewrite_total` counts compatibility
+  rewrites performed by the worker. New TiKV servers count dispatch-side
+  rewrites in `tikv_coprocessor_remote_topn_paging_rewrite_total`.
 - Remote compaction durations.
 - Native BR durations and counters.
 - Worker scaler query failures.
@@ -1249,8 +1265,12 @@ If you merge the runtimes:
 
 ### Txn chunk encryption
 
-- Encryption keys are retrieved from shard metadata.
-- The key is cached per keyspace to avoid repeated calls.
+- Next-generation encryption keys normally come from the current
+  `EncryptionMeta` selected through PD and read from DFS; shard metadata is the
+  fallback when PD has no encryption-meta file id.
+- Only next-generation keyspace-level results are cached per worker and
+  keyspace. Legacy per-shard keys are not cached by keyspace, and cache state
+  does not leak across worker lifecycles.
 - If you change keyspace metadata, consider cache invalidation.
 
 --------------------------------------------------------------------------

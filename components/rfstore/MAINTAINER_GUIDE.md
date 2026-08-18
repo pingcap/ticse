@@ -217,12 +217,40 @@ Rationale for this layout.
 - IO batching improves throughput and reduces sync overhead.
 - Idle peers should not wake busy threads for heartbeats.
 
-Idle peer offloading criteria.
-- A peer is considered idle after `peer_idle_duration` with no activity.
-- It must not be pending removal and must be initialized.
-- It must not be applying a snapshot (`SnapState::Relax` only).
-- It must have applied to `last_index` and have no pending persist ready.
-- Idle peers are moved to the idle worker and woken only by non heartbeat messages.
+Idle and cold peer criteria.
+- The idle worker remains available under every cold-region policy for
+  `Regular` and `TempRegular` peers. `Cold` peers stay in the main raft worker;
+  an idle peer that becomes `Cold` returns through the normal single-peer
+  wake-up path.
+- `cold_region.policy` controls role eligibility only: `disabled` permits no
+  peer, `enable-follower` permits followers, and `enabled` permits both leaders
+  and followers.
+- `ColdPeerState` has three runtime-only states: `Regular` runs normal ticks,
+  `TempRegular` retains scheduling while safety or progress work drains, and
+  `Cold` skips regular Raft ticks. Eligibility requires an initialized,
+  persisted full-keyspace or multi-keyspace shard with no data or an old
+  `max_ts` and no outstanding progress. Partial single-keyspace shards stay
+  active even when empty so restore and ingest can use pre-split ranges. The
+  unsplit bootstrap full-range shard also stays active until it is split.
+- `TempRegular` suppresses timeout-driven campaigns. A leader continues normal
+  Raft ticks only while active replication or other progress requires them.
+- `PreCandidate` and `Candidate` peers are always `Regular`, so an explicit
+  cold recovery campaign uses normal Raft election retries until it resolves.
+- Cold peers use a 4096-segment low-frequency ticker. Cold leaders report to PD
+  on the nominal five-minute sweep and send standard Raft heartbeats on a
+  distributed nominal thirty-minute cadence driven by completed sweep count.
+  Cold followers use the same sweep for stale-peer checks and for leader
+  discovery when the leader is unknown or its Store is confirmed down by PD.
+- A leader whose Region epoch changes retains one runtime-only PD heartbeat
+  retry. Newly split children on the parent leader's Store do the same. The
+  retry is cleared by a scheduled heartbeat or consumed before entering `Cold`.
+- Foreground reads recover leadership on demand. Probe and read-index timeouts
+  can start one campaign for a promotable voter; learners never campaign.
+- Startup waits out any pre-restart leader lease. An eligible peer can then
+  enter `Cold` immediately and satisfies startup-batch connectivity without a
+  leader connection.
+- Detailed behavior and invariants are documented in
+  `doc/features/cold-region-on-demand-raft.md`.
 
 ## Batching, fairness, and backpressure
 rfstore batches work to balance throughput and latency.
@@ -249,6 +277,9 @@ Tick segmentation.
   step them before their startup batch is activated.
 - A startup batch only begins its connectivity wait timeout after every peer in
   the batch has consumed `PeerMsg::Start` and initialized its ticker.
+- An initialized `Cold` peer immediately satisfies the batch connectivity
+  condition because it intentionally has no leader connection; its passive
+  recovery is delegated to the cold ticker.
 - Once the wait begins, the batch can advance after all peers connect, once the
   connected peer ratio reaches `startup_batch_connected_threshold_percent`, or
   when the wait timeout expires.
@@ -1104,6 +1135,9 @@ rfstore contains explicit error types for common failure modes.
 Notable error categories.
 - `NotLeader` and `RegionNotFound` for stale routing.
 - `EpochNotMatch` for stale region metadata.
+- `MismatchPeerId` for requests routed to a replaced peer; converted to
+  structured `errorpb.MismatchPeerId` so clients can invalidate region cache
+  immediately.
 - `ReadIndexNotReady` for safe read preconditions.
 - `IngestOverlap` for ingest conflicts (tagged by `INGEST_OVERLAP_ERROR_TAG`).
 - `Transport` with `DiscardReason` for message drop causes.
@@ -1181,7 +1215,9 @@ Metadata persistence.
 - `kv_engine_meta_diff_rewrite_percent` controls when diffs are compacted.
 
 Split and merge behavior.
-- `split_region_check_tick_interval` controls periodic split checks.
+- `split_region_check_tick_interval` controls periodic split checks. In cold
+  mode it also bounds how long a temporarily active peer waits before it can
+  return to `Cold`, so it must be nonzero. The default is three seconds.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
 - `maintenance_tick_interval` is the retry cadence for best-effort active
@@ -1193,9 +1229,24 @@ Split and merge behavior.
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
 
-Peer idling.
-- `peer_idle_duration` determines when peers move to the idle worker.
-- `idle_worker_tick_slow` reduces heartbeat overhead for idle peers.
+Peer idling and cold regions.
+- `cold_region.policy` is `disabled`, `enable-follower`, or `enabled`.
+  Online activation must proceed on every Store as
+  `disabled -> enable-follower -> enabled`; direct enable is rejected.
+  `enabled -> enable-follower` is allowed as preparation for a binary rollback,
+  but `enable-follower -> disabled` is rejected. Wait more than ten minutes
+  after the downgrade propagates before replacing binaries. The tick structures
+  and idle worker remain available under all policies; policy changes do not
+  scan or wake peers in bulk.
+- Other `cold_region` fields require restart. The defaults are a 24-hour
+  `max_ts_threshold`, 10-minute `store_down_grace_period`, and five-minute
+  nominal `region_heartbeat_interval`, and 30-minute nominal
+  `leader_heartbeat_interval`.
+- `split_region_check_tick_interval` must be nonzero in cold-region mode, and
+  `region_heartbeat_interval` must not be shorter than
+  `raft_base_tick_interval`. When leaders may enter `Cold`, the configured
+  leader heartbeat rounded up to a whole cold sweep must remain shorter than
+  `max_leader_missing_duration`.
 
 Log GC.
 - `raft_log_gc_tick_interval` schedules log GC.
@@ -1218,6 +1269,12 @@ rfstore uses metrics to capture performance and health.
 Key rfstore specific metrics.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
+- `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.
+- `rfstore_cold_region_state_transitions_total` counts cold-region state
+  transitions by destination `state` (`regular`, `temp_regular`, or `cold`).
+- `rfstore_cold_leader_probe_pending_count` tracks live pending leader probes.
+- `rfstore_cold_campaign_events_total` counts actual campaign attempts by
+  `reason` (`read_index`, `leader_unknown`, or `store_down`).
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.

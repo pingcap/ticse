@@ -20,6 +20,10 @@ use chrono::Local;
 use clap::ArgMatches;
 use collections::HashMap;
 use health_controller::slow_score::NETWORK_TIMEOUT_THRESHOLD;
+use lazy_static::lazy_static;
+use prometheus::{
+    HistogramVec, IntGaugeVec, exponential_buckets, register_histogram_vec, register_int_gauge_vec,
+};
 use tikv::{
     config::{
         MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config,
@@ -45,6 +49,22 @@ pub const DEFAULT_RAFTDB_LOG_FILE: &str = "raftdb.info";
 // Keep this advisory lookup aligned with TiKV's network inspection threshold.
 // The budget applies to each endpoint and does not cancel the system resolver.
 const ADVERTISE_ADDR_PROBE_TIMEOUT: Duration = NETWORK_TIMEOUT_THRESHOLD;
+
+lazy_static! {
+    static ref APPLY_PERF_CONTEXT_TIME_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_raftstore_apply_perf_context_time_duration_secs",
+        "Bucketed histogram of request wait time duration.",
+        &["type"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+    static ref STORE_ENGINE_NUM_SNAPSHOTS_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_engine_num_snapshots",
+        "Number of unreleased snapshots",
+        &["db"]
+    )
+    .unwrap();
+}
 
 #[macro_export]
 macro_rules! fatal {
@@ -268,16 +288,16 @@ pub fn initial_metric(cfg: &MetricConfig) {
     });
 }
 
-// Some metrics not applicable for cloud engine but will be checked by some
-// test, set initial values to make checker pass.
+// These RocksDB-era metrics are not applicable to Cloud Storage Engine, but
+// external compatibility checks still require the series to exist.
 fn write_empty_metrics_for_metrics_checker() {
-    engine_rocks::APPLY_PERF_CONTEXT_TIME_HISTOGRAM_STATIC
-        .db_mutex_lock_nanos
+    APPLY_PERF_CONTEXT_TIME_HISTOGRAM
+        .with_label_values(&["db_mutex_lock_nanos"])
         .observe(0.0);
-    engine_rocks::rocks_metrics::STORE_ENGINE_NUM_SNAPSHOTS_GAUGE_VEC
+    STORE_ENGINE_NUM_SNAPSHOTS_GAUGE_VEC
         .with_label_values(&["kv"])
         .set(0);
-    engine_rocks::rocks_metrics::STORE_ENGINE_NUM_SNAPSHOTS_GAUGE_VEC
+    STORE_ENGINE_NUM_SNAPSHOTS_GAUGE_VEC
         .with_label_values(&["raft"])
         .set(0);
 }

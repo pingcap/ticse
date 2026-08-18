@@ -10,9 +10,8 @@ test = false
 
 [dependencies]
 crc32fast = { workspace = true }
-engine_rocks = { workspace = true }
-engine_traits = { workspace = true }
 keys = { workspace = true }
 kvproto = { workspace = true }
+legacy_sst = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }

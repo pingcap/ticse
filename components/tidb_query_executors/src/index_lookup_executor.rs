@@ -15,7 +15,10 @@ use tidb_query_common::{
     error::Result,
     execute_stats::{ExecSummary, ExecSummaryCollector, ExecSummaryCollectorEnabled, ExecuteStats},
     metrics::EXECUTOR_COUNT_METRICS,
-    storage::{FindRegionResult, IntervalRange, RegionStorageAccessor, StateRole, Storage},
+    storage::{
+        FindRegionResult, IntervalRange, RegionStorageAccessor, StateRole, Storage,
+        scanner::ScanRescheduleOptions,
+    },
 };
 use tidb_query_datatype::{
     codec::{
@@ -117,7 +120,7 @@ where
     intermediate_results: Vec<BatchExecuteResult>,
     intermediate_channel_index: usize,
     table_scan_child_index: usize,
-    reschedule_check_keys: usize,
+    reschedule: ScanRescheduleOptions,
     table_scan_exec_summary: [ExecSummary; 1],
 }
 
@@ -129,7 +132,7 @@ pub struct BuildIndexLookUpExecutorOptions<Src, Accessor> {
     pub accessor: Option<Accessor>,
     pub intermediate_channel_index: usize,
     pub table_scan_child_index: usize,
-    pub reschedule_check_keys: usize,
+    pub reschedule: ScanRescheduleOptions,
 }
 
 #[inline]
@@ -148,7 +151,7 @@ pub fn build_index_lookup_executor<
         accessor,
         intermediate_channel_index,
         table_scan_child_index,
-        reschedule_check_keys,
+        reschedule,
     }: BuildIndexLookUpExecutorOptions<Src, Accessor>,
 ) -> Result<impl BatchExecutor<StorageStats = S::Statistics>> {
     if index_lookup.get_keep_order() {
@@ -189,7 +192,7 @@ pub fn build_index_lookup_executor<
         }),
         intermediate_channel_index,
         table_scan_child_index,
-        reschedule_check_keys,
+        reschedule,
     ))
 }
 
@@ -225,7 +228,7 @@ where
         table_task_iter_builder: Option<Builder>,
         intermediate_channel_index: usize,
         table_scan_child_index: usize,
-        reschedule_check_keys: usize,
+        reschedule: ScanRescheduleOptions,
     ) -> Self {
         let force_no_index_lookup =
             if config.paging_size.is_some() || table_task_iter_builder.is_none() {
@@ -259,7 +262,7 @@ where
             table_scan_params,
             intermediate_channel_index,
             table_scan_child_index,
-            reschedule_check_keys,
+            reschedule,
             table_scan_exec_summary: [ExecSummary::default()],
         }
     }
@@ -445,7 +448,7 @@ where
                             task.build_table_scan_executor::<F>(
                                 self.config.clone(),
                                 self.table_scan_params.clone(),
-                                self.reschedule_check_keys,
+                                self.reschedule,
                             )?
                             .collect_summary(0),
                         );
@@ -692,7 +695,7 @@ impl<S: Storage> TableTask<S> {
             primary_column_ids,
             primary_prefix_column_ids,
         }: TableScanParams,
-        reschedule_check_keys: usize,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<BatchTableScanExecutor<S, F>>
     where
         F: KvFormat,
@@ -708,7 +711,7 @@ impl<S: Storage> TableTask<S> {
             self.key_ranges,
             None,
             true,
-            reschedule_check_keys,
+            reschedule,
         )
     }
 }
@@ -1662,7 +1665,7 @@ pub mod tests {
                     primary_column_ids: vec![],
                     primary_prefix_column_ids: vec![],
                 },
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1812,7 +1815,7 @@ pub mod tests {
             builder,
             2,
             3,
-            0,
+            ScanRescheduleOptions::default(),
         )
     }
 

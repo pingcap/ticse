@@ -603,7 +603,8 @@ impl TrackedBackupTsSet {
         self.inner.lock().push(backup_ts);
     }
 
-    /// Return false when timeout.
+    /// Returns false when an old marker is still referenced after its TTL or
+    /// the wait timeout expires.
     async fn wait_released(
         &self,
         current_backup_ts: TimeStamp,
@@ -613,7 +614,6 @@ impl TrackedBackupTsSet {
     ) -> bool /* ok */ {
         let ttl_secs = ttl.as_secs();
 
-        let mut no_dropped = true;
         let start_time = Instant::now_coarse();
         loop {
             {
@@ -622,7 +622,7 @@ impl TrackedBackupTsSet {
                 // Transactions tracked on larger `backup_ts` must have larger `commit_ts` as
                 // well.
                 let Some(pos) = set.iter().position(|x| x.get() < current_backup_ts) else {
-                    return no_dropped;
+                    return true;
                 };
 
                 let ref_count = set[pos].external_ref_count();
@@ -630,12 +630,13 @@ impl TrackedBackupTsSet {
                     set.remove(pos);
                 } else if set[pos].elapsed_secs(current_backup_ts) >= ttl_secs {
                     warn!(
-                        "backup_ts is dropped: {}: ref count: {}",
+                        "backup_ts expired while still referenced: {}: ref count: {}",
                         set[pos].get(),
                         ref_count
                     );
-                    set.remove(pos);
-                    no_dropped = false;
+                    // Keep the marker visible to later waiters. Removing it would make a
+                    // retry interpret an outstanding apply as already released.
+                    return false;
                 } else if start_time.saturating_elapsed() > wait_timeout {
                     warn!(
                         "backup_ts: wait_released timeout: {}: ref count: {}",
@@ -646,7 +647,7 @@ impl TrackedBackupTsSet {
                 }
 
                 if set.is_empty() {
-                    return no_dropped;
+                    return true;
                 }
             }
 
@@ -963,12 +964,17 @@ mod tests {
             !set.wait_released(ts30, Duration::MAX, Duration::from_secs(10), retry_interval)
                 .await
         );
-        // Should be dropped.
+        // An expired marker with an outstanding reference must remain visible to
+        // retries.
+        assert!(
+            !set.wait_released(ts30, Duration::MAX, Duration::from_secs(10), retry_interval)
+                .await
+        );
+        drop(bts20);
         assert!(
             set.wait_released(ts30, Duration::MAX, Duration::MAX, retry_interval)
                 .await
         );
-        assert_eq!(Arc::strong_count(&bts20.0), 1);
 
         // Test parallel.
         let bts30 = TrackedBackupTs::new(ts30);
