@@ -41,9 +41,10 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
+    dfs::FileType,
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
-    meta::ShardMeta,
+    meta::{LegacyIngestL0Bounds, ShardMeta},
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
@@ -62,6 +63,8 @@ use crate::{
 
 const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
 const PERCENT_DENOMINATOR: u64 = 100;
+const LEGACY_INGEST_L0_APPLY_WAIT_INTERVAL: Duration = Duration::from_millis(10);
+const LEGACY_INGEST_L0_APPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Retired entries keep old shards alive and can pin substantial memory.
 // Registry mutations are rare, so prioritize reclamation latency over batching
@@ -972,6 +975,80 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Returns owned effective L0 bounds for a legacy ingest metadata snapshot.
+    ///
+    /// Raft preprocess updates `ShardMeta` before the asynchronous apply path
+    /// installs the corresponding L0 tables in `ShardData`. Wait only when an
+    /// L0 from the metadata snapshot is absent and apply has not caught up to
+    /// that snapshot yet. Once apply catches up, a later compaction may have
+    /// legitimately removed the original L0, so use the current L0 layout.
+    fn wait_for_legacy_ingest_l0_apply(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        meta: &ShardMeta,
+        timeout: Duration,
+    ) -> Result<(Arc<Shard>, LegacyIngestL0Bounds)> {
+        let expected_l0_ids: HashSet<u64> = meta
+            .files
+            .iter()
+            .filter(|(_, file)| file.file_type == FileType::Sst && file.level == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let wait_start = Instant::now_coarse();
+        let mut logged_wait = false;
+        loop {
+            let shard = self.get_shard_with_ver(shard_id, shard_ver)?;
+            // apply_change_set installs ShardData before publishing meta_seq.
+            // Read the sequence first so an observed sequence at or beyond
+            // `meta.seq` guarantees that this later snapshot includes that
+            // apply boundary.
+            let applied_meta_seq = shard.get_meta_sequence();
+            let shard_data = shard.get_data();
+            let applied_l0_ids: HashSet<u64> =
+                shard_data.l0_tbls.iter().map(|l0| l0.id()).collect();
+            let missing_l0_ids: Vec<u64> = expected_l0_ids
+                .iter()
+                .filter(|id| !applied_l0_ids.contains(id))
+                .copied()
+                .collect();
+
+            if missing_l0_ids.is_empty() {
+                let l0_bounds = LegacyIngestL0Bounds::from_shard_data(&shard_data);
+                return Ok((shard, l0_bounds));
+            }
+
+            if applied_meta_seq >= meta.seq {
+                let l0_bounds = LegacyIngestL0Bounds::from_shard_data(&shard_data);
+                return Ok((shard, l0_bounds));
+            }
+
+            if wait_start.saturating_elapsed() >= timeout {
+                warn!(
+                    "{} legacy ingest L0 apply wait timed out, fall back to ShardMeta ranges",
+                    shard.tag();
+                    "timeout" => ?timeout,
+                    "shard_meta_seq" => applied_meta_seq,
+                    "expected_meta_seq" => meta.seq,
+                    "missing_l0_ids" => ?missing_l0_ids,
+                );
+                return Ok((shard, LegacyIngestL0Bounds::from_shard_meta(meta)));
+            }
+
+            if !logged_wait {
+                info!(
+                    "{} wait for legacy ingest L0 flush apply",
+                    shard.tag();
+                    "shard_meta_seq" => applied_meta_seq,
+                    "expected_meta_seq" => meta.seq,
+                    "missing_l0_ids" => ?missing_l0_ids,
+                );
+                logged_wait = true;
+            }
+            thread::sleep(LEGACY_INGEST_L0_APPLY_WAIT_INTERVAL);
+        }
+    }
+
     /// Build engine SSTs for the restore path that ingests legacy `RocksDB`
     /// data (sole caller: `convert_sst`). The source writes one version per
     /// user key, so finishing an SST purely by size never splits a key across
@@ -985,7 +1062,12 @@ impl EngineCore {
         ingest_id: Vec<u8>,
         meta: ShardMeta,
     ) -> Result<kvenginepb::ChangeSet> {
-        let shard = self.get_shard_with_ver(shard_id, shard_ver)?;
+        let (shard, l0_bounds) = self.wait_for_legacy_ingest_l0_apply(
+            shard_id,
+            shard_ver,
+            &meta,
+            LEGACY_INGEST_L0_APPLY_WAIT_TIMEOUT,
+        )?;
         let snap_version = shard.load_mem_table_snap_version();
         let mut cs = new_change_set(shard_id, shard_ver);
         let ingest_files = cs.mut_ingest_files();
@@ -1046,11 +1128,14 @@ impl EngineCore {
                         );
                         prev_file_biggest = Some(res.biggest.clone());
                     }
-                    let level = meta.get_ingest_level_legacy(DataBound::new(
-                        InnerKey::from_inner_buf(&res.smallest),
-                        InnerKey::from_inner_buf(&res.biggest),
-                        true,
-                    ));
+                    let level = meta.get_ingest_level_legacy(
+                        &l0_bounds,
+                        DataBound::new(
+                            InnerKey::from_inner_buf(&res.smallest),
+                            InnerKey::from_inner_buf(&res.biggest),
+                            true,
+                        ),
+                    );
                     if level == 0 {
                         let mut offsets = vec![buf.len() as u32; NUM_CFS];
                         offsets[0] = 0;
@@ -1897,5 +1982,128 @@ mod tests {
         let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES - 1;
         check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2).unwrap();
         assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
+    }
+
+    fn pending_legacy_ingest_l0_meta(shard: &Shard, l0_id: u64) -> ShardMeta {
+        let mut meta = ShardMeta::default();
+        meta.id = shard.id;
+        meta.ver = shard.ver;
+        meta.seq = shard.get_meta_sequence() + 1;
+        let l0_create = new_l0_create_pb(l0_id, b"1000".to_vec(), b"2000".to_vec(), 1024);
+        meta.add_file(l0_id, FileMeta::from_l0_table(&l0_create));
+        meta
+    }
+
+    #[test]
+    fn test_wait_for_legacy_ingest_l0_apply() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let shard_ver = shard.ver;
+
+        let mut builder =
+            table::sstable::L0Builder::new(100, 1024, 1.into(), table::ChecksumType::Crc32c, None);
+        for key in [b"1000".as_slice(), b"2000"] {
+            builder
+                .add(
+                    WRITE_CF,
+                    InnerKey::from_inner_buf(key),
+                    &table::Value::new_with_version(b"value", 1),
+                    None,
+                )
+                .unwrap();
+        }
+        let (_, l0_data) = builder.finish().unwrap();
+        let l0 = table::sstable::L0Table::new(
+            Arc::new(table::file::InMemFile::new(100, l0_data)),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut meta = ShardMeta::default();
+        meta.id = shard.id;
+        meta.ver = shard_ver;
+        meta.seq = shard.get_meta_sequence() + 1;
+        meta.add_file(l0.id(), FileMeta::from_l0_table(&l0.to_l0_create()));
+
+        let apply_shard = shard.clone();
+        let apply_seq = meta.seq;
+        let apply = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            let mut data_builder = ShardDataBuilder::new(apply_shard.get_data());
+            data_builder.set_l0_tbls(vec![l0]);
+            apply_shard.set_data(data_builder.build());
+            store_u64(&apply_shard.meta_seq, apply_seq);
+        });
+
+        let (_, l0_bounds) = engine
+            .wait_for_legacy_ingest_l0_apply(shard.id, shard_ver, &meta, Duration::from_secs(1))
+            .unwrap();
+        apply.join().unwrap();
+        assert_eq!(
+            meta.get_ingest_level_legacy(
+                &l0_bounds,
+                DataBound::new(
+                    InnerKey::from_inner_buf(b"1500"),
+                    InnerKey::from_inner_buf(b"1600"),
+                    true,
+                ),
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn test_wait_for_legacy_ingest_l0_apply_accepts_compacted_l0() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let meta = pending_legacy_ingest_l0_meta(&shard, 100);
+
+        let apply_shard = shard.clone();
+        let apply_seq = meta.seq;
+        let apply = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            store_u64(&apply_shard.meta_seq, apply_seq);
+        });
+
+        let (_, l0_bounds) = engine
+            .wait_for_legacy_ingest_l0_apply(shard.id, shard.ver, &meta, Duration::from_secs(1))
+            .unwrap();
+        apply.join().unwrap();
+        assert_eq!(
+            meta.get_ingest_level_legacy(
+                &l0_bounds,
+                DataBound::new(
+                    InnerKey::from_inner_buf(b"1500"),
+                    InnerKey::from_inner_buf(b"1600"),
+                    true,
+                ),
+            ),
+            WRITE_CF_BOTTOM_LEVEL
+        );
+    }
+
+    #[test]
+    fn test_wait_for_legacy_ingest_l0_apply_falls_back_after_timeout() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let meta = pending_legacy_ingest_l0_meta(&shard, 100);
+
+        let (_, l0_bounds) = engine
+            .wait_for_legacy_ingest_l0_apply(shard.id, shard.ver, &meta, Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            meta.get_ingest_level_legacy(
+                &l0_bounds,
+                DataBound::new(
+                    InnerKey::from_inner_buf(b"1500"),
+                    InnerKey::from_inner_buf(b"1600"),
+                    true,
+                ),
+            ),
+            0
+        );
     }
 }
