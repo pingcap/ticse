@@ -55,6 +55,7 @@
 //! for executing the future in a suitable place.
 
 use std::{
+    collections::HashSet,
     future::Future,
     pin::Pin,
     sync::{
@@ -781,6 +782,66 @@ impl<L: LockManager> LockWaitQueues<L> {
         }
     }
 
+    /// Retains only the final update for each key that currently has an active
+    /// waiter.
+    ///
+    /// For every update, the hash produced by
+    /// `txn::latch::Lock::hash(update.key())` must be present in the
+    /// caller's acquired `TaskContext::lock.required_hashes`. The caller
+    /// keeps those latches through `WriteEvent::Finished` handling.
+    pub fn retain_final_updates_for_waiting_keys(&self, updates: &mut Vec<LockStateUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
+        if self.inner.entries_count.load(Ordering::SeqCst) == 0 {
+            *updates = Vec::new();
+            return;
+        }
+        Self::retain_final_updates(updates, |key| self.inner.queue_map.contains_key(key));
+    }
+
+    fn retain_final_updates<F>(updates: &mut Vec<LockStateUpdate>, mut is_interested: F)
+    where
+        F: FnMut(&Key) -> bool,
+    {
+        if updates.len() == 1 {
+            if !is_interested(updates[0].key()) {
+                *updates = Vec::new();
+            }
+            return;
+        }
+
+        let mut seen = HashSet::with_capacity(updates.len());
+        let mut keep = vec![false; updates.len()];
+        let mut retained = 0;
+
+        for (index, update) in updates.iter().enumerate().rev() {
+            if seen.insert(update.key()) && is_interested(update.key()) {
+                keep[index] = true;
+                retained += 1;
+            }
+        }
+        drop(seen);
+
+        if retained == updates.len() {
+            drop(keep);
+            return;
+        }
+        if retained == 0 {
+            drop(keep);
+            *updates = Vec::new();
+            return;
+        }
+
+        let mut final_updates = Vec::with_capacity(retained);
+        for (update, keep) in std::mem::take(updates).into_iter().zip(keep) {
+            if keep {
+                final_updates.push(update);
+            }
+        }
+        *updates = final_updates;
+    }
+
     pub fn apply_lock_state_updates(&self, updates: Vec<LockStateUpdate>) {
         let mut pending_wakeups = vec![];
 
@@ -900,6 +961,7 @@ impl<L: LockManager> LockWaitQueues<L> {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         sync::mpsc::{Receiver, RecvTimeoutError, channel},
         time::Duration,
     };
@@ -988,6 +1050,13 @@ mod tests {
             .collect::<Vec<_>>();
         actual_holders.sort_unstable();
         assert_eq!(actual_holders, expected_holders);
+    }
+
+    fn update_keys(updates: &[LockStateUpdate]) -> Vec<Vec<u8>> {
+        updates
+            .iter()
+            .map(|update| update.key().clone().into_raw().unwrap())
+            .collect()
     }
 
     impl TestLockWaitEntryHandle {
@@ -1982,5 +2051,198 @@ mod tests {
         expect_write_conflict(&err.0, 0, 0);
         assert_eq!(queues.entry_count(), 0);
         queues.must_not_contain_key(b"k-duplicate-uncertain");
+    }
+
+    #[test]
+    fn test_final_update_filter_drops_all_and_capacity_when_global_queue_empty() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let mut updates = Vec::with_capacity(4);
+        updates.push(lazy_shared_update(b"key", &[10]));
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert!(updates.is_empty());
+        assert_eq!(updates.capacity(), 0);
+    }
+
+    #[test]
+    fn test_final_update_filter_drops_key_with_only_unrelated_waiter() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let _waiter = queues.mock_lock_wait(b"unrelated", 20, 5, false);
+        let mut updates = vec![lazy_shared_update(b"updated", &[10])];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert!(updates.is_empty());
+        assert_eq!(updates.capacity(), 0);
+    }
+
+    #[test]
+    fn test_final_update_filter_retains_same_key_ordinary_waiter() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let _waiter = queues.mock_lock_wait(b"key", 20, 5, false);
+        let mut updates = vec![lazy_shared_update(b"key", &[10])];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert_eq!(update_keys(&updates), vec![b"key".to_vec()]);
+    }
+
+    #[test]
+    fn test_final_update_filter_retains_same_key_pending_upgrader() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let _upgrader = queues.mock_upgrade_wait(b"key", 10, 5);
+        let mut updates = vec![lazy_shared_update(b"key", &[10])];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert_eq!(update_keys(&updates), vec![b"key".to_vec()]);
+    }
+
+    #[test]
+    fn test_final_update_filter_retains_once_for_ordinary_and_upgrade_waiters() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let _ordinary_waiter = queues.mock_lock_wait(b"key", 20, 5, false);
+        let _upgrader = queues.mock_upgrade_wait(b"key", 10, 5);
+        let mut updates = vec![lazy_shared_update(b"key", &[10, 20])];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert_eq!(queues.entry_count(), 2);
+        assert_eq!(update_keys(&updates), vec![b"key".to_vec()]);
+    }
+
+    #[test]
+    fn test_final_update_filter_drops_key_canceled_before_filtering() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let waiter = queues.mock_lock_wait(b"key", 20, 5, false);
+        waiter.cancel();
+        let mut updates = vec![lazy_shared_update(b"key", &[10])];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert_eq!(queues.entry_count(), 0);
+        assert!(updates.is_empty());
+        assert_eq!(updates.capacity(), 0);
+    }
+
+    #[test]
+    fn test_final_update_filter_preserves_multi_key_final_occurrence_order() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let _a_waiter = queues.mock_lock_wait(b"a", 20, 5, false);
+        let _b_waiter = queues.mock_lock_wait(b"b", 20, 5, false);
+        let mut updates = vec![
+            lazy_shared_update(b"a", &[10]),
+            lazy_shared_update(b"b", &[10]),
+            lazy_shared_update(b"a", &[20]),
+        ];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert_eq!(update_keys(&updates), vec![b"b".to_vec(), b"a".to_vec()]);
+    }
+
+    #[test]
+    fn test_final_update_filter_keeps_only_final_deleted_then_present_state() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let upgrader = queues.mock_upgrade_wait(b"key", 10, 5);
+        let mut updates = vec![
+            lazy_deleted_update(b"key"),
+            lazy_shared_update(b"key", &[10]),
+        ];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+        assert_eq!(updates.len(), 1);
+        queues.apply_lock_state_updates(updates);
+
+        let result = upgrader
+            .wait_for_result_timeout(Duration::from_secs(1))
+            .expect("pending upgrader should receive the final present state")
+            .unwrap_err();
+        expect_write_conflict(&result.0, 0, 0);
+        assert_eq!(queues.entry_count(), 0);
+        assert!(queues.pending_upgrader(b"key").is_none());
+    }
+
+    #[test]
+    fn test_final_update_filter_keeps_only_final_present_then_deleted_state() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let upgrader = queues.mock_upgrade_wait(b"key", 10, 5);
+        let mut updates = vec![
+            lazy_shared_update(b"key", &[10]),
+            lazy_deleted_update(b"key"),
+        ];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+        assert_eq!(updates.len(), 1);
+        queues.apply_lock_state_updates(updates);
+
+        let result = upgrader
+            .wait_for_result_timeout(Duration::from_secs(1))
+            .expect("pending upgrader should receive the final deleted state")
+            .unwrap_err();
+        expect_shared_lock_lost(&result.0, 10, b"key");
+        assert_eq!(queues.entry_count(), 0);
+        assert!(queues.pending_upgrader(b"key").is_none());
+    }
+
+    #[test]
+    fn test_final_update_filter_nonadjacent_duplicates_check_interest_once() {
+        let mut updates = vec![
+            lazy_shared_update(b"a", &[10]),
+            lazy_shared_update(b"b", &[10]),
+            lazy_shared_update(b"a", &[20]),
+        ];
+        let mut calls = HashMap::new();
+
+        LockWaitQueues::<MockLockManager>::retain_final_updates(&mut updates, |key| {
+            *calls.entry(key.clone()).or_insert(0) += 1;
+            true
+        });
+
+        assert_eq!(calls.get(&Key::from_raw(b"a")), Some(&1));
+        assert_eq!(calls.get(&Key::from_raw(b"b")), Some(&1));
+        assert_eq!(update_keys(&updates), vec![b"b".to_vec(), b"a".to_vec()]);
+    }
+
+    #[test]
+    fn test_final_update_filter_rebuilds_sparse_result_with_retained_capacity() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let _waiter = queues.mock_lock_wait(b"retained", 20, 5, false);
+        let mut updates = Vec::with_capacity(16);
+        updates.push(lazy_shared_update(b"dropped-1", &[10]));
+        updates.push(lazy_shared_update(b"retained", &[10]));
+        updates.push(lazy_shared_update(b"dropped-2", &[10]));
+        updates.push(lazy_shared_update(b"dropped-3", &[10]));
+        let original_capacity = updates.capacity();
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert_eq!(update_keys(&updates), vec![b"retained".to_vec()]);
+        assert_eq!(updates.capacity(), 1);
+        assert!(updates.capacity() < original_capacity);
+    }
+
+    #[test]
+    fn test_final_update_filter_keeps_original_allocation_when_every_update_is_retained() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let _a_waiter = queues.mock_lock_wait(b"a", 20, 5, false);
+        let _b_waiter = queues.mock_lock_wait(b"b", 20, 5, false);
+        let _c_waiter = queues.mock_lock_wait(b"c", 20, 5, false);
+        let mut updates = Vec::with_capacity(4);
+        updates.push(lazy_shared_update(b"a", &[10]));
+        updates.push(lazy_shared_update(b"b", &[10]));
+        updates.push(lazy_shared_update(b"c", &[10]));
+        let original_ptr = updates.as_ptr();
+        let original_capacity = updates.capacity();
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+
+        assert_eq!(updates.as_ptr(), original_ptr);
+        assert_eq!(updates.capacity(), original_capacity);
+        assert_eq!(
+            update_keys(&updates),
+            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]
+        );
     }
 }
