@@ -1099,6 +1099,11 @@ Specific cautions:
   rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- Normalize and filter outcome-aware `lock_updates` only while the normal
+  scheduler latch for every update key is held, and retain those latches through
+  `WriteEvent::Finished`. Txn-file latches do not provide per-key coverage, so
+  txn-file commands must not emit updates. See the [lazy shared-lock state
+  updates design](docs/superpowers/specs/2026-08-13-lazy-shared-lock-state-updates-design.md).
 - Non-prewrite txn-file commands compare the build-time optional txn-file
   snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
   When present, the command snapshot starts from live txn-file lock metadata:
