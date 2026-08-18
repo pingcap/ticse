@@ -1219,8 +1219,9 @@ Invariants:
   cross the `ColumnarMergeReader` output boundary, not when a child reader
   preloads them. The FTS merge/MVCC wrapper defers physical range seek and first
   block preload to `try_read_block`, keeping that work inside both merge/MVCC
-  and outer shard timing. Field semantics are defined in
-  `doc/features/fts_observability_contract.md`.
+  and outer shard timing. `FtsUnindexedReader` separately times child `seek` and
+  `read` calls; that value is a subset of inclusive merge/MVCC time. Field
+  semantics are defined in `doc/features/fts_observability_contract.md`.
 
 ## 21. TxnFile And Lock Handling
 

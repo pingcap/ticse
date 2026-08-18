@@ -121,6 +121,9 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
   inclusive 耗时；该阶段的 shard 数复用 `shard_count`。
 - 在 Merge 输入边界分别统计实际消费的 `index_hit_count` 和
   `unindexed_read_count`；两者之和作为派生的 merge + MVCC 输入行数，不单独存储。
+- 在 `FtsUnindexedReader` 调用 child reader 的 `seek` 和 `read` 边界累计
+  `unindexed_read_time_sum_ns`；该时间包含首批预读，是 merge + MVCC inclusive 耗时
+  的子集，不包含 Merge 排序和 MVCC 过滤。
 - merge + MVCC 输出语义与 `ColumnarMvccReader` 现有的 `mvcc_output_rows` 一致；FTS
   统计使用普通算术累计。
 - 统计实际进入 full fallback `FtsBruteForceReader` 或条件式
@@ -149,6 +152,8 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
   该派生输入；fallback 评估数和 FTS 候选输出均不大于 merge + MVCC 输出。
 - 测试覆盖索引命中已物化、但因上游提前结束未被 Merge 消费的场景，确保未消费行
   不进入 `index_hit_count`。
+- 测试验证 `unindexed_read_time_sum_ns` 覆盖未索引 child 的 seek、首批预读、后续读取
+  和错误返回，且重复读取统计快照不会改变累计值。
 - 测试验证 fallback 匹配数不大于评估数，并覆盖匹配后被 TopK 裁剪的场景。
 - 测试验证 `fallback_eval_time_sum_ns` 不包含 inner reader 耗时，并覆盖文档构造、
   evaluator、匹配过滤、本地 TopK、零次评估和返回错误场景。
@@ -185,8 +190,8 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 - 将 FTS-OBS-101 的统计接入 FTS-OBS-003 的 executor 传递链路。
 - 在 TiDB 中按物理 FTS 计划节点聚合 Cop task 明细。
 - 完整 shard 查询累计时间、full fallback 查询累计时间、索引查询累计时间、shard
-  总数、full fallback shard 数、Tantivy index 数、merge + MVCC 累计时间、fallback
-  处理累计时间、回表累计时间和各类行数求和。
+  总数、full fallback shard 数、Tantivy index 数、merge + MVCC 累计时间、未索引读取
+  累计时间、fallback 处理累计时间、回表累计时间和各类行数求和。
 - `used_row_lookup` 跨 Cop task 和计划节点使用逻辑 OR 聚合。
 - merge + MVCC 输入在聚合后通过 `index_hit_count + unindexed_read_count` 派生，不能
   单独累加一个输入字段。
@@ -243,12 +248,13 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 
 - 在 FTS 计划节点显示完整 shard 查询累计耗时、full fallback 查询累计耗时、索引查询
   累计耗时、shard 总数、full fallback shard 数、Tantivy index 数、merge + MVCC 累计
-  耗时、fallback eval 累计耗时、回表累计耗时、未索引读取数、派生输入行数、候选行数、
+  耗时、未索引读取累计耗时、fallback eval 累计耗时、回表累计耗时、未索引读取数、派生输入行数、候选行数、
   完整查询、full fallback、条件式路径及各阶段的平均 shard 耗时、full fallback 比例、
   每个索引路径 shard 平均 Tantivy index 数、索引命中数、fallback 评估数、fallback
   匹配数及命中率、派生的 TopK 前合格行数、FTS 候选行数和是否发生回表。
 - 明确区分完整查询及阶段累计耗时、平均 shard 耗时与计划节点墙钟耗时。
 - 明确提示 merge + MVCC 使用 inclusive time，与索引查询耗时重叠、不能相加。
+- 明确提示未索引读取耗时是 merge + MVCC 的子集，不能与其相加。
 - 明确提示回表耗时只覆盖实际的 `load_row_value` 调用，不包含行解码和投影物化。
 - 明确提示 fallback eval 耗时是 reader self time，不包含 inner reader 读取。
 - 明确展示 partial 统计。
@@ -269,7 +275,7 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 
 - 增加语句级 FTS 完整 shard 查询累计耗时、full fallback 查询累计耗时、索引查询累计
   耗时、shard 总数、full fallback shard 数、Tantivy index 数、merge + MVCC 累计耗时、
-  fallback eval 累计耗时、回表累计耗时、未索引读取数、派生输入行数、候选行数、索引
+  未索引读取累计耗时、fallback eval 累计耗时、回表累计耗时、未索引读取数、派生输入行数、候选行数、索引
   命中、fallback 评估、fallback 匹配、派生的 TopK 前合格行数、FTS 候选行数、是否发生
   回表和 partial 状态；完整查询、full fallback、条件式路径、索引查询、merge + MVCC
   和 fallback eval 的平均 shard 耗时、full fallback 比例、fallback 命中率和每个索引
@@ -293,8 +299,8 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 
 - 在 TiDB 语句边界只记录一次查询次数、结果、错误类型和端到端耗时。
 - 在 CSE shard 查询边界记录完整 FTS reader 活跃执行时间、索引路径耗时、实际查询的
-  Tantivy index 数、inclusive merge + MVCC 耗时及其输出行数、fallback reader self
-  time、实际回表调用的累计耗时、实际消费的索引命中文档数、未索引读取行数、
+  Tantivy index 数、inclusive merge + MVCC 耗时及其输出行数、未索引 child seek/read
+  累计耗时、fallback reader self time、实际回表调用的累计耗时、实际消费的索引命中文档数、未索引读取行数、
   fallback 评估数、fallback 匹配数和实际输出行数。
 - 记录 FTS shard 总数、full fallback shard 数和 full fallback 查询耗时，支持计算索引
   路径 shard 数、full fallback 比例及平均 full fallback shard 查询耗时。
@@ -322,8 +328,8 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 - 增加完整 FTS shard 查询延迟，包括 P95、P99 和通过 histogram `_sum / _count`
   计算的平均值。
 - 增加 full fallback shard 查询延迟，包括 P95、P99 和平均值。
-- 增加 FTS shard merge + MVCC inclusive 延迟、未索引读取数、派生输入行数及输出
-  行数，并注明该延迟与索引查询延迟重叠。
+- 增加 FTS shard merge + MVCC inclusive 延迟、未索引读取耗时、未索引读取数、派生输入
+  行数及输出行数，并注明未索引读取和索引查询延迟都是 merge + MVCC 的子集。
 - 增加每个 FTS shard 的累计回表耗时，并区分实际发生回表和无需回表的查询。
 - 增加每个索引路径 shard 查询的 Tantivy index 数量，包括平均值和高分位值。
 - 增加 full fallback shard 比例。

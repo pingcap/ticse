@@ -37,6 +37,8 @@ pub struct FtsRuntimeStats {
     pub index_hit_count: u64,
     /// Number of unindexed rows actually consumed by the merge reader.
     pub unindexed_read_count: u64,
+    /// Cumulative time spent seeking and reading unindexed child readers.
+    pub unindexed_read_time_sum_ns: u64,
     /// Number of rows evaluated by a fallback evaluator.
     pub fallback_eval_count: u64,
     /// Cumulative fallback reader self time, excluding inner-reader reads.
@@ -64,6 +66,7 @@ impl FtsRuntimeStats {
         self.merge_mvcc_output_count += other.merge_mvcc_output_count;
         self.index_hit_count += other.index_hit_count;
         self.unindexed_read_count += other.unindexed_read_count;
+        self.unindexed_read_time_sum_ns += other.unindexed_read_time_sum_ns;
         self.fallback_eval_count += other.fallback_eval_count;
         self.fallback_eval_time_sum_ns += other.fallback_eval_time_sum_ns;
         self.fallback_match_count += other.fallback_match_count;
@@ -90,11 +93,15 @@ pub enum FtsMergeInputKind {
 /// Marks an ordinary columnar source as unindexed FTS merge input.
 pub(crate) struct FtsUnindexedReader {
     inner: Box<dyn ColumnarReader>,
+    runtime_stats: FtsRuntimeStats,
 }
 
 impl FtsUnindexedReader {
     pub(crate) fn new(inner: Box<dyn ColumnarReader>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            runtime_stats: FtsRuntimeStats::default(),
+        }
     }
 }
 
@@ -105,11 +112,17 @@ impl ColumnarReader for FtsUnindexedReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> Result<()> {
-        self.inner.seek(handle).await
+        let start = Instant::now();
+        let result = self.inner.seek(handle).await;
+        self.runtime_stats.unindexed_read_time_sum_ns += elapsed_ns(start);
+        result
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        self.inner.read(block, limit).await
+        let start = Instant::now();
+        let result = self.inner.read(block, limit).await;
+        self.runtime_stats.unindexed_read_time_sum_ns += elapsed_ns(start);
+        result
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -125,7 +138,9 @@ impl ColumnarReader for FtsUnindexedReader {
     }
 
     fn fts_runtime_stats(&self) -> FtsRuntimeStats {
-        self.inner.fts_runtime_stats()
+        let mut stats = self.runtime_stats;
+        stats.merge(&self.inner.fts_runtime_stats());
+        stats
     }
 
     fn fts_merge_input_kind(&self) -> Option<FtsMergeInputKind> {
@@ -348,10 +363,10 @@ mod tests {
     use async_trait::async_trait;
     use tidb_query_datatype::FieldTypeTp;
 
-    use super::{FtsMergeMvccReader, FtsQueryStatsReader, FtsRuntimeStats};
+    use super::{FtsMergeMvccReader, FtsQueryStatsReader, FtsRuntimeStats, FtsUnindexedReader};
     use crate::table::{
         Error,
-        columnar::{Block, ColumnarFilterReader, MockColumnarFilterReader},
+        columnar::{Block, ColumnarFilterReader, ColumnarReader, MockColumnarFilterReader},
         fts::{
             IntPk,
             test_util::{SchemaBuilder, new_block},
@@ -361,6 +376,27 @@ mod tests {
 
     struct ErrorFilterReader {
         schema: Schema,
+    }
+
+    struct SlowColumnarReader {
+        schema: Schema,
+    }
+
+    #[async_trait]
+    impl ColumnarReader for SlowColumnarReader {
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        async fn seek(&mut self, _handle: &[u8]) -> Result<(), Error> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Ok(())
+        }
+
+        async fn read(&mut self, _block: &mut Block, _limit: usize) -> Result<usize, Error> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Ok(0)
+        }
     }
 
     #[async_trait]
@@ -408,11 +444,12 @@ mod tests {
             merge_mvcc_output_count: 8,
             index_hit_count: 9,
             unindexed_read_count: 10,
-            fallback_eval_count: 11,
-            fallback_eval_time_sum_ns: 12,
-            fallback_match_count: 13,
-            fts_candidate_count: 14,
-            row_lookup_time_sum_ns: 15,
+            unindexed_read_time_sum_ns: 11,
+            fallback_eval_count: 12,
+            fallback_eval_time_sum_ns: 13,
+            fallback_match_count: 14,
+            fts_candidate_count: 15,
+            row_lookup_time_sum_ns: 16,
             used_row_lookup: false,
         };
         lhs.merge(&FtsRuntimeStats {
@@ -426,11 +463,12 @@ mod tests {
             merge_mvcc_output_count: 9,
             index_hit_count: 10,
             unindexed_read_count: 11,
-            fallback_eval_count: 12,
-            fallback_eval_time_sum_ns: 13,
-            fallback_match_count: 14,
-            fts_candidate_count: 15,
-            row_lookup_time_sum_ns: 16,
+            unindexed_read_time_sum_ns: 12,
+            fallback_eval_count: 13,
+            fallback_eval_time_sum_ns: 14,
+            fallback_match_count: 15,
+            fts_candidate_count: 16,
+            row_lookup_time_sum_ns: 17,
             used_row_lookup: true,
         });
 
@@ -447,14 +485,33 @@ mod tests {
                 merge_mvcc_output_count: 17,
                 index_hit_count: 19,
                 unindexed_read_count: 21,
-                fallback_eval_count: 23,
-                fallback_eval_time_sum_ns: 25,
-                fallback_match_count: 27,
-                fts_candidate_count: 29,
-                row_lookup_time_sum_ns: 31,
+                unindexed_read_time_sum_ns: 23,
+                fallback_eval_count: 25,
+                fallback_eval_time_sum_ns: 27,
+                fallback_match_count: 29,
+                fts_candidate_count: 31,
+                row_lookup_time_sum_ns: 33,
                 used_row_lookup: true,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn unindexed_reader_times_seek_and_read_with_stable_snapshots() {
+        let schema = SchemaBuilder::<IntPk>::new(1).schema();
+        let mut reader = FtsUnindexedReader::new(Box::new(SlowColumnarReader {
+            schema: schema.clone(),
+        }));
+        let mut block = Block::new(&schema);
+
+        reader.seek(&[]).await.unwrap();
+        let after_seek = reader.fts_runtime_stats();
+        assert!(after_seek.unindexed_read_time_sum_ns > 0);
+
+        assert_eq!(reader.read(&mut block, 32).await.unwrap(), 0);
+        let after_read = reader.fts_runtime_stats();
+        assert!(after_read.unindexed_read_time_sum_ns > after_seek.unindexed_read_time_sum_ns);
+        assert_eq!(reader.fts_runtime_stats(), after_read);
     }
 
     #[tokio::test]

@@ -2767,6 +2767,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
     assert_eq!(stats.tantivy_index_count, 0);
     assert_eq!(stats.index_hit_count, 0);
     assert_eq!(stats.unindexed_read_count, 2);
+    assert!(stats.unindexed_read_time_sum_ns > 0);
     assert_eq!(stats.merge_mvcc_output_count, 2);
     assert_eq!(stats.fallback_eval_count, 2);
     assert_eq!(stats.fallback_match_count, 1);
@@ -3144,6 +3145,7 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     // Two columnar rows are also present in the row L0, so the merge consumes
     // six input versions before MVCC deduplicates them to four visible rows.
     assert_eq!(stats.unindexed_read_count, 6);
+    assert!(stats.unindexed_read_time_sum_ns > 0);
     assert_eq!(stats.merge_mvcc_output_count, 4);
     assert_eq!(stats.fallback_eval_count, 4);
     assert_eq!(stats.fallback_match_count, 3);
