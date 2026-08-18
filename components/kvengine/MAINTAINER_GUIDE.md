@@ -470,6 +470,10 @@ Why:
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
 - Reads may prefetch blob data to reduce tail latency.
+- Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
+  payloads. Coprocessor cache admission only needs to know whether a newer
+  version exists and must not add object-store IO or failures for an invisible
+  value.
 
 Why:
 
@@ -494,6 +498,18 @@ Why:
   preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2/V3) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
+- Skiplist serialization filters WRITE_CF versions newer than the request
+  timestamp. It also reports whether such a version was skipped so the origin
+  TiKV can veto remote coprocessor cache admission; the worker cannot recover
+  evidence that was omitted from its reconstructed snapshot.
+- Marshaled remote-read snapshots intentionally leave both
+  `Snapshot.base_version` and `Snapshot.data_sequence` unset. These fields
+  describe persisted shard snapshot metadata, while this ChangeSet contains a
+  range-selected read view and `SnapAccess` cannot report an accurate persisted
+  `data_sequence`. Do not encode the captured in-memory `write_sequence` into
+  either field. The origin TiKV retains `SnapAccess`, combines origin and
+  worker cache-admission evidence, and stamps remote coprocessor
+  `cache_last_version` after worker execution instead.
 - V3 is reserved for online snapshot branch capture. It serializes every CF,
   every version visible at the captured apply boundary, raw value metadata,
   and tombstones, then appends WRITE_CF txn file refs. Because `LOCK_CF` uses
@@ -525,6 +541,10 @@ Why:
 Why:
 
 - Remote coprocessor requests must be self-contained;
+- Worker reconstruction must not depend on the omitted persisted-version
+  fields for remote-read correctness;
+- Coprocessor cache validation tokens must come from the origin snapshot, not
+  the worker reconstruction;
 - Memory limits prevent a single remote read from exhausting the process.
 
 ## 9. Iterators And Multi-Source Merging

@@ -1716,12 +1716,12 @@ impl StatusServer {
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
                 let cloud_store =
-                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true);
+                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
-                    .check_locks_in_range(&outer_start, &outer_end)
+                    .check_locks_in_range(&outer_start, &outer_end, false)
                     .map_err(tikv::coprocessor::Error::from);
                 let lock_check_result = match &lock_check_res {
                     Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
@@ -1759,7 +1759,7 @@ impl StatusServer {
                 let outer_ranges = vec![(outer_start, outer_end)];
                 // Always build memtable data for all versions.
                 let build_start = Instant::now_coarse();
-                let mem_data = snap_access.build_mem_data(&outer_ranges, u64::MAX);
+                let (mem_data, _) = snap_access.build_mem_data(&outer_ranges, u64::MAX);
                 let (_, snap_data) = snap_access.marshal(&outer_ranges, false, false);
                 let mem_data_len = mem_data.len();
                 let snap_data_len = snap_data.len();
