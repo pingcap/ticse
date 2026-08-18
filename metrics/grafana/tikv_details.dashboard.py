@@ -369,7 +369,10 @@ def Cluster() -> RowPanel:
         [
             graph_panel(
                 title="Store size",
-                description="The storage size per TiKV instance",
+                description=(
+                    "Approximate durable local used size per TiKV instance "
+                    "(row SST catalog + raft)."
+                ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
                 fill_gradient=1,
@@ -628,6 +631,37 @@ def Cluster() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Leader data size",
+                description=(
+                    "Physical sizes summed over region-leader shards "
+                    "(unique when summed across stores). "
+                ),
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                fill=1,
+                fill_gradient=1,
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        # row_size (all peers on this store, hidden by default)
+                        # is included in store used_size (all_used).
+                        expr=expr_sum(
+                            "tikv_store_size_bytes",
+                            label_selectors=['type="row_size"'],
+                        ),
+                        legend_format=r"{{instance}}-row",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_store_size_bytes",
+                            label_selectors=['type=~"leader_.*_size"'],
+                            by_labels=["instance", "type"],
+                        ),
+                        legend_format=r"{{instance}}-{{type}}",
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Uptime",
                 description="TiKV uptime since the last restart",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
@@ -644,7 +678,7 @@ def Cluster() -> RowPanel:
                         legend_format=r"{{instance}}",
                     ),
                 ],
-            )
+            ),
         ]
     )
     return layout.row_panel
