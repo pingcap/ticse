@@ -7,6 +7,7 @@ pub mod flow_controller;
 pub mod sched_pool;
 pub mod scheduler;
 pub mod txn_status_cache;
+pub mod write_admission;
 
 mod actions;
 mod cloud_store;
