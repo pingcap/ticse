@@ -161,11 +161,12 @@ pub trait Scanner: Send {
     /// Returns statistics accumulated by this scanner without draining them.
     fn statistics(&self) -> Statistics;
 
-    // Reset the range for the scanner, the caller need create a new
-    // scanner if false is returned.
+    /// Resets the scanner configuration for reuse. The caller must create a
+    /// new scanner if `false` is returned.
     fn reset_range(
         &mut self,
         _desc: bool,
+        _load_commit_ts: bool,
         _lower_bound: Option<Key>,
         _upper_bound: Option<Key>,
     ) -> Result<bool> {

@@ -1112,6 +1112,7 @@ impl super::Scanner for CloudStoreScanner {
     fn reset_range(
         &mut self,
         desc: bool,
+        load_commit_ts: bool,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<bool> {
@@ -1121,6 +1122,7 @@ impl super::Scanner for CloudStoreScanner {
         let (lower_bound, upper_bound) = verify_range(&self.snap, lower_bound, upper_bound)?;
         self.lower_bound = lower_bound;
         self.upper_bound = upper_bound;
+        self.load_commit_ts = load_commit_ts;
         self.is_started = false;
         Ok(true)
     }

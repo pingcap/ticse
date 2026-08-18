@@ -42,11 +42,12 @@ impl BatchTableScanExecutor<Box<dyn Storage<Statistics = ()>>, ()> {
     #[inline]
     pub fn check_supported(descriptor: &TableScan) -> Result<()> {
         check_columns_info_supported(descriptor.get_columns())?;
-        check_commit_ts_with_columnar_features(descriptor)
+        check_commit_ts_with_columnar_features(descriptor)?;
+        Ok(())
     }
 }
 
-fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<()> {
+fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<bool> {
     let load_commit_ts = table_scan
         .get_columns()
         .iter()
@@ -56,7 +57,7 @@ fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<()> 
             "TableScan cannot output _tidb_commit_ts with CSE columnar-only features"
         ));
     }
-    Ok(())
+    Ok(load_commit_ts)
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
@@ -70,11 +71,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         allow_columnar_scanner: bool,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
-        check_commit_ts_with_columnar_features(&table_scan)?;
-        let load_commit_ts = table_scan
-            .get_columns()
-            .iter()
-            .any(|column| column.get_column_id() == EXTRA_COMMIT_TS_COL_ID);
+        let load_commit_ts = check_commit_ts_with_columnar_features(&table_scan)?;
         // Byte-budget paging relies on row-store scanned range and byte
         // accounting. CSE columnar scans use different batch boundaries.
         // The row-store scanner is also required when the virtual commit-ts

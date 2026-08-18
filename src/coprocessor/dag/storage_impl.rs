@@ -59,7 +59,12 @@ impl<S: Store> Storage for TikvStorage<S> {
                 self.met_newer_ts_data_backlog = NewerTsCheckState::Met;
             }
             if scanner
-                .reset_range(is_backward_scan, lower.clone(), upper.clone())
+                .reset_range(
+                    is_backward_scan,
+                    load_commit_ts,
+                    lower.clone(),
+                    upper.clone(),
+                )
                 .map_err(Error::from)?
             {
                 return Ok(());
@@ -94,17 +99,35 @@ impl<S: Store> Storage for TikvStorage<S> {
             .next_entry()
             .await
             .map_err(Error::from)?;
-        let Some((key, entry)) = entry else {
-            return Ok(None);
+        let entry = match entry {
+            Some((key, entry)) => {
+                let key = key
+                    .into_raw()
+                    .map_err(|err| Error::Other(format!("failed to decode scanned key: {err}")))?;
+                Some(OwnedKvPairEntry {
+                    key,
+                    value: entry.value,
+                    commit_ts: entry.commit_ts.map(|ts| ts.into_inner()),
+                })
+            }
+            None => None,
         };
-        let key = key
-            .into_raw()
-            .map_err(|err| Error::Other(format!("failed to decode scanned key: {err}")))?;
-        Ok(Some(OwnedKvPairEntry {
-            key,
-            value: entry.value,
-            commit_ts: entry.commit_ts.map(|ts| ts.into_inner()),
-        }))
+        if let Some(entry) = entry.as_ref() {
+            let read_ts = self.store.get_read_ts();
+            let snap_info = self
+                .get_kvengine_snap()
+                .map(|snap| (snap.get_keyspace_id(), snap.get_id()));
+            txn_debug!(trace_event::types::Category::ReadDetails,
+                "TikvStorage::scan_next_entry";
+                "read_ts" => read_ts,
+                "keyspace_id" => snap_info.map(|(keyspace, _)| keyspace),
+                "region_id" => snap_info.map(|(_, region)| region),
+                "key" => log_wrappers::Value::key(entry.key.as_slice()),
+                "value" => log_wrappers::Value::value(entry.value.as_slice()),
+                "commit_ts" => ?entry.commit_ts,
+            );
+        }
+        Ok(entry)
     }
 
     #[maybe_async]

@@ -10,9 +10,15 @@ use kvproto::{
     kvrpcpb::{ApiVersion, Op},
 };
 use protobuf::Message;
+use rfstore::store::RegionSnapshot;
 use test_cloud_server::{ServerCluster, client::TxnMutations, util::Mutation};
 use test_coprocessor::{DagChunkSpliter, DagSelect};
-use tidb_query_common::{storage::{scanner::ScanRescheduleOptions, test_fixture::FixtureStorage}, util::convert_to_prefix_next};
+use tidb_query_common::{
+    storage::{
+        IntervalRange, Storage, scanner::ScanRescheduleOptions, test_fixture::FixtureStorage,
+    },
+    util::convert_to_prefix_next,
+};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{Datum, datum, table},
@@ -21,7 +27,14 @@ use tidb_query_datatype::{
 use tidb_query_executors::{
     BatchIndexScanExecutor, BatchTableScanExecutor, interface::BatchExecutor,
 };
-use tikv::storage::{Scanner, mvcc::CloudReader, txn::CloudStoreScanner};
+use tikv::{
+    coprocessor::dag::TikvStorage,
+    storage::{
+        Scanner,
+        mvcc::CloudReader,
+        txn::{CloudStore, CloudStoreScanner},
+    },
+};
 use tikv_kv::SEEK_BOUND;
 use tipb::{AnnQueryInfo, ColumnInfo, ColumnarIndexInfo, Expr, IndexScan, TableScan};
 use txn_types::{Key, LockType, TsSet, WriteType};
@@ -140,6 +153,48 @@ fn test_commit_ts_column_for_interval_and_point_ranges() {
                 .decoded()
                 .to_int_vec(),
             expected_commit_ts
+        );
+    }
+}
+
+#[test]
+fn test_tikv_storage_reused_scanner_updates_load_commit_ts() {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    let mut client = cluster.new_client();
+
+    let key_numbers = [10, 20, 30];
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(10)).unwrap_or_default();
+    client.split_keyspace(keyspace_id);
+    let commit_ts = client.put_kv(key_numbers, i_to_key, i_to_val);
+    let read_ts = client.get_ts().into_inner();
+
+    let region_id = client.get_region_id(&i_to_key(10));
+    let engine = cluster.get_kvengine(node_id);
+    let snap = engine.get_snap_access(region_id).unwrap();
+    let region_snapshot = RegionSnapshot::from_snapshot(snap, None, None);
+    let store = CloudStore::new(region_snapshot, read_ts, TsSet::Empty, true);
+    let mut storage = TikvStorage::new(store, false);
+
+    // Reuse the same forward scanner while toggling whether commit timestamps
+    // are requested. Every reset must apply the new setting.
+    for (key_number, load_commit_ts) in [(10, false), (20, true), (30, false)] {
+        storage
+            .begin_scan(
+                false,
+                false,
+                load_commit_ts,
+                IntervalRange {
+                    lower_inclusive: i_to_key(key_number),
+                    upper_exclusive: i_to_key(key_number + 1),
+                },
+            )
+            .unwrap();
+        let entry = storage.scan_next_entry().unwrap().unwrap();
+        assert_eq!(entry.key, i_to_key(key_number));
+        assert_eq!(
+            entry.commit_ts,
+            load_commit_ts.then_some(commit_ts.into_inner())
         );
     }
 }

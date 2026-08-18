@@ -1006,6 +1006,7 @@ fn reset_range(scanner: &mut CloudStoreScanner, desc: bool, lower: usize, upper:
     scanner
         .reset_range(
             desc,
+            false,
             Some(Key::from_raw(&i_to_key(lower))),
             Some(Key::from_raw(&i_to_key(upper))),
         )
