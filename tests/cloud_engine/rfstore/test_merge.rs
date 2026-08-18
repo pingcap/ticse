@@ -303,6 +303,89 @@ fn test_node_gc_uninitialized_peer_after_merge() {
     cluster.must_region_not_exist(left.get_id(), 4);
 }
 
+fn check_orphan_peer_removed_after_abnormal_timeout(is_learner: bool) {
+    let mut cluster = new_node_cluster(1, 4);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
+    cluster.cfg.raft_store.raft_election_timeout_ticks = 5;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(40);
+    cluster.cfg.raft_store.peer_stale_state_check_interval = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.abnormal_leader_missing_duration = ReadableDuration::millis(100);
+    // Keep PD validation out of the test. The orphan must be removed by the
+    // eager stale-peer exchange at the abnormal leader-missing timeout.
+    cluster.cfg.raft_store.max_leader_missing_duration = ReadableDuration::hours(1);
+
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+    cluster.run_conf_change();
+
+    // Create two regions whose initial membership is known by the future
+    // orphan, so a surviving peer can reply with fresher membership metadata.
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+    let region = pd_client.get_region(b"k1").unwrap();
+    pd_client.must_add_peer(region.get_id(), new_peer(2, 2));
+    pd_client.must_add_peer(region.get_id(), new_peer(3, 3));
+
+    let split_k2 = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_k2.as_encoded());
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
+
+    // Keep one variant uninitialized by dropping its snapshot. The other
+    // variant is initialized as a learner before it becomes orphaned.
+    if !is_learner {
+        cluster.add_send_filter(CloneFilterFactory(
+            RegionPacketFilter::new(left.get_id(), 4)
+                .msg_type(MessageType::MsgSnapshot)
+                .direction(Direction::Recv),
+        ));
+    }
+    let orphan = if is_learner {
+        new_learner_peer(4, 4)
+    } else {
+        new_peer(4, 4)
+    };
+    pd_client.must_add_peer(left.get_id(), orphan.clone());
+    cluster.must_region_exist(left.get_id(), 4);
+    if is_learner {
+        cluster.must_put(b"k11", b"learner-initialized");
+        must_get_equal(
+            &cluster.get_engine(4),
+            left.get_id(),
+            b"k11",
+            b"learner-initialized",
+        );
+    }
+
+    // Isolate the peer while it is removed and its region is merged. Once
+    // connectivity returns, only its own stale-state check can remove it.
+    cluster.add_send_filter(IsolationFilterFactory::new(4));
+    pd_client.must_remove_peer(left.get_id(), orphan);
+    pd_client.must_merge(left.get_id(), right.get_id());
+    cluster.clear_send_filters();
+
+    sleep_ms(
+        3 * cluster
+            .cfg
+            .raft_store
+            .abnormal_leader_missing_duration
+            .as_millis(),
+    );
+    cluster.must_region_not_exist(left.get_id(), 4);
+}
+
+#[test]
+fn test_gc_uninitialized_orphan_peer_after_abnormal_timeout() {
+    check_orphan_peer_removed_after_abnormal_timeout(false);
+}
+
+#[test]
+fn test_gc_learner_orphan_peer_after_abnormal_timeout() {
+    check_orphan_peer_removed_after_abnormal_timeout(true);
+}
+
 // Test if a merge handled properly when there is a unfinished slow split before
 // merge.
 #[test]

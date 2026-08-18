@@ -23,7 +23,7 @@ use kvproto::{
         AdminCmdType, AdminRequest, BatchSplitRequest, CmdType, CommitMergeRequest,
         PrepareMergeRequest, RaftCmdRequest, Request, SplitRequest,
     },
-    raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
+    raft_serverpb::{ExtraMessageType, PeerState, RaftMessage, RegionLocalState},
 };
 use protobuf::Message;
 use raft::StateRole::{Candidate, Follower, Leader, PreCandidate};
@@ -526,6 +526,54 @@ fn test_cold_follower_stale_check_validates_peer() {
             if region.get_id() == fsm.region_id() && peer.get_id() == fsm.peer_id()
     ));
     assert_eq!(fsm.peer.raft_group.raft.state, Follower);
+    mark_shutdown();
+}
+
+#[test]
+fn test_learner_checks_stale_peers_on_abnormal_leader_missing() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region_and_role(
+        TestConfig::default(),
+        initial_region(1, 1, 1),
+        metapb::PeerRole::Learner,
+    );
+    raft_ctx.cfg.raft_base_tick_interval = ReadableDuration::millis(1);
+    raft_ctx.cfg.peer_long_check_interval = ReadableDuration::millis(1);
+    raft_ctx.cfg.abnormal_leader_missing_duration = ReadableDuration::millis(10);
+    raft_ctx.cfg.max_leader_missing_duration = ReadableDuration::hours(1);
+
+    let transport = MockTransport::new();
+    let sent_messages = transport.messages.clone();
+    raft_ctx.global.trans = Box::new(transport);
+
+    thread::sleep(Duration::from_millis(20));
+    fsm.ticker
+        .update_peer_ticker_interval(PEER_TICK_CHECK_LONG, 1);
+    fsm.ticker.schedule(PEER_TICK_CHECK_LONG);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    let messages = sent_messages.lock().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|message| {
+        message.get_extra_msg().get_type() == ExtraMessageType::MsgCheckStalePeer
+    }));
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.get_to_peer().get_id())
+            .collect::<HashSet<_>>(),
+        HashSet::from([2, 3]),
+    );
+    assert_eq!(raft_ctx.raft_metrics.check_stale_peer.get(), 1);
+    assert!(
+        !raft_ctx
+            .raft_metrics
+            .leader_missing
+            .lock()
+            .unwrap()
+            .contains(&fsm.region_id())
+    );
     mark_shutdown();
 }
 

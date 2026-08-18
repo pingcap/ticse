@@ -110,6 +110,7 @@ pub(crate) enum StaleState {
     Valid,
     ToValidate,
     LeaderMissing,
+    MaybeLeaderMissing,
 }
 
 /// Runtime scheduling state of a peer managed by the cold-region feature.
@@ -1870,7 +1871,6 @@ impl Peer {
             self.leader_missing_time = None;
             return StaleState::Valid;
         }
-        let naive_peer = !self.is_initialized() || !self.raft_group.raft.promotable();
         // Updates the `leader_missing_time` according to the current state.
         //
         // If we are checking this it means we suspect the leader might be missing.
@@ -1888,13 +1888,19 @@ impl Peer {
                 StaleState::ToValidate
             }
             Some(instant)
-                if instant.saturating_elapsed() >= cfg.abnormal_leader_missing_duration.0
-                    && !naive_peer =>
+                if instant.saturating_elapsed() >= cfg.abnormal_leader_missing_duration.0 =>
             {
                 // A peer is considered as in the leader missing state
                 // if it's initialized but is isolated from its leader or
                 // something bad happens that the raft group can not elect a leader.
-                StaleState::LeaderMissing
+                if self.is_initialized() && self.raft_group.raft.promotable() {
+                    StaleState::LeaderMissing
+                } else {
+                    // Uninitialized peers and learners may not have leader info even when
+                    // there is a valid leader, so only probe the other peers for fresher
+                    // membership information.
+                    StaleState::MaybeLeaderMissing
+                }
             }
             _ => StaleState::Valid,
         }
@@ -5098,9 +5104,19 @@ impl Peer {
     }
 
     pub fn bcast_check_stale_peer_message(&mut self, ctx: &mut RaftContext) {
-        if self.check_stale_conf_ver < self.region().get_region_epoch().get_conf_ver() {
+        ctx.raft_metrics.check_stale_peer.inc();
+        if self.check_stale_conf_ver < self.region().get_region_epoch().get_conf_ver()
+            || self.region().get_region_epoch().get_conf_ver() == 0
+        {
             self.check_stale_conf_ver = self.region().get_region_epoch().get_conf_ver();
-            self.check_stale_peers = self.region().get_peers().to_vec();
+            self.check_stale_peers = if self.region().get_peers().is_empty() {
+                // RFStore creates an uninitialized peer with only its region ID and
+                // epoch. Until a snapshot arrives, use peers learned from incoming
+                // Raft messages as stale-check targets.
+                self.peer_cache.borrow().values().cloned().collect()
+            } else {
+                self.region().get_peers().to_vec()
+            };
         }
         for peer in &self.check_stale_peers {
             if peer.get_id() == self.peer_id() {

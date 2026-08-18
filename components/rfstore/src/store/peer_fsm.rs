@@ -1685,6 +1685,12 @@ impl<'a> PeerMsgHandler<'a> {
                 true
             }
             cmp::Ordering::Greater => {
+                info!(
+                    "target peer id is larger, destroying self";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "target_peer" => ?target,
+                );
                 self.maybe_destroy();
                 true
             }
@@ -3547,21 +3553,27 @@ impl<'a> PeerMsgHandler<'a> {
         fail_point!("peer_check_stale_state", state != StaleState::Valid, |_| {});
         match state {
             StaleState::Valid => (),
-            StaleState::LeaderMissing if report_leader_missing => {
-                warn!(
-                    "leader missing longer than abnormal_leader_missing_duration";
-                    "tag" => self.peer.tag(),
-                    "peer_id" => self.fsm.peer_id(),
-                    "expect" => %self.ctx.cfg.abnormal_leader_missing_duration,
-                );
-                self.ctx
-                    .raft_metrics
-                    .leader_missing
-                    .lock()
-                    .unwrap()
-                    .insert(self.region_id());
+            StaleState::LeaderMissing | StaleState::MaybeLeaderMissing => {
+                if state == StaleState::LeaderMissing && report_leader_missing {
+                    warn!(
+                        "leader missing longer than abnormal_leader_missing_duration";
+                        "tag" => self.peer.tag(),
+                        "peer_id" => self.fsm.peer_id(),
+                        "expect" => %self.ctx.cfg.abnormal_leader_missing_duration,
+                    );
+                    self.ctx
+                        .raft_metrics
+                        .leader_missing
+                        .lock()
+                        .unwrap()
+                        .insert(self.region_id());
+                }
+
+                // This may be a stale peer. Probe the peers in the last known
+                // configuration so a reachable peer with fresher membership can
+                // ask this peer to destroy itself before the PD validation timeout.
+                self.fsm.peer.bcast_check_stale_peer_message(self.ctx);
             }
-            StaleState::LeaderMissing => {}
             StaleState::ToValidate => {
                 // for peer B in case 1 above
                 warn!(
