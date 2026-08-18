@@ -581,6 +581,9 @@ Why:
 - An L0 file can contain multiple CFs in a single physical file.
 - Special L0 format is used for "split L0" where only write CF is present.
 - L0 footer stores SnapVersion and CF offsets.
+- Opening a multi-CF L0 validates the minimum outer metadata size, CF count,
+  nondecreasing CF offsets, and each offset against the start of the outer
+  offset table before any SST segment length is computed.
 
 Why:
 

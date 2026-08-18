@@ -350,7 +350,12 @@ impl SsTableCore {
         encryption_state: EncryptionState,
         ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
-        let size = end_off - start_off;
+        if end_off > file.size() {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let size = end_off
+            .checked_sub(start_off)
+            .ok_or(table::Error::InvalidFileSize)?;
 
         let (footer, props_data) = match ctx.take_footer_and_properties() {
             Some(x) => x,
