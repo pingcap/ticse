@@ -2,10 +2,10 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
-    cmp::{Ordering, Reverse, min},
+    cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashSet},
     result::Result::Ok,
-    slice::{Iter, IterMut},
+    slice::Iter,
     sync::{Arc, mpsc::Receiver},
     time::Duration,
 };
@@ -20,7 +20,7 @@ use raftstore::store::{
     },
     util::build_key_range,
 };
-use rand::Rng;
+use rand::seq::SliceRandom;
 use resource_metering::RawRecords;
 use tikv_util::{
     config::Tracker,
@@ -34,12 +34,6 @@ use txn_types::Key;
 
 use crate::store::SplitValidator;
 
-// Cap the sampling loop to avoid pathological runtimes. The sampling is
-// without replacement (each chosen key range is removed), so in the worst
-// case each iteration has a 1/N chance of picking a non-empty provider.
-// `sample_num * 100` gives ample iterations for typical cases; 10000 is an
-// absolute ceiling to bound CPU even with unusually large `sample_num`.
-const DEFAULT_MAX_SAMPLE_LOOP_COUNT: usize = 10000;
 pub const TOP_N: usize = 10;
 
 // It will return prefix sum of the given iter,
@@ -57,22 +51,8 @@ where
     .collect()
 }
 
-#[inline(always)]
-fn prefix_sum_mut<F, T>(iter: IterMut<'_, T>, read: F) -> Vec<usize>
-where
-    F: Fn(&mut T) -> usize,
-{
-    let mut sum = 0;
-    iter.map(|item| {
-        sum += read(item);
-        sum
-    })
-    .collect()
-}
-
-// This function uses the distributed/parallel reservoir sampling algorithm.
-// It will sample min(sample_num, all_key_ranges_num) key ranges from multiple
-// `key_ranges_provider` with the same possibility.
+// It samples min(sample_num, all_key_ranges_num) key ranges uniformly without
+// replacement from multiple `key_ranges_provider`s.
 fn sample<F, T>(
     sample_num: usize,
     mut key_ranges_providers: Vec<T>,
@@ -81,68 +61,18 @@ fn sample<F, T>(
 where
     F: Fn(&mut T) -> &mut Vec<KeyRange>,
 {
-    let mut sampled_key_ranges = vec![];
-    // Retain the non-empty key ranges.
-    // `key_ranges_provider` may return an empty key ranges vector, which will cause
-    // the later sampling to fall into a dead loop. So we need to filter it out
-    // here.
-    key_ranges_providers
-        .retain_mut(|key_ranges_provider| !key_ranges_getter(key_ranges_provider).is_empty());
-    if key_ranges_providers.is_empty() {
-        return sampled_key_ranges;
+    let mut key_ranges = Vec::new();
+    for key_ranges_provider in &mut key_ranges_providers {
+        key_ranges.append(key_ranges_getter(key_ranges_provider));
     }
-    let prefix_sum = prefix_sum_mut(key_ranges_providers.iter_mut(), |key_ranges_provider| {
-        key_ranges_getter(key_ranges_provider).len()
-    });
-    // The last sum is the number of all the key ranges.
-    let all_key_ranges_num = *prefix_sum.last().unwrap();
-    if all_key_ranges_num == 0 {
-        return sampled_key_ranges;
+    if key_ranges.len() <= sample_num {
+        return key_ranges;
     }
-    // If the number of key ranges is less than the sample number,
-    // we will return them directly without sampling.
-    if all_key_ranges_num <= sample_num {
-        key_ranges_providers
-            .iter_mut()
-            .for_each(|key_ranges_provider| {
-                sampled_key_ranges.append(key_ranges_getter(key_ranges_provider));
-            });
-        return sampled_key_ranges;
-    }
-    // Cap iterations: sampling without replacement should converge quickly,
-    // but guard against degenerate cases where providers are empty after
-    // concurrent draining.
-    let mut sample_loop_count = min(
-        sample_num.saturating_mul(100),
-        DEFAULT_MAX_SAMPLE_LOOP_COUNT,
-    );
+
     let mut rng = rand::thread_rng();
-    // If the number of key ranges is greater than the sample number,
-    // we will randomly sample the key ranges.
-    while sampled_key_ranges.len() < sample_num && sample_loop_count > 0 {
-        sample_loop_count -= 1;
-        // Generate a random number in [1, all_key_ranges_num].
-        // Starting from 1 is to achieve equal probability.
-        // For example, for a `prefix_sum` like [1, 2, 3, 4],
-        // if we generate a random number in [0, 4], the probability of choosing the
-        // first index is 0.4 rather than 0.25 due to that 0 and 1 will both
-        // make `binary_search` get the same result.
-        let i = prefix_sum
-            .binary_search(&rng.gen_range(1..=all_key_ranges_num))
-            .unwrap_or_else(|i| i);
-        let key_ranges = key_ranges_getter(&mut key_ranges_providers[i]);
-        if !key_ranges.is_empty() {
-            let j = rng.gen_range(0..key_ranges.len());
-            sampled_key_ranges.push(key_ranges.remove(j)); // Sampling without replacement
-        }
-    }
-    if sample_loop_count == 0 {
-        warn!("sampling hit iteration limit before collecting enough key ranges";
-            "sampled_key_ranges_length" => sampled_key_ranges.len(),
-            "sample_num" => sample_num,
-        );
-    }
-    sampled_key_ranges
+    key_ranges.partial_shuffle(&mut rng, sample_num);
+    key_ranges.truncate(sample_num);
+    key_ranges
 }
 
 pub struct Sample {
@@ -1044,6 +974,7 @@ mod tests {
         REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats, SplitConfig, SplitConfigChange,
         SplitConfigManager, util::build_key_range,
     };
+    use rand::Rng;
     use resource_metering::{RawRecord, RawRecords, TagInfos};
     use tikv_util::{config::VersionTrack, metrics::ThreadInfoStatistics};
 
@@ -1573,6 +1504,15 @@ mod tests {
             &mut ThreadInfoStatistics::default(),
             &SplitValidator::new(),
         );
+    }
+
+    #[test]
+    fn test_sample_length_when_request_nearly_all_ranges() {
+        let key_ranges = (0..10_000)
+            .map(|_| vec![build_key_range(b"a", b"b", false)])
+            .collect();
+        let sampled_key_ranges = sample(9_999, key_ranges, |x| x);
+        assert_eq!(sampled_key_ranges.len(), 9_999);
     }
 
     #[test]
