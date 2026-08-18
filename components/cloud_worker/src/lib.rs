@@ -1168,6 +1168,10 @@ impl Config {
             store_concurrency: self.native_br.restore_store_concurrency,
             tolerate_err,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
+            online_snapshot_max_unaligned_voter_peers: self
+                .native_br
+                .online_snapshot_max_unaligned_voter_peers,
+            online_snapshot_max_missing_bytes: self.native_br.online_snapshot_max_missing_bytes,
             online_snapshot_attempt_timeout: self.native_br.online_snapshot_attempt_timeout,
             online_snapshot_capture_concurrency: self.native_br.online_snapshot_capture_concurrency,
             lower_memory: self.native_br.lower_memory,

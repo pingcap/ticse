@@ -539,10 +539,19 @@ target files remain readable with the restored shard properties. In-place
 Normal/PITR restore keeps its established behavior of patching the target only
 for exported metadata encryption.
 
+Before the first `RestoreShard`, online restore attempts to align target voters
+with source voter Stores. It tolerates a configured number of unaligned voters,
+but rejects an attempt when their deduplicated estimated missing bytes exceed
+the configured total or a target Store's available bytes. A target-keyspace
+`schedule=deny` rule is renewed only through the last successful
+`RestoreShard`.
+
 After target restore, a second metadata-only source dump enumerates current
 typed file references, including txn chunks from `TXN_FILE_REF`. The retain
 filter processes only `R_target - S_source`; any dump or coverage validation
-error safely falls back to all of `R_target`.
+error safely falls back to all of `R_target`. Final retain also skips files
+whose TSO-based file IDs are less than ten minutes old, because DFS GC cannot
+have marked them for deletion within that grace period.
 
 ### Region pre-splitting and scatter
 

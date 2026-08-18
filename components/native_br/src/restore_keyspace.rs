@@ -45,7 +45,7 @@ use kvproto::{metapb, metapb::PeerRole, pdpb, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
 use pd_client::{
     PdClient,
-    pd_control::{KEYSPACE_CONFIG_ENCRYPTION_KEY, PdControl},
+    pd_control::{KEYSPACE_CONFIG_ENCRYPTION_KEY, PdControl, TransferRegionPeerRole},
     util::get_all_stores_except_tiflash,
 };
 use protobuf::Message;
@@ -108,6 +108,7 @@ const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
 pub(crate) const SCAN_REGION_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
+const RETAIN_FILE_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 
 const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
 const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
@@ -798,8 +799,41 @@ pub(crate) fn prepare_and_restore_cluster(
         target_keyspace_start.as_slice(),
         target_keyspace_end.as_slice(),
     )];
-    cluster.pause_merge_and_scheduler_during_restore(&key_range, stop_rx, runtime);
+    if let Err(err) = cluster.pause_merge_and_scheduler_during_restore(&key_range, stop_rx, runtime)
+    {
+        if !cluster.static_region_metas.is_empty() {
+            return Err(err);
+        }
+        warn!(
+            "Keyspace {} failed to install optional restore scheduling guard: {:?}",
+            keyspace_tag, err
+        );
+    }
     defer! { {let _ = stop_tx.send(true);} }
+
+    if !cluster.static_region_metas.is_empty() {
+        check_restore_deadline(deadline, "online snapshot placement")?;
+        let placement_timeout = match deadline {
+            Some(deadline) => deadline.cap_timeout(
+                config.timeout_restore_snapshot.0,
+                "online snapshot placement",
+            )?,
+            None => config.timeout_restore_snapshot.0,
+        };
+        reporter.report_step(RestoreStep::AlignRegions);
+        let target_regions = runtime.block_on(get_target_regions_with_retry(
+            cluster.pd_client.as_ref(),
+            &target_keyspace_start,
+            &target_keyspace_end,
+            placement_timeout,
+        ))?;
+        cluster.align_online_snapshot_placement(
+            target_regions,
+            placement_timeout,
+            config.online_snapshot_max_unaligned_voter_peers,
+            runtime,
+        )?;
+    }
 
     // Restore snapshot.
     let mut success_ranges = MergeRanges::default();
@@ -842,6 +876,14 @@ pub(crate) fn prepare_and_restore_cluster(
         // Align target regions.
         reporter.report_step(RestoreStep::AlignRegions);
         let aligned_regions = cluster.align_target_regions(target_regions);
+        let unaligned_voters = cluster.count_online_snapshot_unaligned_voters(&aligned_regions)?;
+        if unaligned_voters > config.online_snapshot_max_unaligned_voter_peers {
+            return Err(box_err!(
+                "online snapshot placement changed before RestoreShard: {} unaligned voter peers, limit is {}",
+                unaligned_voters,
+                config.online_snapshot_max_unaligned_voter_peers
+            ));
+        }
         let trimmed_shards_cnt =
             runtime.block_on(cluster.trim_over_bound_shards(&aligned_regions))?;
         step!(
@@ -853,13 +895,19 @@ pub(crate) fn prepare_and_restore_cluster(
         );
 
         // Gather sstables for target regions.
-        let (target_shards, sstables_cnt) = cluster.gather_all_tables(aligned_regions)?;
+        let (target_shards, sstables_cnt) = cluster.gather_all_tables(&aligned_regions)?;
         step!(
             "Keyspace {} gather {} SSTables for {} target regions",
             keyspace_tag,
             sstables_cnt,
             target_shards.len(),
         );
+        cluster.check_online_snapshot_restore_admission(
+            &aligned_regions,
+            &target_shards,
+            config.online_snapshot_max_missing_bytes.0,
+            runtime,
+        )?;
         let target_shards_for_retain = retain_file_filter.is_some().then(|| target_shards.clone());
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
@@ -912,6 +960,11 @@ pub(crate) fn prepare_and_restore_cluster(
         );
     }
 
+    // The target-keyspace scheduling guard is needed only until the final
+    // RestoreShard has completed. PD removes the TTL-backed rule naturally
+    // after renewals stop.
+    let _ = stop_tx.send(true);
+
     check_restore_deadline(deadline, "file retention")?;
     reporter.report_step(RestoreStep::RetainSstFiles);
     let mut all_files = if retain_file_filter.is_some() {
@@ -926,7 +979,7 @@ pub(crate) fn prepare_and_restore_cluster(
             .expect("schema must be prepared before retaining restored files"),
         &mut all_files,
     );
-    let files = match retain_file_filter {
+    let mut files = match retain_file_filter {
         Some(filter) => match filter.filter_files(all_files.clone()) {
             Ok(files) => files,
             Err(err) => {
@@ -939,6 +992,14 @@ pub(crate) fn prepare_and_restore_cluster(
         },
         None => all_files,
     };
+    let skipped_recent_files = skip_recent_files_from_retain(&mut files, TimeStamp::physical_now());
+    if skipped_recent_files > 0 {
+        info!(
+            "skip retaining recently created files";
+            "keyspace" => &keyspace_tag,
+            "skipped_files" => skipped_recent_files,
+        );
+    }
     check_restore_deadline(deadline, "file retention")?;
     match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
@@ -965,6 +1026,18 @@ pub(crate) fn prepare_and_restore_cluster(
         resolved_ts: TimeStamp::zero(),
     };
     Ok(restore_ret)
+}
+
+fn skip_recent_files_from_retain(files: &mut Vec<TableFile>, now_physical_ms: u64) -> usize {
+    let original_file_count = files.len();
+    files.retain(|file| {
+        // Physical file IDs come from TSO before the file is created. An ID
+        // younger than the DFS GC grace period therefore proves the file is
+        // not yet eligible for logical deletion.
+        let created_at_ms = TimeStamp::new(file.id).physical();
+        now_physical_ms.saturating_sub(created_at_ms) >= RETAIN_FILE_MIN_AGE.as_millis() as u64
+    });
+    original_file_count - files.len()
 }
 
 fn append_restored_schema_file_to_retain(
@@ -1243,6 +1316,32 @@ impl schema::KvScanner for BackupSchemaReader {
 struct AlignedRegion {
     target_region: RawRegion,
     backup_shards_id: Vec<u64>,
+}
+
+struct OnlinePlacementTarget {
+    region_id: u64,
+    desired_peers: Vec<(u64, TransferRegionPeerRole)>,
+    desired_stores: HashSet<u64>,
+    desired_leader_store: u64,
+}
+
+impl OnlinePlacementTarget {
+    fn is_converged(
+        &self,
+        region: &metapb::Region,
+        leader: &metapb::Peer,
+        operator_active: bool,
+    ) -> bool {
+        !operator_active
+            && region
+                .get_peers()
+                .iter()
+                .filter(|peer| peer.get_role() == PeerRole::Voter)
+                .map(|peer| peer.get_store_id())
+                .collect::<HashSet<_>>()
+                == self.desired_stores
+            && leader.get_store_id() == self.desired_leader_store
+    }
 }
 
 pub struct BackupClusterOptions {
@@ -3211,62 +3310,445 @@ impl BackupCluster {
         Self::align_target_regions_impl(&self.sorted_shards, &self.shards, sorted_target_regions)
     }
 
+    fn count_online_snapshot_unaligned_voters(
+        &self,
+        aligned_regions: &[AlignedRegion],
+    ) -> Result<usize> {
+        if self.static_region_metas.is_empty() {
+            return Ok(0);
+        }
+        let mut unaligned = 0;
+        for aligned in aligned_regions {
+            let [source_shard_id] = aligned.backup_shards_id.as_slice() else {
+                return Err(box_err!(
+                    "target Region {} is not aligned to exactly one online source shard",
+                    aligned.target_region.id
+                ));
+            };
+            let Some((source_region, _)) = self.static_region_metas.get(source_shard_id) else {
+                return Err(box_err!(
+                    "source Region metadata is missing for shard {}",
+                    source_shard_id
+                ));
+            };
+            let source_stores = source_region
+                .get_peers()
+                .iter()
+                .filter(|peer| peer.get_role() == PeerRole::Voter)
+                .map(|peer| peer.get_store_id())
+                .collect::<HashSet<_>>();
+            let target_stores = aligned
+                .target_region
+                .peers
+                .iter()
+                .filter(|peer| peer.get_role() == PeerRole::Voter)
+                .map(|peer| peer.get_store_id())
+                .collect::<HashSet<_>>();
+            unaligned += target_stores.difference(&source_stores).count();
+        }
+        Ok(unaligned)
+    }
+
+    fn calculate_online_snapshot_missing_bytes(
+        &self,
+        aligned_regions: &[AlignedRegion],
+        target_shards: &[ShardMeta],
+    ) -> Result<HashMap<u64, u64>> {
+        if self.static_region_metas.is_empty() {
+            return Ok(HashMap::default());
+        }
+        if aligned_regions.len() != target_shards.len() {
+            return Err(box_err!(
+                "online snapshot admission has {} aligned Regions but {} target shards",
+                aligned_regions.len(),
+                target_shards.len()
+            ));
+        }
+
+        let mut missing_files = HashMap::<u64, HashMap<(FileType, u64), u64>>::default();
+        for (aligned, target_shard) in aligned_regions.iter().zip(target_shards) {
+            if aligned.target_region.id != target_shard.id {
+                return Err(box_err!(
+                    "online snapshot admission Region {} does not match target shard {}",
+                    aligned.target_region.id,
+                    target_shard.id
+                ));
+            }
+            let [source_shard_id] = aligned.backup_shards_id.as_slice() else {
+                return Err(box_err!(
+                    "target Region {} is not aligned to exactly one online source shard",
+                    aligned.target_region.id
+                ));
+            };
+            let Some((source_region, _)) = self.static_region_metas.get(source_shard_id) else {
+                return Err(box_err!(
+                    "source Region metadata is missing for shard {}",
+                    source_shard_id
+                ));
+            };
+            let source_stores = source_region
+                .get_peers()
+                .iter()
+                .filter(|peer| peer.get_role() == PeerRole::Voter)
+                .map(|peer| peer.get_store_id())
+                .collect::<HashSet<_>>();
+
+            for store_id in aligned
+                .target_region
+                .peers
+                .iter()
+                .filter(|peer| peer.get_role() == PeerRole::Voter)
+                .map(|peer| peer.get_store_id())
+                .filter(|store_id| !source_stores.contains(store_id))
+            {
+                let store_files = missing_files.entry(store_id).or_default();
+                for file in Self::get_shard_files(target_shard.id, target_shard) {
+                    store_files
+                        .entry((file.ftype, file.id))
+                        .or_insert(file.size);
+                }
+            }
+        }
+
+        missing_files
+            .into_iter()
+            .map(|(store_id, files)| {
+                let bytes = files.into_values().try_fold(0_u64, |sum, size| {
+                    sum.checked_add(size).ok_or_else(|| -> Error {
+                        box_err!(
+                            "online snapshot missing-byte estimate overflowed for Store {}",
+                            store_id
+                        )
+                    })
+                })?;
+                Ok((store_id, bytes))
+            })
+            .collect()
+    }
+
+    fn check_online_snapshot_restore_admission(
+        &self,
+        aligned_regions: &[AlignedRegion],
+        target_shards: &[ShardMeta],
+        max_missing_bytes: u64,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        let missing_bytes =
+            self.calculate_online_snapshot_missing_bytes(aligned_regions, target_shards)?;
+        if missing_bytes.is_empty() {
+            return Ok(());
+        }
+        let total_missing_bytes = missing_bytes.values().try_fold(0_u64, |sum, bytes| {
+            sum.checked_add(*bytes).ok_or_else(|| -> Error {
+                box_err!("online snapshot total missing-byte estimate overflowed")
+            })
+        })?;
+        if total_missing_bytes > max_missing_bytes {
+            return Err(box_err!(
+                "online snapshot placement needs an estimated {} bytes, limit is {} bytes",
+                total_missing_bytes,
+                max_missing_bytes
+            ));
+        }
+
+        let Some(pd_control) = self.pd_control.clone() else {
+            return Err(box_err!(
+                "online snapshot capacity admission requires PD HTTP control"
+            ));
+        };
+        let store_available_bytes = runtime
+            .block_on(pd_control.get_stores())?
+            .into_iter()
+            .map(|store| (store.store.id, store.status.available.0))
+            .collect::<HashMap<_, _>>();
+        for (&store_id, &bytes) in &missing_bytes {
+            let Some(&available_bytes) = store_available_bytes.get(&store_id) else {
+                return Err(box_err!(
+                    "online snapshot placement target Store {} is missing from PD",
+                    store_id
+                ));
+            };
+            if bytes > available_bytes {
+                return Err(box_err!(
+                    "online snapshot placement needs an estimated {} bytes on Store {}, but only {} bytes are available",
+                    bytes,
+                    store_id,
+                    available_bytes
+                ));
+            }
+        }
+        info!(
+            "online snapshot capacity admission passed";
+            "keyspace" => self.tag(),
+            "missing_bytes" => total_missing_bytes,
+            "max_missing_bytes" => max_missing_bytes,
+            "stores" => ?missing_bytes,
+        );
+        Ok(())
+    }
+
+    fn align_online_snapshot_placement(
+        &mut self,
+        target_regions: Vec<RawRegion>,
+        timeout: Duration,
+        max_unaligned_voter_peers: usize,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        if self.static_region_metas.is_empty() {
+            return Ok(());
+        }
+        let Some(pd_control) = self.pd_control.clone() else {
+            return Err(box_err!(
+                "online snapshot placement requires PD HTTP control"
+            ));
+        };
+
+        let mut targets = HashMap::default();
+        for aligned in self.align_target_regions(target_regions) {
+            let [source_shard_id] = aligned.backup_shards_id.as_slice() else {
+                return Err(box_err!(
+                    "target Region {} is not aligned to exactly one online source shard: {:?}",
+                    aligned.target_region.id,
+                    aligned.backup_shards_id
+                ));
+            };
+            let Some((source_region, source_leader)) =
+                self.static_region_metas.get(source_shard_id)
+            else {
+                return Err(box_err!(
+                    "source Region metadata is missing for shard {}",
+                    source_shard_id
+                ));
+            };
+            let desired_leader_store = source_leader.get_store_id();
+            let mut desired_stores = HashSet::default();
+            let mut desired_peers = Vec::new();
+            for peer in source_region.get_peers() {
+                match peer.get_role() {
+                    PeerRole::Learner => continue,
+                    PeerRole::Voter => {}
+                    role => {
+                        return Err(box_err!(
+                            "source Region {} has an unstable voter role {:?}",
+                            source_region.get_id(),
+                            role
+                        ));
+                    }
+                }
+                let store_id = peer.get_store_id();
+                if !desired_stores.insert(store_id) {
+                    return Err(box_err!(
+                        "source Region {} contains duplicate voter Store {}",
+                        source_region.get_id(),
+                        store_id
+                    ));
+                }
+                let role = if store_id == desired_leader_store {
+                    TransferRegionPeerRole::Leader
+                } else {
+                    TransferRegionPeerRole::Follower
+                };
+                desired_peers.push((store_id, role));
+            }
+            if desired_peers.is_empty() || !desired_stores.contains(&desired_leader_store) {
+                return Err(box_err!(
+                    "source Region {} has no valid voter placement",
+                    source_region.get_id()
+                ));
+            }
+            targets.insert(
+                aligned.target_region.id,
+                OnlinePlacementTarget {
+                    region_id: aligned.target_region.id,
+                    desired_peers,
+                    desired_stores,
+                    desired_leader_store,
+                },
+            );
+        }
+
+        let pd_client = self.pd_client.clone();
+        let unaligned = runtime.block_on(async move {
+            let begin = Instant::now_coarse();
+            let mut pending = targets;
+            let mut last_submit = HashMap::<u64, std::time::Instant>::default();
+            while !pending.is_empty() && begin.saturating_elapsed() < timeout {
+                let active_operators = pd_control
+                    .get_operators()
+                    .await?
+                    .into_iter()
+                    .map(|operator| operator.region_id)
+                    .collect::<HashSet<_>>();
+                let mut aligned_region_ids = Vec::new();
+                for target in pending.values() {
+                    let current = pd_client.get_region_leader_by_id(target.region_id).await?;
+                    if let Some((region, leader)) = current {
+                        if target.is_converged(
+                            &region,
+                            &leader,
+                            active_operators.contains(&target.region_id),
+                        ) {
+                            aligned_region_ids.push(target.region_id);
+                            continue;
+                        }
+                    }
+                    let should_submit = !active_operators.contains(&target.region_id)
+                        && last_submit
+                            .get(&target.region_id)
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
+                    if should_submit {
+                        if let Err(err) = pd_control
+                            .transfer_region(target.region_id, &target.desired_peers)
+                            .await
+                        {
+                            warn!(
+                                "failed to submit online snapshot placement operator";
+                                "region_id" => target.region_id,
+                                "err" => ?err,
+                            );
+                        }
+                        last_submit.insert(target.region_id, std::time::Instant::now());
+                    }
+                }
+                for region_id in aligned_region_ids {
+                    pending.remove(&region_id);
+                }
+                if !pending.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+
+            if !pending.is_empty() {
+                let active_operators = pd_control
+                    .get_operators()
+                    .await?
+                    .into_iter()
+                    .map(|operator| operator.region_id)
+                    .collect::<HashSet<_>>();
+                if let Some(region_id) = pending
+                    .keys()
+                    .find(|region_id| active_operators.contains(region_id))
+                {
+                    return Err(box_err!(
+                        "online snapshot placement operator for Region {} did not finish before the deadline",
+                        region_id
+                    ));
+                }
+            }
+
+            let mut unaligned_voter_peers = 0;
+            for target in pending.values() {
+                let actual_stores = pd_client
+                    .get_region_leader_by_id(target.region_id)
+                    .await?
+                    .map(|(region, _)| {
+                        region
+                            .get_peers()
+                            .iter()
+                            .filter(|peer| peer.get_role() == PeerRole::Voter)
+                            .map(|peer| peer.get_store_id())
+                            .collect::<HashSet<_>>()
+                    })
+                    .unwrap_or_default();
+                let unaligned = actual_stores.difference(&target.desired_stores).count();
+                unaligned_voter_peers += unaligned;
+                warn!(
+                    "online snapshot target placement did not converge";
+                    "region_id" => target.region_id,
+                    "desired_stores" => ?target.desired_stores,
+                    "actual_stores" => ?actual_stores,
+                    "unaligned_voter_peers" => unaligned,
+                );
+            }
+            Ok::<_, Error>(unaligned_voter_peers)
+        })?;
+
+        if unaligned > max_unaligned_voter_peers {
+            return Err(box_err!(
+                "online snapshot placement has {} unaligned voter peers, limit is {}",
+                unaligned,
+                max_unaligned_voter_peers
+            ));
+        }
+        self.tolerated_err += unaligned;
+        info!(
+            "online snapshot placement phase finished";
+            "keyspace" => self.tag(),
+            "unaligned_voter_peers" => unaligned,
+            "limit" => max_unaligned_voter_peers,
+        );
+        Ok(())
+    }
+
     pub fn pause_merge_and_scheduler_during_restore(
         &self,
         key_ranges: &[(&[u8], &[u8])],
         mut stop_rx: tokio::sync::watch::Receiver<bool>,
         runtime: &Runtime,
-    ) {
-        if let Some(pd) = self.pd_control.clone() {
-            let rule = pd_client::pd_control::LabelRule {
-                id: uuid::Uuid::new_v4().to_string(),
-                labels: vec![pd_client::pd_control::RegionLabel {
-                    key: "schedule".into(),
-                    value: "deny".into(),
-                    ttl: "1m".into(),
-                }],
-                rule_type: "key-range".into(),
-                data: key_ranges
-                    .iter()
-                    .map(|(s, e)| {
-                        let encoded_start_key = Key::from_raw(s).into_encoded();
-                        let encoded_end_key = Key::from_raw(e).into_encoded();
-                        pd_client::pd_control::KeyRangeRule {
-                            start_key: log_wrappers::hex_encode_upper(encoded_start_key),
-                            end_key: log_wrappers::hex_encode_upper(encoded_end_key),
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            };
-            let rule_arc = Arc::new(rule);
-
-            runtime.spawn({
-                let pd = pd.clone();
-                let rule = rule_arc.clone();
-                async move {
-                    info!("start to pause pd merge and scheduler");
-                    if let Err(e) = pd.set_region_label_rule(&rule).await {
-                        error!("initial setting region label rule failed: {e:?}");
+    ) -> Result<()> {
+        let required = !self.static_region_metas.is_empty();
+        let Some(pd) = self.pd_control.clone() else {
+            if required {
+                return Err(box_err!(
+                    "online snapshot target scheduling guard requires PD HTTP control"
+                ));
+            }
+            return Ok(());
+        };
+        let rule = pd_client::pd_control::LabelRule {
+            id: uuid::Uuid::new_v4().to_string(),
+            labels: vec![pd_client::pd_control::RegionLabel {
+                key: "schedule".into(),
+                value: "deny".into(),
+                ttl: "1m".into(),
+            }],
+            rule_type: "key-range".into(),
+            data: key_ranges
+                .iter()
+                .map(|(s, e)| {
+                    let encoded_start_key = Key::from_raw(s).into_encoded();
+                    let encoded_end_key = Key::from_raw(e).into_encoded();
+                    pd_client::pd_control::KeyRangeRule {
+                        start_key: log_wrappers::hex_encode_upper(encoded_start_key),
+                        end_key: log_wrappers::hex_encode_upper(encoded_end_key),
                     }
-                    loop {
-                        tokio::select! {
-                            changed = stop_rx.changed() => {
-                                if changed.is_ok() && *stop_rx.borrow() {
-                                    info!("stop pause pd merge and scheduler");
-                                    break;
-                                }
+                })
+                .collect::<Vec<_>>(),
+        };
+        let rule_arc = Arc::new(rule);
+        if required {
+            runtime.block_on(pd.set_region_label_rule(&rule_arc))?;
+        }
+
+        runtime.spawn({
+            let pd = pd.clone();
+            let rule = rule_arc.clone();
+            async move {
+                info!("start to pause pd merge and scheduler");
+                if !required {
+                    if let Err(e) = pd.set_region_label_rule(&rule).await {
+                        warn!("install optional restore scheduling guard failed: {e:?}");
+                    }
+                }
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                info!("stop pause pd merge and scheduler");
+                                break;
                             }
-                            _ = tokio::time::sleep(Duration::from_secs(20)) => {
-                                info!("pause pd merge and scheduler in the tick");
-                                if let Err(e) = pd.set_region_label_rule(&rule).await {
-                                    warn!("renew region rule failed: {e:?}");
-                                }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(20)) => {
+                            info!("pause pd merge and scheduler in the tick");
+                            if let Err(e) = pd.set_region_label_rule(&rule).await {
+                                warn!("renew region rule failed: {e:?}");
                             }
                         }
                     }
                 }
-            });
-        }
+            }
+        });
+        Ok(())
     }
 
     fn pre_split_and_scatter_regions(
@@ -3940,7 +4422,7 @@ impl BackupCluster {
 
     fn gather_all_tables(
         &self,
-        aligned_regions: Vec<AlignedRegion>,
+        aligned_regions: &[AlignedRegion],
     ) -> Result<(Vec<ShardMeta>, usize /* number of sstables */)> {
         let restored_schema = self
             .restored_schema
@@ -5361,6 +5843,83 @@ mod tests {
     }
 
     #[test]
+    fn test_online_placement_waits_for_active_operator_after_topology_matches() {
+        let peer = |peer_id, store_id| {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(peer_id);
+            peer.set_store_id(store_id);
+            peer
+        };
+        let leader = peer(1, 1);
+        let mut region = metapb::Region::default();
+        region.set_peers(vec![leader.clone(), peer(2, 2), peer(3, 3)].into());
+        let target = OnlinePlacementTarget {
+            region_id: 1,
+            desired_peers: vec![],
+            desired_stores: HashSet::from_iter([1, 2, 3]),
+            desired_leader_store: 1,
+        };
+
+        assert!(target.is_converged(&region, &leader, false));
+        assert!(!target.is_converged(&region, &leader, true));
+    }
+
+    #[test]
+    fn test_online_snapshot_missing_bytes_only_counts_unaligned_voters() {
+        const KEYSPACE_ID: u32 = 42;
+
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        let dir = TempDirBuilder::new()
+            .prefix("online-snapshot-admission")
+            .tempdir()
+            .unwrap();
+        let mut cluster = BackupCluster::of_packed(
+            &new_test_packed_backup(KEYSPACE_ID),
+            dir.path().to_path_buf(),
+            Arc::new(MockPdClient) as Arc<dyn PdClient>,
+            None,
+            dfs,
+            RestoreConfig::default(),
+            KEYSPACE_ID,
+            123,
+            None,
+        )
+        .unwrap();
+
+        let peer = |peer_id, store_id| {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(peer_id);
+            peer.set_store_id(store_id);
+            peer
+        };
+        let mut source_region = metapb::Region::default();
+        source_region.set_id(1);
+        source_region.set_peers(vec![peer(1, 1), peer(2, 2), peer(3, 3)].into());
+        cluster
+            .static_region_metas
+            .insert(1, (source_region, peer(1, 1)));
+
+        let aligned = AlignedRegion {
+            target_region: RawRegion {
+                id: 10,
+                peers: vec![peer(10, 1), peer(11, 2), peer(12, 4)],
+                ..Default::default()
+            },
+            backup_shards_id: vec![1],
+        };
+        let mut l0 = pb::L0Create::default();
+        l0.set_size(1234);
+        let mut target_shard = ShardMeta::default();
+        target_shard.id = 10;
+        target_shard.add_file(100, kvengine::FileMeta::from_l0_table(&l0));
+
+        let missing = cluster
+            .calculate_online_snapshot_missing_bytes(&[aligned], &[target_shard])
+            .unwrap();
+        assert_eq!(missing, HashMap::from_iter([(4, 1234)]));
+    }
+
+    #[test]
     fn test_resolve_master_key_prefers_injected_key() {
         let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
         let injected = MasterKey::new(&[7; 32]);
@@ -5468,6 +6027,37 @@ mod tests {
         assert_eq!(retained_files.len(), 1);
         assert_eq!(retained_files[0].id, 10);
         assert_eq!(retained_files[0].ftype, FileType::Schema);
+    }
+
+    #[test]
+    fn test_skip_recent_files_from_retain() {
+        const NOW_PHYSICAL_MS: u64 = 1_000_000;
+        let file = |created_at_ms| TableFile {
+            id: TimeStamp::compose(created_at_ms, 1).into_inner(),
+            ftype: FileType::Sst,
+            shard_id: 1,
+            size: 1,
+        };
+        let min_age_ms = RETAIN_FILE_MIN_AGE.as_millis() as u64;
+        let mut files = vec![
+            file(NOW_PHYSICAL_MS - min_age_ms - 1),
+            file(NOW_PHYSICAL_MS - min_age_ms),
+            file(NOW_PHYSICAL_MS - 1),
+            file(NOW_PHYSICAL_MS + 1),
+        ];
+
+        let skipped = skip_recent_files_from_retain(&mut files, NOW_PHYSICAL_MS);
+
+        assert_eq!(skipped, 2);
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            TimeStamp::new(files[0].id).physical(),
+            NOW_PHYSICAL_MS - min_age_ms - 1
+        );
+        assert_eq!(
+            TimeStamp::new(files[1].id).physical(),
+            NOW_PHYSICAL_MS - min_age_ms
+        );
     }
 
     #[test]
