@@ -20,7 +20,6 @@ pub struct WriteAdmissionHardCapSettings {
     pub mode: String,
     pub max_bytes_per_sec: ReadableSize,
     pub max_keys_per_sec: u64,
-    pub refill_interval: ReadableDuration,
     pub byte_burst_seconds: f64,
     pub key_burst_seconds: f64,
     pub max_admission_wait: ReadableDuration,
@@ -32,8 +31,7 @@ impl Default for WriteAdmissionHardCapSettings {
             enabled: false,
             mode: "observe".to_owned(),
             max_bytes_per_sec: ReadableSize::mb(50),
-            max_keys_per_sec: 0,
-            refill_interval: ReadableDuration::millis(100),
+            max_keys_per_sec: 100_000,
             byte_burst_seconds: 1.0,
             key_burst_seconds: 1.0,
             max_admission_wait: ReadableDuration::millis(10),
@@ -360,12 +358,6 @@ impl Config {
                         .into(),
                 );
             }
-            if self.write_admission.hard_cap.refill_interval.0 < Duration::from_millis(1) {
-                return Err(
-                    "write-admission.hard-cap.refill-interval cannot be less than 1 milliseconds"
-                        .into(),
-                );
-            }
             if self.write_admission.hard_cap.max_admission_wait.0 < Duration::from_millis(1) {
                 return Err(
                     "write-admission.hard-cap.max-admission-wait cannot be less than 1 milliseconds"
@@ -663,6 +655,15 @@ mod tests {
                 "{key} should not be serialized"
             );
         }
+    }
+
+    #[test]
+    fn test_write_hard_cap_defaults_can_be_enabled_directly() {
+        let mut config = Config::default();
+        config.write_admission.hard_cap.enabled = true;
+
+        config.validate().unwrap();
+        assert_eq!(config.write_admission.hard_cap.max_keys_per_sec, 100_000);
     }
 
     #[test]

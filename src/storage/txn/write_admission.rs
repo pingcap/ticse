@@ -130,6 +130,8 @@ pub struct QueuedWriteAdmission {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteHardCapReason {
+    Ready,
+    Fifo,
     Bytes,
     Keys,
     Both,
@@ -137,11 +139,14 @@ pub enum WriteHardCapReason {
     LargeKeys,
     LargeBoth,
     QueueFull,
+    Timeout,
 }
 
 impl WriteHardCapReason {
     pub fn as_str(self) -> &'static str {
         match self {
+            WriteHardCapReason::Ready => "write_hard_cap_ready",
+            WriteHardCapReason::Fifo => "write_hard_cap_fifo",
             WriteHardCapReason::Bytes => "write_hard_cap_bytes",
             WriteHardCapReason::Keys => "write_hard_cap_keys",
             WriteHardCapReason::Both => "write_hard_cap_both",
@@ -149,6 +154,7 @@ impl WriteHardCapReason {
             WriteHardCapReason::LargeKeys => "write_hard_cap_large_request_keys",
             WriteHardCapReason::LargeBoth => "write_hard_cap_large_request_both",
             WriteHardCapReason::QueueFull => "write_hard_cap_queue_full",
+            WriteHardCapReason::Timeout => "write_hard_cap_timeout",
         }
     }
 }
@@ -467,7 +473,7 @@ impl WriteAdmissionController {
                 ));
                 record_admission(
                     "queue",
-                    blocking_reason(&config, keyspace, &request.cost).as_str(),
+                    queue_reason(&config, keyspace, &request.cost).as_str(),
                 );
                 queued_cost = Some(request.cost);
             }
@@ -477,7 +483,7 @@ impl WriteAdmissionController {
             state.total_inflight_requests += 1;
             state.total_inflight_bytes = state.total_inflight_bytes.saturating_add(cost.bytes);
             state.total_inflight_keys = state.total_inflight_keys.saturating_add(cost.keys);
-            record_admission("admit", large_reason(&config, &cost).as_str());
+            record_admission("admit", admission_reason(&config, &cost).as_str());
         }
         if let Some(cost) = queued_cost {
             state.total_queued_requests += 1;
@@ -548,7 +554,7 @@ impl WriteAdmissionController {
         // low-VT timeout backlog cannot consume the fair-dispatch batch.
         let mut dispatched =
             Self::dispatch_ready_locked(state, now, &config, generation, &mut outcome, 1);
-        let expired = Self::cleanup_expired_locked(state, now, &config, &mut outcome);
+        let expired = Self::cleanup_expired_locked(state, now, &mut outcome);
         if dispatched > 0 || expired > 0 {
             dispatched += Self::dispatch_ready_locked(
                 state,
@@ -670,7 +676,6 @@ impl WriteAdmissionController {
     fn cleanup_expired_locked(
         state: &mut WriteAdmissionState,
         now: Instant,
-        config: &WriteAdmissionConfig,
         outcome: &mut WriteAdmissionOutcome,
     ) -> usize {
         let mut cleaned = 0;
@@ -698,7 +703,7 @@ impl WriteAdmissionController {
                 break;
             };
 
-            let (req, reason) = {
+            let req = {
                 let keyspace = state.keyspaces.get_mut(&keyspace_id).unwrap();
                 keyspace.refill(now);
                 keyspace.last_active = now;
@@ -706,8 +711,7 @@ impl WriteAdmissionController {
                 keyspace.pending_count = keyspace.pending_count.saturating_sub(1);
                 keyspace.pending_bytes = keyspace.pending_bytes.saturating_sub(req.cost.bytes);
                 keyspace.pending_keys = keyspace.pending_keys.saturating_sub(req.cost.keys);
-                let reason = blocking_reason(config, keyspace, &req.cost);
-                (req, reason)
+                req
             };
 
             record_wait(req.enqueue_time, "reject");
@@ -715,9 +719,10 @@ impl WriteAdmissionController {
             state.total_queued_bytes = state.total_queued_bytes.saturating_sub(req.cost.bytes);
             state.total_queued_keys = state.total_queued_keys.saturating_sub(req.cost.keys);
             record_admission("reject", "timeout");
-            outcome
-                .actions
-                .push(WriteAdmissionAction::Reject { id: req.id, reason });
+            outcome.actions.push(WriteAdmissionAction::Reject {
+                id: req.id,
+                reason: WriteHardCapReason::Timeout,
+            });
             cleaned += 1;
         }
         cleaned
@@ -853,38 +858,57 @@ fn blocking_reason(
 ) -> WriteHardCapReason {
     let byte_blocked = !keyspace.byte_bucket.is_ready(cost.bytes);
     let key_blocked = !keyspace.key_bucket.is_ready(cost.keys);
+    let (large_bytes, large_keys) = large_dimensions(config, cost);
     if byte_blocked && key_blocked {
-        if cost.bytes > config.max_bytes_per_sec && cost.keys > config.max_keys_per_sec {
+        if large_bytes && large_keys {
             WriteHardCapReason::LargeBoth
         } else {
             WriteHardCapReason::Both
         }
     } else if byte_blocked {
-        if cost.bytes > config.max_bytes_per_sec {
+        if large_bytes {
             WriteHardCapReason::LargeBytes
         } else {
             WriteHardCapReason::Bytes
         }
     } else if key_blocked {
-        if cost.keys > config.max_keys_per_sec {
+        if large_keys {
             WriteHardCapReason::LargeKeys
         } else {
             WriteHardCapReason::Keys
         }
     } else {
-        large_reason(config, cost)
+        admission_reason(config, cost)
     }
 }
 
-fn large_reason(config: &WriteAdmissionConfig, cost: &WriteCost) -> WriteHardCapReason {
-    let large_bytes = cost.bytes > config.max_bytes_per_sec;
-    let large_keys = cost.keys > config.max_keys_per_sec;
+fn queue_reason(
+    config: &WriteAdmissionConfig,
+    keyspace: &KeyspaceAdmissionState,
+    cost: &WriteCost,
+) -> WriteHardCapReason {
+    if buckets_ready(keyspace, cost) {
+        WriteHardCapReason::Fifo
+    } else {
+        blocking_reason(config, keyspace, cost)
+    }
+}
+
+fn admission_reason(config: &WriteAdmissionConfig, cost: &WriteCost) -> WriteHardCapReason {
+    let (large_bytes, large_keys) = large_dimensions(config, cost);
     match (large_bytes, large_keys) {
         (true, true) => WriteHardCapReason::LargeBoth,
         (true, false) => WriteHardCapReason::LargeBytes,
         (false, true) => WriteHardCapReason::LargeKeys,
-        (false, false) => WriteHardCapReason::Bytes,
+        (false, false) => WriteHardCapReason::Ready,
     }
+}
+
+fn large_dimensions(config: &WriteAdmissionConfig, cost: &WriteCost) -> (bool, bool) {
+    (
+        cost.bytes > config.max_bytes_per_sec || cost.bytes as i128 > config.byte_capacity,
+        cost.keys > config.max_keys_per_sec || cost.keys as i128 > config.key_capacity,
+    )
 }
 
 fn record_large_admit(
@@ -893,8 +917,9 @@ fn record_large_admit(
     cost: &WriteCost,
     keyspace: &KeyspaceAdmissionState,
 ) {
-    let large_bytes = cost.bytes > config.max_bytes_per_sec;
-    let large_keys = cost.keys > config.max_keys_per_sec;
+    let (large_bytes, large_keys) = large_dimensions(config, cost);
+    let overdraw_bytes = cost.bytes as i128 > config.byte_capacity;
+    let overdraw_keys = cost.keys as i128 > config.key_capacity;
     if !large_bytes && !large_keys {
         return;
     }
@@ -902,17 +927,21 @@ fn record_large_admit(
         WRITE_HARD_CAP_LARGE_REQUEST_COUNTER
             .with_label_values(&["bytes"])
             .inc();
-        WRITE_HARD_CAP_OVERDRAW_BYTES
-            .with_label_values(&["bytes"])
-            .observe(keyspace.byte_bucket.debt() as f64);
+        if overdraw_bytes {
+            WRITE_HARD_CAP_OVERDRAW_BYTES
+                .with_label_values(&["bytes"])
+                .observe(keyspace.byte_bucket.debt() as f64);
+        }
     }
     if large_keys {
         WRITE_HARD_CAP_LARGE_REQUEST_COUNTER
             .with_label_values(&["keys"])
             .inc();
-        WRITE_HARD_CAP_OVERDRAW_BYTES
-            .with_label_values(&["keys"])
-            .observe(keyspace.key_bucket.debt() as f64);
+        if overdraw_keys {
+            WRITE_HARD_CAP_OVERDRAW_BYTES
+                .with_label_values(&["keys"])
+                .observe(keyspace.key_bucket.debt() as f64);
+        }
     }
     info!(
         "write hard cap admitted large request";
@@ -921,6 +950,10 @@ fn record_large_admit(
         "estimated_write_keys" => cost.keys,
         "max_bytes_per_sec" => config.max_bytes_per_sec,
         "max_keys_per_sec" => config.max_keys_per_sec,
+        "byte_capacity" => config.byte_capacity,
+        "key_capacity" => config.key_capacity,
+        "overdraw_bytes" => overdraw_bytes,
+        "overdraw_keys" => overdraw_keys,
         "debt_bytes_after_admit" => keyspace.byte_bucket.debt(),
         "debt_keys_after_admit" => keyspace.key_bucket.debt(),
         "virtual_time_after_admit" => keyspace.virtual_time,
@@ -928,7 +961,7 @@ fn record_large_admit(
 }
 
 fn record_observe(config: &WriteAdmissionConfig, request: &QueuedWriteAdmission) {
-    let reason = large_reason(config, &request.cost);
+    let reason = admission_reason(config, &request.cost);
     record_admission("observe", reason.as_str());
 }
 
@@ -1008,7 +1041,6 @@ mod tests {
         config.write_admission.hard_cap.mode = "enforce".to_owned();
         config.write_admission.hard_cap.max_bytes_per_sec = ReadableSize(100);
         config.write_admission.hard_cap.max_keys_per_sec = 100;
-        config.write_admission.hard_cap.refill_interval = ReadableDuration::millis(100);
         config.write_admission.hard_cap.byte_burst_seconds = 1.0;
         config.write_admission.hard_cap.key_burst_seconds = 1.0;
         config.write_admission.hard_cap.max_admission_wait = ReadableDuration::millis(100);
@@ -1074,6 +1106,41 @@ mod tests {
             SubmitResult::Admit(None) => {}
             other => panic!("unexpected submit result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_ready_and_fifo_reasons_are_not_reported_as_byte_cap() {
+        let config = WriteAdmissionConfig::from_resource_control(&enforce_config());
+        let now = Instant::now_coarse();
+        let mut keyspace = KeyspaceAdmissionState::new(&config, now, 0);
+        let cost = WriteCost { bytes: 1, keys: 1 };
+
+        assert_eq!(admission_reason(&config, &cost), WriteHardCapReason::Ready);
+        assert_eq!(
+            queue_reason(&config, &keyspace, &cost),
+            WriteHardCapReason::Fifo
+        );
+        keyspace.byte_bucket.tokens = 0;
+        assert_eq!(
+            queue_reason(&config, &keyspace, &cost),
+            WriteHardCapReason::Bytes
+        );
+    }
+
+    #[test]
+    fn test_large_reason_includes_capacity_overdraw_below_per_second_quota() {
+        let mut resource_config = enforce_config();
+        resource_config.write_admission.hard_cap.byte_burst_seconds = 0.5;
+        let config = WriteAdmissionConfig::from_resource_control(&resource_config);
+        let cost = WriteCost { bytes: 75, keys: 1 };
+
+        assert!(cost.bytes < config.max_bytes_per_sec);
+        assert!(cost.bytes as i128 > config.byte_capacity);
+        assert_eq!(large_dimensions(&config, &cost), (true, false));
+        assert_eq!(
+            admission_reason(&config, &cost),
+            WriteHardCapReason::LargeBytes
+        );
     }
 
     #[test]
