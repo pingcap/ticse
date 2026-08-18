@@ -1508,7 +1508,8 @@ fn test_store_usage_stats_excludes_columnar_from_row_size() {
     assert_eq!(inactive.leader_columnar_size, 0);
     assert_eq!(inactive.leader_fts_size, 0);
     assert_eq!(inactive.leader_vector_size, 0);
-    // total_data_size still includes inactive-shard format sizes; do not sum leader_*.
+    // total_data_size still includes inactive-shard format sizes; do not sum
+    // leader_*.
     assert_eq!(
         inactive.row_size
             + engine_stats
