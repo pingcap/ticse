@@ -243,6 +243,10 @@ It does config validation and initializes resource controllers.
 
 Key steps.
 - Validate config and persist it (`init_config`).
+- Probe the effective advertised store and status endpoints before opening
+  engines. Hostname resolution waits up to the shared network-inspection
+  threshold per endpoint. A timeout is advisory and does not cancel the
+  underlying system resolver thread.
 - Initialize flow control and store limiter.
 - Build IO rate limiter and set the IO budget.
 - Create master key for encryption from security config.

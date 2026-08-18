@@ -862,16 +862,17 @@ Full""",
     layout.row(
         [
             graph_panel(
-                title="Damaged files",
-                description="RocksDB damaged SST files",
+                title="Advertised Address Probe Failures",
+                description=(
+                    "The count of advertised address probe failures per TiKV instance, "
+                    "grouped by loopback, unresolved, and timeout reasons"
+                ),
                 targets=[
                     target(
-                        expr=expr_simple("tikv_rocksdb_damaged_files"),
-                        legend_format=r"{{instance}}-existed",
-                    ),
-                    target(
-                        expr=expr_simple("tikv_rocksdb_damaged_files_deleted"),
-                        legend_format=r"{{instance}}-deleted",
+                        expr=expr_simple(
+                            "tikv_server_advertise_addr_probe_failure_total"
+                        ),
+                        legend_format=r"{{instance}}-{{endpoint}}-{{reason}}",
                     ),
                 ],
             ),
