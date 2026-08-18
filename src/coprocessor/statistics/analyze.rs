@@ -108,6 +108,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             start_ts,
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
+            false,
         )
         .with_read_reschedule_options(read_reschedule_options);
         Ok(Self {
