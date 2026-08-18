@@ -1500,6 +1500,26 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
     }
 
+    #[cfg(any(test, debug_assertions))]
+    fn lock_state_updates_are_latched(lock: &Lock, updates: &[LockStateUpdate]) -> bool {
+        lock.acquired()
+            && updates.iter().all(|update| {
+                lock.required_hashes
+                    .binary_search(&Lock::hash(update.key()))
+                    .is_ok()
+            })
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn debug_assert_lock_state_updates_latched(&self, cid: u64, updates: &[LockStateUpdate]) {
+        let slot = self.inner.get_task_slot(cid);
+        let task = slot.get(&cid).expect("write task must remain registered");
+        debug_assert!(
+            Self::lock_state_updates_are_latched(&task.lock, updates),
+            "lock state updates must be covered by acquired same-key latches"
+        );
+    }
+
     fn on_release_locks(&self, released_locks: ReleasedLocks) -> SVec<Box<LockWaitEntry>> {
         // This function is always called when holding the latch of the involved keys.
         // So if we found the lock waiting queues are empty, there's no chance
@@ -1834,7 +1854,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_info,
             released_locks,
             new_acquired_locks,
-            lock_updates,
+            mut lock_updates,
             lock_guards,
             response_policy,
             known_txn_status,
@@ -1900,6 +1920,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // re-reads the old lock. `lock_updates` are stronger because they can install
         // holder metadata or complete a pending upgrader; keep them owned until the
         // engine supplies a `Finished` outcome.
+        //
+        // All lock-info handling, including enqueuing the current command's waiter
+        // and resumed-waiter reinsertion, is complete before this point. The task
+        // remains registered and still owns all command latches, so its updates can
+        // be safely reduced to keys with an interested waiter.
+        #[cfg(any(test, debug_assertions))]
+        scheduler.debug_assert_lock_state_updates_latched(cid, &lock_updates);
+        scheduler
+            .inner
+            .lock_wait_queues
+            .retain_final_updates_for_waiting_keys(&mut lock_updates);
+        fail_point!("after_lock_state_update_filter");
+
         let woken_up_resumable_entries = if !released_locks.is_empty() {
             scheduler.on_release_locks(released_locks)
         } else {
@@ -2846,6 +2879,105 @@ mod tests {
 
         // Complete the empty first write batch as the normal scheduler flow does
         // before canceling the queued lock wait.
+        scheduler.on_write_finished(
+            cid,
+            Some(ProcessResult::Res),
+            Ok(()),
+            vec![],
+            false,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            tag,
+        );
+        drop(
+            scheduler
+                .inner
+                .lock_wait_queues
+                .remove_by_token(&wait_key, token),
+        );
+        scheduler.inner.lock_mgr.simulate_timeout_all();
+    }
+
+    #[test]
+    fn test_lock_state_updates_require_acquired_same_key_latches() {
+        let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
+        let latched_key = Key::from_raw(b"latched-lock-state-update");
+        let missing_key = Key::from_raw(b"missing-lock-state-update");
+        let cid = scheduler.inner.gen_id();
+        let cmd = commands::Pause::new(vec![latched_key], 0, Context::default()).cmd;
+        let mut lock = cmd.gen_lock();
+        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
+
+        let updates = vec![lazy_deleted_update(missing_key)];
+        assert!(lock.acquired());
+        assert!(
+            !Scheduler::<BTreeEngine, MockLockManager>::lock_state_updates_are_latched(
+                &lock, &updates,
+            )
+        );
+        assert!(scheduler.inner.latches.release(&lock, cid, None).is_empty());
+    }
+
+    #[test]
+    fn test_current_command_waiter_is_visible_before_lock_update_filtering() {
+        let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
+        let key = Key::from_raw(b"current-command-waiter");
+        let wait_key = key.clone();
+        let start_ts = TimeStamp::new(10);
+
+        let cid = scheduler.inner.gen_id();
+        let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
+        let tag = cmd.tag();
+        let mut tctx = scheduler.inner.new_task_context(
+            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::PessimisticLock(
+                Box::new(|_| ()),
+            )),
+            None,
+        );
+        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(cid)
+                .insert(cid, tctx)
+                .is_none()
+        );
+
+        let mut holder = kvrpcpb::LockInfo::default();
+        holder.set_key(key.to_raw().unwrap());
+        holder.set_lock_version(start_ts.into_inner());
+        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+
+        let mut wrapper = kvrpcpb::LockInfo::default();
+        wrapper.set_key(key.to_raw().unwrap());
+        wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
+        wrapper.set_shared_lock_infos(vec![holder].into());
+
+        let parameters = PessimisticLockParameters {
+            primary: b"current-command-waiter-primary".to_vec(),
+            start_ts,
+            for_update_ts: 11.into(),
+            wait_timeout: Some(WaitTimeout::Default),
+            ..Default::default()
+        };
+        let lock_info = WriteResultLockInfo::new(wrapper, parameters, key.clone(), false, false);
+
+        scheduler.on_wait_for_lock(&Context::default(), cid, lock_info, TrackerToken::default());
+
+        let tokens = scheduler.inner.lock_mgr.get_all_tokens();
+        assert_eq!(tokens.len(), 1);
+        let token = *tokens.iter().next().unwrap();
+
+        let mut updates = vec![lazy_deleted_update(key)];
+        scheduler
+            .inner
+            .lock_wait_queues
+            .retain_final_updates_for_waiting_keys(&mut updates);
+        assert_eq!(updates.len(), 1);
+
         scheduler.on_write_finished(
             cid,
             Some(ProcessResult::Res),

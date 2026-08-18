@@ -28,8 +28,9 @@ use crate::storage::{
     ProcessResult, TxnStatus, kv,
     lock_manager::LockManager,
     mvcc::{
-        self, CloudReader, Error as MvccError, ErrorInner, MvccTxn, Result as MvccResult,
-        TxnCommitRecord, metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC,
+        self, CloudReader, Error as MvccError, ErrorInner, LockStateUpdate, MvccTxn,
+        Result as MvccResult, TxnCommitRecord,
+        metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC,
     },
     txn::{
         Command, Error, Lock, Result,
@@ -121,6 +122,15 @@ pub struct TxnFileCommand {
 }
 
 impl TxnFileCommand {
+    fn ensure_no_lock_state_updates(lock_updates: &[LockStateUpdate]) -> Result<()> {
+        if !lock_updates.is_empty() {
+            return Err(box_err!(
+                "txn-file command emitted lock state updates without per-key latches"
+            ));
+        }
+        Ok(())
+    }
+
     ///   Return a  `TypedCommand`  that encapsulates the result of executing
     /// this command.
     fn new(
@@ -1295,6 +1305,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             write_data.backup_ts_checked = txn.take_checked_backup_ts();
         }
         let lock_updates = txn.take_lock_updates();
+        let update_check = Self::ensure_no_lock_state_updates(&lock_updates);
+        debug_assert!(
+            update_check.is_ok(),
+            "txn-file lock update invariant violated"
+        );
+        update_check?;
         let result = WriteResult {
             ctx,
             to_be_write: write_data,
@@ -1303,7 +1319,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
             new_acquired_locks: vec![],
-            lock_updates,
+            lock_updates: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             // TODO: fix this
@@ -2035,6 +2051,26 @@ mod tests {
             start_ts: start_ts.into(),
             is_txn_file: true,
         })
+    }
+
+    #[test]
+    fn test_txn_file_rejects_lock_state_updates_without_per_key_latches() {
+        let mut txn = MvccTxn::new(
+            TimeStamp::new(42),
+            ConcurrencyManager::new(TimeStamp::zero()),
+        );
+        txn.delete_shared_lock_wrapper(Key::from_raw(b"txn-file-lock-state-update"), 42.into());
+        let lock_updates = txn.take_lock_updates();
+
+        let err = TxnFileCommand::ensure_no_lock_state_updates(&lock_updates).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("txn-file command emitted lock state updates without per-key latches")
+        );
+
+        let mut cmd = new_missing_test_txn_file_command(42);
+        cmd.inner_cmd = Some(Box::new(test_rollback_command(42)));
+        assert!(cmd.gen_lock().required_hashes.is_empty());
     }
 
     #[derive(Debug)]
