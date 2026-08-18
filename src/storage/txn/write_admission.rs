@@ -334,9 +334,13 @@ pub struct WriteAdmissionController {
 impl WriteAdmissionController {
     pub fn update_config(&self, config: &ResourceControlConfig) -> WriteAdmissionOutcome {
         let mut state = self.state.lock();
+        let now = Instant::now_coarse();
         let old_config = state.config.clone();
         let new_config = WriteAdmissionConfig::from_resource_control(config);
         if old_config == new_config {
+            retire_idle_keyspaces(&mut state, now);
+            advance_virtual_time_floor(&mut state);
+            refresh_gauges(&state);
             return WriteAdmissionOutcome::default();
         }
 
@@ -344,6 +348,9 @@ impl WriteAdmissionController {
         state.config = new_config.clone();
         WRITE_HARD_CAP_CONFIG_GENERATION.set(state.generation as i64);
         for keyspace in state.keyspaces.values_mut() {
+            // Account for elapsed time at the old rate before installing the
+            // new capacity and refill rate.
+            keyspace.refill(now);
             keyspace.update_config(&new_config);
         }
 
@@ -371,6 +378,7 @@ impl WriteAdmissionController {
         } else if new_config.is_enforce() {
             outcome = Self::dispatch_locked(&mut state);
         }
+        retire_idle_keyspaces(&mut state, Instant::now_coarse());
         advance_virtual_time_floor(&mut state);
         refresh_gauges(&state);
         outcome
@@ -494,11 +502,12 @@ impl WriteAdmissionController {
 
     pub fn finish(&self, permit: WriteAdmissionPermit) -> WriteAdmissionOutcome {
         let mut state = self.state.lock();
+        let now = Instant::now_coarse();
         if let Some(keyspace) = state.keyspaces.get_mut(&permit.keyspace_id) {
             keyspace.inflight_count = keyspace.inflight_count.saturating_sub(1);
             keyspace.inflight_bytes = keyspace.inflight_bytes.saturating_sub(permit.cost.bytes);
             keyspace.inflight_keys = keyspace.inflight_keys.saturating_sub(permit.cost.keys);
-            keyspace.last_active = Instant::now_coarse();
+            keyspace.last_active = now;
         }
         state.total_inflight_requests = state.total_inflight_requests.saturating_sub(1);
         state.total_inflight_bytes = state.total_inflight_bytes.saturating_sub(permit.cost.bytes);
@@ -509,6 +518,7 @@ impl WriteAdmissionController {
         } else {
             WriteAdmissionOutcome::default()
         };
+        retire_idle_keyspaces(&mut state, Instant::now_coarse());
         advance_virtual_time_floor(&mut state);
         refresh_gauges(&state);
         outcome
@@ -521,6 +531,8 @@ impl WriteAdmissionController {
         } else {
             WriteAdmissionOutcome::default()
         };
+        retire_idle_keyspaces(&mut state, Instant::now_coarse());
+        advance_virtual_time_floor(&mut state);
         refresh_gauges(&state);
         outcome
     }
@@ -563,8 +575,6 @@ impl WriteAdmissionController {
         {
             outcome.wake_at = min_instant(outcome.wake_at, now);
         }
-        advance_virtual_time_floor(state);
-        retire_idle_keyspaces(state, now);
         outcome
     }
 
@@ -959,10 +969,12 @@ fn refresh_gauges(state: &WriteAdmissionState) {
 
 fn retire_idle_keyspaces(state: &mut WriteAdmissionState, now: Instant) {
     let ttl = state.config.active_keyspace_ttl;
+    let keep_debt = state.config.is_enforce();
     state.keyspaces.retain(|_, keyspace| {
+        keyspace.refill(now);
         !keyspace.pending_queue.is_empty()
             || keyspace.inflight_count > 0
-            || keyspace.has_debt()
+            || (keep_debt && keyspace.has_debt())
             || now.saturating_duration_since(keyspace.last_active) < ttl
     });
 }
@@ -1096,6 +1108,49 @@ mod tests {
             -25
         );
         assert_queued(controller.submit(request(2, 1, 1)));
+    }
+
+    #[test]
+    fn test_idle_overdraw_debt_refills_before_ttl_retirement() {
+        let mut config = enforce_config();
+        config.write_admission.active_keyspace_ttl = ReadableDuration::secs(1);
+        let controller = WriteAdmissionController::default();
+        controller.update_config(&config);
+
+        let permit = admitted_permit(controller.submit(request(1, 200, 1)));
+        assert!(controller.finish(permit).actions.is_empty());
+        {
+            let mut state = controller.state.lock();
+            let keyspace = state.keyspaces.get_mut(&42).unwrap();
+            assert_eq!(keyspace.byte_bucket.tokens, -100);
+            let past = Instant::now_coarse() - Duration::from_secs(2);
+            keyspace.last_active = past;
+            keyspace.byte_bucket.last_refill = past;
+        }
+
+        assert!(controller.dispatch().actions.is_empty());
+        assert!(!controller.state.lock().keyspaces.contains_key(&42));
+    }
+
+    #[test]
+    fn test_mode_switch_retires_expired_idle_state_even_with_debt() {
+        let mut config = enforce_config();
+        config.write_admission.active_keyspace_ttl = ReadableDuration::secs(1);
+        let controller = WriteAdmissionController::default();
+        controller.update_config(&config);
+
+        let permit = admitted_permit(controller.submit(request(1, 200, 1)));
+        assert!(controller.finish(permit).actions.is_empty());
+        {
+            let mut state = controller.state.lock();
+            let keyspace = state.keyspaces.get_mut(&42).unwrap();
+            keyspace.last_active = Instant::now_coarse() - Duration::from_secs(2);
+            freeze_bucket_tokens(keyspace, -100);
+        }
+
+        config.write_admission.hard_cap.enabled = false;
+        assert!(controller.update_config(&config).actions.is_empty());
+        assert!(!controller.state.lock().keyspaces.contains_key(&42));
     }
 
     #[test]
