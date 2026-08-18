@@ -902,10 +902,15 @@ impl SharedLocks {
         info.set_lock_type(Op::SharedLock);
         let shared_locks = self
             .txn_info_segments
-            .values()
+            .into_values()
             .map(|lock| match lock {
-                Either::Left(encoded) => Lock::parse(encoded).unwrap(),
-                Either::Right(lock) => lock.clone(),
+                Either::Left(encoded) => Lock::parse(&encoded).unwrap_or_else(|err| {
+                    panic!(
+                        "failed to materialize shared-lock holder for key {:?}: {:?}",
+                        raw_key, err
+                    )
+                }),
+                Either::Right(lock) => lock,
             })
             .map(|lock| lock.into_lock_info(raw_key.clone()))
             .collect::<Vec<_>>();
@@ -1309,6 +1314,77 @@ mod tests {
         assert_eq!(lock_info.get_lock_type(), Op::SharedLock);
         assert_eq!(lock_info.get_key(), b"k");
         assert_eq!(lock_info.get_shared_lock_infos().len(), 2);
+    }
+
+    #[test]
+    fn test_shared_locks_into_lock_info_preserves_fields_for_encoded_and_parsed_holders() {
+        let mut shared_locks = SharedLocks::new();
+        let lock_10 = Lock::new(
+            LockType::Lock,
+            b"primary-10".to_vec(),
+            10.into(),
+            100,
+            None,
+            11.into(),
+            12,
+            13.into(),
+        )
+        .use_async_commit(vec![b"secondary-10-a".to_vec(), b"secondary-10-b".to_vec()]);
+        let lock_20 = Lock::new(
+            LockType::Pessimistic,
+            b"primary-20".to_vec(),
+            20.into(),
+            200,
+            None,
+            21.into(),
+            22,
+            23.into(),
+        );
+        shared_locks.insert_lock(lock_10).unwrap();
+        shared_locks.insert_lock(lock_20).unwrap();
+
+        let parsed = parse_lock(&shared_locks.to_bytes()).unwrap();
+        let mut parsed = match parsed {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(_) => panic!("expected shared wrapper"),
+        };
+        assert!(parsed.get_lock(&10.into()).unwrap().is_some());
+
+        let info = parsed.into_lock_info(b"mixed-key".to_vec());
+        assert_eq!(info.get_lock_type(), Op::SharedLock);
+        assert_eq!(info.get_key(), b"mixed-key");
+        assert_eq!(info.get_shared_lock_infos().len(), 2);
+
+        let holder_10 = info
+            .get_shared_lock_infos()
+            .iter()
+            .find(|holder| holder.get_lock_version() == 10)
+            .unwrap();
+        assert_eq!(holder_10.get_lock_type(), Op::Lock);
+        assert_eq!(holder_10.get_primary_lock(), b"primary-10");
+        assert_eq!(holder_10.get_lock_version(), 10);
+        assert_eq!(holder_10.get_lock_ttl(), 100);
+        assert_eq!(holder_10.get_lock_for_update_ts(), 11);
+        assert_eq!(holder_10.get_min_commit_ts(), 13);
+        assert!(holder_10.get_use_async_commit());
+        assert_eq!(
+            holder_10.get_secondaries(),
+            &[b"secondary-10-a".to_vec(), b"secondary-10-b".to_vec()]
+        );
+
+        let holder_20 = info
+            .get_shared_lock_infos()
+            .iter()
+            .find(|holder| holder.get_lock_version() == 20)
+            .unwrap();
+        assert_eq!(holder_20.get_lock_type(), Op::PessimisticLock);
+        assert_eq!(holder_20.get_primary_lock(), b"primary-20");
+        assert_eq!(holder_20.get_lock_version(), 20);
+        assert_eq!(holder_20.get_lock_ttl(), 200);
+        assert_eq!(holder_20.get_lock_for_update_ts(), 21);
+        assert_eq!(holder_20.get_min_commit_ts(), 23);
+        assert!(!holder_20.get_use_async_commit());
+        assert!(holder_20.get_secondaries().is_empty());
     }
 
     #[test]
