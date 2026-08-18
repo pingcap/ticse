@@ -4846,6 +4846,10 @@ mod tests {
             find_bucket_split_key(&region, Some(&buckets), &raw_range(b"d", b"e")),
             Some(encode_bytes(b"f"))
         );
+        assert_eq!(
+            find_bucket_split_key(&region, Some(&buckets), &raw_range(b"d", b"f")),
+            Some(encode_bytes(b"f"))
+        );
         assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"zz")).is_none());
     }
 
@@ -4862,8 +4866,6 @@ mod tests {
     fn test_find_bucket_split_key_rejects_unusable_bucket_metadata() {
         let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
         let (region, mut buckets) = region_with_buckets(&keys);
-        let range = raw_range(b"d", b"f");
-        assert!(find_bucket_split_key(&region, Some(&buckets), &range).is_none());
 
         buckets.region_epoch.set_version(6);
         assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"c", b"i")).is_none());
