@@ -18,6 +18,7 @@ use crate::storage::metrics::{
 
 const VIRTUAL_TIME_SCALE: u128 = 1_000_000;
 const MAX_DISPATCH_ACTIONS_PER_DRAIN: usize = 64;
+const MAX_EXPIRED_ACTIONS_PER_DRAIN: usize = 64;
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -529,9 +530,56 @@ impl WriteAdmissionController {
         let now = Instant::now_coarse();
         let config = state.config.clone();
         let generation = state.generation;
-        let mut candidates = Vec::new();
 
-        while outcome.actions.len() < MAX_DISPATCH_ACTIONS_PER_DRAIN {
+        // Give an already-ready peer one dispatch opportunity before timeout
+        // cleanup. Expired heads use an independent bounded budget below, so a
+        // low-VT timeout backlog cannot consume the fair-dispatch batch.
+        let mut dispatched =
+            Self::dispatch_ready_locked(state, now, &config, generation, &mut outcome, 1);
+        let expired = Self::cleanup_expired_locked(state, now, &config, &mut outcome);
+        if dispatched > 0 || expired > 0 {
+            dispatched += Self::dispatch_ready_locked(
+                state,
+                now,
+                &config,
+                generation,
+                &mut outcome,
+                MAX_DISPATCH_ACTIONS_PER_DRAIN - dispatched,
+            );
+        }
+
+        let has_pending = state
+            .keyspaces
+            .values()
+            .any(|keyspace| !keyspace.pending_queue.is_empty());
+        let expired_cleanup_limited = expired == MAX_EXPIRED_ACTIONS_PER_DRAIN
+            && state.keyspaces.values().any(|keyspace| {
+                keyspace
+                    .pending_queue
+                    .front()
+                    .is_some_and(|head| request_expired(head, now))
+            });
+        if (dispatched == MAX_DISPATCH_ACTIONS_PER_DRAIN && has_pending) || expired_cleanup_limited
+        {
+            outcome.wake_at = min_instant(outcome.wake_at, now);
+        }
+        advance_virtual_time_floor(state);
+        retire_idle_keyspaces(state, now);
+        outcome
+    }
+
+    fn dispatch_ready_locked(
+        state: &mut WriteAdmissionState,
+        now: Instant,
+        config: &WriteAdmissionConfig,
+        generation: u64,
+        outcome: &mut WriteAdmissionOutcome,
+        limit: usize,
+    ) -> usize {
+        let mut candidates = Vec::new();
+        let mut dispatched = 0;
+
+        while dispatched < limit {
             candidates.clear();
             let mut scan_wake_at = None;
 
@@ -544,9 +592,11 @@ impl WriteAdmissionController {
                 };
                 keyspace.refill(now);
                 keyspace.last_active = now;
-                let expired = now >= head.admission_deadline || head.deadline.check().is_err();
-                if expired || buckets_ready(keyspace, &head.cost) {
-                    candidates.push((keyspace_id, keyspace.virtual_time, expired));
+                if request_expired(&head, now) {
+                    continue;
+                }
+                if buckets_ready(keyspace, &head.cost) {
+                    candidates.push((keyspace_id, keyspace.virtual_time));
                 } else {
                     // Per-keyspace token gates are independent. A blocked
                     // keyspace contributes its wake time but does not stall a
@@ -562,74 +612,105 @@ impl WriteAdmissionController {
             if let Some(wake_at) = scan_wake_at {
                 outcome.wake_at = min_instant(outcome.wake_at, wake_at);
             }
-            let Some((keyspace_id, _, expired)) =
+            let Some((keyspace_id, _)) =
                 select_min_virtual_time(candidates.iter().copied(), |candidate| candidate.1)
             else {
                 break;
             };
 
-            let (req, action) = {
+            let req = {
                 let keyspace = state.keyspaces.get_mut(&keyspace_id).unwrap();
                 let req = keyspace.pending_queue.pop_front().unwrap();
                 keyspace.pending_count = keyspace.pending_count.saturating_sub(1);
                 keyspace.pending_bytes = keyspace.pending_bytes.saturating_sub(req.cost.bytes);
                 keyspace.pending_keys = keyspace.pending_keys.saturating_sub(req.cost.keys);
 
-                let action = if expired {
-                    record_wait(req.enqueue_time, "reject");
-                    WriteAdmissionAction::Reject {
-                        id: req.id,
-                        reason: blocking_reason(&config, keyspace, &req.cost),
-                    }
-                } else {
-                    debug_assert!(buckets_ready(keyspace, &req.cost));
-                    record_wait(req.enqueue_time, "admit");
-                    reserve_buckets(keyspace, &req.cost);
-                    charge_virtual_time(&config, keyspace, &req.cost);
-                    keyspace.inflight_count += 1;
-                    keyspace.inflight_bytes =
-                        keyspace.inflight_bytes.saturating_add(req.cost.bytes);
-                    keyspace.inflight_keys = keyspace.inflight_keys.saturating_add(req.cost.keys);
-                    let permit = WriteAdmissionPermit {
-                        keyspace_id,
-                        cost: req.cost,
-                        generation,
-                    };
-                    record_large_admit(&config, keyspace_id, &req.cost, keyspace);
-                    WriteAdmissionAction::Admit {
-                        id: req.id,
-                        permit: Some(permit),
-                    }
+                debug_assert!(buckets_ready(keyspace, &req.cost));
+                record_wait(req.enqueue_time, "admit");
+                reserve_buckets(keyspace, &req.cost);
+                charge_virtual_time(config, keyspace, &req.cost);
+                keyspace.inflight_count += 1;
+                keyspace.inflight_bytes = keyspace.inflight_bytes.saturating_add(req.cost.bytes);
+                keyspace.inflight_keys = keyspace.inflight_keys.saturating_add(req.cost.keys);
+                let permit = WriteAdmissionPermit {
+                    keyspace_id,
+                    cost: req.cost,
+                    generation,
                 };
-                (req, action)
+                record_large_admit(config, keyspace_id, &req.cost, keyspace);
+                outcome.actions.push(WriteAdmissionAction::Admit {
+                    id: req.id,
+                    permit: Some(permit),
+                });
+                req
             };
 
             state.total_queued_requests = state.total_queued_requests.saturating_sub(1);
             state.total_queued_bytes = state.total_queued_bytes.saturating_sub(req.cost.bytes);
             state.total_queued_keys = state.total_queued_keys.saturating_sub(req.cost.keys);
-            if matches!(action, WriteAdmissionAction::Admit { .. }) {
-                state.total_inflight_requests += 1;
-                state.total_inflight_bytes =
-                    state.total_inflight_bytes.saturating_add(req.cost.bytes);
-                state.total_inflight_keys = state.total_inflight_keys.saturating_add(req.cost.keys);
-                record_admission("admit", "queued");
-            } else {
-                record_admission("reject", "timeout");
-            }
-            outcome.actions.push(action);
+            state.total_inflight_requests += 1;
+            state.total_inflight_bytes = state.total_inflight_bytes.saturating_add(req.cost.bytes);
+            state.total_inflight_keys = state.total_inflight_keys.saturating_add(req.cost.keys);
+            record_admission("admit", "queued");
+            dispatched += 1;
         }
+        dispatched
+    }
 
-        if outcome.actions.len() == MAX_DISPATCH_ACTIONS_PER_DRAIN
-            && state
+    fn cleanup_expired_locked(
+        state: &mut WriteAdmissionState,
+        now: Instant,
+        config: &WriteAdmissionConfig,
+        outcome: &mut WriteAdmissionOutcome,
+    ) -> usize {
+        let mut cleaned = 0;
+        while cleaned < MAX_EXPIRED_ACTIONS_PER_DRAIN {
+            let Some(keyspace_id) = state
                 .keyspaces
-                .values()
-                .any(|keyspace| !keyspace.pending_queue.is_empty())
-        {
-            outcome.wake_at = min_instant(outcome.wake_at, now);
+                .iter()
+                .filter_map(|(&keyspace_id, keyspace)| {
+                    let head = keyspace.pending_queue.front()?;
+                    request_expired(head, now).then_some((keyspace_id, head.admission_deadline))
+                })
+                .min_by(
+                    |(left_keyspace_id, left_deadline), (right_keyspace_id, right_deadline)| {
+                        if left_deadline < right_deadline {
+                            cmp::Ordering::Less
+                        } else if left_deadline > right_deadline {
+                            cmp::Ordering::Greater
+                        } else {
+                            left_keyspace_id.cmp(right_keyspace_id)
+                        }
+                    },
+                )
+                .map(|(keyspace_id, _)| keyspace_id)
+            else {
+                break;
+            };
+
+            let (req, reason) = {
+                let keyspace = state.keyspaces.get_mut(&keyspace_id).unwrap();
+                keyspace.refill(now);
+                keyspace.last_active = now;
+                let req = keyspace.pending_queue.pop_front().unwrap();
+                keyspace.pending_count = keyspace.pending_count.saturating_sub(1);
+                keyspace.pending_bytes = keyspace.pending_bytes.saturating_sub(req.cost.bytes);
+                keyspace.pending_keys = keyspace.pending_keys.saturating_sub(req.cost.keys);
+                let reason = blocking_reason(config, keyspace, &req.cost);
+                (req, reason)
+            };
+
+            record_wait(req.enqueue_time, "reject");
+            state.total_queued_requests = state.total_queued_requests.saturating_sub(1);
+            state.total_queued_bytes = state.total_queued_bytes.saturating_sub(req.cost.bytes);
+            state.total_queued_keys = state.total_queued_keys.saturating_sub(req.cost.keys);
+            record_admission("reject", "timeout");
+            outcome
+                .actions
+                .push(WriteAdmissionAction::Reject { id: req.id, reason });
+            cleaned += 1;
         }
-        advance_virtual_time_floor(state);
-        retire_idle_keyspaces(state, now);
-        outcome
+        cleaned
     }
 }
 
@@ -671,6 +752,10 @@ fn effective_admission_deadline(deadline: Deadline, max_wait: Duration, now: Ins
         .check()
         .map_or(Duration::ZERO, |remaining| remaining.min(max_wait));
     now + wait
+}
+
+fn request_expired(request: &QueuedRequest, now: Instant) -> bool {
+    now >= request.admission_deadline || request.deadline.check().is_err()
 }
 
 fn buckets_ready(keyspace: &KeyspaceAdmissionState, cost: &WriteCost) -> bool {
@@ -1103,6 +1188,52 @@ mod tests {
         let outcome = controller.dispatch();
         assert_eq!(outcome.actions.len(), 1);
         assert_eq!(action_id(&outcome.actions[0]), 4);
+        assert!(outcome.wake_at.is_some());
+    }
+
+    #[test]
+    fn test_expired_low_vt_backlog_does_not_consume_ready_peer_dispatch_budget() {
+        let controller = WriteAdmissionController::default();
+        controller.update_config(&enforce_config());
+
+        admitted_permit(controller.submit(request_for(1, 1, 200, 1)));
+        for id in 10..=74 {
+            assert_queued(controller.submit(request_for(id, 1, 1, 1)));
+        }
+        admitted_permit(controller.submit(request_for(2, 2, 500, 1)));
+        assert_queued(controller.submit(request_for(1_000, 2, 1, 1)));
+
+        {
+            let mut state = controller.state.lock();
+            let now = Instant::now_coarse();
+            let low_vt = state.keyspaces.get_mut(&1).unwrap();
+            low_vt.virtual_time = 0;
+            freeze_bucket_tokens(low_vt, -10_000);
+            for request in &mut low_vt.pending_queue {
+                request.admission_deadline = now;
+            }
+
+            let ready_peer = state.keyspaces.get_mut(&2).unwrap();
+            ready_peer.virtual_time = 10 * VIRTUAL_TIME_SCALE;
+            freeze_bucket_tokens(ready_peer, 1_000);
+        }
+
+        let outcome = controller.dispatch();
+        assert!(matches!(
+            &outcome.actions[0],
+            WriteAdmissionAction::Admit { id: 1_000, .. }
+        ));
+        assert_eq!(outcome.actions.len(), 1 + MAX_EXPIRED_ACTIONS_PER_DRAIN);
+        assert_eq!(
+            outcome
+                .actions
+                .iter()
+                .skip(1)
+                .filter(|action| matches!(action, WriteAdmissionAction::Reject { .. }))
+                .count(),
+            MAX_EXPIRED_ACTIONS_PER_DRAIN
+        );
+        assert_eq!(controller.state.lock().keyspaces[&1].pending_queue.len(), 1);
         assert!(outcome.wake_at.is_some());
     }
 
