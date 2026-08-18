@@ -846,6 +846,11 @@ impl<L: LockManager> LockWaitQueues<L> {
         let mut pending_wakeups = vec![];
 
         for update in updates {
+            if !self.inner.queue_map.contains_key(update.key()) {
+                continue;
+            }
+
+            fail_point!("before_lock_state_update_materialize");
             match update.materialize() {
                 MaterializedLockState::Present { key, lock_info } => {
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
@@ -941,6 +946,14 @@ impl<L: LockManager> LockWaitQueues<L> {
     }
 
     #[cfg(test)]
+    pub(crate) fn current_lock_for_test(&self, key: &Key) -> Option<kvrpcpb::LockInfo> {
+        self.inner
+            .queue_map
+            .get(key)
+            .map(|key_state| key_state.current_lock.clone())
+    }
+
+    #[cfg(test)]
     pub fn must_have_next_entry(&self, key: &[u8], start_ts: impl Into<TimeStamp>) {
         assert_eq!(
             self.inner
@@ -961,13 +974,16 @@ impl<L: LockManager> LockWaitQueues<L> {
 #[cfg(test)]
 mod tests {
     use std::{
+        any::Any,
         collections::HashMap,
+        panic::{AssertUnwindSafe, catch_unwind},
         sync::mpsc::{Receiver, RecvTimeoutError, channel},
         time::Duration,
     };
 
     use concurrency_manager::ConcurrencyManager;
-    use txn_types::PessimisticLock;
+    use tikv_util::codec::bytes::BytesEncoder;
+    use txn_types::{PessimisticLock, decode_lock_start_ts, parse_lock, parse_non_shared_lock};
 
     use super::*;
     use crate::storage::{
@@ -1039,6 +1055,62 @@ mod tests {
         );
         txn.delete_shared_lock_wrapper(Key::from_raw(key), TimeStamp::zero());
         txn.take_lock_updates().pop().unwrap()
+    }
+
+    fn malformed_lazy_shared_update(key: &[u8]) -> LockStateUpdate {
+        let holder = Lock::new(
+            LockType::Pessimistic,
+            b"malformed-holder-primary".to_vec(),
+            10.into(),
+            1000,
+            None,
+            11.into(),
+            1,
+            TimeStamp::zero(),
+        );
+        let holder_bytes = holder.to_bytes();
+        let malformed_holder = (1..holder_bytes.len())
+            .map(|len| &holder_bytes[..len])
+            .find(|prefix| {
+                decode_lock_start_ts(prefix).is_ok() && parse_non_shared_lock(prefix).is_err()
+            })
+            .expect("valid holder should contain a header-only malformed prefix");
+
+        let mut shared_locks = SharedLocks::new();
+        shared_locks.insert_lock(holder).unwrap();
+        let mut encoded_holder = Vec::new();
+        encoded_holder.encode_compact_bytes(&holder_bytes).unwrap();
+        let mut wrapper_bytes = shared_locks.to_bytes();
+        assert!(wrapper_bytes.ends_with(&encoded_holder));
+        wrapper_bytes.truncate(wrapper_bytes.len() - encoded_holder.len());
+        wrapper_bytes
+            .encode_compact_bytes(malformed_holder)
+            .unwrap();
+
+        let shared_locks = parse_lock(&wrapper_bytes)
+            .unwrap()
+            .right()
+            .expect("expected malformed shared-lock wrapper");
+        let mut txn = MvccTxn::new(
+            TimeStamp::zero(),
+            ConcurrencyManager::new(TimeStamp::zero()),
+        );
+        txn.put_shared_locks(
+            Key::from_raw(key),
+            shared_locks,
+            SharedLockWriteKind::ExistingHolderStateChanged,
+        );
+        txn.take_lock_updates().pop().unwrap()
+    }
+
+    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+        if let Some(message) = payload.downcast_ref::<String>() {
+            return message.clone();
+        }
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            return (*message).to_owned();
+        }
+        "non-string panic payload".to_owned()
     }
 
     fn assert_shared_lock_holders(lock_info: kvrpcpb::LockInfo, expected_holders: &[u64]) {
@@ -1879,6 +1951,43 @@ mod tests {
     }
 
     #[test]
+    fn test_success_skips_materialization_after_last_waiter_cancels() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"k-canceled-after-filter";
+        let waiter = queues.mock_lock_wait(key, 20, 5, false);
+        let mut updates = vec![malformed_lazy_shared_update(key)];
+
+        queues.retain_final_updates_for_waiting_keys(&mut updates);
+        assert_eq!(updates.len(), 1);
+        waiter.cancel();
+
+        queues.apply_lock_state_updates(updates);
+        assert_eq!(queues.entry_count(), 0);
+        queues.must_not_contain_key(key);
+    }
+
+    #[test]
+    fn test_success_materializes_shared_state_and_refreshes_ordinary_waiter() {
+        let lock_mgr = MockLockManager::new();
+        let queues = LockWaitQueues::new(lock_mgr.clone());
+        let key = b"k-successful-holder-refresh";
+        let waiter = queues.mock_lock_wait(key, 30, 5, false);
+        let durable_view = queues.make_shared_wrapper(key, &[10, 20]);
+        queues.update_lock_wait(vec![durable_view]);
+        let refresh_count = lock_mgr.update_wait_for_event_count();
+
+        queues.apply_lock_state_updates(vec![lazy_shared_update(key, &[10, 40])]);
+
+        assert_shared_lock_holders(queues.current_lock(key), &[10, 40]);
+        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
+        assert!(
+            waiter
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn test_shared_lock_upgrade_pending_upgrader_gets_directed_retry_when_only_holder_remains() {
         let lock_mgr = MockLockManager::new();
         let queues = LockWaitQueues::new(lock_mgr.clone());
@@ -2017,6 +2126,62 @@ mod tests {
                 .must_pop(b"k-uncertain-delete", 40, 0)
                 .lock_wait_token,
             waiter.token
+        );
+    }
+
+    #[test]
+    fn test_undetermined_outcome_retries_upgrader_without_materializing() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"k-undetermined-malformed";
+        let upgrader = queues.mock_upgrade_wait(key, 10, 5);
+        let ordinary_waiter = queues.mock_lock_wait(key, 30, 5, false);
+        let durable_view = queues.make_shared_wrapper(key, &[10, 20]);
+        queues.update_lock_wait(vec![durable_view.clone()]);
+        let old_view = queues.current_lock(key);
+
+        queues.retry_pending_upgraders(vec![malformed_lazy_shared_update(key)]);
+
+        let err = upgrader.wait_for_result().unwrap_err();
+        expect_write_conflict(&err.0, 0, 0);
+        assert_eq!(queues.current_lock(key), old_view);
+        assert_eq!(queues.current_lock(key), durable_view);
+        assert_eq!(queues.entry_count(), 1);
+        assert!(
+            ordinary_waiter
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_malformed_holder_panics_before_mutating_waiter_state() {
+        let unrelated_queues = LockWaitQueues::new(MockLockManager::new());
+        let _unrelated_waiter = unrelated_queues.mock_lock_wait(b"unrelated", 20, 5, false);
+        let mut unrelated_updates = vec![malformed_lazy_shared_update(b"malformed-unrelated")];
+        unrelated_queues.retain_final_updates_for_waiting_keys(&mut unrelated_updates);
+        assert!(unrelated_updates.is_empty());
+        unrelated_queues.apply_lock_state_updates(unrelated_updates);
+
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"malformed-live";
+        let waiter = queues.mock_lock_wait(key, 20, 5, false);
+        let old_view = queues.current_lock(key);
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            queues.apply_lock_state_updates(vec![malformed_lazy_shared_update(key)]);
+        }))
+        .expect_err("live same-key waiter must expose malformed holder state");
+        let message = panic_message(panic);
+        assert!(
+            message.contains(&format!("{:?}", key.to_vec())),
+            "panic must identify the affected key: {}",
+            message
+        );
+        assert_eq!(queues.current_lock(key), old_view);
+        assert!(
+            waiter
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
         );
     }
 
