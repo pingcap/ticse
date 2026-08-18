@@ -1330,6 +1330,8 @@ mod tests {
             13.into(),
         )
         .use_async_commit(vec![b"secondary-10-a".to_vec(), b"secondary-10-b".to_vec()]);
+        let mut lock_10 = lock_10;
+        lock_10.is_txn_file = true;
         let lock_20 = Lock::new(
             LockType::Pessimistic,
             b"primary-20".to_vec(),
@@ -1364,9 +1366,11 @@ mod tests {
         assert_eq!(holder_10.get_primary_lock(), b"primary-10");
         assert_eq!(holder_10.get_lock_version(), 10);
         assert_eq!(holder_10.get_lock_ttl(), 100);
+        assert_eq!(holder_10.get_txn_size(), 12);
         assert_eq!(holder_10.get_lock_for_update_ts(), 11);
         assert_eq!(holder_10.get_min_commit_ts(), 13);
         assert!(holder_10.get_use_async_commit());
+        assert!(holder_10.get_is_txn_file());
         assert_eq!(
             holder_10.get_secondaries(),
             &[b"secondary-10-a".to_vec(), b"secondary-10-b".to_vec()]
@@ -1381,9 +1385,11 @@ mod tests {
         assert_eq!(holder_20.get_primary_lock(), b"primary-20");
         assert_eq!(holder_20.get_lock_version(), 20);
         assert_eq!(holder_20.get_lock_ttl(), 200);
+        assert_eq!(holder_20.get_txn_size(), 22);
         assert_eq!(holder_20.get_lock_for_update_ts(), 21);
         assert_eq!(holder_20.get_min_commit_ts(), 23);
         assert!(!holder_20.get_use_async_commit());
+        assert!(!holder_20.get_is_txn_file());
         assert!(holder_20.get_secondaries().is_empty());
     }
 
