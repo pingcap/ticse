@@ -32,6 +32,7 @@ use txn_types::{Key, TimeStamp};
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    dfs::FileType,
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
@@ -951,13 +952,17 @@ impl Shard {
         );
         store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
-        store_usage_stats.total_data_size = l0_stats.data_size + lv_stats.columnar_size;
+        // Row-format catalog only (L0 + CF SST). Columnar / FTS / vector are
+        // excluded from store used_size and tracked in separate fields.
+        store_usage_stats.row_size = l0_stats.data_size;
         for cf in 0..NUM_CFS {
             for level in 0..CF_LEVELS[cf] {
-                store_usage_stats.total_data_size += store_usage_stats.cf_level_sizes[cf][level];
+                store_usage_stats.row_size += store_usage_stats.cf_level_sizes[cf][level];
             }
         }
-        store_usage_stats.total_data_size += vector_index_size + fts_size;
+        store_usage_stats.columnar_size = lv_stats.columnar_size;
+        store_usage_stats.fts_size = fts_size;
+        store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
@@ -1248,14 +1253,10 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut files = data.get_all_sst_files();
-        files.extend(data.get_all_blob_files());
-        files.extend(data.get_txn_chunks());
-        files.extend(data.get_all_col_files());
-        files.extend(data.get_all_vec_idx_files());
-        files.extend(data.get_all_fts_files());
-        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
-        files
+        data.get_all_files_with_type()
+            .into_iter()
+            .map(|(_, file_id)| file_id)
+            .collect()
     }
 
     pub fn get_all_sst_files(&self) -> Vec<u64> {
@@ -2868,6 +2869,30 @@ impl Shard {
         guard.get_writable_mem_table().clone()
     }
 
+    /// Replaces memtables while constructing a restore-only engine from a
+    /// coherent remote snapshot.
+    ///
+    /// Callers must install memtables captured from the same `SnapAccess` as
+    /// this shard's snapshot metadata before making the engine observable.
+    pub fn install_memtables_for_restore(&self, mem_tbls: Vec<CfTable>) -> Result<()> {
+        if mem_tbls.is_empty() {
+            return Err(Error::Other(box_err!(
+                "{} cannot install an empty memtable list for restore",
+                self.tag()
+            )));
+        }
+        if !self.opt.for_restore {
+            return Err(Error::Other(box_err!(
+                "{} can install remote memtables only in a restore engine",
+                self.tag()
+            )));
+        }
+        let mut builder = ShardDataBuilder::new(self.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        self.set_data(builder.build());
+        Ok(())
+    }
+
     pub fn get_mem_table_max_version(&self) -> SnapVersion {
         let guard = self.data.read().unwrap();
         guard
@@ -3611,6 +3636,63 @@ impl ShardDataCore {
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let (files, ia_files) = self.get_local_sst_files(false);
         debug_assert!(ia_files.is_empty());
+        files
+    }
+
+    /// Returns the authoritative set of immutable DFS files referenced by this
+    /// coherent shard state.
+    ///
+    /// Keep GC reporting and metadata-only snapshot export on this single
+    /// enumeration path so a newly introduced file type cannot be protected by
+    /// one path but omitted by the other.
+    pub(crate) fn get_all_files_with_type(&self) -> Vec<(FileType, u64)> {
+        let mut files = Vec::new();
+        files.extend(
+            self.get_all_sst_files()
+                .into_iter()
+                .map(|id| (FileType::Sst, id)),
+        );
+        files.extend(
+            self.get_all_blob_files()
+                .into_iter()
+                .map(|id| (FileType::Blob, id)),
+        );
+        files.extend(
+            self.get_txn_chunks()
+                .into_iter()
+                .map(|id| (FileType::TxnChunk, id)),
+        );
+        files.extend(
+            self.get_all_col_files()
+                .into_iter()
+                .map(|id| (FileType::Columnar, id)),
+        );
+        files.extend(
+            self.get_all_vec_idx_files()
+                .into_iter()
+                .map(|id| (FileType::VectorIndex, id)),
+        );
+        files.extend(
+            self.fts_levels
+                .l0()
+                .iter()
+                .chain(self.fts_levels.l1())
+                .map(|file| (FileType::FtsPackedFile, file.id())),
+        );
+        files.extend(
+            self.fts_levels
+                .l2()
+                .values()
+                .flatten()
+                .map(|file| (FileType::FtsDedicatedFile, file.id())),
+        );
+        files.extend(
+            self.schema_file
+                .as_ref()
+                .map(|file| (FileType::Schema, file.get_file_id())),
+        );
+        files.sort_unstable();
+        files.dedup();
         files
     }
 
