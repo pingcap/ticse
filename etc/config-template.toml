@@ -305,8 +305,10 @@
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
 
-## Whether to run transactional point-get value reads on the storage read pool. Enabling this
-## prevents potentially blocking disk or object-store reads from occupying gRPC threads.
+## Whether to run the entire storage-side transactional KvGet task on the read pool. This option
+## can be updated online. Keyspace fairness takes precedence and always routes this task through
+## the fair read pool. Read-pool admission can reject the task with ServerIsBusy when full. gRPC
+## request decoding and response encoding are outside this task.
 # enable-get-in-read-pool = false
 
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
@@ -446,9 +448,9 @@
 # report-store-size-with-keyspace-name = false
 
 [kvengine]
-## Use the Crossbeam-backed MemTable implementation. This startup-only switch
-## must be enabled before setting `raftstore.raft-entry-max-size` above 16MiB.
-# enable-crossbeam-memtable = false
+## Use the Crossbeam-backed MemTable implementation for serving shards. Set
+## this startup-only switch to false to use Arena for those MemTables.
+# enable-crossbeam-memtable = true
 
 [raftstore]
 ## Whether to enable Raft prevote.

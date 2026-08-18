@@ -6,13 +6,6 @@ use std::{fs::File, io::Read, iter::FromIterator, path::PathBuf};
 use batch_system::Config as BatchSystemConfig;
 use collections::{HashMap, HashSet};
 use encryption::{EncryptionConfig, FileConfig, MasterKeyConfig};
-use engine_rocks::{
-    config::{BlobRunMode, CompressionType, LogLevel},
-    raw::{
-        ChecksumType, CompactionPriority, DBCompactionStyle, DBCompressionType, DBRateLimiterMode,
-        DBRecoveryMode, PrepopulateBlockCache,
-    },
-};
 use file_system::{IoPriority, IoRateLimitMode};
 use kvproto::encryptionpb::EncryptionMethod;
 use pd_client::Config as PdConfig;
@@ -319,7 +312,7 @@ fn test_serde_custom_tikv_config() {
         info_log_roll_time: ReadableDuration::secs(12),
         info_log_keep_log_file_num: 1000,
         info_log_dir: "/var".to_owned(),
-        info_log_level: LogLevel::Info,
+        info_log_level: RocksLogLevel::Info,
         rate_bytes_per_sec: ReadableSize::kb(1),
         rate_limiter_refill_period: ReadableDuration::millis(10),
         rate_limiter_mode: DBRateLimiterMode::AllIo,
@@ -586,7 +579,7 @@ fn test_serde_custom_tikv_config() {
         titan: titan_db_config.clone(),
     };
     value.raftdb = RaftDbConfig {
-        info_log_level: LogLevel::Info,
+        info_log_level: RocksLogLevel::Info,
         wal_recovery_mode: DBRecoveryMode::SkipAnyCorruptedRecords,
         wal_dir: "/var".to_owned(),
         wal_ttl_seconds: 1,

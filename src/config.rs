@@ -17,24 +17,16 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use engine_rocks::{
-    RaftDbLogger, RocksCfOptions, RocksDbOptions, RocksTitanDbOptions, RocksdbLogger,
-    config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
-    raw::{
-        BlockBasedOptions, Cache, ChecksumType, CompactionPriority, DBCompactionStyle,
-        DBCompressionType, DBRateLimiterMode, DBRecoveryMode, LRUCacheOptions,
-        PrepopulateBlockCache,
-    },
-};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
 use kvengine::{KvEngineConfig, dfs::DFSConfig};
+#[cfg(test)]
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
 use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use pd_client::Config as PdConfig;
 use raftstore::{
-    coprocessor::{Config as CopConfig, RegionInfoAccessor},
+    coprocessor::Config as CopConfig,
     store::{Config as RaftstoreConfig, SplitConfig},
 };
 use resource_control::Config as ResourceControlConfig;
@@ -63,6 +55,14 @@ use crate::{
         lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
+};
+
+mod rocksdb_config;
+use rocksdb_config as rocks_config;
+pub use rocksdb_config::{
+    BlobRunMode, ChecksumType, CompactionPriority, CompressionType, DBCompactionStyle,
+    DBCompressionType, DBRateLimiterMode, DBRecoveryMode, LogLevel as RocksLogLevel,
+    PrepopulateBlockCache,
 };
 
 pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
@@ -475,88 +475,6 @@ macro_rules! write_into_metrics {
     }};
 }
 
-macro_rules! build_cf_opt {
-    ($opt:ident, $cf_name:ident, $cache:ident) => {{
-        let mut block_base_opts = BlockBasedOptions::new();
-        block_base_opts.set_block_size($opt.block_size.0 as usize);
-        block_base_opts.set_no_block_cache($opt.disable_block_cache);
-        if let Some(cache) = $cache {
-            block_base_opts.set_block_cache(cache);
-        } else {
-            let mut cache_opts = LRUCacheOptions::new();
-            cache_opts.set_capacity($opt.block_cache_size.0 as usize);
-            block_base_opts.set_block_cache(&Cache::new_lru_cache(cache_opts));
-        }
-        block_base_opts.set_cache_index_and_filter_blocks($opt.cache_index_and_filter_blocks);
-        block_base_opts
-            .set_pin_l0_filter_and_index_blocks_in_cache($opt.pin_l0_filter_and_index_blocks);
-        if $opt.use_bloom_filter {
-            block_base_opts.set_bloom_filter(
-                $opt.bloom_filter_bits_per_key as f64,
-                $opt.block_based_bloom_filter,
-            );
-            block_base_opts.set_whole_key_filtering($opt.whole_key_filtering);
-        }
-        block_base_opts.set_read_amp_bytes_per_bit($opt.read_amp_bytes_per_bit);
-        block_base_opts.set_prepopulate_block_cache($opt.prepopulate_block_cache);
-        block_base_opts.set_format_version($opt.format_version);
-        block_base_opts.set_checksum($opt.checksum);
-        let mut cf_opts = RocksCfOptions::default();
-        cf_opts.set_block_based_table_factory(&block_base_opts);
-        cf_opts.set_num_levels($opt.num_levels);
-        assert!($opt.compression_per_level.len() >= $opt.num_levels as usize);
-        let compression_per_level = $opt.compression_per_level[..$opt.num_levels as usize].to_vec();
-        cf_opts.compression_per_level(compression_per_level.as_slice());
-        cf_opts.bottommost_compression($opt.bottommost_level_compression);
-        // To set for bottommost level sst compression. The first 3 parameters refer to
-        // the default value in `CompressionOptions` in
-        // `rocksdb/include/rocksdb/advanced_options.h`.
-        cf_opts.set_bottommost_level_compression_options(
-            -14,   // window_bits
-            32767, // level
-            0,     // strategy
-            $opt.bottommost_zstd_compression_dict_size,
-            $opt.bottommost_zstd_compression_sample_size,
-            1, // parallel_threads
-        );
-        cf_opts.set_write_buffer_size($opt.write_buffer_size.0);
-        cf_opts.set_max_write_buffer_number($opt.max_write_buffer_number);
-        cf_opts.set_min_write_buffer_number_to_merge($opt.min_write_buffer_number_to_merge);
-        cf_opts.set_max_bytes_for_level_base($opt.max_bytes_for_level_base.0);
-        cf_opts.set_target_file_size_base($opt.target_file_size_base.0);
-        cf_opts.set_level_zero_file_num_compaction_trigger($opt.level0_file_num_compaction_trigger);
-        cf_opts.set_level_zero_slowdown_writes_trigger(
-            $opt.level0_slowdown_writes_trigger.unwrap_or_default(),
-        );
-        cf_opts.set_level_zero_stop_writes_trigger(
-            $opt.level0_stop_writes_trigger.unwrap_or_default(),
-        );
-        cf_opts.set_max_compaction_bytes($opt.max_compaction_bytes.0);
-        cf_opts.compaction_priority($opt.compaction_pri);
-        cf_opts.set_level_compaction_dynamic_level_bytes($opt.dynamic_level_bytes);
-        cf_opts.set_max_bytes_for_level_multiplier($opt.max_bytes_for_level_multiplier);
-        cf_opts.set_compaction_style($opt.compaction_style);
-        cf_opts.set_disable_auto_compactions($opt.disable_auto_compactions);
-        cf_opts.set_disable_write_stall($opt.disable_write_stall);
-        cf_opts.set_soft_pending_compaction_bytes_limit(
-            $opt.soft_pending_compaction_bytes_limit
-                .unwrap_or_default()
-                .0,
-        );
-        cf_opts.set_hard_pending_compaction_bytes_limit(
-            $opt.hard_pending_compaction_bytes_limit
-                .unwrap_or_default()
-                .0,
-        );
-        cf_opts.set_optimize_filters_for_hits($opt.optimize_filters_for_hits);
-        cf_opts.set_force_consistency_checks($opt.force_consistency_checks);
-        if $opt.enable_doubly_skiplist {
-            cf_opts.set_doubly_skiplist();
-        }
-        cf_opts
-    }};
-}
-
 cf_config!(DefaultCfConfig);
 
 impl Default for DefaultCfConfig {
@@ -615,17 +533,6 @@ impl Default for DefaultCfConfig {
             checksum: ChecksumType::CRC32c,
             titan: TitanCfConfig::default(),
         }
-    }
-}
-
-impl DefaultCfConfig {
-    pub fn build_opt(
-        &self,
-        cache: &Option<Cache>,
-        _region_info_accessor: Option<&RegionInfoAccessor>,
-        _api_version: ApiVersion,
-    ) -> RocksCfOptions {
-        build_cf_opt!(self, CF_DEFAULT, cache)
     }
 }
 
@@ -696,16 +603,6 @@ impl Default for WriteCfConfig {
     }
 }
 
-impl WriteCfConfig {
-    pub fn build_opt(
-        &self,
-        cache: &Option<Cache>,
-        _region_info_accessor: Option<&RegionInfoAccessor>,
-    ) -> RocksCfOptions {
-        build_cf_opt!(self, CF_WRITE, cache)
-    }
-}
-
 cf_config!(LockCfConfig);
 
 impl Default for LockCfConfig {
@@ -765,12 +662,6 @@ impl Default for LockCfConfig {
     }
 }
 
-impl LockCfConfig {
-    pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        build_cf_opt!(self, CF_LOCK, cache)
-    }
-}
-
 cf_config!(RaftCfConfig);
 
 impl Default for RaftCfConfig {
@@ -827,12 +718,6 @@ impl Default for RaftCfConfig {
     }
 }
 
-impl RaftCfConfig {
-    pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        build_cf_opt!(self, CF_RAFT, cache)
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -860,15 +745,6 @@ impl Default for TitanDbConfig {
 }
 
 impl TitanDbConfig {
-    fn build_opts(&self) -> RocksTitanDbOptions {
-        let mut opts = RocksTitanDbOptions::default();
-        opts.set_dirname(&self.dirname);
-        opts.set_disable_background_gc(self.disable_gc);
-        opts.set_max_background_gc(self.max_background_gc);
-        opts.set_purge_obsolete_files_period(self.purge_obsolete_files_period.as_secs() as usize);
-        opts
-    }
-
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
@@ -1000,87 +876,6 @@ impl Default for DbConfig {
 }
 
 impl DbConfig {
-    pub fn build_opt(&self) -> RocksDbOptions {
-        let mut opts = RocksDbOptions::default();
-        opts.set_wal_recovery_mode(self.wal_recovery_mode);
-        if !self.wal_dir.is_empty() {
-            opts.set_wal_dir(&self.wal_dir);
-        }
-        opts.set_wal_ttl_seconds(self.wal_ttl_seconds);
-        opts.set_wal_size_limit_mb(self.wal_size_limit.as_mb());
-        opts.set_max_total_wal_size(self.max_total_wal_size.0);
-        opts.set_max_background_jobs(self.max_background_jobs);
-        // RocksDB will cap flush and compaction threads to at least one
-        opts.set_max_background_flushes(self.max_background_flushes);
-        opts.set_max_background_compactions(self.max_background_jobs - self.max_background_flushes);
-        opts.set_max_manifest_file_size(self.max_manifest_file_size.0);
-        opts.create_if_missing(self.create_if_missing);
-        opts.set_max_open_files(self.max_open_files);
-        // opts.enable_statistics(self.enable_statistics);
-        opts.set_stats_dump_period_sec(self.stats_dump_period.as_secs() as usize);
-        opts.set_compaction_readahead_size(self.compaction_readahead_size.0);
-        opts.set_max_log_file_size(self.info_log_max_size.0);
-        opts.set_log_file_time_to_roll(self.info_log_roll_time.as_secs());
-        opts.set_keep_log_file_num(self.info_log_keep_log_file_num);
-        // if self.rate_bytes_per_sec.0 > 0 {
-        //     if self.rate_limiter_auto_tuned {
-        //         opts.set_writeampbasedratelimiter_with_auto_tuned(
-        //             self.rate_bytes_per_sec.0 as i64,
-        //             (self.rate_limiter_refill_period.as_millis() * 1000) as i64,
-        //             self.rate_limiter_mode,
-        //             self.rate_limiter_auto_tuned,
-        //         );
-        //     } else {
-        //         opts.set_ratelimiter_with_auto_tuned(
-        //             self.rate_bytes_per_sec.0 as i64,
-        //             (self.rate_limiter_refill_period.as_millis() * 1000) as i64,
-        //             self.rate_limiter_mode,
-        //             self.rate_limiter_auto_tuned,
-        //         );
-        //     }
-        // }
-
-        opts.set_bytes_per_sync(self.bytes_per_sync.0);
-        opts.set_wal_bytes_per_sync(self.wal_bytes_per_sync.0);
-        opts.set_max_subcompactions(self.max_sub_compactions);
-        opts.set_writable_file_max_buffer_size(self.writable_file_max_buffer_size.0 as i32);
-        opts.set_use_direct_io_for_flush_and_compaction(
-            self.use_direct_io_for_flush_and_compaction,
-        );
-        opts.enable_pipelined_write(self.enable_pipelined_write);
-        let enable_multi_batch_write = !self.enable_pipelined_write && !self.enable_unordered_write;
-        opts.enable_multi_batch_write(enable_multi_batch_write);
-        opts.enable_unordered_write(self.enable_unordered_write);
-        opts.set_info_log(RocksdbLogger);
-        opts.set_info_log_level(self.info_log_level.into());
-        if self.titan.enabled {
-            opts.set_titandb_options(&self.titan.build_opts());
-        }
-        opts
-    }
-
-    pub fn build_cf_opts(
-        &self,
-        cache: &Option<Cache>,
-        region_info_accessor: Option<&RegionInfoAccessor>,
-        api_version: ApiVersion,
-    ) -> Vec<(&'static str, RocksCfOptions)> {
-        vec![
-            (
-                CF_DEFAULT,
-                self.defaultcf
-                    .build_opt(cache, region_info_accessor, api_version),
-            ),
-            (CF_LOCK, self.lockcf.build_opt(cache)),
-            (
-                CF_WRITE,
-                self.writecf.build_opt(cache, region_info_accessor),
-            ),
-            // TODO: remove CF_RAFT.
-            (CF_RAFT, self.raftcf.build_opt(cache)),
-        ]
-    }
-
     fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.defaultcf.validate()?;
         self.lockcf.validate()?;
@@ -1194,12 +989,6 @@ impl Default for RaftDefaultCfConfig {
     }
 }
 
-impl RaftDefaultCfConfig {
-    pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        build_cf_opt!(self, CF_DEFAULT, cache)
-    }
-}
-
 // RocksDB Env associate thread pools of multiple instances from the same
 // process. When construct Options, options.env is set to same singleton
 // Env::Default() object. So total max_background_jobs =
@@ -1301,51 +1090,6 @@ impl Default for RaftDbConfig {
 }
 
 impl RaftDbConfig {
-    pub fn build_opt(&self) -> RocksDbOptions {
-        let mut opts = RocksDbOptions::default();
-        opts.set_wal_recovery_mode(self.wal_recovery_mode);
-        if !self.wal_dir.is_empty() {
-            opts.set_wal_dir(&self.wal_dir);
-        }
-        opts.set_wal_ttl_seconds(self.wal_ttl_seconds);
-        opts.set_wal_size_limit_mb(self.wal_size_limit.as_mb());
-        opts.set_max_background_jobs(self.max_background_jobs);
-        opts.set_max_background_flushes(self.max_background_flushes);
-        opts.set_max_background_compactions(self.max_background_jobs - self.max_background_flushes);
-        opts.set_max_total_wal_size(self.max_total_wal_size.0);
-        opts.set_max_manifest_file_size(self.max_manifest_file_size.0);
-        opts.create_if_missing(self.create_if_missing);
-        opts.set_max_open_files(self.max_open_files);
-        // opts.enable_statistics(self.enable_statistics);
-        opts.set_stats_dump_period_sec(self.stats_dump_period.as_secs() as usize);
-        opts.set_compaction_readahead_size(self.compaction_readahead_size.0);
-        opts.set_max_log_file_size(self.info_log_max_size.0);
-        opts.set_log_file_time_to_roll(self.info_log_roll_time.as_secs());
-        opts.set_keep_log_file_num(self.info_log_keep_log_file_num);
-        opts.set_info_log(RaftDbLogger);
-        opts.set_info_log_level(self.info_log_level.into());
-        opts.set_max_subcompactions(self.max_sub_compactions);
-        opts.set_writable_file_max_buffer_size(self.writable_file_max_buffer_size.0 as i32);
-        opts.set_use_direct_io_for_flush_and_compaction(
-            self.use_direct_io_for_flush_and_compaction,
-        );
-        opts.enable_pipelined_write(self.enable_pipelined_write);
-        opts.enable_unordered_write(self.enable_unordered_write);
-        opts.allow_concurrent_memtable_write(self.allow_concurrent_memtable_write);
-        opts.set_bytes_per_sync(self.bytes_per_sync.0);
-        opts.set_wal_bytes_per_sync(self.wal_bytes_per_sync.0);
-        // TODO maybe create a new env for raft engine
-        if self.titan.enabled {
-            opts.set_titandb_options(&self.titan.build_opts());
-        }
-
-        opts
-    }
-
-    pub fn build_cf_opts(&self, cache: &Option<Cache>) -> Vec<(&'static str, RocksCfOptions)> {
-        vec![(CF_DEFAULT, self.defaultcf.build_opt(cache))]
-    }
-
     fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.defaultcf.validate()?;
         if self.enable_unordered_write {
@@ -4220,13 +3964,11 @@ impl ConfigController {
 mod tests {
     use std::{convert::TryInto, sync::Arc};
 
-    use api_version::KvFormat;
     use case_macros::*;
     use grpcio::ResourceQuota;
     use itertools::Itertools;
     use slog::Level;
     use tempfile::Builder;
-    use tikv_kv::RocksEngine as RocksDBEngine;
     use tikv_util::{
         config::VersionTrack,
         logger::{get_log_level, txn_info_logging_enabled},
@@ -4234,13 +3976,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{
-        server::config::ServerConfigManager,
-        storage::{
-            Storage, TestStorageBuilder, lock_manager::MockLockManager,
-            txn::flow_controller::FlowController,
-        },
-    };
+    use crate::server::config::ServerConfigManager;
 
     #[test]
     fn test_case_macro() {
@@ -4645,35 +4381,6 @@ mod tests {
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
         assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
-    }
-
-    #[allow(clippy::type_complexity, dead_code)]
-    fn new_engines<F: KvFormat>(
-        cfg: TikvConfig,
-    ) -> (
-        Storage<RocksDBEngine, MockLockManager, F>,
-        Arc<FlowController>,
-    ) {
-        assert_eq!(F::TAG, cfg.storage.api_version());
-        let engine = RocksDBEngine::new(
-            &cfg.storage.data_dir,
-            Some(cfg.rocksdb.build_opt()),
-            cfg.rocksdb.build_cf_opts(
-                &cfg.storage.block_cache.build_shared_cache(),
-                None,
-                cfg.storage.api_version(),
-            ),
-            true,
-            None,
-        )
-        .unwrap();
-        let storage =
-            TestStorageBuilder::<_, _, F>::from_engine_and_lock_mgr(engine, MockLockManager::new())
-                .config(cfg.storage.clone())
-                .build()
-                .unwrap();
-        let flow_controller = Arc::new(FlowController::NoLimit);
-        (storage, flow_controller)
     }
 
     #[test]
@@ -6094,6 +5801,7 @@ mod tests {
     #[test]
     fn test_large_raft_entry_requires_crossbeam_memtable() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = false;
         cfg.raft_store.raft_entry_max_size = ReadableSize::mb(17);
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -6102,6 +5810,8 @@ mod tests {
         );
 
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = false;
+        cfg.raft_store.raft_entry_max_size = ReadableSize::mb(16);
         cfg.validate().unwrap();
         let controller = ConfigController::new(cfg);
         assert!(

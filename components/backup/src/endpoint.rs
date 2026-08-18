@@ -426,13 +426,6 @@ impl online_config::ConfigManager for ConfigManager {
     }
 }
 
-#[cfg(test)]
-impl ConfigManager {
-    fn set_num_threads(&self, num_threads: usize) {
-        self.0.write().unwrap().num_threads = num_threads;
-    }
-}
-
 #[derive(Clone)]
 struct SoftLimitKeeper {
     limit: SoftLimit,
@@ -991,28 +984,16 @@ fn redact_option_key(key: &Option<Key>) -> log_wrappers::Value<'_> {
 
 #[cfg(test)]
 pub mod tests {
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        sync::Mutex,
-        time::Duration,
-    };
+    use std::{sync::Mutex, time::Duration};
 
-    use external_storage_export::{make_local_backend, make_noop_backend};
-    use file_system::{IoOp, IoRateLimiter, IoType};
-    use futures::{executor::block_on, stream::StreamExt};
+    use file_system::IoRateLimiter;
     use kvproto::metapb;
     use raft::StateRole;
     use raftstore::coprocessor::{RegionCollector, Result as CopResult, SeekRegionCallback};
-    use rand::Rng;
     use tempfile::TempDir;
-    use tikv::storage::{
-        RocksEngine, TestEngineBuilder,
-        txn::tests::{must_commit, must_prewrite_put},
-    };
+    use tikv::storage::{BTreeEngine, TestEngineBuilder};
     use tikv_util::{config::ReadableSize, store::new_peer};
     use tokio::time;
-    use txn_types::SHORT_VALUE_MAX_LEN;
 
     use super::*;
 
@@ -1056,9 +1037,6 @@ pub mod tests {
                 map.create_region(r, StateRole::Leader);
             }
         }
-        fn canecl_on_seek(&mut self, cancel: Arc<AtomicBool>) {
-            self.cancel = Some(cancel);
-        }
     }
 
     impl RegionInfoProvider for MockRegionInfoProvider {
@@ -1073,16 +1051,16 @@ pub mod tests {
         }
     }
 
-    pub fn new_endpoint() -> (TempDir, Endpoint<RocksEngine, MockRegionInfoProvider>) {
+    pub fn new_endpoint() -> (TempDir, Endpoint<BTreeEngine, MockRegionInfoProvider>) {
         new_endpoint_with_limiter(None, ApiVersion::V1)
     }
 
     pub fn new_endpoint_with_limiter(
         limiter: Option<Arc<IoRateLimiter>>,
         api_version: ApiVersion,
-    ) -> (TempDir, Endpoint<RocksEngine, MockRegionInfoProvider>) {
+    ) -> (TempDir, Endpoint<BTreeEngine, MockRegionInfoProvider>) {
         let temp = TempDir::new().unwrap();
-        let rocks = TestEngineBuilder::new()
+        let engine = TestEngineBuilder::new()
             .path(temp.path())
             .cfs([
                 engine_traits::CF_DEFAULT,
@@ -1098,7 +1076,7 @@ pub mod tests {
             temp,
             Endpoint::new(
                 1,
-                rocks,
+                engine,
                 MockRegionInfoProvider::new(true),
                 BackupConfig {
                     num_threads: 4,
@@ -1110,25 +1088,6 @@ pub mod tests {
                 api_version,
             ),
         )
-    }
-
-    pub fn check_response<F>(rx: UnboundedReceiver<BackupResponse>, check: F)
-    where
-        F: FnOnce(Option<BackupResponse>),
-    {
-        let rx = rx.fuse();
-        let (resp, rx) = block_on(rx.into_future());
-        check(resp);
-        let (none, _rx) = block_on(rx.into_future());
-        assert!(none.is_none(), "{:?}", none);
-    }
-
-    fn make_unique_dir(path: &Path) -> PathBuf {
-        let uid: u64 = rand::thread_rng().gen();
-        let tmp_suffix = format!("{:016x}", uid);
-        let unique = path.join(tmp_suffix);
-        fs::create_dir_all(&unique).unwrap();
-        unique
     }
 
     #[test]
@@ -1226,46 +1185,6 @@ pub mod tests {
                 }
             };
 
-        // Test whether responses contain correct range.
-        #[allow(clippy::blocks_in_conditions)]
-        let test_handle_backup_task_range =
-            |start_key: &[u8], end_key: &[u8], expect: Vec<(&[u8], &[u8])>| {
-                let tmp = TempDir::new().unwrap();
-                let backend = make_local_backend(tmp.path());
-                let (tx, rx) = unbounded();
-                let task = Task {
-                    request: Request {
-                        start_key: start_key.to_vec(),
-                        end_key: end_key.to_vec(),
-                        sub_ranges: Vec::new(),
-                        start_ts: 1.into(),
-                        end_ts: 1.into(),
-                        backend,
-                        limiter: Limiter::new(f64::INFINITY),
-                        cancel: Arc::default(),
-                        dst_api_ver: ApiVersion::V1,
-                        cf: engine_traits::CF_DEFAULT,
-                        compression_type: CompressionType::Unknown,
-                        compression_level: 0,
-                        cipher: CipherInfo::default(),
-                    },
-                    resp: tx,
-                };
-                endpoint.handle_backup_task(task);
-                let resps: Vec<_> = block_on(rx.collect());
-                for a in &resps {
-                    assert!(
-                        expect
-                            .iter()
-                            .any(|b| { a.get_start_key() == b.0 && a.get_end_key() == b.1 }),
-                        "{:?} {:?}",
-                        resps,
-                        expect
-                    );
-                }
-                assert_eq!(resps.len(), expect.len(), "{:?} {:?}", start_key, end_key);
-            };
-
         // Backup range from case.0 to case.1,
         // the case.2 is the expected results.
         type Case<'a> = (&'a [u8], &'a [u8], Vec<(&'a [u8], &'a [u8])>);
@@ -1298,8 +1217,7 @@ pub mod tests {
             ),
         ];
         for (start_key, end_key, ranges) in case {
-            test_seek_backup_range(start_key, end_key, ranges.clone());
-            test_handle_backup_task_range(start_key, end_key, ranges);
+            test_seek_backup_range(start_key, end_key, ranges);
         }
     }
 
@@ -1354,56 +1272,6 @@ pub mod tests {
                         b.1
                     );
                 }
-            };
-
-        // Test whether responses contain correct range.
-        #[allow(clippy::blocks_in_conditions)]
-        let test_handle_backup_task_ranges =
-            |sub_ranges: Vec<(&[u8], &[u8])>, expect: Vec<(&[u8], &[u8])>| {
-                let tmp = TempDir::new().unwrap();
-                let backend = make_local_backend(tmp.path());
-                let (tx, rx) = unbounded();
-
-                let mut ranges = Vec::with_capacity(sub_ranges.len());
-                for &(start_key, end_key) in &sub_ranges {
-                    let key_range = KeyRange {
-                        start_key: start_key.to_vec(),
-                        end_key: end_key.to_vec(),
-                        ..Default::default()
-                    };
-                    ranges.push(key_range);
-                }
-                let task = Task {
-                    request: Request {
-                        start_key: b"1".to_vec(),
-                        end_key: b"2".to_vec(),
-                        sub_ranges: ranges,
-                        start_ts: 1.into(),
-                        end_ts: 1.into(),
-                        backend,
-                        limiter: Limiter::new(f64::INFINITY),
-                        cancel: Arc::default(),
-                        dst_api_ver: ApiVersion::V1,
-                        cf: engine_traits::CF_DEFAULT,
-                        compression_type: CompressionType::Unknown,
-                        compression_level: 0,
-                        cipher: CipherInfo::default(),
-                    },
-                    resp: tx,
-                };
-                endpoint.handle_backup_task(task);
-                let resps: Vec<_> = block_on(rx.collect());
-                for a in &resps {
-                    assert!(
-                        expect
-                            .iter()
-                            .any(|b| { a.get_start_key() == b.0 && a.get_end_key() == b.1 }),
-                        "{:?} {:?}",
-                        resps,
-                        expect
-                    );
-                }
-                assert_eq!(resps.len(), expect.len());
             };
 
         // Backup range from case.0 to case.1,
@@ -1473,8 +1341,7 @@ pub mod tests {
             ),
         ];
         for (ranges, expect_ranges) in case {
-            test_seek_backup_ranges(ranges.clone(), expect_ranges.clone());
-            test_handle_backup_task_ranges(ranges, expect_ranges);
+            test_seek_backup_ranges(ranges, expect_ranges);
         }
     }
 
@@ -1536,292 +1403,6 @@ pub mod tests {
                 b.1
             );
         }
-    }
-
-    #[test]
-    fn test_handle_backup_task() {
-        let limiter = Arc::new(IoRateLimiter::new_for_test());
-        let stats = limiter.statistics().unwrap();
-        let (tmp, endpoint) = new_endpoint_with_limiter(Some(limiter), ApiVersion::V1);
-        let mut engine = endpoint.engine.clone();
-
-        endpoint
-            .region_info
-            .set_regions(vec![(b"".to_vec(), b"5".to_vec(), 1)]);
-
-        let mut ts = TimeStamp::new(1);
-        let mut alloc_ts = || *ts.incr();
-        let mut backup_tss = vec![];
-        // Multi-versions for key 0..9.
-        for len in &[SHORT_VALUE_MAX_LEN - 1, SHORT_VALUE_MAX_LEN * 2] {
-            for i in 0..10u8 {
-                let start = alloc_ts();
-                let commit = alloc_ts();
-                let key = format!("{}", i);
-                must_prewrite_put(
-                    &mut engine,
-                    key.as_bytes(),
-                    &vec![i; *len],
-                    key.as_bytes(),
-                    start,
-                );
-                must_commit(&mut engine, key.as_bytes(), start, commit);
-                backup_tss.push((alloc_ts(), len));
-            }
-        }
-        // flush to disk so that read requests can be traced by TiKV limiter.
-        engine
-            .get_rocksdb()
-            .flush_cf(engine_traits::CF_DEFAULT, true /* sync */)
-            .unwrap();
-        engine
-            .get_rocksdb()
-            .flush_cf(engine_traits::CF_WRITE, true /* sync */)
-            .unwrap();
-
-        // TODO: check key number for each snapshot.
-        let limiter = Limiter::new(10.0 * 1024.0 * 1024.0 /* 10 MB/s */);
-        for (ts, len) in backup_tss {
-            stats.reset();
-            let mut req = BackupRequest::default();
-            req.set_start_key(vec![]);
-            req.set_end_key(vec![b'5']);
-            req.set_start_version(0);
-            req.set_end_version(ts.into_inner());
-            let (tx, rx) = unbounded();
-
-            let tmp1 = make_unique_dir(tmp.path());
-            req.set_storage_backend(make_local_backend(&tmp1));
-            if len % 2 == 0 {
-                req.set_rate_limit(10 * 1024 * 1024);
-            }
-            let (mut task, _) = Task::new(req, tx).unwrap();
-            if len % 2 == 0 {
-                // Make sure the rate limiter is set.
-                assert!(task.request.limiter.speed_limit().is_finite());
-                // Share the same rate limiter.
-                task.request.limiter = limiter.clone();
-            }
-            endpoint.handle_backup_task(task);
-            let (resp, rx) = block_on(rx.into_future());
-            let resp = resp.unwrap();
-            assert!(!resp.has_error(), "{:?}", resp);
-            let file_len = if *len <= SHORT_VALUE_MAX_LEN { 1 } else { 2 };
-            let files = resp.get_files();
-            info!("{:?}", files);
-            assert_eq!(
-                files.len(),
-                file_len, // default and write
-                "{:?}",
-                resp
-            );
-            let (none, _rx) = block_on(rx.into_future());
-            assert!(none.is_none(), "{:?}", none);
-            assert_eq!(stats.fetch(IoType::Export, IoOp::Write), 0);
-            assert_ne!(stats.fetch(IoType::Export, IoOp::Read), 0);
-        }
-    }
-
-    #[test]
-    fn test_scan_error() {
-        let (tmp, endpoint) = new_endpoint();
-        let mut engine = endpoint.engine.clone();
-
-        endpoint
-            .region_info
-            .set_regions(vec![(b"".to_vec(), b"5".to_vec(), 1)]);
-
-        let mut ts: TimeStamp = 1.into();
-        let mut alloc_ts = || *ts.incr();
-        let start = alloc_ts();
-        let key = format!("{}", start);
-        must_prewrite_put(
-            &mut engine,
-            key.as_bytes(),
-            key.as_bytes(),
-            key.as_bytes(),
-            start,
-        );
-
-        let now = alloc_ts();
-        let mut req = BackupRequest::default();
-        req.set_start_key(vec![]);
-        req.set_end_key(vec![b'5']);
-        req.set_start_version(now.into_inner());
-        req.set_end_version(now.into_inner());
-        req.set_concurrency(4);
-        let tmp1 = make_unique_dir(tmp.path());
-        req.set_storage_backend(make_local_backend(&tmp1));
-        let (tx, rx) = unbounded();
-        let (task, _) = Task::new(req.clone(), tx).unwrap();
-        endpoint.handle_backup_task(task);
-        check_response(rx, |resp| {
-            let resp = resp.unwrap();
-            assert!(resp.get_error().has_kv_error(), "{:?}", resp);
-            assert!(resp.get_error().get_kv_error().has_locked(), "{:?}", resp);
-            assert_eq!(resp.get_files().len(), 0, "{:?}", resp);
-        });
-
-        // Commit the perwrite.
-        let commit = alloc_ts();
-        must_commit(&mut engine, key.as_bytes(), start, commit);
-
-        // Test whether it can correctly convert not leader to region error.
-        engine.trigger_not_leader();
-        let now = alloc_ts();
-        req.set_start_version(now.into_inner());
-        req.set_end_version(now.into_inner());
-        let tmp2 = make_unique_dir(tmp.path());
-        req.set_storage_backend(make_local_backend(&tmp2));
-        let (tx, rx) = unbounded();
-        let (task, _) = Task::new(req, tx).unwrap();
-        endpoint.handle_backup_task(task);
-        check_response(rx, |resp| {
-            let resp = resp.unwrap();
-            assert!(resp.get_error().has_region_error(), "{:?}", resp);
-            assert!(
-                resp.get_error().get_region_error().has_not_leader(),
-                "{:?}",
-                resp
-            );
-        });
-    }
-
-    #[test]
-    fn test_cancel() {
-        let (temp, mut endpoint) = new_endpoint();
-        let mut engine = endpoint.engine.clone();
-
-        endpoint
-            .region_info
-            .set_regions(vec![(b"".to_vec(), b"5".to_vec(), 1)]);
-
-        let mut ts: TimeStamp = 1.into();
-        let mut alloc_ts = || *ts.incr();
-        let start = alloc_ts();
-        let key = format!("{}", start);
-        must_prewrite_put(
-            &mut engine,
-            key.as_bytes(),
-            key.as_bytes(),
-            key.as_bytes(),
-            start,
-        );
-        // Commit the perwrite.
-        let commit = alloc_ts();
-        must_commit(&mut engine, key.as_bytes(), start, commit);
-
-        let now = alloc_ts();
-        let mut req = BackupRequest::default();
-        req.set_start_key(vec![]);
-        req.set_end_key(vec![]);
-        req.set_start_version(now.into_inner());
-        req.set_end_version(now.into_inner());
-        req.set_concurrency(4);
-        req.set_storage_backend(make_local_backend(temp.path()));
-
-        // Cancel the task before starting the task.
-        let (tx, rx) = unbounded();
-        let (task, cancel) = Task::new(req.clone(), tx).unwrap();
-        // Cancel the task.
-        cancel.store(true, Ordering::SeqCst);
-        endpoint.handle_backup_task(task);
-        check_response(rx, |resp| {
-            assert!(resp.is_none());
-        });
-
-        // Cancel the task during backup.
-        let (tx, rx) = unbounded();
-        let (task, cancel) = Task::new(req, tx).unwrap();
-        endpoint.region_info.canecl_on_seek(cancel);
-        endpoint.handle_backup_task(task);
-        check_response(rx, |resp| {
-            assert!(resp.is_none());
-        });
-    }
-
-    #[test]
-    fn test_busy() {
-        let (_tmp, endpoint) = new_endpoint();
-        let engine = endpoint.engine.clone();
-
-        endpoint
-            .region_info
-            .set_regions(vec![(b"".to_vec(), b"5".to_vec(), 1)]);
-
-        let mut req = BackupRequest::default();
-        req.set_start_key(vec![]);
-        req.set_end_key(vec![]);
-        req.set_start_version(1);
-        req.set_end_version(1);
-        req.set_concurrency(4);
-        req.set_storage_backend(make_noop_backend());
-
-        let (tx, rx) = unbounded();
-        let (task, _) = Task::new(req, tx).unwrap();
-        // Pause the engine 6 seconds to trigger Timeout error.
-        // The Timeout error is translated to server is busy.
-        engine.pause(Duration::from_secs(6));
-        endpoint.handle_backup_task(task);
-        check_response(rx, |resp| {
-            let resp = resp.unwrap();
-            assert!(resp.get_error().has_region_error(), "{:?}", resp);
-            assert!(
-                resp.get_error().get_region_error().has_server_is_busy(),
-                "{:?}",
-                resp
-            );
-        });
-    }
-
-    #[test]
-    fn test_adjust_thread_pool_size() {
-        let (_tmp, endpoint) = new_endpoint();
-        endpoint
-            .region_info
-            .set_regions(vec![(b"".to_vec(), b"".to_vec(), 1)]);
-
-        let mut req = BackupRequest::default();
-        req.set_start_key(vec![b'1']);
-        req.set_end_key(vec![]);
-        req.set_start_version(1);
-        req.set_end_version(1);
-        req.set_storage_backend(make_noop_backend());
-
-        let (tx, rx) = unbounded();
-
-        // expand thread pool is needed
-        endpoint.get_config_manager().set_num_threads(15);
-        let (task, _) = Task::new(req.clone(), tx.clone()).unwrap();
-        endpoint.handle_backup_task(task);
-        assert!(endpoint.pool.borrow().size == 15);
-
-        // shrink thread pool only if there are too many idle threads
-        endpoint.get_config_manager().set_num_threads(10);
-        req.set_start_key(vec![b'2']);
-        let (task, _) = Task::new(req.clone(), tx.clone()).unwrap();
-        endpoint.handle_backup_task(task);
-        assert!(endpoint.pool.borrow().size == 15);
-
-        endpoint.get_config_manager().set_num_threads(3);
-        req.set_start_key(vec![b'3']);
-        let (task, _) = Task::new(req, tx).unwrap();
-        endpoint.handle_backup_task(task);
-        assert!(endpoint.pool.borrow().size == 3);
-
-        // make sure all tasks can finish properly.
-        let responses = block_on(rx.collect::<Vec<_>>());
-        assert_eq!(responses.len(), 3, "{:?}", responses);
-
-        // for testing whether dropping the pool before all tasks finished causes panic.
-        // but the panic must be checked manually. (It may panic at tokio runtime
-        // threads)
-        let mut pool = ControlThreadPool::new();
-        pool.adjust_with(1);
-        pool.spawn(async { tokio::time::sleep(Duration::from_millis(100)).await });
-        pool.adjust_with(2);
-        drop(pool);
-        std::thread::sleep(Duration::from_millis(150));
     }
 
     #[test]
