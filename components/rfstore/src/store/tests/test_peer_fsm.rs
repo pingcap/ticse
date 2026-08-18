@@ -3211,7 +3211,8 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = Vec::new();
         let mut apply_msgs = ApplyMsgs::default();
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.legacy_extra_cf_safe_split_only = false;
         let mut destroying = HashSet::default();
         let scene = match case_name {
             "online" => PreprocessScene::Online {
@@ -3276,6 +3277,84 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             other => panic!("{} unexpected apply msg: {:?}", case_name, other),
         }
     }
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_preprocess_rejects_unsafe_legacy_extra_cf_split_without_mutation() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+
+    let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let region = fsm.peer.region().clone();
+    let entry_index = fsm.peer.get_store().snapshot_index() + 1;
+    let entry = build_batch_split_entry(
+        &region,
+        tikv_util::codec::bytes::encode_bytes(b"k50000"),
+        1000,
+        vec![1001, 1002, 1003],
+        entry_index,
+        7,
+    );
+
+    let raft = raft_ctx.global.engines.raft.clone();
+    let kv = raft_ctx.global.engines.kv.clone();
+    let router = raft_ctx.global.router.clone();
+    let mut raft_wb = rfengine::WriteBatch::new();
+    let mut remove_dependents = Vec::new();
+    let mut apply_msgs = ApplyMsgs::default();
+    let cfg = Config::default();
+    let mut destroying = HashSet::default();
+    let mut ctx = PreprocessContext {
+        store_id: fsm.peer.peer.get_store_id(),
+        raft: &raft,
+        raft_wb: &mut raft_wb,
+        remove_dependents: &mut remove_dependents,
+        apply_msgs: &mut apply_msgs,
+        cfg: &cfg,
+        destroying: &mut destroying,
+        scene: PreprocessScene::Online {
+            kv: &kv,
+            router: &router,
+        },
+    };
+
+    let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+    let original_meta_seq = preprocess_ref.shard_meta.as_ref().unwrap().seq;
+    let original_meta_ver = preprocess_ref.shard_meta.as_ref().unwrap().ver;
+    let original_region_ver = preprocess_ref.region.get_region_epoch().get_version();
+    let original_last_split_idx = *preprocess_ref.last_committed_split_idx;
+
+    let result = preprocess_ref.preprocess_committed_entry(&mut ctx, &entry);
+
+    assert!(matches!(
+        result,
+        PreprocessResult::Rejected {
+            reason: RejectedReason::PreprocessError,
+            report_err: Some(_),
+        }
+    ));
+    assert!(ctx.raft_wb.is_empty());
+    assert!(ctx.apply_msgs.is_empty());
+    assert!(preprocess_ref.preprocessed_region.is_none());
+    assert_eq!(
+        preprocess_ref.shard_meta.as_ref().unwrap().seq,
+        original_meta_seq
+    );
+    assert_eq!(
+        preprocess_ref.shard_meta.as_ref().unwrap().ver,
+        original_meta_ver
+    );
+    assert_eq!(
+        preprocess_ref.region.get_region_epoch().get_version(),
+        original_region_ver
+    );
+    assert_eq!(
+        *preprocess_ref.last_committed_split_idx,
+        original_last_split_idx
+    );
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();

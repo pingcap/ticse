@@ -26,7 +26,7 @@ pub use raftstore::store::util::is_region_initialized;
 use slog::{Key, Record, Serializer};
 use tikv_util::{
     box_err,
-    codec::bytes::decode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     debug, error,
     sys::thread::Pid,
     time::{Instant, InstantExt},
@@ -368,6 +368,49 @@ pub fn raw_end_key(region: &metapb::Region) -> Vec<u8> {
     decode_bytes(&mut slice, false).unwrap()
 }
 
+fn decode_canonical_split_bound(
+    encoded: &[u8],
+) -> std::result::Result<Vec<u8>, kvengine::LegacyExtraCfSplitKeyError> {
+    let mut remainder = encoded;
+    let raw = decode_bytes(&mut remainder, false)
+        .map_err(|_| kvengine::LegacyExtraCfSplitKeyError::InvalidEncoding)?;
+    if !remainder.is_empty() || encode_bytes(&raw) != encoded {
+        return Err(kvengine::LegacyExtraCfSplitKeyError::InvalidEncoding);
+    }
+    Ok(raw)
+}
+
+/// Strictly validates encoded split keys before rfstore can request IDs from
+/// PD or replay a committed split. The returned raw keys are canonical and can
+/// be passed to kvengine without repeating memcomparable decoding.
+pub(crate) fn validate_encoded_legacy_extra_cf_split_keys(
+    region: &metapb::Region,
+    split_keys: &[Vec<u8>],
+    safe_split_only: bool,
+) -> std::result::Result<Vec<Vec<u8>>, kvengine::LegacyExtraCfSplitKeyError> {
+    let raw_start = if region.start_key.is_empty() {
+        EMPTY_KEY.to_vec()
+    } else {
+        decode_canonical_split_bound(region.get_start_key())?
+    };
+    let raw_end = if region.end_key.is_empty() {
+        RAW_INITIAL_END_KEY.to_vec()
+    } else {
+        decode_canonical_split_bound(region.get_end_key())?
+    };
+    let raw_split_keys = split_keys
+        .iter()
+        .map(|key| decode_canonical_split_bound(key))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    kvengine::validate_legacy_extra_cf_split_keys(
+        &raw_start,
+        &raw_end,
+        &raw_split_keys,
+        safe_split_only,
+    )?;
+    Ok(raw_split_keys)
+}
+
 pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
 }
@@ -706,5 +749,55 @@ mod tests {
         mismatch_err.set_request_peer_id(1);
         mismatch_err.set_store_peer_id(2);
         assert_eq!(region_err.get_mismatch_peer_id(), &mismatch_err);
+    }
+
+    fn encoded_key(raw: &[u8]) -> Vec<u8> {
+        encode_bytes(raw)
+    }
+
+    #[test]
+    fn test_validate_encoded_legacy_extra_cf_split_keys() {
+        let mut region = metapb::Region::default();
+        region.set_start_key(encoded_key(b"x\0\0\0"));
+        region.set_end_key(encoded_key(b"x\0\0\x02"));
+
+        let ordinary = vec![encoded_key(b"x\0\0\x01d_1_t3_row")];
+        let err =
+            validate_encoded_legacy_extra_cf_split_keys(&region, &ordinary, true).unwrap_err();
+        assert_eq!(
+            err,
+            kvengine::LegacyExtraCfSplitKeyError::LegacyExtraCfUnsafe
+        );
+
+        let boundary = vec![encoded_key(b"x\0\0\x01")];
+        validate_encoded_legacy_extra_cf_split_keys(&region, &boundary, true).unwrap();
+
+        let tidb_user_keys = vec![
+            encoded_key(b"x\0\0\x01n"),
+            encoded_key(b"x\0\0\x01t\x80\0\0\0\xfe"),
+        ];
+        validate_encoded_legacy_extra_cf_split_keys(&region, &tidb_user_keys, true).unwrap();
+
+        let trailing = vec![{
+            let mut key = encoded_key(b"x\0\0\x01");
+            key.push(0);
+            key
+        }];
+        assert_eq!(
+            validate_encoded_legacy_extra_cf_split_keys(&region, &trailing, true).unwrap_err(),
+            kvengine::LegacyExtraCfSplitKeyError::InvalidEncoding
+        );
+
+        let out_of_region = vec![encoded_key(b"x\0\0\x02")];
+        assert_eq!(
+            validate_encoded_legacy_extra_cf_split_keys(&region, &out_of_region, true).unwrap_err(),
+            kvengine::LegacyExtraCfSplitKeyError::OutOfRegion
+        );
+
+        let unordered = vec![encoded_key(b"x\0\0\x01"), encoded_key(b"x\0\0\x01")];
+        assert_eq!(
+            validate_encoded_legacy_extra_cf_split_keys(&region, &unordered, true).unwrap_err(),
+            kvengine::LegacyExtraCfSplitKeyError::Unordered
+        );
     }
 }

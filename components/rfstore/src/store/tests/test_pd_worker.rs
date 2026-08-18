@@ -13,7 +13,10 @@ use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use futures::executor::block_on;
 use health_controller::HealthController;
-use kvproto::pdpb::RegionHeartbeatResponse;
+use kvproto::{
+    metapb,
+    pdpb::{RegionHeartbeatResponse, SplitReason},
+};
 use pd_client::{Error, PdClient, PdFuture};
 use raftstore::store::SplitConfigManager;
 use resource_control::TransferLeaderLimiter;
@@ -28,7 +31,7 @@ use yatp::task::future;
 use crate::{
     RaftRouter,
     store::{
-        Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines,
+        Callback, Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines,
         worker::AutoSplitController,
     },
 };
@@ -101,6 +104,82 @@ impl Drop for TestPdRunnerSuite {
         self.pd_worker.stop();
         self.background_worker.stop();
     }
+}
+
+#[test]
+fn test_unsafe_legacy_extra_cf_split_is_rejected_before_pd_id_request() {
+    struct CountingPdClient {
+        ask_batch_split_calls: AtomicUsize,
+    }
+
+    impl GetSecurityManager for CountingPdClient {}
+    impl PdClient for CountingPdClient {
+        fn get_cluster_id(&self) -> pd_client::Result<u64> {
+            Ok(1)
+        }
+
+        fn handle_region_heartbeat_response(
+            &self,
+            _store_id: u64,
+            _f: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
+        ) -> PdFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ask_batch_split(
+            &self,
+            _region: metapb::Region,
+            _count: usize,
+            _reason: SplitReason,
+        ) -> PdFuture<kvproto::pdpb::AskBatchSplitResponse> {
+            self.ask_batch_split_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(Error::Other(box_err!("unexpected PD ID request"))) })
+        }
+    }
+
+    let pd = Arc::new(CountingPdClient {
+        ask_batch_split_calls: AtomicUsize::new(0),
+    });
+    let suite = TestPdRunnerSuite::with_pd_client(pd.clone());
+
+    let mut region = metapb::Region::default();
+    region.set_id(1);
+    region.mut_region_epoch().set_version(1);
+    region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"x\0\0\0"));
+    region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"x\0\0\x02"));
+    let mut peer = metapb::Peer::default();
+    peer.set_id(1);
+    peer.set_store_id(1);
+    region.mut_peers().push(peer.clone());
+
+    let callback_calls = Arc::new(AtomicUsize::new(0));
+    let calls = callback_calls.clone();
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::AskBatchSplit {
+            region,
+            split_keys: vec![tikv_util::codec::bytes::encode_bytes(
+                b"x\0\0\x01d_1_t3_row",
+            )],
+            peer,
+            right_derive: true,
+            callback: Callback::write(Box::new(move |resp| {
+                assert!(resp.response.get_header().has_error());
+                calls.fetch_add(1, Ordering::SeqCst);
+            })),
+            reason: SplitReason::Admin,
+        })
+        .unwrap();
+
+    for _ in 0..50 {
+        if callback_calls.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(callback_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pd.ask_batch_split_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

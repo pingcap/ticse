@@ -191,6 +191,15 @@ Why:
   `raw_key + BigEndian(!start_ts)`.
 - Readers remain backward-compatible with the legacy `reverse_bits` format
   for historical data written before the encoding switch.
+- Because the legacy suffix is not prefix-safe, the startup-only
+  `legacy_extra_cf_safe_split_only` option defaults to fail-closed: raw split
+  keys must be exact API v2 transaction keyspace boundaries or TiDB `m`/`t`
+  range split keys before shard metadata is mutated. This preserves TiDB
+  splitting in both SYSTEM and user keyspaces, including the exact `n`/`u`
+  range ends. The exception relies on workload-owned keyspaces: TiDB owns
+  `m`/`t`, while new db9 storage keys use `_` or `d` prefixes and remain
+  restricted to keyspace boundaries. Test-only engine constructors explicitly
+  disable this guard when they exercise arbitrary within-keyspace splits.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:

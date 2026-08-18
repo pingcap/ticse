@@ -81,10 +81,14 @@ use super::*;
 use crate::{
     RaftRouter,
     errors::*,
-    store::metrics::{
-        COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
-        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
-        record_txn_file_split_denied,
+    store::{
+        metrics::{
+            COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC,
+            ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
+            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_legacy_extra_cf_split_rejected,
+            record_txn_file_split_denied,
+        },
+        util::validate_encoded_legacy_extra_cf_split_keys,
     },
 };
 
@@ -3080,6 +3084,26 @@ impl PreprocessRef<'_> {
                 "entry.index" => entry.index,
             );
             return Ok(());
+        }
+        let split_keys = req
+            .get_admin_request()
+            .get_splits()
+            .get_requests()
+            .iter()
+            .map(|request| request.get_split_key().to_vec())
+            .collect::<Vec<_>>();
+        if let Err(reason) = validate_encoded_legacy_extra_cf_split_keys(
+            self.get_preprocessed_region(),
+            &split_keys,
+            ctx.cfg.legacy_extra_cf_safe_split_only,
+        ) {
+            record_legacy_extra_cf_split_rejected("preprocess", reason);
+            warn!(
+                "{} preprocess_pending_splits denied unsafe split", tag;
+                "reason" => reason.metric_label(),
+                "split_key_count" => split_keys.len(),
+            );
+            return Err(box_err!("legacy EXTRA_CF split rejected: {}", reason));
         }
         if shard_meta.has_txn_file_locks() {
             // Keep this path side-effect free. Periodic split-check ticks may

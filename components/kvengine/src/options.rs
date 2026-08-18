@@ -146,6 +146,10 @@ pub struct Options {
     /// Enable gc lock & extra cf.
     pub gc_lock_extra_cf: bool,
 
+    /// While legacy EXTRA_CF transaction-status keys are still written, allow
+    /// only API v2 keyspace boundaries and TiDB-owned key-range splits.
+    pub legacy_extra_cf_safe_split_only: bool,
+
     /// Threshold of low available space. Reject some requests when available
     /// space is lower than this.
     pub low_space_threshold: u64,
@@ -205,6 +209,7 @@ impl Default for Options {
             fts_new_index_use_legacy_field_layout: AtomicBool::new(true),
             read_columnar: false,
             gc_lock_extra_cf: true,
+            legacy_extra_cf_safe_split_only: true,
             low_space_threshold: 0,
             file_ttl: 1800, // 30 minutes
         }

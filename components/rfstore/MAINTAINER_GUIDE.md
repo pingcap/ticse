@@ -824,6 +824,17 @@ Split flow (high level).
   without scheduling background work.
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
   longer enqueues active resolve from the split request path.
+- While legacy EXTRA_CF transaction-status keys are possible, encoded split
+  keys are decoded and checked for canonical encoding, Region bounds, ordering,
+  and a prefix-safe boundary before requesting PD IDs. Exact API v2 keyspace
+  boundaries and TiDB `m`/`t` range split keys are allowed in both SYSTEM and
+  user keyspaces, including the exact `n`/`u` range ends. New db9 key families
+  use `_` or `d` prefixes and remain restricted to keyspace boundaries. The
+  same validator runs during replay preprocess, and kvengine repeats the
+  raw-key check before shard mutation.
+  Rejections use the
+  `tikv_rfstore_legacy_extra_cf_split_rejected_total{phase,reason}` counter and
+  include the Region and reason in warning logs.
 - `on_maintenance_tick` is the only periodic scheduling path for active
   resolve. It keeps follower maintenance intact, does not wait for the live
   shard to reach `initial_flushed`, deduplicates in-flight work before lock
