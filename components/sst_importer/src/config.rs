@@ -36,24 +36,6 @@ impl Default for Config {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_num_threads() {
-        assert_eq!(
-            Config::default().num_threads,
-            default_num_threads(SysQuota::cpu_cores_quota())
-        );
-        assert_eq!(default_num_threads(0.5), 1);
-        assert_eq!(default_num_threads(3.0), 3);
-        assert_eq!(default_num_threads(7.0), 7);
-        assert_eq!(default_num_threads(15.0), 8);
-        assert_eq!(default_num_threads(31.0), 8);
-    }
-}
-
 impl Config {
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         let default_cfg = Config::default();
@@ -79,5 +61,23 @@ impl Config {
             self.memory_use_ratio = default_cfg.memory_use_ratio;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_num_threads() {
+        assert_eq!(
+            Config::default().num_threads,
+            default_num_threads(SysQuota::cpu_cores_quota())
+        );
+        assert_eq!(default_num_threads(0.5), 1);
+        assert_eq!(default_num_threads(3.0), 3);
+        assert_eq!(default_num_threads(7.0), 7);
+        assert_eq!(default_num_threads(15.0), 8);
+        assert_eq!(default_num_threads(31.0), 8);
     }
 }
