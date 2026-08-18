@@ -1759,7 +1759,7 @@ impl StatusServer {
                 let outer_ranges = vec![(outer_start, outer_end)];
                 // Always build memtable data for all versions.
                 let build_start = Instant::now_coarse();
-                let mem_data = snap_access.build_mem_data(&outer_ranges, u64::MAX);
+                let (mem_data, _) = snap_access.build_mem_data(&outer_ranges, u64::MAX);
                 let (_, snap_data) = snap_access.marshal(&outer_ranges, false, false);
                 let mem_data_len = mem_data.len();
                 let snap_data_len = snap_data.len();

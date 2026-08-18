@@ -1599,17 +1599,12 @@ impl SnapAccessCore {
         cs.write_to_bytes().unwrap()
     }
 
-    pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
-        self.build_mem_data_and_detect_newer_ts(outer_ranges, start_ts)
-            .0
-    }
-
     /// Builds remote memtable data and reports whether serialization skipped a
     /// WRITE_CF version newer than `start_ts`.
     ///
     /// Remote cache admission needs this evidence because skipped versions are
     /// intentionally absent from the serialized memtable data.
-    pub fn build_mem_data_and_detect_newer_ts(
+    pub fn build_mem_data(
         &self,
         outer_ranges: &[(Bytes, Bytes)],
         start_ts: u64,
@@ -5612,7 +5607,7 @@ mod tests {
                 shard.set_data(builder.build());
                 let snap_access = shard.new_snap_access();
 
-                snap_access.build_mem_data(&outer_ranges, u64::MAX)
+                snap_access.build_mem_data(&outer_ranges, u64::MAX).0
             };
             let format_ver = mem_bin.as_slice().get_u32_le();
             prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V2);
@@ -5860,10 +5855,10 @@ mod tests {
             Bytes::from(kb.i_to_outer_key(1)),
         )];
 
-        let (_, met_newer_ts) = snap.build_mem_data_and_detect_newer_ts(&ranges, 50);
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 50);
         assert!(met_newer_ts);
 
-        let (_, met_newer_ts) = snap.build_mem_data_and_detect_newer_ts(&ranges, 100);
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 100);
         assert!(!met_newer_ts);
     }
 

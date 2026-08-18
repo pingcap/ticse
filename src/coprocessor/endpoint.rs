@@ -2158,7 +2158,7 @@ impl<E: Engine> Endpoint<E> {
                         false,
                     )?;
                     let mut resp = coppb::DelegateResponse::default();
-                    let mem_data = snap_access.build_mem_data(&ranges, req.start_ts);
+                    let (mem_data, _) = snap_access.build_mem_data(&ranges, req.start_ts);
                     resp.set_mem_table_data(mem_data);
                     let (_, snapshot) = snap_access.marshal(ranges.as_slice(), true, false);
                     resp.set_snapshot(snapshot);

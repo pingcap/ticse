@@ -1077,7 +1077,7 @@ impl RemoteDagDispatcher {
 
     async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body, met_newer_ts) = encode_remote_request_body_and_detect_newer_ts(
+        let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
             &self.ranges,
             self.req.start_ts,
@@ -1378,20 +1378,8 @@ pub fn encode_remote_request_body(
     start_ts: u64,
     snap: &SnapAccess,
     cache_key: bool,
-) -> (String, Vec<u8>) {
-    let (key, body, _) =
-        encode_remote_request_body_and_detect_newer_ts(cop_req, ranges, start_ts, snap, cache_key);
-    (key, body)
-}
-
-fn encode_remote_request_body_and_detect_newer_ts(
-    cop_req: &[u8],
-    ranges: &[(Bytes, Bytes)],
-    start_ts: u64,
-    snap: &SnapAccess,
-    cache_key: bool,
 ) -> (String, Vec<u8>, bool) {
-    let (mem_data, met_newer_ts) = snap.build_mem_data_and_detect_newer_ts(ranges, start_ts);
+    let (mem_data, met_newer_ts) = snap.build_mem_data(ranges, start_ts);
     let (key, snap_data) = snap.marshal(ranges, true, cache_key);
     let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
     (key, req_body, met_newer_ts)

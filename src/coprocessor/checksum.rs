@@ -60,7 +60,7 @@ impl<S: Snapshot> ChecksumContext<S> {
                     );
                     kv_ranges.push(kv_range)
                 }
-                let (key, req_body) = encode_remote_request_body(
+                let (key, req_body, _) = encode_remote_request_body(
                     &remote_req.cop_req,
                     kv_ranges.as_slice(),
                     start_ts,
