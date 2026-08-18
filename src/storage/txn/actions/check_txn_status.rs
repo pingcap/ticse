@@ -245,11 +245,13 @@ pub async fn rollback_shared_lock(
         }
         _ => {
             return if shared_locks.is_empty() {
-                txn.lock_updates
-                    .push(crate::storage::mvcc::LockStateUpdate::Deleted(key.clone()));
-                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+                Ok(txn.delete_shared_lock_wrapper(key, TimeStamp::zero()))
             } else {
-                txn.put_shared_locks(key.clone(), &shared_locks, false);
+                txn.put_shared_locks(
+                    key.clone(),
+                    shared_locks,
+                    crate::storage::mvcc::SharedLockWriteKind::ExistingHolderStateChanged,
+                );
                 Ok(None)
             };
         }
@@ -275,11 +277,13 @@ pub async fn rollback_shared_lock(
     }
 
     if shared_locks.is_empty() {
-        txn.lock_updates
-            .push(crate::storage::mvcc::LockStateUpdate::Deleted(key.clone()));
-        Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+        Ok(txn.delete_shared_lock_wrapper(key, TimeStamp::zero()))
     } else {
-        txn.put_shared_locks(key.clone(), &shared_locks, false);
+        txn.put_shared_locks(
+            key.clone(),
+            shared_locks,
+            crate::storage::mvcc::SharedLockWriteKind::ExistingHolderStateChanged,
+        );
         Ok(None)
     }
 }

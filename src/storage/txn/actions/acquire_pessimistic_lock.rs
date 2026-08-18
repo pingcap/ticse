@@ -11,7 +11,8 @@ use txn_types::{
 use crate::storage::{
     Snapshot,
     mvcc::{
-        ErrorInner, MvccTxn, Result as MvccResult, SharedLocksShrinkReason, SnapshotReader,
+        ErrorInner, MvccTxn, Result as MvccResult, SharedLockWriteKind, SharedLocksShrinkReason,
+        SnapshotReader,
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
     },
     txn::{
@@ -371,14 +372,14 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // do it when val exists
     if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
-            let (mut shared_locks, is_new) = match current_shared_locks {
-                Some(l) => (l, false),
-                None => (SharedLocks::new(), true),
+            let (mut shared_locks, kind) = match current_shared_locks {
+                Some(l) => (l, SharedLockWriteKind::ExistingHolderStateChanged),
+                None => (SharedLocks::new(), SharedLockWriteKind::NewWrapper),
             };
             shared_locks
                 .insert_lock(lock.into_lock())
                 .map_err(crate::storage::mvcc::Error::from)?;
-            txn.put_shared_locks(key, &shared_locks, is_new);
+            txn.put_shared_locks(key, shared_locks, kind);
         } else if solo_holder_upgrade {
             txn.put_pessimistic_lock_with_shared_lifecycle(key, lock);
         } else {
@@ -597,7 +598,11 @@ async fn handle_existing_shared_lock<S: Snapshot>(
         shared_locks
             .update_lock(lock.into_lock())
             .map_err(crate::storage::mvcc::Error::from)?;
-        txn.put_shared_locks(key, &shared_locks, false);
+        txn.put_shared_locks(
+            key,
+            shared_locks,
+            SharedLockWriteKind::ExistingHolderStateChanged,
+        );
     } else {
         MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock

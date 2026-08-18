@@ -11,7 +11,7 @@ use crate::storage::{
     kv::WriteData,
     lock_manager::LockManager,
     mvcc::{
-        ErrorInner as MvccErrorInner, LockStateUpdate, MvccTxn, Result as MvccResult,
+        ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SharedLockWriteKind,
         SnapshotReader,
     },
     txn::{
@@ -118,10 +118,13 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                                 .remove_lock(&self.start_ts)
                                 .map_err(crate::storage::mvcc::Error::from)?;
                             if shared_locks.is_empty() {
-                                txn.lock_updates.push(LockStateUpdate::Deleted(key.clone()));
-                                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+                                Ok(txn.delete_shared_lock_wrapper(key, TimeStamp::zero()))
                             } else {
-                                txn.put_shared_locks(key, &shared_locks, false);
+                                txn.put_shared_locks(
+                                    key,
+                                    shared_locks,
+                                    SharedLockWriteKind::ExistingHolderStateChanged,
+                                );
                                 Ok(None)
                             }
                         } else {
