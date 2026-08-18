@@ -545,6 +545,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -589,6 +590,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -620,6 +622,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -648,6 +651,7 @@ impl SnapAccessCore {
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -1213,8 +1217,6 @@ impl SnapAccessCore {
         false
     }
 
-    /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
-    /// get the accurate data sequence of ShardMeta from Shard.
     fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], write_cf_only: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
@@ -1243,6 +1245,10 @@ impl SnapAccessCore {
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.inner_key_off as u32);
+        // NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
+        // get the accurate data sequence of ShardMeta from Shard.
+        //
+        // snap.set_data_sequence(X);
         snap.set_properties(properties);
         let mut count = 0;
         let mut overlapped_count = 0;
@@ -1432,7 +1438,16 @@ impl SnapAccessCore {
         (key, cs.write_to_bytes().unwrap())
     }
 
-    pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+    /// Builds remote memtable data and reports whether serialization skipped a
+    /// WRITE_CF version newer than `start_ts`.
+    ///
+    /// Remote cache admission needs this evidence because skipped versions are
+    /// intentionally absent from the serialized memtable data.
+    pub fn build_mem_data(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+    ) -> (Vec<u8>, bool) {
         let data_bounds: Vec<DataBound<'_>> = outer_ranges
             .iter()
             .map(|range| {
@@ -1447,9 +1462,9 @@ impl SnapAccessCore {
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
-        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
+        let met_newer_ts = self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
-        mem_data
+        (mem_data, met_newer_ts)
     }
 
     fn build_skl_data(
@@ -1458,7 +1473,7 @@ impl SnapAccessCore {
         start_ts: u64,
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
-    ) {
+    ) -> bool {
         let skl_iters = skls.iter().map(|skl| skl.new_iterator(false)).collect();
         let merge_iter = table::new_merge_iterator(skl_iters, false);
 
@@ -1471,6 +1486,7 @@ impl SnapAccessCore {
             all_versions,
             reversed: false,
             read_ts: start_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -1520,6 +1536,7 @@ impl SnapAccessCore {
         mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
         mem_data.put_u64_le(mem_size);
         bincode::serialize_into(mem_data, &rows).unwrap();
+        mem_iterator.met_newer_ts()
     }
 
     fn build_txn_file_data(&self, txn_file_refs: TxnFileRefs, mem_data: &mut Vec<u8>) {
@@ -1581,6 +1598,20 @@ impl SnapAccessCore {
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
+    }
+
+    /// Returns whether `key` has a version newer than `version`.
+    ///
+    /// This metadata-only probe deliberately leaves blob references unresolved.
+    /// Callers that only need version existence must not pay the object-store
+    /// IO or failure cost of materializing an invisible blob value.
+    #[maybe_async::both]
+    pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> bool {
+        let inner_key = InnerKey::from_outer_key(key);
+        let mut value_owner = vec![];
+        self.get_newer_val(cf, inner_key, version, &mut value_owner)
+            .await
+            .is_valid()
     }
 
     #[maybe_async::both]
@@ -2571,6 +2602,8 @@ pub struct Iterator {
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
+    // If true, the iterator has met a newer version than read_ts during iteration.
+    met_newer_ts: bool,
     pub(crate) key: BytesMut,
     val: table::Value,
     skipped_tombstones: usize,
@@ -2705,14 +2738,16 @@ impl Iterator {
                 break;
             }
             let val = self.inner.value();
-            if val.version > self.read_ts
-                && !self
+            if val.version > self.read_ts {
+                self.met_newer_ts = true;
+                if !self
                     .inner
                     .seek_to_version(self.read_ts, &mut self.iter_stats)
                     .await
-            {
-                next!(self.inner, &mut self.iter_stats).await;
-                continue;
+                {
+                    next!(self.inner, &mut self.iter_stats).await;
+                    continue;
+                }
             }
             if self.inner.value().is_deleted() {
                 self.skipped_tombstones += 1;
@@ -2919,6 +2954,10 @@ impl Iterator {
 
     pub fn iter_stats(&self) -> IterStats {
         self.iter_stats
+    }
+
+    pub fn met_newer_ts(&self) -> bool {
+        self.met_newer_ts
     }
 }
 
@@ -3925,7 +3964,8 @@ mod tests {
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
     use cloud_encryption::{
-        EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig, ToEncryptionState,
+        EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
+        ToEncryptionState,
     };
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
@@ -3935,22 +3975,31 @@ mod tests {
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, STORAGE_CLASS_KEY, Shard, ShardRange,
-        SnapAccess, UserMeta, WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, EXTRA_CF, GLOBAL_SHARD_END_KEY, LOCK_CF, STORAGE_CLASS_KEY,
+        Shard, ShardRange, SnapAccess, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V2,
-        shard::{ShardDataBuilder, get_shard_property, set_shard_property},
+        shard::{
+            ShardCf, ShardCfBuilder, ShardDataBuilder, get_shard_property, set_shard_property,
+        },
         table::{
             self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
             TxnFileId,
+            blobtable::BlobRef,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
             memtable::{CfTable, MemTableImplementation},
             schema_file::{Schema, SchemaBuf},
-            sstable::{BlockCache, test_util::build_test_table_with_kvs},
+            sstable::{
+                BlockCache, SsTable,
+                test_util::{
+                    TEST_ID_ALLOC, build_test_table_with_kvs, new_table_builder_for_test,
+                    new_test_cache,
+                },
+            },
             vector_index::VectorIndexes,
         },
         txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -4275,6 +4324,217 @@ mod tests {
         assert_eq!(blocks_size, 44548);
     }
 
+    #[test]
+    fn test_marshal_omits_snapshot_versions() {
+        let mut properties = kvenginepb::Properties::new();
+        properties.shard_id = 1;
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &properties,
+            1,
+            range,
+            0,
+            opt,
+            &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        shard.set_base_version(13);
+        shard
+            .meta_seq
+            .store(57, std::sync::atomic::Ordering::Release);
+        shard
+            .write_sequence
+            .store(89, std::sync::atomic::Ordering::Release);
+
+        let snap_access = shard.new_snap_access();
+        shard
+            .write_sequence
+            .store(144, std::sync::atomic::Ordering::Release);
+
+        let ranges = [(Bytes::new(), Bytes::from_static(GLOBAL_SHARD_END_KEY))];
+        let (_, snapshot_bytes) = snap_access.marshal(&ranges, true, false);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(&snapshot_bytes).unwrap();
+        let snapshot = change_set.get_snapshot();
+
+        assert_eq!(change_set.get_sequence(), 57);
+        assert_eq!(snapshot.get_base_version(), 0);
+        assert_eq!(snapshot.get_data_sequence(), 0);
+    }
+
+    fn new_snap_access_with_sst(sst: SsTable) -> SnapAccess {
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            range,
+            0,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+        write_cf_builder.add_table(sst, 1);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        // ShardData requires a writable memtable. Keep it empty so all records
+        // observed by the iterator still come from the SST.
+        builder.set_mem_tbls(vec![CfTable::new()]);
+        builder.set_cfs([
+            write_cf_builder.build(),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ]);
+        shard.set_data(builder.build());
+
+        shard.new_snap_access()
+    }
+
+    fn new_sst_read_iterator(kvs: &[(&[u8], u64, &[u8])], read_ts: u64) -> super::Iterator {
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        for &(key, version, value) in kvs {
+            let value = table::Value::new_with_meta_version(OP_PUT, version, 0, value);
+            sst_builder
+                .add(InnerKey::from_inner_buf(key), &value, None)
+                .unwrap();
+        }
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
+
+        // Every fixture contains both single-version keys in the normal data
+        // section and a multi-version key whose history is in old data.
+        assert!(sst.footer().data_len() > 0);
+        assert!(sst.footer().old_data_len() > 0);
+
+        new_snap_access_with_sst(sst).new_iterator(WRITE_CF, false, false, Some(read_ts), false)
+    }
+
+    #[test]
+    fn test_has_newer_does_not_resolve_hidden_blob_value() {
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        let key = InnerKey::from_inner_buf(b"blob-key");
+
+        // The latest version references a blob table that is deliberately not
+        // installed in the snapshot. Resolving this value would panic.
+        let mut newer = table::Value::new_with_meta_version(OP_PUT, 30, 0, b"hidden");
+        newer.set_blob_ref();
+        let missing_blob_ref = BlobRef::new(u64::MAX, 0, 1, 1);
+        sst_builder
+            .add(key, &newer, Some(missing_blob_ref))
+            .unwrap();
+
+        let older = table::Value::new_with_meta_version(OP_PUT, 20, 0, b"visible");
+        sst_builder.add(key, &older, None).unwrap();
+
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
+        assert!(sst.footer().old_data_len() > 0);
+
+        let snap = new_snap_access_with_sst(sst);
+        let visible = snap.get(WRITE_CF, b"blob-key", 20);
+        assert_eq!(visible.version, 20);
+        assert_eq!(visible.get_value(), b"visible");
+
+        assert!(snap.has_newer(WRITE_CF, b"blob-key", 20));
+        assert!(!snap.has_newer(WRITE_CF, b"blob-key", 30));
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_stays_false_without_newer_versions() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 10, b"v10"),
+                (b"key2", 20, b"v20"),
+                (b"key2", 10, b"v10"),
+                (b"key3", 15, b"v15"),
+            ],
+            20,
+        );
+
+        assert!(!iter.met_newer_ts());
+        iter.rewind();
+        assert_eq!(iter.key(), b"key1");
+        assert_eq!(iter.version(), 10);
+        assert!(!iter.met_newer_ts());
+
+        iter.next();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(!iter.met_newer_ts());
+
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 15);
+        assert!(!iter.met_newer_ts());
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_tracks_newer_version_with_visible_history() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 10, b"v10"),
+                (b"key2", 30, b"v30"),
+                (b"key2", 20, b"v20"),
+                (b"key2", 10, b"v10"),
+                (b"key3", 20, b"v20"),
+            ],
+            20,
+        );
+
+        iter.rewind();
+        assert_eq!(iter.key(), b"key1");
+        assert_eq!(iter.version(), 10);
+        assert!(!iter.met_newer_ts());
+
+        // The latest key2 version is in the normal data section. Selecting its
+        // visible version crosses into the SST old-data section.
+        iter.next();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+
+        // The observation is iterator-wide and remains set after later reads.
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_tracks_skipped_newer_only_key() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 30, b"v30"),
+                (b"key2", 20, b"v20"),
+                (b"key3", 40, b"v40"),
+                (b"key3", 10, b"v10"),
+            ],
+            20,
+        );
+
+        // key1 has no visible version, so rewind skips it but records that a
+        // version newer than read_ts was observed.
+        iter.rewind();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+
+        // The observation is iterator-wide and remains set after later reads.
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 10);
+        assert!(iter.met_newer_ts());
+    }
+
     const MAX_I: usize = 100;
 
     fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
@@ -4386,7 +4646,7 @@ mod tests {
                 shard.set_data(builder.build());
                 let snap_access = shard.new_snap_access();
 
-                snap_access.build_mem_data(&outer_ranges, u64::MAX)
+                snap_access.build_mem_data(&outer_ranges, u64::MAX).0
             };
             let format_ver = mem_bin.as_slice().get_u32_le();
             prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V2);
@@ -4591,6 +4851,49 @@ mod tests {
             }
         }
         (mem_tbls, ref_store)
+    }
+
+    #[test]
+    fn test_build_mem_data_reports_filtered_newer_write() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let (mem_tbls, _) = make_mem_tables(
+            vec![MemTableOp::WriteBatch(vec![0], false, 0)],
+            &kb,
+            dfs,
+            None,
+        );
+
+        let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let range = ShardRange::new(&outer_start, &outer_end);
+        let props = kvenginepb::Properties {
+            shard_id: 1,
+            ..Default::default()
+        };
+        let shard = Shard::new(
+            1,
+            &props,
+            1,
+            range,
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        shard.set_data(builder.build());
+        let snap = shard.new_snap_access();
+        let ranges = [(
+            Bytes::from(kb.i_to_outer_key(0)),
+            Bytes::from(kb.i_to_outer_key(1)),
+        )];
+
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 50);
+        assert!(met_newer_ts);
+
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 100);
+        assert!(!met_newer_ts);
     }
 
     fn verify_mem_tables(

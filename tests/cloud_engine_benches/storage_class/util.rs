@@ -39,6 +39,7 @@ pub(crate) fn new_scanner(
         lower_bound,
         upper_bound,
         false,
+        false,
     )
     .unwrap()
 }

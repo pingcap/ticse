@@ -330,6 +330,12 @@ pub(crate) fn prepare_cpu_token_runtime_check(
 const SIZE_DISCOUNT_PERCENT: usize = 50;
 
 #[inline]
+fn can_handle_by_cached_request<S: Snapshot>(snap: &S, req_ctx: &ReqContext) -> bool {
+    req_ctx.cache_match_version.is_some()
+        && req_ctx.cache_match_version == snap.ext().get_data_version()
+}
+
+#[inline]
 fn is_low_priority_dag_request(
     read_limiter: &ReadLimiter,
     request_type: RequestType,
@@ -1059,6 +1065,9 @@ impl<E: Engine> Endpoint<E> {
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
+                            // Only cache-enabled DAG requests need CloudStore to
+                            // track hidden newer MVCC data for can_be_cached.
+                            local_is_cache_enabled,
                         );
                         dag::DagHandlerBuilder::new(
                             dag,
@@ -1382,9 +1391,7 @@ impl<E: Engine> Endpoint<E> {
         tracker.buckets = latest_buckets;
         let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
 
-        let mut handler = if tracker.req_ctx.cache_match_version.is_some()
-            && tracker.req_ctx.cache_match_version == snapshot.ext().get_data_version()
-        {
+        let mut handler = if can_handle_by_cached_request(&snapshot, &tracker.req_ctx) {
             // Build a cached request handler instead if cache version is matching.
             CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
         } else {
@@ -2123,10 +2130,15 @@ impl<E: Engine> Endpoint<E> {
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
+                        false,
                     );
-                    cloud_store.check_locks_in_range(&req_ctx.lower_bound, &req_ctx.upper_bound)?;
+                    cloud_store.check_locks_in_range(
+                        &req_ctx.lower_bound,
+                        &req_ctx.upper_bound,
+                        false,
+                    )?;
                     let mut resp = coppb::DelegateResponse::default();
-                    let mem_data = snap_access.build_mem_data(&ranges, req.start_ts);
+                    let (mem_data, _) = snap_access.build_mem_data(&ranges, req.start_ts);
                     resp.set_mem_table_data(mem_data);
                     let (_, snapshot) = snap_access.marshal(ranges.as_slice(), true, false);
                     resp.set_snapshot(snapshot);
@@ -2271,13 +2283,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         req.take_ranges().to_vec(),
         req.get_start_ts(),
     );
-    let cache_match_version = if req.get_is_cache_enabled() {
-        Some(req.get_cache_if_match_version())
-    } else {
-        None
-    };
+    let is_cache_enabled = req.get_is_cache_enabled();
+    let request_type = req.get_tp();
     let req_ctx: ReqContext;
-    let mut handler = match req.get_tp() {
+    let mut handler = match request_type {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
             box_try!(dag.merge_from_bytes(&data));
@@ -2302,7 +2311,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
-                    cache_match_version,
+                    // The local endpoint has already checked cache-hit
+                    // eligibility before offloading this request.
+                    None,
                     None,
                 );
                 // FIXME: Fix the `Locked` error of async commit.
@@ -2314,12 +2325,15 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.start_ts = start_ts;
             });
 
-            let data_version = snap.ext().get_data_version();
+            // Preserve cacheability checking on the reconstructed worker
+            // snapshot. The origin stamps the exact snapshot version later.
+            let check_has_newer_ts_data = is_cache_enabled;
             let store = CloudStore::new(
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
+                check_has_newer_ts_data,
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -2336,13 +2350,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tidb_query_common::storage::StubAccessor::none(),
                 req_ctx.deadline,
                 64,
-                req.get_is_cache_enabled(),
+                is_cache_enabled,
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
                 quota_limiter,
             )
-            .data_version(data_version)
             .build::<F>()?
         }
         REQ_TYPE_ANALYZE => {
@@ -2366,7 +2379,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 None,
             );
             with_tls_tracker(|tracker| {
@@ -2405,7 +2418,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 None,
             );
             with_tls_tracker(|tracker| {
@@ -2864,6 +2877,9 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
+            // Extra-region snapshots are not supported by the source-region
+            // cache validation contract.
+            false,
         ))
     }
 
@@ -3048,6 +3064,39 @@ mod tests {
         req.mut_tasks().push(batch_task);
 
         req
+    }
+
+    #[test]
+    fn test_cache_match_uses_captured_snapshot_data_version() {
+        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine_api_v2();
+        let shard = engine.get_shard(1).unwrap();
+        let snapshot =
+            rfstore::store::RegionSnapshot::from_snapshot(shard.new_snap_access(), None, None);
+        let data_version = snapshot.ext().get_data_version().unwrap();
+
+        let matching = ReqContext::new(
+            Default::default(),
+            Vec::new(),
+            Duration::from_secs(1),
+            None,
+            None,
+            txn_types::TimeStamp::max(),
+            Some(data_version),
+            None,
+        );
+        assert!(can_handle_by_cached_request(&snapshot, &matching));
+
+        let mismatching = ReqContext::new(
+            Default::default(),
+            Vec::new(),
+            Duration::from_secs(1),
+            None,
+            None,
+            txn_types::TimeStamp::max(),
+            Some(data_version.saturating_add(1)),
+            None,
+        );
+        assert!(!can_handle_by_cached_request(&snapshot, &mismatching));
     }
 
     fn run_tracked_unary_request(

@@ -9,3 +9,7 @@ These documents aim to address this issue to some extent.
 However, it should be noted that documents tend to become outdated as we, the developers, are not fond of writing them. Therefore, these documents only maintain an index of **CRITICAL** code path at the **MODULE** level. This enables us to minimize the effort required to maintain documentation over time while still ensuring that essential information is captured.
 
 Finally, code reviewers should ensure to update these documents so the index remains current. This is the last measure to keep them up to date.
+
+## Feature Notes
+
+- [Coprocessor Cache In Cloud Storage Engine](coprocessor_cache.md)
