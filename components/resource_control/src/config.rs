@@ -127,13 +127,13 @@ pub struct Config {
     /// and the read-pool keyspace-fairness scheduler. Managed deployments must
     /// enable it only for Starter and keep it disabled for RC-enabled tiers.
     pub read_enabled: bool,
-    /// Startup-only maximum CPU ratio for read operations.
+    /// Maximum CPU ratio for read operations.
     ///
-    /// This sizes the global CPU token bucket and is therefore excluded from
-    /// online updates. Change it in the static configuration and restart the
-    /// process. The keyspace-fair read pool can override it online through
+    /// The legacy read limiter can update this ratio online while CPU throttle
+    /// is disabled. Once CPU throttle is enabled, the ratio sizes its global
+    /// token bucket and changes require a restart. The keyspace-fair read pool
+    /// has a separate online override at
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
-    #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
     pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
@@ -479,6 +479,11 @@ impl online_config::ConfigManager for ConfigManager {
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
         new_config.validate()?;
+        if new_config.max_read_cpu_ratio != self.current_config.max_read_cpu_ratio
+            && self.current_config.get_cpu_throttle_enabled()
+        {
+            return Err("max-read-cpu-ratio is startup-only while cpu-throttle is enabled".into());
+        }
         self.event_publisher
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
@@ -505,11 +510,50 @@ mod tests {
         changed.max_read_cpu_ratio = 0.9;
 
         let diff = config.diff(&changed);
-        assert!(!diff.contains_key("max_read_cpu_ratio"));
+        assert_eq!(diff.get("max_read_cpu_ratio"), Some(&ConfigValue::F64(0.9)));
         assert_eq!(
             config.typed().get("max_read_cpu_ratio"),
-            Some(&ConfigValue::Skip)
+            Some(&ConfigValue::F64(config.max_read_cpu_ratio))
         );
+    }
+
+    #[test]
+    fn test_online_update_allows_max_read_cpu_ratio_without_cpu_throttle() {
+        let current = Config {
+            enabled: true,
+            read_enabled: true,
+            ..Config::default()
+        };
+        let mut changed = current.clone();
+        changed.max_read_cpu_ratio = 0.9;
+        let change = current.diff(&changed);
+        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
+
+        manager.dispatch(change).unwrap();
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.9);
+    }
+
+    #[test]
+    fn test_online_update_rejects_max_read_cpu_ratio_with_cpu_throttle() {
+        let current = Config {
+            enabled: true,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let mut changed = current.clone();
+        changed.max_read_cpu_ratio = 0.9;
+        let change = current.diff(&changed);
+        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "max-read-cpu-ratio is startup-only while cpu-throttle is enabled"
+        );
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.6);
     }
 
     #[test]

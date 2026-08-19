@@ -836,6 +836,25 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_read_budget_tracks_online_max_read_cpu_ratio() {
+        let config = Config {
+            max_read_cpu_ratio: 0.6,
+            ..Default::default()
+        };
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut data = ReadSubscriberData::new(read_limiter, config.clone());
+        let initial_max_cpu_time = data.max_cpu_time;
+
+        let updated = Config {
+            max_read_cpu_ratio: 0.3,
+            ..config
+        };
+        data.update_config(&updated);
+
+        assert!((data.max_cpu_time - initial_max_cpu_time / 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn test_tenant_cap_hot_update_rewrites_config_quota_before_removal() {
         let keyspace_id = 991002;
         let mut old_config = Config::default();
