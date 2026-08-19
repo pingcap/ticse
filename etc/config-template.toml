@@ -1352,9 +1352,9 @@
 # read-enabled = false
 
 ## Maximum CPU ratio for read operations.
-## This is a startup-only setting because it sizes the CPU token bucket and is
-## also the denominator used by the legacy admission path. Online config rejects
-## changes to it; change the static configuration and restart the process.
+## Hot update is supported while resource-control.cpu-throttle.enabled is false;
+## the legacy read limiter immediately uses the new ratio. With CPU throttle
+## enabled, this ratio sizes the global token bucket and changes require restart.
 ## When keyspace fairness is enabled, its max-read-cpu-ratio setting can
 ## override this ratio online for the fair read-pool path only.
 # max-read-cpu-ratio = 0.6
