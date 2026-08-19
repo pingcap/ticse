@@ -38,40 +38,103 @@ use crate::{
     util::{TxnFileLocks, TxnFileRefPropertyHelper, is_matched_vector_index, is_same_vector_index},
 };
 
-/// Owned effective L0 ranges used for legacy ingest level selection.
+/// An owned LSM layout used for legacy ingest level selection.
 ///
-/// Ranges normally come from WRITE_CF in applied [`ShardData`]. A conservative
-/// fallback copies the all-CF physical ranges from [`ShardMeta`].
-#[derive(Default)]
-pub(crate) struct LegacyIngestL0Bounds(Vec<(OwnedInnerKey, OwnedInnerKey)>);
+/// The normal path copies WRITE_CF ranges from one applied [`ShardData`]
+/// snapshot so L0 and L1+ cannot describe different compaction states. The
+/// timeout fallback copies one [`ShardMeta`] snapshot and conservatively uses
+/// all-CF physical ranges for L0 because its metadata does not retain CF
+/// ranges.
+pub(crate) struct LegacyIngestLevelSnapshot {
+    l0_bounds: Vec<(OwnedInnerKey, OwnedInnerKey)>,
+    topmost_level: u8,
+    topmost_level_bounds: Vec<(OwnedInnerKey, OwnedInnerKey)>,
+}
 
-impl LegacyIngestL0Bounds {
+impl LegacyIngestLevelSnapshot {
     pub(crate) fn from_shard_data(shard_data: &ShardData) -> Self {
-        Self(
-            shard_data
-                .l0_tbls
-                .iter()
-                .filter_map(|l0| l0.get_cf(WRITE_CF).as_ref())
-                .map(|write_cf| (write_cf.smallest().into(), write_cf.biggest().into()))
-                .collect(),
-        )
+        let l0_bounds = shard_data
+            .l0_tbls
+            .iter()
+            .filter_map(|l0| l0.get_cf(WRITE_CF).as_ref())
+            .map(|write_cf| (write_cf.smallest().into(), write_cf.biggest().into()))
+            .collect();
+        let (topmost_level, topmost_level_bounds) = shard_data
+            .get_cf(WRITE_CF)
+            .levels
+            .iter()
+            .find(|level| !level.tables.is_empty())
+            .map(|level| {
+                (
+                    level.level as u8,
+                    level
+                        .tables
+                        .iter()
+                        .map(|table| (table.smallest().into(), table.biggest().into()))
+                        .collect(),
+                )
+            })
+            .unwrap_or((WRITE_CF_BOTTOM_LEVEL as u8, Vec::new()));
+        Self {
+            l0_bounds,
+            topmost_level,
+            topmost_level_bounds,
+        }
     }
 
     pub(crate) fn from_shard_meta(meta: &ShardMeta) -> Self {
-        Self(
-            meta.files
-                .values()
-                .filter(|file| file.file_type == FileType::Sst && file.level == 0)
-                .map(|file| {
-                    let bound = file.data_bound();
-                    (bound.lower_bound.into(), bound.upper_bound.into())
-                })
-                .collect(),
-        )
+        let l0_bounds = meta
+            .files
+            .values()
+            .filter(|file| file.file_type == FileType::Sst && file.level == 0)
+            .map(|file| {
+                let bound = file.data_bound();
+                (bound.lower_bound.into(), bound.upper_bound.into())
+            })
+            .collect();
+        let topmost_level = meta
+            .files
+            .values()
+            .filter(|file| {
+                file.file_type == FileType::Sst && file.level > 0 && file.cf == WRITE_CF as i8
+            })
+            .map(|file| file.level)
+            .min()
+            .unwrap_or(WRITE_CF_BOTTOM_LEVEL as u8);
+        let topmost_level_bounds = meta
+            .files
+            .values()
+            .filter(|file| {
+                file.file_type == FileType::Sst
+                    && file.level == topmost_level
+                    && file.cf == WRITE_CF as i8
+            })
+            .map(|file| {
+                let bound = file.data_bound();
+                (bound.lower_bound.into(), bound.upper_bound.into())
+            })
+            .collect();
+        Self {
+            l0_bounds,
+            topmost_level,
+            topmost_level_bounds,
+        }
     }
 
-    fn overlaps(&self, table_bound: DataBound<'_>) -> bool {
-        self.0.iter().any(|(smallest, biggest)| {
+    /// Finds the WRITE_CF ingest level represented by this single LSM
+    /// snapshot.
+    pub(crate) fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
+        if Self::overlaps(&self.l0_bounds, table_bound) {
+            return 0;
+        }
+        if Self::overlaps(&self.topmost_level_bounds, table_bound) {
+            return self.topmost_level.saturating_sub(1) as u32;
+        }
+        self.topmost_level as u32
+    }
+
+    fn overlaps(bounds: &[(OwnedInnerKey, OwnedInnerKey)], table_bound: DataBound<'_>) -> bool {
+        bounds.iter().any(|(smallest, biggest)| {
             table_bound.overlap_bound(DataBound::new(smallest.as_ref(), biggest.as_ref(), true))
         })
     }
@@ -1767,42 +1830,6 @@ impl ShardMeta {
         WRITE_CF_BOTTOM_LEVEL
     }
 
-    /// Finds the WRITE_CF ingest level for legacy BR.
-    ///
-    /// L0 FileMeta does not retain the CF ranges in a multi-CF physical file,
-    /// so use bounds copied from applied L0 tables. If L0 does not overlap,
-    /// stay at the topmost WRITE_CF L1+ level to prevent a concurrent
-    /// compaction from creating a same-level conflict.
-    pub(crate) fn get_ingest_level_legacy(
-        &self,
-        l0_bounds: &LegacyIngestL0Bounds,
-        table_bound: DataBound<'_>,
-    ) -> u32 {
-        if l0_bounds.overlaps(table_bound) {
-            return 0;
-        }
-
-        let mut ingest_level = self
-            .files
-            .values()
-            .filter(|file| {
-                file.file_type == FileType::Sst && file.level > 0 && file.cf == WRITE_CF as i8
-            })
-            .map(|file| file.level)
-            .min()
-            .unwrap_or(WRITE_CF_BOTTOM_LEVEL as u8);
-        let overlaps_topmost_level = self.files.values().any(|file| {
-            file.file_type == FileType::Sst
-                && file.level == ingest_level
-                && file.cf == WRITE_CF as i8
-                && table_bound.overlap_bound(file.data_bound())
-        });
-        if overlaps_topmost_level {
-            ingest_level -= 1;
-        }
-        ingest_level as u32
-    }
-
     pub(crate) fn data_version(&self) -> u64 {
         self.base_version + self.data_sequence
     }
@@ -2980,30 +3007,29 @@ mod tests {
                 true,
             )
         };
-        let no_l0 = LegacyIngestL0Bounds::default();
+        let ingest_level = |meta: &ShardMeta| {
+            LegacyIngestLevelSnapshot::from_shard_meta(meta).get_ingest_level(table_bound())
+        };
 
         // A non-overlapping WRITE_CF L1 still keeps legacy ingest at L1 to
         // avoid racing with a concurrent compaction.
         let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 1, b"3000", b"4000")]);
-        assert_eq!(meta.get_ingest_level_legacy(&no_l0, table_bound()), 1);
+        assert_eq!(ingest_level(&meta), 1);
 
         // An L1 file from another CF does not impose the legacy guard.
         let meta = make_meta_with_files(&[(1, EXTRA_CF as i32, 1, b"1000", b"2000")]);
-        assert_eq!(
-            meta.get_ingest_level_legacy(&no_l0, table_bound()),
-            WRITE_CF_BOTTOM_LEVEL
-        );
+        assert_eq!(ingest_level(&meta), WRITE_CF_BOTTOM_LEVEL);
 
         // EXTRA_CF files do not affect the topmost WRITE_CF level.
         let meta = make_meta_with_files(&[
             (1, EXTRA_CF as i32, 1, b"1000", b"2000"),
             (2, WRITE_CF as i32, 2, b"3000", b"4000"),
         ]);
-        assert_eq!(meta.get_ingest_level_legacy(&no_l0, table_bound()), 2);
+        assert_eq!(ingest_level(&meta), 2);
 
         // An overlapping WRITE_CF L2 file chooses L1.
         let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 2, b"1000", b"2000")]);
-        assert_eq!(meta.get_ingest_level_legacy(&no_l0, table_bound()), 1);
+        assert_eq!(ingest_level(&meta), 1);
     }
 
     #[test]
@@ -3018,7 +3044,6 @@ mod tests {
 
         // The physical L0 range overlaps, but only LOCK_CF covers the ingest
         // range. The WRITE_CF range is elsewhere and must not force L0.
-        let meta = make_meta_with_files(&[(1, -1, 0, b"1000", b"4000")]);
         let shard_data = shard_data_with_l0(build_l0(
             1,
             &[
@@ -3028,17 +3053,17 @@ mod tests {
                 (WRITE_CF, b"4000"),
             ],
         ));
-        let l0_bounds = LegacyIngestL0Bounds::from_shard_data(&shard_data);
+        let level_snapshot = LegacyIngestLevelSnapshot::from_shard_data(&shard_data);
         assert_eq!(
-            meta.get_ingest_level_legacy(&l0_bounds, table_bound()),
+            level_snapshot.get_ingest_level(table_bound()),
             WRITE_CF_BOTTOM_LEVEL
         );
 
         // A WRITE_CF L0 range overlap still requires an L0 ingest.
         let shard_data =
             shard_data_with_l0(build_l0(1, &[(WRITE_CF, b"1000"), (WRITE_CF, b"2000")]));
-        let l0_bounds = LegacyIngestL0Bounds::from_shard_data(&shard_data);
-        assert_eq!(meta.get_ingest_level_legacy(&l0_bounds, table_bound()), 0);
+        let level_snapshot = LegacyIngestLevelSnapshot::from_shard_data(&shard_data);
+        assert_eq!(level_snapshot.get_ingest_level(table_bound()), 0);
     }
 
     #[test]
@@ -3050,8 +3075,6 @@ mod tests {
                 true,
             )
         };
-        let no_l0 = LegacyIngestL0Bounds::default();
-
         for level in [1, 2] {
             let mut meta = make_meta_with_files(&[(1, WRITE_CF as i32, level, b"3000", b"4000")]);
             let mut columnar = pb::ColumnarCreate::new();
@@ -3061,7 +3084,8 @@ mod tests {
             columnar.set_biggest(b"2000".to_vec());
             meta.add_file(2, FileMeta::from_columnar_table(&columnar));
 
-            assert_eq!(meta.get_ingest_level_legacy(&no_l0, table_bound()), level);
+            let level_snapshot = LegacyIngestLevelSnapshot::from_shard_meta(&meta);
+            assert_eq!(level_snapshot.get_ingest_level(table_bound()), level);
         }
     }
 
