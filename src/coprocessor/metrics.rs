@@ -4,12 +4,12 @@
 use std::{cell::RefCell, mem, sync::Arc};
 
 use collections::HashMap;
-use kvproto::{metapb, pdpb::QueryKind};
+use kvproto::pdpb::QueryKind;
 use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, util::build_key_range};
+use raftstore::store::{ReadStats, is_load_based_split_enabled, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -94,6 +94,13 @@ make_auto_flush_static_metric! {
     pub struct MemLockCheckHistogramVec: LocalHistogram {
         "result" => MemLockCheckResult,
     }
+}
+
+pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
+    matches!(
+        req_tag,
+        ReqTag::select | ReqTag::index | ReqTag::db9_select | ReqTag::db9_index
+    )
 }
 
 lazy_static! {
@@ -336,18 +343,17 @@ pub fn tls_collect_read_flow(
     });
 }
 
-pub fn tls_collect_query(
-    region_id: u64,
-    peer: &metapb::Peer,
-    start_key: &[u8],
-    end_key: &[u8],
-    reverse_scan: bool,
-) {
+pub fn tls_collect_query(region_id: u64, start_key: &[u8], end_key: &[u8], reverse_scan: bool) {
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        let key_range = build_key_range(start_key, end_key, reverse_scan);
-        m.local_read_stats
-            .add_query_num(region_id, peer, key_range, QueryKind::Coprocessor);
+        if is_load_based_split_enabled() {
+            let key_range = build_key_range(start_key, end_key, reverse_scan);
+            m.local_read_stats
+                .add_query_num(region_id, key_range, QueryKind::Coprocessor);
+        } else {
+            m.local_read_stats
+                .add_query_count(region_id, QueryKind::Coprocessor, 1);
+        }
     });
 }
 

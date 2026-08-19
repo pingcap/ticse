@@ -28,7 +28,7 @@ use kvengine::{
 };
 use kvproto::{
     import_sstpb::SwitchMode,
-    kvrpcpb,
+    kvrpcpb::{self, KeyRange},
     metapb::{self, Region, RegionEpoch},
     pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
@@ -38,6 +38,7 @@ use kvproto::{
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
 use parking_lot::RwLockWriteGuard;
+use pd_client::BucketMeta;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
@@ -160,6 +161,73 @@ fn new_read_index_request(
     cmd.set_header(header);
     cmd.mut_requests().push(request);
     cmd
+}
+
+fn intersect_raw_range(region: &Region, raw_range: &KeyRange) -> Option<(Vec<u8>, Vec<u8>)> {
+    let encoded_start = encode_bytes_maybe_empty(raw_range.get_start_key());
+    let encoded_end = encode_bytes_maybe_empty(raw_range.get_end_key());
+
+    let start = cmp::max(encoded_start.as_slice(), region.get_start_key()).to_vec();
+    let end = if encoded_end.is_empty() {
+        region.get_end_key().to_vec()
+    } else if region.get_end_key().is_empty() {
+        encoded_end
+    } else {
+        cmp::min(encoded_end.as_slice(), region.get_end_key()).to_vec()
+    };
+    (end.is_empty() || start < end).then_some((start, end))
+}
+
+fn find_bucket_split_key(
+    region: &Region,
+    bucket_meta: Option<&BucketMeta>,
+    raw_range: &KeyRange,
+) -> Option<Vec<u8>> {
+    if !raw_range.get_start_key().is_empty() && raw_range.get_start_key() == raw_range.get_end_key()
+    {
+        return None;
+    }
+
+    let bucket_meta = bucket_meta?;
+    let keys = &bucket_meta.keys;
+    if bucket_meta.region_id != region.get_id()
+        || bucket_meta.region_epoch.get_version() != region.get_region_epoch().get_version()
+        || keys.len() < 2
+        || keys.first()?.as_slice() != region.get_start_key()
+        || keys.last()?.as_slice() != region.get_end_key()
+    {
+        return None;
+    }
+
+    let ordered_before_end = keys[..keys.len() - 1]
+        .windows(2)
+        .all(|pair| pair[0] < pair[1]);
+    let end_is_ordered = keys.last()?.is_empty() || keys[keys.len() - 2] < keys[keys.len() - 1];
+    if !ordered_before_end || !end_is_ordered {
+        return None;
+    }
+
+    // Resource tags carry raw outer keys while Region and bucket boundaries
+    // use TiKV's memcomparable encoding.
+    let (start, end) = intersect_raw_range(region, raw_range)?;
+
+    // The first and last entries are Region bounds, not split candidates.
+    let internal_keys = &keys[1..keys.len() - 1];
+    if end.is_empty() || start < end {
+        let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
+        let last = if end.is_empty() {
+            internal_keys.len()
+        } else {
+            internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
+        };
+        if first < last {
+            return Some(internal_keys[first + (last - first) / 2].clone());
+        }
+    }
+
+    // The Region is already CPU hot. If its preferred request span is too
+    // narrow, use the middle current bucket boundary rather than skipping it.
+    internal_keys.get(internal_keys.len() / 2).cloned()
 }
 
 fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
@@ -728,6 +796,12 @@ impl<'a> PeerMsgHandler<'a> {
                 source,
             } => {
                 self.on_schedule_half_split_region(region_epoch, policy, source);
+            }
+            CasualMessage::HalfSplitKeyRange {
+                region_epoch,
+                key_range,
+            } => {
+                self.on_schedule_half_split_key_range(region_epoch, key_range);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -2299,6 +2373,49 @@ impl<'a> PeerMsgHandler<'a> {
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
             );
+        }
+    }
+
+    pub(crate) fn on_schedule_half_split_key_range(
+        &mut self,
+        region_epoch: RegionEpoch,
+        key_range: KeyRange,
+    ) {
+        let region_id = self.region_id();
+        info!("on half split key range"; "region_id" => region_id);
+        if !self.fsm.peer.is_leader() {
+            // region on this store is no longer leader, skipped.
+            warn!("not leader, skip half split key range"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+
+        let region = self.fsm.peer.region();
+        if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
+            warn!("receive a stale half split key range message"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+
+        let split_key = find_bucket_split_key(
+            region,
+            self.fsm
+                .peer
+                .buckets
+                .as_ref()
+                .map(|buckets| buckets.meta.as_ref()),
+            &key_range,
+        );
+        if let Some(split_key) = split_key {
+            LOAD_BASE_SPLIT_EVENT.fallback_bucket.inc();
+            self.on_prepare_split_region(
+                region_epoch,
+                vec![split_key],
+                Callback::None,
+                SplitSource::Load,
+            );
+        } else {
+            LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
         }
     }
 
@@ -4656,10 +4773,110 @@ fn should_refresh_file_gc_hint(
 
 #[cfg(test)]
 mod tests {
+    use api_version::ApiV2;
     use kvengine::table::fts::new_tracked_index_meta;
     use kvenginepb::fts::FtsFieldLayout;
 
     use super::*;
+
+    fn region_with_buckets(raw_keys: &[Vec<u8>]) -> (Region, BucketMeta) {
+        let mut region = Region::default();
+        region.set_id(42);
+        region.set_start_key(encode_bytes_maybe_empty(&raw_keys[0]));
+        region.set_end_key(encode_bytes_maybe_empty(raw_keys.last().unwrap()));
+        region.mut_region_epoch().set_version(7);
+        region.mut_region_epoch().set_conf_ver(3);
+
+        let bucket_meta = BucketMeta {
+            region_id: region.get_id(),
+            region_epoch: region.get_region_epoch().clone(),
+            keys: raw_keys
+                .iter()
+                .map(|key| encode_bytes_maybe_empty(key))
+                .collect(),
+            ..Default::default()
+        };
+        (region, bucket_meta)
+    }
+
+    fn raw_range(start: &[u8], end: &[u8]) -> KeyRange {
+        let mut range = KeyRange::default();
+        range.set_start_key(start.to_vec());
+        range.set_end_key(end.to_vec());
+        range
+    }
+
+    #[test]
+    fn test_find_bucket_split_key_uses_encoded_outer_key_range() {
+        let prefix = ApiV2::get_txn_keyspace_prefix(9);
+        let outer = |suffix: &[u8]| [prefix.as_slice(), suffix].concat();
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|suffix| outer(suffix));
+        let (region, buckets) = region_with_buckets(&keys);
+
+        let split_key = find_bucket_split_key(
+            &region,
+            Some(&buckets),
+            &raw_range(&outer(b"c"), &outer(b"i")),
+        );
+        assert_eq!(split_key, Some(encode_bytes(&outer(b"f"))));
+
+        let split_key = find_bucket_split_key(
+            &region,
+            Some(&buckets),
+            &raw_range(&outer(b"d"), &outer(b"h")),
+        );
+        assert_eq!(split_key, Some(encode_bytes(&outer(b"f"))));
+    }
+
+    #[test]
+    fn test_find_bucket_split_key_handles_unbounded_region() {
+        let keys = [b"".as_slice(), b"d", b"f", b""].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        let split_key = find_bucket_split_key(&region, Some(&buckets), &raw_range(b"c", b""));
+        assert_eq!(split_key, Some(encode_bytes(b"f")));
+    }
+
+    #[test]
+    fn test_find_bucket_split_key_falls_back_for_narrow_range() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        assert_eq!(
+            find_bucket_split_key(&region, Some(&buckets), &raw_range(b"d", b"e")),
+            Some(encode_bytes(b"f"))
+        );
+        assert_eq!(
+            find_bucket_split_key(&region, Some(&buckets), &raw_range(b"d", b"f")),
+            Some(encode_bytes(b"f"))
+        );
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"zz")).is_none());
+    }
+
+    #[test]
+    fn test_find_bucket_split_key_rejects_point_range() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"e", b"e")).is_none());
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"z")).is_none());
+    }
+
+    #[test]
+    fn test_find_bucket_split_key_rejects_unusable_bucket_metadata() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, mut buckets) = region_with_buckets(&keys);
+
+        buckets.region_epoch.set_version(6);
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"c", b"i")).is_none());
+
+        buckets.region_epoch.set_version(7);
+        buckets.keys.swap(1, 2);
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"c", b"i")).is_none());
+
+        let (region, buckets) = region_with_buckets(&[b"b".to_vec(), b"z".to_vec()]);
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"c", b"i")).is_none());
+    }
 
     #[test]
     fn test_is_read_only_raft_command() {

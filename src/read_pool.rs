@@ -2355,7 +2355,7 @@ mod tests {
 
     use api_version::api_v2::DEFAULT_KEYSPACE_ID;
     use futures::{channel::oneshot, executor::block_on};
-    use kvproto::{metapb::Peer, pdpb::QueryKind};
+    use kvproto::pdpb::QueryKind;
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US;
     use tracker::{
@@ -4584,14 +4584,7 @@ mod tests {
             let completed = completed.clone();
             let res = handle.spawn(
                 async move {
-                    crate::storage::metrics::tls_collect_query(
-                        1,
-                        &Peer::default(),
-                        &[],
-                        &[],
-                        false,
-                        QueryKind::Get,
-                    );
+                    crate::storage::metrics::tls_collect_query_count(1, QueryKind::Get, 1);
                     let start = Instant::now();
                     while start.elapsed() < Duration::from_millis(WORK_MS) {
                         std::hint::spin_loop();
@@ -4650,14 +4643,7 @@ mod tests {
             let completed = completed.clone();
             let res = handle.spawn(
                 async move {
-                    crate::storage::metrics::tls_collect_query(
-                        1,
-                        &Peer::default(),
-                        &[],
-                        &[],
-                        false,
-                        QueryKind::Get,
-                    );
+                    crate::storage::metrics::tls_collect_query_count(1, QueryKind::Get, 1);
                     let start = Instant::now();
                     let work_duration =
                         Duration::from_millis(BASE_WORK_MS.saturating_mul(task_id as u64 + 1));

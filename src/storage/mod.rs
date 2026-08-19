@@ -622,7 +622,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
-            vec![(key.as_encoded().to_vec(), key.as_encoded().to_vec())],
+            key.to_raw()
+                .map(|raw| vec![(raw.clone(), raw)])
+                .unwrap_or_default(),
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
@@ -699,14 +701,17 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let (snapshot, bypass_locks, command_duration) = match snapshot_result {
                 Ok(result) => result,
                 Err(err) => {
-                    tls_collect_query(
-                        ctx.get_region_id(),
-                        ctx.get_peer(),
-                        key.as_encoded(),
-                        key.as_encoded(),
-                        false,
-                        QueryKind::Get,
-                    );
+                    if defer_read_query {
+                        tls_collect_query(
+                            ctx.get_region_id(),
+                            key.as_encoded(),
+                            key.as_encoded(),
+                            false,
+                            QueryKind::Get,
+                        );
+                    } else {
+                        tls_collect_query_count(ctx.get_region_id(), QueryKind::Get, 1);
+                    }
                     return Err(err);
                 }
             };
@@ -718,19 +723,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let query_guard = if defer_read_query {
                     Some(ReadQueryGuard::new_batch(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
                         std::slice::from_ref(&key),
                         QueryKind::Get,
                     ))
                 } else {
-                    tls_collect_query(
-                        ctx.get_region_id(),
-                        ctx.get_peer(),
-                        key.as_encoded(),
-                        key.as_encoded(),
-                        false,
-                        QueryKind::Get,
-                    );
+                    tls_collect_query_count(ctx.get_region_id(), QueryKind::Get, 1);
                     None
                 };
                 let begin_instant = Instant::now();
@@ -880,6 +877,27 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
     }
 
+    fn batch_get_command_load_split_ranges(
+        requests: &[GetRequest],
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let region_id = requests.first()?.get_context().get_region_id();
+        if requests
+            .iter()
+            .any(|req| req.get_context().get_region_id() != region_id)
+        {
+            return None;
+        }
+        Some(
+            requests
+                .iter()
+                .map(|req| {
+                    let key = req.get_key().to_vec();
+                    (key.clone(), key)
+                })
+                .collect(),
+        )
+    }
+
     /// Executes a batch of single-key Get requests from one keyspace.
     ///
     /// Each request has its own context and `start_ts`. Only writes committed
@@ -895,7 +913,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         begin_instant: Instant,
     ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
-        // all requests in a batch have the same region, epoch, term, replica_read
         let first_ctx = requests[0].get_context();
         let priority = first_ctx.get_priority();
         assert!(
@@ -913,22 +930,31 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         .unwrap_or(task_id);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        let load_based_split_enabled = is_load_based_split_enabled();
 
         // The resource tags of these batched requests are not the same, and it is quite
         // expensive to distinguish them, so we can find random one of them as a
         // representative.
         let rand_index = rand::thread_rng().gen_range(0..requests.len());
         let rand_ctx = requests[rand_index].get_context();
-        let rand_key = requests[rand_index].get_key().to_vec();
+        let raw_key_ranges = if load_based_split_enabled {
+            // ReqBatcher normally partitions by Region in this mode. A batch built
+            // immediately before an online enable may still span Regions; omit its
+            // ranges so it cannot attribute the shared future's CPU to one of them.
+            Self::batch_get_command_load_split_ranges(&requests).unwrap_or_default()
+        } else {
+            let raw_rand_key = requests[rand_index].get_key().to_vec();
+            vec![(raw_rand_key.clone(), raw_rand_key)]
+        };
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(rand_ctx, vec![(rand_key.clone(), rand_key)]);
+            .new_tag_with_key_ranges(rand_ctx, raw_key_ranges);
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
-                let defer_read_query = is_load_based_split_enabled();
+                let defer_read_query = load_based_split_enabled;
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
                     .get(CMD)
@@ -952,19 +978,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let query_guard = if defer_read_query {
                         Some(ReadQueryGuard::new(
                             region_id,
-                            ctx.get_peer(),
                             build_key_range(key.as_encoded(), key.as_encoded(), false),
                             QueryKind::Get,
                         ))
                     } else {
-                        tls_collect_query(
-                            region_id,
-                            ctx.get_peer(),
-                            key.as_encoded(),
-                            key.as_encoded(),
-                            false,
-                            QueryKind::Get,
-                        );
+                        tls_collect_query_count(region_id, QueryKind::Get, 1);
                         None
                     };
                     record_network_in_bytes(req.get_key().len() as u64);
@@ -1138,13 +1156,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
-        let key_ranges = keys
+        let raw_key_ranges = keys
             .iter()
-            .map(|k| (k.as_encoded().to_vec(), k.as_encoded().to_vec()))
+            .filter_map(|key| key.to_raw().ok().map(|raw| (raw.clone(), raw)))
             .collect();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&ctx, key_ranges);
+            .new_tag_with_key_ranges(&ctx, raw_key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let task_id = thread_rng().next_u64();
@@ -1163,22 +1181,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let query_guard = if is_load_based_split_enabled() {
                     Some(ReadQueryGuard::new_batch(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
                         &keys,
                         QueryKind::Get,
                     ))
                 } else {
-                    let key_ranges = keys
-                        .iter()
-                        .map(|key| {
-                            build_key_range(key.as_encoded(), key.as_encoded(), false)
-                        })
-                        .collect();
-                    tls_collect_query_batch(
+                    tls_collect_query_count(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
-                        key_ranges,
                         QueryKind::Get,
+                        keys.len() as u64,
                     );
                     None
                 };
@@ -1372,13 +1382,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
-            vec![(
-                start_key.as_encoded().to_vec(),
-                match &end_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-            )],
+            start_key
+                .to_raw()
+                .map(|start| {
+                    let end = end_key
+                        .as_ref()
+                        .and_then(|key| key.to_raw().ok())
+                        .unwrap_or_default();
+                    // Normalize to [lower, upper) regardless of scan direction.
+                    if reverse_scan {
+                        vec![(end, start)]
+                    } else {
+                        vec![(start, end)]
+                    }
+                })
+                .unwrap_or_default(),
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
@@ -1394,19 +1412,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let query_guard = if is_load_based_split_enabled() {
                     Some(ReadQueryGuard::new(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
                         build_key_range(start_key.as_encoded(), query_end, reverse_scan),
                         QueryKind::Scan,
                     ))
                 } else {
-                    tls_collect_query(
-                        ctx.get_region_id(),
-                        ctx.get_peer(),
-                        start_key.as_encoded(),
-                        query_end,
-                        reverse_scan,
-                        QueryKind::Scan,
-                    );
+                    tls_collect_query_count(ctx.get_region_id(), QueryKind::Scan, 1);
                     None
                 };
                 with_tls_tracker(|tracker| {
@@ -1617,16 +1627,18 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
-            vec![(
-                match &start_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-                match &end_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-            )],
+            start_key
+                .as_ref()
+                .map(|key| key.to_raw())
+                .transpose()
+                .and_then(|start| {
+                    end_key
+                        .as_ref()
+                        .map(|key| key.to_raw())
+                        .transpose()
+                        .map(|end| vec![(start.unwrap_or_default(), end.unwrap_or_default())])
+                })
+                .unwrap_or_default(),
         );
         let concurrency_manager = self.concurrency_manager.clone();
         // Do not allow replica read for scan_lock.
@@ -1652,19 +1664,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     if defer_read_query {
                         Some(ReadQueryGuard::new(
                             ctx.get_region_id(),
-                            ctx.get_peer(),
                             build_key_range(start_key.as_encoded(), query_end, false),
                             QueryKind::Scan,
                         ))
                     } else {
-                        tls_collect_query(
-                            ctx.get_region_id(),
-                            ctx.get_peer(),
-                            start_key.as_encoded(),
-                            query_end,
-                            false,
-                            QueryKind::Scan,
-                        );
+                        tls_collect_query_count(ctx.get_region_id(), QueryKind::Scan, 1);
                         None
                     }
                 });
@@ -3110,7 +3114,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_api_version_error_collects_query_stats() {
+    fn test_get_api_version_error_collects_query_count_without_sampling() {
         metrics::tls_flush(&DummyReporter);
 
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
@@ -3122,9 +3126,8 @@ mod tests {
         let mut ctx = Context::default();
         ctx.set_api_version(ApiVersion::V2);
         ctx.set_region_id(42);
-        ctx.set_peer(peer.clone());
+        ctx.set_peer(peer);
         let key = Key::from_raw(b"key");
-        let encoded_key = key.as_encoded().to_vec();
 
         let err = block_on(storage.get(ctx, key, 10.into())).unwrap_err();
         assert_eq!(
@@ -3138,11 +3141,8 @@ mod tests {
         assert_eq!(read_stats.len(), 1);
         let region_info = &read_stats[0].region_infos[&42];
         assert_eq!(region_info.query_stats.get_read_query_num(), 1);
-        assert_eq!(region_info.peer, peer);
-        assert_eq!(
-            region_info.key_ranges,
-            vec![build_key_range(&encoded_key, &encoded_key, false)]
-        );
+        assert!(region_info.key_ranges.is_empty());
+        assert_eq!(region_info.key_ranges.capacity(), 0);
         assert_eq!(region_info.flow.read_keys, 0);
         assert_eq!(region_info.flow.read_bytes, 0);
     }
@@ -4150,6 +4150,33 @@ mod tests {
         req.set_key(key.to_owned());
         req.set_version(start_ts);
         req
+    }
+
+    #[test]
+    fn test_batch_get_command_load_split_ranges_require_one_region() {
+        let mut first = create_get_request(b"first", 1);
+        first.mut_context().set_region_id(11);
+        let mut second = create_get_request(b"second", 1);
+        second.mut_context().set_region_id(11);
+
+        assert_eq!(
+            StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
+                first.clone(),
+                second.clone(),
+            ]),
+            Some(vec![
+                (b"first".to_vec(), b"first".to_vec()),
+                (b"second".to_vec(), b"second".to_vec()),
+            ])
+        );
+
+        second.mut_context().set_region_id(22);
+        assert!(
+            StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
+                first, second,
+            ])
+            .is_none()
+        );
     }
 
     #[test]
