@@ -1625,6 +1625,34 @@ fn new_approx_split_test_shard(engine: &TestEngine) -> (Shard, ShardRange) {
     (shard, range)
 }
 
+#[test]
+fn test_approx_split_rejects_inconsistent_keyspace_metadata() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let (mut shard, mut range) = new_approx_split_test_shard(&engine);
+    assert!(range.keyspace_id > 0);
+
+    range.outer_start = Bytes::new();
+    shard.range = range.clone();
+
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(
+        new_table(&engine, 10, 300, 400, 110, false, &mut saved_vals),
+        1,
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+}
+
 #[rstest]
 #[case::enable_key_off(true)]
 #[case::disable_key_off(false)]
