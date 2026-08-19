@@ -2917,7 +2917,7 @@ impl<'a> PeerMsgHandler<'a> {
         // Adjust the ingest level to avoid overlap with existing files. The
         // level here uses a pre-proposal `shard_meta` snapshot and may be
         // stale; apply-time revalidation by
-        // `ShardMeta::check_overlap_for_load_data` in `preprocess_change_set`
+        // `ShardMeta::check_overlap_for_ingest` in `preprocess_change_set`
         // rejects with `IngestOverlap` if it would create same-level overlap.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
