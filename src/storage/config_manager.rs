@@ -16,7 +16,7 @@ use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::storage::{
     TxnScheduler,
-    config::{BlockCacheConfig, ExtraCfScanMode, ReadRescheduleConfig, StorageRuntimeConfig},
+    config::{BlockCacheConfig, ExtraCfScanMode, StorageRuntimeConfig},
     lock_manager::LockManager,
 };
 

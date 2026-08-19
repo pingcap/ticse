@@ -38,7 +38,7 @@ use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::{atomic::AtomicCell, utils::CachePadded};
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use engine_traits::CF_LOCK;
 use futures::{StreamExt, compat::Future01CompatExt};
 use kvengine::ToEncryptionState;
 use kvproto::{

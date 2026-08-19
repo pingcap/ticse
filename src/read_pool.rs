@@ -3359,7 +3359,7 @@ mod tests {
             ..Default::default()
         };
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
         let handle = pool.handle();
 
         let (first_started_tx, first_started_rx) = mpsc::channel();
@@ -3380,6 +3380,7 @@ mod tests {
                 },
                 CommandPri::Normal,
                 1,
+                1,
             )
             .unwrap();
         first_started_rx
@@ -3398,6 +3399,7 @@ mod tests {
                         .unwrap();
                 },
                 CommandPri::Normal,
+                2,
                 2,
             )
             .unwrap();
