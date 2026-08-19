@@ -706,10 +706,15 @@ Why:
 - IngestFiles introduces externally built tables (bulk import).
 - An ingest id property deduplicates repeated ingestion.
 - Legacy BR conversion sets the ingest id property and does not run the
-  load-data apply-time overlap check. Its level selector must not place an SST
-  below the topmost existing SST level across all CFs, preserving the original
-  conservative guard against an in-flight compaction creating a same-level
-  conflict before the ingest ChangeSet applies.
+  load-data apply-time overlap check. Level selection uses one applied
+  `ShardData` snapshot for both WRITE_CF L0 and L1+ ranges; without an L0
+  overlap, ingest stays at the topmost WRITE_CF L1+ level to avoid racing with
+  compaction. Raft preprocess can expose an L0 before async apply installs it
+  in `ShardData`, so conversion waits for that boundary. On timeout, it falls
+  back to one `ShardMeta` snapshot and conservatively uses all-CF physical L0
+  ranges because L0 metadata does not retain CF ranges. Before apply,
+  rfstore revalidates same-level WRITE_CF overlap so a compaction that raced
+  with conversion cannot violate L1+ ordering.
 - Load-data omits the ingest id property. Its WRITE_CF level selector ignores
   L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
   when the committed ChangeSet is preprocessed.
