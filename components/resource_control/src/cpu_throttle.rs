@@ -122,18 +122,6 @@ fn token_balance_to_debt(token_balance: i64) -> u64 {
     }
 }
 
-fn atomic_saturating_add(value: &AtomicU64, delta: u64) -> u64 {
-    let mut current = value.load(Ordering::Relaxed);
-    loop {
-        let new_value = current.saturating_add(delta);
-        match value.compare_exchange_weak(current, new_value, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => return new_value,
-            Err(actual) => current = actual,
-        }
-    }
-}
-
 fn burst_cap_us(capacity_us: u64, burst_threshold: f64) -> u64 {
     if capacity_us == u64::MAX {
         return u64::MAX;
