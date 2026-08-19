@@ -21,10 +21,11 @@ use std::{
     vec,
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
+use kvenginepb as pb;
 use rand::prelude::*;
 use rstest::rstest;
 use tikv_util::{config::ReadableDuration, mpsc, time::Instant};
@@ -451,6 +452,124 @@ fn test_shard_registry_moves_replaced_shard_between_keyspaces() {
             .get_keyspace_shards(new_keyspace_id)
             .unwrap()
             .contains(&old_shard.id)
+    );
+}
+
+#[test]
+fn test_ingest_syncs_keyspace_registry_after_version_check() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+
+    let make_change_set = |keyspace_id: u32, shard_ver: u64, sequence: u64| {
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(shard_ver);
+        cs.set_sequence(sequence);
+        let mut snap = pb::Snapshot::new();
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        snap.set_outer_start(start);
+        snap.set_outer_end(end);
+        snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+        snap.set_data_sequence(sequence);
+        snap.mut_properties().set_shard_id(1);
+        cs.set_snapshot(snap);
+        ChangeSet::new(cs)
+    };
+
+    // An older snapshot must not register its incoming keyspace after it is
+    // rejected.
+    engine.ingest(make_change_set(100, 0, 0), false).unwrap();
+    assert!(engine.get_keyspace_shards(1).unwrap().contains(&1));
+    assert!(
+        !engine
+            .get_keyspace_shards(100)
+            .is_some_and(|shards| shards.contains(&1))
+    );
+
+    // An accepted snapshot moves the ID out of the old keyspace registry.
+    engine.ingest(make_change_set(100, 2, 2), false).unwrap();
+    assert!(!engine.get_keyspace_shards(1).unwrap().contains(&1));
+    assert!(engine.get_keyspace_shards(100).unwrap().contains(&1));
+}
+
+#[test]
+fn test_split_syncs_registry_for_failed_insert_and_original_id_child() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+
+    let make_shard = |id: u64, start: Vec<u8>, end: Vec<u8>| {
+        let mut props = pb::Properties::new();
+        props.set_shard_id(id);
+        let shard = Shard::new(
+            engine.get_engine_id(),
+            &props,
+            1,
+            ShardRange::new(&start, &end),
+            KEYSPACE_PREFIX_LEN,
+            engine.core.opts.clone(),
+            &engine.get_master_key(),
+            engine.get_encryption_key_manager(),
+        );
+        Arc::new(shard)
+    };
+
+    let keyspace_1 = ApiV2::get_txn_keyspace_prefix(1);
+    let keyspace_100 = ApiV2::get_txn_keyspace_prefix(100);
+    let keyspace_101 = ApiV2::get_txn_keyspace_prefix(101);
+    let keyspace_200 = ApiV2::get_txn_keyspace_prefix(200);
+    let keyspace_201 = ApiV2::get_txn_keyspace_prefix(201);
+
+    // Make the original shard span a keyspace boundary. The existing ID 2 in
+    // keyspace 200 forces the new left child (which starts in keyspace 1)
+    // through try_insert's failure path.
+    let old_shard = make_shard(1, keyspace_1.clone(), keyspace_101.clone());
+    old_shard.set_active(true);
+    engine.insert_shard(old_shard);
+    let existing_shard = make_shard(2, keyspace_200.clone(), keyspace_201);
+    engine.insert_shard(existing_shard);
+
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(10);
+    let mut split = pb::Split::new();
+    split.set_keys(protobuf::RepeatedField::from_vec(vec![keyspace_100]));
+    let mut left_child = pb::Properties::new();
+    left_child.set_shard_id(2);
+    let mut right_child = pb::Properties::new();
+    right_child.set_shard_id(1);
+    split.set_new_shards(protobuf::RepeatedField::from_vec(vec![
+        left_child,
+        right_child,
+    ]));
+    cs.set_split(split);
+    engine.split(cs, 1, &[]).unwrap();
+
+    assert_eq!(engine.get_shard(1).unwrap().keyspace_id, 100);
+    assert_eq!(engine.get_shard(2).unwrap().keyspace_id, 200);
+    assert!(!engine.get_keyspace_shards(1).unwrap().contains(&1));
+    assert!(!engine.get_keyspace_shards(1).unwrap().contains(&2));
+    assert!(engine.get_keyspace_shards(100).unwrap().contains(&1));
+    assert!(engine.get_keyspace_shards(200).unwrap().contains(&2));
+}
+
+#[test]
+fn test_remove_keyspace_shards_ignores_stale_registry_membership() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let live_keyspace_id = engine.get_shard(1).unwrap().keyspace_id;
+    let stale_keyspace_id = 100;
+
+    engine.insert_keyspace_shard(stale_keyspace_id, 1);
+    let removed = engine.remove_keyspace_shards(stale_keyspace_id).unwrap();
+
+    assert!(removed.is_empty());
+    assert!(engine.get_shard(1).is_some());
+    assert!(
+        engine
+            .get_keyspace_shards(live_keyspace_id)
+            .unwrap()
+            .contains(&1)
     );
 }
 

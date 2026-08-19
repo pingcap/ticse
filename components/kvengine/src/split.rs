@@ -256,14 +256,20 @@ impl Engine {
         for shard in new_shards.drain(..) {
             let id = shard.id;
             if id != old_shard.id {
-                self.insert_keyspace_shard(shard.keyspace_id, id);
                 let shards = self.shards.pin();
                 // If the shard already exists, it must be created by ingest, and it maybe
                 // newer than this one, we avoid insert it.
-                let _ = shards.try_insert(id, shard.clone());
+                let (current_shard, previous_keyspace_id) =
+                    match shards.try_insert(id, shard.clone()) {
+                        Ok(inserted) => (inserted.clone(), None),
+                        Err(existing) => (existing.current.clone(), Some(shard.keyspace_id)),
+                    };
+                drop(shards);
+                self.update_keyspace_shard_registry(&current_shard, previous_keyspace_id);
             } else {
-                let shards = self.shards.pin();
-                shards.insert(id, shard.clone());
+                // The original Region ID may move to another keyspace at a boundary split, so
+                // use the registry-aware replacement path for this child as well.
+                self.insert_shard(shard.clone());
             }
             self.refresh_shard_states(&shard);
             let all_files = shard.get_all_files();
