@@ -54,6 +54,45 @@
 ## Minimum interval between two auto dumps.
 # min-dump-interval = "10m"
 
+[quota]
+## Legacy instance-wide CPU and bandwidth quota. It is available only when
+## `readpool.unified.keyspace-fairness.enabled` is false. With fairness enabled,
+## non-default settings are ignored with a warning and no quota runtime or
+## online config manager is created.
+## CPU quota for foreground requests in millicpu. 0 means unlimited.
+# foreground-cpu-time = 0
+## Foreground write bandwidth. 0 means unlimited.
+# foreground-write-bandwidth = "0B"
+## Foreground read bandwidth. 0 means unlimited.
+# foreground-read-bandwidth = "0B"
+## CPU quota for background requests in millicpu. 0 means unlimited.
+# background-cpu-time = 0
+## Background write bandwidth. 0 means unlimited.
+# background-write-bandwidth = "0B"
+## Background read bandwidth. 0 means unlimited.
+# background-read-bandwidth = "0B"
+## Maximum delay imposed for one sample.
+# max-delay-duration = "500ms"
+## Whether to enable legacy quota auto tuning.
+# enable-auto-tune = false
+
+[overload]
+## Legacy transaction-level coprocessor overload protection. It is available
+## only when `readpool.unified.keyspace-fairness.enabled` is false. With
+## fairness enabled, `enable = true` is ignored with a warning and neither the
+## worker nor its online config manager is created.
+# enable = false
+## Cumulative processed-key threshold for marking a transaction overloaded.
+# max-keys = 200000000
+## Cumulative processed-data threshold for marking a transaction overloaded.
+# max-data-size = "16GB"
+## Ignore tasks below this processed-key count in one processing interval.
+# discard-keys = 10000
+## Interval for aggregating and classifying coprocessor task statistics.
+# process-interval = "30s"
+## Expire unfinished task statistics older than this duration.
+# task-expire = "10m"
+
 [log]
 ## Log levels: debug, info, warn, error, fatal.
 ## Note that `debug` is only available in development builds.
@@ -1467,9 +1506,9 @@
 # enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# A shorter interval reduces token-wait latency while burst-window keeps the
-# maximum accumulated tokens independent of the refill cadence.
-# Restart required.
+## A shorter interval reduces token-wait latency while burst-window keeps the
+## maximum accumulated tokens independent of the refill cadence.
+## Restart required.
 # refill-interval = "10ms"
 
 ## Maximum duration of CPU tokens retained by a bucket.
