@@ -790,11 +790,7 @@ fn test_schedule_ask_split_rejects_out_of_region_key_before_pd() {
     fsm.peer.mut_store().set_region(region);
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.schedule_ask_split(
-        vec![encode_bytes(b"k0")],
-        "test",
-        SplitReason::Size,
-    );
+    handler.schedule_ask_split(vec![encode_bytes(b"k0")], "test", SplitReason::Size);
 
     assert!(matches!(
         receiver.recv_timeout(Duration::from_millis(50)),
