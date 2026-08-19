@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     fmt,
     future::Future,
@@ -64,24 +65,51 @@ const READ_POOL_REJECT_REASON_GLOBAL_FULL: &str = "global_full";
 const READ_POOL_REJECT_REASON_KEYSPACE_FULL: &str = "keyspace_full";
 const KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD: usize = 8192;
 
-fn record_unified_read_pool_reject(keyspace_id: u32, reason: &str) {
+fn record_unified_read_pool_reject(keyspace_id: Option<u32>, reason: &str) {
     let _ = record_unified_read_pool_reject_and_get_counter(keyspace_id, reason);
 }
 
-fn record_unified_read_pool_reject_and_get_counter(keyspace_id: u32, reason: &str) -> IntCounter {
+fn record_unified_read_pool_reject_and_get_counter(
+    keyspace_id: Option<u32>,
+    reason: &str,
+) -> IntCounter {
     let counter = unified_read_pool_reject_counter(keyspace_id, reason);
     counter.inc();
     counter
 }
 
-fn unified_read_pool_reject_counter(keyspace_id: u32, reason: &str) -> IntCounter {
+fn unified_read_pool_reject_keyspace_label(keyspace_id: Option<u32>) -> Cow<'static, str> {
+    match keyspace_id {
+        Some(keyspace_id) => Cow::Owned(keyspace_id.to_string()),
+        None => Cow::Borrowed("-"),
+    }
+}
+
+fn unified_read_pool_reject_counter(keyspace_id: Option<u32>, reason: &str) -> IntCounter {
     let pool_name = get_unified_read_pool_name();
-    let keyspace_label = keyspace_id.to_string();
+    let keyspace_label = unified_read_pool_reject_keyspace_label(keyspace_id);
     UNIFIED_READ_POOL_REJECT_TASKS.with_label_values(&[
         pool_name.as_str(),
         reason,
-        keyspace_label.as_str(),
+        keyspace_label.as_ref(),
     ])
+}
+
+fn set_yatp_task_metadata_if_fair(
+    extras: &mut Extras,
+    keyspace_fairness_enabled: bool,
+    keyspace_id: u32,
+    fair_cpu_admission: Option<yatp_pool::FairCpuAdmissionMetadata>,
+) {
+    if keyspace_fairness_enabled {
+        yatp_pool::set_task_meta(
+            extras,
+            &yatp_pool::TaskMetadata {
+                keyspace_id,
+                fair_cpu_admission,
+            },
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -1257,7 +1285,7 @@ impl ReadPoolHandle {
                             .try_acquire(keyspace_id, priority == CommandPri::High)
                             .map_err(|KeyspaceTaskLimitError::Full| {
                                 record_unified_read_pool_reject(
-                                    keyspace_id,
+                                    Some(keyspace_id),
                                     READ_POOL_REJECT_REASON_KEYSPACE_FULL,
                                 );
                                 ReadPoolError::UnifiedReadPoolFull
@@ -1272,7 +1300,7 @@ impl ReadPoolHandle {
                             && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
                         {
                             record_unified_read_pool_reject(
-                                keyspace_id,
+                                None,
                                 READ_POOL_REJECT_REASON_GLOBAL_FULL,
                             );
                             return Err(ReadPoolError::UnifiedReadPoolFull);
@@ -1296,11 +1324,7 @@ impl ReadPoolHandle {
                     CommandPri::Low => Some(2),
                 };
                 let mut extras = Extras::new_multilevel(task_id, fixed_level);
-                let mut task_meta = yatp_pool::TaskMetadata {
-                    keyspace_id,
-                    fair_cpu_admission: None,
-                };
-                if let Some(queue) = keyspace_fair_queue {
+                let fair_cpu_admission = if let Some(queue) = keyspace_fair_queue {
                     // only to enable request tracker metrics only if the yatp fairness enabled to
                     // reduce the regression for old path
                     f.set_enable_req_tracker_metrics(true);
@@ -1311,10 +1335,19 @@ impl ReadPoolHandle {
                         fairness_max_time_slice_us.load(Ordering::Relaxed),
                     );
                     if *fair_global_cpu_admission_enabled {
-                        task_meta.fair_cpu_admission = fair_cpu_admission;
+                        fair_cpu_admission
+                    } else {
+                        None
                     }
-                }
-                yatp_pool::set_task_meta(&mut extras, &task_meta);
+                } else {
+                    None
+                };
+                set_yatp_task_metadata_if_fair(
+                    &mut extras,
+                    keyspace_fair_queue.is_some(),
+                    keyspace_id,
+                    fair_cpu_admission,
+                );
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
                         let _keyspace_task_permit = keyspace_task_permit;
@@ -1340,10 +1373,7 @@ impl ReadPoolHandle {
                 if priority != CommandPri::High
                     && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
                 {
-                    record_unified_read_pool_reject(
-                        keyspace_id,
-                        READ_POOL_REJECT_REASON_GLOBAL_FULL,
-                    );
+                    record_unified_read_pool_reject(None, READ_POOL_REJECT_REASON_GLOBAL_FULL);
                     return Err(ReadPoolError::UnifiedReadPoolFull);
                 }
                 running_tasks.inc();
@@ -1668,8 +1698,13 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    let keyspace_metrics = config
-        .enable_yatp_keyspace_metrics
+    if config.enable_yatp_keyspace_metrics && !config.keyspace_fairness.enabled {
+        warn!(
+            "ignoring readpool.unified.enable-yatp-keyspace-metrics because keyspace fairness is disabled"
+        );
+    }
+    let keyspace_metrics = (config.enable_yatp_keyspace_metrics
+        && config.keyspace_fairness.enabled)
         .then(|| create_keyspace_metrics_from_tikv_prom(&unified_read_pool_name));
     builder
         .name_prefix(&unified_read_pool_name)
@@ -3801,6 +3836,30 @@ mod tests {
     }
 
     #[test]
+    fn test_yatp_keyspace_metrics_require_fairness() {
+        let mut config = keyspace_fairness_yatp_config();
+        config.enable_yatp_keyspace_metrics = true;
+        config.keyspace_fairness.enabled = false;
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
+            ReadPool::Yatp {
+                keyspace_metrics, ..
+            } => assert!(keyspace_metrics.is_none()),
+            _ => unreachable!(),
+        }
+
+        config.keyspace_fairness.enabled = true;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
+            ReadPool::Yatp {
+                keyspace_metrics, ..
+            } => assert!(keyspace_metrics.is_some()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
     fn test_yatp_read_pool_fair_global_cpu_gate_waits_for_global_bucket() {
         const KEYSPACE_ID: u32 = 11;
         let engine = TestEngineBuilder::new().build().unwrap();
@@ -4448,15 +4507,35 @@ mod tests {
     }
 
     #[test]
-    fn test_read_pool_reject_metric_records_reason_and_keyspace() {
+    fn test_read_pool_reject_metric_labels_keyspace_only_for_fairness() {
         const KEYSPACE_ID: u32 = 70_004;
-        let counter = record_unified_read_pool_reject_and_get_counter(
-            KEYSPACE_ID,
+        assert_eq!(
+            unified_read_pool_reject_keyspace_label(Some(KEYSPACE_ID)),
+            KEYSPACE_ID.to_string()
+        );
+        assert_eq!(unified_read_pool_reject_keyspace_label(None), "-");
+
+        let fair_counter = record_unified_read_pool_reject_and_get_counter(
+            Some(KEYSPACE_ID),
             READ_POOL_REJECT_REASON_GLOBAL_FULL,
         );
-        let count = counter.get();
+        let non_fair_counter = record_unified_read_pool_reject_and_get_counter(
+            None,
+            READ_POOL_REJECT_REASON_GLOBAL_FULL,
+        );
 
-        assert!(count > 0);
+        assert!(fair_counter.get() > 0);
+        assert!(non_fair_counter.get() > 0);
+    }
+
+    #[test]
+    fn test_non_fair_yatp_task_metadata_is_empty() {
+        let mut extras = Extras::new_multilevel(1, None);
+        set_yatp_task_metadata_if_fair(&mut extras, false, 42, None);
+        assert!(extras.metadata().is_empty());
+
+        set_yatp_task_metadata_if_fair(&mut extras, true, 42, None);
+        assert_eq!(extras.metadata(), 42u32.to_be_bytes());
     }
 
     #[test]

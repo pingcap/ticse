@@ -1229,6 +1229,8 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    /// Enables per-keyspace YATP metrics when keyspace fairness is active.
+    /// Ignored when fairness is disabled to avoid unbounded metric cardinality.
     #[online_config(skip)]
     pub enable_yatp_keyspace_metrics: bool,
     #[online_config(submodule)]
