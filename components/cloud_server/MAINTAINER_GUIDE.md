@@ -251,6 +251,8 @@ Key steps.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
 - Initialize resource controller.
+- Build the startup-fixed legacy admission runtime. Quota and overload objects
+  are constructed only when read-pool keyspace fairness is disabled.
 - Lock in storage-size metric label schemas via `init_store_size_metric` and
   `init_keyspace_size_metric` before any emit.
 
@@ -292,6 +294,7 @@ Key shutdown steps.
 - Stop rfstore node and region info accessor.
 - Stop lock manager, background workers, and status server.
 - Close rfengine writer and stop its worker.
+- Stop the legacy overload protector worker when it exists.
 - Stop resource controller.
 - Release lock files (best effort).
 
@@ -304,6 +307,8 @@ It is created during init_config and passed to status server and modules.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
+- Quota and overload config managers are registered only when read-pool
+  keyspace fairness was disabled at startup.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
@@ -360,7 +365,8 @@ Key wiring steps.
 - Build unified read pool (tokio or yatp).
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
-- Register ConfigController modules for resource metering.
+- Register ConfigController modules for resource metering and the
+  startup-allowed legacy admission mechanisms.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
@@ -507,6 +513,25 @@ stack with RC CPU admission or fair scheduling. Config validation warns when
 `resource-control.read-enabled = true` and
 `resource-control.cpu-throttle.enabled = true` are both set, but preserves the
 pre-fairness behavior of accepting the configuration.
+
+`LegacyAdmissionRuntime` is the hard boundary for the older global quota and
+transaction overload protector. With keyspace fairness disabled, it restores
+the historical behavior: Storage receives the configured quota limiter,
+Coprocessor receives its separate default limiter, and an overload worker plus
+both online config managers are available. The quota defaults to unlimited and
+overload protection defaults to disabled.
+
+With keyspace fairness enabled, the runtime keeps all three request-path
+objects absent, starts no overload worker, and registers neither legacy config
+manager. Non-default quota or enabled overload settings are ignored with a
+warning. This construction-time `None` boundary is deliberate: an online
+config update cannot reactivate observation, delay, metrics, task-stat
+reporting, or rejection in the fair path. Remote cloud workers likewise enter
+the restored coprocessor code with no legacy quota object.
+
+The legacy quota is instance-wide rather than per-keyspace, and overload state
+is keyed by transaction start timestamp. Neither mechanism creates persistent
+per-keyspace state or metric labels on the million-keyspace default path.
 
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
