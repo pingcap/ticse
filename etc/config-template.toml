@@ -1347,7 +1347,8 @@
 ## Enable the legacy adaptive per-keyspace QPS/bytes scan limiter used by
 ## Starter. This is separate from the newer CPU-token throttle and read-pool
 ## keyspace fairness. Keep it false for RC-enabled Essential/Premium tiers.
-## It cannot be enabled together with resource-control.cpu-throttle.enabled.
+## Avoid enabling it together with resource-control.cpu-throttle.enabled,
+## because requests can be throttled by both mechanisms.
 # read-enabled = false
 
 ## Maximum CPU ratio for read operations.
@@ -1381,7 +1382,8 @@
 
 [resource-control.cpu-throttle]
 ## Enable or disable CPU throttling feature (requires enabled = true).
-## It cannot be enabled together with resource-control.read-enabled.
+## Avoid enabling it together with resource-control.read-enabled, because
+## requests can be throttled by both mechanisms.
 # enabled = false
 
 ## Global CPU quota in millicores (1000 millicores = 1 CPU core).

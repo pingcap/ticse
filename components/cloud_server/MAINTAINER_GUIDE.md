@@ -511,10 +511,10 @@ resource-controller umbrella but have separate runtime switches:
 the legacy `read-enabled` path is active. These are runtime configuration
 boundaries, not product-tier Cargo features. Keep the postures mutually
 exclusive in deployment configuration so the legacy per-scan waits cannot
-stack with RC CPU admission or fair scheduling. Config validation rejects
-`resource-control.read-enabled = true` together with
-`resource-control.cpu-throttle.enabled = true` at startup and during online
-updates.
+stack with RC CPU admission or fair scheduling. Config validation warns when
+`resource-control.read-enabled = true` and
+`resource-control.cpu-throttle.enabled = true` are both set, but preserves the
+pre-fairness behavior of accepting the configuration.
 
 Where it matters.
 - The unified read pool uses read limiter subscriptions.

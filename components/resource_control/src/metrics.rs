@@ -211,6 +211,13 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
+            "Histogram of low-priority DAG keyspace wait duration"
+        )
+        .unwrap();
+
     pub static ref CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_token_runtime_wait_duration_seconds",
