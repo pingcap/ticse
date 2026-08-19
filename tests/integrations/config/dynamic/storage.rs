@@ -12,7 +12,7 @@ use tikv::{
 };
 
 #[test]
-fn test_storage_cfg_update_txn_file_lock_limit() {
+fn test_storage_online_config() {
     let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
     cfg.storage.max_txn_file_locks_per_region = 1;
     cfg.validate().unwrap();
@@ -26,7 +26,9 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
     .build()
     .unwrap();
     let scheduler = storage.get_scheduler();
+    let runtime_config = storage.get_runtime_config();
     let read_reschedule_config = storage.get_read_reschedule_config();
+    assert!(!runtime_config.enable_get_in_read_pool());
     let options = read_reschedule_config.snapshot();
     assert_eq!(options.range_scan_reschedule_check_keys, 32);
     assert_eq!(options.range_scan_max_time_slice_us, 3000);
@@ -42,10 +44,22 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
-            read_reschedule_config.clone(),
+            runtime_config.clone(),
             use_separated_scheduler_pool,
         )),
     );
+
+    cfg_controller
+        .update_config("storage.enable-get-in-read-pool", "true")
+        .unwrap();
+    assert!(cfg_controller.get_current().storage.enable_get_in_read_pool);
+    assert!(runtime_config.enable_get_in_read_pool());
+
+    cfg_controller
+        .update_config("storage.enable-get-in-read-pool", "false")
+        .unwrap();
+    assert!(!cfg_controller.get_current().storage.enable_get_in_read_pool);
+    assert!(!runtime_config.enable_get_in_read_pool());
 
     cfg_controller
         .update_config("storage.max-txn-file-locks-per-region", "2")

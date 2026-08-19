@@ -9,7 +9,7 @@ use std::{
     error::Error,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -282,6 +282,44 @@ impl Default for ReadRescheduleConfig {
     }
 }
 
+/// Shared state for storage settings that can change online.
+#[derive(Clone, Debug)]
+pub struct StorageRuntimeConfig {
+    read_reschedule: ReadRescheduleConfig,
+    enable_get_in_read_pool: Arc<AtomicBool>,
+}
+
+impl StorageRuntimeConfig {
+    /// Creates runtime state initialized from the persisted storage config.
+    pub fn new(config: &Config) -> Self {
+        Self {
+            read_reschedule: ReadRescheduleConfig::new(config),
+            enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
+        }
+    }
+
+    /// Returns the shared online read-reschedule configuration.
+    pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
+        &self.read_reschedule
+    }
+
+    /// Whether a transactional point get should run entirely on the read pool
+    /// when keyspace fairness is disabled.
+    pub fn enable_get_in_read_pool(&self) -> bool {
+        self.enable_get_in_read_pool.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
+        self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+}
+
+impl Default for StorageRuntimeConfig {
+    fn default() -> Self {
+        Self::new(&Config::default())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -319,11 +357,8 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
-    /// Runs transactional point-get value reads on the storage read pool.
-    ///
-    /// Snapshot acquisition remains on the request executor. Enabling this
-    /// option isolates the potentially blocking value read from gRPC threads.
-    #[online_config(skip)]
+    /// Runs the entire storage-side transactional KvGet task on the read pool.
+    /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.

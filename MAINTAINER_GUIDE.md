@@ -452,13 +452,16 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
-Transactional point gets normally execute synchronous value reads on the
-request executor after snapshot acquisition. Operators whose point gets can
-block on disk or object-store IO can set `storage.enable-get-in-read-pool` to
-route that value-read stage through the storage read pool, matching the
-isolation used by batched gets. Snapshot acquisition remains on the request
-executor, and asynchronous snapshots continue to use the read pool regardless
-of this option.
+Transactional point gets normally execute API checks, snapshot acquisition, and
+synchronous value reads in the gRPC request future. Setting
+`storage.enable-get-in-read-pool` to true online moves the entire storage-side
+task to the unified read pool. Each request loads the setting once before
+choosing its executor. Keyspace fairness takes precedence: when the keyspace
+fair queue is enabled, point gets always use that queue regardless of this
+setting. Once submitted, one read-pool task and its admission state span
+snapshot acquisition and value reading until the future completes, including
+asynchronous waits. The gRPC service still decodes requests and encodes
+responses.
 
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio

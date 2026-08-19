@@ -188,10 +188,11 @@ Worker loops and schedulers.
 Read pool selection.
 - Unified read pool can run on tokio or yatp based on config.
 - The choice is made during init_servers and affects storage reads.
-- `storage.enable-get-in-read-pool` additionally routes the value-read stage of
-  synchronous transactional point gets to that pool. This restart-only option
-  protects gRPC threads when point reads may block on disk or object-store IO;
-  snapshot acquisition remains on the request executor.
+- `storage.enable-get-in-read-pool` controls whether transactional point-get
+  storage work executes as one task in the unified read pool. It can be changed
+  online. Keyspace fairness takes precedence and always sends that task through
+  the keyspace fair queue; gRPC request decoding and response encoding remain
+  on the gRPC side.
 
 Design rationale.
 - Keep admin and debug work off the data plane.
