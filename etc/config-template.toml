@@ -110,6 +110,8 @@
 # use-tokio = false
 
 ## Whether to enable keyspace-level metrics for the YATP read pool.
+## Only effective with keyspace-fairness.enabled = true; otherwise ignored to
+## avoid creating one persistent metric series per keyspace.
 # enable-yatp-keyspace-metrics = false
 
 [readpool.unified.keyspace-fairness]
