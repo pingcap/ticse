@@ -8,6 +8,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
     sys::SysQuota,
+    warn,
 };
 
 use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME};
@@ -202,7 +203,9 @@ impl Config {
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.read_enabled && self.cpu_throttle.enabled {
-            return Err("read-enabled and cpu-throttle.enabled cannot both be enabled".into());
+            warn!(
+                "legacy read limiter and CPU throttle are both enabled; requests may be throttled by both mechanisms"
+            );
         }
         if self.window_size.0 < Duration::from_millis(1) {
             return Err("window-size cannot be less than 1 milliseconds".into());
@@ -574,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_legacy_read_limiter_with_cpu_throttle() {
+    fn test_validate_accepts_legacy_read_limiter_with_cpu_throttle() {
         let config = Config {
             enabled: true,
             read_enabled: true,
@@ -585,15 +588,11 @@ mod tests {
             ..Config::default()
         };
 
-        let err = config.validate().unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "read-enabled and cpu-throttle.enabled cannot both be enabled"
-        );
+        config.validate().unwrap();
     }
 
     #[test]
-    fn test_online_update_rejects_legacy_read_limiter_with_cpu_throttle() {
+    fn test_online_update_accepts_legacy_read_limiter_with_cpu_throttle() {
         let current = Config {
             enabled: true,
             read_enabled: true,
@@ -604,9 +603,8 @@ mod tests {
         let change = current.diff(&changed);
         let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
 
-        let err = manager.dispatch(change).unwrap_err().to_string();
-        assert!(err.contains("read-enabled and cpu-throttle.enabled cannot both be enabled"));
-        assert!(!manager.current_config.cpu_throttle.enabled);
+        manager.dispatch(change).unwrap();
+        assert!(manager.current_config.cpu_throttle.enabled);
     }
 
     #[test]
