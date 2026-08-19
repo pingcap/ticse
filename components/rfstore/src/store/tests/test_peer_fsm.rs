@@ -18,7 +18,7 @@ use kvengine::{
 use kvenginepb::TxnFileRef;
 use kvproto::{
     metapb,
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, CommitMergeRequest, PrepareMergeRequest,
         RaftCmdRequest, Request,
@@ -777,6 +777,66 @@ fn test_half_split_region() {
 }
 
 #[test]
+fn test_schedule_ask_split_rejects_out_of_region_key_before_pd() {
+    ::test_util::init_log_for_test();
+
+    let (pd_scheduler, mut receiver) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(b"k1"));
+    region.set_end_key(encode_bytes(b"k3"));
+    fsm.peer.mut_store().set_region(region);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.schedule_ask_split(
+        vec![encode_bytes(b"k0")],
+        "test",
+        SplitReason::Size,
+    );
+
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_schedule_ask_split_blocks_default_api_v2_with_legacy_extra_cf() {
+    ::test_util::init_log_for_test();
+
+    let (pd_scheduler, mut receiver) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
+    let start = api_version::ApiV2::get_txn_keyspace_prefix(0);
+    let end = api_version::ApiV2::get_txn_keyspace_prefix(1);
+    let mut raw_split_key = start.clone();
+    raw_split_key.extend_from_slice(b"d_row");
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&end));
+    fsm.peer.mut_store().set_region(region);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.schedule_ask_split(
+        vec![encode_bytes(&raw_split_key)],
+        "test",
+        SplitReason::Size,
+    );
+
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_maintenance_tick_active_resolve_schedules_only_old_locks_and_uses_region_start_key() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
@@ -1147,6 +1207,7 @@ fn test_validate_split_region() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    let base_region = fsm.peer.region().clone();
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
     let valid_split_keys = vec![encode_bytes(b"valid_key")];
 
@@ -1187,6 +1248,33 @@ fn test_validate_split_region() {
             "unexpected result: {:?}",
             res
         );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Default API v2 keyspace with legacy EXTRA_CF => split is blocked
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        fsm.peer.raft_group.raft.state = Leader;
+        let start = api_version::ApiV2::get_txn_keyspace_prefix(0);
+        let end = api_version::ApiV2::get_txn_keyspace_prefix(1);
+        let mut raw_split_key = start.clone();
+        raw_split_key.extend_from_slice(b"d_row");
+        let mut region = base_region.clone();
+        region.set_start_key(encode_bytes(&start));
+        region.set_end_key(encode_bytes(&end));
+        fsm.peer.mut_store().set_region(region);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let err = handler
+            .validate_split_region(&valid_epoch, &[encode_bytes(&raw_split_key)])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("legacy EXTRA_CF encoding is active"),
+            "unexpected error: {:?}",
+            err
+        );
+        fsm.peer.mut_store().set_region(base_region.clone());
     }
 
     // ─────────────────────────────────────────────────────────────────────────────

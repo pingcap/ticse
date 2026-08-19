@@ -1239,6 +1239,54 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
     }
 }
 
+#[test]
+fn test_get_suggest_split_key_restores_default_api_v2_keyspace_prefix() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 4096, "");
+    let original_shard = engine.get_shard(1).unwrap();
+    let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(0);
+    let range = ShardRange::new(
+        &keyspace_prefix,
+        &api_version::ApiV2::get_txn_keyspace_prefix(1),
+    );
+    let shard = Shard::new(
+        original_shard.engine_id,
+        &original_shard.properties.to_pb(original_shard.id),
+        original_shard.ver,
+        range.clone(),
+        0,
+        engine.opts.clone(),
+        &engine.master_key,
+        engine.encryption_key_manager.clone(),
+    );
+
+    let mut saved_vals = Vec::new();
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    for (id, start, end) in [(1, 20, 50), (2, 100, 150), (3, 150, 180)] {
+        write_cf.add_table(
+            new_table(&engine, id, start, end, 100, false, &mut saved_vals),
+            1,
+        );
+    }
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    let split_key = shard
+        .get_suggest_split_key(1)
+        .expect("tables provide a split candidate");
+    assert!(split_key.starts_with(&keyspace_prefix));
+    assert_eq!(
+        &split_key[keyspace_prefix.len()..],
+        engine.key_builder.i_to_key(150)
+    );
+}
+
 #[rstest]
 #[case::enable_key_off(true)]
 #[case::disable_key_off(false)]

@@ -103,6 +103,25 @@ fn new_read_index_request(
     cmd
 }
 
+fn ensure_default_api_v2_split_safe(region: &Region) -> Result<()> {
+    if region.get_start_key().is_empty() {
+        return Ok(());
+    }
+    let mut encoded_start = region.get_start_key();
+    let raw_start = decode_bytes(&mut encoded_start, false).map_err(|err| {
+        Error::Other(box_err!(
+            "failed to decode region start key before split: {}",
+            err
+        ))
+    })?;
+    if api_version::ApiV2::get_u32_keyspace_id_by_key(&raw_start) == Some(0) {
+        return Err(Error::Other(box_err!(
+            "default API v2 keyspace split is disabled while legacy EXTRA_CF encoding is active"
+        )));
+    }
+    Ok(())
+}
+
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
@@ -1780,12 +1799,35 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn schedule_ask_split(
+    pub(super) fn schedule_ask_split(
         &mut self,
         split_keys: Vec<Vec<u8>>,
         split_source: &'static str,
         reason: SplitReason,
     ) {
+        if let Some((key, err)) = split_keys.iter().find_map(|key| {
+            _util::check_key_in_region_exclusive(key, self.fsm.peer.region())
+                .err()
+                .map(|err| (key, err))
+        }) {
+            warn!(
+                "skip invalid split key before asking PD for IDs";
+                "tag" => self.peer.tag(),
+                "source" => split_source,
+                "split_key" => log_wrappers::Value::key(key),
+                "err" => ?err,
+            );
+            return;
+        }
+        if let Err(err) = ensure_default_api_v2_split_safe(self.fsm.peer.region()) {
+            warn!(
+                "skip split while legacy EXTRA_CF encoding is active";
+                "tag" => self.peer.tag(),
+                "source" => split_source,
+                "err" => ?err,
+            );
+            return;
+        }
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
                 record_txn_file_split_denied(
@@ -1983,6 +2025,7 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.to_owned()],
             ));
         }
+        ensure_default_api_v2_split_safe(region)?;
         if !self.peer.get_store().initial_flushed() {
             return Err(Error::Transport(DiscardReason::Full));
         }

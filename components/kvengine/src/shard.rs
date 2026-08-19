@@ -2834,10 +2834,7 @@ impl Shard {
     }
 
     pub(crate) fn keyspace_prefix(&self) -> &[u8] {
-        if self.keyspace_id > 0 {
-            return &self.outer_start[0..KEYSPACE_PREFIX_LEN];
-        }
-        &[]
+        self.range.keyspace_prefix()
     }
 
     /// Whether the shard is empty.
@@ -3773,7 +3770,8 @@ impl ShardDataCore {
     }
 
     pub fn prepend_keyspace_id(&self) -> Option<u32> {
-        (self.range.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.range.keyspace_id)
+        (self.range.keyspace_prefix_len() > 0 && self.inner_key_off == 0)
+            .then_some(self.range.keyspace_id)
     }
 
     pub fn schema_file_id(&self) -> Option<u64> {
@@ -4611,7 +4609,7 @@ impl ShardRange {
     }
 
     pub(crate) fn keyspace_prefix_len(&self) -> usize {
-        if self.keyspace_id > 0 {
+        if ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).is_some() {
             KEYSPACE_PREFIX_LEN
         } else {
             0
@@ -4962,6 +4960,14 @@ mod tests {
         assert_eq!(range.keyspace_id, 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
+
+        range = ShardRange::new(&[b'x', 0, 0, 0], &[b'x', 0, 0, 1]);
+        assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.keyspace_prefix(), &[b'x', 0, 0, 0]);
+        assert_eq!(
+            range.to_outer_key(InnerKey::from_inner_buf(b"d_row")),
+            [b"x\0\0\0".as_slice(), b"d_row"].concat()
+        );
     }
 
     #[test]
