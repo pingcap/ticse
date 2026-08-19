@@ -3706,7 +3706,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "RocksDB damaged SST files",
+          "description": "The count of advertised address probe failures per TiKV instance, grouped by loopback, unresolved, and timeout reasons",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -3776,30 +3776,15 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_rocksdb_damaged_files\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_advertise_addr_probe_failure_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{instance}}-existed",
+              "legendFormat": "{{instance}}-{{endpoint}}-{{reason}}",
               "metric": "",
-              "query": "((\n    tikv_rocksdb_damaged_files\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            },
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_rocksdb_damaged_files_deleted\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}}-deleted",
-              "metric": "",
-              "query": "((\n    tikv_rocksdb_damaged_files_deleted\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "query": "((\n    tikv_server_advertise_addr_probe_failure_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -3808,7 +3793,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Damaged files",
+          "title": "Advertised Address Probe Failures",
           "tooltip": {
             "msResolution": true,
             "shared": true,

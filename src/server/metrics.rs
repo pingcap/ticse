@@ -442,6 +442,12 @@ lazy_static! {
         &["cf", "name"]
     )
     .unwrap();
+    pub static ref ADVERTISE_ADDR_PROBE_FAILURE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_server_advertise_addr_probe_failure_total",
+        "Total number of advertised address probe failures",
+        &["endpoint", "reason"]
+    )
+    .unwrap();
     pub static ref REQUEST_BATCH_SIZE_HISTOGRAM_VEC: RequestBatchSizeHistogramVec =
         register_static_histogram_vec!(
             RequestBatchSizeHistogramVec,

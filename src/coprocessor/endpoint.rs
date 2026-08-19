@@ -323,6 +323,12 @@ fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) 
 }
 
 #[inline]
+fn can_handle_by_cached_request<S: Snapshot>(snap: &S, req_ctx: &ReqContext) -> bool {
+    req_ctx.cache_match_version.is_some()
+        && req_ctx.cache_match_version == snap.ext().get_data_version()
+}
+
+#[inline]
 fn is_low_priority_dag_request(
     read_limiter: &ReadLimiter,
     request_type: RequestType,
@@ -1003,6 +1009,9 @@ impl<E: Engine> Endpoint<E> {
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
+                            // Only cache-enabled DAG requests need CloudStore to
+                            // track hidden newer MVCC data for can_be_cached.
+                            local_is_cache_enabled,
                         )
                         .with_read_reschedule_options(read_reschedule_options);
                         dag::DagHandlerBuilder::new(
@@ -1410,9 +1419,7 @@ impl<E: Engine> Endpoint<E> {
         tracker.buckets = latest_buckets;
         let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
 
-        let mut handler = if tracker.req_ctx.cache_match_version.is_some()
-            && tracker.req_ctx.cache_match_version == snapshot.ext().get_data_version()
-        {
+        let mut handler = if can_handle_by_cached_request(&snapshot, &tracker.req_ctx) {
             // Build a cached request handler instead if cache version is matching.
             CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
         } else {
@@ -2152,10 +2159,15 @@ impl<E: Engine> Endpoint<E> {
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
+                        false,
                     );
-                    cloud_store.check_locks_in_range(&req_ctx.lower_bound, &req_ctx.upper_bound)?;
+                    cloud_store.check_locks_in_range(
+                        &req_ctx.lower_bound,
+                        &req_ctx.upper_bound,
+                        false,
+                    )?;
                     let mut resp = coppb::DelegateResponse::default();
-                    let mem_data = snap_access.build_mem_data(&ranges, req.start_ts);
+                    let (mem_data, _) = snap_access.build_mem_data(&ranges, req.start_ts);
                     resp.set_mem_table_data(mem_data);
                     let (_, snapshot) = snap_access.marshal(ranges.as_slice(), true, false);
                     resp.set_snapshot(snapshot);
@@ -2299,13 +2311,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         req.take_ranges().to_vec(),
         req.get_start_ts(),
     );
-    let cache_match_version = if req.get_is_cache_enabled() {
-        Some(req.get_cache_if_match_version())
-    } else {
-        None
-    };
+    let is_cache_enabled = req.get_is_cache_enabled();
+    let request_type = req.get_tp();
     let req_ctx: ReqContext;
-    let mut handler = match req.get_tp() {
+    let mut handler = match request_type {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
             box_try!(dag.merge_from_bytes(&data));
@@ -2330,7 +2339,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
-                    cache_match_version,
+                    // Do not set `cache_matched_version` as the local endpoint
+                    // has already checked `CachedRequestHandler` eligibility
+                    // before it offloads to a remote handler.
+                    None,
                     None,
                 );
                 // FIXME: Fix the `Locked` error of async commit.
@@ -2342,12 +2354,16 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.start_ts = start_ts;
             });
 
-            let data_version = snap.ext().get_data_version();
+            // Remote cop receives the rebuilt request after local cache-hit
+            // handling. Preserve cacheability checking for cache-enabled DAGs
+            // so refreshed responses are marked cacheable only when safe.
+            let check_has_newer_ts_data = is_cache_enabled;
             let store = CloudStore::new(
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
+                check_has_newer_ts_data,
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -2364,13 +2380,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tidb_query_common::storage::StubAccessor::none(),
                 req_ctx.deadline,
                 64,
-                req.get_is_cache_enabled(),
+                is_cache_enabled,
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
                 ReadRescheduleOptions::default().range_scan(),
             )
-            .data_version(data_version)
             .build::<F>()?
         }
         REQ_TYPE_DB9_DAG => {
@@ -2445,7 +2460,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 None,
             );
             with_tls_tracker(|tracker| {
@@ -2484,7 +2499,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 None,
             );
             with_tls_tracker(|tracker| {
@@ -2922,6 +2937,12 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
+            // If `check_has_newer_ts_data` is enabled, the internal scanner will check if there is
+            // newer data in the region to tell the TiDB whether to cache the cop response or not.
+            // However, the current cop-cache implementation only supports the source region.
+            // So here we force to set it to `false` to avoid caching the cop response when
+            // any other region snapshot is accessed in a request.
+            false,
         )
         .with_read_reschedule_options(self.read_reschedule_options))
     }
@@ -3611,6 +3632,42 @@ mod tests {
         make_db9_unary_request_with_ranges(dag, vec![(start, end)])
     }
 
+    fn make_remote_cache_test_dag_request(
+        engine: &TestKvEngine,
+        cache_version: u64,
+    ) -> coppb::Request {
+        let mut scan = Executor::default();
+        scan.set_tp(ExecType::TypeTableScan);
+        scan.mut_tbl_scan().set_table_id(1);
+        let mut col = tipb::ColumnInfo::new();
+        col.set_column_id(1);
+        scan.mut_tbl_scan().mut_columns().push(col);
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(scan);
+
+        let (start, end) = db9_test_snapshot_range(engine);
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_start_ts(u64::MAX);
+        req.set_is_cache_enabled(true);
+        req.set_cache_if_match_version(cache_version);
+        req.mut_context().set_isolation_level(IsolationLevel::Si);
+        req.mut_context().set_region_id(DB9_TEST_REGION_ID);
+        req.mut_context().set_peer(metapb::Peer {
+            id: DB9_TEST_PEER_ID,
+            store_id: DB9_TEST_STORE_ID,
+            ..Default::default()
+        });
+
+        let mut key_range = coppb::KeyRange::default();
+        key_range.set_start(start);
+        key_range.set_end(end);
+        req.mut_ranges().push(key_range);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req
+    }
+
     fn make_db9_row_fetch_request(
         engine: &mut TestKvEngine,
         db_id: u64,
@@ -3664,7 +3721,7 @@ mod tests {
         (dag, index_key)
     }
 
-    fn run_db9_remote_request(
+    fn run_remote_cop_request(
         req: coppb::Request,
         snap: <TestKvEngine as crate::storage::Engine>::Snap,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
@@ -3684,6 +3741,84 @@ mod tests {
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
         result
+    }
+
+    #[test]
+    fn test_cache_hit_skips_remote_coprocessor_dispatch() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
+        let data_version = snap.ext().get_data_version().unwrap();
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_num_ranges: 1,
+            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            ..KvEngineConfig::default()
+        })));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_remote_cache_test_dag_request(&engine, data_version),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "cache hit should not reach invalid remote URL: {}",
+            resp.get_other_error()
+        );
+        assert!(resp.get_is_cache_hit());
+        assert_eq!(resp.get_cache_last_version(), data_version);
+        assert!(resp.get_data().is_empty());
+
+        let remote_resp = block_on(copr.parse_and_handle_unary_request(
+            make_remote_cache_test_dag_request(&engine, data_version.saturating_add(1)),
+            None,
+        ));
+        assert!(!remote_resp.get_is_cache_hit());
+        assert!(
+            remote_resp.get_other_error().contains("invalid"),
+            "mismatched cache version should still exercise the remote path, got: {}",
+            remote_resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_stream_cache_match_does_not_use_copr_cache_hit() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
+        let data_version = snap.ext().get_data_version().unwrap();
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_num_ranges: 1,
+            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            ..KvEngineConfig::default()
+        })));
+
+        let responses = block_on_stream(copr.parse_and_handle_stream_request(
+            make_remote_cache_test_dag_request(&engine, data_version),
+            None,
+        ))
+        .collect::<Vec<_>>();
+        assert_eq!(responses.len(), 1);
+        assert!(
+            !responses[0].get_is_cache_hit(),
+            "streaming requests must not use the coprocessor cache-hit response"
+        );
+        assert!(
+            responses[0].get_other_error().contains("invalid"),
+            "cache-valid streaming request should follow normal remote policy, got: {}",
+            responses[0].get_other_error()
+        );
     }
 
     fn put_db9_committed_row<E: crate::storage::Engine>(
@@ -5388,7 +5523,7 @@ mod tests {
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_require_row_fetch(false);
 
-        let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
+        let err = run_remote_cop_request(make_db9_unary_request(dag, range_start, range_end), snap)
             .unwrap_err();
         assert!(
             err.to_string()
@@ -5421,7 +5556,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
         dag.mut_limit().set_limit(1);
 
-        let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
+        let err = run_remote_cop_request(make_db9_unary_request(dag, range_start, range_end), snap)
             .unwrap_err();
         assert!(
             err.to_string()

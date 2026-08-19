@@ -739,6 +739,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         start_ts.into_inner(),
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
+                        false,
                     );
                     let res = if snap_store.is_snapshot_sync() {
                         snap_store.get(&key, &mut statistics)
@@ -1064,6 +1065,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     start_ts.into_inner(),
                                     bypass_locks,
                                     fill_cache,
+                                    false,
                                 );
                                 let mut stat = Statistics::default();
                                 let v = if cloud_store.is_snapshot_sync() {
@@ -1232,6 +1234,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_ts.into_inner(),
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
+                            false,
                         )
                         .with_read_reschedule_options(read_reschedule_options);
                         let mut stats = Statistics::default();
@@ -1500,6 +1503,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         start_ts.into_inner(),
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
+                        false,
                     )
                     .with_read_reschedule_options(read_reschedule_options);
                     let mut scanner = if snap_store.is_snapshot_sync() {
