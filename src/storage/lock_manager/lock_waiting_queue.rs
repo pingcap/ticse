@@ -313,17 +313,20 @@ impl<L: LockManager> LockWaitQueues<L> {
                     drop(key_state);
 
                     let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+                    let reason = if pending_upgrader.start_ts == lock_wait_entry.parameters.start_ts
+                    {
+                        LOCK_UPGRADE_CONFLICT_COUNTER_VEC.duplicate_in_flight.inc();
+                        kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
+                    } else {
+                        LOCK_UPGRADE_CONFLICT_COUNTER_VEC.second_upgrader.inc();
+                        kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
+                    };
                     let err = StorageError::from(TxnError::from(MvccError::from(
                         MvccErrorInner::LockUpgradeConflict {
                             start_ts: lock_wait_entry.parameters.start_ts,
                             owner_start_ts: pending_upgrader.start_ts,
                             key: lock_wait_entry.key.clone().into_raw().unwrap(),
-                            reason: match pending_upgrader.start_ts
-                                == lock_wait_entry.parameters.start_ts
-                            {
-                                true => kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight,
-                                false => kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
-                            },
+                            reason,
                         },
                     )));
                     cb(Err(err.into()), true);
@@ -977,7 +980,10 @@ mod tests {
         any::Any,
         collections::HashMap,
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::mpsc::{Receiver, RecvTimeoutError, channel},
+        sync::{
+            Mutex,
+            mpsc::{Receiver, RecvTimeoutError, channel},
+        },
         time::Duration,
     };
 
@@ -993,6 +999,27 @@ mod tests {
         mvcc::{Lock, LockStateUpdate, LockType, MvccTxn, SharedLockWriteKind, SharedLocks},
         txn::ErrorInner as TxnErrorInner,
     };
+
+    const LOCK_UPGRADE_CONFLICT_METRIC: &str = "tikv_lock_upgrade_conflict_total";
+    static LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    fn lock_upgrade_conflict_count(reason: &str) -> f64 {
+        for family in prometheus::gather() {
+            if family.get_name() != LOCK_UPGRADE_CONFLICT_METRIC {
+                continue;
+            }
+            for metric in family.get_metric() {
+                let has_reason = metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.get_name() == "reason" && label.get_value() == reason);
+                if has_reason {
+                    return metric.get_counter().get_value();
+                }
+            }
+        }
+        0.0
+    }
 
     struct TestLockWaitEntryHandle {
         token: LockWaitToken,
@@ -1824,7 +1851,11 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_lock_upgrade_pending_upgrader_is_unique_per_key() {
+    fn test_shared_lock_upgrade_second_upgrader_records_conflict_metric() {
+        let _metric_guard = LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count_before = lock_upgrade_conflict_count("second_upgrader");
         let queues = LockWaitQueues::new(MockLockManager::new());
 
         let first = queues.mock_upgrade_wait(b"k-upgrade", 10, 5);
@@ -1846,6 +1877,10 @@ mod tests {
             b"k-upgrade",
             kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
         );
+        assert_eq!(
+            lock_upgrade_conflict_count("second_upgrader"),
+            count_before + 1.0
+        );
         assert!(
             first
                 .wait_for_result_timeout(Duration::from_millis(100))
@@ -1854,7 +1889,11 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_lock_upgrade_duplicate_in_flight_returns_typed_conflict() {
+    fn test_shared_lock_upgrade_duplicate_in_flight_records_conflict_metric() {
+        let _metric_guard = LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count_before = lock_upgrade_conflict_count("duplicate_in_flight");
         let queues = LockWaitQueues::new(MockLockManager::new());
 
         let first = queues.mock_upgrade_wait(b"k-duplicate", 10, 5);
@@ -1875,6 +1914,10 @@ mod tests {
             10,
             b"k-duplicate",
             kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight,
+        );
+        assert_eq!(
+            lock_upgrade_conflict_count("duplicate_in_flight"),
+            count_before + 1.0
         );
         assert!(
             first

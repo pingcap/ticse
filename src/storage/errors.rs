@@ -616,6 +616,7 @@ mod test {
         conflict.set_reason(LockUpgradeConflictReason::SecondUpgrader);
         expect.set_lock_upgrade_conflict(conflict);
 
+        assert_eq!(case.error_code().code, "KV:Storage:LockUpgradeConflict");
         let got = extract_key_error(&case);
         assert_eq!(got, expect);
     }

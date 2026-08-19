@@ -458,7 +458,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::LockTypeNotMatch { .. } => error_code::storage::LOCK_TYPE_NOT_MATCH,
             ErrorInner::WriteConflict { .. } => error_code::storage::WRITE_CONFLICT,
             ErrorInner::Deadlock { .. } => error_code::storage::DEADLOCK,
-            ErrorInner::LockUpgradeConflict { .. } => error_code::storage::UNKNOWN,
+            ErrorInner::LockUpgradeConflict { .. } => error_code::storage::LOCK_UPGRADE_CONFLICT,
             ErrorInner::SharedLockLost { .. } => error_code::storage::SHARED_LOCK_LOST,
             ErrorInner::AlreadyExist { .. } => error_code::storage::ALREADY_EXIST,
             ErrorInner::DefaultNotFound { .. } => error_code::storage::DEFAULT_NOT_FOUND,
