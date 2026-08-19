@@ -94,7 +94,6 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    pub quota_limiter: Arc<QuotaLimiter>,
     pub keyspace_encryption_info_cache: KeyspaceEncryptionInfoCache,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
