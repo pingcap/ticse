@@ -10,7 +10,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
+use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -107,45 +107,24 @@ pub struct Config {
     pub debug: bool,
     pub window_size: ReadableDuration,
     pub stats_interval: ReadableDuration,
-    // Deprecated QPS/bytes read-limiter settings. Keep them parse-only so old
-    // configs remain accepted during rolling upgrades.
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub limiter_timeout: ReadableDuration,
     pub limiter_stats_interval: ReadableDuration,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub smoothing_factor: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub active_quota_ratio: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub min_quota_ratio: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub severity_stressed_factor: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub severity_critical_factor: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub severity_exhausted_factor: f64,
     pub severity_threshold_stressed: f64,
     pub severity_threshold_critical: f64,
     pub severity_threshold_exhausted: f64,
     pub whitelist_keyspace_ids: String,
     pub ignore_keyspace_ids: String,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
+    /// Enables the legacy adaptive per-keyspace QPS/bytes scan limiter.
+    ///
+    /// This switch controls a separate path from the newer CPU-token throttle
+    /// and the read-pool keyspace-fairness scheduler. Managed deployments must
+    /// enable it only for Starter and keep it disabled for RC-enabled tiers.
     pub read_enabled: bool,
     /// Startup-only maximum CPU ratio for read operations.
     ///
@@ -155,21 +134,14 @@ pub struct Config {
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
     #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
     pub max_read_wait_time: ReadableDuration,
     // transfer leader
     pub transfer_leader_enabled: bool,
     pub max_transfer_leader_per_second: u64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
+    /// Enables adaptive QPS/bytes limit calculation after `read_enabled`
+    /// activates the legacy scan-limiter path.
     pub enable_qps_bytes_limiter: bool,
     #[online_config(submodule)]
     pub cpu_throttle: CpuThrottleSettings,
@@ -201,7 +173,7 @@ impl Default for Config {
             max_read_cpu_ratio: 0.6,
             max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
-            max_read_wait_time: ReadableDuration::millis(50),
+            max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
             transfer_leader_enabled: false,
             max_transfer_leader_per_second: 64,
             enable_qps_bytes_limiter: true,
@@ -229,6 +201,9 @@ impl Config {
 
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.read_enabled && self.cpu_throttle.enabled {
+            return Err("read-enabled and cpu-throttle.enabled cannot both be enabled".into());
+        }
         if self.window_size.0 < Duration::from_millis(1) {
             return Err("window-size cannot be less than 1 milliseconds".into());
         }
@@ -237,6 +212,26 @@ impl Config {
         }
         if self.limiter_stats_interval.0 < Duration::from_millis(1) {
             return Err("limiter-stats-interval cannot be less than 1 milliseconds".into());
+        }
+        // These fields only configure the Starter scan limiter. Keep them
+        // dormant when that path is disabled so malformed legacy values do
+        // not prevent an RC-only configuration from starting or updating.
+        if self.read_enabled {
+            if self.limiter_timeout.0 < Duration::from_millis(1) {
+                return Err("limiter-timeout cannot be less than 1 milliseconds".into());
+            }
+            if self.smoothing_factor <= 0.0 || self.smoothing_factor >= 1.0 {
+                return Err("smoothing-factor must be a float in the range (0.0, 1.0).".into());
+            }
+            if self.active_quota_ratio <= 0.0 || self.active_quota_ratio >= 1.0 {
+                return Err("active-quota-ratio must be a float in the range (0.0, 1.0).".into());
+            }
+            if self.min_quota_ratio <= 0.0 || self.min_quota_ratio >= 1.0 {
+                return Err("min-quota-ratio must be a float in the range (0.0, 1.0).".into());
+            }
+            if self.max_read_wait_time.0 < Duration::from_millis(1) {
+                return Err("max-read-wait-time cannot be less than 1 milliseconds".into());
+            }
         }
         if self.severity_threshold_stressed <= 0.0
             || self.severity_threshold_stressed >= self.severity_threshold_critical
@@ -398,6 +393,10 @@ impl Config {
         Ok(())
     }
 
+    pub fn get_read_enabled(&self) -> bool {
+        self.enabled && self.read_enabled
+    }
+
     pub fn get_transfer_leader_enabled(&self) -> bool {
         self.enabled && self.transfer_leader_enabled
     }
@@ -486,9 +485,15 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
-    use online_config::ConfigValue;
+    use online_config::{ConfigManager as _, ConfigValue};
 
     use super::*;
+
+    struct NoopPublisher;
+
+    impl ResourcePublisher for NoopPublisher {
+        fn publish(&self, _event: ResourceEvent) {}
+    }
 
     #[test]
     fn test_max_read_cpu_ratio_online_config_metadata() {
@@ -505,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn test_deprecated_read_limiter_config_is_parse_only() {
+    fn test_read_limiter_config_round_trip() {
         let config: Config = serde_json::from_value(serde_json::json!({
             "limiter-timeout": "3s",
             "smoothing-factor": 0.8,
@@ -537,11 +542,92 @@ mod tests {
             "max-read-wait-time",
             "enable-qps-bytes-limiter",
         ] {
-            assert!(
-                serialized.get(key).is_none(),
-                "{key} should not be serialized"
-            );
+            assert!(serialized.get(key).is_some(), "{key} should be serialized");
         }
+    }
+
+    #[test]
+    fn test_starter_and_rc_postures_use_separate_switches() {
+        let starter = Config {
+            enabled: true,
+            read_enabled: true,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: false,
+                ..CpuThrottleSettings::default()
+            },
+            ..Config::default()
+        };
+        assert!(starter.get_read_enabled());
+        assert!(!starter.get_cpu_throttle_enabled());
+
+        let rc = Config {
+            enabled: true,
+            read_enabled: false,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: true,
+                ..CpuThrottleSettings::default()
+            },
+            ..Config::default()
+        };
+        assert!(!rc.get_read_enabled());
+        assert!(rc.get_cpu_throttle_enabled());
+    }
+
+    #[test]
+    fn test_validate_rejects_legacy_read_limiter_with_cpu_throttle() {
+        let config = Config {
+            enabled: true,
+            read_enabled: true,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: true,
+                ..CpuThrottleSettings::default()
+            },
+            ..Config::default()
+        };
+
+        let err = config.validate().unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "read-enabled and cpu-throttle.enabled cannot both be enabled"
+        );
+    }
+
+    #[test]
+    fn test_online_update_rejects_legacy_read_limiter_with_cpu_throttle() {
+        let current = Config {
+            enabled: true,
+            read_enabled: true,
+            ..Config::default()
+        };
+        let mut changed = current.clone();
+        changed.cpu_throttle.enabled = true;
+        let change = current.diff(&changed);
+        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("read-enabled and cpu-throttle.enabled cannot both be enabled"));
+        assert!(!manager.current_config.cpu_throttle.enabled);
+    }
+
+    #[test]
+    fn test_validate_ignores_dormant_legacy_read_limiter_settings() {
+        let mut config = Config {
+            enabled: true,
+            read_enabled: false,
+            limiter_timeout: ReadableDuration::ZERO,
+            smoothing_factor: 0.0,
+            active_quota_ratio: 0.0,
+            min_quota_ratio: 0.0,
+            max_read_wait_time: ReadableDuration::ZERO,
+            ..Config::default()
+        };
+        config.validate().unwrap();
+
+        config.read_enabled = true;
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "limiter-timeout cannot be less than 1 milliseconds"
+        );
     }
 
     #[test]

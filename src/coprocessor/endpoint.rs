@@ -95,6 +95,7 @@ use crate::{
             unsupported_remote_db9_request_reason,
         },
         runtime_budget::CpuTokenRuntimeBudget,
+        scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
         *,
     },
@@ -940,6 +941,7 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     lazy_remote_pattern,
                 );
+                let scan_limiter = self.build_scan_limiter(&req_ctx);
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
@@ -996,6 +998,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_req_ctx = req_ctx.clone();
                     let local_region_info_accessor = region_info_accessor.clone();
                     let local_concurrency_manager = concurrency_manager.clone();
+                    let local_scan_limiter = scan_limiter.clone();
                     let local_max_resp_size = max_resp_size;
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
@@ -1032,6 +1035,7 @@ impl<E: Engine> Endpoint<E> {
                             local_max_resp_size,
                             read_reschedule_options.range_scan(),
                         )
+                        .scan_limiter(local_scan_limiter)
                         .data_version(data_version)
                         .build::<F>()
                     };
@@ -1252,6 +1256,33 @@ impl<E: Engine> Endpoint<E> {
         } else {
             self.batch_row_limit
         }
+    }
+
+    fn build_scan_limiter(&self, req_ctx: &ReqContext) -> Option<ScanLimiterRef> {
+        self.resource_controller.as_ref().and_then(|controller| {
+            if !controller.get_enabled() {
+                return None;
+            }
+            let keyspace_id = req_ctx.context.keyspace_id;
+            let region_id = req_ctx.context.region_id;
+            let task_id = req_ctx.context.task_id;
+            let dry_run = controller.get_dry_run();
+            let debug = controller.get_debug();
+            self.read_limiter
+                .as_ref()
+                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
+                .map(|limiter| {
+                    Arc::new(ScanRateLimiter::new(
+                        limiter,
+                        req_ctx.deadline.to_std_instant(),
+                        dry_run,
+                        debug,
+                        keyspace_id,
+                        region_id,
+                        task_id,
+                    )) as ScanLimiterRef
+                })
+        })
     }
 
     fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
@@ -1612,6 +1643,26 @@ impl<E: Engine> Endpoint<E> {
         let resp_bytes = resp.get_data().len() as u64;
         handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
         resp.set_latest_buckets_version(buckets_version);
+        if let Some(resource_publisher) = &resource_publisher {
+            if !final_is_remote
+                && matches!(request_type, RequestType::CoprocessorDag)
+                && total_size > 0
+                && read_limiter
+                    .as_ref()
+                    .is_some_and(ReadLimiter::is_legacy_read_limiter_enabled)
+            {
+                resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+                    resource: Resource::Read {
+                        bytes: total_size as u64,
+                    },
+                    scope: Scope::Region {
+                        keyspace_id: tracker.req_ctx.context.keyspace_id,
+                        region_id: tracker.req_ctx.context.region_id,
+                    },
+                    severity: Severity::Normal,
+                }));
+            }
+        }
         Ok(resp)
     }
 

@@ -1305,8 +1305,29 @@
 ## Interval for collecting resource statistics.
 # stats-interval = "1s"
 
+## Limiter timeout when waiting for tokens.
+# limiter-timeout = "2s"
+
 ## Interval for recording limiter statistics.
 # limiter-stats-interval = "1s"
+
+## Smoothing factor for read limiter adjustments (0.0 - 1.0).
+# smoothing-factor = 0.9
+
+## Ratio of active keyspace quota to total quota.
+# active-quota-ratio = 0.8
+
+## Minimum quota ratio for throttled keyspaces.
+# min-quota-ratio = 0.01
+
+## Severity-stressed factor for read limiting.
+# severity-stressed-factor = 1.0
+
+## Severity-critical factor for read limiting.
+# severity-critical-factor = 1.0
+
+## Severity-exhausted factor for read limiting.
+# severity-exhausted-factor = 1.0
 
 ## CPU usage threshold for stressed severity.
 # severity-threshold-stressed = 0.7
@@ -1323,6 +1344,12 @@
 ## Keyspace IDs to ignore for resource control.
 # ignore-keyspace-ids = "[]"
 
+## Enable the legacy adaptive per-keyspace QPS/bytes scan limiter used by
+## Starter. This is separate from the newer CPU-token throttle and read-pool
+## keyspace fairness. Keep it false for RC-enabled Essential/Premium tiers.
+## It cannot be enabled together with resource-control.cpu-throttle.enabled.
+# read-enabled = false
+
 ## Maximum CPU ratio for read operations.
 ## This is a startup-only setting because it sizes the CPU token bucket and is
 ## also the denominator used by the legacy admission path. Online config rejects
@@ -1331,8 +1358,18 @@
 ## override this ratio online for the fair read-pool path only.
 # max-read-cpu-ratio = 0.6
 
+## Factor for maximum read bytes per core per second.
+# max-read-bytes-factor = 1.0
+
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
+
+## Maximum wait time for read limiter.
+# max-read-wait-time = "50ms"
+
+## Enable adaptive QPS/bytes limit calculation for the legacy read limiter.
+## This has no enforcement effect while read-enabled is false.
+# enable-qps-bytes-limiter = true
 
 ## Enable or disable transfer leader throttling.
 # transfer-leader-enabled = false
@@ -1344,6 +1381,7 @@
 
 [resource-control.cpu-throttle]
 ## Enable or disable CPU throttling feature (requires enabled = true).
+## It cannot be enabled together with resource-control.read-enabled.
 # enabled = false
 
 ## Global CPU quota in millicores (1000 millicores = 1 CPU core).
