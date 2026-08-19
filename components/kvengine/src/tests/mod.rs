@@ -422,6 +422,39 @@ fn test_shard_registry_reclaims_single_replaced_shard() {
 }
 
 #[test]
+fn test_shard_registry_moves_replaced_shard_between_keyspaces() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let old_shard = engine.get_shard(1).unwrap();
+    let old_keyspace_id = old_shard.keyspace_id;
+    let new_keyspace_id = 100;
+    let new_range = ShardRange::new(
+        &ApiV2::get_txn_keyspace_prefix(new_keyspace_id),
+        &ApiV2::get_txn_keyspace_prefix(new_keyspace_id + 1),
+    );
+    let new_shard = engine.new_shard_version_with_range(
+        &old_shard,
+        old_shard.get_write_sequence() + 1,
+        new_range,
+    );
+
+    engine.insert_shard(Arc::new(new_shard));
+
+    assert!(
+        !engine
+            .get_keyspace_shards(old_keyspace_id)
+            .unwrap()
+            .contains(&old_shard.id)
+    );
+    assert!(
+        engine
+            .get_keyspace_shards(new_keyspace_id)
+            .unwrap()
+            .contains(&old_shard.id)
+    );
+}
+
+#[test]
 fn test_collect_store_usage_stats_matches_full_stats() {
     ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();

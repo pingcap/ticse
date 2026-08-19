@@ -480,6 +480,17 @@ impl Engine {
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_snap.outer_start, &old_shard.outer_start);
 
+        let merged_range = ShardRange::from_bytes(
+            min(
+                old_shard.outer_start.clone(),
+                source_snap.outer_start.clone().into(),
+            ),
+            max(
+                old_shard.outer_end.clone(),
+                source_snap.outer_end.clone().into(),
+            ),
+        );
+
         if clear_target {
             info!(
                 "{} clear data of target shard on merge, target: {:?}",
@@ -499,17 +510,7 @@ impl Engine {
                 false,
             );
         }
-        let mut new_shard = self.new_shard_version(&old_shard, sequence);
-
-        // TODO: Do we need to merge pending operations here?
-        new_shard.range.outer_start = min(
-            old_shard.outer_start.clone(),
-            source_snap.outer_start.clone().into(),
-        );
-        new_shard.range.outer_end = max(
-            old_shard.outer_end.clone(),
-            source_snap.outer_end.clone().into(),
-        );
+        let mut new_shard = self.new_shard_version_with_range(&old_shard, sequence, merged_range);
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
         let source_mem_tbl_version = source_snap.base_version + source.sequence;
@@ -832,13 +833,22 @@ impl Engine {
     }
 
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
+        self.new_shard_version_with_range(old_shard, sequence, old_shard.range.clone())
+    }
+
+    pub(crate) fn new_shard_version_with_range(
+        &self,
+        old_shard: &Shard,
+        sequence: u64,
+        range: ShardRange,
+    ) -> Shard {
         let engine_id = self.get_engine_id();
         let inner_key_off = old_shard.get_data().inner_key_off;
         let new_shard = Shard::new(
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,
-            old_shard.range.clone(),
+            range,
             inner_key_off,
             old_shard.opt.clone(),
             &self.master_key,
