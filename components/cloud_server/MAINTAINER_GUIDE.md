@@ -530,6 +530,19 @@ Where it matters.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
 
+### Coprocessor concurrency compatibility
+`server.end-point-max-concurrency` retains the pre-fairness concurrency bound
+for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
+without a permit; work that remains active after that must hold one of the
+configured permits. Streaming work acquires a permit before execution. The
+default permit count is the larger of the available CPU count and four.
+
+When keyspace fairness is enabled, the endpoint does not install this
+process-global semaphore. The fair YATP path instead uses
+`readpool.unified.keyspace-fairness.max-tasks-per-keyspace`, so a global waiter
+cannot sit in front of keyspace selection. Tokio read pools keep their existing
+behavior and do not install the semaphore.
+
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
 It is used by RaftKv, replica read lock checking, and backup flows.

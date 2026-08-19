@@ -77,6 +77,7 @@ use tikv_util::{
     time::{Instant, duration_to_us},
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
+use tokio::sync::Semaphore;
 use txn_types::Lock;
 
 use crate::{
@@ -114,6 +115,10 @@ use crate::{
     },
 };
 
+/// Requests that need less than this amount of execution time are considered
+/// light and can finish without acquiring a concurrency permit.
+const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
+
 // Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 // Last warning log timestamp used to rate-limit warning log emission.
@@ -134,6 +139,7 @@ pub struct CpuThrottleMetricsContext {
 
 pub(crate) async fn run_with_cpu_token_check<T, F>(
     future: F,
+    semaphore: Option<&Semaphore>,
     cpu_token_handle: Option<Arc<CpuTokenHandle>>,
     resource_debug: bool,
     keyspace_id: u32,
@@ -167,7 +173,16 @@ where
             per_allocation_us,
         );
 
-        let (cpu_time, check_result) = CpuObserveFuture::new(check_future).await;
+        let (cpu_time, check_result) = if let Some(semaphore) = semaphore {
+            CpuObserveFuture::new(limit_concurrency(
+                check_future,
+                semaphore,
+                LIGHT_TASK_THRESHOLD,
+            ))
+            .await
+        } else {
+            CpuObserveFuture::new(check_future).await
+        };
 
         match check_result {
             Ok(inner_result) => (cpu_time, inner_result),
@@ -183,6 +198,8 @@ where
                 ));
             }
         }
+    } else if let Some(semaphore) = semaphore {
+        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
     } else {
         CpuObserveFuture::new(future).await
     };
@@ -477,6 +494,11 @@ pub struct Endpoint<E: Engine> {
     /// The thread pool to run Coprocessor requests.
     read_pool: ReadPoolHandle,
 
+    /// The pre-fairness global concurrency limiter for long coprocessor tasks.
+    /// It remains active on the non-fair YATP path to preserve existing
+    /// behavior, while the fair path uses its keyspace-aware task limiter.
+    semaphore: Option<Arc<Semaphore>>,
+
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
 
@@ -720,6 +742,9 @@ impl<E: Engine> Endpoint<E> {
         resource_tag_factory: ResourceTagFactory,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
+        let semaphore = read_pool
+            .uses_coprocessor_concurrency_limiter()
+            .then(|| Arc::new(Semaphore::new(cfg.end_point_max_concurrency)));
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
         let status_addr = if cfg.advertise_status_addr.is_empty() {
@@ -729,6 +754,7 @@ impl<E: Engine> Endpoint<E> {
         };
         Self {
             read_pool,
+            semaphore,
             memory_quota,
             concurrency_manager,
             region_info_accessor,
@@ -1399,6 +1425,7 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` to process the request and
     /// produce a result.
     async fn handle_unary_request_impl(
+        semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
@@ -1562,6 +1589,7 @@ impl<E: Engine> Endpoint<E> {
         };
         let (cpu_time, deadline_res) = run_with_cpu_token_check(
             handle_request_future,
+            semaphore.as_deref(),
             runtime_check_handle,
             resource_debug,
             keyspace_id,
@@ -1747,6 +1775,7 @@ impl<E: Engine> Endpoint<E> {
         let fair_global_cpu_gate_active =
             self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
         let future = Self::handle_unary_request_impl(
+            self.semaphore.clone(),
             tracker,
             r.handler_builder,
             remote_dispatch_precharge_bytes,
@@ -1991,12 +2020,19 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` multiple times to process the
     /// request and produce multiple results.
     fn handle_stream_request_impl(
+        semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
     ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
         try_stream! {
+            let _permit = if let Some(semaphore) = semaphore.as_ref() {
+                Some(semaphore.acquire().await.expect("the semaphore never be closed"))
+            } else {
+                None
+            };
+
             // When this function is being executed, it may be queued for a long time, so that
             // deadline may exceed.
             tracker.on_scheduled();
@@ -2106,6 +2142,7 @@ impl<E: Engine> Endpoint<E> {
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
 
         let future = Self::handle_stream_request_impl(
+            self.semaphore.clone(),
             tracker,
             r.handler_builder,
             remote_dispatch_precharge_bytes,
@@ -3088,7 +3125,10 @@ mod tests {
     use more_asserts::{assert_ge, assert_lt};
     use protobuf::Message;
     use raft::StateRole;
-    use raftstore::RegionInfo;
+    use raftstore::{
+        RegionInfo,
+        store::{ReadStats, WriteStats},
+    };
     use resource_control::CpuThrottleManager;
     use tidb_query_common::util::convert_to_prefix_next;
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
@@ -3098,15 +3138,70 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::CoprReadPoolConfig,
+        config::{CoprReadPoolConfig, FairnessConfig, UnifiedReadPoolConfig},
         coprocessor::readpool_impl::build_read_pool_for_test,
-        read_pool::ReadPool,
+        read_pool::{ReadPool, build_yatp_read_pool},
         storage::{
             Store, TestEngineBuilder,
-            kv::BTreeEngine,
+            kv::{BTreeEngine, FlowStatsReporter},
             txn::tests::{must_commit, must_prewrite_put},
         },
     };
+
+    #[derive(Clone)]
+    struct DummyReadPoolReporter;
+
+    impl FlowStatsReporter for DummyReadPoolReporter {
+        fn report_read_stats(&self, _read_stats: ReadStats) {}
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
+
+    fn build_endpoint_with_unified_yatp(
+        keyspace_fairness_enabled: bool,
+        end_point_max_concurrency: usize,
+    ) -> Endpoint<BTreeEngine> {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool_config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 2,
+            keyspace_fairness: FairnessConfig {
+                enabled: keyspace_fairness_enabled,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let read_pool =
+            build_yatp_read_pool(&read_pool_config, DummyReadPoolReporter, engine, None);
+        let server_config = Config {
+            end_point_max_concurrency,
+            ..Default::default()
+        };
+        Endpoint::new(
+            &server_config,
+            read_pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        )
+    }
+
+    #[test]
+    fn test_endpoint_uses_configured_concurrency_limit_without_fairness() {
+        const MAX_CONCURRENCY: usize = 37;
+        let endpoint = build_endpoint_with_unified_yatp(false, MAX_CONCURRENCY);
+        let semaphore = endpoint
+            .semaphore
+            .expect("non-fair YATP should retain the concurrency limiter");
+        assert_eq!(semaphore.available_permits(), MAX_CONCURRENCY);
+    }
+
+    #[test]
+    fn test_endpoint_bypasses_concurrency_limit_with_fairness() {
+        let endpoint = build_endpoint_with_unified_yatp(true, 37);
+        assert!(endpoint.semaphore.is_none());
+    }
 
     fn build_endpoint_with_cpu_throttle(
         cpu_throttle_config: resource_control::CpuThrottleConfig,
@@ -3249,6 +3344,7 @@ mod tests {
         let tracker = Box::new(Tracker::new(req_ctx, ReqTag::test, copr.slow_log_threshold));
         set_tls_engine(engine);
         let result = block_on(Endpoint::<BTreeEngine>::handle_unary_request_impl(
+            copr.semaphore.clone(),
             tracker,
             handler_builder,
             0,
