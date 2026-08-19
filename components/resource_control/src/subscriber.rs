@@ -344,6 +344,10 @@ impl ReadSubscriberData {
     }
 
     fn on_keyspace_read_usages(&mut self, usages: &KeyspaceInstantUsages) {
+        if !self.read_limiter.is_legacy_read_limiter_allowed() {
+            self.read_limiter.clear_all_limiter();
+            return;
+        }
         self.usages = usages.clone();
 
         if !self.config.get_read_enabled() || !self.config.enable_qps_bytes_limiter {
@@ -1055,5 +1059,37 @@ mod tests {
         ));
 
         assert!(read_limiter.keyspace_limiters.is_empty());
+    }
+
+    #[test]
+    fn test_fairness_gate_keeps_legacy_read_usage_state_and_metrics_empty() {
+        let keyspace_id = 991014;
+        let keyspace_label = keyspace_label(keyspace_id);
+        let _ = ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_label.as_ref()]);
+        let config = Config {
+            enabled: true,
+            read_enabled: true,
+            enable_qps_bytes_limiter: true,
+            window_size: ReadableDuration(Duration::from_secs(1)),
+            ..Config::default()
+        };
+        let read_limiter = ReadLimiter::new_with_legacy_read_limiter(config.clone(), false);
+        let mut data = ReadSubscriberData::new(read_limiter.clone(), config);
+        data.cpu_severity = Severity::Critical;
+        data.max_read_bytes = 100;
+
+        data.on_usages(&build_keyspace_usages(
+            ResourceType::Read,
+            keyspace_id,
+            ResourceValue::Bytes { value: 81 },
+        ));
+
+        assert!(data.usages.usages.is_empty());
+        assert!(read_limiter.keyspace_limiters.is_empty());
+        assert!(
+            ACTIVE_KEYSPACE_READ_BYTES
+                .remove_label_values(&[keyspace_label.as_ref()])
+                .is_err()
+        );
     }
 }

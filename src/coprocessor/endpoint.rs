@@ -40,6 +40,7 @@ use kvproto::{
     metapb,
 };
 use online_config::ConfigManager;
+use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
@@ -72,6 +73,7 @@ use tikv_util::{
     cpu_observe::CpuObserveFuture,
     deadline::set_deadline_exceeded_busy_error,
     memory::{MemoryQuota, OwnedAllocated},
+    quota_limiter::QuotaLimiter,
     store::find_peer,
     sys::SysQuota,
     time::{Instant, duration_to_us},
@@ -508,6 +510,12 @@ pub struct Endpoint<E: Engine> {
 
     remote_pool: Option<Arc<tokio::runtime::Runtime>>,
 
+    /// Pre-fairness request admission controls. Both are `None` when
+    /// keyspace fairness is enabled, making the bypass independent of online
+    /// legacy configuration.
+    quota_limiter: Option<Arc<QuotaLimiter>>,
+    overload_protector: Option<OverloadProtector>,
+
     security_mgr: Arc<SecurityManager>,
 
     pub resource_publisher: Option<Arc<dyn ResourcePublisher>>,
@@ -782,6 +790,8 @@ impl<E: Engine> Endpoint<E> {
             _phantom: Default::default(),
             remote_ctx: None,
             remote_pool: None,
+            quota_limiter: None,
+            overload_protector: None,
             security_mgr,
             resource_publisher: None,
             resource_controller: None,
@@ -790,6 +800,16 @@ impl<E: Engine> Endpoint<E> {
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
             read_reschedule_config: ReadRescheduleConfig::default(),
         }
+    }
+
+    /// Installs the startup-gated pre-fairness admission controls.
+    pub fn set_legacy_admission_controls(
+        &mut self,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
+        overload_protector: Option<OverloadProtector>,
+    ) {
+        self.quota_limiter = quota_limiter;
+        self.overload_protector = overload_protector;
     }
 
     pub fn config_manager(&self) -> Box<dyn ConfigManager> {
@@ -981,6 +1001,7 @@ impl<E: Engine> Endpoint<E> {
                 );
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
+                let quota_limiter = self.quota_limiter.clone();
                 let fallback_read_limiter = self.read_limiter.clone();
                 let fallback_resource_publisher = self.resource_publisher.clone();
                 let fallback_fair_global_cpu_gate_active =
@@ -1013,6 +1034,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_region_info_accessor = region_info_accessor.clone();
                     let local_concurrency_manager = concurrency_manager.clone();
                     let local_scan_limiter = scan_limiter.clone();
+                    let local_quota_limiter = quota_limiter.clone();
                     let local_max_resp_size = max_resp_size;
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
@@ -1046,6 +1068,7 @@ impl<E: Engine> Endpoint<E> {
                             local_max_resp_size,
                             read_reschedule_options.range_scan(),
                         )
+                        .quota_limiter(local_quota_limiter)
                         .scan_limiter(local_scan_limiter)
                         .data_version(data_version)
                         .build::<F>()
@@ -1113,13 +1136,15 @@ impl<E: Engine> Endpoint<E> {
                     ..Default::default()
                 };
                 let remote_ctx = self.remote_ctx.clone();
+                let quota_limiter = self.quota_limiter.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    statistics::analyze::AnalyzeContext::<_, F>::new(
+                    statistics::analyze::AnalyzeContext::<_, F>::new_with_quota(
                         analyze,
                         req_ctx.ranges.clone(),
                         start_ts,
                         snap,
                         req_ctx,
+                        quota_limiter,
                         remote_ctx,
                         remote_req,
                         read_reschedule_options,
@@ -1261,7 +1286,11 @@ impl<E: Engine> Endpoint<E> {
         resource_debug: bool,
         fair_global_cpu_gate_active: bool,
     ) -> Option<FallbackAdmission> {
-        if !resource_enabled {
+        if !resource_enabled
+            || !read_limiter
+                .as_ref()
+                .is_some_and(ReadLimiter::is_legacy_read_limiter_allowed)
+        {
             return None;
         }
 
@@ -1424,7 +1453,11 @@ impl<E: Engine> Endpoint<E> {
             }
         }
         let priority = tracker.req_ctx.context.get_priority();
-        let is_low_priority_dag = !is_remote
+        let legacy_dag_admission_allowed = read_limiter
+            .as_ref()
+            .is_some_and(ReadLimiter::is_legacy_read_limiter_allowed);
+        let is_low_priority_dag = legacy_dag_admission_allowed
+            && !is_remote
             && read_limiter.as_ref().is_some_and(|limiter| {
                 is_low_priority_dag_request(limiter, request_type, priority)
             });
@@ -1458,7 +1491,8 @@ impl<E: Engine> Endpoint<E> {
         // moves into the fair pool.
         let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) =
             read_limiter.as_ref().filter(|_| {
-                !fair_global_cpu_gate_active
+                legacy_dag_admission_allowed
+                    && !fair_global_cpu_gate_active
                     && !is_remote
                     && matches!(request_type, RequestType::CoprocessorDag)
             }) {
@@ -1487,7 +1521,7 @@ impl<E: Engine> Endpoint<E> {
         let region_id = tracker.req_ctx.context.region_id;
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
-        let runtime_check_handle = if fair_global_cpu_gate_active {
+        let runtime_check_handle = if fair_global_cpu_gate_active || !legacy_dag_admission_allowed {
             None
         } else {
             prepare_cpu_token_runtime_check(
@@ -1756,6 +1790,21 @@ impl<E: Engine> Endpoint<E> {
         mut req: coppb::Request,
         peer: Option<String>,
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
+        let overload_protector = self.overload_protector.clone();
+        let start_ts = req.start_ts;
+        if let Some(protector) = &overload_protector {
+            if let Some(stats) = protector.is_overloaded(start_ts) {
+                let store_id = req.get_context().get_peer().get_store_id();
+                return async move {
+                    make_error_response(Error::OverloadProtection(format!(
+                        "{:?} on store {}",
+                        stats, store_id
+                    )))
+                    .into()
+                }
+                .boxed();
+            }
+        }
         {
             let ctx_ref = req.get_context();
             let keyspace_id = ctx_ref.get_keyspace_id();
@@ -1828,6 +1877,9 @@ impl<E: Engine> Endpoint<E> {
                             exec_details_v2.set_read_pool_task_details(details);
                         }
                     });
+                    if let Some(protector) = overload_protector {
+                        protector.report_cop_task_stats(make_cop_task_stats(start_ts, &res));
+                    }
                     res
                 }
             };
@@ -2302,10 +2354,29 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
+    req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    max_resp_size: u64,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    parse_request_and_handle_remote_cop_impl_with_quota::<S, F>(
+        req,
+        peer,
+        max_handle_duration,
+        max_resp_size,
+        None,
+        snap,
+    )
+    .await
+}
+
+async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     let (context, data, ranges, mut start_ts) = (
@@ -2386,6 +2457,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 ReadRescheduleOptions::default().range_scan(),
             )
             .data_version(data_version)
+            .quota_limiter(quota_limiter)
             .build::<F>()?
         }
         REQ_TYPE_ANALYZE => {
@@ -2417,12 +2489,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.start_ts = start_ts;
             });
             Box::new(
-                statistics::analyze::AnalyzeContext::<_, F>::new(
+                statistics::analyze::AnalyzeContext::<_, F>::new_with_quota(
                     analyze,
                     req_ctx.ranges.clone(),
                     start_ts,
                     snap,
                     &req_ctx,
+                    quota_limiter,
                     None,
                     RemoteRequest::default(),
                     ReadRescheduleOptions::default(),
@@ -2624,6 +2697,10 @@ macro_rules! make_error_response_common {
                 errorpb.set_server_is_busy(server_is_busy_err);
                 $resp.set_region_error(errorpb);
             }
+            Error::OverloadProtection(_) => {
+                $tag = "overload_protection";
+                $resp.set_other_error($e.to_string());
+            }
             Error::RemoteNetwork(_) => {
                 $tag = "remote_network";
                 $resp.set_other_error($e.to_string());
@@ -2717,6 +2794,10 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             errorpb.set_server_is_busy(server_is_busy_err);
             resp.set_region_error(errorpb);
         }
+        Error::OverloadProtection(_) => {
+            tag = "overload_protection";
+            resp.set_other_error(e.to_string());
+        }
         Error::RemoteNetwork(_) => {
             tag = "remote_network";
             resp.set_other_error(e.to_string());
@@ -2754,6 +2835,30 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
     };
     COPR_REQ_ERROR.with_label_values(&[tag]).inc();
     resp
+}
+
+fn make_cop_task_stats(start_ts: u64, resp: &coppb::Response) -> CopTaskStats {
+    let mut stats = CopTaskStats {
+        task_id: start_ts,
+        num_reqs: 1,
+        ..Default::default()
+    };
+    let exec_details = resp.get_exec_details_v2();
+    stats.num_keys = exec_details.get_scan_detail_v2().get_processed_versions();
+    stats.data_size = exec_details
+        .get_scan_detail_v2()
+        .get_processed_versions_size();
+    stats.duration_ms = exec_details.get_time_detail().get_process_wall_time_ms() as u32;
+    for batch_resp in resp.get_batch_responses() {
+        stats.num_reqs += 1;
+        let exec_details = batch_resp.get_exec_details_v2();
+        stats.num_keys += exec_details.get_scan_detail_v2().get_processed_versions();
+        stats.data_size += exec_details
+            .get_scan_detail_v2()
+            .get_processed_versions_size();
+        stats.duration_ms += exec_details.get_time_detail().get_process_wall_time_ms() as u32;
+    }
+    stats
 }
 
 /// ExtraSnapStoreAccessor is used to get the snapshot stores for the
@@ -3116,19 +3221,25 @@ mod tests {
         req.set_tp(REQ_TYPE_DAG);
 
         let mut main_range = coppb::KeyRange::default();
-        main_range.set_start(b"a".to_vec());
-        main_range.set_end(b"m".to_vec());
+        main_range.set_start(tidb_query_datatype::codec::table::encode_row_key(1, 0));
+        main_range.set_end(tidb_query_datatype::codec::table::encode_row_key(1, 10));
         req.mut_ranges().push(main_range);
 
+        let mut scan = Executor::default();
+        scan.set_tp(ExecType::TypeTableScan);
+        scan.mut_tbl_scan().set_table_id(1);
+        let mut col = tipb::ColumnInfo::new();
+        col.set_column_id(1);
+        scan.mut_tbl_scan().mut_columns().push(col);
         let mut dag = DagRequest::default();
-        dag.mut_executors().push(Executor::default());
+        dag.mut_executors().push(scan);
         req.set_data(dag.write_to_bytes().unwrap());
 
         let mut batch_task = coppb::StoreBatchTask::new();
         batch_task.set_task_id(42);
         let mut batch_range = coppb::KeyRange::default();
-        batch_range.set_start(b"m".to_vec());
-        batch_range.set_end(b"z".to_vec());
+        batch_range.set_start(tidb_query_datatype::codec::table::encode_row_key(1, 10));
+        batch_range.set_end(tidb_query_datatype::codec::table::encode_row_key(1, 20));
         batch_task.mut_ranges().push(batch_range);
         req.mut_tasks().push(batch_task);
 
@@ -3265,6 +3376,7 @@ mod tests {
     struct UnaryFixture {
         handle_duration_millis: u64,
         yieldable: bool,
+        start_signal: Option<mpsc::Sender<()>>,
         runtime_budget_installed: Option<Arc<AtomicBool>>,
         result: Option<Result<coppb::Response>>,
     }
@@ -3274,6 +3386,7 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis: 0,
                 yieldable: false,
+                start_signal: None,
                 runtime_budget_installed: None,
                 result: Some(result),
             }
@@ -3286,6 +3399,21 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis,
                 yieldable: false,
+                start_signal: None,
+                runtime_budget_installed: None,
+                result: Some(result),
+            }
+        }
+
+        pub fn new_with_duration_and_start_signal(
+            result: Result<coppb::Response>,
+            handle_duration_millis: u64,
+            start_signal: mpsc::Sender<()>,
+        ) -> UnaryFixture {
+            UnaryFixture {
+                handle_duration_millis,
+                yieldable: false,
+                start_signal: Some(start_signal),
                 runtime_budget_installed: None,
                 result: Some(result),
             }
@@ -3298,6 +3426,7 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis,
                 yieldable: true,
+                start_signal: None,
                 runtime_budget_installed: None,
                 result: Some(result),
             }
@@ -3310,6 +3439,7 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis: 0,
                 yieldable: false,
+                start_signal: None,
                 runtime_budget_installed: Some(runtime_budget_installed),
                 result: Some(result),
             }
@@ -3319,6 +3449,9 @@ mod tests {
     #[async_trait]
     impl RequestHandler for UnaryFixture {
         async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+            if let Some(start_signal) = self.start_signal.take() {
+                let _ = start_signal.send(());
+            }
             if self.yieldable {
                 // We split the task into small executions of 100 milliseconds.
                 for _ in 0..self.handle_duration_millis / 100 {
@@ -4496,8 +4629,14 @@ mod tests {
 
         let blocking_req_ctx =
             make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
-        let blocking_handler = Box::new(|_, _: &_| {
-            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
+        let (started_tx, started_rx) = mpsc::channel();
+        let blocking_handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_duration_and_start_signal(
+                Ok(coppb::Response::default()),
+                1_000,
+                started_tx,
+            )
+            .into_boxed())
         });
         let (tx, rx) = mpsc::channel();
         let copr_clone = copr.clone();
@@ -4511,6 +4650,7 @@ mod tests {
             ))
             .unwrap();
         });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         wait_for_low_priority_bucket_available(&copr, 0);
 
         let throttled_req_ctx =
@@ -4660,6 +4800,65 @@ mod tests {
     }
 
     #[test]
+    fn test_fairness_construction_gate_skips_local_and_fallback_legacy_dag_admission() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = true;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config.clone(),
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let mut resource_control_config = resource_control::Config::default();
+        resource_control_config.enabled = true;
+        let read_limiter =
+            ReadLimiter::new_with_legacy_read_limiter(resource_control_config, false);
+        let manager = Arc::new(CpuThrottleManager::new(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        assert!(!manager.consume_fair_global_cpu(1_000));
+        assert_eq!(manager.global_available(), 0);
+
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
+        assert!(
+            Endpoint::<BTreeEngine>::build_dag_fallback_admission(
+                &req_ctx,
+                Some(read_limiter.clone()),
+                copr.resource_publisher.clone(),
+                true,
+                false,
+                false,
+                false,
+            )
+            .is_none()
+        );
+
+        let handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let resp = run_tracked_unary_request_with_fair_gate(
+            copr,
+            engine,
+            req_ctx,
+            handler,
+            false,
+            Some(read_limiter),
+        )
+        .unwrap();
+
+        assert!(resp.get_other_error().is_empty());
+        assert_eq!(manager.global_available(), 0);
+    }
+
+    #[test]
     fn test_normal_priority_dag_not_blocked_by_low_priority_bucket() {
         let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
         cpu_throttle_config.enabled = true;
@@ -4683,8 +4882,14 @@ mod tests {
 
         let low_req_ctx =
             make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
-        let low_handler = Box::new(|_, _: &_| {
-            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
+        let (started_tx, started_rx) = mpsc::channel();
+        let low_handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_duration_and_start_signal(
+                Ok(coppb::Response::default()),
+                1_000,
+                started_tx,
+            )
+            .into_boxed())
         });
         let (tx, rx) = mpsc::channel();
         let copr_clone = copr.clone();
@@ -4698,6 +4903,7 @@ mod tests {
             ))
             .unwrap();
         });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         wait_for_low_priority_bucket_available(&copr, 0);
 
         let normal_req_ctx =
@@ -4743,8 +4949,14 @@ mod tests {
 
         let blocking_req_ctx =
             make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
-        let blocking_handler = Box::new(|_, _: &_| {
-            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
+        let (started_tx, started_rx) = mpsc::channel();
+        let blocking_handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_duration_and_start_signal(
+                Ok(coppb::Response::default()),
+                1_000,
+                started_tx,
+            )
+            .into_boxed())
         });
         let (tx, rx) = mpsc::channel();
         let copr_clone = copr.clone();
@@ -4758,6 +4970,7 @@ mod tests {
             ))
             .unwrap();
         });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         wait_for_low_priority_bucket_available(&copr, 0);
 
         let req = make_batch_dag_request(1, kvrpcpb::CommandPri::Low, 200);

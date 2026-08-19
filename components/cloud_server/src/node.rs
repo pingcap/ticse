@@ -33,7 +33,10 @@ use tikv::{
         txn::flow_controller::FlowController,
     },
 };
-use tikv_util::worker::{LazyWorker, Worker};
+use tikv_util::{
+    quota_limiter::QuotaLimiter,
+    worker::{LazyWorker, Worker},
+};
 
 use super::{RaftKv, server::Result};
 
@@ -42,6 +45,8 @@ const CHECK_CLUSTER_BOOTSTRAPPED_RETRY_SECONDS: u64 = 3;
 
 /// Creates a new storage engine which is backed by the Raft consensus
 /// protocol.
+// Keep the pre-quota constructor available for downstream callers.
+#[allow(dead_code)]
 pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     engine: RaftKv,
     config: &StorageConfig,
@@ -56,7 +61,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     feature_gate: FeatureGate,
     region_info_accessor: Option<RegionInfoAccessor>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
-    let store = Storage::from_engine(
+    create_raft_storage_with_quota(
         engine,
         config,
         read_pool,
@@ -67,6 +72,39 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         flow_controller,
         reporter,
         resource_tag_factory,
+        None,
+        feature_gate,
+        region_info_accessor,
+    )
+}
+
+pub fn create_raft_storage_with_quota<R: FlowStatsReporter, F: KvFormat>(
+    engine: RaftKv,
+    config: &StorageConfig,
+    read_pool: ReadPoolHandle,
+    scheduler_pool: tikv::storage::txn::SchedulerPool,
+    lock_mgr: LockManager,
+    concurrency_manager: ConcurrencyManager,
+    dynamic_switches: StorageDynamicConfigs,
+    flow_controller: Arc<FlowController>,
+    reporter: R,
+    resource_tag_factory: ResourceTagFactory,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
+    feature_gate: FeatureGate,
+    region_info_accessor: Option<RegionInfoAccessor>,
+) -> Result<Storage<RaftKv, LockManager, F>> {
+    let store = Storage::from_engine_with_quota(
+        engine,
+        config,
+        read_pool,
+        scheduler_pool,
+        lock_mgr,
+        concurrency_manager,
+        dynamic_switches,
+        flow_controller,
+        reporter,
+        resource_tag_factory,
+        quota_limiter,
         feature_gate,
         region_info_accessor,
     )?;
