@@ -569,6 +569,7 @@ fn test_cloud_store_reverse_scan() {
             lower_bound,
             upper_bound,
             false,
+            false,
         )
         .unwrap();
         let mut indices = vec![2, 3, 4];
@@ -810,6 +811,7 @@ fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner
         read_ts,
         None,
         None,
+        false,
         false,
     )
     .unwrap()

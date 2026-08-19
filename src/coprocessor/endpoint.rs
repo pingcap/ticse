@@ -846,6 +846,7 @@ impl<E: Engine> Endpoint<E> {
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
+                            local_is_cache_enabled,
                         );
                         dag::DagHandlerBuilder::new(
                             dag,
@@ -1815,10 +1816,15 @@ impl<E: Engine> Endpoint<E> {
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
+                        false,
                     );
-                    cloud_store.check_locks_in_range(&req_ctx.lower_bound, &req_ctx.upper_bound)?;
+                    cloud_store.check_locks_in_range(
+                        &req_ctx.lower_bound,
+                        &req_ctx.upper_bound,
+                        false,
+                    )?;
                     let mut resp = coppb::DelegateResponse::default();
-                    let mem_data = snap_access.build_mem_data(&ranges, req.start_ts);
+                    let (mem_data, _) = snap_access.build_mem_data(&ranges, req.start_ts);
                     resp.set_mem_table_data(mem_data);
                     let (_, snapshot) = snap_access.marshal(ranges.as_slice(), true, false);
                     resp.set_snapshot(snapshot);
@@ -1923,11 +1929,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         req.take_ranges().to_vec(),
         req.get_start_ts(),
     );
-    let cache_match_version = if req.get_is_cache_enabled() {
-        Some(req.get_cache_if_match_version())
-    } else {
-        None
-    };
+    let is_cache_enabled = req.get_is_cache_enabled();
     let mut req_ctx: ReqContext;
     let mut handler = match req.get_tp() {
         REQ_TYPE_DAG => {
@@ -1959,19 +1961,21 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 Some(is_desc_scan),
                 start_ts.into(),
-                cache_match_version,
+                // The origin endpoint already handled cache-hit validation
+                // before offloading. The worker only performs cache admission.
+                None,
                 PerfLevel::Uninitialized,
                 None,
             );
             // FIXME: Fix the `Locked` error of async commit.
             req_ctx.bypass_locks = TsSet::All;
 
-            let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
+                is_cache_enabled,
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -1983,12 +1987,11 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 store,
                 req_ctx.deadline,
                 64,
-                req.get_is_cache_enabled(),
+                is_cache_enabled,
                 paging_size,
                 max_resp_size,
                 quota_limiter,
             )
-            .data_version(data_version)
             .build::<F>()?
         }
         REQ_TYPE_ANALYZE => {
@@ -2019,7 +2022,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 PerfLevel::Uninitialized,
                 None,
             );
@@ -2062,7 +2065,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 // FIXME: How do we set this?
                 PerfLevel::Uninitialized,
                 None,

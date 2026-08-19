@@ -110,6 +110,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             start_ts,
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
+            false,
         );
         let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
 

@@ -505,6 +505,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             inner: self
@@ -537,6 +538,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             inner: self
@@ -562,6 +564,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             inner: self.new_mem_table_iterator(cf, reversed),
@@ -584,6 +587,7 @@ impl SnapAccessCore {
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             inner: self.new_delta_write_iterator(since_ts),
@@ -1253,7 +1257,13 @@ impl SnapAccessCore {
         (key, cs.write_to_bytes().unwrap())
     }
 
-    pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+    /// Builds remote memtable data and reports whether serialization skipped a
+    /// WRITE_CF version newer than `start_ts`.
+    pub fn build_mem_data(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+    ) -> (Vec<u8>, bool) {
         let data_bounds: Vec<DataBound<'_>> = outer_ranges
             .iter()
             .map(|range| {
@@ -1272,14 +1282,15 @@ impl SnapAccessCore {
             // For backward compatible.
             // TODO: remove after all tikv-workers are upgraded.
             mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
-            self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, false);
-            return mem_data;
+            let met_newer_ts =
+                self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, false);
+            return (mem_data, met_newer_ts);
         }
 
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
-        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, true);
+        let met_newer_ts = self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, true);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
-        mem_data
+        (mem_data, met_newer_ts)
     }
 
     fn build_skl_data(
@@ -1289,7 +1300,7 @@ impl SnapAccessCore {
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
         encode_meta: bool,
-    ) {
+    ) -> bool {
         let skl_iters = skls
             .iter()
             .map(|skl| Box::new(skl.new_iterator(false)) as _)
@@ -1303,6 +1314,7 @@ impl SnapAccessCore {
             all_versions: false,
             reversed: false,
             read_ts: start_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             inner: merge_iter,
@@ -1337,6 +1349,7 @@ impl SnapAccessCore {
             mem_data.reserve(mem_size as usize);
         }
         bincode::serialize_into(mem_data, &rows).unwrap();
+        mem_iterator.met_newer_ts()
     }
 
     fn build_txn_file_data(&self, txn_file_refs: TxnFileRefs, mem_data: &mut Vec<u8>) {
@@ -1398,6 +1411,17 @@ impl SnapAccessCore {
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
+    }
+
+    /// Returns whether `key` has a version newer than `version` without
+    /// resolving a hidden blob value.
+    #[maybe_async::both]
+    pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> bool {
+        let inner_key = InnerKey::from_outer_key(key);
+        let mut value_owner = vec![];
+        self.get_newer_val(cf, inner_key, version, &mut value_owner)
+            .await
+            .is_valid()
     }
 
     #[maybe_async::both]
@@ -1903,6 +1927,8 @@ pub struct Iterator {
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
+    // Sticky evidence that iteration skipped a version newer than read_ts.
+    met_newer_ts: bool,
     pub(crate) key: BytesMut,
     val: table::Value,
     pub(crate) inner: Box<dyn table::Iterator>,
@@ -1981,9 +2007,12 @@ impl Iterator {
                 break;
             }
             let val = self.inner.value();
-            if val.version > self.read_ts && !self.inner.seek_to_version(self.read_ts).await {
-                next!(self.inner).await;
-                continue;
+            if val.version > self.read_ts {
+                self.met_newer_ts = true;
+                if !self.inner.seek_to_version(self.read_ts).await {
+                    next!(self.inner).await;
+                    continue;
+                }
             }
             if self.inner.value().is_deleted() {
                 next!(self.inner).await;
@@ -2146,6 +2175,10 @@ impl Iterator {
         } else {
             self.inner.key() >= self.data.inner_end()
         }
+    }
+
+    pub fn met_newer_ts(&self) -> bool {
+        self.met_newer_ts
     }
 }
 
@@ -2477,7 +2510,7 @@ mod tests {
                 shard.set_data(builder.build());
                 let snap_access = shard.new_snap_access();
 
-                snap_access.build_mem_data(&outer_ranges, u64::MAX)
+                snap_access.build_mem_data(&outer_ranges, u64::MAX).0
             };
             if !has_txn_file {
                 let format_ver = mem_bin.as_slice().get_u32_le();
@@ -2656,6 +2689,45 @@ mod tests {
             }
         }
         (mem_tbls, ref_store)
+    }
+
+    #[test]
+    fn test_build_mem_data_reports_filtered_newer_write() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let (mem_tbls, _) =
+            make_mem_tables(vec![MemTableOp::WriteBatch(vec![0], false)], &kb, dfs, None);
+
+        let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let range = ShardRange::new(&outer_start, &outer_end);
+        let props = kvenginepb::Properties {
+            shard_id: 1,
+            ..Default::default()
+        };
+        let shard = Shard::new(
+            1,
+            &props,
+            1,
+            range,
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        shard.set_data(builder.build());
+        let snap = shard.new_snap_access();
+        let ranges = [(
+            Bytes::from(kb.i_to_outer_key(0)),
+            Bytes::from(kb.i_to_outer_key(1)),
+        )];
+
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 50);
+        assert!(met_newer_ts);
+
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 100);
+        assert!(!met_newer_ts);
     }
 
     fn verify_mem_tables(

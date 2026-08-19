@@ -432,6 +432,7 @@ fn build_kvengine_executor(
         u64::MAX,
         TsSet::default(),
         false,
+        false,
     );
     let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
         black_box(TikvStorage::new(store, false)),
