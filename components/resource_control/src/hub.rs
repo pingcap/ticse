@@ -248,6 +248,31 @@ impl EventHub {
             data.ignore_keyspace_ids =
                 serde_json::from_str::<Vec<u32>>(&config.ignore_keyspace_ids).unwrap_or_default();
         }
+        if config.smoothing_factor != new_config.smoothing_factor {
+            config.smoothing_factor = new_config.smoothing_factor;
+            data.usage.update_smoothing_factor(config.smoothing_factor);
+        }
+        if config.active_quota_ratio != new_config.active_quota_ratio {
+            config.active_quota_ratio = new_config.active_quota_ratio;
+            data.usage
+                .update_active_quota_ratio(config.active_quota_ratio);
+        }
+        if config.min_quota_ratio != new_config.min_quota_ratio {
+            config.min_quota_ratio = new_config.min_quota_ratio;
+            data.usage.update_min_quota_ratio(config.min_quota_ratio);
+        }
+        if config.severity_stressed_factor != new_config.severity_stressed_factor {
+            config.severity_stressed_factor = new_config.severity_stressed_factor;
+            data.usage.severity_stressed_factor = config.severity_stressed_factor;
+        }
+        if config.severity_critical_factor != new_config.severity_critical_factor {
+            config.severity_critical_factor = new_config.severity_critical_factor;
+            data.usage.severity_critical_factor = config.severity_critical_factor;
+        }
+        if config.severity_exhausted_factor != new_config.severity_exhausted_factor {
+            config.severity_exhausted_factor = new_config.severity_exhausted_factor;
+            data.usage.severity_exhausted_factor = config.severity_exhausted_factor;
+        }
         if config.severity_threshold_stressed != new_config.severity_threshold_stressed {
             config.severity_threshold_stressed = new_config.severity_threshold_stressed;
             data.usage.severity_threshold.stressed = config.severity_threshold_stressed;

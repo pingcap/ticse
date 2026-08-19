@@ -491,6 +491,23 @@ Key design points.
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
 
+The legacy Starter read limiter and the newer RC mechanisms share the
+resource-controller umbrella but have separate runtime switches:
+
+| Deployment posture | Legacy scan limiter | CPU-token throttle | Read-pool fairness |
+| --- | --- | --- | --- |
+| Starter | `resource-control.read-enabled = true` | `resource-control.cpu-throttle.enabled = false` | `readpool.unified.keyspace-fairness.enabled = false` |
+| RC-enabled tier | `resource-control.read-enabled = false` | rollout-controlled | rollout-controlled |
+
+`enable-qps-bytes-limiter` controls adaptive QPS/bytes calculation only after
+the legacy `read-enabled` path is active. These are runtime configuration
+boundaries, not product-tier Cargo features. Keep the postures mutually
+exclusive in deployment configuration so the legacy per-scan waits cannot
+stack with RC CPU admission or fair scheduling. Config validation rejects
+`resource-control.read-enabled = true` together with
+`resource-control.cpu-throttle.enabled = true` at startup and during online
+updates.
+
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
