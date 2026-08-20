@@ -1662,6 +1662,8 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
                     .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
                     .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_SLICES_HISTOGRAM_VEC
+                    .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
                     .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.with_label_values(&labels),
@@ -1679,6 +1681,8 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
             let _ =
                 metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
                     .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_SLICES_HISTOGRAM_VEC
+                .remove_label_values(&labels);
             let _ = metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ =
@@ -2190,11 +2194,19 @@ pub const YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS: &[f64] = &[
     15.0,
 ];
 
+/// Bucket boundaries for counts of globally scheduled task slices between two
+/// consecutive slices from the same keyspace.
+pub const YATP_POOL_KEYSPACE_TASK_SLICE_COUNT_BUCKETS: &[f64] = &[
+    0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0,
+];
+
 mod metrics {
     use lazy_static::lazy_static;
     use prometheus::*;
 
-    use super::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
+    use super::{
+        YATP_POOL_KEYSPACE_TASK_SLICE_COUNT_BUCKETS, YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS,
+    };
 
     lazy_static! {
         pub static ref UNIFIED_READ_POOL_RUNNING_TASKS: IntGaugeVec = register_int_gauge_vec!(
@@ -2275,6 +2287,14 @@ mod metrics {
                 "Histogram of per-keyspace task-slice scheduling intervals since the later of the previous pop and current enqueue; the first slice uses its enqueue time.",
                 &["name", "keyspace_id"],
                 YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
+            )
+            .unwrap();
+        pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_SLICES_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_slices",
+                "Best-effort histogram of globally scheduled task slices strictly between consecutive task-slice pops from the same keyspace. The first pop uses fair-queue creation as its virtual previous pop, and stale concurrent pops record zero.",
+                &["name", "keyspace_id"],
+                YATP_POOL_KEYSPACE_TASK_SLICE_COUNT_BUCKETS.to_vec()
             )
             .unwrap();
         pub static ref YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC: IntGaugeVec =
