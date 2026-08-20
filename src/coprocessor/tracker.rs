@@ -6,13 +6,11 @@ use std::{marker::PhantomData, sync::Arc};
 use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
-use protobuf::Message;
 use tikv_kv::Engine;
 use tikv_util::{
     memory::HeapSize,
     time::{self, Duration, Instant},
 };
-use tipb::ResourceGroupTag;
 use txn_types::Key;
 
 use super::metrics::*;
@@ -282,15 +280,10 @@ impl<E: Engine> Tracker<E> {
 
             let source_stmt = self.req_ctx.context.get_source_stmt();
             with_tls_tracker(|tracker| {
-                let mut req_tag = ResourceGroupTag::new();
-                req_tag
-                    .merge_from_bytes(&tracker.req_info.resource_group_tag)
-                    .unwrap_or_default();
-
                 info!(#"slow_log", "slow-query";
                     "connection_id" => source_stmt.get_connection_id(),
                     "session_alias" => source_stmt.get_session_alias(),
-                    "query_digest" => hex::encode(req_tag.get_sql_digest()),
+                    "query_digest" => decode_query_digest(&tracker.req_info.resource_group_tag),
                     "region_id" => &self.req_ctx.context.get_region_id(),
                     "remote_host" => &self.req_ctx.peer,
                     "total_lifetime" => ?self.req_lifetime,
