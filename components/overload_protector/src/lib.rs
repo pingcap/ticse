@@ -135,7 +135,12 @@ impl OverloadProtectorWorker {
                 }
                 WorkerMsg::UpdateConfig(config) => {
                     info!("overload protector worker update config {:?}", config);
-                    self.config = config
+                    if self.config.enable && !config.enable {
+                        self.cop_tasks.clear();
+                        self.overload_tasks.clear();
+                        self.protector.update(HashMap::new());
+                    }
+                    self.config = config;
                 }
                 WorkerMsg::Stop => {
                     info!("overload protector worker stopped");
@@ -318,6 +323,38 @@ fn test_overload_config_manager_merges_online_changes() {
         .unwrap();
 
     assert_eq!(manager.config, updated_config);
+}
+
+#[test]
+fn test_disabling_overload_protection_clears_state() {
+    let mut config = OverloadConfig {
+        enable: true,
+        ..OverloadConfig::default()
+    };
+    let mut worker = OverloadProtectorWorker::new(config.clone());
+    let task_id = 1;
+    let stats = CopTaskStats {
+        task_id,
+        ..CopTaskStats::default()
+    };
+    worker.cop_tasks.insert(task_id, stats);
+    worker.overload_tasks.insert(task_id, stats);
+    worker.protector.update(worker.overload_tasks.clone());
+    let protector = worker.get_protector();
+    assert!(protector.is_overloaded(task_id).is_some());
+
+    let handle = std::thread::spawn(move || {
+        worker.run();
+        worker
+    });
+    config.enable = false;
+    protector.update_config(config);
+    protector.stop();
+    let worker = handle.join().unwrap();
+
+    assert!(worker.cop_tasks.is_empty());
+    assert!(worker.overload_tasks.is_empty());
+    assert!(protector.is_overloaded(task_id).is_none());
 }
 
 #[test]
