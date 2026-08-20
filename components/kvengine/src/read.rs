@@ -4800,14 +4800,19 @@ impl CloudColumnarReader {
                         )
                     })?;
             let column_info = schema.find_column_by_id(column_id).unwrap();
-            let column = runtime.block_on(hybrid.materialize_selected_late_column(
-                selection,
-                late_column_idx,
-                column_id,
-                &schema,
-                &pending.l2_files,
-                encryption_key,
-            ))?;
+            let (column, skipped_packs) =
+                runtime.block_on(hybrid.materialize_selected_late_column(
+                    selection,
+                    late_column_idx,
+                    column_id,
+                    &schema,
+                    &pending.l2_files,
+                    encryption_key,
+                ))?;
+            self.runtime_stats.late_materialization_skipped_packs = self
+                .runtime_stats
+                .late_materialization_skipped_packs
+                .saturating_add(skipped_packs);
             return Ok(Self::serialize_column_for_tiflash(&column, column_info));
         }
         Ok(self.ffi_read_column(column_id))

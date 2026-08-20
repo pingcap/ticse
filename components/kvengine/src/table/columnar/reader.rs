@@ -82,6 +82,7 @@ pub struct ColumnarRuntimeStats {
     pub rough_check_selected_packs: u64,
     pub rough_check_skipped_packs: u64,
     pub rough_check_unknown_packs: u64,
+    pub late_materialization_skipped_packs: u64,
     pub remote_segments: u64,
     pub total_segments: u64,
 }
@@ -107,6 +108,9 @@ impl ColumnarRuntimeStats {
         self.rough_check_unknown_packs = self
             .rough_check_unknown_packs
             .saturating_add(other.rough_check_unknown_packs);
+        self.late_materialization_skipped_packs = self
+            .late_materialization_skipped_packs
+            .saturating_add(other.late_materialization_skipped_packs);
         self.remote_segments = self.remote_segments.saturating_add(other.remote_segments);
         self.total_segments = self.total_segments.saturating_add(other.total_segments);
     }
@@ -837,7 +841,7 @@ impl HybridBatch {
         schema: &Schema,
         l2_files: &[Vec<ColumnarFile>],
         encryption_key: Option<EncryptionKey>,
-    ) -> crate::table::Result<ColumnBuffer> {
+    ) -> crate::table::Result<(ColumnBuffer, u64)> {
         self.validate()?;
         if selection.len() != self.refs.len() {
             return Err(table::Error::Other(
@@ -852,14 +856,15 @@ impl HybridBatch {
             ))
         })?;
         let mut values = vec![None; selected_count];
-        let mut deferred = BTreeMap::<(u32, u32), Vec<LateReadSlot>>::new();
+        // Candidate slots cover every MVCC-visible deferred row in this batch.
+        // They define the packs the eager path would have read for this late
+        // column; selected slots identify the subset actually materialized.
+        let mut deferred = BTreeMap::<(u32, u32), (Vec<LateReadSlot>, Vec<LateReadSlot>)>::new();
         let mut selected_output_idx = 0;
         for (row_idx, materialization_ref) in self.refs.iter().enumerate() {
-            if selection[row_idx] == 0 {
-                continue;
-            }
+            let selected = selection[row_idx] != 0;
             match *materialization_ref {
-                MaterializationRef::Eager { eager_row_idx } => {
+                MaterializationRef::Eager { eager_row_idx } if selected => {
                     let eager_column = self.eager_late.get(late_column_idx).ok_or_else(|| {
                         table::Error::Other("missing eager late column".to_string())
                     })?;
@@ -882,18 +887,28 @@ impl HybridBatch {
                     l2_reader_id,
                     file_index,
                     physical_row_idx,
-                } => deferred
-                    .entry((l2_reader_id, file_index))
-                    .or_default()
-                    .push(LateReadSlot {
+                } => {
+                    let slots = deferred.entry((l2_reader_id, file_index)).or_default();
+                    slots.0.push(LateReadSlot {
                         physical_row_idx,
-                        selected_output_idx,
-                    }),
+                        selected_output_idx: 0,
+                    });
+                    if selected {
+                        slots.1.push(LateReadSlot {
+                            physical_row_idx,
+                            selected_output_idx,
+                        });
+                    }
+                }
+                MaterializationRef::Eager { .. } => {}
             }
-            selected_output_idx += 1;
+            if selected {
+                selected_output_idx += 1;
+            }
         }
 
-        for ((l2_reader_id, file_index), slots) in deferred {
+        let mut skipped_packs = 0_u64;
+        for ((l2_reader_id, file_index), (candidate_slots, selected_slots)) in deferred {
             let files = l2_files.get(l2_reader_id as usize).ok_or_else(|| {
                 table::Error::Other("unknown L2 reader ID in materialization ref".to_string())
             })?;
@@ -902,7 +917,13 @@ impl HybridBatch {
             })?;
             let mut accessor =
                 LateColumnAccessor::new(file, schema, late_column_id, encryption_key.clone())?;
-            accessor.read_slots_into(&slots, &mut values).await?;
+            skipped_packs = skipped_packs
+                .saturating_add(accessor.count_skipped_packs(&candidate_slots, &selected_slots)?);
+            if !selected_slots.is_empty() {
+                accessor
+                    .read_slots_into(&selected_slots, &mut values)
+                    .await?;
+            }
         }
 
         let mut output = ColumnBuffer::new_from_col_info(col_info);
@@ -914,7 +935,7 @@ impl HybridBatch {
             })?;
             output.append(&value, 0, 1);
         }
-        Ok(output)
+        Ok((output, skipped_packs))
     }
 }
 
@@ -955,6 +976,39 @@ impl LateColumnAccessor {
             None,
         )?;
         Ok(Self { reader })
+    }
+
+    fn count_skipped_packs(
+        &self,
+        candidate_slots: &[LateReadSlot],
+        selected_slots: &[LateReadSlot],
+    ) -> crate::table::Result<u64> {
+        if self.reader.is_default_val {
+            return Ok(0);
+        }
+
+        let pack_indexes = |slots: &[LateReadSlot]| -> crate::table::Result<HashSet<usize>> {
+            slots
+                .iter()
+                .map(|slot| {
+                    self.reader
+                        .col_meta
+                        .pack_offsets
+                        .find_pack_idx(slot.physical_row_idx)
+                        .ok_or_else(|| {
+                            table::Error::Other(format!(
+                                "physical row {} is outside late column {}",
+                                slot.physical_row_idx,
+                                self.reader.col_meta.col_info.get_column_id()
+                            ))
+                        })
+                })
+                .collect()
+        };
+
+        let candidate_packs = pack_indexes(candidate_slots)?;
+        let selected_packs = pack_indexes(selected_slots)?;
+        Ok(candidate_packs.difference(&selected_packs).count() as u64)
     }
 
     /// Materializes all requested rows in `selected_output_idx` order. Every
@@ -6623,8 +6677,21 @@ pub mod tests {
             },
         ];
 
-        let output = block_on(batch.materialize_selected_late_column(
+        let (output, skipped_packs) = block_on(batch.materialize_selected_late_column(
             &[1, 1],
+            0,
+            2,
+            &schema,
+            &[vec![file.clone()]],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(output.get_value(0), full.columns[1].get_value(1));
+        assert_eq!(output.get_value(1), full.columns[1].get_value(9));
+        assert_eq!(skipped_packs, 0);
+
+        let (output, skipped_packs) = block_on(batch.materialize_selected_late_column(
+            &[1, 0],
             0,
             2,
             &schema,
@@ -6633,7 +6700,7 @@ pub mod tests {
         ))
         .unwrap();
         assert_eq!(output.get_value(0), full.columns[1].get_value(1));
-        assert_eq!(output.get_value(1), full.columns[1].get_value(9));
+        assert_eq!(skipped_packs, 1);
     }
 
     #[test]
