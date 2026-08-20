@@ -1514,7 +1514,6 @@ pub mod tests {
         sync::{Arc, Mutex},
     };
 
-    use engine_rocks::RocksEngine;
     use futures::executor::block_on;
     use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
     use kvproto::{
@@ -1529,6 +1528,7 @@ pub mod tests {
     };
     use test_pd_client::TestPdClient;
     use tikv::server::DEFAULT_CLUSTER_ID;
+    use tikv_kv::BTreeEngine;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
         worker::{ReceiverWrapper, dummy_scheduler},
@@ -1647,7 +1647,7 @@ pub mod tests {
 
     fn mock_endpoint(
         cfg: &CdcConfig,
-        engine: Option<RocksEngine>,
+        engine: Option<BTreeEngine>,
         api_version: ApiVersion,
     ) -> TestEndpointSuite {
         mock_endpoint_with_ts_provider(cfg, engine, api_version, None)
@@ -1655,7 +1655,7 @@ pub mod tests {
 
     fn mock_endpoint_with_ts_provider(
         cfg: &CdcConfig,
-        _engine: Option<RocksEngine>,
+        _engine: Option<BTreeEngine>,
         api_version: ApiVersion,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {

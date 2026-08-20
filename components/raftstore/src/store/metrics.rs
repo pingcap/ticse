@@ -292,6 +292,12 @@ make_static_metric! {
         empty_hottest_key_range,
         // The top hot CPU region could not be split.
         unable_to_split_cpu_top,
+        // CPU fallback selected a current Region bucket boundary.
+        fallback_bucket,
+        // CPU fallback could not find a usable split boundary.
+        fallback_no_candidate,
+        // CPU range fallback was dropped before candidate selection.
+        fallback_dispatch_failed,
     }
 
     pub struct HibernatedPeerStateGauge: IntGauge {
