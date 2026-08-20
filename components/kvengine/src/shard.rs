@@ -3266,6 +3266,7 @@ impl ShardDataBuilder {
     }
 
     pub(crate) fn build(mut self) -> ShardData {
+        let should_sync_fts_layouts = self.schema.is_some() || self.fts_levels.is_some();
         let (schema_version, restore_version, schema_file) =
             self.schema.take().unwrap_or_else(|| {
                 (
@@ -3292,7 +3293,9 @@ impl ShardDataBuilder {
             .fts_levels
             .take()
             .unwrap_or_else(|| (*self.old.fts_levels).clone());
-        fts_levels.track_missing_fts_col_ids(schema_file.as_ref());
+        if should_sync_fts_layouts {
+            fts_levels.sync_tracked_index_layouts(schema_file.as_ref());
+        }
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),

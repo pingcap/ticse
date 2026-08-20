@@ -20,19 +20,29 @@ use crate::table::{
     schema_file::Schema,
 };
 
-const TEXT_COLUMN_IDX: usize = 0;
-const SCORE_COLUMN_IDX: usize = 1;
-
 /// Columnar reader that serves FTS index results. It runs the FTS index search
 /// once, materializes handle/version (and optional score) into an in-memory
 /// block, and then responds to `seek`/`read` from that cached block without
 /// performing further I/O.
 ///
-/// It requires output_schema = (NullableText, NullableScore). Other schema is
-/// not valid. NullableText will be always filled with NULL. NullableScore will
-/// be always filled with the score from FTS index results (which will never be
-/// NULL).
+/// # Schema (`output_schema`)
+///
+/// In production this is `read_row_schema` from
+/// [`super::FtsBruteForceCondReader::build_inner_schema`]: the merge/MVCC input
+/// schema shared with unindexed fallback readers. It contains:
+/// - `handle_column` / `version_column`
+/// - one physical column per query source column (from `document_column_ids`),
+///   with original table nullability; TableScan project-only columns are
+///   excluded
+/// - a trailing nullable internal score column (`VIRTUAL_SCORE_COLUMN_ID`)
+///
+/// Indexed hits fill source columns with ignored placeholders (`push_null`:
+/// zero/empty data, plus a null bit only when the column is nullable) and the
+/// score column with a non-NULL index score. Unindexed fallback rows use real
+/// source values and a NULL score.
 pub struct FtsIndexColumnarReader {
+    /// Merge/MVCC input schema (`read_row_schema`), not the final TableScan
+    /// projection. See the struct-level doc for column layout.
     output_schema: Schema,
     query: clara_fts::Query,
     tracked_index_layout: crate::table::fts::TrackedIndexLayout,
@@ -74,7 +84,7 @@ impl FtsIndexColumnarReader {
             output_schema,
             query,
             crate::table::fts::TrackedIndexLayout {
-                col_ids: Vec::new(),
+                index_fields: Vec::new(),
                 field_layout: kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
                 index_layout: clara_fts::IndexLayout::legacy_body(),
             },
@@ -113,18 +123,7 @@ impl FtsIndexColumnarReader {
         start_handle: Option<Bytes>, // Inclusive
         end_handle: Option<Bytes>,   // Exclusive
     ) -> Result<Self> {
-        {
-            if output_schema.columns.len() != 2 {
-                return Err(Error::Other(format!(
-                    "FtsIndexColumnarReader only supports 2 columns, got {}",
-                    output_schema.columns.len()
-                )));
-            }
-            super::check_fts_text_col(&output_schema.columns[TEXT_COLUMN_IDX], &query, true)
-                .map_err(|e| Error::Other(e.to_string()))?;
-            super::check_score_col(&output_schema.columns[SCORE_COLUMN_IDX], true)
-                .map_err(|e| Error::Other(e.to_string()))?;
-        }
+        super::validate_fts_source_score_schema(&output_schema, &query, "FtsIndexColumnarReader")?;
         Ok(Self {
             block: Block::new(&output_schema),
             output_schema,
@@ -154,15 +153,6 @@ impl FtsIndexColumnarReader {
         // Lazily build delta indexes for immutable unindexed sources so the
         // first query pays the build cost only once (singleflight).
         if !self.delta_build_specs.is_empty() {
-            let parser_type: String = self
-                .output_schema
-                .fulltext_indexes
-                .iter()
-                .find(|idx| idx.index_id == self.query.info().get_index_id())
-                .map(|idx| idx.parser_type.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.query.info().get_query_tokenizer())
-                .to_string();
             let schema = self.delta_index_schema.clone();
             let blob_tables = Arc::clone(&self.blob_tables);
             let encryption_key = self.encryption_key.clone();
@@ -174,7 +164,6 @@ impl FtsIndexColumnarReader {
             let mut built: Vec<FtsDeltaSource> = stream::iter(specs)
                 .map(|spec| {
                     let schema = schema.clone();
-                    let parser_type = parser_type.clone();
                     let blob_tables = Arc::clone(&blob_tables);
                     let encryption_key = encryption_key.clone();
                     let cache = cache.clone();
@@ -185,7 +174,6 @@ impl FtsIndexColumnarReader {
                             .get_or_build(
                                 spec,
                                 schema,
-                                &parser_type,
                                 &tracked_index_layout,
                                 blob_tables,
                                 encryption_key,
@@ -235,16 +223,26 @@ impl FtsIndexColumnarReader {
         self.block.reset();
 
         if !hits.is_empty() {
+            let score_column_idx = self.output_schema.columns.len() - 1;
             // Both common and int handles are encoded in memory-comparable order
             hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
 
+            // Indexed hits must use the same block layout as unindexed fallback
+            // rows so `ColumnarMergeReader` and `ColumnarMvccReader` can merge
+            // them. Source columns get placeholders only: `push_null` writes a
+            // zero/empty value and, when the column is nullable, a null bit.
+            // Placeholders are never evaluated because the non-NULL score marks
+            // an indexed row. `FtsBruteForceCondReader` consumes these columns;
+            // final projection is loaded by `FtsJoinReader`.
             if self.output_schema.is_common_handle() {
                 for hit in hits.iter() {
                     self.block.handles.push_value(&hit.pk);
                     self.block.versions.push_version(hit.version, false);
-                    self.block.columns[TEXT_COLUMN_IDX].push_null();
+                    for column in &mut self.block.columns[..score_column_idx] {
+                        column.push_null();
+                    }
                     let score_bytes = (hit.score as f64).to_le_bytes();
-                    self.block.columns[SCORE_COLUMN_IDX].push_value(&score_bytes);
+                    self.block.columns[score_column_idx].push_value(&score_bytes);
                 }
             } else {
                 for hit in hits.iter() {
@@ -252,9 +250,11 @@ impl FtsIndexColumnarReader {
                         IntPk::decode(&hit.pk).map_err(|e| Error::Other(e.to_string()))?;
                     self.block.handles.push_value(&pk_int.to_le_bytes());
                     self.block.versions.push_version(hit.version, false);
-                    self.block.columns[TEXT_COLUMN_IDX].push_null();
+                    for column in &mut self.block.columns[..score_column_idx] {
+                        column.push_null();
+                    }
                     let score_bytes = (hit.score as f64).to_le_bytes();
-                    self.block.columns[SCORE_COLUMN_IDX].push_value(&score_bytes);
+                    self.block.columns[score_column_idx].push_value(&score_bytes);
                 }
             }
         }
@@ -312,7 +312,11 @@ impl ColumnarReader for FtsIndexColumnarReader {
 mod tests {
     use std::sync::Arc;
 
-    use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query};
+    use clara_fts::{
+        PhysicalFieldType,
+        test_util::{PlainFtsQueryInfo, make_scored_query},
+    };
+    use kvenginepb::fts::{FtsFieldLayout, FullTextAnalyzerType, FullTextIndexFieldDef};
     use tidb_query_datatype::FieldTypeTp;
 
     use super::FtsIndexColumnarReader;
@@ -321,17 +325,58 @@ mod tests {
         fts::{
             FtsDeltaCache, IntPk,
             level::FtsLevels,
+            new_tracked_index_meta,
             reader::FtsIndexReader,
-            test_util::{SchemaBuilder, new_block, new_packed},
+            test_util::{SchemaBuilder, make_exact_match_expr_query, new_block, new_packed},
+            tracked_index_layout_from_tracked_meta,
         },
+        schema_file::Schema,
     };
 
     const TABLE_ID: i64 = 808;
     const INDEX_ID: i64 = 9;
     const TEXT_COL_ID: i64 = 133;
 
+    fn construction_error(schema: Schema) -> String {
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "alpha".into(),
+            column_id: TEXT_COL_ID,
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        match FtsIndexColumnarReader::new(
+            schema,
+            query,
+            TABLE_ID,
+            20,
+            Arc::new(FtsLevels::default()),
+            vec![],
+            vec![],
+            FtsDeltaCache::disabled(),
+            Arc::new(std::collections::HashMap::new()),
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected schema validation error"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_source_column() {
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::LongLong)
+            .fts_score_column(true)
+            .schema();
+        assert!(
+            construction_error(schema).contains("has physical type I64"),
+            "non-string FTS source column must be rejected"
+        );
+    }
+
     #[tokio::test]
-    async fn index_columnar_fills_columns() {
+    async fn index_columnar_accepts_not_null_source_and_fills_placeholder() {
         let mut levels = FtsLevels::default();
         levels.track_index(TABLE_ID, INDEX_ID);
         let file = new_packed(1, 5)
@@ -349,7 +394,7 @@ mod tests {
             ..Default::default()
         });
         let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(TEXT_COL_ID, FieldTypeTp::String)
+            .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
             .fts_score_column(true)
             .schema();
 
@@ -381,10 +426,69 @@ mod tests {
 
         let expected = new_block::<IntPk>(&schema, |row| {
             row(5, 15, false, |datum| {
-                datum.null();
+                datum("");
                 datum(hits[0].score as f64);
             });
         });
         assert!(block.eq(&expected));
+    }
+    #[test]
+    fn accepts_exact_i64_source_column_and_uses_resolved_layout() {
+        let output_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::LongLong)
+            .fts_score_column(true)
+            .schema();
+        let delta_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::LongLong)
+            .schema();
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(TEXT_COL_ID);
+        index_field
+            .mut_index_field_option()
+            .set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        index_field.mut_index_field_option().set_enable_bm25(false);
+        let tracked_meta = new_tracked_index_meta(
+            TABLE_ID,
+            INDEX_ID,
+            vec![index_field],
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        let tracked_layout =
+            tracked_index_layout_from_tracked_meta(&tracked_meta, &delta_schema.columns).unwrap();
+        let query = make_exact_match_expr_query(
+            42,
+            TEXT_COL_ID,
+            INDEX_ID,
+            &tracked_layout.index_fields,
+            &tracked_layout.index_layout,
+        )
+        .unwrap();
+
+        let reader = FtsIndexColumnarReader::new_with_layout(
+            output_schema,
+            query,
+            tracked_layout,
+            delta_schema,
+            TABLE_ID,
+            20,
+            Arc::new(FtsLevels::default()),
+            vec![],
+            vec![],
+            FtsDeltaCache::disabled(),
+            Arc::new(std::collections::HashMap::new()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            reader
+                .tracked_index_layout
+                .index_layout
+                .first_field()
+                .field_type(),
+            PhysicalFieldType::I64
+        );
     }
 }

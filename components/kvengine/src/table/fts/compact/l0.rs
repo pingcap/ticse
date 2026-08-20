@@ -11,7 +11,7 @@ use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
 use tantivy::directory::RamDirectory;
 
-use super::super::util::{build_stringify_fn, empty_stringify_fn};
+use super::super::util::build_fts_value_fn;
 use crate::table::{
     SnapVersion,
     columnar::{
@@ -19,7 +19,7 @@ use crate::table::{
     },
     fts::{
         packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
-        tracked_index_col_ids_from_meta_or_index_def,
+        tracked_index_fields_from_layout_or_index_def,
     },
     schema_file::{Schema, SchemaFile},
 };
@@ -148,14 +148,9 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                             table_id, idx.index_id
                         )
                     })?;
-                let meta = crate::table::fts::new_tracked_index_meta(
-                    table_id,
-                    idx.index_id,
-                    tracked_layout.col_ids.clone(),
-                    tracked_layout.field_layout,
-                );
-                let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
-                needed_col_ids.extend(physical_col_ids);
+                let tracked_index_fields =
+                    tracked_index_fields_from_layout_or_index_def(tracked_layout, idx)?;
+                needed_col_ids.extend(tracked_index_fields.iter().map(|field| field.get_col_id()));
             }
             full_schema
                 .retain_columns(|col| needed_col_ids.contains(&col.get_column_id()))
@@ -181,17 +176,13 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                         table_id, idx.index_id
                     )
                 })?;
-            let meta = crate::table::fts::new_tracked_index_meta(
-                table_id,
-                idx.index_id,
-                tracked_layout.col_ids.clone(),
-                tracked_layout.field_layout,
-            );
-            let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
-            let mut resolved_col_positions = Vec::with_capacity(physical_col_ids.len().max(1));
+            let tracked_index_fields =
+                tracked_index_fields_from_layout_or_index_def(&tracked_layout, idx)?;
+            let mut resolved_col_positions = Vec::with_capacity(tracked_index_fields.len().max(1));
             let mut all_columns_resolved = true;
-            for col_id in &physical_col_ids {
-                let Some(col_pos) = col_id_to_pos.get(col_id).cloned() else {
+            for tracked_index_field in &tracked_index_fields {
+                let col_id = tracked_index_field.get_col_id();
+                let Some(col_pos) = col_id_to_pos.get(&col_id).cloned() else {
                     all_columns_resolved = false;
                     break;
                 };
@@ -343,24 +334,27 @@ async fn build_fts_dirs_for_table(
     let mut indexers = ordered_indexes
         .iter()
         .map(|index_def| {
-            TantivyIndexWriter::new_in_memory_with_layout(
-                &index_def.inner.parser_type,
+            let tracked_index_fields = tracked_index_fields_from_layout_or_index_def(
+                &index_def.tracked_layout,
+                &index_def.inner,
+            )?;
+            TantivyIndexWriter::new_in_memory_with_index_fields(
+                &tracked_index_fields,
                 &index_def.tracked_layout.index_layout,
             )
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // Build stringify functions once per indexed column.
-    // Callers may choose to treat unsupported collations as non-searchable.
-    let stringifiers = ordered_indexes
+    // Build value converters once per physical index field.
+    let value_converters = ordered_indexes
         .iter()
         .map(|index| {
             index
                 .resolved_col_positions
                 .iter()
-                .map(|&col_pos| {
-                    let col_info = &schema.columns[col_pos];
-                    build_stringify_fn(col_info).unwrap_or_else(|_| empty_stringify_fn())
+                .zip(index.tracked_layout.index_layout.fields())
+                .map(|(&col_pos, field_layout)| {
+                    build_fts_value_fn(&schema.columns[col_pos], field_layout.field_type())
                 })
                 .collect::<Vec<_>>()
         })
@@ -395,33 +389,28 @@ async fn build_fts_dirs_for_table(
             buf_versions.append(&block.versions, 0, rows_read);
         }
 
-        let mut doc_fields = vec![];
+        let mut document_fields = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
-                doc_fields.truncate(0);
-                doc_fields.reserve(index.resolved_col_positions.len());
+                document_fields.clear();
+                document_fields.reserve(index.resolved_col_positions.len());
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
                     let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;
                     };
-                    let text = match (stringifiers[index_i][field_i])(value_ref) {
-                        Ok(text) if !text.is_empty() => text,
-                        _ => continue,
-                    };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    doc_fields.push((field_layout.field(), text));
+                    let Some(value) = (value_converters[index_i][field_i])(value_ref)? else {
+                        continue;
+                    };
+                    document_fields.push((field_layout.field(), value));
                 }
-                if doc_fields.is_empty() {
+                if document_fields.is_empty() {
                     indexers[index_i].add_null()?;
                 } else {
-                    indexers[index_i].add_document_fields(
-                        doc_fields
-                            .iter()
-                            .map(|(field, text)| (*field, text.as_ref())),
-                    )?;
+                    indexers[index_i].add_document_values(document_fields.drain(..))?;
                 }
             }
         }

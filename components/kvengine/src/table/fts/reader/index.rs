@@ -107,7 +107,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         // indexes are on the same scale and can be compared directly.
         if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
             && self.query.prepared_bm25().is_none()
-            && !self.query.query_tokens().is_empty()
+            && !self.query.bm25_terms().is_empty()
         {
             let mut stats = clara_fts::Bm25Stats::empty(&self.query);
             for src in &sources {
