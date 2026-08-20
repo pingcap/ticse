@@ -8,6 +8,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
     sys::SysQuota,
+    warn,
 };
 
 use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME};
@@ -126,16 +127,19 @@ pub struct Config {
     /// and the read-pool keyspace-fairness scheduler. Managed deployments must
     /// enable it only for Starter and keep it disabled for RC-enabled tiers.
     pub read_enabled: bool,
-    /// Startup-only maximum CPU ratio for read operations.
+    /// Maximum CPU ratio for read operations.
     ///
-    /// This sizes the global CPU token bucket and is therefore excluded from
-    /// online updates. Change it in the static configuration and restart the
-    /// process. The keyspace-fair read pool can override it online through
+    /// The legacy read limiter can update this ratio online while keyspace
+    /// fairness is disabled, matching the pre-fairness behavior. With
+    /// keyspace fairness enabled, the ratio sizes the startup global token
+    /// bucket and online changes are deferred until restart. The keyspace-fair
+    /// read pool has a separate online override at
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
-    #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
     pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
+    /// Online maximum wait for the legacy scan limiter. Startup intentionally
+    /// retains the historical [`crate::limiter::MAX_WAIT_TIME`] value.
     pub max_read_wait_time: ReadableDuration,
     // transfer leader
     pub transfer_leader_enabled: bool,
@@ -202,7 +206,9 @@ impl Config {
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.read_enabled && self.cpu_throttle.enabled {
-            return Err("read-enabled and cpu-throttle.enabled cannot both be enabled".into());
+            warn!(
+                "legacy read limiter and CPU throttle are both enabled; requests may be throttled by both mechanisms"
+            );
         }
         if self.window_size.0 < Duration::from_millis(1) {
             return Err("window-size cannot be less than 1 milliseconds".into());
@@ -458,14 +464,28 @@ impl Config {
 pub struct ConfigManager {
     pub(crate) event_publisher: Arc<dyn ResourcePublisher>,
     pub(crate) current_config: Config,
+    legacy_read_limiter_allowed: bool,
 }
 
 impl ConfigManager {
     pub fn new(event_publisher: Arc<dyn ResourcePublisher>, config: Config) -> Self {
-        info!("new config manager for resource control {:?}", config);
+        Self::new_with_legacy_read_limiter(event_publisher, config, true)
+    }
+
+    pub fn new_with_legacy_read_limiter(
+        event_publisher: Arc<dyn ResourcePublisher>,
+        config: Config,
+        legacy_read_limiter_allowed: bool,
+    ) -> Self {
+        info!(
+            "new config manager for resource control {:?}",
+            config;
+            "legacy_read_limiter_allowed" => legacy_read_limiter_allowed,
+        );
         Self {
             event_publisher,
             current_config: config,
+            legacy_read_limiter_allowed,
         }
     }
 }
@@ -476,6 +496,16 @@ impl online_config::ConfigManager for ConfigManager {
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
         new_config.validate()?;
+        if new_config.max_read_cpu_ratio != self.current_config.max_read_cpu_ratio
+            && !self.legacy_read_limiter_allowed
+        {
+            warn!(
+                "resource-control.max-read-cpu-ratio is not applied online while keyspace fairness is enabled; restart is required";
+                "current" => self.current_config.max_read_cpu_ratio,
+                "requested" => new_config.max_read_cpu_ratio,
+            );
+            new_config.max_read_cpu_ratio = self.current_config.max_read_cpu_ratio;
+        }
         self.event_publisher
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
@@ -502,11 +532,71 @@ mod tests {
         changed.max_read_cpu_ratio = 0.9;
 
         let diff = config.diff(&changed);
-        assert!(!diff.contains_key("max_read_cpu_ratio"));
+        assert_eq!(diff.get("max_read_cpu_ratio"), Some(&ConfigValue::F64(0.9)));
         assert_eq!(
             config.typed().get("max_read_cpu_ratio"),
-            Some(&ConfigValue::Skip)
+            Some(&ConfigValue::F64(config.max_read_cpu_ratio))
         );
+    }
+
+    #[test]
+    fn test_online_update_allows_max_read_cpu_ratio_without_fairness() {
+        let current = Config {
+            enabled: true,
+            read_enabled: true,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let mut changed = current.clone();
+        changed.max_read_cpu_ratio = 0.9;
+        let change = current.diff(&changed);
+        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
+
+        manager.dispatch(change).unwrap();
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.9);
+    }
+
+    #[test]
+    fn test_online_update_defers_max_read_cpu_ratio_with_fairness() {
+        let current = Config {
+            enabled: true,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let mut changed = current.clone();
+        changed.max_read_cpu_ratio = 0.9;
+        changed.dry_run = true;
+        let change = current.diff(&changed);
+        let mut manager =
+            ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
+
+        manager.dispatch(change).unwrap();
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.6);
+        assert!(manager.current_config.dry_run);
+    }
+
+    #[test]
+    fn test_online_update_defers_ratio_when_enabling_cpu_throttle_with_fairness() {
+        let current = Config {
+            enabled: true,
+            ..Config::default()
+        };
+        let mut changed = current.clone();
+        changed.max_read_cpu_ratio = 0.9;
+        changed.cpu_throttle.enabled = true;
+        let change = current.diff(&changed);
+        let mut manager =
+            ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
+
+        manager.dispatch(change).unwrap();
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.6);
+        assert!(manager.current_config.cpu_throttle.enabled);
     }
 
     #[test]
@@ -574,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_legacy_read_limiter_with_cpu_throttle() {
+    fn test_validate_accepts_legacy_read_limiter_with_cpu_throttle() {
         let config = Config {
             enabled: true,
             read_enabled: true,
@@ -585,15 +675,11 @@ mod tests {
             ..Config::default()
         };
 
-        let err = config.validate().unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "read-enabled and cpu-throttle.enabled cannot both be enabled"
-        );
+        config.validate().unwrap();
     }
 
     #[test]
-    fn test_online_update_rejects_legacy_read_limiter_with_cpu_throttle() {
+    fn test_online_update_accepts_legacy_read_limiter_with_cpu_throttle() {
         let current = Config {
             enabled: true,
             read_enabled: true,
@@ -604,9 +690,8 @@ mod tests {
         let change = current.diff(&changed);
         let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
 
-        let err = manager.dispatch(change).unwrap_err().to_string();
-        assert!(err.contains("read-enabled and cpu-throttle.enabled cannot both be enabled"));
-        assert!(!manager.current_config.cpu_throttle.enabled);
+        manager.dispatch(change).unwrap();
+        assert!(manager.current_config.cpu_throttle.enabled);
     }
 
     #[test]
