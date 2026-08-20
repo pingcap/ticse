@@ -3282,11 +3282,11 @@ mod tests {
         )
     }
 
-    fn run_tracked_unary_request_with_limiters(
-        copr: Endpoint<BTreeEngine>,
-        engine: BTreeEngine,
+    fn run_tracked_unary_request_with_limiters<E: Engine>(
+        copr: Endpoint<E>,
+        engine: E,
         req_ctx: ReqContext,
-        handler_builder: RequestHandlerBuilder<<BTreeEngine as Engine>::Snap>,
+        handler_builder: RequestHandlerBuilder<E::Snap>,
         read_limiter_override: Option<ReadLimiter>,
         keyspace_read_limiter_override: Option<KeyspaceReadLimiter>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {

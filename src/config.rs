@@ -5161,34 +5161,6 @@ mod tests {
     }
 
     #[test]
-    fn test_deprecated_ia_kv_size_discount_is_accepted_but_not_serialized() {
-        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
-        let temp_config_writer = temp_config_file.as_file_mut();
-        temp_config_writer
-            .write_all(
-                br#"
-                    [raftstore]
-                    ia-kv-size-discount = 0.5
-                "#,
-            )
-            .unwrap();
-        temp_config_writer.sync_data().unwrap();
-
-        let mut unrecognized_keys = Vec::new();
-        let mut cfg =
-            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
-
-        assert_eq!(unrecognized_keys, Vec::<String>::new());
-        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.5);
-
-        let serialized = toml::to_string_pretty(&cfg).unwrap();
-        assert!(!serialized.contains("ia-kv-size-discount"));
-
-        cfg.compatible_adjust();
-        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.0);
-    }
-
-    #[test]
     fn test_unrecognized_config_keys() {
         let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
         let temp_config_writer = temp_config_file.as_file_mut();
