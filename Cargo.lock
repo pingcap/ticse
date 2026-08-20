@@ -5217,7 +5217,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=b41e86365ce0e0fba482005c0dfa5e2ca967d74c#b41e86365ce0e0fba482005c0dfa5e2ca967d74c"
+source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10857,7 +10857,6 @@ dependencies = [
  "tokio",
  "txn_types",
  "workspace-hack",
- "yatp",
 ]
 
 [[package]]
@@ -10905,6 +10904,7 @@ version = "8.5.4"
 dependencies = [
  "anyhow",
  "api_version",
+ "async-channel",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
@@ -12814,9 +12814,11 @@ dependencies = [
 [[package]]
 name = "yatp"
 version = "0.0.1"
-source = "git+https://github.com/tikv/yatp.git?branch=master#39cb495953d40a7e846363c06090755c2eac65fa"
+source = "git+https://github.com/tikv/yatp.git?branch=master#64ccad68f86f06c2cbb5a95fb3258c2c092ecea0"
 dependencies = [
  "crossbeam-deque",
+ "crossbeam-skiplist",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "dashmap 5.5.3",
  "fail 0.5.0",
  "lazy_static",
@@ -12824,6 +12826,27 @@ dependencies = [
  "parking_lot_core 0.9.12",
  "prometheus",
  "rand 0.8.5",
+]
+
+[[package]]
+name = "yatp-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap 3.2.22",
+ "cpu-time",
+ "kvproto",
+ "libc 0.2.174",
+ "prometheus",
+ "rand 0.8.5",
+ "resource_control",
+ "serde",
+ "serde_json",
+ "tikv",
+ "tikv_util",
+ "toml",
+ "workspace-hack",
+ "yatp",
 ]
 
 [[package]]

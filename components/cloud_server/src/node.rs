@@ -56,11 +56,11 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     flow_controller: Arc<FlowController>,
     reporter: R,
     resource_tag_factory: ResourceTagFactory,
-    quota_limiter: Arc<QuotaLimiter>,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
     feature_gate: FeatureGate,
     region_info_accessor: Option<RegionInfoAccessor>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
-    let store = Storage::from_engine(
+    let store = Storage::from_engine_with_quota(
         engine,
         config,
         read_pool,
