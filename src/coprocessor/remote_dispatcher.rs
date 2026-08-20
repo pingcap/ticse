@@ -46,9 +46,9 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     coprocessor::{
         Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
-        metrics::*,
+        decode_query_digest, metrics::*,
     },
-    storage::txn::check_locks,
+    storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
@@ -624,6 +624,7 @@ pub(crate) fn try_remote_dag_handler(
         blocks_size,
         configured_min_blocks_size,
     );
+    let topn_max_pushdown_rows = kv_cfg.remote_coprocessor_topn_max_pushdown_rows;
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
     if blocks_size_value < min_blocks_size {
@@ -634,14 +635,20 @@ pub(crate) fn try_remote_dag_handler(
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
         candidate.lazy_remote_pattern,
         blocks_size_value,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
-    let cop_req = build_remote_dag_request(dag, req_ctx);
+    let cop_req = build_remote_dag_request(dag, req_ctx, topn_max_pushdown_rows);
+    if cop_req.get_paging_size() != u32::MAX as u64 {
+        COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL.inc();
+    }
     Some(
         RemoteDagDispatcher::new(
             cop_req,
@@ -700,11 +707,14 @@ pub(crate) fn try_remote_db9_handler(
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} send remote db9 coprocessor blocks_size:{} ranges:{}",
         tag,
         blocks_size_value,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
     let cop_req = build_remote_db9_request(db9, req_ctx);
     Some(
@@ -748,6 +758,7 @@ pub(crate) fn unsupported_remote_db9_request_reason(db9: &Db9DagRequest) -> Opti
 fn build_remote_dag_request(
     dag: &DagRequest,
     req_ctx: &ReqContext,
+    topn_max_pushdown_rows: u64,
 ) -> kvproto::coprocessor::Request {
     // Preserve the existing remote DAG paging behavior after removing the
     // shared request builder helper.
@@ -757,8 +768,31 @@ fn build_remote_dag_request(
     cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
     cop_req.data = dag.write_to_bytes().unwrap();
     cop_req.ranges = req_ctx.ranges.clone().into();
-    cop_req.paging_size = u32::MAX as u64;
+    cop_req.paging_size =
+        large_topn_paging_size(dag, topn_max_pushdown_rows).unwrap_or(u32::MAX as u64);
+    // Preserve only cache admission for the remote execution. The local
+    // endpoint has already handled cache-hit validation, so forwarding the
+    // client's if-match version would let the worker return an empty response.
+    cop_req.is_cache_enabled = req_ctx.cache_match_version.is_some();
     cop_req
+}
+
+/// Returns the paging size that bypasses every non-partition TopN above the
+/// configured pushdown limit. Zero disables the policy. Limits already above
+/// the remote `u32::MAX` paging sentinel need no rewrite.
+pub fn large_topn_paging_size(dag: &DagRequest, max_pushdown_rows: u64) -> Option<u64> {
+    if max_pushdown_rows == 0 {
+        return None;
+    }
+    dag.get_executors()
+        .iter()
+        .filter(|executor| executor.get_tp() == ExecType::TypeTopN)
+        .map(|executor| executor.get_top_n())
+        .filter(|topn| topn.get_partition_by().is_empty())
+        .map(|topn| topn.get_limit())
+        .filter(|limit| *limit > max_pushdown_rows && *limit <= u32::MAX as u64)
+        .map(|limit| limit - 1)
+        .min()
 }
 
 fn build_remote_db9_request(
@@ -979,6 +1013,7 @@ impl RemoteThenLocalFallbackDagHandler {
         );
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
             local.handle_request(),
+            None,
             runtime_check_handle,
             cpu_metrics_ctx.resource_debug,
             cpu_metrics_ctx.keyspace_id,
@@ -1077,6 +1112,20 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
+fn set_remote_cache_metadata(
+    resp: &mut Response,
+    is_cache_enabled: bool,
+    snapshot_write_sequence: u64,
+    origin_met_uncacheable_data: bool,
+) {
+    if is_cache_enabled {
+        if origin_met_uncacheable_data {
+            resp.set_can_be_cached(false);
+        }
+        resp.set_cache_last_version(snapshot_write_sequence);
+    }
+}
+
 pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
@@ -1113,9 +1162,14 @@ impl RemoteDagDispatcher {
         }
     }
 
-    fn check_locks(&self) -> Result<()> {
+    fn check_locks(&self) -> Result<bool> {
         let mut stats = Statistics::default();
         let mut lock_iter = self.snap.new_iterator(LOCK_CF, false, false, None, true);
+        let mut met_uncacheable_lock = if self.req.get_is_cache_enabled() {
+            NewerTsCheckState::NotMetYet
+        } else {
+            NewerTsCheckState::Unknown
+        };
         for (start, end) in &self.ranges {
             lock_iter.set_range(start.clone(), end.clone());
             check_locks(
@@ -1123,14 +1177,15 @@ impl RemoteDagDispatcher {
                 &self.bypass_locks,
                 self.req.start_ts,
                 &mut stats,
+                &mut met_uncacheable_lock,
             )?;
         }
-        Ok(())
+        Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<Vec<u8>> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body) = encode_remote_request_body(
+        let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
             &self.ranges,
             self.req.start_ts,
@@ -1159,7 +1214,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok(data),
+                Ok(data) => return Ok((data, met_newer_ts)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1172,7 +1227,7 @@ impl RemoteDagDispatcher {
                         retry_state.retryable_errors,
                         retry_state.consecutive_remote_network_errors,
                         COP_WORKER_FAILSAFE_MAX_ATTEMPTS,
-                        dur_left,
+                        dur_left
                     );
                     if retry_state.should_fallback_to_local() {
                         return Err(err);
@@ -1202,13 +1257,24 @@ impl RemoteDagDispatcher {
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
-        self.check_locks()?;
+        let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok(data) => {
+            Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
+                // The worker snapshot message does not carry the origin
+                // shard's write sequence. Veto worker-side cache admission if
+                // the origin observed newer data omitted from the serialized
+                // request, then stamp the cache token from the exact snapshot
+                // used to build this request.
+                set_remote_cache_metadata(
+                    &mut resp,
+                    self.req.get_is_cache_enabled(),
+                    self.snap.get_write_sequence(),
+                    met_uncacheable_lock || met_newer_ts,
+                );
                 let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
@@ -1430,11 +1496,11 @@ pub fn encode_remote_request_body(
     start_ts: u64,
     snap: &SnapAccess,
     cache_key: bool,
-) -> (String, Vec<u8>) {
-    let mem_data = snap.build_mem_data(ranges, start_ts);
+) -> (String, Vec<u8>, bool) {
+    let (mem_data, met_newer_ts) = snap.build_mem_data(ranges, start_ts);
     let (key, snap_data) = snap.marshal(ranges, true, cache_key);
     let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
-    (key, req_body)
+    (key, req_body, met_newer_ts)
 }
 
 pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
@@ -1508,7 +1574,7 @@ mod tests {
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tidb_query_executors::interface::CoprRuntimeBudget;
     use tikv_util::config::ReadableDuration;
-    use tipb::{Expr, ScalarFuncSig};
+    use tipb::{Expr, ResourceGroupTag, ScalarFuncSig};
 
     use super::*;
 
@@ -1877,6 +1943,19 @@ mod tests {
         assert_eq!(cop_req, "cop_req".as_bytes());
         assert_eq!(mem_data, "".as_bytes());
         assert_eq!(snap_data, "snap_data".as_bytes());
+    }
+
+    #[test]
+    fn test_decode_query_digest() {
+        let mut resource_group_tag = ResourceGroupTag::new();
+        resource_group_tag.set_sql_digest(vec![0x12, 0xab, 0x00]);
+
+        assert_eq!(
+            decode_query_digest(&resource_group_tag.write_to_bytes().unwrap()),
+            "12ab00"
+        );
+        assert_eq!(decode_query_digest(&[]), "");
+        assert_eq!(decode_query_digest(&[0x0a, 0x02, 0x01]), "");
     }
 
     #[test]
@@ -2456,17 +2535,99 @@ mod tests {
         );
     }
 
+    fn topn_dag(limit: u64, partitioned: bool) -> DagRequest {
+        let mut topn = tipb::TopN::default();
+        topn.set_limit(limit);
+        if partitioned {
+            topn.mut_partition_by().push(Default::default());
+        }
+        let mut executor = Executor::default();
+        executor.set_tp(ExecType::TypeTopN);
+        executor.set_top_n(topn);
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(executor);
+        dag
+    }
+
     #[test]
-    fn test_build_remote_dag_request_preserves_paging_contract() {
+    fn test_build_remote_dag_request_keeps_sentinel_without_large_topn() {
         let req_ctx = ReqContext::default_for_test();
         let dag = DagRequest::default();
-        let req = build_remote_dag_request(&dag, &req_ctx);
+        let req = build_remote_dag_request(&dag, &req_ctx, 50_000);
 
         assert_eq!(req.get_tp(), REQ_TYPE_DAG);
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
         assert_eq!(req.get_paging_size_bytes(), 0);
+    }
+
+    #[test]
+    fn test_build_remote_dag_request_preserves_cache_enablement() {
+        let req_ctx = ReqContext::new(
+            Default::default(),
+            Vec::new(),
+            Duration::from_secs(100),
+            None,
+            None,
+            TimeStamp::max(),
+            Some(42),
+            None,
+        );
+        let dag = DagRequest::default();
+        let req = build_remote_dag_request(&dag, &req_ctx, 50_000);
+
+        assert!(req.get_is_cache_enabled());
+        assert_eq!(req.get_cache_if_match_version(), 0);
+    }
+
+    #[test]
+    fn test_set_remote_cache_metadata_uses_origin_evidence() {
+        let mut resp = Response::default();
+        resp.set_can_be_cached(true);
+        resp.set_cache_last_version(7);
+
+        set_remote_cache_metadata(&mut resp, true, 89, false);
+        assert!(resp.get_can_be_cached());
+        assert_eq!(resp.get_cache_last_version(), 89);
+
+        set_remote_cache_metadata(&mut resp, true, 144, true);
+        assert!(!resp.get_can_be_cached());
+        assert_eq!(resp.get_cache_last_version(), 144);
+
+        set_remote_cache_metadata(&mut resp, false, 233, false);
+        assert_eq!(resp.get_cache_last_version(), 144);
+    }
+
+    #[test]
+    fn test_build_remote_dag_request_bypasses_large_topn() {
+        let req_ctx = ReqContext::default_for_test();
+        let dag = topn_dag(50_001, false);
+        let req = build_remote_dag_request(&dag, &req_ctx, 50_000);
+
+        assert_eq!(req.get_paging_size(), 50_000);
+        assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
+    }
+
+    #[test]
+    fn test_large_topn_paging_size_boundaries() {
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(50_001, false), 50_000),
+            Some(50_000)
+        );
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(50_000, false), 50_000),
+            None
+        );
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(50_001, true), 50_000),
+            None
+        );
+        assert_eq!(large_topn_paging_size(&topn_dag(50_001, false), 0), None);
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(u32::MAX as u64 + 1, false), 50_000),
+            None
+        );
     }
 
     #[test]

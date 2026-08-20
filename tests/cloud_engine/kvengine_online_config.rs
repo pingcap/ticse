@@ -99,6 +99,11 @@ fn test_kvengine_online_config_via_http() {
     );
     update_config(
         status_addr.clone(),
+        "kvengine.remote-coprocessor-topn-max-pushdown-rows",
+        "12345",
+    );
+    update_config(
+        status_addr.clone(),
         "kvengine.compaction-old-data-ratio",
         "0.5",
     );
@@ -114,6 +119,10 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(
         cfg["kvengine"]["remote-coprocessor-min-process-duration"],
         "500ms"
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-topn-max-pushdown-rows"],
+        12345
     );
     assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.5);
     assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "128MiB");

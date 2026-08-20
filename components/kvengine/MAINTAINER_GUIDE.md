@@ -11,6 +11,11 @@ It intentionally:
 Status: describes current behavior as implemented in `components/kvengine`.
 If you change a design invariant, update this doc in the same patch.
 
+Terminology note: CSE is maintained as a separate project from TiKV. New
+CSE-owned code, comments, and documentation should refer to the product as CSE.
+Keep `TiKV` only when naming inherited upstream APIs, crates or binaries,
+compatibility behavior, historical sources, or external TiKV-specific concepts.
+
 ## Contents
 
 1. Scope And Reading Strategy
@@ -348,6 +353,41 @@ Invariant:
 
 - Last (oldest) memtable SnapVersion must match the L0 SnapVersion flushed from it.
 
+Memtable storage invariants:
+
+- `kvengine.enable-crossbeam-memtable` selects the production shard backend at
+  startup. Crossbeam is the default; set the option to false to use the
+  original Arena skiplist. Every new, split, or switched memtable inherits the
+  selected backend. Code paths without a production shard configuration,
+  including remote memtable reconstruction, also default to Crossbeam.
+- Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
+  above 16 MiB are accepted only when the Crossbeam backend is enabled.
+- In the Crossbeam backend, versions for one key form an immutable newest-first
+  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
+  allocations stay stable.
+- Crossbeam writes to one skiplist are serialized; reads and iterators remain
+  concurrent. Point reads and iterators own the value nodes backing their raw
+  `Value` views, so a removed chain can be reclaimed after its active readers
+  release it. Uniquely owned version tails are detached iteratively during
+  destruction to avoid recursive drops for hot keys with deep version chains.
+- The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
+  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
+  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
+  node reference, while navigation and release pin the calling thread. Any
+  Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
+  release, and drop order, then rerun the forward/reverse deletion and
+  cross-thread iterator tests.
+- Write batches keep legal Arena-sized values in the reusable packed buffer.
+  Values whose encoded size exceeds the Arena limit use one dedicated `Bytes`
+  allocation; Crossbeam value nodes clone that backing without copying the
+  payload, and batch reset releases its reference. Dedicated backing is per
+  value so one surviving entry cannot retain unrelated deleted values.
+- `MemTable::size()` remains cumulative submitted bytes and controls switching
+  and flush scheduling. Memory limiters use the separate `memory_usage()` value:
+  Arena preserves its existing accounting, while Crossbeam tracks keys, values,
+  and stable node overhead until active readers and epoch reclamation release
+  them, so deleted churn does not remain charged until the whole memtable drops.
+
 ### 7.2 Forced Switch And Initial Flush
 
 - Split and merge require a forced memtable switch, even if empty.
@@ -430,6 +470,10 @@ Why:
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
 - Reads may prefetch blob data to reduce tail latency.
+- Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
+  payloads. Coprocessor cache admission only needs to know whether a newer
+  version exists and must not add object-store IO or failures for an invisible
+  value.
 
 Why:
 
@@ -452,14 +496,55 @@ Why:
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
 - Remote ChangeSet snapshots carry storage-class properties so worker-side
   preparation preserves IA/Auto-IA read and throttling policy.
-- Memtable data supports multiple formats (V1/V2) for compatibility.
+- Memtable data supports multiple formats (V1/V2/V3) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
+- Skiplist serialization filters WRITE_CF versions newer than the request
+  timestamp. It also reports whether such a version was skipped so the origin
+  TiKV can veto remote coprocessor cache admission; the worker cannot recover
+  evidence that was omitted from its reconstructed snapshot.
+- Marshaled remote-read snapshots intentionally leave both
+  `Snapshot.base_version` and `Snapshot.data_sequence` unset. These fields
+  describe persisted shard snapshot metadata, while this ChangeSet contains a
+  range-selected read view and `SnapAccess` cannot report an accurate persisted
+  `data_sequence`. Do not encode the captured in-memory `write_sequence` into
+  either field. The origin TiKV retains `SnapAccess`, combines origin and
+  worker cache-admission evidence, and stamps remote coprocessor
+  `cache_last_version` after worker execution instead.
+- V3 is reserved for online snapshot branch capture. It serializes every CF,
+  every version visible at the captured apply boundary, raw value metadata,
+  and tombstones, then appends WRITE_CF txn file refs. Because `LOCK_CF` uses
+  physical `SnapVersion`s and the writable memtable remains shared, V3 filters
+  lock versions newer than the captured `base_version + write_sequence` while
+  retaining older versions of the same key. Unresolved txn-file locks remain
+  separate from memtables, so online snapshot metadata derives `TXN_FILE_REF`
+  from the same captured `ShardData` and recovery reloads those lock files
+  before lock resolution.
+  Restore insertion must preserve tombstones so an old immutable value cannot
+  reappear. Reconstruction uses the default Crossbeam backend for every CF, so
+  large captured values remain supported and all CFs retain one backend.
+- Online metadata uses a dedicated marshal path that records the captured
+  `base_version`, the same `write_sequence` in `Snapshot.data_sequence`, and
+  range-filtered pending delete prefixes. Legacy marshal intentionally leaves
+  the data sequence unset.
+- Full-CF capture exposes the cumulative memtable skiplist KV bytes as a cheap,
+  conservative input to Store-side memory admission. It excludes txn-file
+  contents because the payload carries only their references.
+- `SnapAccess::get_all_files_with_type` is the authoritative shard-level
+  referenced-file enumeration used by metadata-only online dumps. Txn chunks
+  are enumerated directly from the captured `ShardData`: unresolved lock txn
+  files and WRITE_CF memtable txn files. Neither snapshot construction nor file
+  enumeration reparses the `TXN_FILE_REF` property. New immutable file types
+  must be added there and to DFS GC together.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
 - With IA enabled, relax table size estimation to avoid double-counting.
 
 Why:
 
 - Remote coprocessor requests must be self-contained;
+- Worker reconstruction must not depend on the omitted persisted-version
+  fields for remote-read correctness;
+- Coprocessor cache validation tokens must come from the origin snapshot, not
+  the worker reconstruction;
 - Memory limits prevent a single remote read from exhausting the process.
 
 ## 9. Iterators And Multi-Source Merging
@@ -620,6 +705,19 @@ Why:
 
 - IngestFiles introduces externally built tables (bulk import).
 - An ingest id property deduplicates repeated ingestion.
+- Legacy BR conversion sets the ingest id property and does not run the
+  load-data apply-time overlap check. Level selection uses one applied
+  `ShardData` snapshot for both WRITE_CF L0 and L1+ ranges; without an L0
+  overlap, ingest stays at the topmost WRITE_CF L1+ level to avoid racing with
+  compaction. Raft preprocess can expose an L0 before async apply installs it
+  in `ShardData`, so conversion waits for that boundary. On timeout, it falls
+  back to one `ShardMeta` snapshot and conservatively uses all-CF physical L0
+  ranges because L0 metadata does not retain CF ranges. Before apply,
+  rfstore revalidates same-level WRITE_CF overlap so a compaction that raced
+  with conversion cannot violate L1+ ordering.
+- Load-data omits the ingest id property. Its WRITE_CF level selector ignores
+  L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
+  when the committed ChangeSet is preprocessed.
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
@@ -1182,8 +1280,27 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Remote-read memory admission uses the configured small queue cap, plus a
-  fixed concurrent-read buffer with a small segment-size multiplier.
+- IA cache cap updates refresh the small/main queue max caps. Static live caps
+  change immediately. Dynamic cap reductions immediately clamp the current
+  live caps and schedule a queue trim; increases take effect on the next
+  total-data-size notification.
+- Online memory-cap updates must be at least `64 * segment-size`, matching the
+  dynamic small-queue floor. Startup keeps the existing behavior, and a
+  disk-only update does not revalidate an unchanged memory cap.
+- Online cap updates require IA to be enabled at startup; they cannot enable a
+  disabled IA manager.
+- A new remote segment larger than the live small queue is rejected before
+  its remote read starts. A read that already passed this check is allowed to
+  finish across an online shrink; S3-FIFO then trims it against the new live
+  cap. Existing and restart-restored main-store segments remain readable and
+  are governed by normal main-queue trimming.
+- Remote-read memory admission starts at the configured small queue cap plus
+  the larger of one full small queue or the fixed concurrent-read buffer. The
+  extra queue-sized headroom guarantees that one largest legal item can finish
+  loading and trigger eviction even when the small queue is full. Admission
+  grows with online memory-cap increases but remains at its high-water mark
+  after decreases; active S3-FIFO trimming enforces the lower live cache cap
+  without revoking in-use permits.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1279,6 +1396,8 @@ Why:
 
 - Store limiter throttles write throughput based on memtable usage.
 - Region limiter controls per-shard memtable and L0 growth.
+- Submitted memtable size and estimated live memory usage are separate stats;
+  store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
 
 Why:

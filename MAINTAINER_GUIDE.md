@@ -452,13 +452,16 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
-Transactional point gets normally execute synchronous value reads on the
-request executor after snapshot acquisition. Operators whose point gets can
-block on disk or object-store IO can set `storage.enable-get-in-read-pool` to
-route that value-read stage through the storage read pool, matching the
-isolation used by batched gets. Snapshot acquisition remains on the request
-executor, and asynchronous snapshots continue to use the read pool regardless
-of this option.
+Transactional point gets normally execute API checks, snapshot acquisition, and
+synchronous value reads in the gRPC request future. Setting
+`storage.enable-get-in-read-pool` to true online moves the entire storage-side
+task to the unified read pool. Each request loads the setting once before
+choosing its executor. Keyspace fairness takes precedence: when the keyspace
+fair queue is enabled, point gets always use that queue regardless of this
+setting. Once submitted, one read-pool task and its admission state span
+snapshot acquisition and value reading until the future completes, including
+asynchronous waits. The gRPC service still decodes requests and encodes
+responses.
 
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
@@ -485,8 +488,10 @@ Keyspace fairness and admission:
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace
-  queue length observed when tasks enter the queue, plus a periodically
-  refreshed gauge for the current number of keyspace groups.
+  queue length observed when tasks enter the queue, the task-slice scheduling
+  interval since the later of the previous pop and current enqueue, task-slice
+  CPU duration after every poll, plus a periodically refreshed gauge for the
+  current number of keyspace groups.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
@@ -505,11 +510,17 @@ Keyspace fairness and admission:
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
   without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
   and standalone remote-coprocessor execution do not.
-- `tikv_util::task_reschedule` owns only the poll's fixed three-millisecond
-  wall-time slice. Its context contains only `poll_started_at`, and its helper
-  performs a work-conserving Yatp reschedule when that slice expires. It does
-  not own a shared work counter or a forced-check/reset policy; each loop owns
-  the cadence at which it calls the helper.
+- `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
+  contains `poll_started_at` and the slice snapshotted when the context was
+  installed, and its helper performs a work-conserving Yatp reschedule when that
+  slice expires. It does not own a shared work counter or a forced-check/reset
+  policy; each loop owns the cadence at which it calls the helper. The slice
+  comes from `readpool.unified.keyspace-fairness.max-time-slice-us` and travels
+  with the task: the read-pool handle owns the current value, each task
+  snapshots it when it is spawned, and each poll installs that snapshot in its
+  context. An online change therefore applies to later tasks, matching the
+  other keyspace-fairness knobs, and never moves a slice that is already being
+  measured.
 - Fair-CPU accounting is independent of wall-time rescheduling.
   `tikv_util::yatp_pool::yield_if_fair_cpu_exhausted` consumes actual thread CPU
   from the active permit and returns a task with exhausted tokens to the fair
@@ -523,10 +534,17 @@ Keyspace fairness and admission:
   the last completed checkpoint when a dispatch ends, including when wall-time
   rescheduling makes the current poll return `Pending`.
 - The wall-time and fair-CPU helpers are independently inert when their own
-  contexts are absent. `RangesScanner` explicitly falls back to its original
-  three-millisecond / 32-key checker when neither new context is active,
-  preserving Tokio, remote-coprocessor, Analyze/Checksum, and other legacy
-  coprocessor behavior.
+  contexts are absent. `RangesScanner` explicitly falls back to its own
+  wall-time / 32-key checker when neither new context is active, preserving
+  Tokio, remote-coprocessor, Analyze/Checksum, and other legacy coprocessor
+  behavior. That fallback slice is a separate mechanism from the read pool's:
+  it restarts after each yield and covers only the scanner loop, whereas the
+  poll slice starts at the poll and covers all work in that poll. The two are
+  therefore configured separately, by `storage.range-scan-max-time-slice-us`
+  and `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of
+  them is ever active for a given scan. `ScanRescheduleOptions` carries both
+  the key cadence and the fallback slice, so a request snapshots one policy
+  instead of threading independent scalars.
 - Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
   not fold scheduling policy into that capability. Point reads and scanner
   construction use async implementations only for non-local snapshots.
@@ -553,6 +571,14 @@ Keyspace fairness and admission:
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
+
+For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
+while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
+serialization observed data absent from that snapshot. The origin
+`RemoteDagDispatcher` also sets `cache_last_version` from the captured
+`SnapAccess.write_sequence`. Remote-read ChangeSets intentionally omit both
+`Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
+sequence by overloading either persisted snapshot metadata field.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
@@ -812,7 +838,9 @@ High-level sequence:
 Why it is designed this way:
 - Using PD TSO ensures a cluster-wide consistent time boundary.
 - Safe point update after success avoids blocking GC on failed backups.
-- Raw KV backup avoids tight coupling to PD metadata formats.
+- Persisting keyspace metadata as raw KV preserves source fidelity across PD
+  versions. Consumers may parse known records for policy decisions, but the
+  retained bytes remain the source of truth.
 
 ### 13.2 WAL and snapshot artifacts
 
@@ -834,7 +862,26 @@ Why this matters:
 - Backup time windows are tight and WAL upload can lag.
 - Online chunk fetch prevents a restore gap at the newest epoch.
 
-### 13.4 Keyspace restore
+### 13.4 Offline packed-backup invariants
+
+Packed backup is an offline derivation of an existing backup. Eligibility must
+therefore be decided from the control-plane snapshot captured at the same backup
+boundary. Consulting live PD would mix states from different times. Pack
+eligibility and backup-detail visibility share the same rule: only keyspaces
+that were enabled at that boundary are included.
+
+The transformation follows a publish-after-complete model. Source backup
+objects remain immutable, derived engine files are materialized separately, and
+the manifest is published only after durable DFS history or the archive index
+fully covers the backup boundary. Online tail-WAL fallback is intentionally
+outside this path because it would restore a live-cluster dependency.
+
+Raw keyspace metadata retained in a packed manifest is immutable source
+provenance. It remains source-owned through copy and unpack, and must never be
+interpreted or written as destination PD state. Compatibility identity fields
+are views of the same source identity and must remain consistent with it.
+
+### 13.5 Keyspace restore
 
 Keyspace restore is the most complex flow.
 It aligns backup shards to live region ranges and applies snapshots safely.
@@ -850,8 +897,14 @@ Key reasons for the design:
 - If such an entry appears in the preprocessing range, restore fails fast and
   the caller must retry with another backup rather than risking empty restore
   snapshots.
+- Archive candidate selection handles this typed rejection separately: it
+  keeps the previous usable backup borrowed in state, skips the rejected
+  candidate's calendar date, and evaluates the next real daily backup. The
+  rejected candidate cannot become an archive comparison base, and no archive
+  package or index is published for it. Other archive candidate errors remain
+  fatal.
 
-### 13.5 Error tolerance and missing stores
+### 13.6 Error tolerance and missing stores
 
 native_br allows a limited number of missing stores.
 The backup metadata records tolerated missing stores explicitly.

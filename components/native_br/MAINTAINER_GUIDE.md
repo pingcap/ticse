@@ -256,6 +256,23 @@ In the worker:
 - Errors are returned to all batched requests.
 - The worker itself keeps running; it is meant to be long-lived.
 
+## Offline packed backup
+
+`PackContext::create_from_config`, used by the CLI and worker, resolves the
+requested keyspace from `ClusterBackupMeta` without contacting live PD and
+accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
+`create_from_env` constructor relies on its caller to provide an offline client
+and a validated keyspace. New manifests retain the raw backed-up PD keyspace
+metadata while continuing to populate the legacy ID and name fields.
+Bulk metadata lookup for descriptive listing skips records that cannot be
+parsed and returns their count; exact-target lookup remains fail-closed.
+
+Offline file IDs come from a local TSO. New KVEngine files are written to the
+`new_tables` overlay, leaving source backup objects unchanged. For normal
+backups, packing disables online WAL fallback and aborts before publishing the
+manifest when DFS does not cover the backup offset. Archive-backed packing
+relies on the archive index's completeness invariant.
+
 ## Full restore: store and PD recovery
 
 Full restore is less frequent but has strict correctness requirements.
@@ -678,6 +695,11 @@ Empty archive input is a no-op, not an archive failure:
 - An archive candidate is considered to have cluster data only when its
   collected file map is non-empty. Empty candidates are kept as scan state
   but never write archive packages or indexes.
+- A full-range candidate that returns `RejectReplayRestore` is skipped at the
+  calendar-date level. The last usable backup remains the comparison base, no
+  archive package or index is written for the rejected candidate, and the
+  existing next-backup lookup selects a later date. All other candidate errors
+  remain fatal.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.

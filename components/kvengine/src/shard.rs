@@ -32,6 +32,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    dfs::FileType,
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
@@ -45,7 +46,7 @@ use crate::{
         file::InMemFile,
         fts::FtsLevels,
         get_local_dir,
-        memtable::{self, CfTable},
+        memtable::{self, CfTable, MemTableImplementation},
         schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
@@ -130,9 +131,12 @@ pub struct Shard {
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
+    // Logical KV payload size of all row-format SSTables (L0 + CF levels).
     pub(crate) estimated_kv_size: AtomicU64,
     pub(crate) estimated_ia_kv_size: AtomicU64,
+    // Physical file size of all columnar files (L0/L1/L2).
     pub(crate) estimated_columnar_size: AtomicU64,
+    // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
@@ -328,6 +332,8 @@ impl Shard {
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
         );
+        let memtable_implementation =
+            MemTableImplementation::from_crossbeam_enabled(opt.enable_crossbeam_memtable);
         let now = Instant::now_coarse();
         let shard = Self {
             engine_id,
@@ -336,7 +342,12 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
-            data: RwLock::new(ShardData::new_empty(range, inner_key_off, limiter)),
+            data: RwLock::new(ShardData::new_empty(
+                range,
+                inner_key_off,
+                limiter,
+                memtable_implementation,
+            )),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
@@ -933,13 +944,17 @@ impl Shard {
         );
         store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
-        store_usage_stats.total_data_size = l0_stats.data_size + lv_stats.columnar_size;
+        // Row-format catalog only (L0 + CF SST). Columnar / FTS / vector are
+        // excluded from store used_size and tracked in separate fields.
+        store_usage_stats.row_size = l0_stats.data_size;
         for cf in 0..NUM_CFS {
             for level in 0..CF_LEVELS[cf] {
-                store_usage_stats.total_data_size += store_usage_stats.cf_level_sizes[cf][level];
+                store_usage_stats.row_size += store_usage_stats.cf_level_sizes[cf][level];
             }
         }
-        store_usage_stats.total_data_size += vector_index_size + fts_size;
+        store_usage_stats.columnar_size = lv_stats.columnar_size;
+        store_usage_stats.fts_size = fts_size;
+        store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
@@ -1131,14 +1146,10 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut files = data.get_all_sst_files();
-        files.extend(data.get_all_blob_files());
-        files.extend(data.get_txn_chunks());
-        files.extend(data.get_all_col_files());
-        files.extend(data.get_all_vec_idx_files());
-        files.extend(data.get_all_fts_files());
-        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
-        files
+        data.get_all_files_with_type()
+            .into_iter()
+            .map(|(_, file_id)| file_id)
+            .collect()
     }
 
     pub fn get_all_sst_files(&self) -> Vec<u64> {
@@ -1220,7 +1231,7 @@ impl Shard {
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
-        let mut new_mem_tbls = vec![CfTable::new()];
+        let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
             if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
                 new_mem_tbls.push(old_mem_tbl.new_split());
@@ -2751,6 +2762,30 @@ impl Shard {
         guard.get_writable_mem_table().clone()
     }
 
+    /// Replaces memtables while constructing a restore-only engine from a
+    /// coherent remote snapshot.
+    ///
+    /// Callers must install memtables captured from the same `SnapAccess` as
+    /// this shard's snapshot metadata before making the engine observable.
+    pub fn install_memtables_for_restore(&self, mem_tbls: Vec<CfTable>) -> Result<()> {
+        if mem_tbls.is_empty() {
+            return Err(Error::Other(box_err!(
+                "{} cannot install an empty memtable list for restore",
+                self.tag()
+            )));
+        }
+        if !self.opt.for_restore {
+            return Err(Error::Other(box_err!(
+                "{} can install remote memtables only in a restore engine",
+                self.tag()
+            )));
+        }
+        let mut builder = ShardDataBuilder::new(self.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        self.set_data(builder.build());
+        Ok(())
+    }
+
     pub fn get_mem_table_max_version(&self) -> SnapVersion {
         let guard = self.data.read().unwrap();
         guard
@@ -3370,11 +3405,12 @@ impl ShardData {
         shard_range: ShardRange,
         inner_key_offset: usize,
         limiter: RegionLimiter,
+        memtable_implementation: MemTableImplementation,
     ) -> Self {
         Self::new(
             shard_range,
             inner_key_offset,
-            vec![CfTable::new()],
+            vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
@@ -3493,6 +3529,63 @@ impl ShardDataCore {
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let (files, ia_files) = self.get_local_sst_files(false);
         debug_assert!(ia_files.is_empty());
+        files
+    }
+
+    /// Returns the authoritative set of immutable DFS files referenced by this
+    /// coherent shard state.
+    ///
+    /// Keep GC reporting and metadata-only snapshot export on this single
+    /// enumeration path so a newly introduced file type cannot be protected by
+    /// one path but omitted by the other.
+    pub(crate) fn get_all_files_with_type(&self) -> Vec<(FileType, u64)> {
+        let mut files = Vec::new();
+        files.extend(
+            self.get_all_sst_files()
+                .into_iter()
+                .map(|id| (FileType::Sst, id)),
+        );
+        files.extend(
+            self.get_all_blob_files()
+                .into_iter()
+                .map(|id| (FileType::Blob, id)),
+        );
+        files.extend(
+            self.get_txn_chunks()
+                .into_iter()
+                .map(|id| (FileType::TxnChunk, id)),
+        );
+        files.extend(
+            self.get_all_col_files()
+                .into_iter()
+                .map(|id| (FileType::Columnar, id)),
+        );
+        files.extend(
+            self.get_all_vec_idx_files()
+                .into_iter()
+                .map(|id| (FileType::VectorIndex, id)),
+        );
+        files.extend(
+            self.fts_levels
+                .l0()
+                .iter()
+                .chain(self.fts_levels.l1())
+                .map(|file| (FileType::FtsPackedFile, file.id())),
+        );
+        files.extend(
+            self.fts_levels
+                .l2()
+                .values()
+                .flatten()
+                .map(|file| (FileType::FtsDedicatedFile, file.id())),
+        );
+        files.extend(
+            self.schema_file
+                .as_ref()
+                .map(|file| (FileType::Schema, file.get_file_id())),
+        );
+        files.sort_unstable();
+        files.dedup();
         files
     }
 
@@ -3699,6 +3792,10 @@ impl ShardDataCore {
         self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
+    fn get_mem_table_memory_usage(&self) -> u64 {
+        self.mem_tbls.iter().map(|t| t.memory_usage()).sum()
+    }
+
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
     }
@@ -3711,6 +3808,8 @@ impl ShardDataCore {
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
             } else {
+                // If the L0 table is not fully contained in the shard data bound, count half
+                // of its size, entries, and kv_size as a split-boundary estimate.
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
@@ -3902,11 +4001,11 @@ impl ShardDataCore {
     }
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
-        let mem_table_size = self.get_mem_table_size();
+        let mem_table_memory_usage = self.get_mem_table_memory_usage();
         let l0_table_size = self.get_l0_total_size();
         self.limiter.update_usage(
             tag,
-            mem_table_size,
+            mem_table_memory_usage,
             l0_table_size,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
@@ -4754,6 +4853,17 @@ impl ShardRange {
         }
     }
 
+    /// Returns the keyspace ID at the exclusive end, attributing an exact
+    /// non-zero keyspace boundary to the preceding keyspace.
+    pub fn get_end_keyspace_id(&self) -> u32 {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
+        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+            keyspace_id.saturating_sub(1)
+        } else {
+            keyspace_id
+        }
+    }
+
     pub(crate) fn from_snap(snap: &kvenginepb::Snapshot) -> Self {
         Self::new(snap.get_outer_start(), snap.get_outer_end())
     }
@@ -5119,8 +5229,12 @@ mod tests {
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
+        assert_eq!(range.get_end_keyspace_id(), 1);
+        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
+        assert_eq!(range.get_end_keyspace_id(), 2);
         range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.get_end_keyspace_id(), 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
     }

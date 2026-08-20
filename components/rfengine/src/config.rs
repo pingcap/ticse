@@ -14,6 +14,12 @@ use crate::{
     MIN_EPOCH_ROTATE_LEN,
 };
 
+/// Maximum uncompressed write batch accepted by the production WAL writer.
+///
+/// Tests can override the corresponding private config field with a smaller
+/// value.
+pub const WAL_BATCH_SIZE_LIMIT: ReadableSize = ReadableSize::mb(256);
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -59,7 +65,7 @@ pub struct Config {
     ///
     /// 0 disables multipart upload for snapshot rlog backups.
     ///
-    /// Default: "4GB"
+    /// Default: "128MB"
     pub snapshot_rlog_multipart_upload_threshold: ReadableSize,
 
     /// Part size for snapshot rlog multipart upload.
@@ -220,7 +226,7 @@ impl Default for Config {
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
             delay_compaction_epoches: 0,
             max_wal_chunk_gap_duration: None,
-            max_batch_size: ReadableSize::mb(256),
+            max_batch_size: WAL_BATCH_SIZE_LIMIT,
             rlog_soft_memory_limit: ReadableSize::gb(4),
             force_rotate_interval: None,
         }
@@ -349,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             cfg.snapshot_rlog_multipart_upload_threshold,
-            ReadableSize::gb(4)
+            ReadableSize::mb(128)
         );
         assert_eq!(
             cfg.snapshot_rlog_multipart_upload_part_size,
