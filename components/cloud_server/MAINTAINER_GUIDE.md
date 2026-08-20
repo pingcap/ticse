@@ -548,9 +548,15 @@ Where it matters.
   (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
   legacy request admission, and runtime token allocation retry at the exact
   absolute deadline of the bucket that blocked them.
-- `resource-control.max-read-cpu-ratio` remains online-adjustable for the
-  legacy read limiter while CPU throttle is disabled. With CPU throttle
-  enabled, it fixes the global token-bucket size and changes require restart.
+- With keyspace fairness disabled, `resource-control.max-read-cpu-ratio`
+  remains online-adjustable for the legacy read limiter, including the
+  historical CPU-throttle posture; it does not resize an existing global
+  token bucket. With fairness enabled, it is the startup bucket anchor and
+  changes require restart. Use the fairness-specific ratio for online fair-path
+  adjustment.
+- `resource-control.max-read-wait-time` preserves the historical `50ms`
+  startup limit. An online update changes the legacy scan limiter afterward;
+  the setting has no effect while keyspace fairness is enabled.
 - The `100ms` burst-window default preserves the effective bucket capacity from
   before this separation. Raising it to `300ms` or `500ms` would allow three or
   five times as many cached tokens and therefore requires explicit burst/cap

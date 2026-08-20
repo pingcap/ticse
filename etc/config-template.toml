@@ -1393,11 +1393,11 @@
 # read-enabled = false
 
 ## Maximum CPU ratio for read operations.
-## Hot update is supported while resource-control.cpu-throttle.enabled is false;
-## the legacy read limiter immediately uses the new ratio. With CPU throttle
-## enabled, this ratio sizes the global token bucket and changes require restart.
-## When keyspace fairness is enabled, its max-read-cpu-ratio setting can
-## override this ratio online for the fair read-pool path only.
+## With keyspace fairness disabled, the legacy read limiter immediately uses
+## online updates, matching the pre-fairness behavior; an existing global token
+## bucket is not resized. With keyspace fairness enabled, this ratio is a
+## startup bucket anchor and changes require restart. The fairness-specific
+## max-read-cpu-ratio setting can override it online for the fair path only.
 # max-read-cpu-ratio = 0.6
 
 ## Factor for maximum read bytes per core per second.
@@ -1406,7 +1406,8 @@
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
 
-## Maximum wait time for read limiter.
+## Maximum wait time for the legacy read limiter. Startup preserves the
+## historical 50ms limit; an online update applies a different configured value.
 # max-read-wait-time = "50ms"
 
 ## Enable adaptive QPS/bytes limit calculation for the legacy read limiter.
