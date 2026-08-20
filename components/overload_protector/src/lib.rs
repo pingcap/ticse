@@ -292,9 +292,32 @@ impl ConfigManager for OverloadConfigManager {
         let mut new_config = self.config.clone();
         new_config.update(change)?;
         new_config.validate()?;
-        self.protector.update_config(new_config);
+        self.protector.update_config(new_config.clone());
+        self.config = new_config;
         Ok(())
     }
+}
+
+#[test]
+fn test_overload_config_manager_merges_online_changes() {
+    let initial_config = OverloadConfig::default();
+    let worker = OverloadProtectorWorker::new(initial_config.clone());
+    let protector = worker.get_protector();
+    let mut manager = OverloadConfigManager::new(protector, initial_config.clone());
+
+    let mut enabled_config = initial_config.clone();
+    enabled_config.enable = true;
+    manager
+        .dispatch(initial_config.diff(&enabled_config))
+        .unwrap();
+
+    let mut updated_config = enabled_config.clone();
+    updated_config.max_keys /= 2;
+    manager
+        .dispatch(enabled_config.diff(&updated_config))
+        .unwrap();
+
+    assert_eq!(manager.config, updated_config);
 }
 
 #[test]
