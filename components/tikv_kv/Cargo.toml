@@ -60,4 +60,5 @@ txn_types = { workspace = true }
 
 [dev-dependencies]
 keys = { workspace = true }
+kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }

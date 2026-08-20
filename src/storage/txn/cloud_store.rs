@@ -26,6 +26,7 @@ pub struct CloudStore<S: Snapshot> {
     bypass_locks: TsSet,
     fill_cache: bool,
     stats: Statistics,
+    incremental_get_met_newer_ts_data: NewerTsCheckState,
 }
 
 const WRITE_CF: usize = 0;
@@ -46,12 +47,14 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "region_id" => self.snapshot.get_id()
         );
 
+        let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
         let item = Self::get_inner(
             user_key,
             &self.snapshot,
             self.start_ts,
             &self.bypass_locks,
             statistics,
+            &mut disable_newer_ts_check,
         )
         .await?;
 
@@ -92,6 +95,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             self.start_ts,
             &self.bypass_locks,
             stat,
+            &mut self.incremental_get_met_newer_ts_data,
         )
         .await?;
 
@@ -118,7 +122,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     }
 
     fn incremental_get_met_newer_ts_data(&self) -> NewerTsCheckState {
-        NewerTsCheckState::Unknown
+        self.incremental_get_met_newer_ts_data
     }
 
     #[maybe_async]
@@ -167,7 +171,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         &mut self,
         desc: bool,
         _key_only: bool,
-        _check_has_newer_ts_data: bool,
+        check_has_newer_ts_data: bool,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<Self::Scanner> {
@@ -181,8 +185,14 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "upper_bound" => ?upper_bound
         );
 
-        self.scanner_inner(desc, lower_bound, upper_bound, false)
-            .await
+        self.scanner_inner(
+            desc,
+            lower_bound,
+            upper_bound,
+            false,
+            check_has_newer_ts_data,
+        )
+        .await
     }
 
     fn get_kvengine_snap(&self) -> Option<kvengine::SnapAccess> {
@@ -200,12 +210,19 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
 impl<S: Snapshot> CloudStore<S> {
     #[inline]
-    pub fn new(snapshot: S, start_ts: u64, bypass_locks: TsSet, fill_cache: bool) -> Self {
+    pub fn new(
+        snapshot: S,
+        start_ts: u64,
+        bypass_locks: TsSet,
+        fill_cache: bool,
+        check_has_newer_ts_data: bool,
+    ) -> Self {
         Self::new_with_kvengine_snap(
             snapshot.get_kvengine_snap().unwrap().clone(),
             start_ts,
             bypass_locks,
             fill_cache,
+            check_has_newer_ts_data,
         )
     }
 
@@ -215,6 +232,7 @@ impl<S: Snapshot> CloudStore<S> {
         start_ts: u64,
         bypass_locks: TsSet,
         fill_cache: bool,
+        check_has_newer_ts_data: bool,
     ) -> Self {
         Self {
             marker: PhantomData,
@@ -223,6 +241,11 @@ impl<S: Snapshot> CloudStore<S> {
             bypass_locks,
             fill_cache,
             stats: Statistics::default(),
+            incremental_get_met_newer_ts_data: if check_has_newer_ts_data {
+                NewerTsCheckState::NotMetYet
+            } else {
+                NewerTsCheckState::Unknown
+            },
         }
     }
 
@@ -233,6 +256,7 @@ impl<S: Snapshot> CloudStore<S> {
         start_ts: u64,
         bypass_locks: &TsSet,
         statistics: &mut Statistics,
+        met_newer_ts_data: &mut NewerTsCheckState,
     ) -> mvcc::Result<Item<'a>> {
         tikv_util::set_current_region(snap.get_id());
 
@@ -243,6 +267,7 @@ impl<S: Snapshot> CloudStore<S> {
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
         statistics.lock.processed_keys += 1;
         if item.value_len() > 0 {
+            mark_met_newer_ts_data(met_newer_ts_data);
             let lock = Lock::parse(item.get_value()).unwrap();
             Lock::check_ts_conflict(
                 Cow::Borrowed(&lock),
@@ -263,6 +288,11 @@ impl<S: Snapshot> CloudStore<S> {
             );
             return Ok(Item::default());
         }
+        if *met_newer_ts_data == NewerTsCheckState::NotMetYet
+            && snap.has_newer(WRITE_CF, &raw_key, start_ts).await
+        {
+            mark_met_newer_ts_data(met_newer_ts_data);
+        }
         let item = snap.get(WRITE_CF, &raw_key, start_ts).await;
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
@@ -272,7 +302,12 @@ impl<S: Snapshot> CloudStore<S> {
         Ok(item)
     }
 
-    pub fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
+    pub fn check_locks_in_range(
+        &self,
+        lower_bound: &[u8],
+        upper_bound: &[u8],
+        check_new_ts: bool,
+    ) -> Result<()> {
         let lower_bound = Some(Key::from_raw(lower_bound));
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
@@ -283,7 +318,18 @@ impl<S: Snapshot> CloudStore<S> {
         if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
         }
-        check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats)?;
+        assert!(
+            !check_new_ts,
+            "check_locks_in_range should not check newer ts data"
+        );
+        let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
+        check_locks(
+            &mut iter,
+            &self.bypass_locks,
+            self.start_ts,
+            &mut stats,
+            &mut disable_newer_ts_check,
+        )?;
         Ok(())
     }
 
@@ -299,6 +345,7 @@ impl<S: Snapshot> CloudStore<S> {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
         output_delete: bool,
+        check_has_newer_ts_data: bool,
     ) -> Result<CloudStoreScanner> {
         tikv_util::set_current_region(self.snapshot.get_id());
         CloudStoreScanner::new(
@@ -310,6 +357,7 @@ impl<S: Snapshot> CloudStore<S> {
             lower_bound,
             upper_bound,
             output_delete,
+            check_has_newer_ts_data,
         )
         .await
     }
@@ -320,6 +368,7 @@ pub fn check_locks(
     bypass_locks: &TsSet,
     start_ts: u64,
     stats: &mut Statistics,
+    met_newer_ts_data: &mut NewerTsCheckState,
 ) -> mvcc::Result<()> {
     while lock_iter.valid() {
         let raw_key = lock_iter.key();
@@ -331,6 +380,7 @@ pub fn check_locks(
         stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
         stats.lock.processed_keys += 1;
         let lock = Lock::parse(val)?;
+        mark_met_newer_ts_data(met_newer_ts_data);
         Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
@@ -341,6 +391,12 @@ pub fn check_locks(
         lock_iter.next();
     }
     Ok(())
+}
+
+fn mark_met_newer_ts_data(met_newer_ts_data: &mut NewerTsCheckState) {
+    if *met_newer_ts_data == NewerTsCheckState::NotMetYet {
+        *met_newer_ts_data = NewerTsCheckState::Met;
+    }
 }
 
 fn verify_range(
@@ -712,6 +768,7 @@ pub struct CloudStoreScanner {
     lower_bound: Bytes,
     upper_bound: Bytes,
     output_delete: bool,
+    met_newer_ts_data: NewerTsCheckState,
 }
 
 impl CloudStoreScanner {
@@ -725,6 +782,7 @@ impl CloudStoreScanner {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
         output_delete: bool,
+        check_has_newer_ts_data: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
         let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
@@ -743,6 +801,11 @@ impl CloudStoreScanner {
             lower_bound,
             upper_bound,
             output_delete,
+            met_newer_ts_data: if check_has_newer_ts_data {
+                NewerTsCheckState::NotMetYet
+            } else {
+                NewerTsCheckState::Unknown
+            },
         })
     }
 
@@ -759,6 +822,7 @@ impl CloudStoreScanner {
             &self.bypass_locks,
             self.start_ts,
             &mut self.stats,
+            &mut self.met_newer_ts_data,
         )?;
         if self
             .iter
@@ -779,6 +843,9 @@ impl CloudStoreScanner {
             self.is_started = true;
         }
         loop {
+            if self.met_newer_ts_data == NewerTsCheckState::NotMetYet && self.iter.met_newer_ts() {
+                self.met_newer_ts_data = NewerTsCheckState::Met;
+            }
             if !self.iter.valid() {
                 return Ok(None);
             }
@@ -830,7 +897,7 @@ impl super::Scanner for CloudStoreScanner {
     }
 
     fn met_newer_ts_data(&self) -> NewerTsCheckState {
-        NewerTsCheckState::Unknown
+        self.met_newer_ts_data
     }
 
     fn take_statistics(&mut self) -> Statistics {
@@ -903,6 +970,6 @@ impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
         _after_ts: TimeStamp,
         output_delete: bool,
     ) -> Result<Self::Scanner> {
-        self.scanner_inner(false, lower_bound, upper_bound, output_delete)
+        self.scanner_inner(false, lower_bound, upper_bound, output_delete, false)
     }
 }
