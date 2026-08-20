@@ -3839,6 +3839,180 @@ def Scheduler() -> RowPanel:
     return layout.row_panel
 
 
+def WriteHardCapAdmission() -> RowPanel:
+    layout = Layout(title="Write Hard Cap Admission")
+    layout.row(
+        [
+            graph_panel(
+                title="Admission Decision Rate",
+                description="Rate of write hard-cap admission decisions by action and reason.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_admission_total",
+                            by_labels=["instance", "action", "reason"],
+                        ),
+                        legend_format="{{instance}}-{{action}}-{{reason}}",
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Admission Wait Duration",
+                description="Write hard-cap queue wait duration by admission result.",
+                yaxes=yaxes(left_format=UNITS.SECONDS, right_format=UNITS.OPS_PER_SEC),
+                metric="tikv_write_hard_cap_wait_duration_seconds",
+                by_labels=["instance", "result"],
+                additional_groupby=False,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Queued Requests and Keys",
+                description="Current write hard-cap queued request and key counts.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_queued",
+                            label_selectors=['dimension=~"requests|keys"'],
+                            by_labels=["instance", "dimension"],
+                        ),
+                        legend_format="{{instance}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Queued Bytes",
+                description="Current write hard-cap queued bytes.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_queued",
+                            label_selectors=['dimension="bytes"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Inflight Requests and Keys",
+                description="Current write hard-cap inflight request and key counts.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_inflight",
+                            label_selectors=['dimension=~"requests|keys"'],
+                            by_labels=["instance", "dimension"],
+                        ),
+                        legend_format="{{instance}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Inflight Bytes",
+                description="Current write hard-cap inflight bytes.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_inflight",
+                            label_selectors=['dimension="bytes"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Large Request Rate",
+                description="Rate of write requests larger than the configured refill budget or bucket capacity.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_large_request_total",
+                            by_labels=["instance", "dimension"],
+                        ),
+                        legend_format="{{instance}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Active Keyspaces",
+                description="Current number of keyspaces retained in write hard-cap admission state.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_active_keyspaces",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Byte Overdraw Amount",
+                description="Byte token debt created when an admitted request exceeds byte bucket capacity.",
+                yaxes=yaxes(
+                    left_format=UNITS.BYTES_IEC,
+                    right_format=UNITS.OPS_PER_SEC,
+                ),
+                metric="tikv_write_hard_cap_overdraw_bytes",
+                label_selectors=['dimension="bytes"'],
+                by_labels=["instance"],
+                additional_groupby=False,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Key Overdraw Amount",
+                description="Key token debt created when an admitted request exceeds key bucket capacity.",
+                yaxes=yaxes(left_format=UNITS.SHORT, right_format=UNITS.OPS_PER_SEC),
+                metric="tikv_write_hard_cap_overdraw_bytes",
+                label_selectors=['dimension="keys"'],
+                by_labels=["instance"],
+                additional_groupby=False,
+            ),
+        ]
+    )
+    layout.half_row(
+        [
+            graph_panel(
+                title="Config Generation",
+                description="Current write hard-cap configuration generation on each TiKV instance.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_config_generation",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def SchedulerWorkerPool() -> RowPanel:
     layout = Layout(title="Scheduler Worker Pool")
 
@@ -9818,6 +9992,7 @@ dashboard = Dashboard(
         # Scheduler and Read Pools
         FlowControl(),
         Scheduler(),
+        WriteHardCapAdmission(),
         SchedulerWorkerPool(),
         SchedulerCommands(),
         CoprocessorOverview(),
