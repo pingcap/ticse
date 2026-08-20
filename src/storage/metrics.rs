@@ -565,23 +565,29 @@ lazy_static! {
         &["action", "reason"]
     )
     .unwrap();
+    pub static ref WRITE_HARD_CAP_ADMITTED_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_write_hard_cap_admitted_total",
+        "Total write hard-cap admitted requests, bytes, or keys by keyspace.",
+        &["keyspace_id", "dimension"]
+    )
+    .unwrap();
     pub static ref WRITE_HARD_CAP_LARGE_REQUEST_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_write_hard_cap_large_request_total",
-        "Total count of write hard-cap large requests.",
-        &["dimension"]
+        "Total count of write hard-cap large requests by keyspace.",
+        &["keyspace_id", "dimension"]
     )
     .unwrap();
     pub static ref WRITE_HARD_CAP_OVERDRAW_BYTES: HistogramVec = register_histogram_vec!(
         "tikv_write_hard_cap_overdraw_bytes",
-        "Bucketed histogram of write hard-cap large-request byte overdraw.",
-        &["dimension"],
+        "Bucketed histogram of write hard-cap large-request overdraw by keyspace.",
+        &["keyspace_id", "dimension"],
         exponential_buckets(1.0, 2.0, 32).unwrap()
     )
     .unwrap();
     pub static ref WRITE_HARD_CAP_WAIT_DURATION: HistogramVec = register_histogram_vec!(
         "tikv_write_hard_cap_wait_duration_seconds",
-        "Bucketed histogram of write hard-cap queue wait duration.",
-        &["result"],
+        "Bucketed histogram of write hard-cap queue wait duration by keyspace.",
+        &["keyspace_id", "result"],
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
@@ -597,14 +603,14 @@ lazy_static! {
     .unwrap();
     pub static ref WRITE_HARD_CAP_QUEUED: IntGaugeVec = register_int_gauge_vec!(
         "tikv_write_hard_cap_queued",
-        "Current queued write hard-cap requests, bytes, or keys.",
-        &["dimension"]
+        "Current queued write hard-cap requests, bytes, or keys by keyspace.",
+        &["keyspace_id", "dimension"]
     )
     .unwrap();
     pub static ref WRITE_HARD_CAP_INFLIGHT: IntGaugeVec = register_int_gauge_vec!(
         "tikv_write_hard_cap_inflight",
-        "Current inflight write hard-cap requests, bytes, or keys.",
-        &["dimension"]
+        "Current inflight write hard-cap requests, bytes, or keys by keyspace.",
+        &["keyspace_id", "dimension"]
     )
     .unwrap();
     pub static ref SCHED_COMMANDS_PRI_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(

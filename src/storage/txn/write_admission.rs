@@ -11,7 +11,7 @@ use tikv_util::{deadline::Deadline, fairness::select_min_virtual_time, info, tim
 
 use crate::storage::metrics::{
     WRITE_HARD_CAP_ACTIVE_KEYSPACES, WRITE_HARD_CAP_ADMISSION_COUNTER,
-    WRITE_HARD_CAP_CONFIG_GENERATION, WRITE_HARD_CAP_INFLIGHT,
+    WRITE_HARD_CAP_ADMITTED_COUNTER, WRITE_HARD_CAP_CONFIG_GENERATION, WRITE_HARD_CAP_INFLIGHT,
     WRITE_HARD_CAP_LARGE_REQUEST_COUNTER, WRITE_HARD_CAP_OVERDRAW_BYTES, WRITE_HARD_CAP_QUEUED,
     WRITE_HARD_CAP_WAIT_DURATION,
 };
@@ -267,6 +267,7 @@ impl TokenBucket {
 
 #[derive(Debug)]
 struct KeyspaceAdmissionState {
+    metric_label: String,
     pending_queue: VecDeque<QueuedRequest>,
     byte_bucket: TokenBucket,
     key_bucket: TokenBucket,
@@ -281,8 +282,14 @@ struct KeyspaceAdmissionState {
 }
 
 impl KeyspaceAdmissionState {
-    fn new(config: &WriteAdmissionConfig, now: Instant, virtual_time: u128) -> Self {
+    fn new(
+        keyspace_id: u32,
+        config: &WriteAdmissionConfig,
+        now: Instant,
+        virtual_time: u128,
+    ) -> Self {
         Self {
+            metric_label: keyspace_id.to_string(),
             pending_queue: VecDeque::new(),
             byte_bucket: TokenBucket::new(config.byte_capacity, config.max_bytes_per_sec, now),
             key_bucket: TokenBucket::new(config.key_capacity, config.max_keys_per_sec, now),
@@ -365,12 +372,13 @@ impl WriteAdmissionController {
             let mut drained = Vec::new();
             for keyspace in state.keyspaces.values_mut() {
                 while let Some(req) = keyspace.pending_queue.pop_front() {
-                    record_wait(req.enqueue_time, "drained");
+                    record_wait(keyspace, req.enqueue_time, "drained");
                     keyspace.pending_count = keyspace.pending_count.saturating_sub(1);
                     keyspace.pending_bytes = keyspace.pending_bytes.saturating_sub(req.cost.bytes);
                     keyspace.pending_keys = keyspace.pending_keys.saturating_sub(req.cost.keys);
                     drained.push(req);
                 }
+                refresh_keyspace_gauges(keyspace);
             }
             for req in drained {
                 state.total_queued_requests = state.total_queued_requests.saturating_sub(1);
@@ -421,7 +429,14 @@ impl WriteAdmissionController {
             let keyspace = state
                 .keyspaces
                 .entry(request.keyspace_id)
-                .or_insert_with(|| KeyspaceAdmissionState::new(&config, now, join_virtual_time));
+                .or_insert_with(|| {
+                    KeyspaceAdmissionState::new(
+                        request.keyspace_id,
+                        &config,
+                        now,
+                        join_virtual_time,
+                    )
+                });
             if !keyspace.is_active() {
                 keyspace.virtual_time = keyspace.virtual_time.max(join_virtual_time);
             }
@@ -438,6 +453,7 @@ impl WriteAdmissionController {
                     keyspace.inflight_bytes.saturating_add(request.cost.bytes);
                 keyspace.inflight_keys = keyspace.inflight_keys.saturating_add(request.cost.keys);
                 record_large_admit(&config, request.keyspace_id, &request.cost, keyspace);
+                record_admitted(keyspace, &request.cost);
                 admit_permit = Some(WriteAdmissionPermit {
                     keyspace_id: request.keyspace_id,
                     cost: request.cost,
@@ -477,6 +493,7 @@ impl WriteAdmissionController {
                 );
                 queued_cost = Some(request.cost);
             }
+            refresh_keyspace_gauges(keyspace);
         }
 
         if let Some(cost) = admitted_cost {
@@ -514,6 +531,7 @@ impl WriteAdmissionController {
             keyspace.inflight_bytes = keyspace.inflight_bytes.saturating_sub(permit.cost.bytes);
             keyspace.inflight_keys = keyspace.inflight_keys.saturating_sub(permit.cost.keys);
             keyspace.last_active = now;
+            refresh_keyspace_gauges(keyspace);
         }
         state.total_inflight_requests = state.total_inflight_requests.saturating_sub(1);
         state.total_inflight_bytes = state.total_inflight_bytes.saturating_sub(permit.cost.bytes);
@@ -642,7 +660,7 @@ impl WriteAdmissionController {
                 keyspace.pending_keys = keyspace.pending_keys.saturating_sub(req.cost.keys);
 
                 debug_assert!(buckets_ready(keyspace, &req.cost));
-                record_wait(req.enqueue_time, "admit");
+                record_wait(keyspace, req.enqueue_time, "admit");
                 reserve_buckets(keyspace, &req.cost);
                 charge_virtual_time(config, keyspace, &req.cost);
                 keyspace.inflight_count += 1;
@@ -654,10 +672,12 @@ impl WriteAdmissionController {
                     generation,
                 };
                 record_large_admit(config, keyspace_id, &req.cost, keyspace);
+                record_admitted(keyspace, &req.cost);
                 outcome.actions.push(WriteAdmissionAction::Admit {
                     id: req.id,
                     permit: Some(permit),
                 });
+                refresh_keyspace_gauges(keyspace);
                 req
             };
 
@@ -711,10 +731,11 @@ impl WriteAdmissionController {
                 keyspace.pending_count = keyspace.pending_count.saturating_sub(1);
                 keyspace.pending_bytes = keyspace.pending_bytes.saturating_sub(req.cost.bytes);
                 keyspace.pending_keys = keyspace.pending_keys.saturating_sub(req.cost.keys);
+                record_wait(keyspace, req.enqueue_time, "reject");
+                refresh_keyspace_gauges(keyspace);
                 req
             };
 
-            record_wait(req.enqueue_time, "reject");
             state.total_queued_requests = state.total_queued_requests.saturating_sub(1);
             state.total_queued_bytes = state.total_queued_bytes.saturating_sub(req.cost.bytes);
             state.total_queued_keys = state.total_queued_keys.saturating_sub(req.cost.keys);
@@ -925,21 +946,21 @@ fn record_large_admit(
     }
     if large_bytes {
         WRITE_HARD_CAP_LARGE_REQUEST_COUNTER
-            .with_label_values(&["bytes"])
+            .with_label_values(&[&keyspace.metric_label, "bytes"])
             .inc();
         if overdraw_bytes {
             WRITE_HARD_CAP_OVERDRAW_BYTES
-                .with_label_values(&["bytes"])
+                .with_label_values(&[&keyspace.metric_label, "bytes"])
                 .observe(keyspace.byte_bucket.debt() as f64);
         }
     }
     if large_keys {
         WRITE_HARD_CAP_LARGE_REQUEST_COUNTER
-            .with_label_values(&["keys"])
+            .with_label_values(&[&keyspace.metric_label, "keys"])
             .inc();
         if overdraw_keys {
             WRITE_HARD_CAP_OVERDRAW_BYTES
-                .with_label_values(&["keys"])
+                .with_label_values(&[&keyspace.metric_label, "keys"])
                 .observe(keyspace.key_bucket.debt() as f64);
         }
     }
@@ -971,44 +992,80 @@ fn record_admission(action: &'static str, reason: &'static str) {
         .inc();
 }
 
-fn record_wait(enqueue_time: Instant, result: &'static str) {
+fn record_admitted(keyspace: &KeyspaceAdmissionState, cost: &WriteCost) {
+    WRITE_HARD_CAP_ADMITTED_COUNTER
+        .with_label_values(&[&keyspace.metric_label, "requests"])
+        .inc();
+    WRITE_HARD_CAP_ADMITTED_COUNTER
+        .with_label_values(&[&keyspace.metric_label, "bytes"])
+        .inc_by(cost.bytes);
+    WRITE_HARD_CAP_ADMITTED_COUNTER
+        .with_label_values(&[&keyspace.metric_label, "keys"])
+        .inc_by(cost.keys);
+}
+
+fn record_wait(keyspace: &KeyspaceAdmissionState, enqueue_time: Instant, result: &'static str) {
     WRITE_HARD_CAP_WAIT_DURATION
-        .with_label_values(&[result])
+        .with_label_values(&[&keyspace.metric_label, result])
         .observe(enqueue_time.saturating_elapsed_secs());
 }
 
 fn refresh_gauges(state: &WriteAdmissionState) {
     WRITE_HARD_CAP_ACTIVE_KEYSPACES.set(state.keyspaces.len() as i64);
     WRITE_HARD_CAP_CONFIG_GENERATION.set(state.generation as i64);
+}
+
+fn refresh_keyspace_gauges(keyspace: &KeyspaceAdmissionState) {
     WRITE_HARD_CAP_QUEUED
-        .with_label_values(&["requests"])
-        .set(state.total_queued_requests as i64);
+        .with_label_values(&[&keyspace.metric_label, "requests"])
+        .set(keyspace.pending_count as i64);
     WRITE_HARD_CAP_QUEUED
-        .with_label_values(&["bytes"])
-        .set(state.total_queued_bytes as i64);
+        .with_label_values(&[&keyspace.metric_label, "bytes"])
+        .set(keyspace.pending_bytes as i64);
     WRITE_HARD_CAP_QUEUED
-        .with_label_values(&["keys"])
-        .set(state.total_queued_keys as i64);
+        .with_label_values(&[&keyspace.metric_label, "keys"])
+        .set(keyspace.pending_keys as i64);
     WRITE_HARD_CAP_INFLIGHT
-        .with_label_values(&["requests"])
-        .set(state.total_inflight_requests as i64);
+        .with_label_values(&[&keyspace.metric_label, "requests"])
+        .set(keyspace.inflight_count as i64);
     WRITE_HARD_CAP_INFLIGHT
-        .with_label_values(&["bytes"])
-        .set(state.total_inflight_bytes as i64);
+        .with_label_values(&[&keyspace.metric_label, "bytes"])
+        .set(keyspace.inflight_bytes as i64);
     WRITE_HARD_CAP_INFLIGHT
-        .with_label_values(&["keys"])
-        .set(state.total_inflight_keys as i64);
+        .with_label_values(&[&keyspace.metric_label, "keys"])
+        .set(keyspace.inflight_keys as i64);
+}
+
+fn remove_keyspace_metrics(keyspace_id: u32) {
+    let keyspace_label = keyspace_id.to_string();
+    for dimension in ["requests", "bytes", "keys"] {
+        let _ = WRITE_HARD_CAP_ADMITTED_COUNTER.remove_label_values(&[&keyspace_label, dimension]);
+        let _ = WRITE_HARD_CAP_QUEUED.remove_label_values(&[&keyspace_label, dimension]);
+        let _ = WRITE_HARD_CAP_INFLIGHT.remove_label_values(&[&keyspace_label, dimension]);
+    }
+    for dimension in ["bytes", "keys"] {
+        let _ =
+            WRITE_HARD_CAP_LARGE_REQUEST_COUNTER.remove_label_values(&[&keyspace_label, dimension]);
+        let _ = WRITE_HARD_CAP_OVERDRAW_BYTES.remove_label_values(&[&keyspace_label, dimension]);
+    }
+    for result in ["admit", "reject", "drained"] {
+        let _ = WRITE_HARD_CAP_WAIT_DURATION.remove_label_values(&[&keyspace_label, result]);
+    }
 }
 
 fn retire_idle_keyspaces(state: &mut WriteAdmissionState, now: Instant) {
     let ttl = state.config.active_keyspace_ttl;
     let keep_debt = state.config.is_enforce();
-    state.keyspaces.retain(|_, keyspace| {
+    state.keyspaces.retain(|&keyspace_id, keyspace| {
         keyspace.refill(now);
-        !keyspace.pending_queue.is_empty()
+        let keep = !keyspace.pending_queue.is_empty()
             || keyspace.inflight_count > 0
             || (keep_debt && keyspace.has_debt())
-            || now.saturating_duration_since(keyspace.last_active) < ttl
+            || now.saturating_duration_since(keyspace.last_active) < ttl;
+        if !keep {
+            remove_keyspace_metrics(keyspace_id);
+        }
+        keep
     });
 }
 
@@ -1112,7 +1169,7 @@ mod tests {
     fn test_ready_and_fifo_reasons_are_not_reported_as_byte_cap() {
         let config = WriteAdmissionConfig::from_resource_control(&enforce_config());
         let now = Instant::now_coarse();
-        let mut keyspace = KeyspaceAdmissionState::new(&config, now, 0);
+        let mut keyspace = KeyspaceAdmissionState::new(42, &config, now, 0);
         let cost = WriteCost { bytes: 1, keys: 1 };
 
         assert_eq!(admission_reason(&config, &cost), WriteHardCapReason::Ready);
@@ -1197,6 +1254,60 @@ mod tests {
 
         assert!(controller.dispatch().actions.is_empty());
         assert!(!controller.state.lock().keyspaces.contains_key(&42));
+    }
+
+    #[test]
+    fn test_keyspace_metrics_track_admission_and_retire_labels() {
+        const KEYSPACE_ID: u32 = u32::MAX;
+
+        remove_keyspace_metrics(KEYSPACE_ID);
+        let mut config = enforce_config();
+        config.write_admission.active_keyspace_ttl = ReadableDuration::secs(1);
+        let controller = WriteAdmissionController::default();
+        controller.update_config(&config);
+
+        let permit = admitted_permit(controller.submit(request_for(1, KEYSPACE_ID, 5, 7)));
+        let keyspace_label = KEYSPACE_ID.to_string();
+        assert_eq!(
+            WRITE_HARD_CAP_ADMITTED_COUNTER
+                .get_metric_with_label_values(&[&keyspace_label, "requests"])
+                .unwrap()
+                .get(),
+            1
+        );
+        assert_eq!(
+            WRITE_HARD_CAP_ADMITTED_COUNTER
+                .get_metric_with_label_values(&[&keyspace_label, "bytes"])
+                .unwrap()
+                .get(),
+            5
+        );
+        assert_eq!(
+            WRITE_HARD_CAP_INFLIGHT
+                .get_metric_with_label_values(&[&keyspace_label, "requests"])
+                .unwrap()
+                .get(),
+            1
+        );
+
+        assert!(controller.finish(permit).actions.is_empty());
+        {
+            let mut state = controller.state.lock();
+            state.keyspaces.get_mut(&KEYSPACE_ID).unwrap().last_active =
+                Instant::now_coarse() - Duration::from_secs(2);
+        }
+        assert!(controller.dispatch().actions.is_empty());
+        assert!(!controller.state.lock().keyspaces.contains_key(&KEYSPACE_ID));
+        assert!(
+            WRITE_HARD_CAP_ADMITTED_COUNTER
+                .remove_label_values(&[&keyspace_label, "requests"])
+                .is_err()
+        );
+        assert!(
+            WRITE_HARD_CAP_INFLIGHT
+                .remove_label_values(&[&keyspace_label, "requests"])
+                .is_err()
+        );
     }
 
     #[test]

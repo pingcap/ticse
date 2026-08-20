@@ -3841,6 +3841,8 @@ def Scheduler() -> RowPanel:
 
 def WriteHardCapAdmission() -> RowPanel:
     layout = Layout(title="Write Hard Cap Admission")
+    keyspace_label_selectors = ['keyspace_id=~"$keyspace_id"']
+    keyspace_by_labels = ["instance", "keyspace_id"]
     layout.row(
         [
             graph_panel(
@@ -3862,8 +3864,46 @@ def WriteHardCapAdmission() -> RowPanel:
                 description="Write hard-cap queue wait duration by admission result.",
                 yaxes=yaxes(left_format=UNITS.SECONDS, right_format=UNITS.OPS_PER_SEC),
                 metric="tikv_write_hard_cap_wait_duration_seconds",
-                by_labels=["instance", "result"],
+                label_selectors=keyspace_label_selectors,
+                by_labels=keyspace_by_labels + ["result"],
                 additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Admitted Requests and Keys Rate by Keyspace",
+                description="Rate of write hard-cap admitted requests and keys for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_admitted_total",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension=~"requests|keys"'],
+                            by_labels=keyspace_by_labels + ["dimension"],
+                        ),
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Admitted Bytes Rate by Keyspace",
+                description="Rate of write hard-cap admitted bytes for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_admitted_total",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension="bytes"'],
+                            by_labels=keyspace_by_labels,
+                        ),
+                        legend_format="KSID-{{keyspace_id}}",
+                    ),
+                ],
             ),
         ]
     )
@@ -3877,10 +3917,11 @@ def WriteHardCapAdmission() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_write_hard_cap_queued",
-                            label_selectors=['dimension=~"requests|keys"'],
-                            by_labels=["instance", "dimension"],
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension=~"requests|keys"'],
+                            by_labels=keyspace_by_labels + ["dimension"],
                         ),
-                        legend_format="{{instance}}-{{dimension}}",
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
                     ),
                 ],
             ),
@@ -3892,10 +3933,11 @@ def WriteHardCapAdmission() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_write_hard_cap_queued",
-                            label_selectors=['dimension="bytes"'],
-                            by_labels=["instance"],
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension="bytes"'],
+                            by_labels=keyspace_by_labels,
                         ),
-                        legend_format="{{instance}}",
+                        legend_format="KSID-{{keyspace_id}}",
                     ),
                 ],
             ),
@@ -3911,10 +3953,11 @@ def WriteHardCapAdmission() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_write_hard_cap_inflight",
-                            label_selectors=['dimension=~"requests|keys"'],
-                            by_labels=["instance", "dimension"],
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension=~"requests|keys"'],
+                            by_labels=keyspace_by_labels + ["dimension"],
                         ),
-                        legend_format="{{instance}}-{{dimension}}",
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
                     ),
                 ],
             ),
@@ -3926,10 +3969,11 @@ def WriteHardCapAdmission() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_write_hard_cap_inflight",
-                            label_selectors=['dimension="bytes"'],
-                            by_labels=["instance"],
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension="bytes"'],
+                            by_labels=keyspace_by_labels,
                         ),
-                        legend_format="{{instance}}",
+                        legend_format="KSID-{{keyspace_id}}",
                     ),
                 ],
             ),
@@ -3945,9 +3989,10 @@ def WriteHardCapAdmission() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_write_hard_cap_large_request_total",
-                            by_labels=["instance", "dimension"],
+                            label_selectors=keyspace_label_selectors,
+                            by_labels=keyspace_by_labels + ["dimension"],
                         ),
-                        legend_format="{{instance}}-{{dimension}}",
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
                     ),
                 ],
             ),
@@ -3977,18 +4022,20 @@ def WriteHardCapAdmission() -> RowPanel:
                     right_format=UNITS.OPS_PER_SEC,
                 ),
                 metric="tikv_write_hard_cap_overdraw_bytes",
-                label_selectors=['dimension="bytes"'],
-                by_labels=["instance"],
+                label_selectors=keyspace_label_selectors + ['dimension="bytes"'],
+                by_labels=keyspace_by_labels,
                 additional_groupby=False,
+                legend_label_prefix="KSID-",
             ),
             graph_panel_histogram_quantiles(
                 title="Key Overdraw Amount",
                 description="Key token debt created when an admitted request exceeds key bucket capacity.",
                 yaxes=yaxes(left_format=UNITS.SHORT, right_format=UNITS.OPS_PER_SEC),
                 metric="tikv_write_hard_cap_overdraw_bytes",
-                label_selectors=['dimension="keys"'],
-                by_labels=["instance"],
+                label_selectors=keyspace_label_selectors + ['dimension="keys"'],
+                by_labels=keyspace_by_labels,
                 additional_groupby=False,
+                legend_label_prefix="KSID-",
             ),
         ]
     )
