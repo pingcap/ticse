@@ -753,7 +753,7 @@ struct MultiLevelInnerQueue {
     /// scheduling.
     fair_queue_popped_task_count: Arc<AtomicU64>,
     /// Latest global task-slice pop sequence from this keyspace, plus one.
-    /// Zero represents a virtual previous pop when the fair queue was created.
+    /// Zero means this keyspace has not popped a slice yet.
     ///
     /// Concurrent pops update this value on a best-effort basis. A stale pop
     /// that loses the atomic race records a zero interval instead of blocking
@@ -818,7 +818,7 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
                 self.len.fetch_sub(1, Ordering::AcqRel);
                 let mut task_cell = task_cell;
                 let (popped_before_current, schedule_interval_slices) =
-                    self.task_slice_pop_counts();
+                    self.task_slice_pop_counts(task_cell.fair_queue_popped_task_count_at_push);
                 task_cell.set_current_pop_waits(
                     popped_before_current
                         .saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
@@ -865,7 +865,10 @@ impl MultiLevelInnerQueue {
     }
 
     #[inline]
-    fn task_slice_pop_counts(&self) -> (u64, Option<u64>) {
+    fn task_slice_pop_counts(
+        &self,
+        fair_queue_popped_task_count_at_push: u64,
+    ) -> (u64, Option<u64>) {
         if self.metrics.is_none() {
             return (
                 self.fair_queue_popped_task_count
@@ -877,6 +880,7 @@ impl MultiLevelInnerQueue {
         Self::task_slice_pop_counts_with_metrics(
             &self.fair_queue_popped_task_count,
             &self.last_task_slice_pop_count,
+            fair_queue_popped_task_count_at_push,
         )
     }
 
@@ -884,10 +888,12 @@ impl MultiLevelInnerQueue {
     fn task_slice_pop_counts_with_metrics(
         fair_queue_popped_task_count: &AtomicU64,
         last_task_slice_pop_count: &AtomicU64,
+        fair_queue_popped_task_count_at_push: u64,
     ) -> (u64, Option<u64>) {
         let popped_before_current = fair_queue_popped_task_count.fetch_add(1, Ordering::Relaxed);
         let schedule_interval_slices = Self::task_slice_schedule_interval_slices(
             last_task_slice_pop_count,
+            fair_queue_popped_task_count_at_push,
             popped_before_current,
         );
         (popped_before_current, Some(schedule_interval_slices))
@@ -896,13 +902,17 @@ impl MultiLevelInnerQueue {
     #[inline]
     fn task_slice_schedule_interval_slices(
         last_task_slice_pop_count: &AtomicU64,
+        fair_queue_popped_task_count_at_push: u64,
         popped_before_current: u64,
     ) -> u64 {
         let current_pop_count = popped_before_current.saturating_add(1);
         let previous_pop_count =
             last_task_slice_pop_count.fetch_max(current_pop_count, Ordering::Relaxed);
+        // A slice cannot compete for scheduling until it is both queued and
+        // the previous slice from the same keyspace has been popped.
+        let interval_start_pop_count = previous_pop_count.max(fair_queue_popped_task_count_at_push);
         current_pop_count
-            .saturating_sub(previous_pop_count)
+            .saturating_sub(interval_start_pop_count)
             .saturating_sub(1)
     }
 
@@ -1614,10 +1624,12 @@ mod tests {
         let keyspace_a_last_pop_count = AtomicU64::new(0);
         let keyspace_b_last_pop_count = AtomicU64::new(0);
 
+        // The first slices from both keyspaces entered before any global pop.
         assert_eq!(
             MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
                 &global_pop_count,
                 &keyspace_a_last_pop_count,
+                0,
             ),
             (0, Some(0))
         );
@@ -1625,13 +1637,17 @@ mod tests {
             MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
                 &global_pop_count,
                 &keyspace_b_last_pop_count,
+                0,
             ),
             (1, Some(1))
         );
+        // Their next slices entered after the first two global pops. Queue
+        // entry, rather than the older same-keyspace pop, starts the interval.
         assert_eq!(
             MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
                 &global_pop_count,
                 &keyspace_b_last_pop_count,
+                2,
             ),
             (2, Some(0))
         );
@@ -1639,8 +1655,9 @@ mod tests {
             MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
                 &global_pop_count,
                 &keyspace_a_last_pop_count,
+                2,
             ),
-            (3, Some(2))
+            (3, Some(1))
         );
     }
 
@@ -1649,11 +1666,11 @@ mod tests {
         let last_pop_count = AtomicU64::new(1);
 
         assert_eq!(
-            MultiLevelInnerQueue::task_slice_schedule_interval_slices(&last_pop_count, 4),
-            3
+            MultiLevelInnerQueue::task_slice_schedule_interval_slices(&last_pop_count, 3, 4),
+            1
         );
         assert_eq!(
-            MultiLevelInnerQueue::task_slice_schedule_interval_slices(&last_pop_count, 2),
+            MultiLevelInnerQueue::task_slice_schedule_interval_slices(&last_pop_count, 2, 2),
             0
         );
         assert_eq!(last_pop_count.load(Ordering::Relaxed), 5);

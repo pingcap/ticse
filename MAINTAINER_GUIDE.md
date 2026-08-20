@@ -490,12 +490,12 @@ Keyspace fairness and admission:
   YATP queue is in use, the fair queue reports a histogram of each keyspace
   queue length observed when tasks enter the queue, the task-slice scheduling
   interval since the later of the previous pop and current enqueue, the number
-  of globally scheduled slices strictly between consecutive pops from the same
-  keyspace, task-slice CPU duration after every poll, plus a periodically
-  refreshed gauge for the current number of keyspace groups. The slice-count
-  interval uses best-effort atomic tracking: the first pop starts at fair-queue
-  creation, and stale concurrent pops record zero instead of blocking the
-  scheduler hot path.
+  of globally scheduled slices after the current slice entered the fair queue
+  or the previous same-keyspace pop (whichever is later) and before the current
+  pop, task-slice CPU duration after every poll, plus a periodically refreshed
+  gauge for the current number of keyspace groups. The slice-count interval
+  uses best-effort atomic tracking, and stale concurrent pops record zero
+  instead of blocking the scheduler hot path.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP

@@ -2195,7 +2195,7 @@ pub const YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS: &[f64] = &[
 ];
 
 /// Bucket boundaries for counts of globally scheduled task slices between two
-/// consecutive slices from the same keyspace.
+/// consecutive scheduling opportunities for the same keyspace.
 pub const YATP_POOL_KEYSPACE_TASK_SLICE_COUNT_BUCKETS: &[f64] = &[
     0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0,
 ];
@@ -2292,7 +2292,7 @@ mod metrics {
         pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_SLICES_HISTOGRAM_VEC: HistogramVec =
             register_histogram_vec!(
                 "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_slices",
-                "Best-effort histogram of globally scheduled task slices strictly between consecutive task-slice pops from the same keyspace. The first pop uses fair-queue creation as its virtual previous pop, and stale concurrent pops record zero.",
+                "Best-effort histogram of globally scheduled task slices after the current slice entered the fair queue or the previous same-keyspace pop, whichever is later, and before the current pop. Stale concurrent pops record zero.",
                 &["name", "keyspace_id"],
                 YATP_POOL_KEYSPACE_TASK_SLICE_COUNT_BUCKETS.to_vec()
             )
