@@ -850,7 +850,7 @@ lazy_static! {
     .unwrap();
     pub static ref WRITE_HARD_CAP_OVERDRAW_BYTES: HistogramVec = register_histogram_vec!(
         "tikv_write_hard_cap_overdraw_bytes",
-        "Bucketed histogram of write hard-cap large-request overdraw by keyspace.",
+        "Bucketed histogram of actual enforce-mode or hypothetical observe-mode large-request overdraw by keyspace.",
         &["keyspace_id", "dimension"],
         exponential_buckets(1.0, 2.0, 32).unwrap()
     )

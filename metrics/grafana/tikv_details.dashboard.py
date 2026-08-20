@@ -4126,7 +4126,7 @@ def WriteHardCapAdmission() -> RowPanel:
         [
             graph_panel_histogram_quantiles(
                 title="Byte Overdraw Amount",
-                description="Byte token debt created when an admitted request exceeds byte bucket capacity.",
+                description="Byte token debt created in enforce mode, or hypothetical debt previewed in observe mode, when a request exceeds byte bucket capacity.",
                 yaxes=yaxes(
                     left_format=UNITS.BYTES_IEC,
                     right_format=UNITS.OPS_PER_SEC,
@@ -4139,7 +4139,7 @@ def WriteHardCapAdmission() -> RowPanel:
             ),
             graph_panel_histogram_quantiles(
                 title="Key Overdraw Amount",
-                description="Key token debt created when an admitted request exceeds key bucket capacity.",
+                description="Key token debt created in enforce mode, or hypothetical debt previewed in observe mode, when a request exceeds key bucket capacity.",
                 yaxes=yaxes(left_format=UNITS.SHORT, right_format=UNITS.OPS_PER_SEC),
                 metric="tikv_write_hard_cap_overdraw_bytes",
                 label_selectors=keyspace_label_selectors + ['dimension="keys"'],

@@ -330,6 +330,7 @@ struct WriteAdmissionState {
     config: WriteAdmissionConfig,
     generation: u64,
     keyspaces: HashMap<u32, KeyspaceAdmissionState>,
+    next_observe_retire_at: Option<Instant>,
     virtual_time_floor: u128,
     total_queued_requests: usize,
     total_queued_bytes: u64,
@@ -359,6 +360,7 @@ impl WriteAdmissionController {
 
         state.generation = state.generation.saturating_add(1);
         state.config = new_config.clone();
+        state.next_observe_retire_at = None;
         WRITE_HARD_CAP_CONFIG_GENERATION.set(state.generation as i64);
         for keyspace in state.keyspaces.values_mut() {
             // Account for elapsed time at the old rate before installing the
@@ -407,8 +409,26 @@ impl WriteAdmissionController {
             return SubmitResult::Admit(None);
         }
         if config.is_observe() {
+            maybe_retire_observe_keyspaces(&mut state, now);
+            let join_virtual_time = state.virtual_time_floor;
+            let keyspace = state
+                .keyspaces
+                .entry(request.keyspace_id)
+                .or_insert_with(|| {
+                    KeyspaceAdmissionState::new(
+                        request.keyspace_id,
+                        &config,
+                        now,
+                        join_virtual_time,
+                    )
+                });
+            keyspace.last_active = now;
             record_observe(&config, &request);
+            record_admitted(keyspace, &request.cost);
+            record_observe_large(&config, request.keyspace_id, &request.cost, keyspace);
+            refresh_keyspace_gauges(keyspace);
             record_admission("admit", "observe");
+            refresh_gauges(&state);
             return SubmitResult::Admit(None);
         }
 
@@ -981,6 +1001,57 @@ fn record_large_admit(
     );
 }
 
+fn record_observe_large(
+    config: &WriteAdmissionConfig,
+    keyspace_id: u32,
+    cost: &WriteCost,
+    keyspace: &KeyspaceAdmissionState,
+) {
+    let (large_bytes, large_keys) = large_dimensions(config, cost);
+    if !large_bytes && !large_keys {
+        return;
+    }
+
+    let byte_overdraw = (cost.bytes as i128)
+        .saturating_sub(config.byte_capacity)
+        .max(0);
+    let key_overdraw = (cost.keys as i128)
+        .saturating_sub(config.key_capacity)
+        .max(0);
+    if large_bytes {
+        WRITE_HARD_CAP_LARGE_REQUEST_COUNTER
+            .with_label_values(&[&keyspace.metric_label, "bytes"])
+            .inc();
+        if byte_overdraw > 0 {
+            WRITE_HARD_CAP_OVERDRAW_BYTES
+                .with_label_values(&[&keyspace.metric_label, "bytes"])
+                .observe(byte_overdraw as f64);
+        }
+    }
+    if large_keys {
+        WRITE_HARD_CAP_LARGE_REQUEST_COUNTER
+            .with_label_values(&[&keyspace.metric_label, "keys"])
+            .inc();
+        if key_overdraw > 0 {
+            WRITE_HARD_CAP_OVERDRAW_BYTES
+                .with_label_values(&[&keyspace.metric_label, "keys"])
+                .observe(key_overdraw as f64);
+        }
+    }
+    info!(
+        "write hard cap observed large request";
+        "keyspace_id" => keyspace_id,
+        "estimated_write_bytes" => cost.bytes,
+        "estimated_write_keys" => cost.keys,
+        "max_bytes_per_sec" => config.max_bytes_per_sec,
+        "max_keys_per_sec" => config.max_keys_per_sec,
+        "byte_capacity" => config.byte_capacity,
+        "key_capacity" => config.key_capacity,
+        "hypothetical_overdraw_bytes" => byte_overdraw,
+        "hypothetical_overdraw_keys" => key_overdraw,
+    );
+}
+
 fn record_observe(config: &WriteAdmissionConfig, request: &QueuedWriteAdmission) {
     let reason = admission_reason(config, &request.cost);
     record_admission("observe", reason.as_str());
@@ -1051,6 +1122,17 @@ fn remove_keyspace_metrics(keyspace_id: u32) {
     for result in ["admit", "reject", "drained"] {
         let _ = WRITE_HARD_CAP_WAIT_DURATION.remove_label_values(&[&keyspace_label, result]);
     }
+}
+
+fn maybe_retire_observe_keyspaces(state: &mut WriteAdmissionState, now: Instant) {
+    if state
+        .next_observe_retire_at
+        .is_some_and(|retire_at| now < retire_at)
+    {
+        return;
+    }
+    retire_idle_keyspaces(state, now);
+    state.next_observe_retire_at = Some(now + state.config.active_keyspace_ttl);
 }
 
 fn retire_idle_keyspaces(state: &mut WriteAdmissionState, now: Instant) {
@@ -1153,16 +1235,68 @@ mod tests {
     }
 
     #[test]
-    fn test_observe_mode_does_not_create_permit() {
+    fn test_observe_mode_records_preview_without_permit_or_tokens() {
+        const KEYSPACE_ID: u32 = u32::MAX - 1;
+        const NEXT_KEYSPACE_ID: u32 = u32::MAX - 2;
+
+        remove_keyspace_metrics(KEYSPACE_ID);
+        remove_keyspace_metrics(NEXT_KEYSPACE_ID);
         let mut config = enforce_config();
         config.write_admission.hard_cap.mode = "observe".to_owned();
+        config.write_admission.active_keyspace_ttl = ReadableDuration::secs(1);
         let controller = WriteAdmissionController::default();
         controller.update_config(&config);
 
-        match controller.submit(request(1, 1_000, 1_000)) {
+        match controller.submit(request_for(1, KEYSPACE_ID, 1_000, 1_000)) {
             SubmitResult::Admit(None) => {}
             other => panic!("unexpected submit result: {:?}", other),
         }
+        let keyspace_label = KEYSPACE_ID.to_string();
+        {
+            let state = controller.state.lock();
+            let keyspace = &state.keyspaces[&KEYSPACE_ID];
+            assert_eq!(keyspace.byte_bucket.tokens, keyspace.byte_bucket.capacity);
+            assert_eq!(keyspace.key_bucket.tokens, keyspace.key_bucket.capacity);
+            assert_eq!(keyspace.pending_count, 0);
+            assert_eq!(keyspace.inflight_count, 0);
+        }
+        assert_eq!(
+            WRITE_HARD_CAP_ADMITTED_COUNTER
+                .get_metric_with_label_values(&[&keyspace_label, "bytes"])
+                .unwrap()
+                .get(),
+            1_000
+        );
+        assert_eq!(
+            WRITE_HARD_CAP_LARGE_REQUEST_COUNTER
+                .get_metric_with_label_values(&[&keyspace_label, "bytes"])
+                .unwrap()
+                .get(),
+            1
+        );
+        let byte_overdraw = WRITE_HARD_CAP_OVERDRAW_BYTES
+            .get_metric_with_label_values(&[&keyspace_label, "bytes"])
+            .unwrap();
+        assert_eq!(byte_overdraw.get_sample_count(), 1);
+        assert_eq!(byte_overdraw.get_sample_sum(), 900.0);
+
+        {
+            let mut state = controller.state.lock();
+            state.keyspaces.get_mut(&KEYSPACE_ID).unwrap().last_active =
+                Instant::now_coarse() - Duration::from_secs(2);
+            state.next_observe_retire_at = Some(Instant::now_coarse() - Duration::from_secs(1));
+        }
+        assert!(matches!(
+            controller.submit(request_for(2, NEXT_KEYSPACE_ID, 1, 1)),
+            SubmitResult::Admit(None)
+        ));
+        assert!(!controller.state.lock().keyspaces.contains_key(&KEYSPACE_ID));
+        assert!(
+            WRITE_HARD_CAP_ADMITTED_COUNTER
+                .remove_label_values(&[&keyspace_label, "bytes"])
+                .is_err()
+        );
+        remove_keyspace_metrics(NEXT_KEYSPACE_ID);
     }
 
     #[test]
