@@ -131,6 +131,14 @@ impl SkipList {
         }
     }
 
+    /// Inserts a remotely reconstructed batch without eliding tombstones.
+    pub fn put_batch_preserve_tombstones(&self, batch: &mut WriteBatch, cf: usize) {
+        match &self.inner {
+            SkipListInner::Arena(list) => list.put_batch_preserve_tombstones(batch, cf),
+            SkipListInner::Crossbeam(list) => list.put_batch_preserve_tombstones(batch, cf),
+        }
+    }
+
     pub(crate) fn get(&self, key: &[u8], version: u64) -> ValueGuard<'_> {
         let inner = match &self.inner {
             SkipListInner::Arena(list) => ValueGuardInner::Arena(list.get(key, version)),

@@ -15,7 +15,7 @@ use kvengine::{
         txn_file::{TxnCtx, TxnFile, TxnFileId},
     },
 };
-use kvenginepb::TxnFileRef;
+use kvenginepb::{TableCreate, TxnFileRef};
 use kvproto::{
     errorpb, metapb,
     pdpb::{CheckPolicy, SplitReason},
@@ -3631,6 +3631,81 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let region_id = fsm.peer.region().get_id();
+    let (shard_ver, meta_seq) = {
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        (meta.ver, meta.seq)
+    };
+    let new_table = |id: u64| {
+        let mut table = TableCreate::new();
+        table.set_id(id);
+        table.set_level(1);
+        table.set_cf(kvengine::WRITE_CF as i32);
+        table.set_smallest(b"1000".to_vec());
+        table.set_biggest(b"2000".to_vec());
+        table
+    };
+
+    // Simulate a compaction output that was preprocessed after legacy
+    // conversion selected L1 but before its ChangeSet reached preprocess.
+    let mut existing = kvengine::new_change_set(region_id, shard_ver);
+    existing.set_sequence(meta_seq + 1);
+    existing
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(new_table(100));
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .apply_change_set(&existing);
+
+    // Build a legacy ingest ChangeSet that targets the same L1 range.
+    let mut legacy_ingest = kvengine::new_change_set(region_id, shard_ver);
+    let ingest_files = legacy_ingest.mut_ingest_files();
+    kvengine::set_shard_property(
+        kvengine::INGEST_ID_KEY,
+        ingest_files.mut_properties(),
+        b"legacy-ingest".to_vec(),
+    );
+    ingest_files.mut_table_creates().push(new_table(101));
+
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.set_change_set(&legacy_ingest);
+    let custom_req = custom_builder.build();
+
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_index(meta_seq + 2);
+    entry.set_term(fsm.peer.term());
+
+    // The committed-entry preprocess must reject the stale level decision.
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    let result = {
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+    };
+    assert!(matches!(
+        result,
+        PreprocessResult::Rejected {
+            reason: RejectedReason::PreprocessError,
+            report_err: Some(Error::IngestOverlap {
+                region_id: rejected_region_id,
+                existed_file_id: 100,
+                ingest_file_id: 101,
+            }),
+        } if rejected_region_id == region_id
+    ));
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
