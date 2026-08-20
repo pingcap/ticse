@@ -863,13 +863,29 @@ pub trait WriteCommand<S: Snapshot, L: LockManager>: CommandExt {
 macro_rules! command_process_write {
     ($cmd:expr, $snapshot:expr, $context:expr, $sample:expr) => {{
         if $snapshot.is_sync() {
-            let _guard = $sample.observe_cpu();
+            if let Some(sample) = $sample.as_mut() {
+                let _guard = sample.observe_cpu();
+                $cmd.process_write($snapshot, $context)
+            } else {
+                $cmd.process_write($snapshot, $context)
+            }
+        } else {
+            let task = async { $cmd.process_write_async($snapshot, $context).await };
+            if let Some(sample) = $sample.as_mut() {
+                let (cpu_time, res) = sample.observe_cpu_async(task).await;
+                sample.add_cpu_time(cpu_time);
+                res
+            } else {
+                task.await
+            }
+        }
+    }};
+    ($cmd:expr, $snapshot:expr, $context:expr) => {{
+        if $snapshot.is_sync() {
             $cmd.process_write($snapshot, $context)
         } else {
             let task = async { $cmd.process_write_async($snapshot, $context).await };
-            let (cpu_time, res) = $sample.observe_cpu_async(task).await;
-            $sample.add_cpu_time(cpu_time);
-            res
+            task.await
         }
     }};
 }

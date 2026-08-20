@@ -18,7 +18,7 @@ The goal is to make it safe to change, debug, and extend this component.
 - Startup lifecycle (prepare -> setup -> run)
 - Identity, StoreIdent, and bootstrap
 - Engine initialization and DFS integration
-- Flow control, quotas, and resource control
+- Flow control and resource control
 - RaftKv engine wrapper
 - Custom raft log encoding and txn semantics
 - Async write and snapshot flows
@@ -184,15 +184,15 @@ Worker loops and schedulers.
 - PD worker (for PD tasks from rfstore).
 - Address resolver worker (resolve store address via PD).
 - Resource metering workers (recorder, reporter, single target).
-- Overload protector worker.
 
 Read pool selection.
 - Unified read pool can run on tokio or yatp based on config.
 - The choice is made during init_servers and affects storage reads.
-- `storage.enable-get-in-read-pool` additionally routes the value-read stage of
-  synchronous transactional point gets to that pool. This restart-only option
-  protects gRPC threads when point reads may block on disk or object-store IO;
-  snapshot acquisition remains on the request executor.
+- `storage.enable-get-in-read-pool` controls whether transactional point-get
+  storage work executes as one task in the unified read pool. It can be changed
+  online. Keyspace fairness takes precedence and always sends that task through
+  the keyspace fair queue; gRPC request decoding and response encoding remain
+  on the gRPC side.
 
 Design rationale.
 - Keep admin and debug work off the data plane.
@@ -250,8 +250,9 @@ Key steps.
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
-- Create quota limiter and resource controller.
-- Start overload protector worker in a background thread.
+- Initialize resource controller.
+- Build the startup-fixed legacy admission runtime. Quota and overload objects
+  are constructed only when read-pool keyspace fairness is disabled.
 - Lock in storage-size metric label schemas via `init_store_size_metric` and
   `init_keyspace_size_metric` before any emit.
 
@@ -293,7 +294,8 @@ Key shutdown steps.
 - Stop rfstore node and region info accessor.
 - Stop lock manager, background workers, and status server.
 - Close rfengine writer and stop its worker.
-- Stop overload protector and resource controller.
+- Stop the legacy overload protector worker when it exists.
+- Stop resource controller.
 - Release lock files (best effort).
 
 Important invariant.
@@ -304,9 +306,9 @@ cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
 
 Registration highlights.
-- Quota limiter config manager is registered for dynamic quota updates.
 - Resource metering config manager updates recorder and reporter behavior.
-- Overload protector config manager updates overload thresholds.
+- Quota and overload config managers are registered only when read-pool
+  keyspace fairness was disabled at startup.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
@@ -363,7 +365,8 @@ Key wiring steps.
 - Build unified read pool (tokio or yatp).
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
-- Register ConfigController modules for resource metering and overload.
+- Register ConfigController modules for resource metering and the
+  startup-allowed legacy admission mechanisms.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
@@ -477,7 +480,7 @@ Design rationale.
 - Escalation to table and keyspace avoids many individual region entries.
 - The logic is data driven and resilient to partial data loss.
 
-## Flow control, quotas, and resource control
+## Flow control and resource control
 Several subsystems regulate workload and resource usage.
 These are initialized in `setup` and registered in config controller.
 
@@ -490,29 +493,81 @@ Key design points.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
 - Flow control is enabled via storage config.
 
-### Quota limiter
-`QuotaLimiter` enforces separate budgets for foreground and background.
-Budgets cover CPU time and read and write bandwidth.
-
-Why it exists.
-- Cloud deployments separate OLTP traffic from background tasks.
-- Ensures background tasks do not starve user traffic.
-
 ### Resource controller
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
 
+The legacy Starter read limiter and the newer RC mechanisms share the
+resource-controller umbrella but have separate runtime switches:
+
+| Deployment posture | Legacy scan limiter | CPU-token throttle | Read-pool fairness |
+| --- | --- | --- | --- |
+| Starter | `resource-control.read-enabled = true` | `resource-control.cpu-throttle.enabled = false` | `readpool.unified.keyspace-fairness.enabled = false` |
+| RC-enabled tier | `resource-control.read-enabled = false` | rollout-controlled | rollout-controlled |
+
+`enable-qps-bytes-limiter` controls adaptive QPS/bytes calculation only after
+the legacy `read-enabled` path is active. These are runtime configuration
+boundaries, not product-tier Cargo features. Keep the postures mutually
+exclusive in deployment configuration so the legacy per-scan waits cannot
+stack with RC CPU admission or fair scheduling. Config validation warns when
+`resource-control.read-enabled = true` and
+`resource-control.cpu-throttle.enabled = true` are both set, but preserves the
+pre-fairness behavior of accepting the configuration.
+
+`LegacyAdmissionRuntime` is the hard boundary for the older global quota and
+transaction overload protector. With keyspace fairness disabled, it restores
+the historical behavior: Storage receives the configured quota limiter,
+Coprocessor receives its separate default limiter, and an overload worker plus
+both online config managers are available. The quota defaults to unlimited and
+overload protection defaults to disabled.
+
+With keyspace fairness enabled, the runtime keeps all three request-path
+objects absent, starts no overload worker, and registers neither legacy config
+manager. Non-default quota or enabled overload settings are ignored with a
+warning. This construction-time `None` boundary is deliberate: an online
+config update cannot reactivate observation, delay, metrics, task-stat
+reporting, or rejection in the fair path. Remote cloud workers likewise enter
+the restored coprocessor code with no legacy quota object.
+
+The legacy quota is instance-wide rather than per-keyspace, and overload state
+is keyed by transaction start timestamp. Neither mechanism creates persistent
+per-keyspace state or metric labels on the million-keyspace default path.
+
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
+- CPU throttling separates burst capacity (`burst-window`) from refill cadence
+  (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
+  legacy request admission, and runtime token allocation retry at the exact
+  absolute deadline of the bucket that blocked them.
+- With keyspace fairness disabled, `resource-control.max-read-cpu-ratio`
+  remains online-adjustable for the legacy read limiter, including the
+  historical CPU-throttle posture; it does not resize an existing global
+  token bucket. With fairness enabled, it is the startup bucket anchor and
+  changes require restart. Use the fairness-specific ratio for online fair-path
+  adjustment.
+- `resource-control.max-read-wait-time` preserves the historical `50ms`
+  startup limit. An online update changes the legacy scan limiter afterward;
+  the setting has no effect while keyspace fairness is enabled.
+- The `100ms` burst-window default preserves the effective bucket capacity from
+  before this separation. Raising it to `300ms` or `500ms` would allow three or
+  five times as many cached tokens and therefore requires explicit burst/cap
+  validation instead of being treated as a refill-cadence optimization.
+- `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
+  read-pool keyspace fairness switch.
 
-### Overload protector
-`OverloadProtector` is started in a background thread.
-It uses config driven thresholds to protect the server under load.
-It is also configured for the coprocessor endpoint.
+### Coprocessor concurrency compatibility
+`server.end-point-max-concurrency` retains the pre-fairness concurrency bound
+for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
+without a permit; work that remains active after that must hold one of the
+configured permits. Streaming work acquires a permit before execution. The
+default permit count is the larger of the available CPU count and four.
 
-Design note.
-- Overload signals are consumed by request scheduling and admission.
+When keyspace fairness is enabled, the endpoint does not install this
+process-global semaphore. The fair YATP path instead uses
+`readpool.unified.keyspace-fairness.max-tasks-per-keyspace`, so a global waiter
+cannot sit in front of keyspace selection. Tokio read pools keep their existing
+behavior and do not install the semaphore.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.

@@ -55,26 +55,43 @@
 # min-dump-interval = "10m"
 
 [quota]
-## Quota is use to add some limitation for the read write flow and then
-## gain predictable stable performance.
-## CPU quota for these front requests can use, default value is 0, it means unlimited.
-## The unit is millicpu but for now this config is approximate and soft limit.
+## Legacy instance-wide CPU and bandwidth quota. It is available only when
+## `readpool.unified.keyspace-fairness.enabled` is false. With fairness enabled,
+## non-default settings are ignored with a warning and no quota runtime or
+## online config manager is created.
+## CPU quota for foreground requests in millicpu. 0 means unlimited.
 # foreground-cpu-time = 0
-## Write bandwidth limitation for this TiKV instance, default value is 0 which means unlimited.
+## Foreground write bandwidth. 0 means unlimited.
 # foreground-write-bandwidth = "0B"
-## Read bandwidth limitation for this TiKV instance, default value is 0 which means unlimited.
+## Foreground read bandwidth. 0 means unlimited.
 # foreground-read-bandwidth = "0B"
-## CPU quota for these background requests can use, default value is 0, it means unlimited.
-## The unit is millicpu but for now this config is approximate and soft limit.
+## CPU quota for background requests in millicpu. 0 means unlimited.
 # background-cpu-time = 0
-## Write bandwidth limitation for backgroud request for this TiKV instance, default value is 0 which means unlimited.
+## Background write bandwidth. 0 means unlimited.
 # background-write-bandwidth = "0B"
-## Read bandwidth limitation for background request for this TiKV instance, default value is 0 which means unlimited.
+## Background read bandwidth. 0 means unlimited.
 # background-read-bandwidth = "0B"
-## Limitation of max delay duration, default value is 0 which means unlimited.
+## Maximum delay imposed for one sample.
 # max-delay-duration = "500ms"
-## Whether to enable quota auto tune
+## Whether to enable legacy quota auto tuning.
 # enable-auto-tune = false
+
+[overload]
+## Legacy transaction-level coprocessor overload protection. It is available
+## only when `readpool.unified.keyspace-fairness.enabled` is false. With
+## fairness enabled, `enable = true` is ignored with a warning and neither the
+## worker nor its online config manager is created.
+# enable = false
+## Cumulative processed-key threshold for marking a transaction overloaded.
+# max-keys = 200000000
+## Cumulative processed-data threshold for marking a transaction overloaded.
+# max-data-size = "16GB"
+## Ignore tasks below this processed-key count in one processing interval.
+# discard-keys = 10000
+## Interval for aggregating and classifying coprocessor task statistics.
+# process-interval = "30s"
+## Expire unfinished task statistics older than this duration.
+# task-expire = "10m"
 
 [log]
 ## Log levels: debug, info, warn, error, fatal.
@@ -124,11 +141,49 @@
 # stack-size = "10MB"
 
 ## Max running tasks of each worker, reject if exceeded.
+## Ignored when `readpool.unified.keyspace-fairness.enabled` is true.
 # max-tasks-per-worker = 2000
 
 ## Whether to use Tokio instead of YATP for the unified read pool.
 ## YATP is the default; set this to true to switch back to Tokio.
 # use-tokio = false
+
+## Whether to enable keyspace-level metrics for the YATP read pool.
+## Only effective with keyspace-fairness.enabled = true; otherwise ignored to
+## avoid creating one persistent metric series per keyspace.
+# enable-yatp-keyspace-metrics = false
+
+[readpool.unified.keyspace-fairness]
+## Whether to enable keyspace fairness scheduling in the unified read pool.
+# enabled = false
+
+## Optional online override for the fair global CPU gate's read CPU ratio.
+## 0 inherits resource-control.max-read-cpu-ratio, which remains the startup
+## token-bucket ratio and the ratio used by the legacy admission path.
+## A non-zero value affects only the keyspace-fair YATP read pool and scales
+## measured CPU charges without resizing the token bucket. It must be in the
+## range [0.01, 1.0). It has no runtime effect unless keyspace fairness and its
+## global CPU gate are active.
+# max-read-cpu-ratio = 0
+
+## Virtual time charged before polling a task.
+## It is recommended to keep this much smaller than the YATP keyspace fair queue's
+## max virtual-time lag. Multiple read-pool workers can precharge the same
+## keyspace concurrently; a small value keeps the temporary global max
+## virtual-time advance bounded because later correction does not roll back that
+## global watermark.
+# slice-precharge-us = 0
+
+## Whether to use wall time instead of CPU time to calculate virtual time.
+# use-wall-time = true
+
+## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
+# max-tasks-per-keyspace = 2048
+
+## Wall time a read-pool task may poll before it cooperatively reschedules.
+## A shorter slice lets a keyspace that is behind on virtual time reach the
+## worker sooner, at the cost of rescheduling long tasks more often.
+# max-time-slice-us = 1000
 
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
@@ -263,6 +318,23 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
+## Number of range-scan keys between reschedule checks. Set to 0 to disable checkpoints owned by
+## the range-scan caller.
+# range-scan-reschedule-check-keys = 32
+
+## Wall time a range-scan coroutine may run between yields on the legacy path. It applies only
+## when keyspace fairness is not installing a poll-scoped slice for the request; see
+## `readpool.unified.keyspace-fairness.max-time-slice-us` for that case.
+# range-scan-max-time-slice-us = 3000
+
+## Number of BatchGet keys between fair-CPU checkpoints. Set to 0 to disable checkpoints owned by
+## the BatchGet loop.
+# batch-get-fairness-checkpoint-keys = 32
+
+## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
+## checkpoints owned by CloudStore.
+# cloud-store-fair-cpu-checkpoint-entries = 512
+
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
 ## value.
@@ -274,8 +346,10 @@
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
 
-## Whether to run transactional point-get value reads on the storage read pool. Enabling this
-## prevents potentially blocking disk or object-store reads from occupying gRPC threads.
+## Whether to run the entire storage-side transactional KvGet task on the read pool. This option
+## can be updated online. Keyspace fairness takes precedence and always routes this task through
+## the fair read pool. Read-pool admission can reject the task with ServerIsBusy when full. gRPC
+## request decoding and response encoding are outside this task.
 # enable-get-in-read-pool = false
 
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
@@ -1305,7 +1379,19 @@
 ## Keyspace IDs to ignore for resource control.
 # ignore-keyspace-ids = "[]"
 
+## Enable the legacy adaptive per-keyspace QPS/bytes scan limiter used by
+## Starter. This is separate from the newer CPU-token throttle and read-pool
+## keyspace fairness. Keep it false for RC-enabled Essential/Premium tiers.
+## Avoid enabling it together with resource-control.cpu-throttle.enabled,
+## because requests can be throttled by both mechanisms.
+# read-enabled = false
+
 ## Maximum CPU ratio for read operations.
+## With keyspace fairness disabled, the legacy read limiter immediately uses
+## online updates, matching the pre-fairness behavior; an existing global token
+## bucket is not resized. With keyspace fairness enabled, this ratio is a
+## startup bucket anchor and changes require restart. The fairness-specific
+## max-read-cpu-ratio setting can override it online for the fair path only.
 # max-read-cpu-ratio = 0.6
 
 ## Factor for maximum read bytes per core per second.
@@ -1314,8 +1400,13 @@
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
 
-## Maximum wait time for read limiter.
-# max-read-wait-time = "2s"
+## Maximum wait time for the legacy read limiter. Startup preserves the
+## historical 50ms limit; an online update applies a different configured value.
+# max-read-wait-time = "50ms"
+
+## Enable adaptive QPS/bytes limit calculation for the legacy read limiter.
+## This has no enforcement effect while read-enabled is false.
+# enable-qps-bytes-limiter = true
 
 ## Enable or disable transfer leader throttling.
 # transfer-leader-enabled = false
@@ -1327,6 +1418,8 @@
 
 [resource-control.cpu-throttle]
 ## Enable or disable CPU throttling feature (requires enabled = true).
+## Avoid enabling it together with resource-control.read-enabled, because
+## requests can be throttled by both mechanisms.
 # enabled = false
 
 ## Global CPU quota in millicores (1000 millicores = 1 CPU core).
@@ -1408,9 +1501,20 @@
 # enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# refill-interval = "100ms"
+## A shorter interval reduces token-wait latency while burst-window keeps the
+## maximum accumulated tokens independent of the refill cadence.
+## Restart required.
+# refill-interval = "10ms"
+
+## Maximum duration of CPU tokens retained by a bucket.
+## Must be greater than or equal to refill-interval.
+## Restart required.
+# burst-window = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
+## This applies only to the legacy CPU admission path. It is disabled while the
+## keyspace-fair global CPU gate is active so two feedback controls cannot
+## adjust the same global bucket.
 ## Hot update supported.
 # enable-dynamic-adjustment = false
 
