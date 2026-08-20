@@ -27,6 +27,7 @@ use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
 };
+use file_system::IoType;
 use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
@@ -3548,7 +3549,7 @@ impl StatusServer {
                 return Ok(bad_request_resp("file_id not found"));
             }
         };
-        let schema_file = match ctx.kvengine.load_schema_file(file_id).await {
+        let schema_file = match ctx.kvengine.load_schema_file(file_id, IoType::Other).await {
             Ok(file) => file,
             Err(e) => {
                 let msg = format!("failed to load schema file {:?}", e);

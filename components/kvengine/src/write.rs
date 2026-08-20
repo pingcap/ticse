@@ -6,6 +6,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
 use cloud_encryption::encryption_state_from_meta_bytes;
+use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -490,7 +491,7 @@ impl Engine {
         );
 
         if !shard.get_initial_flushed() {
-            self.load_unloaded_tables(shard.id, shard.ver, false)?;
+            self.load_unloaded_tables(shard.id, shard.ver, false, IoType::Import)?;
         }
         self.switch_mem_table(shard, snap_ver, false, write_seq);
         self.set_shard_active(shard.id, true);
