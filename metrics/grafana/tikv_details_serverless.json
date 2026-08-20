@@ -88666,7 +88666,7 @@
         "multi": true,
         "name": "keyspace_id",
         "options": [],
-        "query": "label_values({__name__=~\"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total\"}, keyspace_id)",
+        "query": "label_values({__name__=~\"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total|tikv_write_hard_cap_admitted_total\"}, keyspace_id)",
         "refresh": 2,
         "regex": null,
         "sort": 1,
