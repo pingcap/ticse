@@ -41,9 +41,9 @@ Tantivy 只返回完整组合查询接受的文档，不提供过滤前的文本
 - 未被持久化索引覆盖的行由条件式 `FtsBruteForceCondReader` 评估；索引读取链路
 不可用时由 full fallback `FtsBruteForceReader` 评估。fallback 结果与索引结果合并后，
 最后执行 row-store join。
-- CSE FTS reader 已生成并聚合独立的 `FtsRuntimeStats`；专属统计尚未进入
-`ExecuteStats` 或 `ExecutorExecutionSummary`，需要等待 `tipb` 协议字段和
-executor 传递链路完成。
+- CSE FTS reader 通过独立的 `FtsRuntimeStats` 采集并聚合运行统计，统计结果通过
+`ExecuteStats` 和 `ExecutorExecutionSummary` 传递到 TiFlash、TiDB。产品入口使用
+单独的展示字段名，不直接暴露底层协议字段名。
 
 关键代码路径：
 
@@ -81,10 +81,13 @@ executor 传递链路完成。
 | `row_lookup_time_sum_ns`          | 纳秒      | 实际调用 `FtsJoinReader::load_row_value` 的累计耗时。单次计时从调用前开始，到该调用成功或返回错误为止；包含 row key 构造、row-store iterator seek 和版本定位，以及必要的 Blob value 读取与解密；不包含 inner reader、行解码和投影物化。未发生回表及 full fallback `FtsBruteForceReader` 路径贡献 0。                            | 每次实际调用 `load_row_value` 的耗时使用普通加法求和，包括调用返回错误前已经发生的时间。                            | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
 | `full_fallback_shard_count`       | shard 次 | `shard_count` 中走 full fallback、完全没有启动索引路径的 shard 数。当前 full fallback 由 `FtsBruteForceReader` 实现；使用 `FtsBruteForceCondReader` 的条件式 fallback shard 不计入。                                                                                           | full fallback reader 实例加 1，再使用普通加法求和。                                            | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
 | `full_fallback_query_time_sum_ns` | 纳秒      | `shard_query_time_sum_ns` 中属于 full fallback shard 的累计活跃执行时间。计时边界与 `shard_query_time_sum_ns` 完全相同；当前由 `FtsQueryStatsReader` 包裹 `FtsBruteForceReader` 并累计每次 `try_read_block` 的耗时。                                                                | 每个 full fallback shard 在最外层 reader 同时增加 shard 总耗时和 full fallback 子集耗时，再使用普通加法求和。 | 跨 Cop task、跨 FTS 计划节点求和。                                                    |
+| `query_token_count`               | token   | 单个 FTS 计划节点的查询表达式经实际 parser/analyzer 处理后产生的查询 token 数。它是查询属性，同一节点下各 shard 和 Cop task 的值必须相同；不包含查询文本，也不表示索引文档 token 数。                                                                                                       | 每个执行摘要可重复携带同一个值；节点内取一个有效值并校验其他上报值一致，禁止按 shard 求和。                          | EXPLAIN 节点内取一个值；慢查询在不同 FTS 计划节点之间求和为 `Fts_total_tokens`。                    |
 
 
-所有计数器使用 `u64` 和普通算术运算。内部耗时统一使用纳秒。TiDB 可以按可读单位
-展示耗时，但写入 Prometheus 前必须转换为秒。
+除 `query_token_count` 和 `used_row_lookup` 外，所有计数器使用 `u64` 和普通加法聚合。
+`query_token_count` 在同一 FTS 计划节点内取一个值并校验一致，`used_row_lookup` 使用
+逻辑 OR。内部耗时统一使用纳秒。TiDB 可以按可读单位展示耗时，但写入 Prometheus 前
+必须转换为秒。
 
 ### 调用链路与计时范围
 
@@ -468,6 +471,55 @@ used_row_lookup = requires_row_lookup && fts_candidate_count > 0
 full fallback `FtsBruteForceReader` 没有 `FtsJoinReader`，因此
 `used_row_lookup = false`。
 
+对外的 `fts_row_lookup_rows` 不是新的底层计数器，而是由成对的
+`fts_candidate_count` 和 `used_row_lookup` 派生。必须在两者仍属于同一个最细粒度
+执行摘要时完成派生，再向 FTS 计划节点或 SQL 语句汇总：
+
+```text
+row_lookup_rows(summary) =
+  if summary.used_row_lookup then summary.fts_candidate_count else 0
+
+fts_row_lookup_rows(node) =
+  sum(row_lookup_rows(summary) for summary in node)
+```
+
+同一 FTS 计划节点的不同 Cop task 使用相同投影，是否需要 row-store lookup 一致；
+没有候选行的 task 即使计划要求回表，两个值也都为 0。不同 FTS 计划节点分别计算，
+EXPLAIN 不跨节点混合。慢查询在语句级汇总各节点已经派生好的回表行数。
+
+禁止先跨执行路径或跨 FTS 计划节点对 `used_row_lookup` 做逻辑 OR、对
+`fts_candidate_count` 求和，再用两者反推回表行数；这种顺序会丢失候选行与回表行为
+之间的对应关系。如果某一层会把 full fallback 和条件式回表路径合并到同一个摘要，
+也必须在合并前先派生并累加回表行数。
+
+### 查询 token 数
+
+`query_token_count` 是 FTS 查询属性，不是 shard 工作量。它统计单个 FTS 计划节点中
+查询词经该节点实际使用的 parser/analyzer 处理后产生的 token 总数。统计必须复用实际
+查询构造结果，不能为了可观测性再次执行分词，也不能上报查询文本。
+
+同一个 FTS 计划节点的 query、parser 和 analyzer 配置相同，因此所有 shard 和 Cop task
+上报的 token 数必须一致。节点内的聚合语义是“取一个并校验一致”，不是求和：
+
+```text
+fts_token_count(node) = one(query_token_count from node summaries)
+```
+
+TiDB 可以保存第一个已上报值，后续上报只用于一致性检查。不能用 0 同时表达“未上报”
+和“已上报且 token 数为 0”；协议接收端必须使用 optional 字段的 presence 区分二者。
+如果同一节点出现不一致值，该节点的 FTS summary 必须标记为无效，不能写入慢查询或
+Statement Summary。
+
+`query_token_count` 不在 EXPLAIN ANALYZE 中展示。慢查询在 SQL 语句边界对不同 FTS
+计划节点的节点值求和：
+
+```text
+Fts_total_tokens(statement) = sum(fts_token_count(node) for each FTS node)
+```
+
+同一查询词如果属于两个不同 FTS 计划节点，应按两个节点各自实际执行的 token 数分别
+计入；同一节点内部不能因 shard 或 Cop task 数量重复计算。
+
 ### 回表耗时
 
 `row_lookup_time_sum_ns` 只统计实际的 `FtsJoinReader::load_row_value` 调用，不统计整个
@@ -479,10 +531,15 @@ inner reader 的索引查询、merge + MVCC、fallback 评估，也不会包含�
 0，标志为 false。调用返回 NotFound、Deleted 或错误时，已经发生的耗时仍应累计，
 标志也为 true。
 
-O1 不展示“平均单行回表耗时”。完整成功的单个条件式路径中，回表次数可由
-`fts_candidate_count` 推导；但跨 Cop task 聚合时，`fts_candidate_count` 还可能
-包含 full fallback 路径的输出，不能作为 `row_lookup_time_sum_ns` 的统一分母。如果
-后续需要准确的平均值，应增加独立的 `row_lookup_count`。
+完整成功执行时，对外的平均单行回表耗时可以使用已经按上述规则派生并汇总的
+`fts_row_lookup_rows` 作为分母：
+
+```text
+fts_row_lookup_time / fts_row_lookup_rows
+```
+
+回表行数为 0 时该值不可用。不能直接用未区分执行路径的 `fts_candidate_count` 作为
+`row_lookup_time_sum_ns` 的分母。
 
 因此不能仅根据请求中存在 `top_k`，就将 `fts_candidate_count` 解释为
 “TopK 行数”。是否经过本地 TopK 取决于实际执行路径；最终 SQL TopK 行数应使用
@@ -543,10 +600,12 @@ pub struct FtsRuntimeStats {
     pub fts_candidate_count: u64,
     pub row_lookup_time_sum_ns: u64,
     pub used_row_lookup: bool,
+    pub query_token_count: Option<u64>,
 }
 ```
 
-`FtsRuntimeStats::merge` 对累计字段使用普通加法，对 `used_row_lookup` 使用逻辑 OR。
+`FtsRuntimeStats::merge` 对累计字段使用普通加法，对 `used_row_lookup` 使用逻辑 OR；
+`query_token_count` 保留一个已上报值并校验所有非空值相同，不能相加。
 
 reader wrapper 必须提供快照式统计：重复调用 `runtime_stats()` 返回相同累计值，
 且不会修改内部状态。当 reader 被消费完或替换时，owner 只能将该快照合并一次。
@@ -557,33 +616,35 @@ reader wrapper 必须提供快照式统计：重复调用 `runtime_stats()` 返�
 在 `tipb.ExecutorExecutionSummary` 中增加可选 FTS 明细：
 
 ```proto
-message FtsExecutionSummary {
-  uint64 index_query_time_sum_ns = 1;
-  uint64 shard_count = 2;
-  uint64 full_fallback_shard_count = 3;
-  uint64 tantivy_index_count = 4;
-  uint64 merge_mvcc_time_sum_ns = 5;
-  uint64 merge_mvcc_output_count = 6;
-  uint64 index_hit_count = 7;
-  uint64 unindexed_read_count = 8;
-  uint64 fallback_eval_count = 9;
-  uint64 fallback_eval_time_sum_ns = 10;
-  uint64 fallback_match_count = 11;
-  uint64 fts_candidate_count = 12;
-  uint64 row_lookup_time_sum_ns = 13;
-  bool used_row_lookup = 14;
-  uint64 shard_query_time_sum_ns = 15;
-  uint64 full_fallback_query_time_sum_ns = 16;
-  uint64 unindexed_read_time_sum_ns = 17;
+message FTSExecutionSummary {
+  optional uint64 index_query_time_sum_ns = 1;
+  optional uint64 shard_count = 2;
+  optional uint64 full_fallback_shard_count = 3;
+  optional uint64 tantivy_index_count = 4;
+  optional uint64 merge_mvcc_time_sum_ns = 5;
+  optional uint64 merge_mvcc_output_count = 6;
+  optional uint64 index_hit_count = 7;
+  optional uint64 unindexed_read_count = 8;
+  optional uint64 fallback_eval_count = 9;
+  optional uint64 fallback_eval_time_sum_ns = 10;
+  optional uint64 fallback_match_count = 11;
+  optional uint64 fts_candidate_count = 12;
+  optional uint64 row_lookup_time_sum_ns = 13;
+  optional bool used_row_lookup = 14;
+  optional uint64 shard_query_time_sum_ns = 15;
+  optional uint64 full_fallback_query_time_sum_ns = 16;
+  optional uint64 unindexed_read_time_sum_ns = 17;
+  optional uint64 query_token_count = 18;
 }
 
 message ExecutorExecutionSummary {
   // 保留现有字段不变。
-  FtsExecutionSummary fts = <new field number>;
+  optional FTSExecutionSummary fts = 11;
 }
 ```
 
-字段编号必须在 `tipb` 仓库中分配；本文档不在本地预留编号。
+新增字段编号必须在 `tipb` 仓库中分配。所有字段保持 optional，以区分“旧版本未上报”
+和“已上报且值为 0”。
 
 `ExecuteStats` 必须为每个 executor 保存一个 FTS summary slot，与
 `summary_per_executor` 对齐。只有携带 `FtsQueryInfo` 的 table-scan executor
@@ -623,6 +684,10 @@ evaluator，但仍有识别行、score 处理和结果输出等 self time。
 `17,000,000 ns` 是包含 child reader 的耗时，不能与 `12,000,000 ns` 或
 `3,000,000 ns` 相加。
 
+如果 task A 和 task B 都上报 `query_token_count = 3`，该 FTS 计划节点的 token 数仍为
+3，而不是 6；TiDB 保存一个值并检查二者一致。两个 task 都实际发生回表，因此该节点的
+`fts_row_lookup_rows = 50 + 40 = 90`。
+
 上例中两个 task 都启动了索引路径，因此 full fallback shard 数和查询耗时均为 0。
 如果 task B 改走 full fallback，计划节点的 `shard_count` 仍为 2，
 `full_fallback_shard_count` 变为 1，task B 的 `13,000,000 ns` 同时计入
@@ -631,18 +696,121 @@ evaluator，但仍有识别行、score 处理和结果输出等 self time。
 `(25,000,000 - 13,000,000) / (2 - 1) = 12,000,000 ns`。其他路径相关字段应按实际
 full fallback 执行重新统计。
 
+task B 改走 full fallback 后不再发生独立 row-store lookup；必须在合并前将 task B 的
+回表行数派生为 0。此时节点的 `fts_row_lookup_rows` 为 task A 的 50，不能先对两个 task
+的 `used_row_lookup` 做 OR 后再把 FTS 输出 90 全部解释为回表行数。
+
 如果 task B 运行在旧 CSE 上，因而没有 FTS 明细，可以展示 task A 的可用值用于诊断，
 但必须将计划节点标记为 `partial (1/2)`。不完整数值不得混入完整的
 Statement Summary 聚合。
 
 ## 产品入口映射
 
+底层协议字段保持精确的采集边界和 `_sum_ns` / `_count` 命名。TiDB 在其上构造统一的
+产品展示模型，EXPLAIN ANALYZE、慢查询和 Statement Summary 都从该模型取值，不能各自
+重复实现派生公式。
+
+### 聚合层级
+
+- Cop task 内：对普通计数和累计耗时求和；回表行数必须在
+  `fts_candidate_count` 与对应的 `used_row_lookup` 尚未失去配对关系时派生。
+- 单个 FTS 计划节点内：跨该节点的 Cop task 求和。`query_token_count` 例外，只取一个
+  上报值并检查其他值一致。EXPLAIN ANALYZE 每个 FTS 节点独立展示。
+- SQL 语句内：慢查询对不同 FTS 计划节点的数值求和；其中 token 数先在节点内去重，
+  再在节点间求和。
+- partial summary 可以在 EXPLAIN 中附带 `partial` 标志用于诊断，但不能进入慢查询或
+  Statement Summary，避免把缺失值解释为 0。
+
+### EXPLAIN ANALYZE 字段
+
+标准格式在每个 FTS 计划节点的 `execution info` 中展示以下扁平字段。时间采用 TiDB
+现有的人类可读格式；不同 FTS 节点独立展示，不能跨节点汇总后再回填。
+
+| 字段 | 来源 | 定义 |
+| --- | --- | --- |
+| `fts_query_time` | TiDB FTS 计划节点计时 | 单个物理 FTS 计划节点从开始调度其 Cop task 到该节点本次执行完成的累计墙钟耗时，包含任务调度、RPC、等待和结果处理。它不是协议字段，也不是所有 shard 活跃时间之和。 |
+| `fts_shards` | `shard_count` | 该 FTS 节点实际执行的 shard 总次数；索引路径和 full fallback 路径都计入。 |
+| `fts_time` | `shard_query_time_sum_ns` | 该节点所有 shard 最外层 FTS reader 的累计活跃执行时间之和。不同 shard 可以并行，因此它不是节点墙钟时间。 |
+| `fts_index_reads` | `tantivy_index_count` | 该节点实际调用 Tantivy `search_new` 的 index 实例次数，跨所有 shard 求和；一个 shard 可以读取多个 index 实例。 |
+| `fts_index_time` | `index_query_time_sum_ns` | 该节点索引路径的累计耗时，包含 delta source 构建或加载、Tantivy 查询、索引命中 MVCC 和结果 Block 构造；不是纯 `search_new` 耗时。 |
+| `fts_index_rows` | `index_hit_count` | 完整下推查询、范围检查和索引 source 间 MVCC 处理后，索引路径实际交给 Merge 的行数。 |
+| `fts_unindexed_time` | `unindexed_read_time_sum_ns + fallback_eval_time_sum_ns` | 未索引 child 的 seek/read 耗时与 fallback reader self time 之和。两者互不重叠；该值不包含 Merge 排序和 MVCC 过滤，而且 fallback self time 可能包含识别行及本地 TopK 等处理，因此不能描述为纯 evaluator 耗时或完整的 unindexed 端到端耗时。 |
+| `fts_unindexed_scan_rows` | `fallback_eval_count` | 未索引数据中实际调用 brute-force evaluator 的行数；携带非 NULL score 的索引行不计入。 |
+| `fts_unindexed_match_rows` | `fallback_match_count` | `fts_unindexed_scan_rows` 中 evaluator 判定匹配的行数，在本地 TopK 或最终输出裁剪前统计。 |
+| `fts_row_lookup_rows` | 由 `fts_candidate_count` 和 `used_row_lookup` 派生 | 该节点实际调用 row-store lookup 的行数。每个最细粒度摘要在发生回表时取其 `fts_candidate_count`，未发生回表时取 0，然后在节点内求和。 |
+| `fts_row_lookup_time` | `row_lookup_time_sum_ns` | 该节点实际调用 `FtsJoinReader::load_row_value` 的累计耗时，包含 row key 构造、row-store seek、版本定位及必要的 Blob 读取和解密，不包含回表后的解码和投影物化。 |
+
+`fts_query_time` 和 `fts_time` 的计时边界不同，不保证前者小于或等于后者。
+`fts_time / fts_query_time` 只能作为有效 shard 并发度的近似信号，不能当作严格受
+`[1, fts_shards]` 约束的指标。
+
+标准格式的省略规则：
+
+- 没有未索引数据读取或评估工作时，省略 `fts_unindexed_time`、
+  `fts_unindexed_scan_rows` 和 `fts_unindexed_match_rows`。
+- 没有实际回表时，省略 `fts_row_lookup_time`；`fts_row_lookup_rows` 仍展示为 0。
+- `query_token_count` 不在 EXPLAIN ANALYZE 中展示。
+
+`EXPLAIN ANALYZE FORMAT = "tidb_json"` 使用相同语义和省略规则。计数和行数字段保持
+原名并输出无符号整数；时间字段输出纳秒整数并使用 `_ns` 后缀：
+
+```text
+fts_query_time_ns
+fts_time_ns
+fts_index_time_ns
+fts_unindexed_time_ns
+fts_row_lookup_time_ns
+```
+
+### 慢查询字段
+
+慢查询只记录完整的 statement-level FTS 汇总。所有时间字段使用秒；计数、行数和 token
+数使用整数。不同 FTS 计划节点之间使用普通加法，`Fts_total_tokens` 使用“节点内取一、
+节点间求和”的特殊规则。
+
+| 字段 | 类型 | 语句级定义 |
+| --- | --- | --- |
+| `Fts_total_tokens` | INT | 各 FTS 计划节点的查询 token 数之和。同一节点下重复上报的 token 数只取一个并校验一致，不按 shard 或 Cop task 求和。 |
+| `Fts_query_time` | DOUBLE | 各 FTS 计划节点 `fts_query_time` 的累计值，单位秒。它是节点墙钟耗时之和，不等于整条 SQL 的墙钟时间；多个节点并行时也可能大于 `Query_time`。 |
+| `Fts_shards` | INT | 各 FTS 计划节点实际执行的 shard 次数之和。 |
+| `Fts_time` | DOUBLE | 各节点所有 shard 累计活跃执行时间之和，单位秒。 |
+| `Fts_index_reads` | INT | 各节点实际查询的 Tantivy index 实例次数之和。 |
+| `Fts_index_time` | DOUBLE | 各节点索引路径累计耗时之和，单位秒。 |
+| `Fts_index_rows` | INT | 各节点索引路径实际交给 Merge 的行数之和。 |
+| `Fts_unindexed_time` | DOUBLE | 各节点未索引 child seek/read 耗时与 fallback self time 之和，单位秒；没有未索引工作时为 0。 |
+| `Fts_unindexed_scan_rows` | INT | 各节点实际执行 brute-force evaluator 的未索引行数之和。 |
+| `Fts_unindexed_match_rows` | INT | 各节点在 TopK 或最终输出裁剪前由 evaluator 判定匹配的未索引行数之和。 |
+| `Fts_row_lookup_rows` | INT | 各节点实际 row-store lookup 行数之和；每个节点先从配对的 `fts_candidate_count` 和 `used_row_lookup` 派生，再进行语句级求和。 |
+| `Fts_row_lookup_time` | DOUBLE | 各节点实际 row-store lookup 累计耗时之和，单位秒。 |
+
+这些字段同时映射到 `INFORMATION_SCHEMA.SLOW_QUERY` 和
+`INFORMATION_SCHEMA.CLUSTER_SLOW_QUERY` 的同名列。没有 FTS 计划节点的语句不输出
+FTS 慢日志段；有 FTS 节点但某条路径未执行时，对应慢查询字段记录为 0，不使用 EXPLAIN
+的省略规则。
+
+### 不直接暴露的底层字段
+
+以下字段继续保留在协议和内部诊断中，但不进入最新的 EXPLAIN 或慢查询公共字段集合：
+
+- `full_fallback_shard_count`、`full_fallback_query_time_sum_ns`
+- `merge_mvcc_time_sum_ns`、`merge_mvcc_output_count`
+- `unindexed_read_count`
+- `fts_candidate_count`、`used_row_lookup`
+
+不能仅由 `fts_index_reads = 0` 推断任意查询中的 full fallback shard 数；一个节点可能
+同时包含索引路径和 full fallback 路径。`fts_candidate_count` 仍是本地 TopK 或匹配
+过滤之后的候选输出数，不应在未发生回表时展示成 `fts_row_lookup_rows`。
+
+### Statement Summary
+
+Statement Summary 在 O2 阶段继续复用相同的 statement-level FTS 汇总。必须从纳秒原始
+值计算 AVG/MAX，不能从慢查询已经转换为秒的字符串反向解析；partial 或 token 不一致的
+summary 不参与聚合。
+
+### 监控指标映射
 
 | 产品入口                                       | O1 阶段数据                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `EXPLAIN ANALYZE`                          | 每个 FTS 节点展示 `fts_shard_query_time_sum`、`fts_full_fallback_query_time_sum`、`fts_index_query_time_sum`、`fts_shard_count`、`fts_full_fallback_shard_count`、`fts_tantivy_index_count`、`fts_merge_mvcc_time_sum`、`fts_unindexed_read_time_sum`、`fts_fallback_eval_time_sum`、`fts_row_lookup_time_sum`、`fts_unindexed_read_count`、派生的 merge + MVCC 输入、`fts_merge_mvcc_output_count`、完整查询、full fallback、条件式路径及各阶段的平均 shard 耗时、full fallback 比例和 `fts_tantivy_indexes_per_indexed_shard`、`fts_index_hit_count`、`fts_fallback_eval_count`、`fts_fallback_match_count`、fallback 命中率、派生的 TopK 前合格行数、`fts_candidate_count`、`fts_used_row_lookup`，必要时附加 partial 标志 |
-| 慢查询                                        | 相同累计值和派生值，时间字段转换为秒                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Statement Summary                          | O2 实现；继续复用 TiDB 语句级 FTS 明细，包括 `fts_tantivy_index_count`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `fts_shard_query_duration_seconds`         | 以秒观察每个已完成 shard 最外层 FTS reader 的累计活跃执行时间；histogram 的 `_sum` 和 `_count` 分别对应 `shard_query_time_sum_ns` 转换后的秒数和 `shard_count`，两者相除得到平均完整 shard 查询耗时                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `fts_full_fallback_query_duration_seconds` | 以秒观察每个已完成 full fallback shard 最外层 FTS reader 的累计活跃执行时间；histogram 的 `_sum` 和 `_count` 分别对应 `full_fallback_query_time_sum_ns` 转换后的秒数和 `full_fallback_shard_count`                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `fts_index_query_duration_seconds`         | 以秒观察每个已完成索引路径 shard 的耗时；histogram 的 `_sum` 和 `_count` 分别对应累计耗时和 `shard_count - full_fallback_shard_count`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
