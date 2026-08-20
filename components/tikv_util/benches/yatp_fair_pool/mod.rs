@@ -530,7 +530,7 @@ impl MetricCounters {
             task_slice_schedule_interval_slices: HistogramVec::new(
                 prometheus::HistogramOpts::new(
                     "bench_yatp_fair_pool_keyspace_task_slice_schedule_interval_slices",
-                    "bench best-effort yatp fair pool task slices scheduled between keyspace slices; stale concurrent pops record zero",
+                    "bench best-effort yatp fair pool task slices scheduled after queue entry or the previous same-keyspace pop, whichever is later; stale concurrent pops record zero",
                 ),
                 &["name", "keyspace_id"],
             )

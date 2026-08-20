@@ -96,7 +96,7 @@ impl KeyspaceMetricStore {
         let task_slice_schedule_interval_slices = HistogramVec::new(
             HistogramOpts::new(
                 "yatp_sim_keyspace_task_slice_schedule_interval_slices",
-                "Best-effort globally scheduled task slices between consecutive slices from one keyspace; the first pop starts at fair-queue creation and stale concurrent pops record zero",
+                "Best-effort globally scheduled task slices after queue entry or the previous same-keyspace pop, whichever is later; stale concurrent pops record zero",
             )
             .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_COUNT_BUCKETS.to_vec()),
             &["keyspace_id"],
