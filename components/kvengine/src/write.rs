@@ -392,7 +392,14 @@ impl Engine {
 
         let txn_file = wb.take_prepared_txn_file().unwrap_or_else(|| {
             self.txn_chunk_mgr
-                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_state)
+                .load_txn_file_from_ref(
+                    shard.id,
+                    shard.ver,
+                    &txn_file_ref,
+                    true,
+                    encryption_state,
+                    IoType::ForegroundWrite,
+                )
                 .unwrap()
         });
 

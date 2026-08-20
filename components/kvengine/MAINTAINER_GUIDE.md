@@ -699,6 +699,13 @@ Why:
   startup and recovery paths are not implicitly classified as replication.
 - Generic on-demand loaders also require a caller-selected I/O type. Foreground
   apply uses `ForegroundWrite`, while native restore uses `Import`.
+- Remote table, schema, and transaction-chunk materialization reads carry that
+  I/O type explicitly across async task boundaries and report logical DFS
+  payload bytes and transport latency by I/O type. Do not use a thread-local
+  I/O guard across an async await point.
+- Transaction-chunk local persistence uses the same I/O type for OS I/O
+  accounting. It does not request tokens from the shared `IoRateLimiter`;
+  enabling throttling is a separate policy change.
 
 Why:
 

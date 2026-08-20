@@ -2613,7 +2613,11 @@ impl Applier {
                 .observe(duration_to_sec(start.saturating_elapsed()));
             fail_point!("before_prepare_txn_file_worker", |_| {});
             if let Err(err) = txn_chunk_manager
-                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state.clone())
+                .prepare_txn_chunks(
+                    txn_file_ref.chunk_ids.clone(),
+                    encryption_state.clone(),
+                    IoType::Replication,
+                )
             {
                 // We can't handle the error here, just panic.
                 panic!(
@@ -2628,6 +2632,7 @@ impl Applier {
                     &txn_file_ref,
                     true,
                     encryption_state,
+                    IoType::Replication,
                 )
                 .unwrap_or_else(|err| {
                     panic!(
@@ -4129,7 +4134,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
     }
 

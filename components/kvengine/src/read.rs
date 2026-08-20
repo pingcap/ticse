@@ -402,6 +402,7 @@ impl SnapAccess {
                     shard_ver,
                     refs.get_txn_file_refs(),
                     encryption_key.to_encryption_state(),
+                    IoType::ForegroundRead,
                 )
             })
             .await
@@ -4511,8 +4512,8 @@ mod tests {
 
     use crate::{
         ChangeSet, DEL_PREFIXES_KEY, DeletePrefixes, ENCRYPTION_META_KEY, EXTRA_CF,
-        GLOBAL_SHARD_END_KEY, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange, SnapAccess,
-        TXN_FILE_REF, UserMeta, WRITE_CF,
+        GLOBAL_SHARD_END_KEY, IoType, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange,
+        SnapAccess, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, FileType, InMemFs},
@@ -4886,7 +4887,7 @@ mod tests {
             ))
             .unwrap();
         txn_chunk_manager
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
         let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
 
