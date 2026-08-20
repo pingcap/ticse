@@ -40,7 +40,7 @@ use crate::{
     },
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
     meta::FileMeta,
-    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC},
+    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC, observe_materialization_remote_read},
     table::{
         BoundedDataSet, Error as TableError,
         file::{FdCache, File, InMemFile, LocalFile},
@@ -430,6 +430,7 @@ impl EngineCore {
                 cs.shard_ver,
                 &lock_txn_file_refs,
                 encryption_state.clone(),
+                io_type,
             )?;
             info!(
                 "{} is preparing change set, load lock txn files", tag;
@@ -595,6 +596,7 @@ impl EngineCore {
                     fs,
                     id,
                     fm,
+                    io_type,
                     prepare_type,
                     opts,
                     tag,
@@ -637,6 +639,7 @@ impl EngineCore {
         fs: Arc<dyn dfs::Dfs>,
         id: u64,
         fm: FileMeta,
+        io_type: IoType,
         prepare_type: FilePrepareType,
         opts: dfs::Options,
         tag: ShardTag,
@@ -690,12 +693,12 @@ impl EngineCore {
             };
             let res = match prepare_type {
                 FilePrepareType::Local { .. } => {
-                    Self::load_remote_table(id, fm.file_type, opts, fs.as_ref())
+                    Self::load_remote_table(id, fm.file_type, opts, fs.as_ref(), io_type)
                         .await
                         .map(|local_data| PreparedFileResult::Local { local_data })
                 }
                 FilePrepareType::Ia => {
-                    Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref())
+                    Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref(), io_type)
                         .await
                         .map(|table_meta_data| PreparedFileResult::Ia { table_meta_data })
                 }
@@ -706,6 +709,7 @@ impl EngineCore {
                         &fm,
                         opts,
                         fs.as_ref(),
+                        io_type,
                         table_meta_file,
                         current_ts.unwrap(),
                         spec,
@@ -1142,10 +1146,25 @@ impl EngineCore {
         ftype: FileType,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
+        io_type: IoType,
     ) -> Result<Bytes> {
-        fs.read_file(id, opts.with_type(ftype))
-            .await
-            .map_err(Into::into)
+        Self::read_remote_file(id, opts.with_type(ftype), fs, io_type).await
+    }
+
+    async fn read_remote_file(
+        id: u64,
+        opts: dfs::Options,
+        fs: &dyn dfs::Dfs,
+        io_type: IoType,
+    ) -> Result<Bytes> {
+        let start_time = Instant::now_coarse();
+        let result = fs.read_file(id, opts).await.map_err(Into::into);
+        observe_materialization_remote_read(
+            io_type,
+            result.as_ref().ok().map(Bytes::len),
+            start_time.saturating_elapsed(),
+        );
+        result
     }
 
     fn save_and_open_table(
@@ -1175,13 +1194,13 @@ impl EngineCore {
         fm: &FileMeta,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
+        io_type: IoType,
     ) -> Result<Bytes> {
         let opts = opts
             .with_type(fm.file_type)
             .with_start_off(fm.table_meta_off as u64);
-        fs.read_file(id, opts)
+        Self::read_remote_file(id, opts, fs, io_type)
             .await
-            .map_err(Into::into)
             .and_then(|data| validate_table_meta_off(tag, id, fm, data))
     }
 
@@ -1270,6 +1289,7 @@ impl EngineCore {
         fm: &FileMeta,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
+        io_type: IoType,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: u64,
         spec: StorageClassSpec,
@@ -1279,7 +1299,7 @@ impl EngineCore {
         let table_meta_file = if let Some(table_meta_file) = table_meta_file {
             table_meta_file
         } else {
-            let table_meta = Self::load_remote_table_meta(tag, id, fm, opts, fs).await?;
+            let table_meta = Self::load_remote_table_meta(tag, id, fm, opts, fs, io_type).await?;
             Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
@@ -1292,7 +1312,7 @@ impl EngineCore {
         let table_data = if target_sc.is_ia() {
             None
         } else {
-            Some(Self::load_remote_table(id, fm.file_type, opts, fs).await?)
+            Some(Self::load_remote_table(id, fm.file_type, opts, fs, io_type).await?)
         };
         Ok(PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1370,7 +1390,7 @@ impl EngineCore {
             }
         }
         let opts = dfs::Options::default().with_type(FileType::Schema);
-        let data = self.fs.read_file(id, opts).await?;
+        let data = Self::read_remote_file(id, opts, self.fs.as_ref(), io_type).await?;
         let in_mem_file = InMemFile::new(id, data.clone());
         let schema_file = SchemaFile::open(Arc::new(in_mem_file))?;
         match self.schema_files.entry(id) {
@@ -1617,24 +1637,197 @@ struct LoadRemoteResult {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "failpoints")]
-    use std::time::Duration;
-    use std::{str::FromStr, sync::Arc};
+    use std::{str::FromStr, sync::Arc, time::Duration};
 
     use bytes::Bytes;
     use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, FieldTypeTp};
+    use tikv_util::config::ReadableSize;
 
     use super::*;
-    #[cfg(feature = "failpoints")]
-    use crate::limiter::DfsLoadLimiter;
-    use crate::table::{
-        columnar::{new_common_handle_column_info, new_version_column_info},
-        schema_file::{Schema, SchemaBuf, build_schema_file},
+    use crate::{
+        ia::transition::TransitionLimiter,
+        limiter::DfsLoadLimiter,
+        metrics::{
+            ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES,
+            ENGINE_MATERIALIZATION_REMOTE_READ_DURATION,
+        },
+        table::{
+            columnar::{new_common_handle_column_info, new_version_column_info},
+            schema_file::{Schema, SchemaBuf, build_schema_file},
+        },
     };
 
     #[test]
     fn test_prepare_opts_default_to_other_io() {
         assert_eq!(PrepareOpts::default().io_type, IoType::Other);
+    }
+
+    #[test]
+    fn test_remote_read_metrics_use_explicit_io_type() {
+        let fs = MockDfs::new(2048);
+        // Use a class that no other prepare test emits, so global metric deltas
+        // remain deterministic when the test suite runs concurrently.
+        let io_type = IoType::LoadBalance;
+        let label = io_type.as_str();
+        let bytes = ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[label])
+            .get();
+        let reads = ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+            .with_label_values(&[label, "success"])
+            .get_sample_count();
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let data = EngineCore::load_remote_table(
+                1,
+                FileType::Sst,
+                dfs::Options::default(),
+                &fs,
+                io_type,
+            )
+            .await
+            .unwrap();
+            assert_eq!(data.len(), 2048);
+        });
+
+        assert_eq!(
+            ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+                .with_label_values(&[label])
+                .get(),
+            bytes + 2048
+        );
+        assert_eq!(
+            ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+                .with_label_values(&[label, "success"])
+                .get_sample_count(),
+            reads + 1
+        );
+    }
+
+    #[test]
+    fn test_remote_read_error_records_no_logical_bytes() {
+        let fs = MockDfs::failing();
+        let io_type = IoType::Gc;
+        let label = io_type.as_str();
+        let bytes = ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[label])
+            .get();
+        let errors = ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+            .with_label_values(&[label, "error"])
+            .get_sample_count();
+
+        let result =
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(EngineCore::load_remote_table(
+                    1,
+                    FileType::Sst,
+                    dfs::Options::default(),
+                    &fs,
+                    io_type,
+                ));
+
+        result.unwrap_err();
+        assert_eq!(
+            ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+                .with_label_values(&[label])
+                .get(),
+            bytes
+        );
+        assert_eq!(
+            ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+                .with_label_values(&[label, "error"])
+                .get_sample_count(),
+            errors + 1
+        );
+    }
+
+    #[test]
+    fn test_load_file_from_remote_forwards_io_type() {
+        let file_size = 1024;
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(MockDfs::new(file_size));
+        let cfg = KvEngineConfig::default();
+        let opts = Options::default();
+        let limiter = DfsLoadLimiter::new(&cfg, &opts);
+        let transition_limiter = TransitionLimiter::new(ReadableSize(0), 1, Duration::from_secs(1));
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let io_type = IoType::Export;
+        let label = io_type.as_str();
+        let bytes = ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[label])
+            .get();
+
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(EngineCore::load_file_from_remote(
+                limiter,
+                fs,
+                1,
+                FileMeta {
+                    file_type: FileType::Sst,
+                    ..Default::default()
+                },
+                io_type,
+                FilePrepareType::Local {
+                    transit_from_ia: false,
+                },
+                dfs::Options::default(),
+                ShardTag::new(1, IdVer::new(1, 1)),
+                None,
+                None,
+                transition_limiter,
+                tx,
+            ));
+
+        rx.recv().unwrap().unwrap();
+        assert_eq!(
+            ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+                .with_label_values(&[label])
+                .get(),
+            bytes + file_size as u64
+        );
+    }
+
+    #[test]
+    fn test_load_schema_file_observes_remote_read() {
+        let schema = Schema::new(SchemaBuf::new(
+            10,
+            new_common_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(3, true)],
+            vec![],
+            0,
+            vec![],
+            vec![],
+            StorageClassSpec::default(),
+            None,
+        ));
+        let file_data = build_schema_file(1, 100, vec![schema], 0);
+        let file_size = file_data.len() as u64;
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(MockDfs::with_data(file_data));
+        let cfg = KvEngineConfig::default();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
+        let limiter = DfsLoadLimiter::new(&cfg, &opts);
+        let core = EngineCore::new_for_test(fs, limiter, Arc::new(opts));
+        let io_type = IoType::Compaction;
+        let label = io_type.as_str();
+        let bytes = ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[label])
+            .get();
+
+        let schema_file = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(core.load_schema_file(10, io_type))
+            .unwrap();
+
+        assert_eq!(schema_file.get_file_id(), 10);
+        assert_eq!(
+            ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+                .with_label_values(&[label])
+                .get(),
+            bytes + file_size
+        );
     }
 
     #[test]
@@ -1766,13 +1959,31 @@ mod tests {
 
     // Mock DFS implementation for testing
     struct MockDfs {
-        file_size: usize,
+        file_data: Bytes,
+        fail_read: bool,
     }
 
     impl MockDfs {
         #[allow(unused)]
         fn new(file_size: usize) -> Self {
-            Self { file_size }
+            Self {
+                file_data: Bytes::from(vec![0u8; file_size]),
+                fail_read: false,
+            }
+        }
+
+        fn with_data(file_data: Vec<u8>) -> Self {
+            Self {
+                file_data: file_data.into(),
+                fail_read: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                file_data: Bytes::new(),
+                fail_read: true,
+            }
         }
     }
 
@@ -1783,12 +1994,14 @@ mod tests {
         }
 
         async fn size(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<u64> {
-            Ok(self.file_size as u64)
+            Ok(self.file_data.len() as u64)
         }
 
         async fn read_file(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<Bytes> {
-            let data = vec![0u8; self.file_size];
-            Ok(Bytes::from(data))
+            if self.fail_read {
+                return Err(dfs::Error::Other("injected read error".to_owned()));
+            }
+            Ok(self.file_data.clone())
         }
 
         async fn exists(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<bool> {
