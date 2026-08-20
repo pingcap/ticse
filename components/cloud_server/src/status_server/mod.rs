@@ -12,10 +12,10 @@ use std::{
     ops,
     str::{self, FromStr},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
@@ -42,7 +42,7 @@ use hyper::{
 use keys::next_key;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag,
-    WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
+    SnapAccess, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
     dfs::FileType,
     table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
     util::new_table_create_pb,
@@ -94,17 +94,23 @@ use tikv_util::{
     metrics::{dump, dump_to},
     shutdown_runtimes,
     store::find_peer,
-    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+    sys::{
+        SysQuota,
+        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+    },
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::{Builder, Runtime},
-    sync::oneshot::{self, Receiver, Sender},
+    sync::{
+        Notify, OwnedSemaphorePermit, Semaphore,
+        oneshot::{self, Receiver, Sender},
+    },
     task::JoinSet,
 };
-use txn_types::TsSet;
+use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     server::Result,
@@ -227,6 +233,24 @@ const SNAPSHOT_LOCK_CHECK_ERROR: &str = "error";
 const SNAPSHOT_PAYLOAD_MEMTABLE: &str = "memtable";
 const SNAPSHOT_PAYLOAD_SNAPSHOT: &str = "snapshot";
 const SNAPSHOT_PAYLOAD_RESPONSE: &str = "response";
+/// Current metadata-only file-reference response version.
+pub const ONLINE_SNAPSHOT_CAPABILITY_VERSION: u32 = 1;
+const ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
+const ONLINE_SNAPSHOT_MEMORY_AMPLIFICATION: usize = 2;
+const ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES: usize = 16 * 1024 * 1024;
+const ONLINE_SNAPSHOT_MEMORY_BUDGET_BYTES: usize =
+    ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES * ONLINE_SNAPSHOT_MEMORY_AMPLIFICATION;
+const ONLINE_SNAPSHOT_MEMORY_PERMITS: usize =
+    ONLINE_SNAPSHOT_MEMORY_BUDGET_BYTES / ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES;
+const ONLINE_SNAPSHOT_PREPARE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const ONLINE_SNAPSHOT_BACKUP_TS_TTL: Duration = Duration::from_secs(60 * 60);
+const RESTORE_SHARD_FENCE_TTL: Duration = Duration::from_secs(60);
+const RESTORE_SHARD_FENCE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bounds for caller-controlled online-snapshot waits and renewable
+/// leases. Besides limiting resource retention, these keep durations within
+/// the range supported by platform timers.
+const ONLINE_SNAPSHOT_MAX_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const ONLINE_SNAPSHOT_MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 // When doing unsafe recover, add this delta to term and last_index.
 const UNSAFE_RECOVER_DELTA: u64 = 64;
@@ -251,6 +275,17 @@ fn observe_snapshot_payload_bytes(part: &'static str, bytes: usize) {
     SNAPSHOT_PAYLOAD_BYTES
         .with_label_values(&[part])
         .observe(bytes as f64);
+}
+
+fn online_snapshot_dump_concurrency(cpu_cores: f64) -> usize {
+    ((cpu_cores / 2.0) as usize).max(1)
+}
+
+fn online_snapshot_memory_permits(mem_table_kv_size: usize) -> u32 {
+    mem_table_kv_size
+        .saturating_mul(ONLINE_SNAPSHOT_MEMORY_AMPLIFICATION)
+        .div_ceil(ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES)
+        .clamp(1, ONLINE_SNAPSHOT_MEMORY_PERMITS) as u32
 }
 
 #[derive(Serialize, Deserialize)]
@@ -295,6 +330,228 @@ pub struct EncryptionMetaSyncLatestResponse {
     pub file_id: u64,
     pub data_key_id: u32,
     pub synced: bool,
+}
+
+/// One typed immutable file reference in an online snapshot metadata response.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnlineSnapshotFileRef {
+    pub file_type: u8,
+    pub file_id: u64,
+}
+
+/// Metadata-only referenced-file response for one coherent shard snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnlineSnapshotFileRefsResponse {
+    pub version: u32,
+    pub store_id: u64,
+    pub shard_id: u64,
+    pub shard_ver: u64,
+    pub outer_start: Vec<u8>,
+    pub outer_end: Vec<u8>,
+    pub meta_sequence: u64,
+    pub write_sequence: u64,
+    pub files: Vec<OnlineSnapshotFileRef>,
+}
+
+enum ShardLeaderCheck {
+    Leader,
+    RegionError(Vec<u8>),
+}
+
+struct OnlineSnapshotShardRequest {
+    shard_id: u64,
+    shard_ver: u64,
+    branch_ts: Option<u64>,
+}
+
+struct OnlineSnapshotAccess {
+    store_id: u64,
+    snap_access: SnapAccess,
+    _dump_permit: OwnedSemaphorePermit,
+}
+
+struct RestoreShardFence {
+    owner: String,
+    expires_at: StdInstant,
+}
+
+#[derive(Default)]
+struct RestoreShardFenceState {
+    fences: HashMap<u32, RestoreShardFence>,
+    active_requests: HashMap<u32, usize>,
+}
+
+#[derive(Default)]
+struct RestoreShardFenceRegistry {
+    state: Mutex<RestoreShardFenceState>,
+    drained: Notify,
+}
+
+impl RestoreShardFenceRegistry {
+    fn expires_at(ttl: Duration) -> std::result::Result<StdInstant, String> {
+        StdInstant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| "restore shard fence TTL is too large".to_owned())
+    }
+
+    fn remove_expired(state: &mut RestoreShardFenceState, keyspace_id: u32) {
+        if state
+            .fences
+            .get(&keyspace_id)
+            .is_some_and(|fence| fence.expires_at <= StdInstant::now())
+        {
+            state.fences.remove(&keyspace_id);
+        }
+    }
+
+    fn install(
+        &self,
+        keyspace_id: u32,
+        owner: &str,
+        ttl: Duration,
+    ) -> std::result::Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        Self::remove_expired(&mut state, keyspace_id);
+        if let Some(fence) = state.fences.get(&keyspace_id) {
+            if fence.owner != owner {
+                return Err(format!(
+                    "keyspace {} is fenced by another owner",
+                    keyspace_id
+                ));
+            }
+        }
+        let expires_at = Self::expires_at(ttl)?;
+        state.fences.insert(
+            keyspace_id,
+            RestoreShardFence {
+                owner: owner.to_owned(),
+                expires_at,
+            },
+        );
+        Ok(())
+    }
+
+    fn renew(
+        &self,
+        keyspace_id: u32,
+        owner: &str,
+        ttl: Duration,
+    ) -> std::result::Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        Self::remove_expired(&mut state, keyspace_id);
+        match state.fences.get_mut(&keyspace_id) {
+            Some(fence) if fence.owner == owner => {
+                fence.expires_at = Self::expires_at(ttl)?;
+                Ok(())
+            }
+            Some(_) => Err(format!(
+                "keyspace {} is fenced by another owner",
+                keyspace_id
+            )),
+            None => Err(format!(
+                "keyspace {} fence is missing or expired",
+                keyspace_id
+            )),
+        }
+    }
+
+    fn remove(&self, keyspace_id: u32, owner: &str) -> std::result::Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        Self::remove_expired(&mut state, keyspace_id);
+        match state.fences.get(&keyspace_id) {
+            Some(fence) if fence.owner == owner => {
+                state.fences.remove(&keyspace_id);
+                Ok(())
+            }
+            Some(_) => Err(format!(
+                "keyspace {} is fenced by another owner",
+                keyspace_id
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn is_fenced(&self, keyspace_id: u32) -> bool {
+        let mut state = self.state.lock().unwrap();
+        Self::remove_expired(&mut state, keyspace_id);
+        state.fences.contains_key(&keyspace_id)
+    }
+
+    fn try_enter_restore(
+        self: &Arc<Self>,
+        keyspace_id: u32,
+    ) -> std::result::Result<RestoreShardActivityGuard, String> {
+        let mut state = self.state.lock().unwrap();
+        Self::remove_expired(&mut state, keyspace_id);
+        if state.fences.contains_key(&keyspace_id) {
+            return Err(format!(
+                "RestoreShard is temporarily fenced for keyspace {}",
+                keyspace_id
+            ));
+        }
+        *state.active_requests.entry(keyspace_id).or_default() += 1;
+        Ok(RestoreShardActivityGuard {
+            registry: self.clone(),
+            keyspace_id,
+        })
+    }
+
+    fn is_drained(&self, keyspace_id: u32) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .active_requests
+            .get(&keyspace_id)
+            .copied()
+            .unwrap_or_default()
+            == 0
+    }
+
+    async fn wait_drained(&self, keyspace_id: u32, timeout: Duration) -> bool {
+        let start = StdInstant::now();
+        loop {
+            let notified = self.drained.notified();
+            if self.is_drained(keyspace_id) {
+                return true;
+            }
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return false;
+            };
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+struct RestoreShardActivityGuard {
+    registry: Arc<RestoreShardFenceRegistry>,
+    keyspace_id: u32,
+}
+
+impl Drop for RestoreShardActivityGuard {
+    fn drop(&mut self) {
+        let mut state = self.registry.state.lock().unwrap();
+        let active = state
+            .active_requests
+            .get_mut(&self.keyspace_id)
+            .expect("RestoreShard activity counter must exist");
+        *active -= 1;
+        if *active == 0 {
+            state.active_requests.remove(&self.keyspace_id);
+            drop(state);
+            self.registry.drained.notify_waiters();
+        }
+    }
+}
+
+fn restore_shard_keyspace_id(cs: &kvenginepb::ChangeSet) -> Option<u32> {
+    let snapshot = if cs.has_restore_shard() {
+        cs.get_restore_shard()
+    } else {
+        cs.get_snapshot()
+    };
+    ApiV2::get_u32_keyspace_id_by_key(snapshot.get_outer_start())
 }
 
 pub struct StatusServer {
@@ -859,6 +1116,523 @@ impl StatusServer {
             .unwrap())
     }
 
+    // POST /kvengine/online-snapshot/prepare?branch_ts=xxx
+    //
+    // Installs the existing Store-wide backup-ts boundary and waits until all
+    // older tracked transactions have finished applying their authoritative
+    // commit record. A successful response is the completeness barrier for
+    // subsequent online snapshot captures on this Store.
+    async fn prepare_online_snapshot(
+        req: Request<Body>,
+        ctx: StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let branch_ts = match get_online_snapshot_branch_ts(&query_pairs) {
+            Ok(Some(branch_ts)) => branch_ts,
+            Ok(None) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    "branch_ts is required",
+                ));
+            }
+            Err(err) => {
+                return Ok(make_response(StatusCode::BAD_REQUEST, err));
+            }
+        };
+        if ctx.concurrency_manager.get_latest_backup_ts().is_none() {
+            return Ok(make_response(
+                StatusCode::PRECONDITION_FAILED,
+                "storage.check_backup_ts is disabled",
+            ));
+        }
+        let wait_timeout = match get_bounded_duration_param(
+            &query_pairs,
+            "wait_timeout_secs",
+            ONLINE_SNAPSHOT_PREPARE_WAIT_TIMEOUT,
+            ONLINE_SNAPSHOT_MAX_WAIT_TIMEOUT,
+        ) {
+            Ok(wait_timeout) => wait_timeout,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+        let ttl = match get_bounded_duration_param(
+            &query_pairs,
+            "backup_ts_ttl_secs",
+            ONLINE_SNAPSHOT_BACKUP_TS_TTL,
+            ONLINE_SNAPSHOT_MAX_TTL,
+        ) {
+            Ok(ttl) => ttl,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+
+        if ctx.online_snapshot_prepared_ts.load(Ordering::Acquire) < branch_ts {
+            if let Err(err) = ctx
+                .concurrency_manager
+                .update_max_ts(branch_ts.into(), "online_snapshot_prepare")
+            {
+                error!("online snapshot failed to update max_ts"; "branch_ts" => branch_ts, "err" => ?err);
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to update max_ts: {err:?}"),
+                ));
+            }
+            ctx.concurrency_manager.replace_backup_ts(branch_ts.into());
+            let wait_start = Instant::now_coarse();
+            let complete = ctx
+                .concurrency_manager
+                .wait_old_backup_ts_released(
+                    branch_ts.into(),
+                    wait_timeout,
+                    ttl,
+                    BACKUP_TS_WAIT_RETRY_INTERVAL,
+                )
+                .await;
+            if !complete {
+                warn!(
+                    "online snapshot backup-ts barrier failed";
+                    "store_id" => ctx.kvengine.get_engine_id(),
+                    "branch_ts" => branch_ts,
+                    "elapsed" => ?wait_start.saturating_elapsed(),
+                );
+                return Ok(make_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "backup-ts barrier timed out or an old marker remains referenced",
+                ));
+            }
+            ctx.online_snapshot_prepared_ts
+                .fetch_max(branch_ts, Ordering::AcqRel);
+        }
+
+        Ok(Response::new(Body::empty()))
+    }
+
+    // PUT/DELETE /restore-shard/fence/<keyspace_id>?owner=xxx
+    //
+    // The caller installs this lease on every TiKV Store. Installing a lease
+    // rejects new RestoreShard requests first, then waits for requests already
+    // in flight on this Store to drain.
+    async fn handle_restore_shard_fence(
+        req: Request<Body>,
+        ctx: StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let method = req.method().clone();
+        let keyspace_id = match get_last_path_segment(req.uri().path()).parse::<u32>() {
+            Ok(keyspace_id) if keyspace_id > 0 => keyspace_id,
+            _ => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    "valid keyspace id is required",
+                ));
+            }
+        };
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let Some(owner) = query_pairs.get("owner").filter(|owner| !owner.is_empty()) else {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "owner is required"));
+        };
+
+        if method == Method::DELETE {
+            return Ok(match ctx.restore_shard_fences.remove(keyspace_id, owner) {
+                Ok(()) => Response::builder().body(Body::empty()).unwrap(),
+                Err(err) => make_response(StatusCode::CONFLICT, err),
+            });
+        }
+
+        let ttl = match get_bounded_duration_param(
+            &query_pairs,
+            "ttl_secs",
+            RESTORE_SHARD_FENCE_TTL,
+            ONLINE_SNAPSHOT_MAX_TTL,
+        ) {
+            Ok(ttl) => ttl,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+        let wait_timeout = match get_bounded_duration_param(
+            &query_pairs,
+            "wait_timeout_secs",
+            RESTORE_SHARD_FENCE_WAIT_TIMEOUT,
+            ONLINE_SNAPSHOT_MAX_WAIT_TIMEOUT,
+        ) {
+            Ok(wait_timeout) => wait_timeout,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+        let renew = get_bool_param(&query_pairs, "renew").unwrap_or(false);
+        if renew {
+            return Ok(
+                match ctx.restore_shard_fences.renew(keyspace_id, owner, ttl) {
+                    Ok(()) => Response::new(Body::empty()),
+                    Err(err) => make_response(StatusCode::PRECONDITION_FAILED, err),
+                },
+            );
+        }
+        if let Err(err) = ctx.restore_shard_fences.install(keyspace_id, owner, ttl) {
+            return Ok(make_response(StatusCode::CONFLICT, err));
+        }
+        if !ctx
+            .restore_shard_fences
+            .wait_drained(keyspace_id, wait_timeout)
+            .await
+        {
+            let _ = ctx.restore_shard_fences.remove(keyspace_id, owner);
+            return Ok(make_response(
+                StatusCode::REQUEST_TIMEOUT,
+                format!(
+                    "timed out waiting for in-flight RestoreShard requests on keyspace {}",
+                    keyspace_id
+                ),
+            ));
+        }
+        // Draining may consume most of a short lease. Refresh it only after
+        // the old RestoreShard requests are gone so a successful response
+        // always grants the caller a complete TTL window.
+        if let Err(err) = ctx.restore_shard_fences.renew(keyspace_id, owner, ttl) {
+            return Ok(make_response(StatusCode::PRECONDITION_FAILED, err));
+        }
+
+        Ok(Response::new(Body::empty()))
+    }
+
+    async fn check_kvengine_shard_leader(
+        ctx: StatusContext,
+        shard_id: u64,
+        shard_ver: u64,
+    ) -> std::result::Result<ShardLeaderCheck, String> {
+        let (cb, fut) = paired_future_callback();
+        let callback = Callback::read(Box::new(move |res| {
+            cb(res);
+        }));
+        ctx.router.send_casual_msg(
+            shard_id,
+            CasualMessage::CheckLeader {
+                shard_ver,
+                callback,
+            },
+        );
+        let mut res = fut.await.map_err(|err| {
+            format!(
+                "{}:{}:{} check leader channel error: {:?}",
+                ctx.kvengine.get_engine_id(),
+                shard_id,
+                shard_ver,
+                err
+            )
+        })?;
+        let mut region_error = res.response.take_header().take_error();
+        let mut response = DelegateResponse::default();
+        if region_error.has_not_leader() {
+            response
+                .mut_region_error()
+                .set_not_leader(region_error.take_not_leader());
+        } else if region_error.has_epoch_not_match() {
+            response
+                .mut_region_error()
+                .set_epoch_not_match(region_error.take_epoch_not_match());
+        } else {
+            return Ok(ShardLeaderCheck::Leader);
+        }
+        Ok(ShardLeaderCheck::RegionError(
+            response.write_to_bytes().unwrap(),
+        ))
+    }
+
+    fn validate_online_snapshot_shard(
+        ctx: &StatusContext,
+        shard: &Shard,
+    ) -> std::result::Result<(), String> {
+        let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(shard.outer_start.as_ref())
+        else {
+            return Err("online snapshot requires an API-v2 keyspace".to_string());
+        };
+        if ApiV2::is_default_keyspace(keyspace_id) {
+            return Err("online snapshot does not support the default keyspace".to_string());
+        }
+        if !ctx.restore_shard_fences.is_fenced(keyspace_id) {
+            return Err(format!(
+                "RestoreShard fence is not installed for keyspace {}",
+                keyspace_id
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_online_snapshot_shard_request(
+        req: &Request<Body>,
+    ) -> std::result::Result<OnlineSnapshotShardRequest, Response<Body>> {
+        let shard_id = get_last_path_segment(req.uri().path())
+            .parse::<u64>()
+            .map_err(|err| make_response(StatusCode::BAD_REQUEST, err.to_string()))?;
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let Some(shard_ver) = query_pairs.get("shard_ver") else {
+            return Err(make_response(
+                StatusCode::BAD_REQUEST,
+                "shard_ver is required",
+            ));
+        };
+        let shard_ver = shard_ver
+            .parse::<u64>()
+            .map_err(|err| make_response(StatusCode::BAD_REQUEST, err.to_string()))?;
+        Ok(OnlineSnapshotShardRequest {
+            shard_id,
+            shard_ver,
+            branch_ts: get_online_snapshot_branch_ts(&query_pairs)
+                .map_err(|err| make_response(StatusCode::BAD_REQUEST, err))?,
+        })
+    }
+
+    async fn open_online_snapshot_access(
+        ctx: StatusContext,
+        request: &OnlineSnapshotShardRequest,
+        required_prepared_ts: Option<u64>,
+    ) -> std::result::Result<OnlineSnapshotAccess, Response<Body>> {
+        let dump_permit = ctx
+            .online_snapshot_dump_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "online snapshot dump is shutting down",
+                )
+            })?;
+        match Self::check_kvengine_shard_leader(ctx.clone(), request.shard_id, request.shard_ver)
+            .await
+        {
+            Ok(ShardLeaderCheck::Leader) => {}
+            Ok(ShardLeaderCheck::RegionError(body)) => {
+                return Err(Response::builder()
+                    .header(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                    .body(Body::from(body))
+                    .unwrap());
+            }
+            Err(err) => {
+                error!("{}", err);
+                return Err(make_response(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+        }
+
+        let shard = ctx
+            .kvengine
+            .get_shard_with_ver(request.shard_id, request.shard_ver)
+            .map_err(|err| make_response(StatusCode::NOT_FOUND, err.to_string()))?;
+        Self::validate_online_snapshot_shard(&ctx, &shard)
+            .map_err(|err| make_response(StatusCode::PRECONDITION_FAILED, err))?;
+
+        let store_id = ctx.kvengine.get_engine_id();
+        if let Some(branch_ts) = required_prepared_ts {
+            let prepared_ts = ctx.online_snapshot_prepared_ts.load(Ordering::Acquire);
+            if prepared_ts < branch_ts {
+                return Err(make_response(
+                    StatusCode::PRECONDITION_FAILED,
+                    format!(
+                        "Store {} is prepared only through {}, requested {}",
+                        store_id, prepared_ts, branch_ts
+                    ),
+                ));
+            }
+        }
+        let snap_access = shard
+            .try_new_snap_access()
+            .map_err(|err| make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        Ok(OnlineSnapshotAccess {
+            store_id,
+            snap_access,
+            _dump_permit: dump_permit,
+        })
+    }
+
+    // GET /kvengine/online-snapshot/capture/<shard_id>?shard_ver=xxx&branch_ts=xxx
+    //
+    // Captures a coherent full-CF shard snapshot after the Store has completed
+    // the backup-ts preparation barrier for `branch_ts`.
+    async fn capture_online_snapshot(
+        req: Request<Body>,
+        ctx: StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let request = match Self::parse_online_snapshot_shard_request(&req) {
+            Ok(request) => request,
+            Err(response) => return Ok(response),
+        };
+        let Some(branch_ts) = request.branch_ts else {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "branch_ts is required and must be greater than zero",
+            ));
+        };
+        let access =
+            match Self::open_online_snapshot_access(ctx.clone(), &request, Some(branch_ts)).await {
+                Ok(access) => access,
+                Err(response) => return Ok(response),
+            };
+        let OnlineSnapshotAccess {
+            store_id,
+            snap_access,
+            _dump_permit,
+        } = access;
+        let mem_table_kv_size = snap_access.full_mem_table_kv_size();
+        let memory_permits = online_snapshot_memory_permits(mem_table_kv_size);
+        let memory_permit = match ctx
+            .online_snapshot_memory_semaphore
+            .clone()
+            .acquire_many_owned(memory_permits)
+            .await
+        {
+            Ok(memory_permit) => memory_permit,
+            Err(_) => {
+                return Ok(make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "online snapshot memory admission is shutting down",
+                ));
+            }
+        };
+        let shard_id = request.shard_id;
+        let shard_ver = request.shard_ver;
+        let start = Instant::now_coarse();
+        let build_start = Instant::now_coarse();
+        let build_task = ctx.thread_pool.spawn_blocking(move || {
+            let _dump_permit = _dump_permit;
+            init_task_local_sync(move || {
+                let mem_data = snap_access.build_full_mem_data();
+                let snap_data = snap_access.marshal_online_snapshot();
+                let mem_data_len = mem_data.len();
+                let snap_data_len = snap_data.len();
+                let mut response = DelegateResponse::default();
+                response.set_mem_table_data(mem_data);
+                response.set_snapshot(snap_data);
+                response.set_mem_table_sequence(snap_access.get_write_sequence());
+                (
+                    response.write_to_bytes().unwrap(),
+                    mem_data_len,
+                    snap_data_len,
+                    memory_permit,
+                )
+            })
+        });
+        let (body, mem_data_len, snap_data_len, memory_permit) = match build_task.await {
+            Ok(result) => result,
+            Err(err) => {
+                error!(
+                    "online snapshot capture build task failed";
+                    "store_id" => store_id,
+                    "shard_id" => shard_id,
+                    "shard_ver" => shard_ver,
+                    "err" => ?err,
+                );
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("online snapshot capture build task failed: {err}"),
+                ));
+            }
+        };
+        if body.len() > ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES {
+            return Ok(make_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "online snapshot capture response exceeds {} bytes",
+                    ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES
+                ),
+            ));
+        }
+        observe_snapshot_build(build_start);
+        observe_snapshot_payload_bytes(SNAPSHOT_PAYLOAD_MEMTABLE, mem_data_len);
+        observe_snapshot_payload_bytes(SNAPSHOT_PAYLOAD_SNAPSHOT, snap_data_len);
+        observe_snapshot_payload_bytes(SNAPSHOT_PAYLOAD_RESPONSE, body.len());
+        debug!(
+            "capture_online_snapshot time: {:?}, mem_data_size: {:?}, snap_data_size: {:?}, total_size: {:?}",
+            start.saturating_elapsed(),
+            mem_data_len,
+            snap_data_len,
+            body.len()
+        );
+        Ok(Self::make_permit_guarded_response(
+            Bytes::from(body),
+            memory_permit,
+            CONTENT_TYPE_PROTOBUF,
+            Self::DFS_FILE_READ_CHUNK_SIZE,
+        ))
+    }
+
+    // GET /kvengine/online-snapshot/file-refs/<shard_id>?shard_ver=xxx
+    //
+    // Returns the typed immutable-file references from one coherent shard
+    // snapshot. This metadata-only endpoint intentionally does not perform the
+    // timestamp, lock, cache, or snapshot payload work of
+    // `dump_kvengine_snapshot`.
+    async fn get_online_snapshot_file_refs(
+        req: Request<Body>,
+        ctx: StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let request = match Self::parse_online_snapshot_shard_request(&req) {
+            Ok(request) => request,
+            Err(response) => return Ok(response),
+        };
+        let access = match Self::open_online_snapshot_access(ctx.clone(), &request, None).await {
+            Ok(access) => access,
+            Err(response) => return Ok(response),
+        };
+        let OnlineSnapshotAccess {
+            store_id,
+            snap_access,
+            _dump_permit,
+        } = access;
+        let shard_id = request.shard_id;
+        let shard_ver = request.shard_ver;
+        let build_task = ctx.thread_pool.spawn_blocking(move || {
+            let _dump_permit = _dump_permit;
+            init_task_local_sync(|| {
+                let response = OnlineSnapshotFileRefsResponse {
+                    version: ONLINE_SNAPSHOT_CAPABILITY_VERSION,
+                    store_id,
+                    shard_id,
+                    shard_ver,
+                    outer_start: snap_access.clone_start_key().to_vec(),
+                    outer_end: snap_access.clone_end_key().to_vec(),
+                    meta_sequence: snap_access.get_meta_seq(),
+                    write_sequence: snap_access.get_write_sequence(),
+                    files: snap_access
+                        .get_all_files_with_type()
+                        .into_iter()
+                        .map(|(file_type, file_id)| OnlineSnapshotFileRef {
+                            file_type: file_type as u8,
+                            file_id,
+                        })
+                        .collect(),
+                };
+                serde_json::to_vec(&response).unwrap()
+            })
+        });
+        let body = match build_task.await {
+            Ok(body) => body,
+            Err(err) => {
+                error!(
+                    "online snapshot file-refs build task failed";
+                    "store_id" => store_id,
+                    "shard_id" => shard_id,
+                    "shard_ver" => shard_ver,
+                    "err" => ?err,
+                );
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("online snapshot file-refs build task failed: {err}"),
+                ));
+            }
+        };
+        if body.len() > ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES {
+            return Ok(make_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "online snapshot file-refs response exceeds {} bytes",
+                    ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES
+                ),
+            ));
+        }
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap())
+    }
+
     // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx&shard_ver=xxx[&start_key=xxx&
     // end_key=xxx][&meta_seq=xxx&write_seq=xxx]
     //
@@ -1029,12 +1803,12 @@ impl StatusServer {
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
                 let cloud_store =
-                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true);
+                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
-                    .check_locks_in_range(&outer_start, &outer_end)
+                    .check_locks_in_range(&outer_start, &outer_end, false)
                     .map_err(tikv::coprocessor::Error::from);
                 let lock_check_result = match &lock_check_res {
                     Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
@@ -1072,7 +1846,7 @@ impl StatusServer {
                 let outer_ranges = vec![(outer_start, outer_end)];
                 // Always build memtable data for all versions.
                 let build_start = Instant::now_coarse();
-                let mem_data = snap_access.build_mem_data(&outer_ranges, u64::MAX);
+                let (mem_data, _) = snap_access.build_mem_data(&outer_ranges, u64::MAX);
                 let (_, snap_data) = snap_access.marshal(&outer_ranges, false, false);
                 let mem_data_len = mem_data.len();
                 let snap_data_len = snap_data.len();
@@ -2308,6 +3082,38 @@ impl StatusServer {
             .unwrap()
     }
 
+    fn make_permit_guarded_response(
+        data: Bytes,
+        permit: OwnedSemaphorePermit,
+        content_type: &'static str,
+        chunk_size: usize,
+    ) -> Response<Body> {
+        let content_length = data.len();
+        // A wrapped body keeps the admission permit with the complete source
+        // buffer. Detach the final chunk so releasing the permit cannot leave
+        // the full response retained in Hyper's transport queue.
+        let stream = futures::stream::unfold(
+            (data, 0, permit),
+            move |(data, start_off, permit)| async move {
+                if start_off >= data.len() {
+                    return None;
+                }
+                let end_off = start_off.saturating_add(chunk_size).min(data.len());
+                let chunk = if end_off == data.len() && start_off > 0 {
+                    Bytes::copy_from_slice(&data[start_off..end_off])
+                } else {
+                    data.slice(start_off..end_off)
+                };
+                Some((Ok::<_, Infallible>(chunk), (data, end_off, permit)))
+            },
+        );
+        Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, content_length.to_string())
+            .body(Body::wrap_stream(stream))
+            .unwrap()
+    }
+
     fn read_dfs_file(
         engine: &kvengine::Engine,
         id: u64,
@@ -2917,6 +3723,20 @@ impl StatusServer {
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", tag, req);
 
+        let _restore_activity_guard = if let Some(keyspace_id) = restore_shard_keyspace_id(&req.cs)
+        {
+            match ctx.restore_shard_fences.try_enter_restore(keyspace_id) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    warn!("[{}] reject restore shard because keyspace is fenced", tag;
+                            "keyspace_id" => keyspace_id);
+                    return Ok(make_response(StatusCode::CONFLICT, err));
+                }
+            }
+        } else {
+            None
+        };
+
         if let Err(errpb) = check_available_space(&ctx.kvengine) {
             warn!("[{}] reject restore shard, low space", tag; "err" => ?errpb);
             return Ok(make_errpb_response(
@@ -3508,6 +4328,41 @@ fn get_uint_param(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>, key: &str) 
     query_pairs.get(key).and_then(|v| u64::from_str(v).ok())
 }
 
+fn get_online_snapshot_branch_ts(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+) -> std::result::Result<Option<u64>, String> {
+    let Some(value) = query_pairs.get("branch_ts") else {
+        return Ok(None);
+    };
+    let branch_ts =
+        u64::from_str(value).map_err(|_| "branch_ts must be an unsigned integer".to_owned())?;
+    let branch_ts = TimeStamp::new(branch_ts);
+    if branch_ts.is_zero() || branch_ts.is_max() {
+        return Err("branch_ts must be greater than zero and less than u64::MAX".to_owned());
+    }
+    Ok(Some(branch_ts.into_inner()))
+}
+
+fn get_bounded_duration_param(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    key: &str,
+    default: Duration,
+    max: Duration,
+) -> std::result::Result<Duration, String> {
+    let Some(value) = query_pairs.get(key) else {
+        return Ok(default);
+    };
+    let seconds = u64::from_str(value).map_err(|_| format!("{key} must be an unsigned integer"))?;
+    let duration = Duration::from_secs(seconds);
+    if duration.is_zero() || duration > max {
+        return Err(format!(
+            "{key} must be between 1 and {} seconds",
+            max.as_secs()
+        ));
+    }
+    Ok(duration)
+}
+
 fn get_bool_param(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>, key: &str) -> Option<bool> {
     query_pairs.get(key).and_then(|v| bool::from_str(v).ok())
 }
@@ -3737,6 +4592,14 @@ impl StatusServer {
             concurrency_manager: self.concurrency_manager.clone(),
             server_config: self.server_config.clone(),
             dfs_file_read_in_flight: Arc::new(AtomicUsize::new(0)),
+            online_snapshot_dump_semaphore: Arc::new(Semaphore::new(
+                online_snapshot_dump_concurrency(SysQuota::cpu_cores_quota()),
+            )),
+            online_snapshot_memory_semaphore: Arc::new(Semaphore::new(
+                ONLINE_SNAPSHOT_MEMORY_PERMITS,
+            )),
+            online_snapshot_prepared_ts: AtomicU64::new(0),
+            restore_shard_fences: Arc::new(RestoreShardFenceRegistry::default()),
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
@@ -3852,7 +4715,11 @@ impl StatusServer {
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
-                                if path.starts_with("/kvengine/snapshot/") {
+                                if path.starts_with("/kvengine/online-snapshot/file-refs/") {
+                                    Self::get_online_snapshot_file_refs(req, ctx).await
+                                } else if path.starts_with("/kvengine/online-snapshot/capture/") {
+                                    Self::capture_online_snapshot(req, ctx).await
+                                } else if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, ctx).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
                                     Self::collect_columnar_status(req, &ctx)
@@ -3863,6 +4730,9 @@ impl StatusServer {
                                 } else {
                                     Self::dump_kvengine_stats(req, &ctx.kvengine).await
                                 }
+                            }
+                            (Method::POST, "/kvengine/online-snapshot/prepare") => {
+                                Self::prepare_online_snapshot(req, ctx).await
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
@@ -3882,6 +4752,11 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
                                 Self::restore_shard(req, ctx).await
+                            }
+                            (Method::PUT | Method::DELETE, path)
+                                if path.starts_with("/restore-shard/fence/") =>
+                            {
+                                Self::handle_restore_shard_fence(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
@@ -4035,6 +4910,10 @@ struct StatusContextInner {
     concurrency_manager: ConcurrencyManager,
     server_config: Arc<VersionTrack<ServerConfig>>,
     dfs_file_read_in_flight: Arc<AtomicUsize>,
+    online_snapshot_dump_semaphore: Arc<Semaphore>,
+    online_snapshot_memory_semaphore: Arc<Semaphore>,
+    online_snapshot_prepared_ts: AtomicU64,
+    restore_shard_fences: Arc<RestoreShardFenceRegistry>,
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
@@ -4646,6 +5525,7 @@ mod tests {
         time::Duration,
     };
 
+    use api_version::ApiV2;
     use bytes::Bytes;
     use hyper::{
         Body, Client, Request, Server,
@@ -4654,10 +5534,15 @@ mod tests {
         service::{make_service_fn, service_fn},
     };
     use tikv_util::memory::MemoryLimiter;
+    use tokio::sync::Semaphore;
 
     use super::{
         DfsFileReadAdmissionGuard, DfsFileReadRangeError, DfsFileReadRequestGuard,
-        get_first_path_segment,
+        ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES, ONLINE_SNAPSHOT_MAX_TTL,
+        ONLINE_SNAPSHOT_MEMORY_PERMITS, ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES,
+        RestoreShardFenceRegistry, get_bounded_duration_param, get_first_path_segment,
+        online_snapshot_dump_concurrency, online_snapshot_memory_permits,
+        restore_shard_keyspace_id,
     };
     use crate::StatusServer;
 
@@ -4752,6 +5637,207 @@ mod tests {
 
         assert_eq!(admitted.load(Ordering::Acquire), LIMIT);
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_online_snapshot_dump_concurrency_tracks_cpu_quota() {
+        assert_eq!(online_snapshot_dump_concurrency(0.5), 1);
+        assert_eq!(online_snapshot_dump_concurrency(1.0), 1);
+        assert_eq!(online_snapshot_dump_concurrency(2.0), 1);
+        assert_eq!(online_snapshot_dump_concurrency(4.0), 2);
+        assert_eq!(online_snapshot_dump_concurrency(5.9), 2);
+        assert_eq!(online_snapshot_dump_concurrency(6.0), 3);
+    }
+
+    #[test]
+    fn test_online_snapshot_memory_permits_charge_twice_memtable_kv_size() {
+        assert_eq!(online_snapshot_memory_permits(0), 1);
+        assert_eq!(
+            online_snapshot_memory_permits(ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES / 2),
+            1
+        );
+        assert_eq!(
+            online_snapshot_memory_permits(ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES / 2 + 1),
+            2
+        );
+        assert_eq!(
+            online_snapshot_memory_permits(ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES),
+            ONLINE_SNAPSHOT_MEMORY_PERMITS as u32
+        );
+        assert_eq!(
+            online_snapshot_memory_permits(usize::MAX),
+            ONLINE_SNAPSHOT_MEMORY_PERMITS as u32
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_shard_fence_blocks_new_requests_and_drains_old_ones() {
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.mut_restore_shard()
+            .set_outer_start(ApiV2::get_keyspace_prefix_by_id(42));
+        assert_eq!(restore_shard_keyspace_id(&cs), Some(42));
+
+        let registry = Arc::new(RestoreShardFenceRegistry::default());
+        let active = registry.try_enter_restore(42).unwrap();
+
+        registry
+            .install(42, "branch-attempt", Duration::from_secs(10))
+            .unwrap();
+        assert!(registry.try_enter_restore(42).is_err());
+
+        let wait_registry = registry.clone();
+        let waiter =
+            tokio::spawn(
+                async move { wait_registry.wait_drained(42, Duration::from_secs(1)).await },
+            );
+        drop(active);
+        assert!(waiter.await.unwrap());
+
+        registry
+            .renew(42, "branch-attempt", Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            registry
+                .install(42, "other-attempt", Duration::from_secs(10))
+                .is_err()
+        );
+        registry.remove(42, "branch-attempt").unwrap();
+        assert!(
+            registry
+                .renew(42, "branch-attempt", Duration::from_secs(10))
+                .is_err()
+        );
+        drop(registry.try_enter_restore(42).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_restore_shard_fence_cannot_be_renewed_after_expiry() {
+        let registry = Arc::new(RestoreShardFenceRegistry::default());
+        let active = registry.try_enter_restore(42).unwrap();
+        registry
+            .install(42, "branch-attempt", Duration::from_millis(1))
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(active);
+        assert!(registry.wait_drained(42, Duration::from_secs(1)).await);
+        assert!(
+            registry
+                .renew(42, "branch-attempt", Duration::from_secs(10))
+                .is_err()
+        );
+        drop(registry.try_enter_restore(42).unwrap());
+    }
+
+    #[test]
+    fn test_restore_shard_fence_rejects_timer_overflow() {
+        let registry = RestoreShardFenceRegistry::default();
+        let overflowing_ttl = Duration::from_secs(u64::MAX);
+
+        registry
+            .install(42, "branch-attempt", overflowing_ttl)
+            .unwrap_err();
+        registry
+            .install(42, "branch-attempt", Duration::from_secs(10))
+            .unwrap();
+        registry
+            .renew(42, "branch-attempt", overflowing_ttl)
+            .unwrap_err();
+        assert!(registry.is_fenced(42));
+    }
+
+    #[test]
+    fn test_online_snapshot_control_duration_is_bounded() {
+        let query_pairs = url::form_urlencoded::parse(b"").collect();
+        assert_eq!(
+            get_bounded_duration_param(
+                &query_pairs,
+                "ttl_secs",
+                Duration::from_secs(60),
+                ONLINE_SNAPSHOT_MAX_TTL,
+            )
+            .unwrap(),
+            Duration::from_secs(60)
+        );
+
+        let max_seconds = ONLINE_SNAPSHOT_MAX_TTL.as_secs();
+        let query = format!("ttl_secs={max_seconds}");
+        let query_pairs = url::form_urlencoded::parse(query.as_bytes()).collect();
+        assert_eq!(
+            get_bounded_duration_param(
+                &query_pairs,
+                "ttl_secs",
+                Duration::from_secs(60),
+                ONLINE_SNAPSHOT_MAX_TTL,
+            )
+            .unwrap(),
+            ONLINE_SNAPSHOT_MAX_TTL
+        );
+
+        for value in [
+            "0".to_owned(),
+            (max_seconds + 1).to_string(),
+            "invalid".to_owned(),
+        ] {
+            let query = format!("ttl_secs={value}");
+            let query_pairs = url::form_urlencoded::parse(query.as_bytes()).collect();
+            get_bounded_duration_param(
+                &query_pairs,
+                "ttl_secs",
+                Duration::from_secs(60),
+                ONLINE_SNAPSHOT_MAX_TTL,
+            )
+            .unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_parse_online_snapshot_shard_request() {
+        let request =
+            Request::get("/kvengine/online-snapshot/capture/42?shard_ver=7&branch_ts=100")
+                .body(Body::empty())
+                .unwrap();
+        let parsed = StatusServer::parse_online_snapshot_shard_request(&request).unwrap();
+        assert_eq!(parsed.shard_id, 42);
+        assert_eq!(parsed.shard_ver, 7);
+        assert_eq!(parsed.branch_ts, Some(100));
+
+        let request = Request::get("/kvengine/online-snapshot/file-refs/42")
+            .body(Body::empty())
+            .unwrap();
+        assert!(StatusServer::parse_online_snapshot_shard_request(&request).is_err());
+
+        let request = Request::get(format!(
+            "/kvengine/online-snapshot/capture/42?shard_ver=7&branch_ts={}",
+            u64::MAX
+        ))
+        .body(Body::empty())
+        .unwrap();
+        assert!(StatusServer::parse_online_snapshot_shard_request(&request).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_permit_guarded_response_holds_all_permits_until_body_drop() {
+        let semaphore = Arc::new(Semaphore::new(4));
+        let permit = semaphore.clone().acquire_many_owned(3).await.unwrap();
+        let data = Bytes::from(vec![7; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1]);
+        let response = StatusServer::make_permit_guarded_response(
+            data,
+            permit,
+            "application/protobuf",
+            StatusServer::DFS_FILE_READ_CHUNK_SIZE,
+        );
+        assert_eq!(semaphore.available_permits(), 1);
+
+        let mut body = response.into_body();
+        assert_eq!(
+            body.data().await.unwrap().unwrap().len(),
+            StatusServer::DFS_FILE_READ_CHUNK_SIZE
+        );
+        assert_eq!(semaphore.available_permits(), 1);
+
+        drop(body);
+        assert_eq!(semaphore.available_permits(), 4);
     }
 
     #[tokio::test]

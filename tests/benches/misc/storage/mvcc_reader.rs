@@ -4,10 +4,10 @@
 use kvproto::kvrpcpb::Context;
 use test_storage::{SyncTestStorageApiV1, SyncTestStorageBuilderApiV1};
 use tidb_query_datatype::codec::table;
-use tikv::storage::{Engine, kv::RocksEngine, mvcc::SnapshotReader};
+use tikv::storage::{Engine, kv::BTreeEngine, mvcc::SnapshotReader};
 use txn_types::{Key, Mutation};
 
-fn prepare_mvcc_data(key: &Key, n: u64) -> SyncTestStorageApiV1<RocksEngine> {
+fn prepare_mvcc_data(key: &Key, n: u64) -> SyncTestStorageApiV1<BTreeEngine> {
     let store = SyncTestStorageBuilderApiV1::default().build(0).unwrap();
     for ts in 1..=n {
         let mutation = Mutation::make_put(key.clone(), b"value".to_vec());
@@ -23,11 +23,6 @@ fn prepare_mvcc_data(key: &Key, n: u64) -> SyncTestStorageApiV1<RocksEngine> {
             .commit(Context::default(), vec![key.clone()], ts, ts + 1)
             .unwrap();
     }
-    let engine = store.get_engine();
-    let db = engine.get_rocksdb().get_sync_db();
-    db.compact_range_cf(db.cf_handle("write").unwrap(), None, None);
-    db.compact_range_cf(db.cf_handle("default").unwrap(), None, None);
-    db.compact_range_cf(db.cf_handle("lock").unwrap(), None, None);
     store
 }
 

@@ -12,7 +12,6 @@ use causal_ts::CausalTsProvider;
 use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
-use engine_rocks::RocksEngine;
 use futures::{SinkExt, executor::block_on};
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
@@ -35,6 +34,7 @@ use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
 use test_rfstore::{SharedFilters, spawn_recv_filter};
 use tikv::config::{CdcConfig, TikvConfig};
+use tikv_kv::BTreeEngine;
 use tikv_util::{
     Either, HandyRwLock,
     config::ReadableDuration,
@@ -621,7 +621,7 @@ impl TestCluster {
             .take_region_epoch()
     }
 
-    pub fn get_engine(&self, store_id: u64) -> Either<RocksEngine, kvengine::Engine> {
+    pub fn get_engine(&self, store_id: u64) -> Either<BTreeEngine, kvengine::Engine> {
         match self {
             TestCluster::Tikv(c) => Either::Left(c.get_engine(store_id)),
             TestCluster::CloudEngine {

@@ -57,6 +57,10 @@ lazy_static! {
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
 }
+
+// At least 4 long coprocessor requests are allowed to run concurrently.
+const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
+
 const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 10 * 1024;
 const DEFAULT_GRPC_MEMORY_POOL_QUOTA: u64 = isize::MAX as u64;
 const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
@@ -214,6 +218,8 @@ pub struct Config {
     pub end_point_enable_batch_if_possible: bool,
     #[online_config(skip)]
     pub end_point_request_max_handle_duration: ReadableDuration,
+    #[online_config(skip)]
+    pub end_point_max_concurrency: usize,
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
     pub end_point_memory_quota: ReadableSize,
@@ -289,13 +295,6 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
-
-    // deprecated. The coprocessor concurrency limiter was removed; this knob is
-    // no longer used and is ignored.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub end_point_max_concurrency: Option<usize>,
 }
 
 impl Default for Config {
@@ -334,10 +333,9 @@ impl Default for Config {
             cop_max_resp_size: ReadableSize::mb(32),
             concurrent_send_snap_limit: 32,
             concurrent_recv_snap_limit: 32,
-            end_point_concurrency: None,     // deprecated
-            end_point_max_tasks: None,       // deprecated
-            end_point_stack_size: None,      // deprecated
-            end_point_max_concurrency: None, // deprecated
+            end_point_concurrency: None, // deprecated
+            end_point_max_tasks: None,   // deprecated
+            end_point_stack_size: None,  // deprecated
             end_point_recursion_limit: 1000,
             end_point_stream_channel_size: 8,
             end_point_batch_row_limit: DEFAULT_ENDPOINT_BATCH_ROW_LIMIT,
@@ -346,6 +344,7 @@ impl Default for Config {
             end_point_request_max_handle_duration: ReadableDuration::secs(
                 DEFAULT_ENDPOINT_REQUEST_MAX_HANDLE_SECS,
             ),
+            end_point_max_concurrency: cmp::max(cpu_num as usize, MIN_ENDPOINT_MAX_CONCURRENCY),
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             snap_max_total_size: ReadableSize(0),
@@ -603,6 +602,32 @@ mod tests {
     use tikv_util::config::ReadableDuration;
 
     use super::*;
+
+    #[test]
+    fn test_config_validate_does_not_record_addr_probe_failures() {
+        use crate::server::metrics::ADVERTISE_ADDR_PROBE_FAILURE_COUNTER;
+
+        let labels = [["store", "unresolved"], ["status", "unresolved"]];
+        let before = labels.map(|labels| {
+            ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
+                .with_label_values(&labels)
+                .get()
+        });
+
+        let mut cfg = Config::default();
+        cfg.advertise_addr = "store.invalid:20160".to_owned();
+        cfg.advertise_status_addr = "status.invalid:20180".to_owned();
+        cfg.validate().unwrap();
+
+        for (labels, before) in labels.iter().zip(before) {
+            assert_eq!(
+                ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
+                    .with_label_values(labels)
+                    .get(),
+                before
+            );
+        }
+    }
 
     #[test]
     fn test_config_validate() {

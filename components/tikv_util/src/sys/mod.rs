@@ -12,6 +12,8 @@ pub mod process;
 pub mod thread;
 
 // re-export some traits for ease of use
+#[cfg(target_os = "linux")]
+use std::{fs, os::unix::fs::MetadataExt};
 use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -20,8 +22,6 @@ use std::{
 use fail::fail_point;
 #[cfg(target_os = "linux")]
 use lazy_static::lazy_static;
-#[cfg(target_os = "linux")]
-use mountinfo::MountInfo;
 use sysinfo::RefreshKind;
 pub use sysinfo::{CpuExt, DiskExt, NetworkExt, ProcessExt, SystemExt};
 
@@ -238,59 +238,34 @@ pub fn cache_line_size(level: usize) -> Option<u64> {
 #[cfg(target_os = "linux")]
 pub fn path_in_diff_mount_point(path1: impl AsRef<Path>, path2: impl AsRef<Path>) -> bool {
     let (path1, path2) = (path1.as_ref(), path2.as_ref());
-    let empty_path = |path: &Path| path.to_str().is_some_and(|path| path.is_empty());
-    if empty_path(path1) || empty_path(path2) {
-        return false;
-    }
-
-    let mounts = match MountInfo::new() {
-        Ok(mounts) => mounts,
+    let device1 = match fs::metadata(path1) {
+        Ok(metadata) => metadata.dev(),
         Err(error) => {
-            warn!("Get mount info error, {}", error);
+            warn!(
+                "Get device ID error for path {}, {}",
+                path1.display(),
+                error
+            );
             return false;
         }
     };
-
-    match (
-        get_path_mount_point(&mounts, path1),
-        get_path_mount_point(&mounts, path2),
-    ) {
-        (None, _) => {
-            warn!("No mount point for {}", path1.display());
-            false
+    let device2 = match fs::metadata(path2) {
+        Ok(metadata) => metadata.dev(),
+        Err(error) => {
+            warn!(
+                "Get device ID error for path {}, {}",
+                path2.display(),
+                error
+            );
+            return false;
         }
-        (_, None) => {
-            warn!("No mount point for {}", path2.display());
-            false
-        }
-        (Some(mount1), Some(mount2)) => mount1 != mount2,
-    }
+    };
+    device1 != device2
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn path_in_diff_mount_point(_path1: impl AsRef<Path>, _path2: impl AsRef<Path>) -> bool {
     false
-}
-
-#[cfg(target_os = "linux")]
-fn get_path_mount_point<'a>(mounts: &'a MountInfo, path: &Path) -> Option<&'a Path> {
-    find_mount_point(
-        mounts
-            .mounting_points
-            .iter()
-            .map(|mount| mount.path.as_path()),
-        path,
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn find_mount_point<'a>(
-    mount_points: impl Iterator<Item = &'a Path>,
-    path: &Path,
-) -> Option<&'a Path> {
-    mount_points
-        .filter(|mount_point| path.starts_with(mount_point))
-        .max_by_key(|mount_point| mount_point.as_os_str().len())
 }
 
 pub fn set_memory_usage_for_test(usage: u64) {
@@ -299,64 +274,35 @@ pub fn set_memory_usage_for_test(usage: u64) {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
     fn test_path_in_diff_mount_point() {
         let (empty_path1, path2) = ("", "/");
         let result = path_in_diff_mount_point(empty_path1, path2);
-        assert_eq!(result, false);
+        assert!(!result);
 
         let (no_mount_point_path, path2) = ("no_mount_point_path_w943nn", "/");
         let result = path_in_diff_mount_point(no_mount_point_path, path2);
-        assert_eq!(result, false);
+        assert!(!result);
 
         let (not_existed_path, path2) = ("/non_existed_path_eu2yndh", "/");
         let result = path_in_diff_mount_point(not_existed_path, path2);
-        assert_eq!(result, false);
+        assert!(!result);
+
+        let result = path_in_diff_mount_point(path2, not_existed_path);
+        assert!(!result);
 
         let (normal_path1, normal_path2) = ("/", "/");
         let result = path_in_diff_mount_point(normal_path1, normal_path2);
-        assert_eq!(result, false);
-    }
+        assert!(!result);
 
-    #[test]
-    fn test_find_mount_point_prefers_longest_matching_mount() {
-        let mount_points = [
-            PathBuf::from("/"),
-            PathBuf::from("/var"),
-            PathBuf::from("/var/lib"),
-            PathBuf::from("/var/lib/tikv"),
-        ];
-
-        let mount_point = find_mount_point(
-            mount_points.iter().map(PathBuf::as_path),
-            Path::new("/var/lib/tikv/data"),
-        );
-        assert_eq!(mount_point, Some(Path::new("/var/lib/tikv")));
-    }
-
-    #[test]
-    fn test_find_mount_point_uses_component_boundaries() {
-        let mount_points = [PathBuf::from("/"), PathBuf::from("/data2")];
-
-        let mount_point = find_mount_point(
-            mount_points.iter().map(PathBuf::as_path),
-            Path::new("/data21/log"),
-        );
-        assert_eq!(mount_point, Some(Path::new("/")));
-    }
-
-    #[test]
-    fn test_find_mount_point_keeps_relative_paths_unmatched() {
-        let mount_points = [PathBuf::from("/"), PathBuf::from("/var")];
-
-        let mount_point = find_mount_point(
-            mount_points.iter().map(PathBuf::as_path),
-            Path::new("relative/path"),
-        );
-        assert_eq!(mount_point, None);
+        let root_device = fs::metadata(normal_path1).unwrap().dev();
+        let different_device_path = ["/dev", "/proc", "/sys"]
+            .iter()
+            .find(|path| fs::metadata(path).is_ok_and(|metadata| metadata.dev() != root_device))
+            .unwrap();
+        let result = path_in_diff_mount_point(normal_path1, different_device_path);
+        assert!(result);
     }
 }

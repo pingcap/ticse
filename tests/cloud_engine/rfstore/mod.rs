@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
+mod test_cold_region;
 mod test_conf_change;
 mod test_in_memory_pessimistic_lock;
 mod test_joint_consensus;

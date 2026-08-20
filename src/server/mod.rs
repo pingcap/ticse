@@ -9,7 +9,7 @@ pub mod gc_worker;
 pub mod load_statistics;
 pub mod lock_manager;
 mod proxy;
-pub mod raftkv;
+mod raftkv;
 pub mod resolve;
 pub mod service;
 pub mod status_server;

@@ -383,7 +383,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::storage::{
         SecondaryLocksStatus, TxnStatus,
-        kv::{Engine, RocksEngine, ScanMode, TestEngineBuilder, WriteData},
+        kv::{BTreeEngine, Engine, ScanMode, TestEngineBuilder, WriteData},
         mvcc::{Error, ErrorInner, Mutation, MvccReader, SnapshotReader, tests::*},
         txn::{
             CommitKind, TransactionKind, TransactionProperties, commands::*, commit, prewrite,
@@ -1423,7 +1423,7 @@ pub(crate) mod tests {
 
         must_acquire_pessimistic_lock(&mut engine, b"key", b"key", 2, 2);
 
-        let do_pessimistic_prewrite = |engine: &mut RocksEngine| {
+        let do_pessimistic_prewrite = |engine: &mut BTreeEngine| {
             let snapshot = engine.snapshot(Default::default()).unwrap();
             let mut txn = MvccTxn::new(TimeStamp::new(2), cm.clone());
             let mut reader = SnapshotReader::new(TimeStamp::new(2), snapshot, true);
@@ -1638,10 +1638,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_gc_fence() {
-        let rollback = |engine: &mut RocksEngine, k: &[u8], start_ts: u64| {
+        let rollback = |engine: &mut BTreeEngine, k: &[u8], start_ts: u64| {
             must_cleanup(engine, k, start_ts, 0);
         };
-        let check_status = |engine: &mut RocksEngine, k: &[u8], start_ts: u64| {
+        let check_status = |engine: &mut BTreeEngine, k: &[u8], start_ts: u64| {
             check_txn_status::tests::must_success(
                 engine,
                 k,
@@ -1654,7 +1654,7 @@ pub(crate) mod tests {
                 |_| true,
             );
         };
-        let check_secondary = |engine: &mut RocksEngine, k: &[u8], start_ts: u64| {
+        let check_secondary = |engine: &mut BTreeEngine, k: &[u8], start_ts: u64| {
             check_secondary_locks::tests::must_success(
                 engine,
                 k,
