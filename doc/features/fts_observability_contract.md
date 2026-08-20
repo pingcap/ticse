@@ -473,7 +473,8 @@ full fallback `FtsBruteForceReader` 没有 `FtsJoinReader`，因此
 
 对外的 `fts_row_lookup_rows` 不是新的底层计数器，而是由成对的
 `fts_candidate_count` 和 `used_row_lookup` 派生。必须在两者仍属于同一个最细粒度
-执行摘要时完成派生，再向 FTS 计划节点或 SQL 语句汇总：
+执行摘要时完成派生，再通过 tipb 内部字段 `row_lookup_count` 向 FTS 计划节点或
+SQL 语句汇总。`row_lookup_count` 只是 TiFlash 的派生传输值，CSE 不新增底层计数器：
 
 ```text
 row_lookup_rows(summary) =
@@ -636,6 +637,9 @@ message FTSExecutionSummary {
   optional uint64 full_fallback_query_time_sum_ns = 16;
   optional uint64 unindexed_read_time_sum_ns = 17;
   optional uint64 query_token_count = 18;
+  // TiFlash 在合并不同 reader 前由 fts_candidate_count 和
+  // used_row_lookup 派生；CSE 不直接上报该字段。
+  optional uint64 row_lookup_count = 19;
 }
 
 message ExecutorExecutionSummary {
@@ -738,7 +742,7 @@ Statement Summary 聚合。
 | `fts_unindexed_time` | `unindexed_read_time_sum_ns + fallback_eval_time_sum_ns` | 未索引 child 的 seek/read 耗时与 fallback reader self time 之和。两者互不重叠；该值不包含 Merge 排序和 MVCC 过滤，而且 fallback self time 可能包含识别行及本地 TopK 等处理，因此不能描述为纯 evaluator 耗时或完整的 unindexed 端到端耗时。 |
 | `fts_unindexed_scan_rows` | `fallback_eval_count` | 未索引数据中实际调用 brute-force evaluator 的行数；携带非 NULL score 的索引行不计入。 |
 | `fts_unindexed_match_rows` | `fallback_match_count` | `fts_unindexed_scan_rows` 中 evaluator 判定匹配的行数，在本地 TopK 或最终输出裁剪前统计。 |
-| `fts_row_lookup_rows` | 由 `fts_candidate_count` 和 `used_row_lookup` 派生 | 该节点实际调用 row-store lookup 的行数。每个最细粒度摘要在发生回表时取其 `fts_candidate_count`，未发生回表时取 0，然后在节点内求和。 |
+| `fts_row_lookup_rows` | `row_lookup_count`（由 `fts_candidate_count` 和 `used_row_lookup` 派生） | 该节点实际调用 row-store lookup 的行数。TiFlash 对每个最细粒度 reader 在发生回表时取其 `fts_candidate_count`，未发生回表时取 0，再通过 tipb 传输已派生的累计值，TiDB 直接求和。 |
 | `fts_row_lookup_time` | `row_lookup_time_sum_ns` | 该节点实际调用 `FtsJoinReader::load_row_value` 的累计耗时，包含 row key 构造、row-store seek、版本定位及必要的 Blob 读取和解密，不包含回表后的解码和投影物化。 |
 
 `fts_query_time` 和 `fts_time` 的计时边界不同，不保证前者小于或等于后者。
@@ -797,6 +801,7 @@ FTS 慢日志段；有 FTS 节点但某条路径未执行时，对应慢查询�
 - `merge_mvcc_time_sum_ns`、`merge_mvcc_output_count`
 - `unindexed_read_count`
 - `fts_candidate_count`、`used_row_lookup`
+- `row_lookup_count`（仅用于在 TiFlash 与 TiDB 之间传输已派生的回表行数）
 
 不能仅由 `fts_index_reads = 0` 推断任意查询中的 full fallback shard 数；一个节点可能
 同时包含索引路径和 full fallback 路径。`fts_candidate_count` 仍是本地 TopK 或匹配
