@@ -995,10 +995,12 @@ impl TikvServer {
             cfg_controller.register(tikv::config::Module::Overload, Box::new(manager));
         }
 
-        let resource_control_cfg_manager = resource_control::ConfigManager::new(
-            self.resource_controller.publisher(),
-            self.config.resource_control.clone(),
-        );
+        let resource_control_cfg_manager =
+            resource_control::ConfigManager::new_with_legacy_read_limiter(
+                self.resource_controller.publisher(),
+                self.config.resource_control.clone(),
+                !self.config.readpool.unified.keyspace_fairness.enabled,
+            );
         cfg_controller.register(
             tikv::config::Module::ResourceControl,
             Box::new(resource_control_cfg_manager),
@@ -1037,7 +1039,7 @@ impl TikvServer {
         };
 
         let reporter = rfstore::store::FlowStatsReporter::new(pd_sender);
-        let storage = create_raft_storage_with_quota::<_, F>(
+        let storage = create_raft_storage::<_, F>(
             raft_kv.clone(),
             &self.config.storage,
             storage_read_pool_handle,

@@ -35,6 +35,8 @@ pub struct ReadSubscriberData {
     /// The `max_read_cpu_ratio` the global CPU bucket was sized from at
     /// startup. The fair-gate charge scale is always relative to this value,
     /// never to a later config's ratio, because the bucket is never resized.
+    /// The non-fair legacy path continues to use online config updates for its
+    /// usage denominator without resizing that bucket.
     startup_max_read_cpu_ratio: f64,
 }
 
@@ -62,13 +64,19 @@ impl ReadSubscriberData {
         self.cpu_cores * ratio * window_secs
     }
 
-    fn refresh_max_cpu_time(&mut self) {
-        let ratio = self
-            .cpu_throttle_manager
+    fn effective_max_read_cpu_ratio(&self, config: &Config) -> f64 {
+        if self.read_limiter.is_legacy_read_limiter_allowed() {
+            return config.max_read_cpu_ratio;
+        }
+        self.cpu_throttle_manager
             .as_ref()
-            .map_or(self.config.max_read_cpu_ratio, |manager| {
+            .map_or(config.max_read_cpu_ratio, |manager| {
                 manager.enforced_max_read_cpu_ratio()
-            });
+            })
+    }
+
+    fn refresh_max_cpu_time(&mut self) {
+        let ratio = self.effective_max_read_cpu_ratio(&self.config);
         self.max_cpu_time = self.max_cpu_time_for_ratio(&self.config, ratio);
     }
 
@@ -230,12 +238,7 @@ impl ReadSubscriberData {
                 );
             }
         }
-        let ratio = self
-            .cpu_throttle_manager
-            .as_ref()
-            .map_or(new_config.max_read_cpu_ratio, |manager| {
-                manager.enforced_max_read_cpu_ratio()
-            });
+        let ratio = self.effective_max_read_cpu_ratio(new_config);
         self.max_cpu_time = self.max_cpu_time_for_ratio(new_config, ratio);
         self.config = new_config.clone()
     }
@@ -840,13 +843,25 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_read_budget_tracks_online_max_read_cpu_ratio() {
+    fn test_legacy_read_budget_tracks_online_max_read_cpu_ratio_with_cpu_throttle() {
         let config = Config {
+            enabled: true,
             max_read_cpu_ratio: 0.6,
+            cpu_throttle: crate::config::CpuThrottleSettings {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let read_limiter = ReadLimiter::new(config.clone());
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.to_cpu_throttle_config(),
+            config.global_cpu_us_per_interval(manager_refill_interval_ms(&config)),
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
         let mut data = ReadSubscriberData::new(read_limiter, config.clone());
+        data.set_cpu_throttle_manager(manager);
         let initial_max_cpu_time = data.max_cpu_time;
 
         let updated = Config {
@@ -856,6 +871,28 @@ mod tests {
         data.update_config(&updated);
 
         assert!((data.max_cpu_time - initial_max_cpu_time / 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_legacy_max_wait_time_applies_only_after_online_update() {
+        let config = Config {
+            max_read_wait_time: ReadableDuration::secs(2),
+            ..Config::default()
+        };
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut data = ReadSubscriberData::new(read_limiter.clone(), config.clone());
+        assert_eq!(
+            read_limiter.max_wait_time.load(),
+            crate::limiter::MAX_WAIT_TIME
+        );
+
+        let updated = Config {
+            max_read_wait_time: ReadableDuration::secs(3),
+            ..config
+        };
+        data.update_config(&updated);
+
+        assert_eq!(read_limiter.max_wait_time.load(), Duration::from_secs(3));
     }
 
     #[test]
@@ -906,7 +943,7 @@ mod tests {
             ..Config::default()
         };
         let refill_interval_ms = manager_refill_interval_ms(&config);
-        let read_limiter = ReadLimiter::new(config.clone());
+        let read_limiter = ReadLimiter::new_with_legacy_read_limiter(config.clone(), false);
         let manager = Arc::new(CpuThrottleManager::new(
             config.to_cpu_throttle_config(),
             config.global_cpu_us_per_interval(refill_interval_ms),

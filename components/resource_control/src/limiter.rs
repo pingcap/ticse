@@ -74,7 +74,9 @@ impl ReadLimiterCore {
             startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
             timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
-            max_wait_time: AtomicDuration::new(config.max_read_wait_time.0, TimeUnit::Millisecond),
+            // Preserve the pre-fairness startup behavior. The legacy config is
+            // applied only by a later online update.
+            max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
             keyspace_limiters: DashMap::new(),
             cpu_throttle_manager: RwLock::new(None),
             service_limit_fetcher: RwLock::new(None),
@@ -936,6 +938,17 @@ mod tests {
         limiter.consume_request();
         limiter.consume_bytes(100);
         assert_eq!(limiter.total_consumed(), (1, 100));
+    }
+
+    #[test]
+    fn test_read_limiter_starts_with_legacy_max_wait_time() {
+        let config = Config {
+            max_read_wait_time: tikv_util::config::ReadableDuration::secs(2),
+            ..Config::default()
+        };
+        let limiter = ReadLimiter::new(config);
+
+        assert_eq!(limiter.max_wait_time.load(), MAX_WAIT_TIME);
     }
 
     #[test]
