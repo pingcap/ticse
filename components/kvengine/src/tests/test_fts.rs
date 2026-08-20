@@ -2772,6 +2772,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
     assert_eq!(stats.fallback_eval_count, 2);
     assert_eq!(stats.fallback_match_count, 1);
     assert_eq!(stats.fts_candidate_count, 1);
+    assert_eq!(stats.query_token_count, 1);
     assert!(!stats.used_row_lookup);
     assert!(stats.shard_query_time_sum_ns > 0);
     assert!(stats.merge_mvcc_time_sum_ns > 0);
@@ -3150,6 +3151,7 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     assert_eq!(stats.fallback_eval_count, 4);
     assert_eq!(stats.fallback_match_count, 3);
     assert_eq!(stats.fts_candidate_count, 3);
+    assert_eq!(stats.query_token_count, 1);
     assert!(stats.used_row_lookup);
     assert_eq!(stats.full_fallback_query_time_sum_ns, 0);
     assert!(stats.index_query_time_sum_ns > 0);
@@ -3408,6 +3410,7 @@ fn test_cloud_columnar_readers_isolate_bm25_state_per_table_reader() {
     assert_eq!(stats.merge_mvcc_output_count, 2);
     assert_eq!(stats.fallback_eval_count, 0);
     assert_eq!(stats.fts_candidate_count, 2);
+    assert_eq!(stats.query_token_count, 1);
     assert!(stats.used_row_lookup);
     assert!(stats.index_query_time_sum_ns > 0);
     assert!(stats.row_lookup_time_sum_ns > 0);

@@ -600,12 +600,13 @@ pub struct FtsRuntimeStats {
     pub fts_candidate_count: u64,
     pub row_lookup_time_sum_ns: u64,
     pub used_row_lookup: bool,
-    pub query_token_count: Option<u64>,
+    pub query_token_count: u64,
 }
 ```
 
 `FtsRuntimeStats::merge` 对累计字段使用普通加法，对 `used_row_lookup` 使用逻辑 OR；
-`query_token_count` 保留一个已上报值并校验所有非空值相同，不能相加。
+`query_token_count` 由每个最外层 shard reader 携带，同一 executor 内保留一个值并校验
+其他 shard 的值相同，不能相加。optional presence 只存在于跨进程的 tipb 协议层。
 
 reader wrapper 必须提供快照式统计：重复调用 `runtime_stats()` 返回相同累计值，
 且不会修改内部状态。当 reader 被消费完或替换时，owner 只能将该快照合并一次。

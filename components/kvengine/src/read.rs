@@ -2691,6 +2691,7 @@ impl SnapAccessCore {
         Ok(Box::new(FtsQueryStatsReader::new(
             fts_reader,
             is_full_fallback,
+            query.query_token_count(),
         )))
     }
 

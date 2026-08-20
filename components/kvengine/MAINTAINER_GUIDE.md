@@ -1168,6 +1168,10 @@ Invariants:
   registry, source-column-to-field bindings, and the fields and terms needed by
   BM25. Indexed search and brute-force fallback therefore use the same lowered
   Tantivy query and analyzer configuration.
+- Query token observability is captured during that same lowering pass; it must
+  not tokenize the request again. Every shard for one executor reports the same
+  query token count, and runtime-stat merges preserve one value instead of
+  adding it across shards.
 - `CloudColumnarReaders` shares only the immutable request-level
   `FtsQueryInfo`. `SnapAccessCore::new_fts_reader` resolves that request into a
   fresh, complete `QueryCore` for each concrete table/shard reader. Clones

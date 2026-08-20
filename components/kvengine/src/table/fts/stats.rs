@@ -51,11 +51,23 @@ pub struct FtsRuntimeStats {
     pub row_lookup_time_sum_ns: u64,
     /// Whether at least one exact row lookup call was made.
     pub used_row_lookup: bool,
+    /// Number of query tokens produced while constructing this FTS query.
+    ///
+    /// This is a query property. Every shard represented by one executor must
+    /// report the same value, so merge keeps one value instead of adding it.
+    pub query_token_count: u64,
 }
 
 impl FtsRuntimeStats {
     /// Adds another independent statistics snapshot into this one.
     pub fn merge(&mut self, other: &Self) {
+        if other.shard_count > 0 {
+            if self.shard_count == 0 {
+                self.query_token_count = other.query_token_count;
+            } else {
+                debug_assert_eq!(self.query_token_count, other.query_token_count);
+            }
+        }
         self.index_query_time_sum_ns += other.index_query_time_sum_ns;
         self.shard_count += other.shard_count;
         self.shard_query_time_sum_ns += other.shard_query_time_sum_ns;
@@ -280,10 +292,15 @@ pub(crate) struct FtsQueryStatsReader {
 }
 
 impl FtsQueryStatsReader {
-    pub(crate) fn new(inner: Box<dyn ColumnarFilterReader>, is_full_fallback: bool) -> Self {
+    pub(crate) fn new(
+        inner: Box<dyn ColumnarFilterReader>,
+        is_full_fallback: bool,
+        query_token_count: u64,
+    ) -> Self {
         let runtime_stats = FtsRuntimeStats {
             shard_count: 1,
             full_fallback_shard_count: u64::from(is_full_fallback),
+            query_token_count,
             ..FtsRuntimeStats::default()
         };
         Self {
@@ -432,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_stats_merge_uses_sum_and_boolean_or() {
+    fn runtime_stats_merge_uses_sum_boolean_or_and_one_query_token_count() {
         let mut lhs = FtsRuntimeStats {
             index_query_time_sum_ns: 1,
             shard_count: 2,
@@ -451,6 +468,7 @@ mod tests {
             fts_candidate_count: 15,
             row_lookup_time_sum_ns: 16,
             used_row_lookup: false,
+            query_token_count: 18,
         };
         lhs.merge(&FtsRuntimeStats {
             index_query_time_sum_ns: 2,
@@ -470,6 +488,7 @@ mod tests {
             fts_candidate_count: 16,
             row_lookup_time_sum_ns: 17,
             used_row_lookup: true,
+            query_token_count: 18,
         });
 
         assert_eq!(
@@ -492,6 +511,7 @@ mod tests {
                 fts_candidate_count: 31,
                 row_lookup_time_sum_ns: 33,
                 used_row_lookup: true,
+                query_token_count: 18,
             }
         );
     }
@@ -523,7 +543,7 @@ mod tests {
             row(1, 10, false, |datum| datum(1));
         });
         let inner = MockColumnarFilterReader::new(schema.clone(), source);
-        let mut reader = FtsQueryStatsReader::new(Box::new(inner), true);
+        let mut reader = FtsQueryStatsReader::new(Box::new(inner), true, 7);
         let mut output = Block::new(&schema);
 
         assert_eq!(
@@ -533,6 +553,7 @@ mod tests {
         let first_snapshot = reader.fts_runtime_stats();
         assert_eq!(first_snapshot.shard_count, 1);
         assert_eq!(first_snapshot.full_fallback_shard_count, 1);
+        assert_eq!(first_snapshot.query_token_count, 7);
         assert_eq!(
             first_snapshot.shard_query_time_sum_ns,
             first_snapshot.full_fallback_query_time_sum_ns
@@ -568,7 +589,7 @@ mod tests {
         let merge = FtsMergeMvccReader::new(ErrorFilterReader {
             schema: schema.clone(),
         });
-        let mut reader = FtsQueryStatsReader::new(Box::new(merge), true);
+        let mut reader = FtsQueryStatsReader::new(Box::new(merge), true, 7);
         let mut output = Block::new(&schema);
 
         reader.try_read_block(&mut output, 32).await.unwrap_err();
