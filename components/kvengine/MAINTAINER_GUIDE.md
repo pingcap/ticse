@@ -696,6 +696,10 @@ Why:
 - When prepared, the ChangeSet contains actual table objects.
 - PrepareType can limit loading to row or columnar files.
 - Table filters can skip files during restore or partial recovery.
+- The semantic caller selects `PrepareOpts::io_type`; its default is `Other` so
+  startup and recovery paths are not implicitly classified as replication.
+- Generic on-demand loaders also require a caller-selected I/O type. Foreground
+  apply uses `ForegroundWrite`, while native restore uses `Import`.
 
 Why:
 

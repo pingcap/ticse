@@ -20,7 +20,8 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
 use fail::fail_point;
-use file_system::IoType;
+pub use file_system::IoType;
+use file_system::WithIoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
@@ -53,9 +54,10 @@ use crate::{
     *,
 };
 
-#[derive(Default)]
 pub struct PrepareOpts<'a> {
     pub use_direct_io: bool,
+    /// I/O class used when materializing files that are missing locally.
+    pub io_type: IoType,
     pub prepare_type: FilePrepareType,
     // The snap contains the current files that need to be reloaded.
     pub reload_snap: Option<kvenginepb::Snapshot>,
@@ -63,6 +65,20 @@ pub struct PrepareOpts<'a> {
     // encryption_state will be ignored if cs is snapshot or restore_shard.
     pub encryption_state: EncryptionState,
     pub meta_pack_reader: Option<&'a MetaPackReader>,
+}
+
+impl Default for PrepareOpts<'_> {
+    fn default() -> Self {
+        Self {
+            use_direct_io: false,
+            io_type: IoType::Other,
+            prepare_type: FilePrepareType::default(),
+            reload_snap: None,
+            table_filter: None,
+            encryption_state: EncryptionState::default(),
+            meta_pack_reader: None,
+        }
+    }
 }
 
 impl EngineCore {
@@ -203,6 +219,7 @@ impl EngineCore {
     ) -> Result<ChangeSet> {
         let PrepareOpts {
             use_direct_io,
+            io_type,
             prepare_type,
             reload_snap,
             table_filter,
@@ -392,6 +409,7 @@ impl EngineCore {
             "ids" => ?ids.keys(),
             "encryption_state" => ?encryption_state,
             "prepare_type" => ?prepare_type,
+            "io_type" => io_type.as_str(),
         );
         self.load_tables_by_ids(
             tag,
@@ -400,6 +418,7 @@ impl EngineCore {
             &ids,
             &mut cs,
             use_direct_io,
+            io_type,
             prepare_type,
             encryption_state.clone(),
             meta_pack_reader,
@@ -466,6 +485,7 @@ impl EngineCore {
         ids: &HashMap<u64, FileMeta>,
         cs: &mut ChangeSet,
         use_direct_io: bool,
+        io_type: IoType,
         shard_prepare_type: FilePrepareType,
         encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
@@ -509,7 +529,7 @@ impl EngineCore {
                     })
                 }
                 FilePrepareType::Ia => self
-                    .try_open_local_ia_file(tag, id, fm, use_direct_io, &tiny_meta)?
+                    .try_open_local_ia_file(tag, id, fm, use_direct_io, io_type, &tiny_meta)?
                     .map(|f| {
                         PREPARE_COUNTER_VEC.local_ia_files.inc();
                         Arc::new(f) as _
@@ -520,6 +540,7 @@ impl EngineCore {
                         id,
                         fm,
                         use_direct_io,
+                        io_type,
                         current_ts.unwrap(),
                         spec,
                         &TypedTinyMeta::None, // TODO: support tiny meta.
@@ -587,11 +608,23 @@ impl EngineCore {
             if msg_count < self.opts.dfs_load_concurrency_per_request {
                 msg_count += 1;
             } else {
-                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
+                self.recv_file_data(
+                    cs,
+                    use_direct_io,
+                    io_type,
+                    &result_rx,
+                    encryption_state.clone(),
+                )?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
+            self.recv_file_data(
+                cs,
+                use_direct_io,
+                io_type,
+                &result_rx,
+                encryption_state.clone(),
+            )?;
         }
         PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
         info!("{} load tables by ids", tag; "ids" => ids.len(),
@@ -701,6 +734,7 @@ impl EngineCore {
         &self,
         cs: &mut ChangeSet,
         use_direct_io: bool,
+        io_type: IoType,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
         encryption_state: EncryptionState,
     ) -> Result<()> {
@@ -715,19 +749,26 @@ impl EngineCore {
         fail_point!("return_recv_file_data", |_| { Ok(()) });
         let file: Arc<dyn File> = match prepared {
             PreparedFileResult::Local { local_data } => self
-                .save_and_open_table(id, &fm, local_data, permit, use_direct_io)
+                .save_and_open_table(id, &fm, local_data, permit, use_direct_io, io_type)
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_files.inc();
                     Arc::new(f) as _
                 })?,
             PreparedFileResult::Ia { table_meta_data } => self
-                .save_and_open_ia_file(id, &fm, table_meta_data, Some(permit), use_direct_io)
+                .save_and_open_ia_file(
+                    id,
+                    &fm,
+                    table_meta_data,
+                    Some(permit),
+                    use_direct_io,
+                    io_type,
+                )
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_ia_files.inc();
                     Arc::new(f) as _
                 })?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
-                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io)
+                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io, io_type)
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_auto_ia_files.inc();
                     Arc::new(f) as _
@@ -755,11 +796,13 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Materializes unloaded tables using the I/O class selected by the caller.
     pub fn load_unloaded_tables(
         &self,
         shard_id: u64,
         shard_ver: u64,
         use_direct_io: bool,
+        io_type: IoType,
     ) -> Result<()> {
         let shard = self.get_shard(shard_id).unwrap();
         let tag = shard.tag();
@@ -782,6 +825,7 @@ impl EngineCore {
             &load_tables,
             &mut cs,
             use_direct_io,
+            io_type,
             FilePrepareType::Local {
                 transit_from_ia: false,
             },
@@ -887,10 +931,11 @@ impl EngineCore {
         id: u64,
         data: Bytes,
         use_direct_io: bool,
+        io_type: IoType,
         file_type: FileType,
     ) -> Result<()> {
         let local_file_name = self.local_file_path(id, file_type);
-        self.write_local_file_with_file_path(id, data, use_direct_io, &local_file_name)
+        self.write_local_file_with_file_path(id, data, use_direct_io, io_type, &local_file_name)
     }
 
     fn write_local_file_with_file_path(
@@ -898,13 +943,14 @@ impl EngineCore {
         id: u64,
         data: Bytes,
         use_direct_io: bool,
+        io_type: IoType,
         file_path: &Path,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let tmp_file_name = Self::tmp_file_path(file_path);
+        let _io_type_guard = WithIoType::new(io_type);
         if use_direct_io {
-            let mut writer =
-                file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
+            let mut writer = file_system::DirectWriter::new(self.rate_limiter.clone(), io_type);
             writer
                 .write_to_file(data.chunk(), &tmp_file_name)
                 .table_ctx(id, "write_local_file.direct_write_tmp")?;
@@ -915,6 +961,7 @@ impl EngineCore {
                 &mut file,
                 data.chunk(),
                 &self.rate_limiter,
+                io_type,
                 256 * 1024,
             )
             .table_ctx(id, "write_local_file.write_tmp")?;
@@ -952,7 +999,7 @@ impl EngineCore {
         let file_path = self.local_file_path(id, file_type);
         let _guard = self.lock_file(id);
         if !file_path.exists() {
-            self.write_local_file(id, data, false, file_type)?;
+            self.write_local_file(id, data, false, IoType::Other, file_type)?;
         } else {
             let meta = file_path.metadata().table_ctx(id, "metadata")?;
             if meta.size() != data.len() as u64 {
@@ -1032,6 +1079,7 @@ impl EngineCore {
         id: u64,
         fm: &FileMeta,
         use_direct_io: bool,
+        io_type: IoType,
         tiny_meta: &TypedTinyMeta,
     ) -> Result<Option<IaFile>> {
         let IaCtx::Enabled(ia_mgr, data_dirs) = self.ia_ctx.clone() else {
@@ -1058,7 +1106,13 @@ impl EngineCore {
                     .and_then(|data| validate_table_meta_off(tag, id, fm, data))
                 {
                     let data_len = data.len() as u64;
-                    self.write_local_file_with_file_path(id, data, use_direct_io, &meta_file_path)?;
+                    self.write_local_file_with_file_path(
+                        id,
+                        data,
+                        use_direct_io,
+                        io_type,
+                        &meta_file_path,
+                    )?;
                     table_meta_file = self.open_local_file_with_file_path(
                         id,
                         ia_mgr.get_meta_fd_cache(),
@@ -1101,9 +1155,10 @@ impl EngineCore {
         data: Bytes,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
+        io_type: IoType,
     ) -> Result<LocalFile> {
         let data_len = data.len() as u64;
-        self.write_local_file(id, data, use_direct_io, fm.file_type)?;
+        self.write_local_file(id, data, use_direct_io, io_type, fm.file_type)?;
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
@@ -1137,6 +1192,7 @@ impl EngineCore {
         table_meta_data: Bytes,
         permit: Option<DfsLoadLimiterPermit>,
         use_direct_io: bool,
+        io_type: IoType,
     ) -> Result<IaFile> {
         let IaCtx::Enabled(ia_mgr, data_dirs) = &self.ia_ctx else {
             unreachable!("ia_ctx should be enabled");
@@ -1145,7 +1201,13 @@ impl EngineCore {
         let data_len = table_meta_data.len() as u64;
         let data_dir = get_local_dir(data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
-        self.write_local_file_with_file_path(id, table_meta_data, use_direct_io, &meta_file_path)?;
+        self.write_local_file_with_file_path(
+            id,
+            table_meta_data,
+            use_direct_io,
+            io_type,
+            &meta_file_path,
+        )?;
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
@@ -1168,6 +1230,7 @@ impl EngineCore {
         id: u64,
         fm: &FileMeta,
         use_direct_io: bool,
+        io_type: IoType,
         current_ts: u64,
         spec: &StorageClassSpec,
         tiny_meta: &TypedTinyMeta,
@@ -1176,7 +1239,8 @@ impl EngineCore {
         Option<Arc<dyn File>>, // table_meta_file
     )> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
-        let ia_file = self.try_open_local_ia_file(tag, id, fm, use_direct_io, tiny_meta)?;
+        let ia_file =
+            self.try_open_local_ia_file(tag, id, fm, use_direct_io, io_type, tiny_meta)?;
         let Some(ia_file) = ia_file else {
             return Ok((None, None));
         };
@@ -1245,6 +1309,7 @@ impl EngineCore {
         prepared: PreparedFileResult,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
+        io_type: IoType,
     ) -> Result<IaAutoFile> {
         let PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1257,7 +1322,7 @@ impl EngineCore {
         };
         let ia_file = if table_meta_file.path().is_none() {
             let table_meta_data = table_meta_file.read_all()?;
-            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io)?
+            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io, io_type)?
         } else {
             let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
                 unreachable!("ia_ctx should be enabled");
@@ -1266,7 +1331,8 @@ impl EngineCore {
         };
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
-            let local_file = self.save_and_open_table(id, fm, local_data, permit, use_direct_io)?;
+            let local_file =
+                self.save_and_open_table(id, fm, local_data, permit, use_direct_io, io_type)?;
             Some(Arc::new(local_file) as _)
         } else {
             drop(permit);
@@ -1276,7 +1342,8 @@ impl EngineCore {
         Ok(IaAutoFile::new(ia_file, local_file, max_ts, spec))
     }
 
-    pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
+    /// Loads a schema file using the I/O class selected by the caller.
+    pub async fn load_schema_file(&self, id: u64, io_type: IoType) -> Result<SchemaFile> {
         if let Some(schema_file) = self.schema_files.get(&id) {
             return Ok(schema_file.clone());
         }
@@ -1313,10 +1380,7 @@ impl EngineCore {
             }
         }
         // Only the first one will write the file to disk.
-        let tmp_file_name = Self::tmp_file_path(&local_schema_file_path);
-        fs::write(&tmp_file_name, data.chunk()).table_ctx(id, "load_schema_file.write_tmp")?;
-        fs::rename(&tmp_file_name, local_schema_file_path)
-            .table_ctx(id, "load_schema_file.rename")?;
+        self.write_local_file_with_file_path(id, data, false, io_type, &local_schema_file_path)?;
         Ok(schema_file)
     }
 
@@ -1569,6 +1633,11 @@ mod tests {
     };
 
     #[test]
+    fn test_prepare_opts_default_to_other_io() {
+        assert_eq!(PrepareOpts::default().io_type, IoType::Other);
+    }
+
+    #[test]
     fn test_tmp_file_path() {
         for p in ["/var/lib/tikv/db/100.sst", "/var/lib/tikv/db/100"] {
             let file_path = PathBuf::from(p);
@@ -1660,6 +1729,7 @@ mod tests {
                             &file_ids,
                             &mut cs,
                             false, // use_direct_io
+                            IoType::Replication,
                             FilePrepareType::Local {
                                 transit_from_ia: false,
                             },
