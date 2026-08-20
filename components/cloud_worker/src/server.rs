@@ -44,8 +44,8 @@ use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, decode_query_digest,
-        remote_cop_request_type,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
+        decode_query_digest, remote_cop_request_type,
         remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
     },
     server::status_server::StatusServer,
@@ -594,13 +594,13 @@ async fn handle_remote_coprocessor(
     let keyspace_id = cop_ctx.keyspace_id;
     let handle_start = Instant::now_coarse();
     let request_type = remote_cop_request_type(&cop_req);
-    record_remote_cop_outcome(request_type, "received");
+    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::received);
     REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(cop_req.get_ranges().len() as f64);
     let tag = get_cop_req_tag(&cop_req);
     if ctx.config.black_list.rejects_request(&cop_req) {
         warn!("request rejected by blacklist"; "tag" => &tag);
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
-        record_remote_cop_outcome(request_type, "failure");
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(http::StatusCode::FORBIDDEN, "rejected");
     }
     let mut timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
@@ -634,7 +634,7 @@ async fn handle_remote_coprocessor(
         Ok(None) => {
             // Queue is full
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
-            record_remote_cop_outcome(request_type, "failure");
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             http_response!(
                 http::StatusCode::SERVICE_UNAVAILABLE,
                 "coprocessor request wait queue is full"
@@ -643,7 +643,7 @@ async fn handle_remote_coprocessor(
         Err(_) => {
             // Timeout
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.wait_timeout.inc();
-            record_remote_cop_outcome(request_type, "failure");
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             http_response!(http::StatusCode::SERVICE_UNAVAILABLE, "wait permit timeout")
         }
     }
@@ -661,7 +661,7 @@ async fn handle_remote_coprocessor_internal(
     deadline: Deadline,
     tag: String,
     accept_pb: bool,
-    request_type: &'static str,
+    request_type: RemoteCopRequestType,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
     defer! {
@@ -686,7 +686,7 @@ async fn handle_remote_coprocessor_internal(
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.snapshot_error.inc();
             http::StatusCode::INTERNAL_SERVER_ERROR
         };
-        record_remote_cop_outcome(request_type, "failure");
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(status_code, format!("{:?}", err));
     }
     if handle_start.saturating_elapsed() > timeout {
@@ -694,7 +694,7 @@ async fn handle_remote_coprocessor_internal(
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
             .snapshot_timeout
             .inc();
-        record_remote_cop_outcome(request_type, "failure");
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(
             http::StatusCode::SERVICE_UNAVAILABLE,
             "construct snapshot timeout"
@@ -738,7 +738,7 @@ async fn handle_remote_coprocessor_internal(
                     } else {
                         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.prefetch_error.inc();
                     }
-                    record_remote_cop_outcome(request_type, "failure");
+                    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                     // Encode as a coprocessor pb error so DeadlineExceeded maps
                     // to a server_is_busy region error and tidb-server retries.
                     if accept_pb {
@@ -761,7 +761,7 @@ async fn handle_remote_coprocessor_internal(
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                     .prefetch_timeout
                     .inc();
-                record_remote_cop_outcome(request_type, "failure");
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 return http_response!(
                     http::StatusCode::SERVICE_UNAVAILABLE,
                     "prefetch segments timeout"
@@ -779,7 +779,7 @@ async fn handle_remote_coprocessor_internal(
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                     .process_timeout
                     .inc();
-                record_remote_cop_outcome(request_type, "failure");
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 let body = hyper::Body::from("before process timeout");
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -808,7 +808,7 @@ async fn handle_remote_coprocessor_internal(
                     "err" => ?err,
                 );
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
-                record_remote_cop_outcome(request_type, "failure");
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 let body = hyper::Body::from(format!("{}", err));
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -823,7 +823,7 @@ async fn handle_remote_coprocessor_internal(
             } else {
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
             }
-            record_remote_cop_outcome(request_type, "failure");
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             if accept_pb {
                 let cop_resp = tikv::coprocessor::make_error_response(err);
                 let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
@@ -884,7 +884,7 @@ async fn handle_remote_coprocessor_internal(
         }
         match response.write_to_bytes() {
             Ok(response_data) => {
-                record_remote_cop_outcome(request_type, "success");
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::success);
                 http_response!(http::StatusCode::OK, response_data)
             }
             Err(err) => {
@@ -892,7 +892,7 @@ async fn handle_remote_coprocessor_internal(
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                     .response_encode_error
                     .inc();
-                record_remote_cop_outcome(request_type, "failure");
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 http_response!(
                     http::StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{:?}", err)

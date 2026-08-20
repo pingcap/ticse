@@ -26,12 +26,53 @@ make_static_metric! {
         response_send_error,
     }
 
+    pub label_enum RemoteCopRequestOutcome {
+        received,
+        success,
+        failure,
+    }
+
+    pub label_enum RemoteCopScanKind {
+        processed,
+        total,
+    }
+
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
         "type" => RemoteCompactFailureType,
     }
 
     pub struct RemoteCopFailedRequestsCounterVec: IntCounter {
         "type" => RemoteCopFailureType,
+    }
+
+    pub struct RemoteCopRequestsCounterVec: IntCounter {
+        "request_type" => {
+            dag,
+            db9,
+            analyze,
+            checksum,
+            unknown,
+        },
+        "outcome" => RemoteCopRequestOutcome,
+    }
+
+    pub struct RemoteCopScanKeysCounterVec: IntCounter {
+        "request_kind" => {
+            select,
+            index,
+            db9_select,
+            db9_index,
+            analyze_table,
+            analyze_index,
+            analyze_full_sampling,
+            checksum_table,
+            checksum_index,
+        },
+        "kind" => RemoteCopScanKind,
+    }
+
+    pub struct RemoteCopScanBytesCounterVec: IntCounter {
+        "kind" => RemoteCopScanKind,
     }
 }
 
@@ -65,21 +106,24 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref REMOTE_COPR_REQUESTS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+    pub static ref REMOTE_COPR_REQUESTS_COUNTER_VEC: RemoteCopRequestsCounterVec = register_static_int_counter_vec!(
+        RemoteCopRequestsCounterVec,
         "tikv_worker_remote_cop_requests_total",
         "Number of remote coprocessor requests by request type and outcome",
         &["request_type", "outcome"]
     )
     .unwrap();
 
-    pub static ref REMOTE_COPR_SCAN_KEYS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+    pub static ref REMOTE_COPR_SCAN_KEYS_COUNTER_VEC: RemoteCopScanKeysCounterVec = register_static_int_counter_vec!(
+        RemoteCopScanKeysCounterVec,
         "tikv_worker_remote_cop_scan_keys_total",
-        "Number of keys scanned by completed remote coprocessor requests",
-        &["kind"]
+        "Number of keys scanned by completed remote coprocessor requests, by request kind",
+        &["request_kind", "kind"]
     )
     .unwrap();
 
-    pub static ref REMOTE_COPR_SCAN_BYTES_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+    pub static ref REMOTE_COPR_SCAN_BYTES_COUNTER_VEC: RemoteCopScanBytesCounterVec = register_static_int_counter_vec!(
+        RemoteCopScanBytesCounterVec,
         "tikv_worker_remote_cop_scan_bytes_total",
         "Number of undiscounted bytes scanned by completed remote coprocessor requests",
         &["kind"]

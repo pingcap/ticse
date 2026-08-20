@@ -17,8 +17,9 @@ use kvproto::{
 };
 use resource_metering::FutureExt as _;
 use tikv::coprocessor::{
-    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, RemoteCopScanStats,
-    parse_request_and_handle_remote_cop, remote_cop_request_type,
+    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, RemoteCopRequestKind,
+    RemoteCopRequestType, RemoteCopScanStats, parse_request_and_handle_remote_cop,
+    remote_cop_request_type,
 };
 use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
 use tracker::{
@@ -31,24 +32,41 @@ use crate::{
     server::{Context, get_cop_req_tag},
 };
 
-pub(crate) fn record_remote_cop_outcome(request_type: &str, outcome: &str) {
-    REMOTE_COPR_REQUESTS_COUNTER_VEC
-        .with_label_values(&[request_type, outcome])
-        .inc();
+pub(crate) fn record_remote_cop_outcome(
+    request_type: RemoteCopRequestType,
+    outcome: RemoteCopRequestOutcome,
+) {
+    let requests = match request_type {
+        RemoteCopRequestType::Dag => &REMOTE_COPR_REQUESTS_COUNTER_VEC.dag,
+        RemoteCopRequestType::Db9 => &REMOTE_COPR_REQUESTS_COUNTER_VEC.db9,
+        RemoteCopRequestType::Analyze => &REMOTE_COPR_REQUESTS_COUNTER_VEC.analyze,
+        RemoteCopRequestType::Checksum => &REMOTE_COPR_REQUESTS_COUNTER_VEC.checksum,
+        RemoteCopRequestType::Unknown => &REMOTE_COPR_REQUESTS_COUNTER_VEC.unknown,
+    };
+    requests.get(outcome).inc();
 }
 
 pub(crate) fn record_remote_cop_scan_stats(scan_stats: RemoteCopScanStats) {
-    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
-        .with_label_values(&["processed"])
-        .inc_by(scan_stats.processed_keys);
-    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
-        .with_label_values(&["total"])
-        .inc_by(scan_stats.total_keys);
+    let scan_keys = match scan_stats.request_kind {
+        RemoteCopRequestKind::Select => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.select,
+        RemoteCopRequestKind::Index => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.index,
+        RemoteCopRequestKind::Db9Select => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.db9_select,
+        RemoteCopRequestKind::Db9Index => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.db9_index,
+        RemoteCopRequestKind::AnalyzeTable => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.analyze_table,
+        RemoteCopRequestKind::AnalyzeIndex => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.analyze_index,
+        RemoteCopRequestKind::AnalyzeFullSampling => {
+            &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.analyze_full_sampling
+        }
+        RemoteCopRequestKind::ChecksumTable => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.checksum_table,
+        RemoteCopRequestKind::ChecksumIndex => &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.checksum_index,
+    };
+    scan_keys.processed.inc_by(scan_stats.processed_keys);
+    scan_keys.total.inc_by(scan_stats.total_keys);
     REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
-        .with_label_values(&["processed"])
+        .processed
         .inc_by(scan_stats.processed_bytes);
     REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
-        .with_label_values(&["total"])
+        .total
         .inc_by(scan_stats.total_bytes);
 }
 
@@ -131,13 +149,13 @@ impl Tikv for CopService {
         let handle_start = Instant::now_coarse();
         let tag = get_cop_req_tag(&req);
         let request_type = remote_cop_request_type(&req);
-        record_remote_cop_outcome(request_type, "received");
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::received);
         REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(req.get_ranges().len() as f64);
         let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
         if self.ctx.config.black_list.rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
-            record_remote_cop_outcome(request_type, "failure");
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             ctx.spawn(
                 sink.fail(RpcStatus::with_message(
                     RpcStatusCode::PERMISSION_DENIED,
@@ -154,7 +172,7 @@ impl Tikv for CopService {
         if let Err(err) = client_res {
             warn!("get client failed"; "err" => ?err);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
-            record_remote_cop_outcome(request_type, "failure");
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             ctx.spawn(
                 sink.fail(RpcStatus::with_message(
                     RpcStatusCode::INTERNAL,
@@ -184,12 +202,12 @@ impl Tikv for CopService {
                     .delegate_coprocessor_async(&delegate_req)
                     .map_err(|e| {
                         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
-                        record_remote_cop_outcome(request_type, "failure");
+                        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                         tikv::coprocessor::Error::Other(format!("{:?}", e))
                     })?;
             let mut resp = delegate_receiver.await.map_err(|e| {
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
-                record_remote_cop_outcome(request_type, "failure");
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 tikv::coprocessor::Error::Other(format!("{:?}", e))
             })?;
 
@@ -211,7 +229,7 @@ impl Tikv for CopService {
                 } else {
                     REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.snapshot_error.inc();
                 }
-                record_remote_cop_outcome(request_type, "failure");
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 return Err(tikv::coprocessor::Error::Other(format!("{:?}", err)));
             }
             let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
@@ -269,7 +287,7 @@ impl Tikv for CopService {
                     } else {
                         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
                     }
-                    record_remote_cop_outcome(request_type, "failure");
+                    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 }
             }
             result
@@ -279,14 +297,13 @@ impl Tikv for CopService {
                 Ok(mut result) => {
                     let scan_stats = result.scan_stats;
                     record_remote_cop_scan_stats(scan_stats);
+                    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::success);
                     if let Err(err) = sink.success(result.response.consume()).await {
                         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                             .response_send_error
                             .inc();
-                        record_remote_cop_outcome(request_type, "failure");
                         return Err(err);
                     }
-                    record_remote_cop_outcome(request_type, "success");
                 }
                 Err(err) => {
                     sink.fail(RpcStatus::with_message(
@@ -386,6 +403,25 @@ impl BlackListConfigWithReqTypes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_record_remote_cop_scan_keys_by_request_kind() {
+        let processed = &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.select.processed;
+        let total = &REMOTE_COPR_SCAN_KEYS_COUNTER_VEC.select.total;
+        let processed_before = processed.get();
+        let total_before = total.get();
+
+        record_remote_cop_scan_stats(RemoteCopScanStats {
+            request_kind: RemoteCopRequestKind::Select,
+            processed_keys: 3,
+            total_keys: 5,
+            processed_bytes: 7,
+            total_bytes: 11,
+        });
+
+        assert_eq!(processed.get() - processed_before, 3);
+        assert_eq!(total.get() - total_before, 5);
+    }
 
     #[test]
     fn test_black_list_config_match_request_type() {

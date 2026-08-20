@@ -329,29 +329,43 @@ pub(crate) fn prepare_cpu_token_runtime_check(
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
 
-fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> ReqTag {
-    if matches!(
+fn is_db9_index_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> bool {
+    matches!(
         scan_kind,
         kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex
             | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
             | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
             | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList
-    ) {
+    )
+}
+
+fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> ReqTag {
+    if is_db9_index_scan_kind(scan_kind) {
         ReqTag::db9_index
     } else {
         ReqTag::db9_select
     }
 }
 
+/// Fixed, low-cardinality top-level type of a remote coprocessor request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteCopRequestType {
+    Dag,
+    Db9,
+    Analyze,
+    Checksum,
+    Unknown,
+}
+
 /// Returns the fixed, low-cardinality top-level type of a remote coprocessor
 /// request without decoding its nested payload.
-pub fn remote_cop_request_type(req: &coppb::Request) -> &'static str {
+pub fn remote_cop_request_type(req: &coppb::Request) -> RemoteCopRequestType {
     match req.get_tp() {
-        REQ_TYPE_DAG => "dag",
-        REQ_TYPE_DB9_DAG => "db9",
-        REQ_TYPE_ANALYZE => "analyze",
-        REQ_TYPE_CHECKSUM => "checksum",
-        _ => "unknown",
+        REQ_TYPE_DAG => RemoteCopRequestType::Dag,
+        REQ_TYPE_DB9_DAG => RemoteCopRequestType::Db9,
+        REQ_TYPE_ANALYZE => RemoteCopRequestType::Analyze,
+        REQ_TYPE_CHECKSUM => RemoteCopRequestType::Checksum,
+        _ => RemoteCopRequestType::Unknown,
     }
 }
 
@@ -2479,9 +2493,25 @@ fn check_memory_locks_for_ranges(
     Ok(())
 }
 
+/// Fixed, low-cardinality execution kind of a completed remote coprocessor
+/// request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteCopRequestKind {
+    Select,
+    Index,
+    Db9Select,
+    Db9Index,
+    AnalyzeTable,
+    AnalyzeIndex,
+    AnalyzeFullSampling,
+    ChecksumTable,
+    ChecksumIndex,
+}
+
 /// Scan work completed by a remote coprocessor request before RU discounting.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoteCopScanStats {
+    pub request_kind: RemoteCopRequestKind,
     pub processed_keys: u64,
     pub total_keys: u64,
     pub processed_bytes: u64,
@@ -2550,11 +2580,12 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     let is_cache_enabled = req.get_is_cache_enabled();
     let request_type = req.get_tp();
     let req_ctx: ReqContext;
+    let request_kind: RemoteCopRequestKind;
     let mut handler = match request_type {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
             box_try!(dag.merge_from_bytes(&data));
-            let table_scan;
+            let mut table_scan = false;
             let mut is_desc_scan = false;
             if let Some(scan) = dag.get_executors().iter().next() {
                 table_scan = scan.get_tp() == ExecType::TypeTableScan;
@@ -2564,6 +2595,11 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                     is_desc_scan = scan.get_idx_scan().get_desc();
                 }
             }
+            request_kind = if table_scan {
+                RemoteCopRequestKind::Select
+            } else {
+                RemoteCopRequestKind::Index
+            };
             if start_ts == 0 {
                 start_ts = dag.get_start_ts_fallback();
             }
@@ -2636,6 +2672,11 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                 }
                 db9
             };
+            request_kind = if is_db9_index_scan_kind(db9.get_scan().get_kind()) {
+                RemoteCopRequestKind::Db9Index
+            } else {
+                RemoteCopRequestKind::Db9Select
+            };
             if let Some(reason) = unsupported_remote_db9_request_reason(&db9) {
                 warn!(
                     "remote DB9 cop worker rejected unsupported request";
@@ -2687,6 +2728,15 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                 };
                 analyze
             };
+            request_kind = match analyze.get_tp() {
+                AnalyzeType::TypeIndex
+                | AnalyzeType::TypeCommonHandle
+                | AnalyzeType::TypeSampleIndex => RemoteCopRequestKind::AnalyzeIndex,
+                AnalyzeType::TypeColumn | AnalyzeType::TypeMixed => {
+                    RemoteCopRequestKind::AnalyzeTable
+                }
+                AnalyzeType::TypeFullSampling => RemoteCopRequestKind::AnalyzeFullSampling,
+            };
             if start_ts == 0 {
                 start_ts = analyze.get_start_ts_fallback();
             }
@@ -2726,6 +2776,11 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                 let mut checksum = ChecksumRequest::default();
                 box_try!(checksum.merge_from(&mut input));
                 checksum
+            };
+            request_kind = if checksum.get_scan_on() == ChecksumScanOn::Table {
+                RemoteCopRequestKind::ChecksumTable
+            } else {
+                RemoteCopRequestKind::ChecksumIndex
             };
             if start_ts == 0 {
                 start_ts = checksum.get_start_ts_fallback();
@@ -2774,6 +2829,7 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     let mut storage_stats = Statistics::default();
     handler.collect_scan_statistics(&mut storage_stats);
     let scan_stats = RemoteCopScanStats {
+        request_kind,
         processed_keys: storage_stats.write.processed_keys as u64,
         total_keys: storage_stats.write.total_op_count() as u64,
         processed_bytes: storage_stats.processed_size as u64,
@@ -4028,27 +4084,54 @@ mod tests {
         make_db9_unary_request_with_ranges(dag, vec![(start, end)])
     }
 
-    fn make_remote_cache_test_dag_request(
-        engine: &TestKvEngine,
-        cache_version: u64,
-    ) -> coppb::Request {
+    fn make_remote_test_dag_request(engine: &TestKvEngine, scan_type: ExecType) -> coppb::Request {
         let mut scan = Executor::default();
-        scan.set_tp(ExecType::TypeTableScan);
-        scan.mut_tbl_scan().set_table_id(1);
+        scan.set_tp(scan_type);
         let mut col = tipb::ColumnInfo::new();
         col.set_column_id(1);
-        scan.mut_tbl_scan().mut_columns().push(col);
+        match scan_type {
+            ExecType::TypeTableScan => {
+                scan.mut_tbl_scan().set_table_id(1);
+                scan.mut_tbl_scan().mut_columns().push(col);
+            }
+            ExecType::TypeIndexScan => {
+                scan.mut_idx_scan().set_table_id(1);
+                scan.mut_idx_scan().set_index_id(1);
+                scan.mut_idx_scan().mut_columns().push(col);
+            }
+            _ => unreachable!("test only supports table and index scans"),
+        }
 
         let mut dag = DagRequest::default();
         dag.mut_executors().push(scan);
 
-        let (start, end) = db9_test_snapshot_range(engine);
+        let (start, end) = match scan_type {
+            ExecType::TypeTableScan => (
+                tidb_query_datatype::codec::table::encode_row_key(1, 0),
+                tidb_query_datatype::codec::table::encode_row_key(1, 1),
+            ),
+            ExecType::TypeIndexScan => {
+                let start = tidb_query_datatype::codec::table::encode_index_seek_key(1, 1, &[]);
+                let mut end = start.clone();
+                convert_to_prefix_next(&mut end);
+                (start, end)
+            }
+            _ => unreachable!("test only supports table and index scans"),
+        };
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let keyspace_id = snap.get_keyspace_id();
+        let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut scoped_start = prefix.clone();
+        scoped_start.extend(start);
+        let mut scoped_end = prefix;
+        scoped_end.extend(end);
+
         let mut req = coppb::Request::default();
         req.set_tp(REQ_TYPE_DAG);
         req.set_start_ts(u64::MAX);
-        req.set_is_cache_enabled(true);
-        req.set_cache_if_match_version(cache_version);
         req.mut_context().set_isolation_level(IsolationLevel::Si);
+        req.mut_context().set_api_version(ApiVersion::V2);
+        req.mut_context().set_keyspace_id(keyspace_id);
         req.mut_context().set_region_id(DB9_TEST_REGION_ID);
         req.mut_context().set_peer(metapb::Peer {
             id: DB9_TEST_PEER_ID,
@@ -4057,10 +4140,20 @@ mod tests {
         });
 
         let mut key_range = coppb::KeyRange::default();
-        key_range.set_start(start);
-        key_range.set_end(end);
+        key_range.set_start(scoped_start);
+        key_range.set_end(scoped_end);
         req.mut_ranges().push(key_range);
         req.set_data(dag.write_to_bytes().unwrap());
+        req
+    }
+
+    fn make_remote_cache_test_dag_request(
+        engine: &TestKvEngine,
+        cache_version: u64,
+    ) -> coppb::Request {
+        let mut req = make_remote_test_dag_request(engine, ExecType::TypeTableScan);
+        req.set_is_cache_enabled(true);
+        req.set_cache_if_match_version(cache_version);
         req
     }
 
@@ -4117,10 +4210,10 @@ mod tests {
         (dag, index_key)
     }
 
-    fn run_remote_cop_request(
+    fn run_remote_cop_result(
         req: coppb::Request,
         snap: <TestKvEngine as crate::storage::Engine>::Snap,
-    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    ) -> Result<RemoteCopResult> {
         let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             req.get_context(),
             RequestType::CoprocessorDag,
@@ -4136,7 +4229,35 @@ mod tests {
         ));
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
-        result.map(|result| result.response)
+        result
+    }
+
+    fn run_remote_cop_request(
+        req: coppb::Request,
+        snap: <TestKvEngine as crate::storage::Engine>::Snap,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        run_remote_cop_result(req, snap).map(|result| result.response)
+    }
+
+    #[test]
+    fn test_remote_cop_scan_stats_distinguish_table_and_index_requests() {
+        for (scan_type, expected_kind) in [
+            (ExecType::TypeTableScan, RemoteCopRequestKind::Select),
+            (ExecType::TypeIndexScan, RemoteCopRequestKind::Index),
+        ] {
+            let mut engine = TestKvEngine::new().unwrap();
+            let snap = block_on(crate::storage::Engine::async_snapshot(
+                &mut engine,
+                Default::default(),
+            ))
+            .unwrap();
+
+            let result =
+                run_remote_cop_result(make_remote_test_dag_request(&engine, scan_type), snap)
+                    .unwrap();
+
+            assert_eq!(result.scan_stats.request_kind, expected_kind);
+        }
     }
 
     #[test]
@@ -6705,11 +6826,11 @@ mod tests {
         let mut req = coppb::Request::default();
 
         for (tp, expected) in [
-            (REQ_TYPE_DAG, "dag"),
-            (REQ_TYPE_DB9_DAG, "db9"),
-            (REQ_TYPE_ANALYZE, "analyze"),
-            (REQ_TYPE_CHECKSUM, "checksum"),
-            (0, "unknown"),
+            (REQ_TYPE_DAG, RemoteCopRequestType::Dag),
+            (REQ_TYPE_DB9_DAG, RemoteCopRequestType::Db9),
+            (REQ_TYPE_ANALYZE, RemoteCopRequestType::Analyze),
+            (REQ_TYPE_CHECKSUM, RemoteCopRequestType::Checksum),
+            (0, RemoteCopRequestType::Unknown),
         ] {
             req.set_tp(tp);
             assert_eq!(remote_cop_request_type(&req), expected);

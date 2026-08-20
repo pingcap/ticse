@@ -3,6 +3,22 @@ import sys
 
 sys.path.append(os.path.dirname(__file__))
 
+from grafanalib import formatunits as UNITS
+from grafanalib.core import (
+    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
+    HIDE_VARIABLE,
+    NULL_AS_NULL,
+    SHOW,
+    Dashboard,
+    GraphThreshold,
+    Panel,
+    RowPanel,
+    SeriesOverride,
+    StatValueMappingItem,
+    StatValueMappings,
+    Templating,
+)
+
 from common import (
     DATASOURCE,
     DATASOURCE_INPUT,
@@ -35,21 +51,6 @@ from common import (
     template,
     yaxes,
     yaxis,
-)
-from grafanalib import formatunits as UNITS
-from grafanalib.core import (
-    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
-    HIDE_VARIABLE,
-    NULL_AS_NULL,
-    SHOW,
-    Dashboard,
-    GraphThreshold,
-    Panel,
-    RowPanel,
-    SeriesOverride,
-    StatValueMappingItem,
-    StatValueMappings,
-    Templating,
 )
 
 #### Metrics Definition Start ####
@@ -7358,26 +7359,6 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Remote Copr Request Operations",
-                description="The QPS of received remote coprocessor requests by top-level request type",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_requests_total",
-                            label_selectors=[
-                                'instance=~"$worker_instance"',
-                                'outcome="received"',
-                            ],
-                            by_labels=["request_type"],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="{{request_type}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
                 title="Remote Copr Response Size",
                 description="The size of successful remote coprocessor responses",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
@@ -7431,6 +7412,23 @@ def CloudWorkerService() -> RowPanel:
                             skip_default_instance=True,
                         ),
                         legend_format="{{kind}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Copr Scan Keys",
+                description="Processed and total keys scanned by completed remote coprocessor requests, split by request kind",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_scan_keys_total",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["request_kind", "kind"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{request_kind}}-{{kind}}",
                         additional_groupby=True,
                     ),
                 ],

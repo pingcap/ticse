@@ -46,8 +46,9 @@ use std::{ops::Deref, sync::Arc};
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
-    RemoteCopResult, RemoteCopScanStats, make_error_response, parse_request_and_handle_remote_cop,
-    prefetch_ia_remote_segments, remote_cop_request_type,
+    RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult, RemoteCopScanStats,
+    make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
+    remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
