@@ -1302,8 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rlog_cache_distinguish_last_index() {
-        let mut cache = RlogCache::new(1024, 64);
+    fn test_rlog_cache() {
         let peer_id = 7;
 
         let mut file1 = RaftLogFile::default();
@@ -1314,6 +1313,12 @@ mod tests {
         file2.first_index = 1;
         file2.last_index = 20;
 
+        let mut disabled_cache = RlogCache::new(0, 0);
+        assert!(!disabled_cache.add_rlog(peer_id, &file1, b"a"));
+        assert_eq!(disabled_cache.cache_size(), 0);
+        assert_eq!(disabled_cache.get_rlog_data(peer_id, &file1), None);
+
+        let mut cache = RlogCache::new(1024, 64);
         assert!(cache.add_rlog(peer_id, &file1, b"a"));
         assert!(cache.add_rlog(peer_id, &file2, b"b"));
 
@@ -1353,7 +1358,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1367,7 +1372,7 @@ mod tests {
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
         } else {
-            RlogCache::none()
+            RlogCache::new(0, 0)
         }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
@@ -1487,7 +1492,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1561,7 +1566,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             1,
             2,
@@ -1660,7 +1665,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1674,7 +1679,7 @@ mod tests {
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
         } else {
-            RlogCache::none()
+            RlogCache::new(0, 0)
         }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
@@ -1859,7 +1864,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1927,7 +1932,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,

@@ -100,8 +100,8 @@ pub struct Config {
     #[serde(skip)]
     pub disable_compaction: bool,
 
-    /// Rlog file cache capacity. Available only when `lightweight_backup` is
-    /// enabled.
+    /// Rlog file cache capacity. The cache is populated independently of
+    /// `lightweight_backup`. Set to zero to disable the cache.
     ///
     /// Default: "128MB"
     pub rlog_cache_capacity: ReadableSize,
@@ -109,7 +109,7 @@ pub struct Config {
     /// Size of rlog files not more that this threshold will be cached in memory
     /// for performance.
     ///
-    /// Must be non-zero when `lightweight_backup` is enabled.
+    /// Must be non-zero when `rlog_cache_capacity` is non-zero.
     ///
     /// Default: "4KB"
     pub rlog_cache_size_threshold: ReadableSize,
@@ -269,9 +269,9 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&mut self, dir: &str) -> Result<(), String> {
-        if self.lightweight_backup && self.rlog_cache_size_threshold.0 == 0 {
+        if self.rlog_cache_capacity.0 > 0 && self.rlog_cache_size_threshold.0 == 0 {
             return Err(
-                "rfengine rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                "rfengine rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
                     .to_owned(),
             );
         }
@@ -434,11 +434,16 @@ mod tests {
         cfg.compaction_batch_size = 0;
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
-        // Lightweight backup needs a valid persisted startup configuration.
+        // An enabled rlog cache needs a non-zero size threshold.
         let mut cfg = Config::default();
-        cfg.lightweight_backup = true;
         cfg.rlog_cache_size_threshold = ReadableSize(0);
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
+        // Zero capacity disables the rlog cache and does not need a threshold.
+        let mut cfg = Config::default();
+        cfg.rlog_cache_capacity = ReadableSize(0);
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+        cfg.validate(base_path.to_str().unwrap()).unwrap();
 
         // Invalid snapshot rlog max object size - zero
         let mut cfg = Config::default();

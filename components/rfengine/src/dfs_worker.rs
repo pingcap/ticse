@@ -193,8 +193,6 @@ pub(crate) struct LightweightBackupConfig {
     // so we need another compress configuration.
     pub(crate) rlog_compression_type: CompressionType,
 
-    pub(crate) rlog_cache_capacity: usize,
-    pub(crate) rlog_cache_size_threshold: usize,
     pub(crate) memory_limit: usize,
 
     pub(crate) flush_chunk_interval: Option<ReadableDuration>,
@@ -210,8 +208,6 @@ impl LightweightBackupConfig {
         snapshot_rlog_max_object_size: usize,
         compression_type: CompressionType,
         rlog_compression_type: CompressionType,
-        rlog_cache_capacity: usize,
-        rlog_cache_size_threshold: usize,
         memory_limit: usize,
         flush_chunk_interval: Option<ReadableDuration>,
     ) -> Self {
@@ -224,8 +220,6 @@ impl LightweightBackupConfig {
             snapshot_rlog_max_object_size,
             compression_type,
             rlog_compression_type,
-            rlog_cache_capacity,
-            rlog_cache_size_threshold,
             memory_limit,
             flush_chunk_interval,
         }
@@ -1652,8 +1646,6 @@ mod tests {
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
                 1 << 20,
                 None,
             ),
@@ -1936,8 +1928,6 @@ mod tests {
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
                 1 << 20,
                 None,
             ),
@@ -1992,8 +1982,6 @@ mod tests {
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
                 1 << 20,
                 None,
             ),
@@ -2092,8 +2080,6 @@ mod tests {
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
                 1 << 20,
                 flush_interval.map(ReadableDuration),
             ),

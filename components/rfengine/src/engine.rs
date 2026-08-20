@@ -202,9 +202,9 @@ impl RfEngineCore {
                 "invalid config: compaction_batch_size must be non-zero".to_owned(),
             ));
         }
-        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
+        if cfg.rlog_cache_capacity.0 > 0 && cfg.rlog_cache_size_threshold.0 == 0 {
             return Err(Error::Other(
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                "invalid config: rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
                     .to_owned(),
             ));
         }
@@ -318,8 +318,6 @@ impl RfEngineCore {
                             cfg.snapshot_rlog_max_object_size.0 as usize,
                             CompressionType::Lz4Compression,
                             CompressionType::Lz4Compression,
-                            cfg.rlog_cache_capacity.0 as usize,
-                            cfg.rlog_cache_size_threshold.0 as usize,
                             cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                             cfg.max_wal_chunk_gap_duration,
                         );
@@ -1482,21 +1480,26 @@ mod tests {
     }
 
     #[test]
-    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+    fn test_open_validates_rlog_cache_configuration() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::new(128 * 1024_usize);
-        cfg.lightweight_backup = true;
         cfg.rlog_cache_size_threshold = ReadableSize(0);
 
         match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
             Err(Error::Other(msg)) => assert_eq!(
                 msg,
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                "invalid config: rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
             ),
             Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
             Err(err) => panic!("unexpected error: {:?}", err),
         }
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        cfg.rlog_cache_capacity = ReadableSize(0);
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None)
+            .expect("zero capacity should disable the rlog cache");
+        engine.stop_worker(true);
     }
 
     #[test]

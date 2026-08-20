@@ -3295,7 +3295,15 @@ pub mod v1x {
             Ok::<_, Error>(!config.rfengine.lightweight_backup)
         }
         .await;
-        disabled.unwrap_or(false)
+        disabled.unwrap_or_else(|err| {
+            warn!(
+                "failed to get store config when checking DFS worker state";
+                "store_id" => store.id,
+                "status_address" => &store.status_address,
+                "err" => ?err,
+            );
+            false
+        })
     }
 
     pub(super) async fn all_dfs_workers_disabled(pdc: &Arc<dyn PdClient>) -> Result<bool> {

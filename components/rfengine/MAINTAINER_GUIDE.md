@@ -652,10 +652,11 @@ ordered `Upload`/Flush request. Flush runs after prior Sync messages, uploads
 the buffered WAL tail, waits for in-flight uploads, and succeeds at the HTTP
 layer only while the worker remains healthy.
 
-When lightweight backup is disabled at process startup, the compact worker
-does not allocate the optional rlog cache. A temporary enable can still build
-recovery snapshots from durable local rlog files; this keeps the disabled mode
-free of the cache's memory overhead.
+The compact worker always creates and populates the rlog cache, independently
+of the current lightweight-backup state. This keeps the cache warm across
+runtime enable and disable transitions. Deployments that do not need
+lightweight backup can set `rlog_cache_capacity` to zero to disable the cache
+and avoid its memory usage.
 
 ### WAL chunk format
 
@@ -1004,13 +1005,13 @@ durability and retention implications.
 
 ### `rlog_cache_capacity` and `rlog_cache_size_threshold`
 
-- Only used when lightweight backup is enabled.
+- The cache is created and populated regardless of whether lightweight backup
+  is enabled, so it is ready for runtime enable and disable transitions.
 - Cache capacity is a memory budget for snapshot acceleration.
 - The size threshold controls which rlog files are cached.
-- `rlog_cache_size_threshold` must be non-zero when lightweight backup starts
-  enabled by static configuration, otherwise engine open rejects the
-  configuration. A process that starts disabled may keep the cache absent and
-  still enable the DFS worker temporarily at runtime.
+- Setting `rlog_cache_capacity` to zero disables the cache completely.
+- `rlog_cache_size_threshold` must be non-zero when the capacity is non-zero,
+  otherwise engine open rejects the configuration.
 
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`
 

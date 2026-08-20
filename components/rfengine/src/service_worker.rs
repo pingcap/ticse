@@ -161,15 +161,10 @@ impl ServiceWorker {
         let epoch_id = manifest.epoch_id + 1;
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
         let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
-        let rlog_cache = Arc::new(RwLock::from(
-            lightweight_backup
-                .as_ref()
-                .filter(|(_, _, enabled)| *enabled)
-                .map(|(config, ..)| {
-                    RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold)
-                })
-                .unwrap_or_else(RlogCache::none),
-        ));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(
+            cfg.rlog_cache_capacity.0 as usize,
+            cfg.rlog_cache_size_threshold.0 as usize,
+        )));
         let rlog_compression_type = lightweight_backup
             .as_ref()
             .map(|(config, ..)| config.rlog_compression_type)
