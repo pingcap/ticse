@@ -155,7 +155,8 @@ impl L0TableCore {
         let mut cf_offs = [0u64; NUM_CFS];
         for i in 0..NUM_CFS {
             let offset = LittleEndian::read_u32(&cf_offs_buf[i * 4..]) as u64;
-            if offset > cf_offs_off || i > 0 && offset < cf_offs[i - 1] {
+            if (i == 0 && offset != 0) || offset > cf_offs_off || (i > 0 && offset < cf_offs[i - 1])
+            {
                 return Err(Error::InvalidFileSize);
             }
             cf_offs[i] = offset;
@@ -616,6 +617,13 @@ mod tests {
             (offsets_offset + 1) as u32,
         );
         assert_invalid_l0(out_of_bounds);
+
+        let mut nonzero_first = build_multi_cf_l0();
+        let offsets_offset = cf_offsets_offset(&nonzero_first);
+        let second = LittleEndian::read_u32(&nonzero_first[offsets_offset + 4..]);
+        assert!(second > 0);
+        LittleEndian::write_u32(&mut nonzero_first[offsets_offset..], second);
+        assert_invalid_l0(nonzero_first);
 
         let mut all_empty = build_multi_cf_l0();
         let offsets_offset = cf_offsets_offset(&all_empty);
