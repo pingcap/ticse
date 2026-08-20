@@ -1650,11 +1650,21 @@ fn get_unified_read_pool_name() -> String {
 fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetrics> {
     let create_pool_name = pool_name.to_owned();
     let remove_pool_name = pool_name.to_owned();
+    let keyspace_names = Arc::new(DashMap::new());
+    let create_keyspace_names = keyspace_names.clone();
+    let remove_keyspace_names = keyspace_names;
     KeyspaceMetrics::new(
         metrics::YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC.with_label_values(&[pool_name]),
         move |keyspace_id| {
-            let keyspace_id = keyspace_id.to_string();
-            let labels = [create_pool_name.as_str(), keyspace_id.as_str()];
+            let keyspace_id_label = keyspace_id.to_string();
+            let keyspace_name = pd_client::keyspace::try_to_keyspace_name(keyspace_id)
+                .map_or_else(|| keyspace_id_label.clone(), |name| name.as_ref().clone());
+            create_keyspace_names.insert(keyspace_id, keyspace_name.clone());
+            let labels = [
+                create_pool_name.as_str(),
+                keyspace_id_label.as_str(),
+                keyspace_name.as_str(),
+            ];
             KeyspaceInnerMetrics::new(
                 metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC
                     .with_label_values(&labels),
@@ -1670,8 +1680,15 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
             )
         },
         move |keyspace_id| {
-            let keyspace_id = keyspace_id.to_string();
-            let labels = [remove_pool_name.as_str(), keyspace_id.as_str()];
+            let keyspace_id_label = keyspace_id.to_string();
+            let keyspace_name = remove_keyspace_names
+                .remove(&keyspace_id)
+                .map_or_else(|| keyspace_id_label.clone(), |(_, name)| name);
+            let labels = [
+                remove_pool_name.as_str(),
+                keyspace_id_label.as_str(),
+                keyspace_name.as_str(),
+            ];
             let _ = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAITS_HISTOGRAM_VEC
@@ -2264,7 +2281,7 @@ mod metrics {
             register_histogram_vec!(
                 "tikv_yatp_pool_keyspace_fair_queue_length",
                 "Histogram of per-keyspace queued task slices in the YATP keyspace fair read pool before a task slice is pushed.",
-                &["name", "keyspace_id"],
+                &["name", "keyspace_id", "keyspace_name"],
                 exponential_buckets(1.0, 2.0, 12).unwrap()
             )
             .unwrap();
@@ -2272,7 +2289,7 @@ mod metrics {
             register_histogram_vec!(
                 "tikv_yatp_pool_keyspace_fair_queue_task_slice_waits",
                 "Histogram of successful task-slice pops after a task slice is pushed and before it is popped from the YATP keyspace fair read pool.",
-                &["name", "keyspace_id"],
+                &["name", "keyspace_id", "keyspace_name"],
                 exponential_buckets(1.0, 2.0, 12).unwrap()
             )
             .unwrap();
@@ -2280,7 +2297,7 @@ mod metrics {
             register_histogram_vec!(
                 "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds",
                 "Histogram of per-keyspace task-slice wait duration from push to pop in the YATP keyspace fair read pool.",
-                &["name", "keyspace_id"],
+                &["name", "keyspace_id", "keyspace_name"],
                 YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
             )
             .unwrap();
@@ -2288,7 +2305,7 @@ mod metrics {
             register_histogram_vec!(
                 "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
                 "Histogram of per-keyspace task-slice scheduling intervals since the later of the previous pop and current enqueue; the first slice uses its enqueue time.",
-                &["name", "keyspace_id"],
+                &["name", "keyspace_id", "keyspace_name"],
                 YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
             )
             .unwrap();
@@ -2303,7 +2320,7 @@ mod metrics {
             register_histogram_vec!(
                 "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
                 "Histogram of CPU time spent in one YATP read-pool task slice for each keyspace.",
-                &["name", "keyspace_id"],
+                &["name", "keyspace_id", "keyspace_name"],
                 YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
             )
             .unwrap();
@@ -2311,7 +2328,7 @@ mod metrics {
             register_counter_vec!(
                 "tikv_yatp_pool_keyspace_task_wall_seconds_total",
                 "Total wall time consumed by YATP read-pool task polls for each keyspace.",
-                &["name", "keyspace_id"]
+                &["name", "keyspace_id", "keyspace_name"]
             )
             .unwrap();
     }
@@ -2405,6 +2422,7 @@ mod tests {
     use api_version::api_v2::DEFAULT_KEYSPACE_ID;
     use futures::{channel::oneshot, executor::block_on};
     use kvproto::pdpb::QueryKind;
+    use prometheus::core::Collector;
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US;
     use tracker::{
@@ -3857,6 +3875,42 @@ mod tests {
             } => assert!(keyspace_metrics.is_some()),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_yatp_keyspace_metrics_include_id_and_name_labels() {
+        const KEYSPACE_ID: u32 = 42;
+        const POOL_NAME: &str = "test-yatp-keyspace-name-labels";
+
+        let keyspace_metrics = create_keyspace_metrics_from_tikv_prom(POOL_NAME);
+        let _handle = keyspace_metrics.get_keyspace_metrics(KEYSPACE_ID);
+        let metric_family = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC
+            .collect()
+            .into_iter()
+            .next()
+            .unwrap();
+        let labels = metric_family
+            .get_metric()
+            .iter()
+            .find(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.get_name() == "name" && label.get_value() == POOL_NAME)
+            })
+            .unwrap()
+            .get_label();
+
+        assert!(
+            labels
+                .iter()
+                .any(|label| { label.get_name() == "keyspace_id" && label.get_value() == "42" })
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.get_name() == "keyspace_name")
+        );
     }
 
     #[test]

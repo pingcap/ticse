@@ -532,13 +532,15 @@ impl TikvServer {
         let mut resource_controller = Self::init_resource_controller(&config);
         let legacy_admission = LegacyAdmissionRuntime::new(&config);
 
-        // Lock in storage-size metric schemas before anything can emit them;
-        // pre-warm the keyspace cache only when emitting names.
+        // Lock in storage-size metric schemas before anything can emit them.
+        // Pre-warm the keyspace cache for every metric family that emits names.
         let use_keyspace_name = config.pd.report_store_size_with_keyspace_name;
         init_store_size_metric(use_keyspace_name);
         init_keyspace_size_metric(use_keyspace_name);
         let mut pd_config = config.pd.clone();
-        if use_keyspace_name {
+        let yatp_metrics_use_keyspace_name = config.readpool.unified.enable_yatp_keyspace_metrics
+            && config.readpool.unified.keyspace_fairness.enabled;
+        if use_keyspace_name || yatp_metrics_use_keyspace_name {
             pd_config.load_all_keyspaces_on_start = true;
         }
         init_keyspace_manager(pd_client.clone(), &pd_config);

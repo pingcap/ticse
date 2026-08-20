@@ -164,6 +164,18 @@ pub fn to_keyspace_name(keyspace_id: u32) -> Option<Arc<String>> {
     manager.get_keyspace_name(keyspace_id)
 }
 
+/// Convert a keyspace ID to its name when the keyspace manager is initialized.
+///
+/// Unlike [`to_keyspace_name`], this function returns `None` instead of
+/// panicking when called before server startup has initialized the manager.
+/// This is useful for optional observability paths that have an ID fallback.
+pub fn try_to_keyspace_name(keyspace_id: u32) -> Option<Arc<String>> {
+    let manager_guard = KEYSPACE_MANAGER.read().unwrap();
+    manager_guard
+        .as_ref()
+        .and_then(|manager| manager.get_keyspace_name(keyspace_id))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, atomic::AtomicU32};
