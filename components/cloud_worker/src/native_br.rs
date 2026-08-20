@@ -1301,6 +1301,9 @@ pub struct NativeBrConfig {
     pub restore_max_retry: usize,
     pub restore_coarse_split_regions_factor: usize,
     pub online_snapshot_attempt_timeout: ReadableDuration,
+    /// Maximum number of source Regions captured concurrently by an online
+    /// snapshot branch attempt.
+    pub online_snapshot_capture_concurrency: usize,
 
     /// The timeout for instant backup.
     pub instant_backup_timeout: ReadableDuration,
@@ -1359,6 +1362,8 @@ impl Default for NativeBrConfig {
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             restore_coarse_split_regions_factor: 64,
             online_snapshot_attempt_timeout: restore::DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT,
+            online_snapshot_capture_concurrency:
+                restore::DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
             backup_batch_interval: ReadableDuration::secs(15),

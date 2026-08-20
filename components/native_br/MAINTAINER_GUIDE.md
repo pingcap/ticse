@@ -514,6 +514,9 @@ Store-side capture or file-reference endpoint rejects it.
 Prepare and fence success is determined only by the HTTP status. Capture
 validation uses the Region/version/range, paired data sequence, and V3
 memtable format carried by the payload rather than echoed response headers.
+`online-snapshot-capture-concurrency` limits only concurrent Region payload
+capture; completed payloads are still retained until the temporary engine is
+materialized, so worker memory sizing remains an independent concern.
 
 Captured full-CF memtables and immutable-file metadata are loaded into one
 temporary KVEngine. Online restore constructs that engine directly rather than
@@ -530,6 +533,9 @@ it is never persisted.
 The online adapter does not clear or rebuild schema, vector, or FTS metadata;
 timestamp correctness for those structures remains in the restore path shared
 with PITR.
+Online restore synchronizes the target PD encryption config to the complete
+captured source mode. Ordinary Normal/PITR restore keeps its established
+behavior of patching the target only for exported metadata encryption.
 
 After target restore, a second metadata-only source dump enumerates current
 typed file references, including txn chunks from `TXN_FILE_REF`. The retain

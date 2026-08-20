@@ -408,6 +408,22 @@ fn target_keyspace_encryption_config_patch(
     Ok((config_value, mode))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetEncryptionConfigSync {
+    /// Preserve the established Normal/PITR behavior: only exported metadata
+    /// encryption requires a target PD config update.
+    ExportedMetadataOnly,
+    /// Online snapshots capture the live source mode, including legacy and
+    /// plaintext, so future target files must use that exact mode.
+    RestoredMode,
+}
+
+impl TargetEncryptionConfigSync {
+    fn should_patch(self, exported_encryption_meta: Option<&[u8]>) -> bool {
+        self == Self::RestoredMode || exported_encryption_meta.is_some()
+    }
+}
+
 async fn patch_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
     source_keyspace_id: u32,
@@ -461,10 +477,21 @@ fn sync_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
     cluster: &BackupCluster,
 ) -> Result<()> {
-    // Future target files must use the same encryption mode as the restored
-    // shards. Metadata mode uses the republished ENCRYPTION_META_KEY, while
-    // legacy and plaintext sources keep their original mode.
+    // Online restores make future target files use the captured source mode.
+    // Ordinary restores preserve their historical behavior and only sync the
+    // republished ENCRYPTION_META_KEY.
     let exported_encryption_meta = cluster.get_restore_encryption_meta();
+    if !cluster
+        .target_encryption_config_sync
+        .should_patch(exported_encryption_meta.as_deref())
+    {
+        info!(
+            "skip patching target keyspace encryption config because ordinary restore has no exported ENCRYPTION_META_KEY";
+            "source_keyspace_id" => cluster.keyspace_id,
+            "target_keyspace_id" => cluster.target_keyspace_id,
+        );
+        return Ok(());
+    }
     let has_exported_encryption_key = cluster.get_keyspace_exported_encryption_key().is_some();
     let mode = runtime.block_on(patch_target_keyspace_encryption_config(
         pd_client,
@@ -1285,6 +1312,10 @@ pub struct BackupCluster {
     // Source encryption meta republished with a target-PD file ID when the
     // restore is not same-cluster in-place.
     restore_encryption_meta: Option<Vec<u8>>,
+    // Controls whether encryption modes without exported metadata are written
+    // back to target PD. Normal/PITR keeps its historical metadata-only
+    // behavior, while online snapshots synchronize the full captured mode.
+    target_encryption_config_sync: TargetEncryptionConfigSync,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -1483,6 +1514,7 @@ impl BackupCluster {
             restored_schema: None,
             derived_metadata_retention: None,
             restore_encryption_meta: None,
+            target_encryption_config_sync: TargetEncryptionConfigSync::ExportedMetadataOnly,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1688,6 +1720,7 @@ impl BackupCluster {
             restored_schema: None,
             derived_metadata_retention: None,
             restore_encryption_meta: None,
+            target_encryption_config_sync: TargetEncryptionConfigSync::ExportedMetadataOnly,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1817,6 +1850,7 @@ impl BackupCluster {
             truncate_ts,
             master_key,
         )?;
+        cluster.target_encryption_config_sync = TargetEncryptionConfigSync::RestoredMode;
         cluster
             .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
         cluster.verify_snapshot_shards()?;
@@ -5256,6 +5290,16 @@ mod tests {
         assert_eq!(mode, "metadata");
 
         target_keyspace_encryption_config_patch(Some(&meta), true).unwrap_err();
+    }
+
+    #[test]
+    fn test_target_encryption_sync_policy_preserves_ordinary_restore_behavior() {
+        assert!(
+            !TargetEncryptionConfigSync::ExportedMetadataOnly.should_patch(None),
+            "ordinary plaintext or legacy restores must not add a new PD patch"
+        );
+        assert!(TargetEncryptionConfigSync::ExportedMetadataOnly.should_patch(Some(b"meta")));
+        assert!(TargetEncryptionConfigSync::RestoredMode.should_patch(None));
     }
 
     #[test]

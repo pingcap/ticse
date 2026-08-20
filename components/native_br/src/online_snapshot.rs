@@ -880,6 +880,15 @@ impl RetainFileFilter for SourceFileRefsFilter<'_> {
     }
 }
 
+fn validate_capture_concurrency(concurrency: usize) -> Result<usize> {
+    if concurrency == 0 {
+        return Err(box_err!(
+            "online snapshot capture concurrency must be greater than 0"
+        ));
+    }
+    Ok(concurrency)
+}
+
 /// Creates a near-current branch from live source Region leader snapshots and
 /// feeds it into the common keyspace restore pipeline.
 #[allow(clippy::too_many_arguments)]
@@ -895,6 +904,8 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
+    let capture_concurrency =
+        validate_capture_concurrency(config.online_snapshot_capture_concurrency)?;
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
     let source = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
@@ -982,7 +993,7 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
                         deadline,
                     )
                 })
-                .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
+                .buffer_unordered(capture_concurrency)
                 .try_collect::<Vec<_>>(),
         )?;
         runtime.block_on(fence.check_no_new_stores(pd_client.as_ref()))?;
@@ -1052,6 +1063,18 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn test_capture_concurrency_must_be_positive() {
+        assert_eq!(
+            validate_capture_concurrency(
+                crate::restore::DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY
+            )
+            .unwrap(),
+            32
+        );
+        validate_capture_concurrency(0).unwrap_err();
+    }
 
     fn start_fence_server(
         fail_install: Arc<AtomicBool>,

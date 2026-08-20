@@ -662,7 +662,11 @@ Capturing all Regions in parallel immediately after obtaining `branch_ts` reduce
 
 The first implementation reuses existing native BR restore throttling and adds:
 
-- at most 32 concurrent capture or `file_refs` requests in `tikv-api`;
+- `online-snapshot-capture-concurrency`, default 32, for concurrent Region
+  capture requests; completed payloads remain resident until materialization,
+  so this controls source/network pressure rather than aggregate worker memory;
+- at most 32 concurrent `file_refs` and other small source control requests in
+  `tikv-api`;
 - online dump concurrency of half the available CPU cores on each TiKV Store, rounded down with a minimum of one, and a 512 MiB hard limit per response;
 - build online snapshot payloads on the blocking pool so CPU-bound serialization does not occupy status-server async workers;
 - `online-snapshot-max-unaligned-voter-peers`, default 10;
