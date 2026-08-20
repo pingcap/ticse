@@ -752,6 +752,13 @@ struct MultiLevelInnerQueue {
     /// Number of task slices popped from the keyspace fair queue for
     /// scheduling.
     fair_queue_popped_task_count: Arc<AtomicU64>,
+    /// Latest global task-slice pop sequence from this keyspace, plus one.
+    /// Zero represents a virtual previous pop when the fair queue was created.
+    ///
+    /// Concurrent pops update this value on a best-effort basis. A stale pop
+    /// that loses the atomic race records a zero interval instead of blocking
+    /// the scheduling hot path.
+    last_task_slice_pop_count: AtomicU64,
     /// Fixed time origin captured when this inner queue is created. It is the
     /// encoding origin for `last_task_slice_pop_time_nanos`.
     task_slice_time_origin: StdInstant,
@@ -777,6 +784,7 @@ impl MultiLevelInnerQueue {
         Self {
             metrics,
             fair_queue_popped_task_count,
+            last_task_slice_pop_count: AtomicU64::new(0),
             task_slice_time_origin: StdInstant::now(),
             last_task_slice_pop_time_nanos: AtomicU64::new(0),
             level_manager: multilevel::TaskLevelManager::new(
@@ -809,9 +817,8 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
             if let Some(task_cell) = self.levels[level % multilevel::LEVEL_NUM].pop() {
                 self.len.fetch_sub(1, Ordering::AcqRel);
                 let mut task_cell = task_cell;
-                let popped_before_current = self
-                    .fair_queue_popped_task_count
-                    .fetch_add(1, Ordering::Relaxed);
+                let (popped_before_current, schedule_interval_slices) =
+                    self.task_slice_pop_counts();
                 task_cell.set_current_pop_waits(
                     popped_before_current
                         .saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
@@ -824,6 +831,11 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
                     metrics.observe_fair_queue_popped_task_slice(&mut task_cell);
                     if let Some(schedule_interval) = schedule_interval {
                         metrics.observe_fair_queue_task_slice_schedule_interval(schedule_interval);
+                    }
+                    if let Some(schedule_interval_slices) = schedule_interval_slices {
+                        metrics.observe_fair_queue_task_slice_schedule_interval_slices(
+                            schedule_interval_slices,
+                        );
                     }
                 }
                 return Some(task_cell);
@@ -850,6 +862,48 @@ impl MultiLevelInnerQueue {
                 .find(|_| rng.gen_ratio(Self::CHANCE_RATIO, Self::CHANCE_RATIO + 1))
                 .unwrap_or(multilevel::LEVEL_NUM - 1)
         }
+    }
+
+    #[inline]
+    fn task_slice_pop_counts(&self) -> (u64, Option<u64>) {
+        if self.metrics.is_none() {
+            return (
+                self.fair_queue_popped_task_count
+                    .fetch_add(1, Ordering::Relaxed),
+                None,
+            );
+        }
+
+        Self::task_slice_pop_counts_with_metrics(
+            &self.fair_queue_popped_task_count,
+            &self.last_task_slice_pop_count,
+        )
+    }
+
+    #[inline]
+    fn task_slice_pop_counts_with_metrics(
+        fair_queue_popped_task_count: &AtomicU64,
+        last_task_slice_pop_count: &AtomicU64,
+    ) -> (u64, Option<u64>) {
+        let popped_before_current = fair_queue_popped_task_count.fetch_add(1, Ordering::Relaxed);
+        let schedule_interval_slices = Self::task_slice_schedule_interval_slices(
+            last_task_slice_pop_count,
+            popped_before_current,
+        );
+        (popped_before_current, Some(schedule_interval_slices))
+    }
+
+    #[inline]
+    fn task_slice_schedule_interval_slices(
+        last_task_slice_pop_count: &AtomicU64,
+        popped_before_current: u64,
+    ) -> u64 {
+        let current_pop_count = popped_before_current.saturating_add(1);
+        let previous_pop_count =
+            last_task_slice_pop_count.fetch_max(current_pop_count, Ordering::Relaxed);
+        current_pop_count
+            .saturating_sub(previous_pop_count)
+            .saturating_sub(1)
     }
 
     #[inline]
@@ -1033,6 +1087,8 @@ pub struct KeyspaceInnerMetrics {
     fair_queue_keyspace_task_slice_wait_duration: Histogram,
     /// The scheduling interval since the previous pop or current enqueue.
     fair_queue_keyspace_task_slice_schedule_interval: Histogram,
+    /// The globally popped slices between consecutive pops from this keyspace.
+    fair_queue_keyspace_task_slice_schedule_interval_slices: Histogram,
     /// The CPU time of one task slice.
     keyspace_task_slice_cpu_duration: Histogram,
     /// The task wall-time counter.
@@ -1045,6 +1101,7 @@ impl KeyspaceInnerMetrics {
         fair_queue_keyspace_task_slice_waits: Histogram,
         fair_queue_keyspace_task_slice_wait_duration: Histogram,
         fair_queue_keyspace_task_slice_schedule_interval: Histogram,
+        fair_queue_keyspace_task_slice_schedule_interval_slices: Histogram,
         keyspace_task_slice_cpu_duration: Histogram,
         keyspace_task_wall_time_counter: Counter,
     ) -> Self {
@@ -1053,6 +1110,7 @@ impl KeyspaceInnerMetrics {
             fair_queue_keyspace_task_slice_waits,
             fair_queue_keyspace_task_slice_wait_duration,
             fair_queue_keyspace_task_slice_schedule_interval,
+            fair_queue_keyspace_task_slice_schedule_interval_slices,
             keyspace_task_slice_cpu_duration,
             keyspace_task_wall_time_counter,
         }
@@ -1114,6 +1172,14 @@ impl KeyspaceInnerMetricsHandle {
         self.metrics
             .fair_queue_keyspace_task_slice_schedule_interval
             .observe(interval.as_secs_f64());
+    }
+
+    #[inline]
+    pub fn observe_fair_queue_task_slice_schedule_interval_slices(&self, slices: u64) {
+        self.renew_active();
+        self.metrics
+            .fair_queue_keyspace_task_slice_schedule_interval_slices
+            .observe(slices as f64);
     }
 
     #[inline]
@@ -1542,6 +1608,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_task_slice_schedule_interval_slices() {
+        let global_pop_count = AtomicU64::new(0);
+        let keyspace_a_last_pop_count = AtomicU64::new(0);
+        let keyspace_b_last_pop_count = AtomicU64::new(0);
+
+        assert_eq!(
+            MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
+                &global_pop_count,
+                &keyspace_a_last_pop_count,
+            ),
+            (0, Some(0))
+        );
+        assert_eq!(
+            MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
+                &global_pop_count,
+                &keyspace_b_last_pop_count,
+            ),
+            (1, Some(1))
+        );
+        assert_eq!(
+            MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
+                &global_pop_count,
+                &keyspace_b_last_pop_count,
+            ),
+            (2, Some(0))
+        );
+        assert_eq!(
+            MultiLevelInnerQueue::task_slice_pop_counts_with_metrics(
+                &global_pop_count,
+                &keyspace_a_last_pop_count,
+            ),
+            (3, Some(2))
+        );
+    }
+
+    #[test]
+    fn test_task_slice_schedule_interval_slices_records_stale_pop_as_zero() {
+        let last_pop_count = AtomicU64::new(1);
+
+        assert_eq!(
+            MultiLevelInnerQueue::task_slice_schedule_interval_slices(&last_pop_count, 4),
+            3
+        );
+        assert_eq!(
+            MultiLevelInnerQueue::task_slice_schedule_interval_slices(&last_pop_count, 2),
+            0
+        );
+        assert_eq!(last_pop_count.load(Ordering::Relaxed), 5);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_test_keyspace_metrics(
         pool_name: &'static str,
@@ -1550,6 +1667,7 @@ mod tests {
         queue_task_slice_waits: HistogramVec,
         queue_task_slice_wait_duration: HistogramVec,
         task_slice_schedule_interval: HistogramVec,
+        task_slice_schedule_interval_slices: HistogramVec,
         task_slice_cpu_duration: HistogramVec,
         task_wall_time: prometheus::CounterVec,
         queue_length_resolve_count: Option<Arc<AtomicUsize>>,
@@ -1559,6 +1677,8 @@ mod tests {
         let remove_queue_task_slice_waits = queue_task_slice_waits.clone();
         let remove_queue_task_slice_wait_duration = queue_task_slice_wait_duration.clone();
         let remove_task_slice_schedule_interval = task_slice_schedule_interval.clone();
+        let remove_task_slice_schedule_interval_slices =
+            task_slice_schedule_interval_slices.clone();
         let remove_task_slice_cpu_duration = task_slice_cpu_duration.clone();
         let remove_task_wall_time = task_wall_time.clone();
         KeyspaceMetrics::new(
@@ -1573,6 +1693,8 @@ mod tests {
                     queue_task_slice_waits.with_label_values(&[pool_name, &keyspace_id]),
                     queue_task_slice_wait_duration.with_label_values(&[pool_name, &keyspace_id]),
                     task_slice_schedule_interval.with_label_values(&[pool_name, &keyspace_id]),
+                    task_slice_schedule_interval_slices
+                        .with_label_values(&[pool_name, &keyspace_id]),
                     task_slice_cpu_duration.with_label_values(&[pool_name, &keyspace_id]),
                     task_wall_time.with_label_values(&[pool_name, &keyspace_id]),
                 )
@@ -1587,6 +1709,7 @@ mod tests {
                 let _ = remove_queue_task_slice_waits.remove_label_values(&labels);
                 let _ = remove_queue_task_slice_wait_duration.remove_label_values(&labels);
                 let _ = remove_task_slice_schedule_interval.remove_label_values(&labels);
+                let _ = remove_task_slice_schedule_interval_slices.remove_label_values(&labels);
                 let _ = remove_task_slice_cpu_duration.remove_label_values(&labels);
                 let _ = remove_task_wall_time.remove_label_values(&labels);
             },
@@ -2160,6 +2283,14 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
+        let task_slice_schedule_interval_slices = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_queue_task_slice_schedule_interval_slices",
+                "test global slices between consecutive keyspace slices",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
         let task_slice_cpu_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_keyspace_fair_queue_task_slice_cpu_duration_seconds",
@@ -2190,6 +2321,7 @@ mod tests {
                 queue_task_slice_waits.clone(),
                 queue_task_slice_wait_duration.clone(),
                 task_slice_schedule_interval,
+                task_slice_schedule_interval_slices.clone(),
                 task_slice_cpu_duration.clone(),
                 task_wall_time.clone(),
                 Some(histogram_resolve_count.clone()),
@@ -2209,6 +2341,10 @@ mod tests {
             queue_task_slice_wait_duration.with_label_values(&[POOL_NAME, &keyspace_1]);
         let task_slice_wait_duration_histogram_2 =
             queue_task_slice_wait_duration.with_label_values(&[POOL_NAME, &keyspace_2]);
+        let task_slice_schedule_interval_slices_histogram_1 =
+            task_slice_schedule_interval_slices.with_label_values(&[POOL_NAME, &keyspace_1]);
+        let task_slice_schedule_interval_slices_histogram_2 =
+            task_slice_schedule_interval_slices.with_label_values(&[POOL_NAME, &keyspace_2]);
 
         assert_eq!(group_count.get(), 0);
 
@@ -2251,6 +2387,11 @@ mod tests {
             task_slice_wait_duration_histogram_1.get_sample_count()
                 + task_slice_wait_duration_histogram_2.get_sample_count(),
             0
+        );
+        assert_eq!(
+            task_slice_schedule_interval_slices_histogram_1.get_sample_count()
+                + task_slice_schedule_interval_slices_histogram_2.get_sample_count(),
+            4
         );
 
         set_mock_now_coarse_secs(
@@ -2307,6 +2448,14 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
+        let task_slice_schedule_interval_slices = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_metrics_cleanup_task_slice_schedule_interval_slices",
+                "test global slices between consecutive keyspace slices",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
         let task_slice_cpu_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_keyspace_metrics_cleanup_task_slice_cpu_duration_seconds",
@@ -2337,6 +2486,7 @@ mod tests {
             queue_task_slice_waits,
             queue_task_slice_wait_duration,
             task_slice_schedule_interval,
+            task_slice_schedule_interval_slices,
             task_slice_cpu_duration,
             task_wall_time,
             Some(metrics_resolve_count.clone()),
@@ -2420,6 +2570,14 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
+        let task_slice_schedule_interval_slices = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_pool_task_slice_schedule_interval_slices",
+                "test global slices between consecutive keyspace slices",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
         let task_slice_cpu_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_keyspace_fair_pool_task_slice_cpu_duration_seconds",
@@ -2451,6 +2609,7 @@ mod tests {
                 queue_task_slice_waits.clone(),
                 queue_task_slice_wait_duration.clone(),
                 task_slice_schedule_interval.clone(),
+                task_slice_schedule_interval_slices.clone(),
                 task_slice_cpu_duration,
                 task_wall_time,
                 None,
@@ -2494,6 +2653,12 @@ mod tests {
         );
         assert_eq!(
             task_slice_schedule_interval
+                .with_label_values(&[POOL_NAME, &keyspace_id])
+                .get_sample_count(),
+            TASK_COUNT
+        );
+        assert_eq!(
+            task_slice_schedule_interval_slices
                 .with_label_values(&[POOL_NAME, &keyspace_id])
                 .get_sample_count(),
             TASK_COUNT
