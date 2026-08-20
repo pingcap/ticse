@@ -45502,7 +45502,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Byte token debt created when an admitted request exceeds byte bucket capacity.",
+          "description": "Byte token debt created in enforce mode, or hypothetical debt previewed in observe mode, when a request exceeds byte bucket capacity.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -45702,7 +45702,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Key token debt created when an admitted request exceeds key bucket capacity.",
+          "description": "Key token debt created in enforce mode, or hypothetical debt previewed in observe mode, when a request exceeds key bucket capacity.",
           "editable": true,
           "error": false,
           "fieldConfig": {
