@@ -607,6 +607,7 @@ impl RestorePackEnv<'_> {
             self.restore_config.clone(),
             self.target_keyspace,
             self.truncate_ts.unwrap_or(packed.backup_ts),
+            None,
         )?;
 
         let restored = restore_keyspace::prepare_and_restore_cluster(
@@ -614,6 +615,8 @@ impl RestorePackEnv<'_> {
             self.restore_config.clone(),
             self.dfs.get_runtime(),
             self.reporter.clone(),
+            None,
+            None,
             None,
         )?;
         Ok(restored)
