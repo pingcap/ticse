@@ -104,6 +104,7 @@ impl LegacyEntryConverter {
                 "RocksEntriesIterator: encountered an error, the backup data may be invalid."
             );
             self.result = Err(err);
+            self.cur_entry = None;
             self.write.make_invalid();
             self.default.make_invalid();
         }
@@ -526,26 +527,34 @@ mod tests {
         let default = fixture.write_sst(
             CF_DEFAULT,
             b"a",
-            vec![(rocks_key(b"a", 1), b"unrelated".to_vec())],
+            vec![(rocks_key(b"a", 1), b"unused-default".to_vec())],
         );
         let write = fixture.write_sst(
             CF_WRITE,
-            b"b",
-            vec![(rocks_key(b"b", 4), write_value(3, None))],
+            b"a",
+            vec![
+                (rocks_key(b"a", 2), write_value(1, Some(b"valid-short"))),
+                (rocks_key(b"b", 4), write_value(3, None)),
+            ],
         );
         let mut iter =
             LegacyEntryConverter::new(fixture.importer.clone(), vec![write], vec![default]);
 
         table::Iterator::rewind(&mut iter);
+        assert!(table::Iterator::valid(&iter));
+        assert_eq!(&*table::Iterator::key(&iter), b"a");
+        assert_eq!(table::Iterator::value(&iter).get_value(), b"valid-short");
+
+        table::Iterator::next(&mut iter);
 
         assert!(!table::Iterator::valid(&iter));
+        assert!(!iter.write.valid_impl().unwrap());
+        assert!(!iter.default.valid_impl().unwrap());
         assert!(
-            iter.result
+            iter.into_result()
                 .unwrap_err()
                 .to_string()
                 .contains("default not found for key")
         );
-        assert!(!iter.write.valid_impl().unwrap());
-        assert!(!iter.default.valid_impl().unwrap());
     }
 }
