@@ -2809,12 +2809,22 @@ impl<'a> PeerMsgHandler<'a> {
                 );
                 return Err(box_err!("{} split key should not be empty", tag));
             }
-            if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
+            let mut encoded_key = key.as_slice();
+            if let Err(err) = decode_bytes(&mut encoded_key, false) {
                 error!(
                     "split key decode error";
                     "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                     "err" => ?err,
+                );
+                return Err(box_err!("{} split key decode failed", tag));
+            }
+            if !encoded_key.is_empty() {
+                error!(
+                    "split key has trailing bytes";
+                    "tag" => tag,
+                    "peer_id" => self.fsm.peer_id(),
+                    "trailing_bytes" => encoded_key.len(),
                 );
                 return Err(box_err!("{} split key decode failed", tag));
             }
