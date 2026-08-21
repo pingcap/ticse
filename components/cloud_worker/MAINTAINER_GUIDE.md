@@ -716,6 +716,20 @@ Reasoning:
 - Checksum mismatch returns `400`.
 
 --------------------------------------------------------------------------
+## Classic Restore CSE Build Boundary
+
+`classic_restore` exposes a library-level data path for building CSE SSTs from
+legacy Write and Default SSTs that have already been downloaded, range-cropped,
+and key-rewritten. It composes `LegacyEntryConverter` with kvengine's shared
+legacy-ingest builder and emits one completed CSE SST at a time.
+
+The caller owns file-ID allocation, output-level selection, and publication.
+This boundary does not contact PD or DFS, construct a target CSE engine or
+`ChangeSet`, persist task state, or expose a network endpoint. Keeping those
+responsibilities outside the format-conversion path lets worker adapters add IO
+and retry semantics without duplicating conversion or CSE writer behavior.
+
+--------------------------------------------------------------------------
 ## Native BR (Backup and Restore)
 
 Native BR is a core subsystem for keyspace backup and restore.

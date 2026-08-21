@@ -59,6 +59,7 @@ serde_with = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 slog-term = { workspace = true }
+sst_importer = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tidb_query_datatype = { workspace = true }
@@ -74,7 +75,11 @@ url = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+engine_traits = { workspace = true }
+keys = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
+legacy_sst = { workspace = true }
 rand = "0.8.3"
 tempfile = { workspace = true }
 test_util = { workspace = true }
+txn_types = { workspace = true }
