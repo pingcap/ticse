@@ -224,7 +224,7 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
             .new_fts_reader(
                 &runtime,
                 table_id,
-                scored_query.clone(),
+                scored_query.info(),
                 scored_schema.clone(),
                 read_ts,
                 None,
@@ -262,7 +262,7 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
             .new_fts_reader(
                 &runtime,
                 table_id,
-                noscore_query.clone(),
+                noscore_query.info(),
                 noscore_schema.clone(),
                 read_ts,
                 None,

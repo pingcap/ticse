@@ -3637,15 +3637,16 @@ impl BackupCluster {
         }
         for (&(table_id, index_id), index_def) in &expected_indexes {
             let tracked_meta = &source.meta.fts_index_metas[&table_id][&index_id];
-            let expected_col_ids = kvengine::table::fts::tracked_index_col_ids_for_layout(
+            let expected_index_fields = kvengine::table::fts::tracked_index_fields_for_layout(
                 index_def,
                 tracked_meta.get_field_layout(),
             );
-            let actual_col_ids = kvengine::table::fts::tracked_index_col_ids_from_meta_or_index_def(
-                tracked_meta,
-                index_def,
-            );
-            if actual_col_ids != expected_col_ids {
+            let actual_index_fields =
+                kvengine::table::fts::tracked_index_fields_from_meta_or_index_def(
+                    tracked_meta,
+                    index_def,
+                );
+            if actual_index_fields != expected_index_fields {
                 return false;
             }
         }
@@ -5580,6 +5581,31 @@ mod tests {
         );
         assert_eq!(target.vector_indexes.len(), 1);
 
+        shard
+            .meta
+            .fts_index_metas
+            .get_mut(&1)
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .mut_index_fields()[0]
+            .mut_index_field_option()
+            .set_analyzer_type(pb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(retention.retain_columnar);
+        assert!(!retention.retain_fts);
+        shard
+            .meta
+            .fts_index_metas
+            .get_mut(&1)
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .mut_index_fields()[0]
+            .mut_index_field_option()
+            .set_analyzer_type(pb::fts::FullTextAnalyzerType::FtsAnalyzerStandardV1);
+
         let mut non_overlapping_target = ShardMeta::default();
         non_overlapping_target.range =
             ShardRange::new(&key_with_suffix(1, b"_a"), &key_with_suffix(1, b"_b"));
@@ -5654,8 +5680,7 @@ mod tests {
             .collect();
         let mut fulltext_index = pb::fts::FullTextIndexDef::new();
         fulltext_index.set_index_id(7);
-        fulltext_index.set_col_id(2);
-        fulltext_index.set_col_ids(vec![2]);
+        fulltext_index.set_index_fields(vec![new_test_fts_index_field(2)].into());
 
         let mut builder = kvengine::table::schema_file::SchemaBufBuilder::new(1);
         builder.columns(
@@ -5720,14 +5745,24 @@ mod tests {
         let tracked_meta = kvengine::table::fts::new_tracked_index_meta(
             table_id,
             index_id,
-            vec![2],
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+            vec![new_test_fts_index_field(2)],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
         meta.fts_indexes.insert((table_id, index_id));
         meta.fts_index_metas
             .entry(table_id)
             .or_default()
             .insert(index_id, tracked_meta);
+    }
+
+    fn new_test_fts_index_field(col_id: i64) -> pb::fts::FullTextIndexFieldDef {
+        let mut option = pb::fts::FullTextIndexFieldOption::new();
+        option.set_analyzer_type(pb::fts::FullTextAnalyzerType::FtsAnalyzerStandardV1);
+        option.set_enable_bm25(true);
+        let mut field = pb::fts::FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field.set_index_field_option(option);
+        field
     }
 
     #[test]
