@@ -984,6 +984,10 @@ impl ServerCluster {
         let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
             panic!("no tikv config found");
         });
+        let pd_endpoints = opts
+            .pd_control_endpoints
+            .clone()
+            .unwrap_or_else(|| self.pd_endpoints().to_vec());
         let worker_count = worker_ids.len();
         let first_worker_idx = worker_ids[0];
         let last_worker_idx = worker_ids[worker_count - 1];
@@ -1014,7 +1018,7 @@ impl ServerCluster {
             let mut tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
-                pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+                pd: pd_client::Config::new(pd_endpoints.clone()),
                 update_interval: TIKV_WORKER_UPDATE_INTERVAL,
                 security: tikv_config.security.clone(),
                 dfs,
@@ -1738,6 +1742,11 @@ pub struct TikvWorkerOptions {
     pub backup_skip_keyspace_meta: bool,
 
     pub restore_timeout_pd_control: Duration,
+
+    /// Overrides `cloud_worker::Config::pd` for tests that provide a separate
+    /// PD HTTP control shim. The worker still receives its gRPC `PdClient`
+    /// directly from `ServerCluster`.
+    pub pd_control_endpoints: Option<Vec<String>>,
 }
 
 impl Default for TikvWorkerOptions {
@@ -1755,6 +1764,7 @@ impl Default for TikvWorkerOptions {
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
+            pd_control_endpoints: None,
         }
     }
 }

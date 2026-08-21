@@ -42,6 +42,7 @@ use test_cloud_server::{
         ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt, RequestOptions,
         TxnMutations, TxnWriteMethod,
     },
+    keyspace::CreateKeyspaceOptions,
     oss::prepare_dfs,
     util::Mutation,
 };
@@ -375,6 +376,20 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 
     let pd_client = cluster.get_pd_client();
     let cluster_id = pd_client.get_cluster_id().unwrap();
+
+    // Register both fixed IDs in mock PD, not just their Region boundaries.
+    // Cross-keyspace restore synchronizes the target encryption config through
+    // PD after retaining the restored files.
+    assert_eq!(
+        cluster.keyspace_manager().new_keyspace_id(KEYSPACE_B_ID),
+        KEYSPACE_B_ID
+    );
+    cluster.keyspace_manager().create_keyspaces(
+        &[KEYSPACE_A_ID, KEYSPACE_B_ID],
+        vec![format!("ks{KEYSPACE_A_ID}"), format!("ks{KEYSPACE_B_ID}")],
+        &CreateKeyspaceOptions::default(),
+        None,
+    );
 
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_A_ID);

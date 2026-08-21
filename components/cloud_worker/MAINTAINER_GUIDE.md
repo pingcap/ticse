@@ -745,6 +745,10 @@ The key correctness points are in the restore state machine.
 
 - **Normal**: restore from a specific backup file.
 - **PiTR**: restore to a point-in-time.
+- **OnlineSnapshot**: create a near-current branch from a live source
+  keyspace. It is selected only by the explicit
+  `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
+  parameters.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.
@@ -754,6 +758,10 @@ Why instant backup is always taken:
 - PiTR needs a consistent boundary for WAL replay.
 - Even normal restore uses instant backup to protect new data.
 - This avoids data loss between last backup and restore start.
+
+OnlineSnapshot is the exception: it skips instant backup and rfengine/WAL
+reconstruction, then enters the shared native BR pipeline with captured leader
+snapshots.
 
 ### Restore task state machine
 
@@ -774,6 +782,12 @@ Transitions (simplified):
 State is stored in memory and persisted on disk.
 On restart, tasks are reloaded and marked `Error` with `interrupted`.
 This prevents silent partial restores.
+
+OnlineSnapshot deliberately has the same non-resumable semantics. Only task
+inputs and start metadata are persisted. A retry removes its attempt
+subdirectory, chooses a new `branch_ts`, and reruns every source and target
+range from the beginning; runtime phase state and `restore_ts` are not
+persisted.
 
 ### Task conflict and keyspace locking
 
