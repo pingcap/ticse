@@ -17,7 +17,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::BufMut;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
@@ -46,12 +45,12 @@ use crate::{
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
-        BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
+        BoundedDataSet, SnapVersion,
         columnar::ColumnarMetaCache,
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
-        sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
+        sstable::{BlockCache, parse_file_id},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
@@ -1056,16 +1055,11 @@ impl EngineCore {
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut tbl_cnt = 0;
-        let block_size = self.opts.table_builder_options.block_size;
-        let max_table_size = self.opts.table_builder_options.max_table_size;
-        let zstd_compression_lvl = self.opts.table_builder_options.compression_lvl;
-        let checksum_type = self.comp_client.checksum_type;
-        let mut builder = table::sstable::Builder::new(
-            0,
-            block_size,
-            ZSTD_COMPRESSION,
-            zstd_compression_lvl,
-            checksum_type,
+        let build_options = LegacyIngestFileBuildOptions::new(
+            self.opts.table_builder_options.block_size,
+            self.opts.table_builder_options.max_table_size,
+            self.opts.table_builder_options.compression_lvl,
+            self.comp_client.checksum_type,
             shard.try_get_encryption_key()?,
         );
         let mut fids = vec![];
@@ -1077,76 +1071,56 @@ impl EngineCore {
             ingest_files.mut_blob_creates().push(blob_create);
         }
 
-        // Tracks the previous output SST's biggest user key, to assert the cut
-        // never splits a key's versions across two files (see fn doc).
-        #[cfg(debug_assertions)]
-        let mut prev_file_biggest: Option<Vec<u8>> = None;
-        iter.rewind();
-        while iter.valid() {
-            if fids.is_empty() {
-                fids = self.id_allocator.alloc_id(10)?;
-            }
-            let id = fids.pop().unwrap();
-            builder.reset(id);
-            while iter.valid() {
-                builder.add(iter.key(), &iter.value(), None)?;
-                iter.next();
-                // Cut by size only — safe because the source is single-version
-                // per key (see fn doc); a cut never splits a key's versions.
-                if builder.estimated_size() > max_table_size || !iter.valid() {
-                    info!("builder estimated_size {}", builder.estimated_size());
-                    let mut buf = Vec::with_capacity(builder.estimated_size());
-                    let res = builder.finish(0, &mut buf)?;
-                    #[cfg(debug_assertions)]
-                    {
-                        debug_assert!(
-                            prev_file_biggest.as_deref() != Some(res.smallest.as_slice()),
-                            "a user key's versions must not span two output SSTs"
-                        );
-                        prev_file_biggest = Some(res.biggest.clone());
-                    }
-                    let level = level_snapshot.get_ingest_level(DataBound::new(
-                        InnerKey::from_inner_buf(&res.smallest),
-                        InnerKey::from_inner_buf(&res.biggest),
-                        true,
-                    ));
-                    if level == 0 {
-                        let mut offsets = vec![buf.len() as u32; NUM_CFS];
-                        offsets[0] = 0;
-                        for offset in offsets {
-                            buf.put_u32_le(offset);
-                        }
-                        buf.put_u64_le(snap_version.into_inner());
-                        buf.put_u32_le(NUM_CFS as u32);
-                        buf.put_u32_le(MAGIC_NUMBER);
-                        let l0_create =
-                            new_l0_create_pb(id, res.smallest, res.biggest, buf.len() as u32);
-                        ingest_files.mut_l0_creates().push(l0_create);
-                    } else {
-                        let tbl_create = new_table_create_pb(
-                            id,
-                            level,
-                            0,
-                            res.smallest,
-                            res.biggest,
-                            res.meta_offset,
-                        );
-                        ingest_files.mut_table_creates().push(tbl_create);
-                    }
-                    tbl_cnt += 1;
-                    let fs = self.fs.clone();
-                    let atx = tx.clone();
-                    self.fs.get_runtime().spawn(async move {
-                        if let Err(err) = fs.create(id, buf.into(), opts).await {
-                            atx.send(Err(err)).unwrap();
-                        } else {
-                            atx.send(Ok(())).unwrap();
-                        }
-                    });
-                    break;
+        build_legacy_ingest_files(
+            iter,
+            &build_options,
+            || {
+                if fids.is_empty() {
+                    fids = self.id_allocator.alloc_id(10)?;
                 }
-            }
-        }
+                Ok(fids.pop().unwrap())
+            },
+            |bound| {
+                let level = level_snapshot.get_ingest_level(bound);
+                if level == 0 {
+                    CseSstKind::L0 { snap_version }
+                } else {
+                    CseSstKind::Table { level }
+                }
+            },
+            |file| {
+                let BuiltCseSst {
+                    id,
+                    data,
+                    smallest,
+                    biggest,
+                    meta_offset,
+                    kind,
+                } = file;
+                match kind {
+                    CseSstKind::L0 { .. } => {
+                        let l0_create = new_l0_create_pb(id, smallest, biggest, data.len() as u32);
+                        ingest_files.mut_l0_creates().push(l0_create);
+                    }
+                    CseSstKind::Table { level } => {
+                        let table_create =
+                            new_table_create_pb(id, level, 0, smallest, biggest, meta_offset);
+                        ingest_files.mut_table_creates().push(table_create);
+                    }
+                }
+                tbl_cnt += 1;
+                let fs = self.fs.clone();
+                let atx = tx.clone();
+                self.fs.get_runtime().spawn(async move {
+                    if let Err(err) = fs.create(id, data, opts).await {
+                        atx.send(Err(err)).unwrap();
+                    } else {
+                        atx.send(Ok(())).unwrap();
+                    }
+                });
+                Ok(())
+            },
+        )?;
         let mut errs = vec![];
         for _ in 0..tbl_cnt {
             if let Err(err) = rx.recv().unwrap() {
@@ -1887,7 +1861,7 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::table::Iterator as _;
+    use crate::table::{DataBound, InnerKey, table::Iterator as _};
 
     struct LegacyIngestTestIterator {
         entries: Vec<(Vec<u8>, Vec<u8>)>,
