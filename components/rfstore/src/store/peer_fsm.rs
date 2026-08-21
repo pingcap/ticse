@@ -76,8 +76,8 @@ use crate::{
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, SplitCheckTask, SplitSource, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter,
+        SignificantMsg, SnapState, SplitCheckScheduleOutcome, SplitCheckTask, SplitSource,
+        StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -2461,27 +2461,28 @@ impl<'a> PeerMsgHandler<'a> {
             }
             BucketSplitDecision::CheckSst { start_key, end_key } => {
                 CHECK_SPLIT_COUNTER.all.inc();
-                let Some(shard) = self.ctx.global.engines.kv.get_shard(region_id) else {
-                    warn!("half split key range: shard not found"; "region_id" => region_id);
-                    CHECK_SPLIT_COUNTER.fail.inc();
-                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
-                    return;
-                };
                 let task = SplitCheckTask::ApproximateHalfSplit {
                     region_id,
                     region_epoch,
-                    shard,
                     start_key,
                     end_key,
                 };
-                if let Err(err) = self.ctx.global.split_check_scheduler.schedule(task) {
-                    warn!(
-                        "failed to schedule half split key range";
-                        "region_id" => region_id,
-                        "err" => ?err,
-                    );
-                    CHECK_SPLIT_COUNTER.fail.inc();
-                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                match self.ctx.global.split_check_scheduler.schedule(task) {
+                    Ok(SplitCheckScheduleOutcome::Scheduled) => {}
+                    Ok(SplitCheckScheduleOutcome::Busy) => {
+                        debug!("split check worker is busy"; "region_id" => region_id);
+                        CHECK_SPLIT_COUNTER.ignore.inc();
+                        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                    }
+                    Err(err) => {
+                        warn!(
+                            "failed to schedule half split key range";
+                            "region_id" => region_id,
+                            "err" => ?err,
+                        );
+                        CHECK_SPLIT_COUNTER.fail.inc();
+                        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                    }
                 }
             }
             BucketSplitDecision::NoCandidate => {
