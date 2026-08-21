@@ -410,15 +410,23 @@ fn target_keyspace_encryption_config_patch(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TargetEncryptionConfigSync {
-    /// Preserve the established Normal/PITR behavior: only exported metadata
-    /// encryption requires a target PD config update.
+    /// Preserve the established in-place restore behavior: only exported
+    /// metadata encryption requires a target PD config update.
     ExportedMetadataOnly,
-    /// Online snapshots capture the live source mode, including legacy and
-    /// plaintext, so future target files must use that exact mode.
+    /// Cross-keyspace restores must make future target files use the restored
+    /// source mode, including legacy and plaintext.
     RestoredMode,
 }
 
 impl TargetEncryptionConfigSync {
+    fn for_restore(is_in_place: bool) -> Self {
+        if is_in_place {
+            Self::ExportedMetadataOnly
+        } else {
+            Self::RestoredMode
+        }
+    }
+
     fn should_patch(self, exported_encryption_meta: Option<&[u8]>) -> bool {
         self == Self::RestoredMode || exported_encryption_meta.is_some()
     }
@@ -477,16 +485,16 @@ fn sync_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
     cluster: &BackupCluster,
 ) -> Result<()> {
-    // Online restores make future target files use the captured source mode.
-    // Ordinary restores preserve their historical behavior and only sync the
-    // republished ENCRYPTION_META_KEY.
+    // Cross-keyspace restores make future target files use the restored source
+    // mode. In-place restores preserve their historical behavior and only sync
+    // the republished ENCRYPTION_META_KEY.
     let exported_encryption_meta = cluster.get_restore_encryption_meta();
-    if !cluster
-        .target_encryption_config_sync
-        .should_patch(exported_encryption_meta.as_deref())
-    {
+    let is_in_place = cluster.source_cluster_id == pd_client.get_cluster_id()?
+        && cluster.keyspace_id == cluster.target_keyspace_id;
+    let sync_policy = TargetEncryptionConfigSync::for_restore(is_in_place);
+    if !sync_policy.should_patch(exported_encryption_meta.as_deref()) {
         info!(
-            "skip patching target keyspace encryption config because ordinary restore has no exported ENCRYPTION_META_KEY";
+            "skip patching target keyspace encryption config because in-place restore has no exported ENCRYPTION_META_KEY";
             "source_keyspace_id" => cluster.keyspace_id,
             "target_keyspace_id" => cluster.target_keyspace_id,
         );
@@ -1312,10 +1320,6 @@ pub struct BackupCluster {
     // Source encryption meta republished with a target-PD file ID when the
     // restore is not same-cluster in-place.
     restore_encryption_meta: Option<Vec<u8>>,
-    // Controls whether encryption modes without exported metadata are written
-    // back to target PD. Normal/PITR keeps its historical metadata-only
-    // behavior, while online snapshots synchronize the full captured mode.
-    target_encryption_config_sync: TargetEncryptionConfigSync,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -1514,7 +1518,6 @@ impl BackupCluster {
             restored_schema: None,
             derived_metadata_retention: None,
             restore_encryption_meta: None,
-            target_encryption_config_sync: TargetEncryptionConfigSync::ExportedMetadataOnly,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1720,7 +1723,6 @@ impl BackupCluster {
             restored_schema: None,
             derived_metadata_retention: None,
             restore_encryption_meta: None,
-            target_encryption_config_sync: TargetEncryptionConfigSync::ExportedMetadataOnly,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1850,7 +1852,6 @@ impl BackupCluster {
             truncate_ts,
             master_key,
         )?;
-        cluster.target_encryption_config_sync = TargetEncryptionConfigSync::RestoredMode;
         cluster
             .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
         cluster.verify_snapshot_shards()?;
@@ -4560,6 +4561,14 @@ pub(crate) async fn scan_regions(
     let encoded_end_key = Key::from_raw(end_key).into_encoded();
     let mut regions = Vec::new();
     let mut next_key = encoded_start_key;
+    // PD uses an empty Region start key as the negative-infinity sentinel,
+    // while a scan request encodes an empty raw start into a non-empty
+    // memcomparable key.
+    let mut expected_region_start = if start_key.is_empty() {
+        Vec::new()
+    } else {
+        next_key.clone()
+    };
     while next_key < encoded_end_key && !next_key.is_empty() {
         let scanned_regions = pd_client
             .scan_regions(
@@ -4573,7 +4582,7 @@ pub(crate) async fn scan_regions(
         }
         for scanned_region in scanned_regions {
             let region = scanned_region.get_region();
-            if region.get_start_key() != next_key.as_slice() {
+            if region.get_start_key() != expected_region_start.as_slice() {
                 return Err(box_err!(
                     "Region {} leaves a gap or overlap in Region scan",
                     region.get_id()
@@ -4587,6 +4596,7 @@ pub(crate) async fn scan_regions(
                 ));
             }
             next_key = region_end.to_vec();
+            expected_region_start.clone_from(&next_key);
             regions.push(scanned_region);
         }
     }
@@ -5085,6 +5095,45 @@ mod tests {
 
     impl GetSecurityManager for MockPdClient {}
 
+    struct RegionScanPdClient {
+        region: pdpb::Region,
+    }
+
+    impl PdClient for RegionScanPdClient {
+        fn scan_regions(
+            &self,
+            _key: Vec<u8>,
+            _end_key: Vec<u8>,
+            _limit: usize,
+        ) -> pd_client::PdFuture<Vec<pdpb::Region>> {
+            let region = self.region.clone();
+            Box::pin(async move { Ok(vec![region]) })
+        }
+    }
+
+    impl GetSecurityManager for RegionScanPdClient {}
+
+    #[test]
+    fn test_scan_regions_accepts_empty_start_sentinel() {
+        let raw_end = ApiV2::get_keyspace_end_by_id(0);
+        let mut region = metapb::Region::default();
+        region.set_id(1);
+        region.set_end_key(Key::from_raw(&raw_end).into_encoded());
+        let mut scanned_region = pdpb::Region::default();
+        scanned_region.set_region(region);
+        let pd_client = RegionScanPdClient {
+            region: scanned_region,
+        };
+
+        let runtime = Runtime::new().unwrap();
+        let regions = runtime
+            .block_on(scan_regions(&pd_client, b"", &raw_end))
+            .unwrap();
+
+        assert_eq!(regions.len(), 1);
+        assert!(regions[0].get_region().get_start_key().is_empty());
+    }
+
     fn test_db_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
         let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         key.push(b'm');
@@ -5293,10 +5342,18 @@ mod tests {
     }
 
     #[test]
-    fn test_target_encryption_sync_policy_preserves_ordinary_restore_behavior() {
+    fn test_target_encryption_sync_policy_distinguishes_in_place_and_branch() {
+        assert_eq!(
+            TargetEncryptionConfigSync::for_restore(true),
+            TargetEncryptionConfigSync::ExportedMetadataOnly
+        );
+        assert_eq!(
+            TargetEncryptionConfigSync::for_restore(false),
+            TargetEncryptionConfigSync::RestoredMode
+        );
         assert!(
             !TargetEncryptionConfigSync::ExportedMetadataOnly.should_patch(None),
-            "ordinary plaintext or legacy restores must not add a new PD patch"
+            "in-place plaintext or legacy restores must not add a new PD patch"
         );
         assert!(TargetEncryptionConfigSync::ExportedMetadataOnly.should_patch(Some(b"meta")));
         assert!(TargetEncryptionConfigSync::RestoredMode.should_patch(None));
