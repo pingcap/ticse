@@ -170,7 +170,8 @@ impl FtsIndexColumnarReader {
             let cache = self.fts_delta_cache.clone();
             let specs = std::mem::take(&mut self.delta_build_specs);
             let concurrency = (SysQuota::cpu_cores_quota() as usize).clamp(1, 8);
-            let mut built: Vec<FtsDeltaSource> = stream::iter(specs)
+            let start = Instant::now();
+            let built_result: Result<Vec<FtsDeltaSource>> = stream::iter(specs)
                 .map(|spec| {
                     let schema = schema.clone();
                     let blob_tables = Arc::clone(&blob_tables);
@@ -197,7 +198,9 @@ impl FtsIndexColumnarReader {
                 .buffer_unordered(concurrency)
                 .try_filter_map(|x| async move { Ok(x) })
                 .try_collect()
-                .await?;
+                .await;
+            self.runtime_stats.index_prepare_time_sum_ns += crate::table::fts::elapsed_ns(start);
+            let mut built = built_result?;
             self.delta_sources.append(&mut built);
         }
 
@@ -451,6 +454,10 @@ mod tests {
         let stats = reader.fts_runtime_stats();
         assert_eq!(stats.tantivy_index_count, 1);
         assert!(stats.index_query_time_sum_ns > 0);
+        assert!(stats.index_prepare_time_sum_ns > 0);
+        assert_eq!(stats.index_mvcc_input_count, 1);
+        assert_eq!(stats.index_mvcc_filtered_count, 0);
+        assert!(stats.index_cross_source_mvcc_time_sum_ns > 0);
         assert_eq!(
             reader.fts_merge_input_kind(),
             Some(crate::table::fts::FtsMergeInputKind::Indexed)

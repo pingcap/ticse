@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{cmp::Reverse, marker::PhantomData, sync::Arc};
+use std::{cmp::Reverse, marker::PhantomData, sync::Arc, time::Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -15,6 +15,7 @@ use crate::table::fts::{
     compact::lp_key,
     dedicated_file::{DedicatedFile, EDedicatedFile},
     delta_cache::FtsDeltaSource,
+    elapsed_ns,
     iter::{PkReader, PkType},
     level::FtsLevels,
     packed_file::{PackedFile, PackedFileLp},
@@ -95,6 +96,21 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         delta_sources: &[FtsDeltaSource],
         runtime_stats: &mut FtsRuntimeStats,
     ) -> Result<Vec<Hit>> {
+        let start = Instant::now();
+        let sources_result = self.prepare_sources(delta_sources).await;
+        runtime_stats.index_prepare_time_sum_ns += elapsed_ns(start);
+        let sources = sources_result?;
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.collect_hits(&sources, runtime_stats).await
+    }
+
+    async fn prepare_sources(
+        &self,
+        delta_sources: &[FtsDeltaSource],
+    ) -> Result<Vec<SearchSource<Pk>>> {
         let mut sources = self.collect_stable_sources().await?;
         for delta in delta_sources {
             delta
@@ -110,7 +126,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             });
         }
         if sources.is_empty() {
-            return Ok(Vec::new());
+            return Ok(sources);
         }
         sources.sort_unstable_by_key(|s| (s.level, Reverse(s.seq)));
 
@@ -128,7 +144,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             let _ = self.query.prepare_bm25_once(stats)?;
         }
 
-        self.collect_hits(&sources, runtime_stats).await
+        Ok(sources)
     }
 
     /// Collect all Logical Partitions to be read.
@@ -379,9 +395,12 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
 
         // Now perform a full visibility check for the candidates.
         // We do this in-place to avoid extra allocation.
-        {
+        runtime_stats.index_mvcc_input_count += hits.len() as u64;
+        let start = Instant::now();
+        let visibility_result: Result<u64> = async {
             let len = hits.len();
             let mut write_idx = 0;
+            let mut filtered_count = 0;
             let mut i = 0;
             while i < len {
                 let hit = &hits[i];
@@ -393,11 +412,17 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                         hits.swap(i, write_idx);
                     }
                     write_idx += 1;
+                } else {
+                    filtered_count += 1;
                 }
                 i += 1;
             }
             hits.truncate(write_idx);
+            Ok(filtered_count)
         }
+        .await;
+        runtime_stats.index_cross_source_mvcc_time_sum_ns += elapsed_ns(start);
+        runtime_stats.index_mvcc_filtered_count += visibility_result?;
 
         // Finally keep only TopK if needed.
         if let Some(top_k) = top_k {
@@ -765,6 +790,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(runtime_stats.tantivy_index_count, 2);
+        assert!(runtime_stats.index_prepare_time_sum_ns > 0);
+        assert_eq!(runtime_stats.index_mvcc_input_count, 5);
+        assert_eq!(runtime_stats.index_mvcc_filtered_count, 1);
+        assert!(runtime_stats.index_cross_source_mvcc_time_sum_ns > 0);
 
         assert_hits(&hits, &[(10, 8), (11, 5), (20, 6), (25, 3)]);
         assert!(
