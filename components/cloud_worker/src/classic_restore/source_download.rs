@@ -1,0 +1,665 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
+
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
+
+use engine_traits::{CF_DEFAULT, CF_WRITE};
+use kvengine::{BuiltCseSst, CseSstKind, LegacyIngestFileBuildOptions, table::DataBound};
+use kvproto::{
+    brpb::{CipherInfo, StorageBackend},
+    encryptionpb::EncryptionMethod,
+    import_sstpb::{DownloadRequestType, Range, RewriteRule, SstMeta},
+};
+use slog_global::warn;
+use sst_importer::{SstImporter, sst_importer::DownloadExt, sst_meta_to_path};
+use tikv_util::{box_err, time::Limiter};
+
+use super::{RewrittenLegacySsts, build_cse_ssts_from_rewritten_legacy};
+
+/// Source settings shared by every legacy SST in one download plan.
+pub struct LegacySourceContext {
+    /// External storage containing the Classic backup SSTs.
+    pub backend: StorageBackend,
+    /// Optional Classic backup encryption settings.
+    pub cipher: Option<CipherInfo>,
+    /// Key encoding mode understood by `SstImporter::download_ext`.
+    pub request_type: DownloadRequestType,
+}
+
+/// One external Classic backup SST and its already-decoded download metadata.
+pub struct LegacySstDownloadInput {
+    /// Fresh importer identity plus target Region crop and source file
+    /// metadata. Its importer path must be unique among every in-flight
+    /// invocation sharing the same importer.
+    pub importer_meta: SstMeta,
+    /// Object name relative to the shared source backend.
+    pub object_name: String,
+    /// Prefix and timestamp rewrite applied while downloading this SST.
+    pub rewrite_rule: RewriteRule,
+}
+
+/// External legacy SSTs that together provide one Region's Write/Default input.
+pub struct LegacySstDownloadPlan {
+    /// Settings shared by all source objects in this plan.
+    pub source: LegacySourceContext,
+    /// Per-object metadata. Paths must be distinct and must not be reused by a
+    /// concurrent or replayed invocation.
+    pub ssts: Vec<LegacySstDownloadInput>,
+}
+
+/// Downloads, crops, and rewrites external legacy SSTs, then builds CSE SSTs.
+///
+/// This is the transport-independent Worker entry point. It reuses
+/// `SstImporter::download_ext` and the Stage 3 CSE build boundary; it does not
+/// contact PD or target DFS. All importer files attempted by this invocation
+/// are deleted after the synchronous build callbacks return. A converter error
+/// may occur after provisional `BuiltCseSst` values have been emitted, but the
+/// final result remains an error and no success publication is performed here.
+/// The caller must generate fresh importer identities for every invocation;
+/// preflight checks are fail-fast validation, not a cross-request path lock.
+pub async fn build_cse_ssts_from_external_legacy<AllocateFileId, SelectFileKind, EmitFile>(
+    importer: Arc<SstImporter>,
+    plan: &LegacySstDownloadPlan,
+    speed_limiter: Limiter,
+    options: &LegacyIngestFileBuildOptions,
+    allocate_file_id: AllocateFileId,
+    select_file_kind: SelectFileKind,
+    emit_file: EmitFile,
+) -> rfstore::Result<()>
+where
+    AllocateFileId: FnMut() -> kvengine::Result<u64>,
+    SelectFileKind: FnMut(DataBound<'_>) -> CseSstKind,
+    EmitFile: FnMut(BuiltCseSst) -> kvengine::Result<()>,
+{
+    let downloaded = download_rewritten_legacy_ssts(importer.clone(), plan, speed_limiter).await?;
+    let DownloadedLegacySsts {
+        source,
+        mut cleanup,
+    } = downloaded;
+
+    let build_result = build_cse_ssts_from_rewritten_legacy(
+        importer,
+        source,
+        options,
+        allocate_file_id,
+        select_file_kind,
+        emit_file,
+    );
+    let cleanup_result = cleanup.cleanup();
+    finish_with_cleanup(build_result, cleanup_result)
+}
+
+struct DownloadedLegacySsts {
+    source: RewrittenLegacySsts,
+    cleanup: ImporterFilesCleanup,
+}
+
+async fn download_rewritten_legacy_ssts(
+    importer: Arc<SstImporter>,
+    plan: &LegacySstDownloadPlan,
+    speed_limiter: Limiter,
+) -> rfstore::Result<DownloadedLegacySsts> {
+    validate_download_plan(&importer, plan)?;
+
+    let mut cleanup = ImporterFilesCleanup::new(importer.clone());
+    let mut source = RewrittenLegacySsts {
+        write_ssts: Vec::new(),
+        default_ssts: Vec::new(),
+    };
+    let cipher = plan
+        .source
+        .cipher
+        .clone()
+        .filter(|cipher| cipher.cipher_type != EncryptionMethod::Plaintext);
+
+    for input in &plan.ssts {
+        cleanup.track(input.importer_meta.clone());
+        let range = importer
+            .download_ext(
+                plan.source.request_type,
+                &input.importer_meta,
+                &plan.source.backend,
+                &input.object_name,
+                &input.rewrite_rule,
+                cipher.clone(),
+                speed_limiter.clone(),
+                DownloadExt::default(),
+            )
+            .await
+            .map_err(rfstore::Error::from);
+
+        let range = match range {
+            Ok(range) => range,
+            Err(error) => {
+                let cleanup_result = cleanup.cleanup();
+                return finish_with_cleanup(Err(error), cleanup_result);
+            }
+        };
+        let Some(range) = range else {
+            continue;
+        };
+
+        let mut meta = input.importer_meta.clone();
+        meta.set_range(truncate_mvcc_timestamp(range));
+        // The effective logical first/last keys are both inclusive.
+        meta.set_end_key_exclusive(false);
+        match meta.get_cf_name() {
+            CF_WRITE => source.write_ssts.push(meta),
+            CF_DEFAULT => source.default_ssts.push(meta),
+            _ => unreachable!("download inputs are validated before IO"),
+        }
+    }
+
+    Ok(DownloadedLegacySsts { source, cleanup })
+}
+
+fn truncate_mvcc_timestamp(mut range: Range) -> Range {
+    let start = truncate_mvcc_timestamp_from_key(range.get_start());
+    let end = truncate_mvcc_timestamp_from_key(range.get_end());
+    range.set_start(start);
+    range.set_end(end);
+    range
+}
+
+fn truncate_mvcc_timestamp_from_key(key: &[u8]) -> Vec<u8> {
+    if key.len() < std::mem::size_of::<u64>() {
+        return key.to_vec();
+    }
+    key[..key.len() - std::mem::size_of::<u64>()].to_vec()
+}
+
+fn validate_download_plan(
+    importer: &SstImporter,
+    plan: &LegacySstDownloadPlan,
+) -> rfstore::Result<()> {
+    // Fresh per-invocation identities are the ownership boundary. These checks
+    // catch local adapter bugs and completed leftovers, but intentionally do
+    // not replace Stage 6 request single-flight/lifecycle enforcement.
+    let mut paths = HashSet::<PathBuf>::with_capacity(plan.ssts.len());
+    for input in &plan.ssts {
+        let cf_name = input.importer_meta.get_cf_name();
+        if cf_name != CF_WRITE && cf_name != CF_DEFAULT {
+            return Err(rfstore::Error::Other(box_err!(
+                "external legacy SST {} has unsupported CF {:?}",
+                input.object_name,
+                cf_name
+            )));
+        }
+
+        let path = sst_meta_to_path(&input.importer_meta)?;
+        if !paths.insert(path.clone()) {
+            return Err(rfstore::Error::Other(box_err!(
+                "external legacy SST plan has duplicate importer path {}",
+                path.display()
+            )));
+        }
+        if importer.exist(&input.importer_meta) {
+            return Err(rfstore::Error::Other(box_err!(
+                "external legacy SST importer path {} already exists",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct ImporterFilesCleanup {
+    importer: Arc<SstImporter>,
+    metas: Vec<SstMeta>,
+}
+
+impl ImporterFilesCleanup {
+    fn new(importer: Arc<SstImporter>) -> Self {
+        Self {
+            importer,
+            metas: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, meta: SstMeta) {
+        self.metas.push(meta);
+    }
+
+    fn cleanup(&mut self) -> rfstore::Result<()> {
+        let mut failed_metas = Vec::new();
+        let mut errors = Vec::new();
+        for meta in std::mem::take(&mut self.metas) {
+            if let Err(error) = self.importer.delete(&meta) {
+                let identity = sst_meta_to_path(&meta)
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "invalid importer path".to_owned());
+                errors.push(format!("{identity}: {error}"));
+                failed_metas.push(meta);
+            }
+        }
+        self.metas = failed_metas;
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(rfstore::Error::Other(box_err!(
+                "failed to clean classic restore importer files: {}",
+                errors.join("; ")
+            )))
+        }
+    }
+}
+
+impl Drop for ImporterFilesCleanup {
+    fn drop(&mut self) {
+        for meta in std::mem::take(&mut self.metas) {
+            if let Err(error) = self.importer.delete(&meta) {
+                warn!(
+                    "failed to clean classic restore importer file";
+                    "error" => %error,
+                    "meta" => ?meta,
+                );
+            }
+        }
+    }
+}
+
+fn finish_with_cleanup<T>(
+    operation_result: rfstore::Result<T>,
+    cleanup_result: rfstore::Result<()>,
+) -> rfstore::Result<T> {
+    match (operation_result, cleanup_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => {
+            warn!(
+                "classic restore operation and importer cleanup both failed";
+                "operation_error" => %error,
+                "cleanup_error" => %cleanup_error,
+            );
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use kvengine::{WRITE_CF_BOTTOM_LEVEL, table::ChecksumType};
+
+    use super::*;
+    use crate::classic_restore::fixture::{
+        ExternalLegacySstFixture, read_cse_rows, target_encoded_key,
+    };
+
+    fn build_options() -> LegacyIngestFileBuildOptions {
+        LegacyIngestFileBuildOptions::new(4 * 1024, 0, 1, ChecksumType::Crc32c, None)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_downloads_record_logical_inclusive_ranges() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (plan, _) = fixture.download_plan();
+        let runtime = runtime();
+
+        let downloaded = runtime
+            .block_on(download_rewritten_legacy_ssts(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+            ))
+            .unwrap();
+        let source = &downloaded.source;
+
+        assert_eq!(source.write_ssts.len(), 2);
+        assert_eq!(source.default_ssts.len(), 2);
+        assert_eq!(
+            source.write_ssts[0].get_range().get_start(),
+            target_encoded_key(b"c")
+        );
+        assert_eq!(
+            source.write_ssts[0].get_range().get_end(),
+            target_encoded_key(b"c2")
+        );
+        assert_eq!(
+            source.write_ssts[1].get_range().get_start(),
+            target_encoded_key(b"b")
+        );
+        assert_eq!(
+            source.write_ssts[1].get_range().get_end(),
+            target_encoded_key(b"b")
+        );
+        assert_eq!(
+            source.default_ssts[0].get_range().get_start(),
+            target_encoded_key(b"c2")
+        );
+        assert_eq!(
+            source.default_ssts[1].get_range().get_start(),
+            target_encoded_key(b"b")
+        );
+        assert!(
+            source
+                .write_ssts
+                .iter()
+                .chain(&source.default_ssts)
+                .all(|meta| !meta.get_end_key_exclusive())
+        );
+        assert!(
+            source
+                .write_ssts
+                .iter()
+                .chain(&source.default_ssts)
+                .all(|meta| fixture.importer.exist(meta))
+        );
+
+        // The owned download result is also the cancellation/unwind cleanup
+        // boundary when the caller cannot reach explicit cleanup.
+        drop(downloaded);
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_downloads_crops_rewrites_builds_and_cleans_external_legacy_ssts() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (plan, expected_rows) = fixture.download_plan();
+        let runtime = runtime();
+        let mut next_file_id = 9000;
+        let mut outputs = Vec::new();
+
+        runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || {
+                    next_file_id += 1;
+                    Ok(next_file_id)
+                },
+                |_| CseSstKind::Table {
+                    level: WRITE_CF_BOTTOM_LEVEL,
+                },
+                |file| {
+                    outputs.push(file);
+                    Ok(())
+                },
+            ))
+            .unwrap();
+
+        fixture.assert_importer_clean(&plan);
+        assert_eq!(outputs.len(), expected_rows.len());
+        assert_eq!(
+            outputs.first().unwrap().smallest.as_slice(),
+            expected_rows.first().unwrap().key.as_slice()
+        );
+        assert_eq!(
+            outputs.last().unwrap().biggest.as_slice(),
+            expected_rows.last().unwrap().key.as_slice()
+        );
+        assert!(outputs.iter().all(|file| file.meta_offset > 0));
+        assert_eq!(read_cse_rows(&outputs), expected_rows);
+    }
+
+    #[test]
+    fn test_all_downloaded_ssts_empty_is_success() {
+        let fixture = ExternalLegacySstFixture::new();
+        let plan = fixture.all_empty_plan();
+        let runtime = runtime();
+
+        runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("empty input allocated a file ID") },
+                |_| -> CseSstKind { panic!("empty input selected an output kind") },
+                |_| -> kvengine::Result<()> { panic!("empty input emitted a file") },
+            ))
+            .unwrap();
+
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_builds_and_cleans_encrypted_external_legacy_ssts() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (plan, expected_rows) = fixture.encrypted_download_plan();
+        let runtime = runtime();
+        let mut next_file_id = 9200;
+        let mut outputs = Vec::new();
+
+        runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || {
+                    next_file_id += 1;
+                    Ok(next_file_id)
+                },
+                |_| CseSstKind::Table {
+                    level: WRITE_CF_BOTTOM_LEVEL,
+                },
+                |file| {
+                    outputs.push(file);
+                    Ok(())
+                },
+            ))
+            .unwrap();
+
+        fixture.assert_importer_clean(&plan);
+        assert_eq!(read_cse_rows(&outputs), expected_rows);
+    }
+
+    #[test]
+    fn test_cleans_files_after_source_decryption_failure() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (mut plan, _) = fixture.encrypted_download_plan();
+        plan.ssts.truncate(1);
+        let mut wrong_iv = plan.ssts[0].importer_meta.get_cipher_iv().to_vec();
+        wrong_iv[0] ^= 0x01;
+        plan.ssts[0].importer_meta.set_cipher_iv(wrong_iv);
+        let runtime = runtime();
+
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("decrypt failure reached builder") },
+                |_| -> CseSstKind { panic!("decrypt failure reached builder") },
+                |_| -> kvengine::Result<()> { panic!("decrypt failure reached builder") },
+            ))
+            .unwrap_err();
+
+        let message = error.to_string().to_ascii_lowercase();
+        assert!(message.contains("corrupt") || message.contains("checksum"));
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_rejects_default_only_and_cleans_downloaded_files() {
+        let fixture = ExternalLegacySstFixture::new();
+        let plan = fixture.default_only_plan();
+        let runtime = runtime();
+
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("invalid input allocated a file ID") },
+                |_| -> CseSstKind { panic!("invalid input selected an output kind") },
+                |_| -> kvengine::Result<()> { panic!("invalid input emitted a file") },
+            ))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("Default SSTs but no Write SSTs"));
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_cleans_files_after_internal_checksum_failure() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (mut plan, _) = fixture.download_plan();
+        plan.ssts.truncate(2);
+        fixture.corrupt_object(&plan.ssts[1].object_name);
+        let runtime = runtime();
+
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("download failure reached builder") },
+                |_| -> CseSstKind { panic!("download failure reached builder") },
+                |_| -> kvengine::Result<()> { panic!("download failure reached builder") },
+            ))
+            .unwrap_err();
+
+        let message = error.to_string().to_ascii_lowercase();
+        assert!(message.contains("corrupt") || message.contains("checksum"));
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_cleans_files_after_rewrite_failure() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (mut plan, _) = fixture.download_plan();
+        plan.ssts.truncate(1);
+        let input = &mut plan.ssts[0];
+        input.importer_meta.mut_range().clear_start();
+        input.importer_meta.mut_range().clear_end();
+        input.importer_meta.set_end_key_exclusive(false);
+        input
+            .rewrite_rule
+            .set_old_key_prefix(b"wrong-prefix".to_vec());
+        let runtime = runtime();
+
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("rewrite failure reached builder") },
+                |_| -> CseSstKind { panic!("rewrite failure reached builder") },
+                |_| -> kvengine::Result<()> { panic!("rewrite failure reached builder") },
+            ))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("wrong prefix"));
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_cleans_files_after_converter_failure() {
+        let fixture = ExternalLegacySstFixture::new();
+        let plan = fixture.missing_default_plan();
+        let runtime = runtime();
+        let mut allocated = 0;
+        let mut emitted = 0;
+
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || {
+                    allocated += 1;
+                    Ok(9100 + allocated)
+                },
+                |_| CseSstKind::Table {
+                    level: WRITE_CF_BOTTOM_LEVEL,
+                },
+                |_| {
+                    emitted += 1;
+                    Ok(())
+                },
+            ))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("default not found for key"));
+        assert_eq!(allocated, 1);
+        assert_eq!(emitted, 1);
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_rejects_invalid_cf_and_duplicate_importer_path_before_download() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (mut invalid_cf_plan, _) = fixture.download_plan();
+        invalid_cf_plan.ssts[0]
+            .importer_meta
+            .set_cf_name("lock".to_owned());
+        let runtime = runtime();
+
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &invalid_cf_plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("invalid plan reached builder") },
+                |_| -> CseSstKind { panic!("invalid plan reached builder") },
+                |_| -> kvengine::Result<()> { panic!("invalid plan reached builder") },
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported CF"));
+        fixture.assert_importer_clean(&invalid_cf_plan);
+
+        let (mut duplicate_plan, _) = fixture.download_plan();
+        duplicate_plan.ssts[1].importer_meta = duplicate_plan.ssts[0].importer_meta.clone();
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &duplicate_plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("invalid plan reached builder") },
+                |_| -> CseSstKind { panic!("invalid plan reached builder") },
+                |_| -> kvengine::Result<()> { panic!("invalid plan reached builder") },
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("duplicate importer path"));
+        fixture.assert_importer_clean(&duplicate_plan);
+    }
+
+    #[test]
+    fn test_rejects_existing_importer_file_without_deleting_it() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (mut plan, _) = fixture.download_plan();
+        plan.ssts.truncate(1);
+        let existing_path = fixture.importer.get_path(&plan.ssts[0].importer_meta);
+        fs::write(&existing_path, b"owned by another invocation").unwrap();
+        let runtime = runtime();
+
+        let error = runtime
+            .block_on(build_cse_ssts_from_external_legacy(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+                &build_options(),
+                || -> kvengine::Result<u64> { panic!("invalid plan reached builder") },
+                |_| -> CseSstKind { panic!("invalid plan reached builder") },
+                |_| -> kvengine::Result<()> { panic!("invalid plan reached builder") },
+            ))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(
+            fs::read(existing_path).unwrap(),
+            b"owned by another invocation"
+        );
+    }
+}

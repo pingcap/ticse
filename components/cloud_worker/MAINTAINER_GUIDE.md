@@ -718,14 +718,31 @@ Reasoning:
 --------------------------------------------------------------------------
 ## Classic Restore CSE Build Boundary
 
-`classic_restore` exposes a library-level data path for building CSE SSTs from
-legacy Write and Default SSTs that have already been downloaded, range-cropped,
-and key-rewritten. It composes `LegacyEntryConverter` with kvengine's shared
-legacy-ingest builder and emits one completed CSE SST at a time.
+`classic_restore` exposes library-level data paths for downloading Classic
+backup SSTs and building CSE SSTs. The source path calls
+`SstImporter::download_ext` serially, strips the MVCC timestamp from each
+returned range as the BR adapter does, writes the logical inclusive range back
+to its cloned `SstMeta`, and classifies non-empty Write and Default files before
+calling the shared local build path. The local path composes
+`LegacyEntryConverter` with kvengine's legacy-ingest builder and emits one
+completed CSE SST at a time.
+
+One cleanup scope owns every importer meta from immediately before its download
+until conversion and build callbacks finish. Normal completion explicitly
+deletes save, temp, and clone files; scope drop is the cancellation and unwind
+fallback. Download and conversion must use the same injected `Arc<SstImporter>`.
+Importer files are transient execution state, not restore checkpoints, and an
+all-empty crop is a successful zero-output build.
+
+Every execution must receive importer identities whose paths are unique across
+all in-flight work sharing that importer; a plan or its metas must not be
+concurrently replayed. Preflight duplicate/existing-file checks are diagnostics,
+not an atomic path claim. The production adapter owns fresh UUID generation and
+request single-flight enforcement.
 
 The caller owns file-ID allocation, output-level selection, and publication.
-This boundary does not contact PD or DFS, construct a target CSE engine or
-`ChangeSet`, persist task state, or expose a network endpoint. Keeping those
+This boundary does not contact PD or target DFS, construct a target CSE engine
+or `ChangeSet`, persist task state, or expose a network endpoint. Keeping those
 responsibilities outside the format-conversion path lets worker adapters add IO
 and retry semantics without duplicating conversion or CSE writer behavior.
 

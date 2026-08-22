@@ -19,6 +19,7 @@ crc32c = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = { workspace = true }
 encryption_conf_change = { workspace = true }
+engine_traits = { workspace = true }
 file_system = { workspace = true }
 flate2 = { workspace = true }
 fs2 = { workspace = true }
@@ -75,7 +76,8 @@ url = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
-engine_traits = { workspace = true }
+encryption = { workspace = true }
+external_storage_export = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 legacy_sst = { workspace = true }
