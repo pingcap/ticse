@@ -1540,7 +1540,7 @@ impl<E: Engine> Endpoint<E> {
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
         resource_dry_run: bool,
         resource_debug: bool,
-    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    ) -> Result<HandlerOutput> {
         with_tls_tracker(|tracker1| {
             record_network_in_bytes(tracker1.metrics.grpc_req_size);
         });
@@ -1762,23 +1762,26 @@ impl<E: Engine> Endpoint<E> {
             local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), processed_time);
         });
 
-        let mut resp = match result {
-            Ok(resp) => {
-                let resp_size = resp.data.len() as u64;
+        let mut output = match result {
+            Ok(output) => {
+                let resp_size = output.response.data.len() as u64;
                 COPR_RESP_SIZE.inc_by(resp_size);
                 record_network_out_bytes(resp_size);
-                resp
+                output
             }
-            Err(e) => make_error_response(e).into(),
+            Err(e) => HandlerOutput::ready(make_error_response(e)),
         };
-        resp.set_exec_details(exec_details);
-        if !resp.has_exec_details_v2() {
-            resp.set_exec_details_v2(exec_details_v2);
+        output.response.set_exec_details(exec_details);
+        if !output.response.has_exec_details_v2() {
+            output.response.set_exec_details_v2(exec_details_v2);
         }
         // Fill RUV2 coprocessor-specific fields.
-        let resp_bytes = resp.get_data().len() as u64;
-        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-        resp.set_latest_buckets_version(buckets_version);
+        let resp_bytes = output.response.get_data().len() as u64;
+        handler.set_ru_v2_metrics(
+            output.response.mut_exec_details_v2().mut_ru_v2(),
+            resp_bytes,
+        );
+        output.response.set_latest_buckets_version(buckets_version);
         if let Some(resource_publisher) = &resource_publisher {
             if !final_is_remote
                 && matches!(request_type, RequestType::CoprocessorDag)
@@ -1799,7 +1802,7 @@ impl<E: Engine> Endpoint<E> {
                 }));
             }
         }
-        Ok(resp)
+        Ok(output)
     }
 
     /// Handle a unary request and run on the read pool.
@@ -1809,7 +1812,7 @@ impl<E: Engine> Endpoint<E> {
     fn handle_unary_request(
         &self,
         r: ParseCopRequestResult<E::Snap>,
-    ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
+    ) -> impl Future<Output = Result<TracedResponse>> {
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
         let req_tag = r.req_tag;
@@ -1929,7 +1932,11 @@ impl<E: Engine> Endpoint<E> {
         );
         TrackedFuture::new(async move {
             res?;
-            rx.map_err(|_| Error::MaxPendingTasksExceeded).await?
+            let HandlerOutput { response, state } =
+                rx.map_err(|_| Error::MaxPendingTasksExceeded).await??;
+            match state {
+                HandlerOutputState::Ready => Ok(response),
+            }
         })
     }
 
@@ -2829,7 +2836,13 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
     let deadline = Deadline::from_now(max_handle_duration);
-    let mut resp = check_deadline(handler.handle_request(), deadline).await??;
+    let HandlerOutput {
+        response: mut resp,
+        state,
+    } = check_deadline(handler.handle_request(), deadline).await??;
+    match state {
+        HandlerOutputState::Ready => {}
+    }
 
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
@@ -3671,7 +3684,10 @@ mod tests {
             keyspace_read_limiter,
             false,
             false,
-        ));
+        ))
+        .map(|HandlerOutput { response, state }| match state {
+            HandlerOutputState::Ready => response,
+        });
         unsafe { destroy_tls_engine::<BTreeEngine>() };
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
@@ -3777,7 +3793,7 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for UnaryFixture {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             if let Some(start_signal) = self.start_signal.take() {
                 let _ = start_signal.send(());
             }
@@ -3792,7 +3808,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(self.handle_duration_millis));
             }
 
-            self.result.take().unwrap().map(|x| x.into())
+            self.result.take().unwrap().map(HandlerOutput::ready)
         }
 
         fn set_copr_runtime_budget(
