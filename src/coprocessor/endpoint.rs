@@ -520,6 +520,41 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             }));
     }
 }
+
+/// Serial mode runs one task to completion before starting the next;
+/// concurrent mode polls all tasks at once and still yields results in task
+/// order.
+fn ordered_batch_task_stream<F, T>(tasks: Vec<F>, execute_serially: bool) -> impl Stream<Item = T>
+where
+    F: Future<Output = T>,
+{
+    if execute_serially {
+        future::Either::Left(stream::iter(tasks).then(|task| task))
+    } else {
+        future::Either::Right(stream::FuturesOrdered::from_iter(tasks))
+    }
+}
+
+/// Serial mode finishes the top request before the first child so at most one
+/// task is in flight; concurrent mode runs the top alongside the children.
+async fn collect_store_batch_task_responses<TopFuture, BatchStream>(
+    top: TopFuture,
+    batch: BatchStream,
+    execute_serially: bool,
+) -> (TopFuture::Output, Vec<coppb::StoreBatchTaskResponse>)
+where
+    TopFuture: Future,
+    BatchStream: Stream<Item = coppb::StoreBatchTaskResponse>,
+{
+    if execute_serially {
+        let top = top.await;
+        let batch = batch.collect().await;
+        (top, batch)
+    } else {
+        futures::join!(top, batch.collect())
+    }
+}
+
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -2022,7 +2057,10 @@ impl<E: Engine> Endpoint<E> {
         let tracker_guard = DeferContext::new(move || {
             GLOBAL_TRACKERS.remove(tracker);
         });
-        let result_of_batch = self.process_batch_tasks(&mut req, &peer);
+        let execute_batch_tasks_serially =
+            req.get_execute_batch_tasks_serially() && !req.get_tasks().is_empty();
+        let result_of_batch =
+            self.process_batch_tasks(&mut req, &peer, execute_batch_tasks_serially);
         set_tls_tracker_token(tracker);
         with_tls_tracker(|tracker| {
             tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2040,12 +2078,17 @@ impl<E: Engine> Endpoint<E> {
             let res = match result_of_future {
                 Err(e) => {
                     let mut res = make_error_response(e);
-                    let batch_res = result_of_batch.await;
+                    let batch_res = result_of_batch.collect::<Vec<_>>().await;
                     res.set_batch_responses(batch_res.into());
                     res.into()
                 }
                 Ok(handle_fut) => {
-                    let (handle_res, batch_res) = futures::join!(handle_fut, result_of_batch);
+                    let (handle_res, batch_res) = collect_store_batch_task_responses(
+                        handle_fut,
+                        result_of_batch,
+                        execute_batch_tasks_serially,
+                    )
+                    .await;
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
                     res.set_batch_responses(batch_res.into());
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
@@ -2066,15 +2109,16 @@ impl<E: Engine> Endpoint<E> {
         .boxed()
     }
 
-    // process_batch_tasks process the input batched coprocessor tasks if any,
-    // prepare all the requests and schedule them into the read pool, then
-    // collect all the responses and convert them into the `StoreBatchResponse`
-    // type.
+    /// Parses every store batch task up front and returns their responses as
+    /// a stream in task order. Read-pool submission stays lazy until each
+    /// task's future is polled, so serial mode submits one child at a time
+    /// while concurrent mode polls all children at once.
     fn process_batch_tasks(
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
-    ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
+        execute_serially: bool,
+    ) -> impl Stream<Item = coppb::StoreBatchTaskResponse> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = get_tls_tracker_token();
         let mut tasks = req.take_tasks();
@@ -2153,7 +2197,7 @@ impl<E: Engine> Endpoint<E> {
                 }
             }
         }
-        stream::FuturesOrdered::from_iter(batch_futs).collect()
+        ordered_batch_task_stream(batch_futs, execute_serially)
     }
 
     fn make_store_batch_request(
@@ -4044,6 +4088,69 @@ mod tests {
         assert_eq!(count(), 3);
         drop(future);
         assert_eq!(count(), 0);
+    }
+
+    struct ActiveBatchTask {
+        active: Arc<AtomicUsize>,
+    }
+
+    impl ActiveBatchTask {
+        fn new(active: Arc<AtomicUsize>, max_active: &AtomicUsize) -> Self {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(current, Ordering::SeqCst);
+            Self { active }
+        }
+    }
+
+    impl Drop for ActiveBatchTask {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn timed_batch_response(
+        task_id: u64,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    ) -> coppb::StoreBatchTaskResponse {
+        let _active = ActiveBatchTask::new(active, &max_active);
+        futures_timer::Delay::new(Duration::from_millis(20)).await;
+        let mut response = coppb::StoreBatchTaskResponse::default();
+        response.set_task_id(task_id);
+        response
+    }
+
+    fn max_active_store_batch_tasks(execute_serially: bool) -> usize {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let top = timed_batch_response(0, Arc::clone(&active), Arc::clone(&max_active));
+        let tasks = (1..=2)
+            .map(|task_id| {
+                timed_batch_response(task_id, Arc::clone(&active), Arc::clone(&max_active))
+            })
+            .collect();
+        let batch = ordered_batch_task_stream(tasks, execute_serially);
+        let (top, children) = block_on(collect_store_batch_task_responses(
+            top,
+            batch,
+            execute_serially,
+        ));
+        assert_eq!(top.get_task_id(), 0);
+        assert_eq!(
+            children
+                .iter()
+                .map(coppb::StoreBatchTaskResponse::get_task_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        max_active.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn test_store_batch_tasks_obey_serial_policy() {
+        assert_eq!(max_active_store_batch_tasks(true), 1);
+        assert!(max_active_store_batch_tasks(false) > 1);
     }
 
     /// A streaming `RequestHandler` that always produces a fixture.
