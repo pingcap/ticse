@@ -69,6 +69,7 @@ use tidb_query_common::{
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
+    DeferContext,
     codec::bytes::encode_bytes,
     config::VersionTrack,
     cpu_observe::CpuObserveFuture,
@@ -2018,6 +2019,9 @@ impl<E: Engine> Endpoint<E> {
             RequestType::Unknown,
             req.start_ts,
         )));
+        let tracker_guard = DeferContext::new(move || {
+            GLOBAL_TRACKERS.remove(tracker);
+        });
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         with_tls_tracker(|tracker| {
@@ -2032,6 +2036,7 @@ impl<E: Engine> Endpoint<E> {
             )
             .map(|r| self.handle_unary_request(r));
         async move {
+            let _tracker_guard = tracker_guard;
             let res = match result_of_future {
                 Err(e) => {
                     let mut res = make_error_response(e);
@@ -2056,7 +2061,6 @@ impl<E: Engine> Endpoint<E> {
                     res
                 }
             };
-            GLOBAL_TRACKERS.remove(tracker);
             res
         }
         .boxed()
@@ -2086,6 +2090,9 @@ impl<E: Engine> Endpoint<E> {
                 cur_req.start_ts,
             );
             let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+            let tracker_guard = DeferContext::new(move || {
+                GLOBAL_TRACKERS.remove(cur_tracker);
+            });
             set_tls_tracker_token(cur_tracker);
             let parse_result = self.parse_request_and_check_memory_locks(
                 cur_req,
@@ -2100,6 +2107,7 @@ impl<E: Engine> Endpoint<E> {
                     let fut = self.handle_unary_request(r);
                     set_tls_tracker_token(previous_tracker);
                     let fut = async move {
+                        let _tracker_guard = tracker_guard;
                         let res = fut.await;
                         match res {
                             Ok(mut resp) => {
@@ -2130,7 +2138,6 @@ impl<E: Engine> Endpoint<E> {
                                     .set_read_pool_task_details(details);
                             }
                         });
-                        GLOBAL_TRACKERS.remove(cur_tracker);
                         response
                     };
 
@@ -2138,7 +2145,7 @@ impl<E: Engine> Endpoint<E> {
                 }
                 Err(e) => {
                     set_tls_tracker_token(previous_tracker);
-                    GLOBAL_TRACKERS.remove(cur_tracker);
+                    drop(tracker_guard);
                     batch_futs.push(future::Either::Right(async move {
                         make_error_batch_response(&mut response, e);
                         response
@@ -3983,6 +3990,60 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
+    /// One BTree-engine endpoint whose read pool must outlive the test.
+    fn remote_analyze_test_btree_endpoint() -> (Endpoint<BTreeEngine>, ReadPool) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let copr = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+        (copr, read_pool)
+    }
+
+    #[test]
+    fn test_dropping_unpolled_batch_request_removes_trackers() {
+        let (copr, _read_pool) = remote_analyze_test_btree_endpoint();
+        // An arbitrary start_ts that no other test uses: `GLOBAL_TRACKERS` is
+        // process-wide, so the count below must ignore trackers of tests
+        // running concurrently.
+        const START_TS: u64 = u64::MAX - 20260823;
+        let mut analyze = AnalyzeReq::default();
+        analyze.set_tp(AnalyzeType::TypeColumn);
+        let mut request = coppb::Request::default();
+        request.set_tp(REQ_TYPE_ANALYZE);
+        request.set_data(analyze.write_to_bytes().unwrap());
+        request.set_start_ts(START_TS);
+        for task_id in 1..=2 {
+            let mut task = coppb::StoreBatchTask::default();
+            task.set_task_id(task_id);
+            request.mut_tasks().push(task);
+        }
+
+        let previous_tracker = get_tls_tracker_token();
+        let future = copr.parse_and_handle_unary_request(request, None);
+        set_tls_tracker_token(previous_tracker);
+        let count = || {
+            let mut count = 0;
+            GLOBAL_TRACKERS.for_each(|tracker| {
+                if tracker.req_info.start_ts == START_TS {
+                    count += 1;
+                }
+            });
+            count
+        };
+        assert_eq!(count(), 3);
+        drop(future);
+        assert_eq!(count(), 0);
     }
 
     /// A streaming `RequestHandler` that always produces a fixture.
