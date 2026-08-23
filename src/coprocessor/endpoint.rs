@@ -1933,18 +1933,19 @@ impl<E: Engine> Endpoint<E> {
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
             _ => ReadPoolTaskOptions::default(),
         };
-        let res = self.read_pool_spawn_with_memory_quota_check(
-            allocated_bytes,
-            remote_dispatch_precharge_bytes,
-            future,
-            request_memory_quota_guard,
-            priority,
-            keyspace_id,
-            task_id,
-            task_options,
-        );
+        let read_pool = self.read_pool.clone();
         TrackedFuture::new(async move {
-            res?;
+            Self::read_pool_spawn_with_memory_quota_check(
+                &read_pool,
+                allocated_bytes,
+                remote_dispatch_precharge_bytes,
+                future,
+                request_memory_quota_guard,
+                priority,
+                keyspace_id,
+                task_id,
+                task_options,
+            )?;
             let HandlerOutput { response, state } =
                 rx.map_err(|_| Error::MaxPendingTasksExceeded).await??;
             match state {
@@ -2310,7 +2311,8 @@ impl<E: Engine> Endpoint<E> {
             warn!("coprocessor stream send error"; "error" => %e);
         });
 
-        self.read_pool_spawn_with_memory_quota_check(
+        Self::read_pool_spawn_with_memory_quota_check(
+            &self.read_pool,
             allocated_bytes,
             remote_dispatch_precharge_bytes,
             future,
@@ -2437,7 +2439,7 @@ impl<E: Engine> Endpoint<E> {
     }
 
     fn read_pool_spawn_with_memory_quota_check<F>(
-        &self,
+        read_pool: &ReadPoolHandle,
         allocated_bytes: usize,
         remote_dispatch_precharge_bytes: usize,
         future: F,
@@ -2461,7 +2463,7 @@ impl<E: Engine> Endpoint<E> {
             // may already have refunded the remote-dispatch extra portion.
             drop(request_memory_quota_guard);
         });
-        self.read_pool
+        read_pool
             .spawn_with_options(fut, priority, keyspace_id, task_id, task_options)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
@@ -3411,11 +3413,13 @@ impl ThreadLocalKeyspaceCpuStats {
 #[cfg(test)]
 mod tests {
     use std::{
+        pin::Pin,
         sync::{
             Mutex,
-            atomic::{self, AtomicBool},
+            atomic::{self, AtomicBool, AtomicUsize},
             mpsc,
         },
+        task::{Context, Poll},
         thread, vec,
     };
 
@@ -3518,6 +3522,39 @@ mod tests {
     fn test_endpoint_bypasses_concurrency_limit_with_fairness() {
         let endpoint = build_endpoint_with_unified_yatp(true, 37);
         assert!(endpoint.semaphore.is_none());
+    }
+
+    struct TestTrackerScope {
+        previous: TrackerToken,
+        tokens: Vec<TrackerToken>,
+    }
+
+    impl TestTrackerScope {
+        fn new() -> Self {
+            Self {
+                previous: get_tls_tracker_token(),
+                tokens: Vec::new(),
+            }
+        }
+
+        fn insert(&mut self, request_info: RequestInfo) -> TrackerToken {
+            let token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+            self.tokens.push(token);
+            token
+        }
+
+        fn set(&self, token: TrackerToken) {
+            set_tls_tracker_token(token);
+        }
+    }
+
+    impl Drop for TestTrackerScope {
+        fn drop(&mut self) {
+            set_tls_tracker_token(self.previous);
+            for token in self.tokens.drain(..).rev() {
+                GLOBAL_TRACKERS.remove(token);
+            }
+        }
     }
 
     fn build_endpoint_with_cpu_throttle(
@@ -3847,6 +3884,105 @@ mod tests {
             runtime_budget_installed.store(budget.is_some(), Ordering::SeqCst);
             true
         }
+    }
+
+    struct BlockingUnaryFixture {
+        started: Option<mpsc::Sender<TrackerToken>>,
+        release: Option<oneshot::Receiver<()>>,
+        poll_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for BlockingUnaryFixture {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
+            self.poll_count.fetch_add(1, Ordering::SeqCst);
+            self.started
+                .take()
+                .unwrap()
+                .send(get_tls_tracker_token())
+                .unwrap();
+            let _ = self.release.take().unwrap().await;
+            Ok(HandlerOutput::ready(coppb::Response::default()))
+        }
+    }
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let waker = futures::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        future.poll(&mut context)
+    }
+
+    #[test]
+    fn test_unary_submission_waits_for_first_poll_and_keeps_tracker() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let copr = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut tracker_scope = TestTrackerScope::new();
+        let construction_tracker = tracker_scope.insert(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::Unknown,
+            1,
+        ));
+        let poll_tracker = tracker_scope.insert(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::Unknown,
+            2,
+        ));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_count_for_handler = Arc::clone(&poll_count);
+        let handler_builder = Box::new(move |_, _: &_| {
+            Ok(BlockingUnaryFixture {
+                started: Some(started_tx),
+                release: Some(release_rx),
+                poll_count: poll_count_for_handler,
+            }
+            .into_boxed())
+        });
+
+        tracker_scope.set(construction_tracker);
+        let future =
+            copr.handle_unary_request(ParseCopRequestResult::default_for_test(handler_builder));
+        tracker_scope.set(poll_tracker);
+
+        // The pool's running-task gauge is shared by name prefix across test
+        // pools, so the handler's own start signal, poll count, and this
+        // endpoint's quota are the observables.
+        assert_eq!(copr.memory_quota.in_use(), 0);
+
+        let mut future = Box::pin(future);
+        assert!(matches!(poll_once(future.as_mut()), Poll::Pending));
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            construction_tracker
+        );
+        assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        let charged_bytes = copr.memory_quota.in_use();
+        assert!(charged_bytes > 0);
+
+        assert!(matches!(poll_once(future.as_mut()), Poll::Pending));
+        assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        assert_eq!(copr.memory_quota.in_use(), charged_bytes);
+
+        release_tx.send(()).unwrap();
+        block_on(future).unwrap();
+        let release_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while copr.memory_quota.in_use() != 0 && std::time::Instant::now() < release_deadline {
+            thread::yield_now();
+        }
+        assert_eq!(copr.memory_quota.in_use(), 0);
     }
 
     /// A streaming `RequestHandler` that always produces a fixture.
