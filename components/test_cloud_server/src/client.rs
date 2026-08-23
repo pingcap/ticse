@@ -3109,8 +3109,7 @@ impl ClusterTxnClient {
         let limit = ref_cnt + 1; // +1 to check if there are more keys
         let kv_pairs = self
             .kv_scan(range, limit, Duration::from_secs(60))
-            .await
-            .unwrap()
+            .await?
             .collect::<Vec<_>>();
 
         let mut db_cnt = 0;

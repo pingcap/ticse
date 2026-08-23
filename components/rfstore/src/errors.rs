@@ -146,6 +146,9 @@ pub enum Error {
     #[error("SstImporter {0}")]
     SstImporter(#[from] sst_importer::Error),
 
+    #[error("Legacy SST {0}")]
+    LegacySst(#[from] legacy_sst::Error),
+
     #[error("txn types {0}")]
     TxnTypes(#[from] txn_types::Error),
 
@@ -359,6 +362,7 @@ impl ErrorCodeExt for Error {
             Error::Other(_) => error_code::raftstore::UNKNOWN,
             Error::SendPeerMsgError(_) => error_code::raftstore::UNKNOWN,
             Error::SstImporter(e) => e.error_code(),
+            Error::LegacySst(_) => error_code::raftstore::UNKNOWN,
             Error::TxnTypes(e) => e.error_code(),
             Error::IngestOverlap { .. } => error_code::raftstore::UNKNOWN,
             Error::CompactionOverlap { .. } => error_code::raftstore::UNKNOWN,

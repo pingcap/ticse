@@ -532,6 +532,51 @@ Truncation is applied to shards where `max_ts >= truncate_ts`:
 Truncation happens after lock resolution to avoid dropping locks
 that are needed to resolve committed transactions.
 
+### Online snapshot source
+
+`online_snapshot.rs` supplies a live-source adapter for near-current branches.
+It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
+the selected `branch_ts`, prepares only current leader Stores with the existing
+backup-ts barrier, and captures every source Region from its leader. A leader
+transfer lazily prepares another initially fenced Store before retrying capture.
+Fence acquisition records all TiKV Store IDs known to PD, including tombstones.
+If a new Store ID appears before capture completes or before final retention
+completes, the attempt fails and retries from scratch. The fenced Store set is
+immutable for the attempt; a leader outside it has no local fence, so the
+Store-side capture or file-reference endpoint rejects it.
+Prepare and fence success is determined only by the HTTP status. Capture
+validation uses the Region/version/range, paired data sequence, and V3
+memtable format carried by the payload rather than echoed response headers.
+`online-snapshot-capture-concurrency` limits only concurrent Region payload
+capture; completed payloads are still retained until the temporary engine is
+materialized, so worker memory sizing remains an independent concern.
+
+Captured full-CF memtables and immutable-file metadata are loaded into one
+temporary KVEngine. Online restore constructs that engine directly rather than
+through the packed-backup constructor: packed inputs have already resolved
+locks, while online restore must load every L0/lock-CF file before running
+`LockResolver`. The captured snapshot's `TXN_FILE_REF` property reloads
+unresolved txn-file locks, while committed txn files attached to WRITE_CF
+memtables remain in the V3 memtable payload. Captured memtables are installed
+directly in KVEngine shards; their shard metadata remains owned by
+`MetaApplier` until the shared flush completes. From `LockResolver` onward, the
+normal flush, truncation, target alignment, `RestoreShard`, and retain pipeline
+is reused. One in-memory hard deadline covers capture through final retention;
+it is never persisted.
+The online adapter does not clear or rebuild schema, vector, or FTS metadata;
+timestamp correctness for those structures remains in the restore path shared
+with PITR.
+Every cross-keyspace restore synchronizes the target PD encryption config to
+the complete restored source mode, including legacy and plaintext, so future
+target files remain readable with the restored shard properties. In-place
+Normal/PITR restore keeps its established behavior of patching the target only
+for exported metadata encryption.
+
+After target restore, a second metadata-only source dump enumerates current
+typed file references, including txn chunks from `TXN_FILE_REF`. The retain
+filter processes only `R_target - S_source`; any dump or coverage validation
+error safely falls back to all of `R_target`.
+
 ### Region pre-splitting and scatter
 
 Before snapshot restore, target regions are split to match backup shards.
@@ -619,8 +664,9 @@ Calibration is designed to be conservative:
 
 ### Retaining restored files in object storage
 
-After a successful restore, all referenced SST/metadata files are
-explicitly "retained" in object storage.
+After a successful ordinary restore, all referenced SST/metadata files are
+explicitly "retained" in object storage. Online snapshot restore may first
+subtract files still referenced by the fenced source keyspace.
 This is a guard against external cleanup policies that might
 otherwise delete files still needed by CSE nodes.
 The newly written schema-at-T file is retained explicitly because it is not

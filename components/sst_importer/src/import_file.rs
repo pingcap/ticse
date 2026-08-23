@@ -2,7 +2,6 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    collections::HashMap,
     fmt,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -11,16 +10,14 @@ use std::{
 
 use api_version::api_v2::TIDB_RANGES_COMPLEMENT;
 use encryption::{DataKeyManager, EncrypterWriter};
-use engine_rocks::{RocksEngine, RocksSstReader, get_env};
-use engine_traits::{EncryptionKeyManager, SstMetaInfo, iter_option};
+use engine_traits::{EncryptionKeyManager, SstMetaInfo};
 use fail::fail_point;
-use file_system::{File, OpenOptions, get_io_rate_limiter, sync_dir};
+use file_system::{File, OpenOptions, sync_dir};
 use keys::{data_end_key, data_key};
 use kvproto::{import_sstpb::*, kvrpcpb::ApiVersion};
-use tikv_util::time::Instant;
 use uuid::{Builder as UuidBuilder, Uuid};
 
-use crate::{Error, Result, metrics::*};
+use crate::{Error, Result, legacy_sst_reader};
 
 // `SyncableWrite` extends io::Write with sync
 trait SyncableWrite: io::Write + Send {
@@ -308,20 +305,21 @@ impl ImportDir {
     ) -> Result<SstMetaInfo> {
         let sst_reader = self.get_reader(meta, key_manager)?;
         // TODO: check the length and crc32 of ingested file.
-        let meta_info = sst_reader.sst_meta_info(meta.to_owned());
-        Ok(meta_info)
+        let stats = sst_reader.table_stats()?;
+        Ok(SstMetaInfo {
+            total_kvs: stats.entry_count,
+            total_bytes: stats.raw_key_size + stats.raw_value_size,
+            meta: meta.to_owned(),
+        })
     }
 
     pub fn get_reader(
         &self,
         meta: &SstMeta,
         key_manager: Option<Arc<DataKeyManager>>,
-    ) -> Result<RocksSstReader> {
+    ) -> Result<legacy_sst::Reader> {
         let path = self.join(meta)?;
-        let path_str = path.save.to_str().unwrap();
-        let env = get_env(key_manager, get_io_rate_limiter())?;
-        let sst_reader = RocksSstReader::open_with_env(path_str, Some(env))?;
-        Ok(sst_reader)
+        legacy_sst_reader::open(&path.save, key_manager.as_deref())
     }
 
     /// check if api version of sst files are compatible
@@ -343,14 +341,13 @@ impl ImportDir {
                 // this can be done if all keys are written by TiDB
                 _ => {
                     let path = self.join(meta)?;
-                    let path_str = path.save.to_str().unwrap();
-                    let env = get_env(key_manager.clone(), get_io_rate_limiter())?;
-                    let sst_reader = RocksSstReader::open_with_env(path_str, Some(env))?;
+                    let sst_reader = legacy_sst_reader::open(&path.save, key_manager.as_deref())?;
 
                     for &(start, end) in TIDB_RANGES_COMPLEMENT {
-                        let opt = iter_option(&data_key(start), &data_end_key(end), false);
-                        let mut iter = sst_reader.iter(opt)?;
-                        if iter.seek(start)? {
+                        let range_start = data_key(start);
+                        let range_end = data_end_key(end);
+                        let mut iter = sst_reader.iter();
+                        if iter.seek(&range_start)? && iter.key() < range_end.as_slice() {
                             error!(
                                 "unable to import: switch api version with non-tidb key";
                                 "sst" => ?meta.api_version,
@@ -367,48 +364,6 @@ impl ImportDir {
         Ok(true)
     }
 
-    pub fn ingest(
-        &self,
-        metas: &[SstMetaInfo],
-        engine: &RocksEngine,
-        key_manager: Option<Arc<DataKeyManager>>,
-        api_version: ApiVersion,
-    ) -> Result<()> {
-        let start = Instant::now();
-
-        let meta_vec = metas
-            .iter()
-            .map(|info| info.meta.clone())
-            .collect::<Vec<_>>();
-        if !self
-            .check_api_version(&meta_vec, key_manager.clone(), api_version)
-            .unwrap()
-        {
-            panic!("cannot ingest because of incompatible api version");
-        }
-
-        let mut paths = HashMap::new();
-        let mut ingest_bytes = 0;
-        for info in metas {
-            let path = self.join(&info.meta)?;
-            let cf = info.meta.get_cf_name();
-            super::prepare_sst_for_ingestion(&path.save, &path.clone, key_manager.as_deref())?;
-            ingest_bytes += info.total_bytes;
-            paths.entry(cf).or_insert_with(Vec::new).push(path);
-        }
-
-        for (cf, cf_paths) in paths {
-            let files: Vec<&str> = cf_paths.iter().map(|p| p.clone.to_str().unwrap()).collect();
-            engine.ingest_external_file_cf(cf, &files)?;
-        }
-        INPORTER_INGEST_COUNT.observe(metas.len() as _);
-        IMPORTER_INGEST_BYTES.observe(ingest_bytes as _);
-        IMPORTER_INGEST_DURATION
-            .with_label_values(&["ingest"])
-            .observe(start.saturating_elapsed().as_secs_f64());
-        Ok(())
-    }
-
     pub fn verify_checksum(
         &self,
         metas: &[SstMeta],
@@ -416,9 +371,7 @@ impl ImportDir {
     ) -> Result<()> {
         for meta in metas {
             let path = self.join(meta)?;
-            let path_str = path.save.to_str().unwrap();
-            let env = get_env(key_manager.clone(), get_io_rate_limiter())?;
-            let sst_reader = RocksSstReader::open_with_env(path_str, Some(env))?;
+            let sst_reader = legacy_sst_reader::open(&path.save, key_manager.as_deref())?;
             sst_reader.verify_checksum()?;
         }
         Ok(())

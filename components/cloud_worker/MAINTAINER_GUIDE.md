@@ -377,6 +377,7 @@ Key metrics:
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)
+- query digest on successful remote-coprocessor send/finish logs
 - snapshot duration
 - prefetch duration
 - processing duration
@@ -757,6 +758,10 @@ The key correctness points are in the restore state machine.
 
 - **Normal**: restore from a specific backup file.
 - **PiTR**: restore to a point-in-time.
+- **OnlineSnapshot**: create a near-current branch from a live source
+  keyspace. It is selected only by the explicit
+  `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
+  parameters.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.
@@ -772,6 +777,10 @@ When instant backup is taken:
   keeps the conservative instant-backup behavior.
 - A PiTR request with no later incremental backup still needs an instant backup
   as its restore source and fails if all DFS workers are disabled.
+
+OnlineSnapshot is the exception: it skips instant backup and rfengine/WAL
+reconstruction, then enters the shared native BR pipeline with captured leader
+snapshots.
 
 ### Restore task state machine
 
@@ -792,6 +801,12 @@ Transitions (simplified):
 State is stored in memory and persisted on disk.
 On restart, tasks are reloaded and marked `Error` with `interrupted`.
 This prevents silent partial restores.
+
+OnlineSnapshot deliberately has the same non-resumable semantics. Only task
+inputs and start metadata are persisted. A retry removes its attempt
+subdirectory, chooses a new `branch_ts`, and reruns every source and target
+range from the beginning; runtime phase state and `restore_ts` are not
+persisted.
 
 ### Task conflict and keyspace locking
 
@@ -990,6 +1005,9 @@ Steps:
 Key rationale:
 - Schema files are incremental but must remain self-contained.
 - Removing obsolete tables prevents stale metadata use.
+- CSE preserves TiDB's full-text `index_fields` order because each array
+  position is the Tantivy field ID. The `column_id` values do not need to be
+  sorted, and multiple fields may reference the same column.
 
 ### Upload and broadcast
 

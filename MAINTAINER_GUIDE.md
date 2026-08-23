@@ -452,13 +452,16 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
-Transactional point gets normally execute synchronous value reads on the
-request executor after snapshot acquisition. Operators whose point gets can
-block on disk or object-store IO can set `storage.enable-get-in-read-pool` to
-route that value-read stage through the storage read pool, matching the
-isolation used by batched gets. Snapshot acquisition remains on the request
-executor, and asynchronous snapshots continue to use the read pool regardless
-of this option.
+Transactional point gets normally execute API checks, snapshot acquisition, and
+synchronous value reads in the gRPC request future. Setting
+`storage.enable-get-in-read-pool` to true online moves the entire storage-side
+task to the unified read pool. Each request loads the setting once before
+choosing its executor. Keyspace fairness takes precedence: when the keyspace
+fair queue is enabled, point gets always use that queue regardless of this
+setting. Once submitted, one read-pool task and its admission state span
+snapshot acquisition and value reading until the future completes, including
+asynchronous waits. The gRPC service still decodes requests and encodes
+responses.
 
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
@@ -485,8 +488,10 @@ Keyspace fairness and admission:
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace
-  queue length observed when tasks enter the queue, plus a periodically
-  refreshed gauge for the current number of keyspace groups.
+  queue length observed when tasks enter the queue, the task-slice scheduling
+  interval since the later of the previous pop and current enqueue, task-slice
+  CPU duration after every poll, plus a periodically refreshed gauge for the
+  current number of keyspace groups.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
@@ -566,6 +571,14 @@ Keyspace fairness and admission:
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
+
+For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
+while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
+serialization observed data absent from that snapshot. The origin
+`RemoteDagDispatcher` also sets `cache_last_version` from the captured
+`SnapAccess.write_sequence`. Remote-read ChangeSets intentionally omit both
+`Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
+sequence by overloading either persisted snapshot metadata field.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.

@@ -856,6 +856,10 @@ impl RaftWorker {
                 LOAD_BASE_SPLIT_EVENT.split_failed.inc();
                 warn!("load split target peer is missing"; "region_id" => region_id);
             }
+            PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange { .. }) => {
+                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                warn!("CPU range split target peer is missing"; "region_id" => region_id);
+            }
             PeerMsg::CasualMessage(_) => {}
             PeerMsg::SignificantMsg(_) => {}
             PeerMsg::GenerateEngineChangeSet(_, cb) => {
