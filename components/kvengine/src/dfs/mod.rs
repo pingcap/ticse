@@ -323,8 +323,28 @@ pub trait Dfs: Any + Sync + Send {
             FileType::EncryptionDict => {
                 format!("{}/encdict/{:02x}/{:016x}.encdict", prefix, idx, file_id)
             }
+            FileType::RaftLogSegment => {
+                format!("{}/raft_log/segments/{:016x}.segment", prefix, file_id)
+            }
         }
     }
+}
+
+/// Copies an object within the storage account without routing its contents
+/// through this process. The destination is published without deletion tags.
+pub async fn copy_object_within_storage(
+    dfs: &dyn Dfs,
+    source_key: &str,
+    target_key: &str,
+) -> Result<()> {
+    let storage_name = dfs.get_storage_name();
+    let source = if storage_name.is_empty() {
+        source_key.to_owned()
+    } else {
+        format!("{}/{}", storage_name, source_key.trim_start_matches('/'))
+    };
+    dfs.raw_copy_object(&source, target_key, Some(&Tagging::default()), None)
+        .await
 }
 
 /// `Bytes` paired with the strict-file-memory-quota guard that reserved them.
@@ -514,6 +534,7 @@ pub enum FileType {
     FtsPackedFile = 6,
     FtsDedicatedFile = 7,
     EncryptionDict = 8,
+    RaftLogSegment = 9,
 }
 
 impl FileType {
@@ -528,6 +549,7 @@ impl FileType {
             6 => Some(FileType::FtsPackedFile),
             7 => Some(FileType::FtsDedicatedFile),
             8 => Some(FileType::EncryptionDict),
+            9 => Some(FileType::RaftLogSegment),
             _ => None,
         }
     }
@@ -543,6 +565,7 @@ impl FileType {
             FileType::FtsPackedFile => "ftspack",
             FileType::FtsDedicatedFile => "ftsded",
             FileType::EncryptionDict => "encdict",
+            FileType::RaftLogSegment => "segment",
         }
     }
 
@@ -557,6 +580,7 @@ impl FileType {
             FileType::FtsPackedFile => PackedFileFooter::footer_size(),
             FileType::FtsDedicatedFile => DedicatedFileFooter::footer_size(),
             FileType::EncryptionDict => unimplemented!(), // TODO
+            FileType::RaftLogSegment => unimplemented!(),
         }
     }
 }
@@ -578,6 +602,7 @@ pub fn get_file_type_from_key(key: &str) -> &'static str {
         FileType::Columnar,
         FileType::VectorIndex,
         FileType::EncryptionDict,
+        FileType::RaftLogSegment,
     ] {
         let suffix = file_type.suffix();
         if key.ends_with(&format!(".{}", suffix)) {
@@ -686,6 +711,7 @@ impl LocalFs {
             FileType::FtsPackedFile => self.local_ftspack_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_ftsdedicated_file_path(file_id),
             FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
+            FileType::RaftLogSegment => self.dir.join(format!("{:016x}.segment", file_id)),
         }
     }
 }

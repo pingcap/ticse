@@ -54,6 +54,7 @@ message StoreBackupMeta {
     // The estimated size each keyspace used.
     map<uint32, BackupSize> keyspace_size = 7;
     bool has_missing_commit_record = 8;
+    repeated RegionExportState region_exports = 9;
 }
 
 message BackupSize {
@@ -104,4 +105,67 @@ message StoreRaftLogBackupMeta {
     RaftLogMetaHeader header = 1;
     // keyspace_id -> KeySpaceBackupMeta
     map<uint32, KeySpaceBackupMeta> raft_logs = 2;
+}
+
+message FileDependency {
+    uint32 file_type = 1;
+    uint64 file_id = 2;
+}
+
+message RegionExportState {
+    uint64 region_id = 1;
+    uint64 peer_id = 2;
+    uint64 base_segment_id = 3;
+    uint64 exported_index = 4;
+    repeated FileDependency dependency_objects = 5;
+    uint64 epoch_version = 6;
+    bytes start_key = 7;
+    bytes end_key = 8;
+    uint64 end_segment_id = 9;
+}
+
+message RaftLogBaseline {
+    uint64 region_id = 1;
+    uint64 epoch_version = 2;
+    bytes start_key = 3;
+    bytes end_key = 4;
+    uint64 index = 5;
+    uint64 term = 6;
+    bytes snapshot_data = 7;
+}
+
+message RaftEntryRecord {
+    uint64 region_id = 1;
+    uint64 index = 2;
+    uint64 term = 3;
+    uint32 entry_type = 4;
+    uint32 proposal_context = 5;
+    bytes data = 6;
+}
+
+message RaftEntrySegment {
+    uint32 version = 1;
+    uint64 segment_id = 2;
+    repeated RaftLogBaseline baselines = 3;
+    repeated RaftEntryRecord entries = 4;
+    uint32 checksum = 5;
+    uint64 cluster_id = 6;
+}
+
+message RegionBackupMeta {
+    uint64 region_id = 1;
+    uint64 epoch_version = 2;
+    bytes start_key = 3;
+    bytes end_key = 4;
+    uint64 base_segment_id = 5;
+    uint64 exported_index = 6;
+    uint64 end_segment_id = 7;
+}
+
+message RaftLogBackupMeta {
+    uint64 cluster_id = 1;
+    uint32 keyspace_id = 2;
+    uint64 backup_ts = 3;
+    repeated RegionBackupMeta regions = 4;
+    repeated FileDependency dependency_objects = 5;
 }

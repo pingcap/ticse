@@ -6,6 +6,7 @@ extern crate serde_derive;
 pub mod archive;
 pub mod backup;
 pub mod backup_worker;
+pub mod committed_log;
 pub mod common;
 pub mod error;
 pub mod limiter;

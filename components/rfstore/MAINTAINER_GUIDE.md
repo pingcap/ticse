@@ -488,6 +488,17 @@ Why persistence is split.
 - IO batching improves throughput and reduces sync overhead.
 - The `Persisted` callback synchronizes raft state transitions.
 
+Optional committed-log export.
+- `enable_raft_log_export` starts one store-level worker for single-replica PITR.
+- Only commit indexes confirmed by `Persisted` are exported; leader activation
+  resends the last durable boundary so restart and leadership changes resume.
+- A baseline is eligible only after initial flush produced a self-contained
+  `ShardMeta`. Export state is bound to peer, epoch, and range and is durably
+  invalidated while a replacement baseline is pending.
+- Dependencies and the immutable segment are published before export state
+  advances. Raft-log GC is fenced at the exported index, and archived
+  dependency keys make crash retries idempotent.
+
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
 It runs on an async apply pool to avoid blocking the raft loop.

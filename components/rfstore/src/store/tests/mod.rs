@@ -222,6 +222,7 @@ fn new_test_raft_ctx(
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
         read_scheduler,
+        raft_log_export_scheduler: None,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
         importer,

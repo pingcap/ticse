@@ -31,7 +31,9 @@ use kvengine::dfs::Dfs;
 use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
 use protobuf::Message;
 use raft_proto::eraftpb;
-use rfenginepb::{ChangeSet, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
+use rfenginepb::{
+    ChangeSet, KeySpaceBackupMeta, RegionExportState, StoreBackupMeta, StoreRaftLogBackupMeta,
+};
 use tikv_util::{
     error,
     errors::Context as _,
@@ -631,6 +633,35 @@ impl RfEngineCore {
             task.file_off = writer.get_file_off();
         }
         self.try_send_task(ServiceTask::Backup(task));
+    }
+
+    /// Returns valid committed-log export positions for active peers.
+    ///
+    /// A zero `base_segment_id` is a durable invalidation marker written while
+    /// a region waits for the first self-contained baseline of its current
+    /// epoch.
+    pub fn get_region_export_states(&self) -> Result<Vec<RegionExportState>> {
+        let mut states = Vec::new();
+        for (region_id, peer_id) in self.get_region_peer_map() {
+            let Some(data) = self.get_state(peer_id, RAFT_LOG_EXPORT_STATE_KEY) else {
+                continue;
+            };
+            let mut state = RegionExportState::new();
+            state.merge_from_bytes(&data).map_err(|err| {
+                Error::Other(format!(
+                    "decode raft log export state for region {region_id} peer {peer_id}: {err}"
+                ))
+            })?;
+            if state.region_id == region_id
+                && state.peer_id == peer_id
+                && state.base_segment_id != 0
+                && state.end_segment_id >= state.base_segment_id
+            {
+                states.push(state);
+            }
+        }
+        states.sort_unstable_by_key(|state| (state.region_id, state.peer_id));
+        Ok(states)
     }
 
     pub fn get_epoch_offset(&self) -> (u32, u64) {

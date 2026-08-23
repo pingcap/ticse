@@ -76,6 +76,7 @@ use crate::{
         SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
         TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
+        exported_index,
         ingest::convert_sst,
         load_last_peer_state,
         metrics::{
@@ -689,6 +690,24 @@ enum FileGcCandidate {
     L1Plus(usize),
     /// L0 candidate with this file id.
     L0(u64),
+}
+
+fn apply_export_fence_to_pending_truncate(
+    pending_truncate: &mut Option<(u64, u64)>,
+    applied_index: u64,
+    export_fence: u64,
+    current_truncate_index: u64,
+) -> u64 {
+    let Some((_, pending_index)) = *pending_truncate else {
+        return current_truncate_index;
+    };
+    if pending_index > applied_index {
+        return current_truncate_index;
+    }
+    if pending_index <= export_fence {
+        *pending_truncate = None;
+    }
+    cmp::min(pending_index, export_fence)
 }
 
 impl<'a> PeerMsgHandler<'a> {
@@ -3374,7 +3393,12 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        self.fsm.peer.durable_commit_index =
+            self.fsm.peer.durable_commit_index.max(ready.commit_index);
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
+        if self.fsm.peer.is_leader() {
+            self.fsm.peer.schedule_export_advance(self.ctx);
+        }
     }
 
     pub(crate) fn on_prepared_change_set(
@@ -3560,6 +3584,17 @@ impl<'a> PeerMsgHandler<'a> {
         let applied_idx = self.peer.get_store().applied_index();
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
+        // Export must reach an index before normal GC is allowed to remove it. With
+        // export enabled, an absent or invalid state fences GC at the current
+        // truncated index until a self-contained baseline has been published.
+        let truncated_idx = self.peer.get_store().truncated_index();
+        let export_fence = if self.ctx.cfg.enable_raft_log_export {
+            exported_index(&engines.raft, region_id, peer_id).unwrap_or(truncated_idx)
+        } else {
+            u64::MAX
+        };
+        to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
+
         // Shouldn't truncate unpersisted logs.
         let mut persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
         if persisted_log_idx < to_truncate_idx && applied_idx == last_idx {
@@ -3612,14 +3647,13 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
 
         // Check if we need to handle pending_truncate.
-        if let Some((_, idx)) = self.peer.pending_truncate {
-            if idx <= applied_idx {
-                to_truncate_idx = idx;
-                self.peer.pending_truncate = None;
-            }
-        }
+        to_truncate_idx = apply_export_fence_to_pending_truncate(
+            &mut self.peer.pending_truncate,
+            applied_idx,
+            export_fence,
+            to_truncate_idx,
+        );
 
-        let truncated_idx = self.peer.get_store().truncated_index();
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
@@ -4778,6 +4812,32 @@ mod tests {
     use kvenginepb::fts::{FtsFieldLayout, FullTextIndexFieldDef};
 
     use super::*;
+
+    #[test]
+    fn test_pending_truncate_waits_for_export_fence() {
+        let mut pending = Some((7, 20));
+        assert_eq!(
+            apply_export_fence_to_pending_truncate(&mut pending, 25, 15, 25),
+            15
+        );
+        assert_eq!(pending, Some((7, 20)));
+
+        assert_eq!(
+            apply_export_fence_to_pending_truncate(&mut pending, 25, 20, 25),
+            20
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn test_pending_truncate_waits_for_apply() {
+        let mut pending = Some((7, 20));
+        assert_eq!(
+            apply_export_fence_to_pending_truncate(&mut pending, 19, 25, 12),
+            12
+        );
+        assert_eq!(pending, Some((7, 20)));
+    }
 
     fn region_with_buckets(raw_keys: &[Vec<u8>]) -> (Region, BucketMeta) {
         let mut region = Region::default();

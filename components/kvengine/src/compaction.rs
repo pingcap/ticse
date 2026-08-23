@@ -4485,6 +4485,7 @@ fn load_table_files_from_local(
             FileType::FtsPackedFile => new_fts_packed_filename(id),
             FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
             FileType::EncryptionDict => new_encryption_dict_filename(id),
+            FileType::RaftLogSegment => unreachable!("Raft log segment is not a table file"),
         };
         let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);

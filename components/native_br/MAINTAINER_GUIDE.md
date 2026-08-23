@@ -380,6 +380,23 @@ Important invariants:
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.
 
+### Committed-log restore source
+
+Committed-log PITR reuses the keyspace restore pipeline through a prebuilt
+temporary rfengine:
+- Ordinary store backup metadata carries only export positions that cover each
+  peer's durable commit. `publish_raft_log_backup_meta` selects one gap-free
+  region tree and freezes an exact baseline and end segment for every region.
+- Restore validates cluster identity, the backup timestamp, segment checksums,
+  entry continuity and duplicates, selected end segments, and archived file
+  dependencies while streaming segments into the temporary rfengine.
+- Recovery applies user writes, transaction-file references, ingest, and
+  property changes. It skips Raft admin and physical layout records and fails
+  closed on unexpected topology or encryption state.
+- The normal backup timestamp remains the MVCC cutoff; each region's exported
+  index is the Raft replay ceiling. Lock resolution, flush, region alignment,
+  snapshot delivery, and retained-file handling remain shared with native BR.
+
 ### Shard selection and leader choice
 
 Shard selection uses rfengine state directly rather than PD metadata.

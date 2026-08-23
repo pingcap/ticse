@@ -1546,6 +1546,10 @@ impl Applier {
         )
     }
 
+    pub(crate) fn current_encryption_state(&self) -> EncryptionState {
+        self.encryption_state.clone()
+    }
+
     fn handle_raft_entry_normal(
         &mut self,
         ctx: &mut ApplyContext,

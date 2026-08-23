@@ -8473,6 +8473,7 @@ dependencies = [
  "resource_control",
  "resource_metering",
  "rfengine",
+ "rfenginepb",
  "rstest",
  "schema",
  "security",

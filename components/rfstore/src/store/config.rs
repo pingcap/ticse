@@ -746,6 +746,12 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
+    /// Continuously export durable committed Raft entries for single-replica
+    /// PITR. The archive worker and its Raft-log GC fence are disabled by
+    /// default.
+    #[online_config(skip)]
+    pub enable_raft_log_export: bool,
+
     pub peer_idle_duration: ReadableDuration,
 
     // Deprecated! This configuration no longer has any effect.
@@ -918,6 +924,7 @@ impl Default for Config {
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
+            enable_raft_log_export: false,
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),

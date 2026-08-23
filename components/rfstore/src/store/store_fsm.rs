@@ -77,7 +77,7 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
+        worker::{DiskCheckRunner, DiskCheckTask, ExportAdvance, RaftLogExportRunner, ReadRunner},
     },
 };
 
@@ -92,6 +92,7 @@ struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
+    raft_log_export_worker: Option<LazyWorker<ExportAdvance>>,
     read_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
@@ -248,10 +249,30 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let mut raft_log_export_worker = None;
+        let raft_log_export_scheduler = if self.conf.value().enable_raft_log_export {
+            let cluster_id = pd_client.get_cluster_id()?;
+            let mut worker = LazyWorker::new("raft-log-export-worker");
+            let scheduler = worker.scheduler();
+            let runner = RaftLogExportRunner::new(
+                engines.raft.clone(),
+                engines.kv.clone(),
+                engines.kv.get_dfs(),
+                pd_client.clone(),
+                cluster_id,
+            );
+            assert!(worker.start_with_timer(runner));
+            raft_log_export_worker = Some(worker);
+            Some(scheduler)
+        } else {
+            None
+        };
+
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
+            raft_log_export_worker,
             read_worker,
             disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
@@ -271,6 +292,7 @@ impl RaftBatchSystem {
             gc_scheduler,
             schema_scheduler,
             read_scheduler,
+            raft_log_export_scheduler,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
@@ -474,6 +496,9 @@ impl RaftBatchSystem {
         workers.gc_worker.stop();
         workers.pd_worker.stop();
         workers.schema_worker.stop();
+        if let Some(worker) = workers.raft_log_export_worker.as_mut() {
+            worker.stop();
+        }
         workers.read_worker.stop();
         workers.disk_check_dispatch_worker.stop();
         fail_point!("after_shutdown_apply");
@@ -1130,6 +1155,7 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
+    pub(crate) raft_log_export_scheduler: Option<Scheduler<ExportAdvance>>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1462,6 +1488,8 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
+    /// Durable export notifications produced by the synchronous idle worker.
+    pub(crate) pending_export_advances: Vec<ExportAdvance>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1591,6 +1619,7 @@ impl RaftContext {
             persist_readies: vec![],
             raft_wb: rfengine::WriteBatch::new(),
             raft_wb_entry_trackers: vec![],
+            pending_export_advances: vec![],
             remove_dependents: vec![],
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),

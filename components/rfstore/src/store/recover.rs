@@ -24,7 +24,8 @@ use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::metrics::BLACKLIST_REGION_GAUGE;
 use rfengine::{
-    TRUNCATE_ALL_INDEX, WriteBatch, load_store_ident, raft_state_key, region_state_key,
+    RAFT_TRUNCATED_STATE_KEY, TRUNCATE_ALL_INDEX, WriteBatch, load_store_ident, raft_state_key,
+    region_state_key,
 };
 use slog_global::info;
 use tikv_util::{debug, warn};
@@ -32,8 +33,9 @@ use trace_event::types::TraceContext;
 
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
-    RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
-    load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
+    RaftTruncatedState, RegionIdVer, TERM_KEY, is_change_set_affect_mem_table,
+    is_property_change_set, load_raft_engine_meta, load_raft_truncated_state, load_region_state,
+    rlog, write_engine_meta, write_peer_state,
 };
 
 #[derive(Clone)]
@@ -45,12 +47,14 @@ pub struct RecoverHandler {
     contained_region_ids: Option<HashSet<u64>>,
     files_in_blacklist: Vec<u64>,
     merged_engine: bool,
+    logical_replay_only: bool,
 
     meta_pack_scheduler: Option<MetaPackScheduler>,
     meta_pack_reader: Option<MetaPackReader>,
 }
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
+const RECOVERY_ENTRY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BlackList {
@@ -128,6 +132,27 @@ fn defer_encryption_recover(
     Ok(())
 }
 
+fn should_replay_logical_change_set(cs: &ChangeSet) -> kvengine::Result<bool> {
+    if is_property_change_set(cs) || cs.has_ingest_files() {
+        return Ok(true);
+    }
+    // A baseline is published only after initial flush and already contains its
+    // physical layout. The corresponding Raft record can still sort after the
+    // baseline's data sequence, so treat it like other physical-only changes.
+    if cs.has_snapshot()
+        || cs.has_split()
+        || cs.get_shard_delete()
+        || cs.has_parent()
+        || cs.has_restore_shard()
+    {
+        return Err(kvengine::Error::ErrOpen(format!(
+            "committed-log replay contains a topology change set: {:?}",
+            cs
+        )));
+    }
+    Ok(false)
+}
+
 impl RecoverHandler {
     pub fn new(rf_engine: rfengine::RfEngine) -> Self {
         let store_id = match load_store_ident(&rf_engine) {
@@ -143,6 +168,7 @@ impl RecoverHandler {
             contained_region_ids: None,
             files_in_blacklist: vec![],
             merged_engine: false,
+            logical_replay_only: false,
             meta_pack_scheduler: None,
             meta_pack_reader: None,
         }
@@ -154,6 +180,16 @@ impl RecoverHandler {
 
     pub fn set_merged_engine(&mut self, merged_engine: bool) {
         self.merged_engine = merged_engine;
+    }
+
+    /// Replays only user-data operations, transaction file references, and
+    /// external-file ingests.
+    ///
+    /// This mode is used by committed-log restore. It deliberately ignores
+    /// Raft admin commands and physical kvengine organization changes because
+    /// the restored engine regenerates those structures when it flushes.
+    pub fn set_logical_replay_only(&mut self, logical_replay_only: bool) {
+        self.logical_replay_only = logical_replay_only;
     }
 
     pub fn set_meta_pack(
@@ -252,31 +288,16 @@ impl RecoverHandler {
         let low_idx = applied_index + 1;
         let high_idx = preprocessed_index + 1;
         info!("{} recover: [{}, {})", tag, low_idx, high_idx,);
-        let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
-        let peer_id = self.get_peer_id(shard.id);
-        self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries, None)
-            .map_err(|e| {
-                let stats = self.rf_engine.get_peer_stats(peer_id);
-                let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
-                let err_msg = format!(
-                    "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    tag,
-                    e,
-                    stats,
-                    truncated_state,
-                    low_idx,
-                    high_idx
-                );
-                kvengine::Error::ErrOpen(err_msg)
-            })?;
-        if entries.is_empty() {
+        if low_idx >= high_idx {
             return Ok(());
         }
-
+        let peer_id = self.get_peer_id(shard.id);
         let snap = match shard.try_new_snap_access() {
             Ok(snap) => snap,
-            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
+            Err(err @ kvengine::Error::EncryptionKeyUnavailable(_)) => {
+                if self.logical_replay_only {
+                    return Err(err);
+                }
                 warn!(
                     "[CMEK] {} defer startup recover before building snapshot at raft index {}; live apply will retry until key resolution succeeds",
                     tag,
@@ -286,90 +307,187 @@ impl RecoverHandler {
             }
             Err(err) => return Err(err),
         };
-        let encryption_key = snap.get_encryption_key();
         let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
+        let mut next_idx = low_idx;
+        let mut entries = Vec::new();
+        let mut final_term = applied_index_term;
+        while next_idx < high_idx {
+            entries.clear();
+            self.rf_engine
+                .fetch_raft_entries_to(
+                    peer_id,
+                    next_idx,
+                    high_idx,
+                    Some(RECOVERY_ENTRY_BATCH_BYTES),
+                    &mut entries,
+                    None,
+                )
+                .map_err(|err| {
+                    let stats = self.rf_engine.get_peer_stats(peer_id);
+                    let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
+                    kvengine::Error::ErrOpen(format!(
+                        "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
+                        tag, err, stats, truncated_state, next_idx, high_idx
+                    ))
+                })?;
+            if entries.is_empty()
+                || entries[0].index != next_idx
+                || entries
+                    .windows(2)
+                    .any(|entries| entries[1].index != entries[0].index + 1)
+            {
+                return Err(kvengine::Error::ErrOpen(format!(
+                    "{} recovered Raft entries are not continuous at {}",
+                    tag, next_idx
+                )));
+            }
 
-        for e in &entries {
-            if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
-                continue;
-            }
-            ctx.exec_log_index = e.get_index();
-            ctx.exec_log_term = e.get_term();
-            let req = match applier.parse_cmd(e) {
-                Ok(req) => req,
-                Err(err) => {
-                    return defer_encryption_recover(tag, ctx.exec_log_index, err);
+            for e in &entries {
+                ctx.exec_log_index = e.get_index();
+                ctx.exec_log_term = e.get_term();
+                final_term = ctx.exec_log_term;
+                applier.apply_state.applied_index = ctx.exec_log_index;
+                applier.apply_state.applied_index_term = ctx.exec_log_term;
+                if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
+                    continue;
                 }
-            };
-            if req.get_header().get_region_epoch().version != shard.ver {
-                continue;
-            }
-            if req.has_admin_request() {
-                let admin = req.get_admin_request();
-                let is_split_or_prepare_merge = admin.has_splits() || admin.has_prepare_merge();
-                if is_split_or_prepare_merge && shard.has_txn_file_locks() {
-                    info!("{} recover: split/prepare_merge is ignored due to txn file locks", tag; "log_index" => ctx.exec_log_index);
-                } else if is_split_or_prepare_merge || admin.has_commit_merge() {
-                    // We are recovering an parent shard, we need to switch the mem-table for
-                    // children to copy.
-                    ctx.engine.switch_mem_table(
-                        shard,
-                        SnapVersion::new(meta.base_version, ctx.exec_log_index),
-                        true,
-                        ctx.exec_log_index,
-                    );
-                    // It is the last command for a parent shard, we should return here.
-                    return Ok(());
-                } else {
-                    Self::execute_admin_request(&mut applier, ctx, req)?;
-                }
-            } else if let Some(custom) = rlog::get_custom_log(&req) {
-                if rlog::is_txn_file_ref(custom.data) {
-                    let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    let encryption_state = encryption_key.to_encryption_state();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
-                }
-                let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
-                    // parent table may failed to apply change set, because write cf sst is mising.
-                    Some(recover_change_set(
-                        ctx,
-                        e,
-                        meta,
-                        encryption_key.as_ref(),
-                        &custom,
-                        self.meta_pack_reader.as_ref(),
-                    )?)
-                } else {
-                    None
+                let req = match applier.parse_cmd(e) {
+                    Ok(req) => req,
+                    Err(err) if self.logical_replay_only => {
+                        return Err(kvengine::Error::EncryptionKeyUnavailable(err.to_string()));
+                    }
+                    Err(err) => {
+                        return defer_encryption_recover(tag, ctx.exec_log_index, err);
+                    }
                 };
-                if cs.as_ref().is_none_or(is_change_set_affect_mem_table) {
-                    match applier.exec_custom_log_may_pause(
-                        ctx,
-                        TraceContext::default(),
-                        &custom,
-                        cs,
-                    ) {
-                        Ok(_) => {}
-                        Err(ApplyLogError::EncryptionPause(_)) => {
-                            warn!(
-                                "[CMEK] {} defer startup recover at custom raft log {}; live apply will retry until key resolution succeeds",
-                                tag, ctx.exec_log_index,
-                            );
-                            return Ok(());
+                if req.get_header().get_region_epoch().version != shard.ver {
+                    continue;
+                }
+                if req.has_admin_request() {
+                    if self.logical_replay_only {
+                        continue;
+                    }
+                    let admin = req.get_admin_request();
+                    let is_split_or_prepare_merge = admin.has_splits() || admin.has_prepare_merge();
+                    if is_split_or_prepare_merge && shard.has_txn_file_locks() {
+                        info!("{} recover: split/prepare_merge is ignored due to txn file locks", tag; "log_index" => ctx.exec_log_index);
+                    } else if is_split_or_prepare_merge || admin.has_commit_merge() {
+                        ctx.engine.switch_mem_table(
+                            shard,
+                            SnapVersion::new(meta.base_version, ctx.exec_log_index),
+                            true,
+                            ctx.exec_log_index,
+                        );
+                        return Ok(());
+                    } else {
+                        Self::execute_admin_request(&mut applier, ctx, req)?;
+                    }
+                } else if let Some(custom) = rlog::get_custom_log(&req) {
+                    if self.logical_replay_only {
+                        match custom.get_type() {
+                            rlog::CustomRaftLogType::EngineMeta => {
+                                if !should_replay_logical_change_set(
+                                    &custom.get_change_set().unwrap(),
+                                )? {
+                                    continue;
+                                }
+                            }
+                            rlog::CustomRaftLogType::SwitchMemTable
+                            | rlog::CustomRaftLogType::TriggerTrimOverBound => continue,
+                            _ => {}
                         }
-                        Err(ApplyLogError::Error(err)) => {
-                            // Only duplicated pre-split may fail, we can ignore this error.
-                            warn!("{} failed to execute custom log {:?}", tag, err);
+                    }
+                    let encryption_state = applier.current_encryption_state();
+                    if custom.is_txn_file_ref() {
+                        prepare_txn_file_ref(
+                            &ctx.engine,
+                            &custom.get_txn_file_ref().unwrap(),
+                            encryption_state.clone(),
+                        )?;
+                    }
+                    let cs = if custom.get_type() == rlog::CustomRaftLogType::EngineMeta
+                        && !is_parent
+                    {
+                        let change_set = custom.get_change_set().unwrap();
+                        let encryption_key = if is_property_change_set(&change_set) {
+                            None
+                        } else {
+                            match encryption_state.resolve_ready_key() {
+                                Ok(key) => key,
+                                Err(err) if self.logical_replay_only => {
+                                    return Err(kvengine::Error::EncryptionKeyUnavailable(
+                                        err.to_string(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "[CMEK] {} defer startup recover at engine meta log {}; error {}",
+                                        tag, ctx.exec_log_index, err,
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                        };
+                        Some(recover_change_set(
+                            ctx,
+                            e,
+                            meta,
+                            encryption_key.as_ref(),
+                            &custom,
+                            self.meta_pack_reader.as_ref(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    if cs.as_ref().is_none_or(is_change_set_affect_mem_table) {
+                        match applier.exec_custom_log_may_pause(
+                            ctx,
+                            TraceContext::default(),
+                            &custom,
+                            cs,
+                        ) {
+                            Ok(_) => {}
+                            Err(ApplyLogError::EncryptionPause(pause))
+                                if self.logical_replay_only =>
+                            {
+                                return Err(kvengine::Error::EncryptionKeyUnavailable(format!(
+                                    "{:?}",
+                                    pause
+                                )));
+                            }
+                            Err(ApplyLogError::EncryptionPause(_)) => {
+                                warn!(
+                                    "[CMEK] {} defer startup recover at custom raft log {}; live apply will retry until key resolution succeeds",
+                                    tag, ctx.exec_log_index,
+                                );
+                                return Ok(());
+                            }
+                            Err(ApplyLogError::Error(err)) if self.logical_replay_only => {
+                                return Err(kvengine::Error::ErrOpen(err.to_string()));
+                            }
+                            Err(ApplyLogError::Error(err)) => {
+                                warn!("{} failed to execute custom log {:?}", tag, err);
+                            }
                         }
                     }
                 }
             }
-            applier.apply_state.applied_index = ctx.exec_log_index;
-            applier.apply_state.applied_index_term = ctx.exec_log_term;
+            next_idx = entries.last().unwrap().index + 1;
         }
-        if let Some(last_entry) = entries.last() {
-            shard.update_write_sequence_on_recover(last_entry.index);
+
+        let final_index = high_idx - 1;
+        if next_idx != high_idx {
+            return Err(kvengine::Error::ErrOpen(format!(
+                "{} recovery stopped at {}, expected {}",
+                tag, next_idx, high_idx
+            )));
         }
+        let mut wb = ctx.get_engine_wb(shard.id);
+        wb.set_sequence(final_index);
+        wb.set_property(TERM_KEY, &final_term.to_le_bytes());
+        ctx.engine.write_checked(&mut wb, &[])?;
+        drop(wb);
+        shard.update_write_sequence_on_recover(final_index);
         Ok(())
     }
 }
@@ -393,6 +511,56 @@ impl kvengine::RecoverHandler for RecoverHandler {
     fn meta_pack_reader(&self) -> Option<&MetaPackReader> {
         self.meta_pack_reader.as_ref()
     }
+}
+
+/// Writes one self-contained baseline and its final replay boundary into a
+/// synthetic rfengine used by committed-log restore.
+pub fn write_synthetic_recovery_peer(
+    wb: &mut WriteBatch,
+    peer_id: u64,
+    region: &metapb::Region,
+    meta: &ShardMeta,
+    final_index: u64,
+    final_term: u64,
+) {
+    assert_eq!(region.id, meta.id);
+    assert_eq!(region.get_region_epoch().version, meta.ver);
+    assert!(final_index >= meta.data_sequence);
+
+    write_peer_state(wb, peer_id, region, PeerState::Normal, None);
+    write_engine_meta(wb, peer_id, meta);
+
+    let raft_state = RaftState {
+        term: final_term,
+        vote: peer_id,
+        commit: final_index,
+        last_index: final_index,
+        last_preprocessed_index: final_index,
+    };
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+    wb.set_state(
+        peer_id,
+        region.id,
+        keyspace_id,
+        &raft_state_key(meta.ver),
+        &raft_state.marshal(),
+    );
+
+    let truncated_state = RaftTruncatedState {
+        truncated_index: meta.data_sequence,
+        truncated_index_term: meta
+            .get_property(TERM_KEY)
+            .expect("baseline is missing raft term")
+            .get_u64_le(),
+    };
+    wb.set_state(
+        peer_id,
+        region.id,
+        keyspace_id,
+        RAFT_TRUNCATED_STATE_KEY,
+        &truncated_state.marshal(),
+    );
+    wb.truncate_raft_log(peer_id, region.id, keyspace_id, meta.data_sequence);
 }
 
 fn prepare_txn_file_ref(
@@ -674,4 +842,24 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_logical_replay_classifies_engine_meta_changes() {
+        let mut property = ChangeSet::new();
+        property.set_property_key("property".to_owned());
+        assert!(should_replay_logical_change_set(&property).unwrap());
+
+        let mut initial_flush = ChangeSet::new();
+        initial_flush.mut_initial_flush();
+        assert!(!should_replay_logical_change_set(&initial_flush).unwrap());
+
+        let mut snapshot = ChangeSet::new();
+        snapshot.mut_snapshot();
+        should_replay_logical_change_set(&snapshot).unwrap_err();
+    }
 }

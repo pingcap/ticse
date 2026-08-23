@@ -527,6 +527,8 @@ pub(crate) struct Peer {
 
     /// Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
+    /// Highest commit index known to have reached rfengine's durable WAL.
+    pub(crate) durable_commit_index: u64,
     /// The index of the latest urgent proposal index.
     pub(crate) last_urgent_proposal_idx: u64,
     /// The index of the latest committed split command.
@@ -746,6 +748,7 @@ impl Peer {
             enable_apply_unpersisted_log_state: false,
             min_safe_index_for_unpersisted_apply: last_index,
             last_applying_idx: applied_index,
+            durable_commit_index: committed_index,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             last_sent_snapshot_idx: 0,
@@ -1030,6 +1033,29 @@ impl Peer {
     #[inline]
     pub fn is_leader(&self) -> bool {
         self.raft_group.raft.state == raft::StateRole::Leader
+    }
+
+    fn export_advance(&self, durable_commit_index: u64) -> ExportAdvance {
+        ExportAdvance {
+            region_id: self.region_id,
+            peer_id: self.peer_id(),
+            durable_commit_index,
+        }
+    }
+
+    pub(crate) fn schedule_export_advance(&self, ctx: &RaftContext) {
+        let Some(scheduler) = &ctx.global.raft_log_export_scheduler else {
+            return;
+        };
+        let advance = self.export_advance(self.durable_commit_index);
+        if let Err(err) = scheduler.schedule_force(advance) {
+            error!(
+                "failed to schedule durable raft log export";
+                "tag" => self.tag(),
+                "commit_index" => self.durable_commit_index,
+                "err" => ?err,
+            );
+        }
     }
 
     fn set_encryption_paused_index(&mut self, paused_index: Option<u64>) {
@@ -2000,6 +2026,10 @@ impl Peer {
                     // pessimistic locks to this peer's lock table.
                     self.activate_in_memory_pessimistic_locks();
                     self.heartbeat_pd(ctx, true);
+                    // A previous leader may have persisted committed entries without
+                    // exporting them. Resend the conservative durable boundary whenever
+                    // this peer takes leadership.
+                    self.schedule_export_advance(ctx);
                 }
                 StateRole::Follower => {
                     if self.busy_on_apply.is_none() {
@@ -2431,13 +2461,20 @@ impl Peer {
             let ready_number = ready.number();
             self.raft_group.advance_append_async(ready);
             self.on_persist_ready(ctx, ready_number);
+            self.durable_commit_index = self
+                .durable_commit_index
+                .max(self.get_store().commit_index());
+            if self.is_leader() && ctx.global.raft_log_export_scheduler.is_some() {
+                ctx.pending_export_advances
+                    .push(self.export_advance(self.durable_commit_index));
+            }
             return;
         }
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),
             peer_id: self.peer_id(),
-            _commit_idx: self.get_store().commit_index(),
+            commit_index: self.get_store().commit_index(),
             raft_messages: persist_messages,
         });
         self.raft_group.advance_append_async(ready);
@@ -3516,6 +3553,17 @@ impl Peer {
                 self.tag(),
                 term,
                 idx
+            );
+            return;
+        }
+
+        if ctx.cfg.enable_raft_log_export
+            && exported_index(&ctx.global.engines.raft, self.region_id, self.peer_id())
+                .is_none_or(|exported_index| exported_index < idx)
+        {
+            info!(
+                "{} waits for raft log export before pending truncation", self.tag();
+                "truncate_index" => idx,
             );
             return;
         }

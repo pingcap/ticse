@@ -477,6 +477,9 @@ impl S3FsCore {
             FileType::EncryptionDict => {
                 format!("encdict/{:02x}/{:016x}.encdict", idx, file_id)
             }
+            FileType::RaftLogSegment => {
+                format!("raft_log/segments/{:016x}.segment", file_id)
+            }
         }
     }
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
@@ -511,6 +514,9 @@ impl S3FsCore {
                     "{}/encdict/{:02x}/{:016x}.encdict",
                     self.prefix, idx, file_id
                 )
+            }
+            FileType::RaftLogSegment => {
+                format!("{}/raft_log/segments/{:016x}.segment", self.prefix, file_id)
             }
         }
     }

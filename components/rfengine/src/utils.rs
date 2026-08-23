@@ -20,6 +20,7 @@ pub const KV_ENGINE_META_KEY: &[u8] = &[5];
 pub const RAFT_TRUNCATED_STATE_KEY: &[u8] = &[6];
 pub const KV_ENGINE_META_DIFF_KEY: &[u8] = &[7];
 pub const KV_ENGINE_META_SNAP_DIFF_KEY: &[u8] = &[8];
+pub const RAFT_LOG_EXPORT_STATE_KEY: &[u8] = &[9];
 
 pub const LAST_WAL_CHUNK_SUFFIX: &str = ".last";
 

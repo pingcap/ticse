@@ -625,6 +625,9 @@ pub fn restore_keyspace(
         load_all_tables: false,
         override_dfs: None,
         offline_packing: false,
+        prebuilt_raft_engines: None,
+        prebuilt_txn_chunk_ids: None,
+        logical_replay_only: false,
         master_key,
         object_cache,
         rfengine_cache,
@@ -639,7 +642,7 @@ pub fn restore_keyspace(
     resolve_flush_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter, None, None)
 }
 
-fn resolve_flush_and_restore_cluster(
+pub(crate) fn resolve_flush_and_restore_cluster(
     cluster: &mut BackupCluster,
     config: RestoreConfig,
     runtime: &Runtime,
@@ -1262,6 +1265,13 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
+    /// Temporary rfengines that have already been materialized by a restore
+    /// source such as committed-log archive replay.
+    pub prebuilt_raft_engines: Option<HashMap<u64, RfEngine>>,
+    /// Transaction chunks already enumerated by a prebuilt restore source.
+    pub prebuilt_txn_chunk_ids: Option<Vec<u64>>,
+    /// Replays only logical user-data operations during kvengine recovery.
+    pub logical_replay_only: bool,
     /// A runtime-resolved master key to reuse for restore setup.
     ///
     /// When this is `Some`, `BackupCluster` must use it directly instead of
@@ -1333,6 +1343,8 @@ pub struct BackupCluster {
     // `false` for restoration.
     // `true` for "check_table" to read data from backup directly.
     load_all_tables: bool,
+
+    logical_replay_only: bool,
 
     id_allocator: Arc<dyn IdAllocator>,
 
@@ -1455,6 +1467,9 @@ impl BackupCluster {
             load_all_tables,
             override_dfs: None,
             offline_packing: false,
+            prebuilt_raft_engines: None,
+            prebuilt_txn_chunk_ids: None,
+            logical_replay_only: false,
             master_key: None,
         })
     }
@@ -1477,6 +1492,9 @@ impl BackupCluster {
             load_all_tables,
             override_dfs,
             offline_packing,
+            prebuilt_raft_engines,
+            prebuilt_txn_chunk_ids,
+            logical_replay_only,
             master_key: injected_master_key,
         } = options;
 
@@ -1523,11 +1541,36 @@ impl BackupCluster {
             tolerated_err: 0,
             txn_chunk_ids_in_wal: None,
             load_all_tables,
+            logical_replay_only,
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             override_dfs,
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
+        if let Some(raft_engines) = prebuilt_raft_engines {
+            if archiving || raft_engines.is_empty() {
+                return Err(Error::BackupError(
+                    "prebuilt raft engines require a non-archiving restore".to_string(),
+                ));
+            }
+            for (&store_id, engine) in &raft_engines {
+                engine.set_engine_id(store_id);
+                store_configs.insert(store_id, cluster.generate_store_config(store_id));
+            }
+            cluster.raft_engines = raft_engines;
+            cluster.store_configs = store_configs;
+            cluster.load_shards()?;
+            if let Some(txn_chunk_ids) = prebuilt_txn_chunk_ids {
+                cluster.txn_chunk_ids_in_wal = Some(txn_chunk_ids);
+            } else {
+                cluster.collect_txn_chunks_in_wal()?;
+            }
+            cluster.check_all_shard_files()?;
+            for store_id in cluster.get_all_stores_id() {
+                cluster.setup_kv_engine(store_id)?;
+            }
+            return Ok(cluster);
+        }
 
         // If the cluster backup already has tolerate error, we can't tolerate more
         // errors in restoration.
@@ -1728,6 +1771,7 @@ impl BackupCluster {
             tolerated_err: 0,
             txn_chunk_ids_in_wal: Some(vec![]),
             load_all_tables: false,
+            logical_replay_only: false,
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             override_dfs: None,
         })
@@ -2069,7 +2113,8 @@ impl BackupCluster {
     fn setup_kv_engine(&mut self, store_id: u64) -> Result<()> {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
-        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        let mut recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        recoverer.set_logical_replay_only(self.logical_replay_only);
         let table_filter = self.lock_resolving_restore_table_filter();
         self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)
     }

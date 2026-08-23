@@ -1749,6 +1749,7 @@ impl ShardMeta {
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
                 FileType::EncryptionDict => {}
+                FileType::RaftLogSegment => {}
             }
         }
         // Put schema file to the changeset to trigger load schema file.

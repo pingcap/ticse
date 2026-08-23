@@ -31,6 +31,7 @@ use rfengine::{
     RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX, raft_state_key,
     region_state_key,
 };
+use rfenginepb::RegionExportState;
 use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
 
 use crate::{
@@ -818,6 +819,18 @@ impl PeerStorage {
             PeerState::Normal,
             None,
         );
+        if ctx.cfg.enable_raft_log_export {
+            // A replacement snapshot may truncate entries beyond an older export
+            // position without changing the Region epoch. Invalidate that position in
+            // the same durable batch so a future leader publishes the received snapshot
+            // as a new baseline instead of waiting forever for the removed entries.
+            invalidate_raft_log_export_state(
+                &mut ctx.raft_wb,
+                self.peer_id,
+                &region,
+                self.keyspace_id,
+            );
+        }
         let last_index = snap.get_metadata().get_index();
         let last_term = snap.get_metadata().get_term();
         self.raft_state.last_index = last_index;
@@ -923,6 +936,24 @@ impl PeerStorage {
             }
         }
     }
+}
+
+fn invalidate_raft_log_export_state(
+    wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    region: &metapb::Region,
+    keyspace_id: u32,
+) {
+    let mut export_state = RegionExportState::new();
+    export_state.region_id = region.id;
+    export_state.peer_id = peer_id;
+    wb.set_state(
+        peer_id,
+        region.id,
+        keyspace_id,
+        rfengine::RAFT_LOG_EXPORT_STATE_KEY,
+        &export_state.write_to_bytes().unwrap(),
+    );
 }
 
 fn init_raft_state(
@@ -1312,16 +1343,29 @@ pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::Change
 }
 
 pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
-    let mut offset = 0;
+    if data.len() < std::mem::size_of::<u32>() {
+        return Err(box_err!("snapshot data is missing the region length"));
+    }
+    let mut offset = std::mem::size_of::<u32>();
     let size1 = LittleEndian::read_u32(data) as usize;
-    offset += 4;
+    let region_end = offset
+        .checked_add(size1)
+        .filter(|end| *end <= data.len())
+        .ok_or_else(|| -> Error { box_err!("snapshot region length is out of bounds") })?;
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..(offset + size1)])?;
-    offset += size1;
+    region.merge_from_bytes(&data[offset..region_end])?;
+    offset = region_end;
+    if data.len().saturating_sub(offset) < std::mem::size_of::<u32>() {
+        return Err(box_err!("snapshot data is missing the change set length"));
+    }
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
-    offset += 4;
+    offset += std::mem::size_of::<u32>();
+    let change_set_end = offset
+        .checked_add(size2)
+        .filter(|end| *end == data.len())
+        .ok_or_else(|| -> Error { box_err!("snapshot change set length is out of bounds") })?;
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&data[offset..(offset + size2)])?;
+    change_set.merge_from_bytes(&data[offset..change_set_end])?;
     Ok((region, change_set))
 }
 
@@ -1447,4 +1491,59 @@ fn validate_states(
             "commit" => commit_index);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod committed_log_tests {
+    use super::*;
+    use crate::store::worker::raft_log_export::{exported_index, load_export_state};
+
+    #[test]
+    fn test_snapshot_replacement_invalidates_same_epoch_export_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = rfengine::RfEngine::open(
+            dir.path(),
+            &rfengine::RfEngineConfig::default(),
+            Some(dir.path()),
+            None,
+        )
+        .unwrap();
+        let peer_id = 11;
+        let keyspace_id = 42;
+        let mut region = metapb::Region::default();
+        region.id = 7;
+        region.mut_region_epoch().version = 9;
+
+        let mut old_state = RegionExportState::new();
+        old_state.region_id = region.id;
+        old_state.peer_id = peer_id;
+        old_state.base_segment_id = 101;
+        old_state.end_segment_id = 101;
+        old_state.exported_index = 120;
+        old_state.epoch_version = region.get_region_epoch().version;
+        old_state.start_key = region.start_key.clone();
+        old_state.end_key = region.end_key.clone();
+        let mut wb = rfengine::WriteBatch::new();
+        write_peer_state(&mut wb, peer_id, &region, PeerState::Normal, None);
+        wb.set_state(
+            peer_id,
+            region.id,
+            keyspace_id,
+            rfengine::RAFT_LOG_EXPORT_STATE_KEY,
+            &old_state.write_to_bytes().unwrap(),
+        );
+        engine.write(wb).unwrap();
+        assert_eq!(exported_index(&engine, region.id, peer_id), Some(120));
+        assert_eq!(exported_index(&engine, region.id + 1, peer_id), None);
+
+        let mut wb = rfengine::WriteBatch::new();
+        invalidate_raft_log_export_state(&mut wb, peer_id, &region, keyspace_id);
+        engine.write(wb).unwrap();
+
+        let invalidated = load_export_state(&engine, peer_id).unwrap().unwrap();
+        assert_eq!(invalidated.region_id, region.id);
+        assert_eq!(invalidated.peer_id, peer_id);
+        assert_eq!(invalidated.base_segment_id, 0);
+        assert_eq!(exported_index(&engine, region.id, peer_id), None);
+    }
 }
