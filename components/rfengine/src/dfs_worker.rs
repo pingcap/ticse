@@ -971,6 +971,10 @@ impl ObjectStorageWorker {
             self.next_chunk(true);
         }
         self.reset(epoch_id + 1);
+        if require_snapshot {
+            self.request_snapshot();
+            return;
+        }
         if epoch_id % EPOCH_SNAPSHOT_LEN == 0 {
             if !matches!(self.snapshot_state, SnapshotState::Idle) {
                 warn!(

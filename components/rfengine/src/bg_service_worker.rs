@@ -739,9 +739,10 @@ impl CompactWorker {
                     "{}: create snapshot rlog file failed {:?}",
                     engine_id, rlog_obj_err
                 );
-                let _ = self
-                    .snap_tx
-                    .send(ObjectStorageTask::Snapshot(Err(rlog_obj_err)));
+                let _ = self.snap_tx.send(ObjectStorageTask::Snapshot {
+                    request_token,
+                    result: Err(rlog_obj_err),
+                });
                 return;
             }
         };

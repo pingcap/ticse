@@ -299,37 +299,32 @@ impl RfEngineCore {
                 None
             };
 
-            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if cfg
-                .lightweight_backup
-                && dfs.is_some()
-            {
-                if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
-                    // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
-                    en.dfs_worker_healthy.set_unhealthy();
-                    error!(
-                        "lightweight backup is enabled, but panic_mark_dfs_worker_file exists, skip init dfs worker thread"
-                    );
-                    None
+            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)> =
+                if let Some(dfs) = dfs {
+                    if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
+                        // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
+                        en.dfs_worker_healthy.set_unhealthy();
+                        error!("panic_mark_dfs_worker_file exists, skip init dfs worker thread");
+                        None
+                    } else {
+                        let initially_enabled = cfg.lightweight_backup;
+                        let dfs_worker_cfg = LightweightBackupConfig::new(
+                            dir.to_owned(),
+                            cfg.wal_chunk_target_file_size.0 as usize,
+                            cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
+                            cfg.snapshot_rlog_multipart_upload_part_size.0 as usize,
+                            cfg.snapshot_rlog_multipart_upload_concurrency,
+                            cfg.snapshot_rlog_max_object_size.0 as usize,
+                            CompressionType::Lz4Compression,
+                            CompressionType::Lz4Compression,
+                            cfg.dfs_worker_memory_limit.as_memory_size() as usize,
+                            cfg.max_wal_chunk_gap_duration,
+                        );
+                        Some((dfs_worker_cfg, dfs, initially_enabled))
+                    }
                 } else {
-                    let cfg = LightweightBackupConfig::new(
-                        dir.to_owned(),
-                        cfg.wal_chunk_target_file_size.0 as usize,
-                        cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
-                        cfg.snapshot_rlog_multipart_upload_part_size.0 as usize,
-                        cfg.snapshot_rlog_multipart_upload_concurrency,
-                        cfg.snapshot_rlog_max_object_size.0 as usize,
-                        CompressionType::Lz4Compression,
-                        CompressionType::Lz4Compression,
-                        cfg.rlog_cache_capacity.0 as usize,
-                        cfg.rlog_cache_size_threshold.0 as usize,
-                        cfg.dfs_worker_memory_limit.as_memory_size() as usize,
-                        cfg.max_wal_chunk_gap_duration,
-                    );
-                    Some((cfg, dfs.unwrap()))
-                }
-            } else {
-                None
-            };
+                    None
+                };
             let compact_rate_limiter = if cfg.enable_compact_rate_limiter {
                 let rate_limiter =
                     Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, false));

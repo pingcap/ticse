@@ -102,8 +102,15 @@ The interfaces and failure modes shape many design choices.
   - Used for backing up keyspace metadata (raw key-value pairs).
   - Used for restoring PD state in a fresh cluster.
 
-- **TiKV status HTTP**
-  - `/rfengine/backup`: trigger store-side lightweight backup.
+- **Store status HTTP**
+  - `/config`: enable or disable lightweight backup with the
+    `rfengine.lightweight-backup` field.
+  - `GET /rfengine/dfs_worker`: poll the normal DFS worker.
+  - There is no cloud-worker cluster proxy for these two store APIs; external
+    control planes fan out and aggregate them directly.
+  - `/rfengine/backup`: capture a store-local lightweight-backup WAL boundary.
+  - `/rfengine/flush_wal`: make prior captured WAL boundaries durable before
+    cluster metadata publication.
   - `/rfengine/wal_chunk`: fetch online WAL chunk (tail of epoch).
   - `/restore-shard`: restore snapshot data to a region.
   - `/kvengine/files_with_type`: list file IDs by type for throttling.
@@ -350,6 +357,12 @@ Cross-keyspace restore rewrites the keyspace prefix in range boundaries
 and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
+
+Source and target names are resolved with `PdClient::load_keyspace`, which
+rejects returned metadata with a different name before its ID is exposed. This
+keeps restore independent of the PD HTTP control endpoint; `PdControl` remains
+responsible for operations that only have a REST control-plane API, such as
+region and placement changes.
 
 ### BackupCluster: shared state and invariants
 

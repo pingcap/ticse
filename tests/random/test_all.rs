@@ -68,6 +68,9 @@ const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
 const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
 const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
+const ON_DEMAND_BACKUP_INTERVAL_MIN: Duration = Duration::from_secs(10);
+const ON_DEMAND_BACKUP_INTERVAL_MAX: Duration = Duration::from_secs(25);
+const BACKUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);

@@ -339,6 +339,8 @@ pub(crate) async fn handle_restore_keyspace(
                         keyspace: target_keyspace,
                         restore_type,
                         restore_bytes: 0,
+                        tolerated_err: 0,
+                        restore_ts: 0,
                         progress: RestoreProgress {
                             step: step_name.to_string(),
                             progress,
@@ -515,6 +517,9 @@ pub struct RestoreProgressResponse {
     pub keyspace: String,
     pub restore_type: RestoreType,
     pub restore_bytes: u64,
+    /// Number of unavailable stores tolerated by the completed restore.
+    pub tolerated_err: usize,
+    pub restore_ts: u64,
     pub progress: RestoreProgress,
 }
 
@@ -532,6 +537,8 @@ impl RestoreProgressResponse {
             keyspace: status.keyspace_name,
             restore_type: status.restore_type,
             restore_bytes: status.restore_bytes,
+            tolerated_err: status.tolerated_err,
+            restore_ts: status.restore_ts,
             progress: status.progress_reporter.get_progress(),
         }
     }
@@ -578,6 +585,8 @@ pub(crate) struct RestoreTask {
     restore_type: RestoreType, // deprecated, remove after next upgrade.
     restore_params: RestoreParams,
     restore_bytes: u64,
+    tolerated_err: usize,
+    restore_ts: u64,
     progress_reporter: Arc<RestoreProgressReporter>,
 }
 
@@ -610,6 +619,8 @@ impl RestoreTask {
             restore_type: meta.restore_type,
             restore_params: meta.restore_params.clone(),
             restore_bytes: 0,
+            tolerated_err: 0,
+            restore_ts: 0,
             progress_reporter: Arc::new(RestoreProgressReporter::new(0, RestoreStep::Init)),
         }
     }
@@ -896,6 +907,8 @@ impl BrContext {
                     restore_type,
                     restore_params,
                     restore_bytes: 0,
+                    tolerated_err: 0,
+                    restore_ts: 0,
                     progress_reporter: Arc::new(RestoreProgressReporter::new(
                         restore_id,
                         RestoreStep::Init,
@@ -932,6 +945,8 @@ impl BrContext {
         new_state: RestoreState,
         err: Option<Error>,
         restore_bytes: u64,
+        restore_ts: u64,
+        tolerated_err: usize,
     ) -> Result<bool> {
         let mut tasks = self.restore_tasks.write().unwrap();
         match tasks.get_mut(&restore_id) {
@@ -945,6 +960,8 @@ impl BrContext {
                     return Ok(false);
                 }
                 task.restore_bytes = restore_bytes;
+                task.restore_ts = restore_ts;
+                task.tolerated_err = tolerated_err;
                 task.state = new_state;
                 task.error = err.map(|err| format!("{:?}", err)).unwrap_or_default();
 
@@ -1016,10 +1033,18 @@ impl BrContext {
 
         let (backup_file, truncate_ts) = match restore_source {
             RestoreSource::ExistFile(f, utc_time) => (f, get_truncate_ts(utc_time, restore_type)),
-            RestoreSource::InstantBackup(utc_time) => (
-                instant_backup.deref().backup_file.clone(),
-                get_truncate_ts(Some(utc_time), restore_type),
-            ),
+            RestoreSource::InstantBackup(utc_time) => {
+                let instant_backup = instant_backup.as_ref().ok_or_else(|| {
+                    Error::CheckError(
+                        "cannot restore to the point in time without a later backup while DFS workers are disabled"
+                            .to_string(),
+                    )
+                })?;
+                (
+                    instant_backup.backup_file.clone(),
+                    get_truncate_ts(Some(utc_time), restore_type),
+                )
+            }
         };
         let rfengine_cache = match (truncate_ts, instant_backup.as_deref()) {
             (Some(ts), Some(instant_backup))
@@ -1111,6 +1136,8 @@ impl BrContext {
             RestoreState::Running,
             None,
             0,
+            0,
+            0,
         )?;
         let progress_reporter = self.get_progress_reporter(restore_id).unwrap();
 
@@ -1140,6 +1167,8 @@ impl BrContext {
                     RestoreState::Succeed,
                     None,
                     ret.restore_bytes,
+                    ret.ts,
+                    ret.tolerated_err,
                 );
                 self.remove_working_path(restore_id);
                 res
@@ -1157,6 +1186,8 @@ impl BrContext {
                     &target_keyspace_name,
                     RestoreState::Error,
                     Some(err),
+                    0,
+                    0,
                     0,
                 )
             }
@@ -4207,6 +4238,8 @@ mod tests {
                         state,
                         None,
                         0,
+                        0,
+                        0,
                     )
                 };
                 assert!(res.unwrap());
@@ -4222,7 +4255,7 @@ mod tests {
         assert_eq!(mgr.get_all_restore_task().len(), 3);
 
         assert!(
-            ctx.change_restore_state(1, "ks1", Succeed, None, 0)
+            ctx.change_restore_state(1, "ks1", Succeed, None, 0, 0, 0)
                 .unwrap()
         );
         mgr.cleanup_expired_restores();
@@ -4231,15 +4264,15 @@ mod tests {
 
         // Test restore_params checking.
         // Incorrect keyspace name.
-        ctx.change_restore_state(0, "ks1", Running, None, 0)
+        ctx.change_restore_state(0, "ks1", Running, None, 0, 0, 0)
             .unwrap_err();
         // Transit to running.
         assert!(
-            ctx.change_restore_state(0, "ks0", Running, None, 0)
+            ctx.change_restore_state(0, "ks0", Running, None, 0, 0, 0)
                 .unwrap()
         );
         assert!(
-            ctx.change_restore_state(0, "ks0", RestoreState::Error, None, 0)
+            ctx.change_restore_state(0, "ks0", RestoreState::Error, None, 0, 0, 0)
                 .unwrap()
         );
         // Incorrect backup.

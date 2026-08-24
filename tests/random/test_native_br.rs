@@ -1,11 +1,13 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    ops::RangeInclusive,
     sync::{Arc, atomic::Ordering},
     thread::{JoinHandle, sleep},
     time::Duration,
 };
 
+use cloud_worker::native_br::test_utils::NativeBrSvcClient;
 use engine_traits::ObjectCache;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
@@ -20,6 +22,8 @@ use native_br::{
 };
 use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
 use rand::Rng;
+use rfengine::service_worker::DfsWorkerStatus;
+use security::{GetSecurityManager, HttpClient};
 use test_cloud_server::{
     client::ClusterClient,
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
@@ -30,14 +34,17 @@ use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 use crate::{
-    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, RESTORE_COUNTER,
-    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
+    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
+    RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
 // Use small duration to cover scene of error tolerance more easily.
 const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(1);
 const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
+const BACKUP_NAME_BOUNDARY: Duration = Duration::from_millis(1100);
+const DFS_WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const ON_DEMAND_BACKUP_RETRY_TIMES: usize = 2;
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -76,7 +83,16 @@ pub(crate) fn do_restore_keyspace(
     )
 }
 
-pub(crate) fn spawn_backup(
+pub(crate) struct BackupWorkloadConfig {
+    pub periodic_interval: Duration,
+    pub batch_interval: Duration,
+    pub instant_interval: Duration,
+    pub on_demand_interval_range: RangeInclusive<Duration>,
+    pub operation_timeout: Duration,
+    pub workload_timeout: Duration,
+}
+
+pub(crate) struct BackupWorkload {
     client: ClusterClient,
     pd_client: Arc<TestPdClient>,
     br_client: NativeBrSvcClient,
