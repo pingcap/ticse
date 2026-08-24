@@ -968,7 +968,9 @@ impl CloudReader {
         };
 
         if memory_locks.is_empty() {
-            return self.scan_locks_from_storage(start, end, filter, limit).await;
+            return self
+                .scan_locks_from_storage(start, end, filter, limit)
+                .await;
         }
 
         let (storage_locks, storage_has_remain) = self
