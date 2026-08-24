@@ -405,6 +405,7 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     const VALUE_SIZE: usize = 64;
 
     let mock_get_keyspace_offline_pd = "offline_pd::mock_get_keyspace_by_name";
+    let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
     let fail_load_keyspace = "test_pd::load_keyspace";
     fail::cfg(mock_get_keyspace_offline_pd, "return").unwrap();
     fail::cfg(fail_load_keyspace, "return").unwrap();
@@ -448,18 +449,6 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     );
 
     let mut client = cluster.new_client();
-    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-        KEYSPACE_A_ID,
-        format!("ks{KEYSPACE_A_ID}"),
-        &Default::default(),
-        false,
-    ));
-    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-        KEYSPACE_B_ID,
-        format!("ks{KEYSPACE_B_ID}"),
-        &Default::default(),
-        false,
-    ));
     client.split_keyspace(KEYSPACE_A_ID);
     client.split_keyspace(KEYSPACE_B_ID);
 
@@ -555,6 +544,7 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 
     // Restore PD keyspace lookup and retry.
     fail::remove(fail_load_keyspace);
+    fail::cfg(mock_no_tiflash, "return").unwrap();
 
     // Restore tikv worker.
     cluster.stop_tikv_workers();
@@ -634,6 +624,7 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
         assert_eq!(deleted, 0);
     }
 
+    fail::remove(mock_no_tiflash);
     fail::remove(mock_get_keyspace_offline_pd);
 
     cluster.stop();
