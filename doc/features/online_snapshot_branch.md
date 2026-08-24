@@ -23,6 +23,8 @@ Instant backup
 New path:
 Choose branch_ts
 -> Scan source Regions
+-> Split/place empty target Regions
+-> Install target schedule=deny guard
 -> Establish the existing backup-ts barrier on source Stores
 -> Export a stable KVEngine snapshot from each source Region leader
 ```
@@ -109,6 +111,14 @@ The new design uses these properties to obtain live shard state directly from so
                                 |
                      scan Regions and record topology
                                 |
+                split target at source inner boundaries
+                                |
+                  align target peers to source Stores
+                                |
+                 install target schedule=deny guard
+                                |
+             revalidate target topology and placement
+                                |
            prepare source Stores and wait for backup-ts barrier T
                                 |
                  export snapshots from Region leaders
@@ -119,11 +129,7 @@ The new design uses these properties to obtain live shard state directly from so
                                 |
               existing ResolveLocks -> Flush -> Truncate
                                 |
-                split target at source inner boundaries
-                                |
-                  align target peers to source Stores
-                                |
-       existing Align -> RestoreShard -> selective RetainFiles
+       final split/Align -> RestoreShard -> selective RetainFiles
                                 |
                  validate and finalize the target keyspace
                                 |
@@ -283,9 +289,9 @@ Any gap or overlap fails the current attempt.
 
 ### Topology Changes
 
-A leader transfer is handled by refreshing the leader and retrying. If the new leader is on an initially fenced Store that has not been prepared, it must first complete the backup-ts barrier at `T`. A leader on a Store added after fence acquisition fails the attempt immediately because activity before a late fence could not be excluded. An epoch mismatch triggers a rescan of the affected range. If a split or merge changes the selected Region ranges, the entire capture is restarted.
+A leader transfer is handled by refreshing the leader and retrying. If the new leader is on an initially fenced Store that has not been prepared, it must first complete the backup-ts barrier at `T`. A leader on a Store added after fence acquisition fails the attempt immediately because activity before a late fence could not be excluded. An epoch mismatch triggers a rescan of the affected range. A split-only refinement restarts the entire capture; merge or another non-split topology change fails the attempt.
 
-An existing key-range `schedule=deny` label can reduce merge and scheduler movement during capture and restore, but epoch and coverage validation remain mandatory. A Region split may still require a retry.
+Source capture installs a key-range `schedule=deny` lease before discovery. Because the label does not cancel an operator that PD already accepted, `tikv-api` first snapshots the active operator list and then scans the source Regions. It waits only for merge or peer-movement operators whose Region IDs occur in that scan; operators for unrelated keyspaces, leader-only operators, and split operators do not block capture. After every matching operator finishes, it rescans the complete source keyspace. The source lease remains active while the empty target is split and placed and while source snapshots are captured. The label prevents new automatic topology operators from entering the range under the no-manual-operator contract, while normal Region split handling remains active.
 
 ### Online Snapshot APIs
 
@@ -382,7 +388,7 @@ branch_max_duration + deletion_safety_margin < G_min
 
 The deployment guarantees that `G_min` is much longer than the hard branch deadline and validates this inequality when the feature is enabled and a job is admitted. The first version relies on the existing deletion grace and does not add a per-job DFS pin or lease.
 
-The deadline starts before the first accepted `SnapAccess` is created and ends only after the final selective `RetainFiles` succeeds. It covers capture, lock resolution, flush, truncation, placement, every `RestoreShard` retry, the second metadata-only source dump, and final retention. The deadline exists only in the current process and is checked before each phase and retry. If the process stops, the task becomes `Error` and does not resume with the old deadline.
+The deadline starts before target preparation and the first accepted `SnapAccess` and ends only after the final selective `RetainFiles` succeeds. It covers target split/placement, capture, lock resolution, flush, truncation, every `RestoreShard` retry, the second metadata-only source dump, and final retention. The deadline exists only in the current process and is checked before each phase and retry. If the process stops, the task becomes `Error` and does not resume with the old deadline.
 
 An expired attempt immediately discards all captured metadata and range progress. The next retry selects a new near-current `T` and rescans and recaptures every source Region. Final retention must still complete before publication: the normal fast path retains `R_target - S_source`; if `S_source` cannot be obtained or validated, it safely retains all of `R_target`. A file already missing before the deadline is a hard failure and reports a violated DFS lifecycle invariant.
 
@@ -404,7 +410,7 @@ Snapshot preparation and lock resolution may still load DFS files into the worke
 
 ### Range Alignment
 
-To maximize file locality, the first version splits the empty target keyspace at every source Region inner boundary, creating a one-to-one mapping:
+To maximize file locality before paying the source-capture cost, the first version splits the empty target keyspace at every source Region inner boundary before capture. An existing target-only boundary is allowed; each target Region must overlap exactly one source Region:
 
 ```text
 source [source_prefix + a, source_prefix + m)
@@ -413,7 +419,7 @@ target [target_prefix + a, target_prefix + m)
 
 The target uses its own Region ID, peer IDs, epoch, and keyspace prefix. Existing native BR metadata rewrite constructs a new target `ShardMeta`, rewrites schema metadata, and carries only files overlapping the target range.
 
-The MVP requires one-to-one source/target Region inner ranges so that each target Region has one unambiguous source voter Store set.
+The MVP requires each target Region to have one unambiguous source voter Store set. Capture-time source splits are tolerated: the shared restore pipeline performs a final target split and placement reconciliation under the already-installed target guard before `RestoreShard`.
 
 ### Peer Placement Alignment
 
@@ -434,12 +440,12 @@ Peer IDs are not reused; only Store placement is aligned. Because the target is 
 
 `tikv-api` must:
 
-1. install or refresh one scheduling guard for the entire target keyspace before any placement;
-2. submit a PD move/change-peer operator for the target Region;
-3. wait for the operator to finish;
-4. reread the target Region;
-5. validate voter roles and Store IDs;
-6. optionally transfer the target leader to the Store hosting the source leader;
+1. submit bounded-concurrency PD move/change-peer operators while the target is still empty;
+2. wait for the operators to finish and validate voter roles, Store IDs, and the preferred leader;
+3. install one `schedule=deny` guard for the entire target keyspace;
+4. immediately re-scan and repair placement under both source and target guards, closing the race before the target guard became active;
+5. capture the source while continuously renewing both guards;
+6. reconcile any capture-time split refinement under the target guard;
 7. immediately before `RestoreShard`, query the current target leader, voter roles, and Store IDs again.
 
 PD already implements the operator HTTP API required to schedule a Region onto a target Store set. `tikv-api` creates a `transfer-region` operator through `POST /pd/api/v1/operators`:
@@ -458,6 +464,11 @@ PD already implements the operator HTTP API required to schedule a Region onto a
 TiKV only needs a typed `transfer_region` POST wrapper in `PdControl`. Before and after submission, it reuses the existing `get_operators()` call (`GET /pd/api/v1/operators?object=1`) to check whether the Region still has an active operator. After the operator disappears, it rereads Region topology and validates the final Store set and leader. On `ErrAddOperator`, it first rereads active operators and topology, then waits or retries subject to the attempt deadline.
 
 `tikv-api` does not cancel PD operators. If a Region already has an active operator, it waits for completion and then rereads the topology. If the operator remains active until the attempt deadline, the attempt fails. A whole-task retry always starts from the current topology.
+
+Placement checks and operator submissions run with bounded concurrency across
+target Regions. `online-snapshot-placement-concurrency` defaults to 64; each
+round still uses one shared active-operator snapshot and preserves the per-Region
+submission backoff.
 
 Placement alignment does not affect data correctness, but unaligned peers increase DFS downloads and local storage consumption. Define:
 
@@ -664,6 +675,8 @@ The first implementation reuses existing native BR restore throttling and adds:
 - `online-snapshot-capture-concurrency`, default 32, for concurrent Region
   capture requests; completed payloads remain resident until materialization,
   so this controls source/network pressure rather than aggregate worker memory;
+- `online-snapshot-placement-concurrency`, default 64, for concurrent target
+  Region metadata checks and placement-operator submissions;
 - at most 32 concurrent `file_refs` and other small source control requests in
   `tikv-api`;
 - online dump concurrency of half the available CPU cores on each TiKV Store, rounded down with a minimum of one, and a 512 MiB hard limit per response;

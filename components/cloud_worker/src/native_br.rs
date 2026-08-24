@@ -1305,6 +1305,9 @@ pub struct NativeBrConfig {
     /// Maximum number of source Regions captured concurrently by an online
     /// snapshot branch attempt.
     pub online_snapshot_capture_concurrency: usize,
+    /// Maximum number of target Regions aligned concurrently by an online
+    /// snapshot branch attempt.
+    pub online_snapshot_placement_concurrency: usize,
 
     /// The timeout for instant backup.
     pub instant_backup_timeout: ReadableDuration,
@@ -1367,6 +1370,8 @@ impl Default for NativeBrConfig {
             online_snapshot_attempt_timeout: restore::DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT,
             online_snapshot_capture_concurrency:
                 restore::DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
+            online_snapshot_placement_concurrency:
+                restore::DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
             backup_batch_interval: ReadableDuration::secs(15),

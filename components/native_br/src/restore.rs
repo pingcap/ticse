@@ -461,6 +461,7 @@ pub const DEFAULT_RESTORE_MAX_RETRY: usize = 30;
 pub const DEFAULT_ONLINE_SNAPSHOT_MAX_UNALIGNED_VOTER_PEERS: usize = 10;
 pub const DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT: ReadableDuration = ReadableDuration::hours(6);
 pub const DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY: usize = 32;
+pub const DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY: usize = 64;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -508,6 +509,9 @@ pub struct RestoreConfig {
     /// Maximum number of source Regions captured concurrently by an online
     /// snapshot branch attempt.
     pub online_snapshot_capture_concurrency: usize,
+    /// Maximum number of target Regions aligned concurrently by an online
+    /// snapshot branch attempt.
+    pub online_snapshot_placement_concurrency: usize,
     /// Whether to use lower memory (by cache remote WAL chunks in local disks).
     pub lower_memory: bool,
 
@@ -546,6 +550,7 @@ impl Default for RestoreConfig {
                 DEFAULT_ONLINE_SNAPSHOT_MAX_UNALIGNED_VOTER_PEERS,
             online_snapshot_attempt_timeout: DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT,
             online_snapshot_capture_concurrency: DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
+            online_snapshot_placement_concurrency: DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
             restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,
             lower_memory: false,
             cache_for_decompressed_wal_chunks: false,

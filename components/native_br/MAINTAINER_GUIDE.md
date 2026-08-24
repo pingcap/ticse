@@ -503,9 +503,19 @@ that are needed to resolve committed transactions.
 
 `online_snapshot.rs` supplies a live-source adapter for near-current branches.
 It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
-the selected `branch_ts`, prepares only current leader Stores with the existing
-backup-ts barrier, and holds a source-keyspace `schedule=deny` lease while
-capturing every source Region from its leader. A leader transfer lazily prepares
+the selected `branch_ts`, and holds a source-keyspace `schedule=deny` lease
+while it discovers the source topology, prepares the empty target, and captures
+every source Region from its leader. Installing the rule does not
+cancel operators that PD already accepted: the adapter snapshots active
+operators before its first Region scan, waits only for merge or peer-movement
+operators whose Region IDs occur in that scan, and then rescans the source
+keyspace. Unrelated-keyspace, leader-only, and split operators do not block
+capture. After that stable scan, a lightweight plan splits and places the empty
+target before source snapshot payloads are captured. The target's
+`schedule=deny` lease is installed after this initial placement, followed by an
+immediate guarded validation/repair that closes the installation race. Only
+then does the adapter prepare current leader Stores with the existing backup-ts
+barrier and begin capture. A leader transfer lazily prepares
 another initially fenced Store before retrying capture. A Region split discards
 the partial capture and re-captures the refined Region set at the same
 `branch_ts`; a disappeared old boundary, range-crossing merge, or other
@@ -531,9 +541,11 @@ unresolved txn-file locks, while committed txn files attached to WRITE_CF
 memtables remain in the V3 memtable payload. Captured memtables are installed
 directly in KVEngine shards; their shard metadata remains owned by
 `MetaApplier` until the shared flush completes. From `LockResolver` onward, the
-normal flush, truncation, target alignment, `RestoreShard`, and retain pipeline
-is reused. One in-memory hard deadline covers capture through final retention;
-it is never persisted.
+normal flush, truncation, final target reconciliation, `RestoreShard`, and
+retain pipeline is reused. The final reconciliation is normally a no-op, but it
+splits and replaces descendants if the source topology refined during capture.
+One in-memory hard deadline covers pre-capture target preparation through final
+retention; it is never persisted.
 The online adapter does not clear or rebuild schema, vector, or FTS metadata;
 timestamp correctness for those structures remains in the restore path shared
 with PITR.
@@ -543,10 +555,16 @@ target files remain readable with the restored shard properties. In-place
 Normal/PITR restore keeps its established behavior of patching the target only
 for exported metadata encryption.
 
-Before the first `RestoreShard`, online restore attempts to align target voters
-with source voter Stores and tolerates a configured number of unaligned voters.
-A target-keyspace `schedule=deny` lease is held through the last successful
-`RestoreShard`. A transient renewal failure is tolerated only until the last
+Before capture, online restore attempts to align target voters with source voter
+Stores and tolerates a configured number of unaligned voters. It installs the
+target scheduling guard after that initial placement and immediately validates
+the placement again under both scheduling guards. Before the first
+`RestoreShard`, it reconciles capture-time source splits under the target guard.
+Region metadata checks and placement submissions use bounded concurrency;
+`online-snapshot-placement-concurrency` defaults to 64. Each placement round
+shares one active-operator snapshot and retains per-Region submission backoff.
+A target-keyspace `schedule=deny` lease is held from the pre-capture validation
+through the last successful `RestoreShard`. A transient renewal failure is tolerated only until the last
 conservatively acknowledged TTL expires; crossing that deadline is terminal for
 the attempt. Each online `RestoreShard` also fences the target Region's
 `conf_ver` at the leader and rejects an already pending configuration change.
