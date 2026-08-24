@@ -68,17 +68,20 @@ uv add <package-name>
 | `tikv_details_serverless.json` | Generated serverless JSON — do not edit manually |
 | `tikv_details_serverless.json.sha256` | SHA256 checksum of `tikv_details_serverless.json` (generated alongside the JSON) |
 | `pyproject.toml` | Project metadata and dependency declarations |
-| `shared_resource_diagnosis.py` | Standalone Shared Resource One Page dashboard generator |
-| `shared_resource_diagnosis.json` | Generated Shared Resource One Page dashboard |
+| `shared_resource_diagnosis.py` | Clinic SharedScope Shared Resource One Page dashboard generator |
+| `shared_resource_diagnosis.json` | Generated Clinic SharedScope dashboard template |
 | `shared_resource_diagnosis.json.sha256` | SHA256 checksum of the generated dashboard |
 
 ## Shared Resource One Page
 
-The standalone dashboard connects logical-cluster TiDB service health, query
-latency, RU demand, and logical coprocessor response throughput with the shared
-physical TiKV CPU, IO, storage wait, unified read-pool, and keyspace-fairness
-signals. Select `k8s_cluster` and the physical `tidb_cluster` first, then use
-`cluster_id`, `tikv_instance`, and `keyspace_id` for attribution and drill-down.
+This is the source template for Clinic's SharedScope dashboard. Clinic injects
+the hidden physical `tidb_cluster` routing variable and uses the hidden
+`shared_resource_scope=resource_pool` marker to enable resource-pool metric
+routing. The dashboard connects logical-cluster TiDB service health, query
+latency, RU demand, and logical coprocessor response throughput with physical
+TiKV CPU, IO, storage wait, unified read-pool, and keyspace-fairness signals.
+Use `cluster_id`, `tikv_instance`, and `keyspace_id` for attribution and
+drill-down after opening the dashboard through a Clinic Shared Resource link.
 
 All-cluster and all-keyspace views use bounded Top-N queries where appropriate.
 For high-cardinality production deployments, precompute the expensive overview
