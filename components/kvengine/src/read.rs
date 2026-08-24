@@ -1599,14 +1599,20 @@ impl SnapAccessCore {
     }
 
     /// Serializes full-shard online snapshot metadata with the exact write
-    /// sequence used by the paired full-CF memtable payload. Unresolved
-    /// txn-file locks are derived from the same captured shard data.
-    pub fn marshal_online_snapshot(&self) -> Vec<u8> {
+    /// sequence used by the paired full-CF memtable payload and the source
+    /// shard's Raft term. Unresolved txn-file locks are derived from the same
+    /// captured shard data.
+    pub fn marshal_online_snapshot(&self, term: u64) -> Vec<u8> {
         let ranges = [(self.clone_start_key(), self.clone_end_key())];
         let mut cs = self.to_change_set(&ranges, false);
         let snapshot = cs.mut_snapshot();
         snapshot.set_base_version(self.base_version);
         snapshot.set_data_sequence(self.write_sequence);
+        set_shard_property(
+            TERM_KEY,
+            snapshot.mut_properties(),
+            term.to_le_bytes().to_vec(),
+        );
 
         let deleting_prefixes = self
             .deleting_prefixes
@@ -4340,7 +4346,7 @@ mod tests {
     use crate::{
         ChangeSet, DEL_PREFIXES_KEY, DeletePrefixes, ENCRYPTION_META_KEY, EXTRA_CF,
         GLOBAL_SHARD_END_KEY, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange, SnapAccess,
-        TXN_FILE_REF, UserMeta, WRITE_CF,
+        TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, FileType, InMemFs},
@@ -4362,6 +4368,7 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
+    const TERM: u64 = 11;
 
     #[test]
     fn test_reconstruct_large_remote_memtable_with_crossbeam() {
@@ -4496,7 +4503,7 @@ mod tests {
         let mem_data = snap.build_full_mem_data();
         let mut online_snapshot = kvenginepb::ChangeSet::default();
         online_snapshot
-            .merge_from_bytes(&snap.marshal_online_snapshot())
+            .merge_from_bytes(&snap.marshal_online_snapshot(TERM))
             .unwrap();
         assert_eq!(
             online_snapshot.get_snapshot().get_data_sequence(),
@@ -4624,7 +4631,7 @@ mod tests {
         assert_eq!(snap.get_mem_table_snap_version().into_inner(), 1_100);
         let mut online_snapshot = kvenginepb::ChangeSet::default();
         online_snapshot
-            .merge_from_bytes(&snap.marshal_online_snapshot())
+            .merge_from_bytes(&snap.marshal_online_snapshot(TERM))
             .unwrap();
         assert_eq!(online_snapshot.get_snapshot().get_base_version(), 1_000);
 
@@ -4686,7 +4693,6 @@ mod tests {
             &MasterKey::new(&[1u8; 32]),
             Arc::new(EncryptionKeyManager::new()),
         );
-
         let chunk_id = 77;
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         chunk_builder.add_entry(
@@ -4749,9 +4755,13 @@ mod tests {
             source_snapshot.get_all_files_with_type(),
             vec![(FileType::TxnChunk, chunk_id)]
         );
-        let snapshot_data = source_snapshot.marshal_online_snapshot();
+        let snapshot_data = source_snapshot.marshal_online_snapshot(TERM);
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&snapshot_data).unwrap();
+        assert_eq!(
+            get_shard_property(TERM_KEY, change_set.get_snapshot().get_properties()),
+            Some(TERM.to_le_bytes().to_vec())
+        );
         let txn_file_ref_data =
             get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties())
                 .expect("online snapshot must carry unresolved txn-file refs");
