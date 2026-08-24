@@ -60,7 +60,8 @@ use crate::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
-            HybridBatch, HybridMergeReader, HybridMvccReader, HybridSourceReader, RowMvccReader,
+            HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
+            HybridSourceReader, RowMvccReader,
             VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
         },
         fts::{
@@ -3731,6 +3732,29 @@ impl CloudColumnarReaders {
         }
     }
 
+    pub fn ffi_is_late_materialization_supported(
+        &mut self,
+        early_column_ids: &[i64],
+    ) -> Result<bool> {
+        // The pending LM batch is owned by one sequential reader. Keep the
+        // protocol disabled for both worker aggregation and sequential
+        // multi-table iteration; the legacy path can handle both safely.
+        if self.need_concurrency() || self.tables.len() > 1 {
+            return Ok(false);
+        }
+        if self.reader.is_none() {
+            let Some(table_ctx) = self.tables.first().cloned() else {
+                return Ok(false);
+            };
+            self.tables.remove(0);
+            self.reader = Some(self.make_sequential_reader(table_ctx)?);
+        }
+        self.reader
+            .as_mut()
+            .expect("sequential reader is initialized")
+            .ffi_is_late_materialization_supported(early_column_ids)
+    }
+
     pub fn ffi_read_early_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
         self.lm_reader_mut()?
             .ffi_read_early_column(batch_id, column_id)
@@ -4178,6 +4202,7 @@ struct PendingLateMaterializationBatch {
     state: LateMaterializationBatchState,
     hybrid: Option<HybridBatch>,
     selection: Option<Vec<u8>>,
+    materialization_plan: Option<HybridMaterializationPlan>,
     l2_files: Vec<Vec<ColumnarFile>>,
     late_column_positions: HashMap<i64, usize>,
 }
@@ -4620,6 +4645,7 @@ impl CloudColumnarReader {
                 state: LateMaterializationBatchState::PendingEarly,
                 hybrid: Some(batch),
                 selection: None,
+                materialization_plan: None,
                 l2_files,
                 late_column_positions,
             });
@@ -4653,10 +4679,26 @@ impl CloudColumnarReader {
             state: LateMaterializationBatchState::PendingEarly,
             hybrid: None,
             selection: None,
+            materialization_plan: None,
             l2_files: vec![],
             late_column_positions: HashMap::default(),
         });
         Ok(Some((batch_id, row_count, self.physical_table_id())))
+    }
+
+    pub fn ffi_is_late_materialization_supported(
+        &mut self,
+        early_column_ids: &[i64],
+    ) -> Result<bool> {
+        if !self.lm_eligible {
+            return Ok(false);
+        }
+        let mut early_column_ids = early_column_ids.iter().copied().collect::<HashSet<_>>();
+        if early_column_ids.remove(&(HANDLE_COL_ID as i64)) {
+            early_column_ids.insert(self.schema.handle_column.get_column_id());
+        }
+        self.validate_lm_projection(&early_column_ids)?;
+        self.init_hybrid_late_materialization(&early_column_ids)
     }
 
     pub fn ffi_read_early_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
@@ -4748,8 +4790,14 @@ impl CloudColumnarReader {
             .unwrap_or(pending.row_count);
         if pending.hybrid.is_some() {
             let selection = selection.unwrap_or_else(|| vec![1; pending.row_count]);
+            let materialization_plan = pending
+                .hybrid
+                .as_ref()
+                .expect("hybrid batch is present")
+                .build_materialization_plan(&selection)?;
             let pending = self.pending_lm_batch.as_mut().unwrap();
             pending.selection = Some(selection);
+            pending.materialization_plan = Some(materialization_plan);
         } else if let Some(selection) = selection {
             self.block.retain_rows(|row_idx| selection[row_idx] != 0);
         }
@@ -4781,9 +4829,9 @@ impl CloudColumnarReader {
             ));
         }
         if let Some(hybrid) = pending.hybrid.as_ref() {
-            let selection = pending.selection.as_ref().ok_or_else(|| {
+            let materialization_plan = pending.materialization_plan.as_ref().ok_or_else(|| {
                 crate::Error::Other(
-                    "late-materialization selection is missing"
+                    "late-materialization materialization plan is missing"
                         .to_string()
                         .into(),
                 )
@@ -4802,7 +4850,7 @@ impl CloudColumnarReader {
             let column_info = schema.find_column_by_id(column_id).unwrap();
             let (column, skipped_packs) =
                 runtime.block_on(hybrid.materialize_selected_late_column(
-                    selection,
+                    materialization_plan,
                     late_column_idx,
                     column_id,
                     &schema,
