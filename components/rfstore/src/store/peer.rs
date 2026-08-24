@@ -2721,7 +2721,7 @@ impl PreprocessRef<'_> {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return Err(err);
         }
-        crate::store::peer_fsm::ensure_default_api_v2_split_safe(
+        crate::store::peer_fsm::ensure_legacy_extra_cf_split_safe(
             self.get_preprocessed_region(),
             req.get_admin_request()
                 .get_splits()

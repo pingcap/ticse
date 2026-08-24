@@ -103,7 +103,7 @@ fn new_read_index_request(
     cmd
 }
 
-pub(crate) fn ensure_default_api_v2_split_safe<'a>(
+pub(crate) fn ensure_legacy_extra_cf_split_safe<'a>(
     region: &Region,
     split_keys: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
@@ -127,13 +127,18 @@ pub(crate) fn ensure_default_api_v2_split_safe<'a>(
     let default_end = api_version::ApiV2::get_txn_keyspace_prefix(1);
     let overlaps_default = (raw_end.is_empty() || raw_end > default_start)
         && (raw_start.is_empty() || raw_start < default_end);
-    if !overlaps_default {
-        return Ok(());
-    }
 
     for encoded_split_key in split_keys {
         let raw_split_key = decode_region_key(encoded_split_key, "split")?;
-        if raw_split_key > default_start && raw_split_key < default_end {
+        if raw_split_key.len() > api_version::api_v2::KEYSPACE_PREFIX_LEN
+            && api_version::ApiV2::get_u32_keyspace_id_by_key(&raw_split_key)
+                .is_some_and(|keyspace_id| keyspace_id != 0)
+        {
+            return Err(Error::Other(box_err!(
+                "API v2 transaction keyspace split is disabled while legacy EXTRA_CF encoding is active"
+            )));
+        }
+        if overlaps_default && raw_split_key > default_start && raw_split_key < default_end {
             return Err(Error::Other(box_err!(
                 "default API v2 keyspace split is disabled while legacy EXTRA_CF encoding is active"
             )));
@@ -1839,7 +1844,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        if let Err(err) = ensure_default_api_v2_split_safe(
+        if let Err(err) = ensure_legacy_extra_cf_split_safe(
             self.fsm.peer.region(),
             split_keys.iter().map(Vec::as_slice),
         ) {
@@ -2048,7 +2053,7 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.to_owned()],
             ));
         }
-        ensure_default_api_v2_split_safe(region, split_keys.iter().map(Vec::as_slice))?;
+        ensure_legacy_extra_cf_split_safe(region, split_keys.iter().map(Vec::as_slice))?;
         if !self.peer.get_store().initial_flushed() {
             return Err(Error::Transport(DiscardReason::Full));
         }
