@@ -842,6 +842,13 @@ Why it is designed this way:
   versions. Consumers may parse known records for policy decisions, but the
   retained bytes remain the source of truth.
 
+Temporary backup is client-orchestrated. The caller temporarily enables the
+normal DFS workers through `/config`, polls until every store reports healthy,
+and invokes the ordinary cloud-worker instant-backup API. That API uses the
+normal `/rfengine/backup` fan-out and cluster WAL Flush before returning the
+backup name; the caller then restores the initial disabled state. There is no
+dedicated on-demand task or native_br backup path.
+
 ### 13.2 WAL and snapshot artifacts
 
 Artifacts stored in object storage:

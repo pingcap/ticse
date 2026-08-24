@@ -2649,7 +2649,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub raftdb: RaftDbConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub rfengine: RfEngineConfig,
 
     #[online_config(submodule)]
@@ -3759,6 +3759,7 @@ pub enum Module {
     Rocksdb,
     Raftdb,
     RaftEngine,
+    Rfengine,
     Storage,
     Security,
     Encryption,
@@ -3793,6 +3794,7 @@ impl From<&str> for Module {
             "rocksdb" => Module::Rocksdb,
             "raftdb" => Module::Raftdb,
             "raft_engine" => Module::RaftEngine,
+            "rfengine" => Module::Rfengine,
             "storage" => Module::Storage,
             "security" => Module::Security,
             "import" => Module::Import,
