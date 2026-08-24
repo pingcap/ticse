@@ -5,6 +5,22 @@ use std::{env, fs, path::PathBuf};
 
 const PREPARED_RESULT_PROTO: &str = "src/classic_restore/proto/prepared_result.proto";
 const PREPARED_RESULT_PROTO_DIR: &str = "src/classic_restore/proto";
+const RUST_PROTOBUF_2_8_INNER_HEADER_LINES: &[&str] = &[
+    "#![allow(unknown_lints)]",
+    "#![allow(clippy::all)]",
+    "#![cfg_attr(rustfmt, rustfmt_skip)]",
+    "#![allow(box_pointers)]",
+    "#![allow(dead_code)]",
+    "#![allow(missing_docs)]",
+    "#![allow(non_camel_case_types)]",
+    "#![allow(non_snake_case)]",
+    "#![allow(non_upper_case_globals)]",
+    "#![allow(trivial_casts)]",
+    "#![allow(unsafe_code)]",
+    "#![allow(unused_imports)]",
+    "#![allow(unused_results)]",
+    "//! Generated file from `prepared_result.proto`",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed={PREPARED_RESULT_PROTO}");
@@ -22,7 +38,9 @@ fn main() {
 
     // rust-protobuf 2.8 emits crate-level inner attributes. They cannot be
     // expanded by `include!` inside the private wire module, so remove only
-    // that generated header. Equivalent lint allowances live on the module.
+    // its exact known header lines. Unknown inner attributes must fail the
+    // build instead of silently dropping potentially semantic attributes.
+    // Equivalent lint allowances live on the module.
     let out_dir = PathBuf::from(out_dir);
     let generated_path = out_dir.join("prepared_result.rs");
     let include_path = out_dir.join("classic_restore_prepared_result.rs");
@@ -34,16 +52,29 @@ fn main() {
         if line.starts_with("use protobuf::") {
             reached_generated_items = true;
         }
-        if line.starts_with("#![") || line.starts_with("//!") {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#!")
+            || trimmed.starts_with("//!")
+            || trimmed.starts_with("/*!")
+        {
             assert!(
                 !reached_generated_items,
                 "unexpected inner attribute after generated protobuf items"
+            );
+            assert!(
+                RUST_PROTOBUF_2_8_INNER_HEADER_LINES.contains(&line),
+                "unexpected rust-protobuf 2.8 inner header line: {}",
+                line
             );
             continue;
         }
         include_ready.push_str(line);
         include_ready.push('\n');
     }
+    assert!(
+        reached_generated_items,
+        "generated protobuf output did not contain the expected item boundary"
+    );
     fs::write(&include_path, include_ready)
         .unwrap_or_else(|error| panic!("write {}: {error}", include_path.display()));
 }

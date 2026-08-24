@@ -16,6 +16,11 @@ pub const MAX_PREPARED_ID_BYTES: usize = 4 * 1024;
 pub const PREPARED_RESULT_SHA256_LENGTH: usize = 32;
 
 const PROTOCOL_VERSION_V1: u32 = 1;
+// A canonical result has at most five non-output top-level fields plus one
+// top-level message field and three nested fields for every output. This also
+// caps allocations caused by parseable but non-canonical unknown fields.
+const MAX_PREPARED_RESULT_WIRE_FIELDS: usize = 5 + 4 * MAX_PREPARED_RESULT_OUTPUTS;
+const MAX_PROTOBUF_FIELD_NUMBER: u64 = (1 << 29) - 1;
 const RESTORE_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/restore-path/v1\0";
 const TASK_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/task-path/v1\0";
 const PREPARE_EXECUTION_PATH_DOMAIN: &[u8] =
@@ -63,6 +68,9 @@ pub enum PreparedResultError {
     /// The manifest has more output references than the protocol accepts.
     #[error("prepared result has {actual} outputs, exceeding the {max}-output limit")]
     TooManyOutputs { actual: usize, max: usize },
+    /// The raw wire contains too many field occurrences to parse safely.
+    #[error("prepared result has {actual} wire fields, exceeding the {max}-field limit")]
+    WireFieldBudgetExceeded { actual: usize, max: usize },
     /// V1 is the only accepted persistent protocol version.
     #[error("unsupported prepared result protocol version {0}")]
     InvalidProtocolVersion(u32),
@@ -85,7 +93,7 @@ pub enum PreparedResultError {
         actual: usize,
         expected: usize,
     },
-    /// The protobuf parser rejected the bytes before domain validation.
+    /// Wire preflight or the protobuf parser rejected bytes before domain validation.
     #[error("cannot decode prepared result protobuf: {0}")]
     WireDecode(String),
     /// The protobuf runtime could not encode the private wire DTO.
@@ -340,6 +348,7 @@ pub fn decode_prepared_result(
         });
     }
 
+    preflight_prepared_result_wire(bytes)?;
     let parsed = protobuf::parse_from_bytes::<wire::PreparedResultV1>(bytes)
         .map_err(|error| PreparedResultError::WireDecode(error.to_string()))?;
     let result = domain_from_wire(&parsed)?;
@@ -351,6 +360,158 @@ pub fn decode_prepared_result(
         return Err(PreparedResultError::NonCanonicalEncoding);
     }
     Ok(result)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireMessage {
+    PreparedResult,
+    PreparedSst,
+}
+
+#[derive(Default)]
+struct WireBudget {
+    fields: usize,
+    outputs: usize,
+}
+
+impl WireBudget {
+    fn record_field(&mut self) -> PreparedResultResult<()> {
+        self.fields = self.fields.checked_add(1).ok_or(
+            PreparedResultError::WireFieldBudgetExceeded {
+                actual: usize::MAX,
+                max: MAX_PREPARED_RESULT_WIRE_FIELDS,
+            },
+        )?;
+        if self.fields > MAX_PREPARED_RESULT_WIRE_FIELDS {
+            return Err(PreparedResultError::WireFieldBudgetExceeded {
+                actual: self.fields,
+                max: MAX_PREPARED_RESULT_WIRE_FIELDS,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_output(&mut self) -> PreparedResultResult<()> {
+        self.outputs = self.outputs.checked_add(1).ok_or(
+            PreparedResultError::TooManyOutputs {
+                actual: usize::MAX,
+                max: MAX_PREPARED_RESULT_OUTPUTS,
+            },
+        )?;
+        if self.outputs > MAX_PREPARED_RESULT_OUTPUTS {
+            return Err(PreparedResultError::TooManyOutputs {
+                actual: self.outputs,
+                max: MAX_PREPARED_RESULT_OUTPUTS,
+            });
+        }
+        Ok(())
+    }
+}
+
+struct WireCursor<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> WireCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.position == self.bytes.len()
+    }
+
+    fn read_varint(&mut self) -> PreparedResultResult<u64> {
+        let mut value = 0u64;
+        for byte_index in 0..10 {
+            let byte = *self.bytes.get(self.position).ok_or_else(|| {
+                malformed_wire("truncated varint")
+            })?;
+            self.position += 1;
+            if byte_index == 9 && byte > 1 {
+                return Err(malformed_wire("varint overflows u64"));
+            }
+            value |= u64::from(byte & 0x7f) << (byte_index * 7);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(malformed_wire("varint overflows u64"))
+    }
+
+    fn read_length_delimited(&mut self) -> PreparedResultResult<&'a [u8]> {
+        let length = usize::try_from(self.read_varint()?)
+            .map_err(|_| malformed_wire("length does not fit usize"))?;
+        let end = self
+            .position
+            .checked_add(length)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| malformed_wire("length exceeds remaining bytes"))?;
+        let value = &self.bytes[self.position..end];
+        self.position = end;
+        Ok(value)
+    }
+
+    fn skip(&mut self, length: usize) -> PreparedResultResult<()> {
+        self.position = self
+            .position
+            .checked_add(length)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| malformed_wire("fixed-width field exceeds remaining bytes"))?;
+        Ok(())
+    }
+}
+
+fn preflight_prepared_result_wire(bytes: &[u8]) -> PreparedResultResult<()> {
+    let mut budget = WireBudget::default();
+    scan_wire_message(bytes, WireMessage::PreparedResult, &mut budget)
+}
+
+fn scan_wire_message(
+    bytes: &[u8],
+    message: WireMessage,
+    budget: &mut WireBudget,
+) -> PreparedResultResult<()> {
+    let mut cursor = WireCursor::new(bytes);
+    while !cursor.is_empty() {
+        let tag = cursor.read_varint()?;
+        let field_number = tag >> 3;
+        if field_number == 0 || field_number > MAX_PROTOBUF_FIELD_NUMBER {
+            return Err(malformed_wire("invalid field number"));
+        }
+        let wire_type = (tag & 0x07) as u8;
+        budget.record_field()?;
+
+        if message == WireMessage::PreparedResult && field_number == 6 {
+            if wire_type != 2 {
+                return Err(malformed_wire("outputs field has an invalid wire type"));
+            }
+            budget.record_output()?;
+            let output = cursor.read_length_delimited()?;
+            scan_wire_message(output, WireMessage::PreparedSst, budget)?;
+            continue;
+        }
+
+        match wire_type {
+            0 => {
+                cursor.read_varint()?;
+            }
+            1 => cursor.skip(8)?,
+            2 => {
+                cursor.read_length_delimited()?;
+            }
+            3 | 4 => return Err(malformed_wire("protobuf groups are unsupported")),
+            5 => cursor.skip(4)?,
+            6 | 7 => return Err(malformed_wire("invalid wire type")),
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn malformed_wire(reason: &'static str) -> PreparedResultError {
+    PreparedResultError::WireDecode(format!("wire preflight failed: {reason}"))
 }
 
 /// Derives the fixed relative control-object path for one expected execution.
@@ -574,6 +735,14 @@ mod tests {
         "396a8895a71a5c835bfb7f1d74e3a2b6ab4e8f6de521ac47104cca55489bc051/",
         "prepared.pb",
     );
+    const GOLDEN_BIG_ENDIAN_EXECUTION_RELATIVE_PATH: &str = concat!(
+        "restore-staging/v1/",
+        "159542369d00c9c257b08c582b154222878a3893ddf9ace4f227d1eab22b9e23/",
+        "684d6a018913c1a88ae3a662ea0ca5d9a69b1b12992464731ce1eb9b6b722708/",
+        "executions/",
+        "882f683ba56def74db8b7878d20bebbcd2b70762bfce2ff1e138300c1c09b059/",
+        "prepared.pb",
+    );
 
     fn sample_identity() -> PrepareExecutionIdentity {
         PrepareExecutionIdentity::new(
@@ -595,6 +764,14 @@ mod tests {
 
     fn encode_wire(encoded: &wire::PreparedResultV1) -> Vec<u8> {
         encoded.write_to_bytes().unwrap()
+    }
+
+    fn append_test_varint(output: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            output.push(((value as u8) & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        output.push(value as u8);
     }
 
     fn decode_error(bytes: &[u8]) -> PreparedResultError {
@@ -732,6 +909,80 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_wire_preflight_rejects_top_level_allocation_amplification() {
+        let unknown_fields = [0x3a, 0x00].repeat(1_000_000);
+        assert!(unknown_fields.len() < MAX_PREPARED_RESULT_BYTES);
+        let expected = PreparedResultError::WireFieldBudgetExceeded {
+            actual: MAX_PREPARED_RESULT_WIRE_FIELDS + 1,
+            max: MAX_PREPARED_RESULT_WIRE_FIELDS,
+        };
+        assert_eq!(
+            preflight_prepared_result_wire(&unknown_fields).unwrap_err(),
+            expected
+        );
+        assert_eq!(decode_error(&unknown_fields), expected);
+
+        let empty_outputs = [0x32, 0x00].repeat(MAX_PREPARED_RESULT_OUTPUTS + 1);
+        let expected = PreparedResultError::TooManyOutputs {
+            actual: MAX_PREPARED_RESULT_OUTPUTS + 1,
+            max: MAX_PREPARED_RESULT_OUTPUTS,
+        };
+        assert_eq!(
+            preflight_prepared_result_wire(&empty_outputs).unwrap_err(),
+            expected
+        );
+        assert_eq!(decode_error(&empty_outputs), expected);
+    }
+
+    #[test]
+    fn test_wire_preflight_limits_nested_unknown_field_occurrences() {
+        // Field 4 is unknown inside PreparedSstV1. Empty length-delimited
+        // values maximize parser-side allocation amplification per input byte.
+        let nested = [0x22, 0x00].repeat(MAX_PREPARED_RESULT_WIRE_FIELDS);
+        let mut bytes = Vec::with_capacity(1 + 10 + nested.len());
+        bytes.push(0x32);
+        append_test_varint(&mut bytes, nested.len() as u64);
+        bytes.extend_from_slice(&nested);
+        assert!(bytes.len() < MAX_PREPARED_RESULT_BYTES);
+
+        let expected = PreparedResultError::WireFieldBudgetExceeded {
+            actual: MAX_PREPARED_RESULT_WIRE_FIELDS + 1,
+            max: MAX_PREPARED_RESULT_WIRE_FIELDS,
+        };
+        assert_eq!(
+            preflight_prepared_result_wire(&bytes).unwrap_err(),
+            expected
+        );
+        assert_eq!(decode_error(&bytes), expected);
+    }
+
+    #[test]
+    fn test_wire_preflight_rejects_malformed_tags_and_lengths() {
+        let malformed = vec![
+            vec![0x00],                         // field number zero
+            vec![0x0b],                         // start group
+            vec![0x0c],                         // end group
+            vec![0x0e],                         // reserved wire type 6
+            vec![0x0f],                         // reserved wire type 7
+            vec![0x30, 0x00],                   // outputs with varint wire type
+            vec![0x80],                         // truncated varint
+            vec![0x09, 0, 0, 0, 0, 0, 0, 0],   // truncated fixed64
+            vec![0x12, 0x02, 0x00],             // truncated length-delimited
+            vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02],
+        ];
+        for bytes in malformed {
+            assert!(matches!(
+                preflight_prepared_result_wire(&bytes),
+                Err(PreparedResultError::WireDecode(_))
+            ));
+            assert!(matches!(
+                decode_error(&bytes),
+                PreparedResultError::WireDecode(_)
+            ));
+        }
     }
 
     #[test]
@@ -983,9 +1234,11 @@ mod tests {
             *base.task_spec_hash(),
         )
         .unwrap();
-        assert_ne!(
-            prepared_result_relative_path(&changed_execution).unwrap(),
-            base_path
+        assert_eq!(
+            prepared_result_relative_path(&changed_execution)
+                .unwrap()
+                .as_str(),
+            GOLDEN_BIG_ENDIAN_EXECUTION_RELATIVE_PATH
         );
 
         let changed_task_spec = PrepareExecutionIdentity::new(
