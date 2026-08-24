@@ -2,6 +2,7 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 mod cse_build;
+mod prepare_execution;
 mod prepared_result;
 mod source_download;
 mod target_store;
@@ -10,6 +11,7 @@ mod target_store;
 mod fixture;
 
 pub use cse_build::{RewrittenLegacySsts, build_cse_ssts_from_rewritten_legacy};
+pub use prepare_execution::{PublishedPrepareExecution, prepare_execution};
 pub use prepared_result::{
     CanonicalPreparedResultV1, MAX_PREPARED_ID_BYTES, MAX_PREPARED_RESULT_BYTES,
     MAX_PREPARED_RESULT_OUTPUTS, PREPARED_RESULT_SHA256_LENGTH, PrepareExecutionIdentity,

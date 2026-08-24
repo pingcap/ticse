@@ -3,6 +3,7 @@
 
 use std::{fs, io::Read, sync::Arc};
 
+use bytes::Bytes;
 use encryption::{EncrypterReader, Iv};
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use kvengine::{
@@ -453,10 +454,20 @@ pub fn target_encoded_key(suffix: &[u8]) -> Vec<u8> {
 }
 
 pub fn read_cse_rows(files: &[BuiltCseSst]) -> Vec<ExpectedRow> {
+    read_cse_rows_from_bytes(files.iter().map(|file| (file.id, &file.data)))
+}
+
+pub fn read_regular_cse_rows(files: &[(u64, Bytes)]) -> Vec<ExpectedRow> {
+    read_cse_rows_from_bytes(files.iter().map(|(file_id, data)| (*file_id, data)))
+}
+
+fn read_cse_rows_from_bytes<'a>(
+    files: impl IntoIterator<Item = (u64, &'a Bytes)>,
+) -> Vec<ExpectedRow> {
     let mut rows = Vec::new();
-    for file in files {
+    for (file_id, data) in files {
         let table = SsTable::new(
-            Arc::new(InMemFile::new(file.id, file.data.clone())),
+            Arc::new(InMemFile::new(file_id, data.clone())),
             BlockCache::None,
             EncryptionState::Disabled,
         )
