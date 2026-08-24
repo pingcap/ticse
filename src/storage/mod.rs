@@ -1743,7 +1743,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ctx.get_region_id(),
         )
         .unwrap_or(task_id);
-        let res = self.read_pool.spawn_handle(
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.runtime_config.read_reschedule().snapshot();
+        let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let defer_read_query = is_load_based_split_enabled();
                 let query_guard = start_key.as_ref().and_then(|start_key| {
@@ -1821,7 +1824,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let mut reader = mvcc::CloudReader::new(
                         snapshot.get_kvengine_snap().unwrap().clone(),
                         !ctx.get_not_fill_cache(),
-                    );
+                    )
+                    .with_read_reschedule_options(read_reschedule_options);
                     let in_memory_lock_ctx = snapshot.ext().get_txn_ext().cloned().map(|txn_ext| {
                         mvcc::InMemoryLockContext {
                             txn_ext,
@@ -1829,15 +1833,30 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             version: ctx.get_region_epoch().get_version(),
                         }
                     });
-                    let result = reader
-                        .scan_locks(
+                    let filter = |lock: &Lock| lock.ts <= max_ts;
+                    // Keep the synchronous scan when this poll cannot reach a
+                    // cooperative safe point, so callers without fairness pay
+                    // nothing for the checkpoint-capable path.
+                    let result = if tikv_util::cooperative_safe_points_active() {
+                        reader
+                            .scan_locks_async(
+                                in_memory_lock_ctx,
+                                start_key.as_ref(),
+                                end_key.as_ref(),
+                                &filter,
+                                limit,
+                            )
+                            .await
+                    } else {
+                        reader.scan_locks(
                             in_memory_lock_ctx,
                             start_key.as_ref(),
                             end_key.as_ref(),
-                            |lock| lock.ts <= max_ts,
+                            &filter,
                             limit,
                         )
-                        .map_err(txn::Error::from);
+                    }
+                    .map_err(txn::Error::from);
                     statistics.add(&reader.take_statistics());
                     let (kv_pairs, _) = result?;
                     let mut locks = Vec::with_capacity(kv_pairs.len());
@@ -1899,6 +1918,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             priority,
             keyspace_id,
             task_id,
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvScanLock, None),
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
