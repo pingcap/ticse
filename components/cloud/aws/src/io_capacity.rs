@@ -4,8 +4,10 @@
 use std::{collections::HashMap, time::SystemTime};
 
 use async_trait::async_trait;
-use aws_config::{BehaviorVersion, Region, imds::client::Client as ImdsClient};
-use aws_sdk_ec2::{Client, types::InstanceBandwidthWeighting};
+use aws_config::{
+    BehaviorVersion, Region, imds::client::Client as ImdsClient, provider_config::ProviderConfig,
+};
+use aws_sdk_ec2::{Client, config::HttpClient, types::InstanceBandwidthWeighting};
 use cloud::{
     CapacityModificationState, CapacityProbeIssue, Error, InstanceCapacity, IoCapacity,
     IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity,
@@ -37,13 +39,12 @@ pub struct AwsIoCapacityProvider {
 
 impl AwsIoCapacityProvider {
     pub async fn new() -> Result<Self> {
-        let document = ImdsClient::builder()
-            .build()
+        let http_client = new_http_client();
+        let document = new_imds_client(http_client.clone())
             .get("/latest/dynamic/instance-identity/document")
             .await
             .map_err(other)?;
         let identity: IdentityDocument = serde_json::from_str(document.as_ref()).map_err(other)?;
-        let http_client = new_http_client();
         let credentials = new_credentials_provider(http_client.clone());
         let sdk_config = aws_config::defaults(BehaviorVersion::v2024_03_28())
             .region(Region::new(identity.region))
@@ -71,6 +72,11 @@ impl AwsIoCapacityProvider {
         }
         None
     }
+}
+
+fn new_imds_client(http_client: impl HttpClient + 'static) -> ImdsClient {
+    let provider_config = ProviderConfig::without_region().with_http_client(http_client);
+    ImdsClient::builder().configure(&provider_config).build()
 }
 
 #[async_trait]
@@ -309,7 +315,58 @@ fn other(error: impl std::error::Error + Send + Sync + 'static) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use aws_smithy_runtime::client::http::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_types::body::SdkBody;
+    use http::Uri;
+
     use super::*;
+
+    #[tokio::test]
+    async fn imds_client_uses_configured_http_client() {
+        const TOKEN: &str = "test-token";
+        const TOKEN_TTL: &str = "21600";
+        const IDENTITY_DOCUMENT: &str =
+            r#"{"instanceId":"i-0123456789abcdef0","region":"us-west-2"}"#;
+        let http_client = StaticReplayClient::new(vec![
+            ReplayEvent::new(
+                http::Request::builder()
+                    .uri(Uri::from_static("http://169.254.169.254/latest/api/token"))
+                    .method("PUT")
+                    .header("x-aws-ec2-metadata-token-ttl-seconds", TOKEN_TTL)
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(200)
+                    .header("x-aws-ec2-metadata-token-ttl-seconds", TOKEN_TTL)
+                    .body(SdkBody::from(TOKEN))
+                    .unwrap(),
+            ),
+            ReplayEvent::new(
+                http::Request::builder()
+                    .uri(Uri::from_static(
+                        "http://169.254.169.254/latest/dynamic/instance-identity/document",
+                    ))
+                    .method("GET")
+                    .header("x-aws-ec2-metadata-token", TOKEN)
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(200)
+                    .body(SdkBody::from(IDENTITY_DOCUMENT))
+                    .unwrap(),
+            ),
+        ]);
+
+        let document = new_imds_client(http_client.clone())
+            .get("/latest/dynamic/instance-identity/document")
+            .await
+            .unwrap();
+        let identity: IdentityDocument = serde_json::from_str(document.as_ref()).unwrap();
+
+        assert_eq!(identity.instance_id, "i-0123456789abcdef0");
+        assert_eq!(identity.region, "us-west-2");
+        http_client.assert_requests_match(&[]);
+    }
 
     #[test]
     fn maps_nvme_serial_to_volume_id() {
