@@ -1852,7 +1852,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             in_memory_lock_ctx,
                             start_key.as_ref(),
                             end_key.as_ref(),
-                            &filter,
+                            filter,
                             limit,
                         )
                     }
@@ -3904,6 +3904,7 @@ mod tests {
         yielded: AtomicBool,
         pending_prechecks: AtomicUsize,
         admissions: AtomicUsize,
+        admitted_task_types: Mutex<Vec<u8>>,
     }
 
     struct FairCpuCheckpointTestPermit {
@@ -3938,10 +3939,11 @@ mod tests {
         fn admit(
             &self,
             _keyspace_id: u32,
-            _task_type: u8,
+            task_type: u8,
             _deadline: Option<std::time::Instant>,
         ) -> FairAdmitOutcome {
             self.state.admissions.fetch_add(1, Ordering::SeqCst);
+            self.state.admitted_task_types.lock().push(task_type);
             FairAdmitOutcome::Admitted(Box::new(FairCpuCheckpointTestPermit {
                 state: self.state.clone(),
             }))
@@ -4186,6 +4188,62 @@ mod tests {
         assert_eq!(last.0.as_slice(), b"k002");
         assert_eq!(last.1.as_slice(), b"k002");
         assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_scan_lock_uses_fair_cpu_admission_metadata() {
+        let state = Arc::new(FairCpuCheckpointTestState::default());
+        let controller = Arc::new(FairCpuCheckpointTestController {
+            state: state.clone(),
+        });
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let tls_engine = Arc::new(std::sync::Mutex::new(storage.get_engine()));
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("scan-lock-fair-cpu-test")
+            .thread_count(1, 1, 1)
+            .after_start(move || {
+                crate::storage::kv::set_tls_engine(tls_engine.lock().unwrap().clone());
+            })
+            .before_stop(|| unsafe {
+                crate::storage::kv::destroy_tls_engine::<BTreeEngine>();
+            });
+        let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
+        storage.read_pool = ReadPoolHandle::Yatp {
+            remote: pool.remote().clone(),
+            keyspace_fair_queue: Some(keyspace_fair_queue),
+            fair_global_cpu_admission_enabled: true,
+            fair_global_cpu_admission_controller: None,
+            fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
+            fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
+            keyspace_metrics: None,
+            running_tasks: IntGauge::new(
+                "scan_lock_fair_cpu_test_running_tasks",
+                "ScanLock fair CPU test running tasks",
+            )
+            .unwrap(),
+            running_threads: IntGauge::new(
+                "scan_lock_fair_cpu_test_running_threads",
+                "ScanLock fair CPU test running threads",
+            )
+            .unwrap(),
+            max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
+            pool_size: Arc::new(AtomicUsize::new(1)),
+        };
+
+        let locks =
+            block_on(storage.scan_lock(Context::default(), 10.into(), None, None, 1)).unwrap();
+
+        assert!(locks.is_empty());
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.admitted_task_types.lock().as_slice(),
+            &[FairCpuTaskType::KvScanLock as u8]
+        );
     }
 
     #[test]
