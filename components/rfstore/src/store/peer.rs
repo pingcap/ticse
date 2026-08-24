@@ -2721,6 +2721,17 @@ impl PreprocessRef<'_> {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return Err(err);
         }
+        let shard_meta = self.shard_meta();
+        if shard_meta.seq >= entry.index {
+            // Duplicated split should happen only in restore snapshot. In this scene, the
+            // split must be denied by txn file locks. So skip preprocess & apply.
+            info!(
+                "{} preprocess_pending_splits: skip duplicated req", tag;
+                "meta_seq" => shard_meta.seq,
+                "entry.index" => entry.index,
+            );
+            return Ok(());
+        }
         if let Err(err) = crate::store::peer_fsm::ensure_legacy_extra_cf_split_safe(
             ctx.cfg.allow_legacy_extra_cf_split,
             self.get_preprocessed_region(),
@@ -2732,17 +2743,6 @@ impl PreprocessRef<'_> {
         ) {
             record_legacy_extra_cf_split_denied("preprocess_pending_splits");
             return Err(err);
-        }
-        let shard_meta = self.shard_meta();
-        if shard_meta.seq >= entry.index {
-            // Duplicated split should happen only in restore snapshot. In this scene, the
-            // split must be denied by txn file locks. So skip preprocess & apply.
-            info!(
-                "{} preprocess_pending_splits: skip duplicated req", tag;
-                "meta_seq" => shard_meta.seq,
-                "entry.index" => entry.index,
-            );
-            return Ok(());
         }
         if shard_meta.has_txn_file_locks() {
             // Keep this path side-effect free. Periodic split-check ticks may
