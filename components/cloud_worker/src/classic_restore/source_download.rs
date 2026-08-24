@@ -72,10 +72,7 @@ where
     EmitFile: FnMut(BuiltCseSst) -> kvengine::Result<()>,
 {
     let downloaded = download_rewritten_legacy_ssts(importer.clone(), plan, speed_limiter).await?;
-    let DownloadedLegacySsts {
-        source,
-        mut cleanup,
-    } = downloaded;
+    let (source, cleanup) = downloaded.into_source_and_cleanup();
 
     let build_result = build_cse_ssts_from_rewritten_legacy(
         importer,
@@ -89,12 +86,28 @@ where
     finish_with_cleanup(build_result, cleanup_result)
 }
 
-struct DownloadedLegacySsts {
+/// Rewritten source metadata paired with ownership of its importer files.
+pub(super) struct DownloadedLegacySsts {
     source: RewrittenLegacySsts,
     cleanup: ImporterFilesCleanup,
 }
 
-async fn download_rewritten_legacy_ssts(
+impl DownloadedLegacySsts {
+    /// Separates the rewritten source from its importer-file cleanup owner.
+    ///
+    /// The returned cleanup guard must remain alive until all source consumers
+    /// finish. It can then be cleaned explicitly, while drop remains the
+    /// cancellation and unwind fallback.
+    pub(super) fn into_source_and_cleanup(
+        self,
+    ) -> (RewrittenLegacySsts, ImporterFilesCleanup) {
+        (self.source, self.cleanup)
+    }
+}
+
+/// Downloads every planned source object and returns rewritten SST metadata
+/// together with ownership of all attempted importer files.
+pub(super) async fn download_rewritten_legacy_ssts(
     importer: Arc<SstImporter>,
     plan: &LegacySstDownloadPlan,
     speed_limiter: Limiter,
@@ -203,7 +216,8 @@ fn validate_download_plan(
     Ok(())
 }
 
-struct ImporterFilesCleanup {
+/// Owns transient importer files created by one classic restore execution.
+pub(super) struct ImporterFilesCleanup {
     importer: Arc<SstImporter>,
     metas: Vec<SstMeta>,
 }
@@ -220,7 +234,15 @@ impl ImporterFilesCleanup {
         self.metas.push(meta);
     }
 
-    fn cleanup(&mut self) -> rfstore::Result<()> {
+    /// Explicitly cleans every tracked importer file and consumes this guard.
+    ///
+    /// Failed deletes remain tracked until this method returns, so the guard's
+    /// drop fallback retries them once before logging any remaining failure.
+    pub(super) fn cleanup(mut self) -> rfstore::Result<()> {
+        self.cleanup_tracked()
+    }
+
+    fn cleanup_tracked(&mut self) -> rfstore::Result<()> {
         let mut failed_metas = Vec::new();
         let mut errors = Vec::new();
         for meta in std::mem::take(&mut self.metas) {
@@ -259,7 +281,8 @@ impl Drop for ImporterFilesCleanup {
     }
 }
 
-fn finish_with_cleanup<T>(
+/// Returns the operation error in preference to a simultaneous cleanup error.
+pub(super) fn finish_with_cleanup<T>(
     operation_result: rfstore::Result<T>,
     cleanup_result: rfstore::Result<()>,
 ) -> rfstore::Result<T> {
@@ -313,7 +336,7 @@ mod tests {
                 Limiter::new(f64::INFINITY),
             ))
             .unwrap();
-        let source = &downloaded.source;
+        let (source, cleanup) = downloaded.into_source_and_cleanup();
 
         assert_eq!(source.write_ssts.len(), 2);
         assert_eq!(source.default_ssts.len(), 2);
@@ -356,9 +379,35 @@ mod tests {
                 .all(|meta| fixture.importer.exist(meta))
         );
 
-        // The owned download result is also the cancellation/unwind cleanup
-        // boundary when the caller cannot reach explicit cleanup.
-        drop(downloaded);
+        // The guard remains the cancellation/unwind cleanup boundary after the
+        // rewritten source has been moved to its next consumer.
+        drop(cleanup);
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_downloaded_files_support_one_explicit_cleanup() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (plan, _) = fixture.download_plan();
+        let runtime = runtime();
+
+        let downloaded = runtime
+            .block_on(download_rewritten_legacy_ssts(
+                fixture.importer.clone(),
+                &plan,
+                Limiter::new(f64::INFINITY),
+            ))
+            .unwrap();
+        let (source, cleanup) = downloaded.into_source_and_cleanup();
+        assert!(
+            source
+                .write_ssts
+                .iter()
+                .chain(&source.default_ssts)
+                .all(|meta| fixture.importer.exist(meta))
+        );
+
+        cleanup.cleanup().unwrap();
         fixture.assert_importer_clean(&plan);
     }
 
