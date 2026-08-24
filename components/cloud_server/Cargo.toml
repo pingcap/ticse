@@ -23,8 +23,10 @@ testexport = [
 nortcheck = []
 
 [dependencies]
+aliyun = { workspace = true }
 api_version = { workspace = true }
 async-stream = { workspace = true }
+aws = { workspace = true, features = ["io-capacity"] }
 backtrace = { workspace = true }
 backup = { workspace = true }
 builtin_dfs = { workspace = true }
@@ -33,6 +35,7 @@ causal_ts = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
 clap = "2.32"
+cloud = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }

@@ -451,6 +451,11 @@
 ## reject all write requests with `ServerIsBusy` error. 
 # hard-pending-compaction-bytes-limit = "1024GB"
 
+[storage.io-capacity]
+## Periodically publish cloud-reported disk and instance I/O capacity.
+## This setting requires a restart.
+# enabled = false
+
 [storage.io-rate-limit]
 ## Maximum I/O bytes that this server can write to or read from disk (determined by mode)
 ## in one second. Internally it prefers throttling background operations over foreground

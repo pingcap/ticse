@@ -440,6 +440,25 @@ impl TikvServer {
             master_key,
             security_mgr.clone(),
         );
+        let mut io_capacity_data_paths = vec![Self::kv_engine_path(&config)];
+        io_capacity_data_paths.extend(config.kvengine.extra_dirs.iter().map(PathBuf::from));
+        let mut io_capacity_raft_paths = vec![PathBuf::from(&config.raft_store.raftdb_path)];
+        io_capacity_raft_paths.extend(
+            [
+                &config.rfengine.wal_sync_dir,
+                &config.rfengine.wal_secondary_dir,
+            ]
+            .iter()
+            .copied()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        );
+        crate::io_capacity::spawn(
+            dfs.get_runtime(),
+            config.storage.io_capacity.enabled,
+            io_capacity_data_paths,
+            io_capacity_raft_paths,
+        );
         if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
             let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
             let delay = max_leader_lease.saturating_sub(engine_init_instant.elapsed());
