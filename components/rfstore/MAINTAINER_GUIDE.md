@@ -791,6 +791,14 @@ Split flow (high level).
   `schedule_ask_split` and `validate_split_region` are leader-local checks,
   while `preprocess_pending_splits` is replay/apply-side and can run on
   replicas.
+- Legacy EXTRA_CF split safety uses the same three phases. Internal API v2
+  transaction-keyspace split keys are rejected, including nonzero keyspaces;
+  exact four-byte keyspace-boundary keys remain allowed for provisioning.
+  `tikv_rfstore_legacy_extra_cf_split_denied_total` records denials by phase.
+- `raftstore.allow-legacy-extra-cf-split` defaults to false. It may be enabled
+  only as a coordinated cluster-wide transition after a durable drain or
+  prefix-free proof; split scheduling must remain stopped while Store configs
+  differ.
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
