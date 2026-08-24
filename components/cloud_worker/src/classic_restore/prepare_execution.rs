@@ -49,6 +49,9 @@ impl PublishedPrepareExecution {
 /// bounded decoding and referenced-size validation, even when cancellation was
 /// already requested. A fresh execution publishes regular SSTs serially and
 /// makes them authoritative only by publishing its canonical manifest last.
+/// While that manifest is absent, the caller must serialize writers for the
+/// exact execution identity; ordinary target PUT does not provide fencing.
+/// Calls that find an existing manifest may replay it concurrently.
 pub async fn prepare_execution(
     importer: Arc<SstImporter>,
     plan: &LegacySstDownloadPlan,

@@ -1159,9 +1159,12 @@ async fn read_control_object(
 
 /// Publishes canonical PreparedResult bytes as the final control object.
 ///
-/// Existing exact bytes are an idempotent success. Existing malformed or
-/// different bytes are never overwritten. As with SST publication, an
-/// ambiguous PUT is read back and permits at most one byte-identical retry.
+/// Existing exact bytes are an idempotent success. In a serialized call,
+/// existing malformed or different bytes are never overwritten. The caller
+/// must guarantee a single writer while this execution's object is absent;
+/// ordinary PUT cannot fence two concurrent fresh writers. As with SST
+/// publication, an ambiguous PUT is read back and permits at most one
+/// byte-identical retry.
 pub async fn publish_prepared_result(
     runtime: &ValidatedTargetRuntime<'_>,
     identity: &PrepareExecutionIdentity,
