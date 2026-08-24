@@ -250,10 +250,7 @@ mod tests {
         Rewind,
         Allocate(u64),
         Next(Vec<u8>),
-        Select {
-            smallest: Vec<u8>,
-            biggest: Vec<u8>,
-        },
+        Select { smallest: Vec<u8>, biggest: Vec<u8> },
         Emit(u64),
     }
 
@@ -312,13 +309,7 @@ mod tests {
     }
 
     fn build_options(max_table_size: usize) -> LegacyIngestFileBuildOptions {
-        LegacyIngestFileBuildOptions::new(
-            4 * 1024,
-            max_table_size,
-            1,
-            ChecksumType::Crc32c,
-            None,
-        )
+        LegacyIngestFileBuildOptions::new(4 * 1024, max_table_size, 1, ChecksumType::Crc32c, None)
     }
 
     fn collect_table_rows(table: &SsTable) -> Vec<(Vec<u8>, Vec<u8>, u64)> {
@@ -557,7 +548,10 @@ mod tests {
             &finished_files[0].data[regular_table_size..],
             expected_footer.as_slice()
         );
-        assert_eq!(finished_files[1].data.as_ref(), table_regular_data.as_slice());
+        assert_eq!(
+            finished_files[1].data.as_ref(),
+            table_regular_data.as_slice()
+        );
         for (output, finished) in outputs.iter().zip(&finished_files) {
             assert_eq!(output.id, finished.id);
             assert_eq!(output.smallest, finished.smallest);
@@ -602,10 +596,8 @@ mod tests {
     #[test]
     fn test_build_next_rejects_eof_without_advancing_stream() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let mut entries = TestIterator::new(
-            &[(b"key".as_slice(), b"value".as_slice())],
-            events.clone(),
-        );
+        let mut entries =
+            TestIterator::new(&[(b"key".as_slice(), b"value".as_slice())], events.clone());
         let mut stream = LegacyIngestTableStream::new(&mut entries, &build_options(0));
         stream.build_next(301).unwrap();
         assert!(!stream.has_next());

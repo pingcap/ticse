@@ -23,8 +23,7 @@ const MAX_PREPARED_RESULT_WIRE_FIELDS: usize = 5 + 4 * MAX_PREPARED_RESULT_OUTPU
 const MAX_PROTOBUF_FIELD_NUMBER: u64 = (1 << 29) - 1;
 const RESTORE_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/restore-path/v1\0";
 const TASK_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/task-path/v1\0";
-const PREPARE_EXECUTION_PATH_DOMAIN: &[u8] =
-    b"tikv/classic-restore/prepare-execution-path/v1\0";
+const PREPARE_EXECUTION_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/prepare-execution-path/v1\0";
 const PREPARED_RESULT_HASH_DOMAIN: &[u8] = b"tikv/classic-restore/prepared-result/v1\0";
 
 #[allow(unknown_lints)]
@@ -93,7 +92,8 @@ pub enum PreparedResultError {
         actual: usize,
         expected: usize,
     },
-    /// Wire preflight or the protobuf parser rejected bytes before domain validation.
+    /// Wire preflight or the protobuf parser rejected bytes before domain
+    /// validation.
     #[error("cannot decode prepared result protobuf: {0}")]
     WireDecode(String),
     /// The protobuf runtime could not encode the private wire DTO.
@@ -230,10 +230,7 @@ impl fmt::Debug for PreparedResultV1 {
             .debug_struct("PreparedResultV1")
             .field("restore_id_len", &self.identity.restore_id.len())
             .field("task_id_len", &self.identity.task_id.len())
-            .field(
-                "prepare_execution_id",
-                &self.identity.prepare_execution_id,
-            )
+            .field("prepare_execution_id", &self.identity.prepare_execution_id)
             .field("output_count", &self.outputs.len())
             .finish_non_exhaustive()
     }
@@ -376,12 +373,13 @@ struct WireBudget {
 
 impl WireBudget {
     fn record_field(&mut self) -> PreparedResultResult<()> {
-        self.fields = self.fields.checked_add(1).ok_or(
-            PreparedResultError::WireFieldBudgetExceeded {
-                actual: usize::MAX,
-                max: MAX_PREPARED_RESULT_WIRE_FIELDS,
-            },
-        )?;
+        self.fields =
+            self.fields
+                .checked_add(1)
+                .ok_or(PreparedResultError::WireFieldBudgetExceeded {
+                    actual: usize::MAX,
+                    max: MAX_PREPARED_RESULT_WIRE_FIELDS,
+                })?;
         if self.fields > MAX_PREPARED_RESULT_WIRE_FIELDS {
             return Err(PreparedResultError::WireFieldBudgetExceeded {
                 actual: self.fields,
@@ -392,12 +390,13 @@ impl WireBudget {
     }
 
     fn record_output(&mut self) -> PreparedResultResult<()> {
-        self.outputs = self.outputs.checked_add(1).ok_or(
-            PreparedResultError::TooManyOutputs {
+        self.outputs = self
+            .outputs
+            .checked_add(1)
+            .ok_or(PreparedResultError::TooManyOutputs {
                 actual: usize::MAX,
                 max: MAX_PREPARED_RESULT_OUTPUTS,
-            },
-        )?;
+            })?;
         if self.outputs > MAX_PREPARED_RESULT_OUTPUTS {
             return Err(PreparedResultError::TooManyOutputs {
                 actual: self.outputs,
@@ -425,9 +424,10 @@ impl<'a> WireCursor<'a> {
     fn read_varint(&mut self) -> PreparedResultResult<u64> {
         let mut value = 0u64;
         for byte_index in 0..10 {
-            let byte = *self.bytes.get(self.position).ok_or_else(|| {
-                malformed_wire("truncated varint")
-            })?;
+            let byte = *self
+                .bytes
+                .get(self.position)
+                .ok_or_else(|| malformed_wire("truncated varint"))?;
             self.position += 1;
             if byte_index == 9 && byte > 1 {
                 return Err(malformed_wire("varint overflows u64"));
@@ -532,8 +532,7 @@ pub fn prepared_result_relative_path(
 
     let mut execution_key = task_key;
     execution_key.extend_from_slice(&identity.prepare_execution_id.to_be_bytes());
-    let execution_path_id =
-        digest_hex_with_domain(PREPARE_EXECUTION_PATH_DOMAIN, &execution_key)?;
+    let execution_path_id = digest_hex_with_domain(PREPARE_EXECUTION_PATH_DOMAIN, &execution_key)?;
 
     Ok(PreparedResultRelativePath(format!(
         "restore-staging/v1/{restore_path_id}/{task_path_id}/executions/\
@@ -679,12 +678,11 @@ fn append_length_prefixed(
     field: &'static str,
     value: &[u8],
 ) -> PreparedResultResult<()> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        PreparedResultError::IdentityLengthOverflow {
+    let length =
+        u32::try_from(value.len()).map_err(|_| PreparedResultError::IdentityLengthOverflow {
             field,
             actual: value.len(),
-        }
-    })?;
+        })?;
     target.extend_from_slice(&length.to_be_bytes());
     target.extend_from_slice(value);
     Ok(())
@@ -798,7 +796,10 @@ mod tests {
         let shared = canonical.bytes();
         assert_eq!(shared.as_ref(), canonical.as_bytes());
         assert_eq!(shared.as_ptr(), canonical.as_bytes().as_ptr());
-        assert_eq!(canonical.clone().into_bytes().as_ref(), canonical.as_bytes());
+        assert_eq!(
+            canonical.clone().into_bytes().as_ref(),
+            canonical.as_bytes()
+        );
     }
 
     #[test]
@@ -962,15 +963,15 @@ mod tests {
     #[test]
     fn test_wire_preflight_rejects_malformed_tags_and_lengths() {
         let malformed = vec![
-            vec![0x00],                         // field number zero
-            vec![0x0b],                         // start group
-            vec![0x0c],                         // end group
-            vec![0x0e],                         // reserved wire type 6
-            vec![0x0f],                         // reserved wire type 7
-            vec![0x30, 0x00],                   // outputs with varint wire type
-            vec![0x80],                         // truncated varint
-            vec![0x09, 0, 0, 0, 0, 0, 0, 0],   // truncated fixed64
-            vec![0x12, 0x02, 0x00],             // truncated length-delimited
+            vec![0x00],                      // field number zero
+            vec![0x0b],                      // start group
+            vec![0x0c],                      // end group
+            vec![0x0e],                      // reserved wire type 6
+            vec![0x0f],                      // reserved wire type 7
+            vec![0x30, 0x00],                // outputs with varint wire type
+            vec![0x80],                      // truncated varint
+            vec![0x09, 0, 0, 0, 0, 0, 0, 0], // truncated fixed64
+            vec![0x12, 0x02, 0x00],          // truncated length-delimited
             vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02],
         ];
         for bytes in malformed {
@@ -1026,8 +1027,7 @@ mod tests {
         );
 
         let mut encoded = wire_from_domain(&sample_result());
-        encoded.mut_outputs()[0]
-            .set_physical_sha256(vec![0; PREPARED_RESULT_SHA256_LENGTH - 1]);
+        encoded.mut_outputs()[0].set_physical_sha256(vec![0; PREPARED_RESULT_SHA256_LENGTH - 1]);
         assert!(matches!(
             decode_error(&encode_wire(&encoded)),
             PreparedResultError::InvalidHashLength {
@@ -1184,13 +1184,9 @@ mod tests {
     fn test_output_order_changes_canonical_bytes_and_hash() {
         let first = sample_output(7, 0x22);
         let second = sample_output(8, 0x33);
-        let forward = PreparedResultV1::new(
-            sample_identity(),
-            vec![first.clone(), second.clone()],
-        )
-        .unwrap();
-        let reverse =
-            PreparedResultV1::new(sample_identity(), vec![second, first]).unwrap();
+        let forward =
+            PreparedResultV1::new(sample_identity(), vec![first.clone(), second.clone()]).unwrap();
+        let reverse = PreparedResultV1::new(sample_identity(), vec![second, first]).unwrap();
 
         let forward = encode_prepared_result(&forward).unwrap();
         let reverse = encode_prepared_result(&reverse).unwrap();

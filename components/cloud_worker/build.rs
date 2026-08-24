@@ -53,10 +53,7 @@ fn main() {
             reached_generated_items = true;
         }
         let trimmed = line.trim_start();
-        if trimmed.starts_with("#!")
-            || trimmed.starts_with("//!")
-            || trimmed.starts_with("/*!")
-        {
+        if trimmed.starts_with("#!") || trimmed.starts_with("//!") || trimmed.starts_with("/*!") {
             assert!(
                 !reached_generated_items,
                 "unexpected inner attribute after generated protobuf items"

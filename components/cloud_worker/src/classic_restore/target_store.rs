@@ -18,7 +18,7 @@ use kvengine::{
 use thiserror::Error;
 
 use super::prepared_result::{
-    MAX_PREPARED_RESULT_BYTES, CanonicalPreparedResultV1, PrepareExecutionIdentity,
+    CanonicalPreparedResultV1, MAX_PREPARED_RESULT_BYTES, PrepareExecutionIdentity,
     PreparedResultRelativePath, PreparedSstV1, decode_prepared_result,
     prepared_result_relative_path,
 };
@@ -82,9 +82,9 @@ impl fmt::Debug for PrepareExecutionError {
             Self::Unsupported { feature } => debug
                 .field("category", &"Unsupported")
                 .field("feature", feature),
-            Self::Conflict { object } => debug
-                .field("category", &"Conflict")
-                .field("object", object),
+            Self::Conflict { object } => {
+                debug.field("category", &"Conflict").field("object", object)
+            }
             Self::Corruption { object, reason } => debug
                 .field("category", &"Corruption")
                 .field("object", object)
@@ -296,10 +296,7 @@ fn namespace_fingerprint(
     })
 }
 
-fn append_length_prefixed(
-    output: &mut Vec<u8>,
-    value: &[u8],
-) -> Result<(), PrepareExecutionError> {
+fn append_length_prefixed(output: &mut Vec<u8>, value: &[u8]) -> Result<(), PrepareExecutionError> {
     let len = u32::try_from(value.len())
         .map_err(|_| PrepareExecutionError::invalid("namespace component is too large"))?;
     output.extend_from_slice(&len.to_be_bytes());
@@ -652,18 +649,10 @@ pub trait TargetOutputStore: Send + Sync {
     ) -> Result<Bytes, TargetStoreError>;
 
     /// Reads the exact physical size of one canonical SST object.
-    async fn size_sst(
-        &self,
-        file_id: u64,
-        hint: DfsWriteHint,
-    ) -> Result<u64, TargetStoreError>;
+    async fn size_sst(&self, file_id: u64, hint: DfsWriteHint) -> Result<u64, TargetStoreError>;
 
     /// Writes one complete typed control object.
-    async fn put_control(
-        &self,
-        key: &FullObjectKey,
-        data: Bytes,
-    ) -> Result<(), TargetStoreError>;
+    async fn put_control(&self, key: &FullObjectKey, data: Bytes) -> Result<(), TargetStoreError>;
 
     /// Reads at most `max_bytes` from the start of one typed control object.
     ///
@@ -730,22 +719,14 @@ impl TargetOutputStore for DfsTargetOutputStore {
             .map_err(map_dfs_error)
     }
 
-    async fn size_sst(
-        &self,
-        file_id: u64,
-        hint: DfsWriteHint,
-    ) -> Result<u64, TargetStoreError> {
+    async fn size_sst(&self, file_id: u64, hint: DfsWriteHint) -> Result<u64, TargetStoreError> {
         self.dfs
             .size(file_id, Self::sst_options(hint))
             .await
             .map_err(map_dfs_error)
     }
 
-    async fn put_control(
-        &self,
-        key: &FullObjectKey,
-        data: Bytes,
-    ) -> Result<(), TargetStoreError> {
+    async fn put_control(&self, key: &FullObjectKey, data: Bytes) -> Result<(), TargetStoreError> {
         self.dfs
             .put_object(
                 key.as_str().to_owned(),
@@ -776,10 +757,7 @@ impl TargetOutputStore for DfsTargetOutputStore {
 
     async fn size_control(&self, key: &FullObjectKey) -> Result<u64, TargetStoreError> {
         self.dfs
-            .object_size(
-                key.as_str().to_owned(),
-                CONTROL_OBJECT_FILE_NAME.to_owned(),
-            )
+            .object_size(key.as_str().to_owned(), CONTROL_OBJECT_FILE_NAME.to_owned())
             .await
             .map_err(map_dfs_error)
     }
@@ -816,11 +794,10 @@ impl KvengineTargetFileIdAllocator {
 #[async_trait]
 impl TargetFileIdAllocator for KvengineTargetFileIdAllocator {
     async fn allocate_file_id(&self) -> Result<u64, PrepareExecutionError> {
-        let ids = self
-            .allocator
-            .alloc_id_async(1)
-            .await
-            .map_err(|error| PrepareExecutionError::dependency("allocate target file ID", error))?;
+        let ids =
+            self.allocator.alloc_id_async(1).await.map_err(|error| {
+                PrepareExecutionError::dependency("allocate target file ID", error)
+            })?;
         if ids.len() != 1 || ids[0] == 0 {
             return Err(PrepareExecutionError::dependency(
                 "allocate target file ID",
@@ -877,10 +854,7 @@ impl TargetDfsAccess {
         ))
     }
 
-    fn prepared_result_key(
-        &self,
-        relative_path: &PreparedResultRelativePath,
-    ) -> FullObjectKey {
+    fn prepared_result_key(&self, relative_path: &PreparedResultRelativePath) -> FullObjectKey {
         FullObjectKey(format!(
             "{}/{}",
             self.namespace.effective_prefix,
@@ -1002,9 +976,8 @@ pub async fn publish_sst(
     let size = u64::try_from(data.len())
         .map_err(|_| PrepareExecutionError::invalid("published SST is too large"))?;
     let physical_sha256 = physical_sha256(&data)?;
-    let prepared_sst = PreparedSstV1::new(file_id, size, physical_sha256).map_err(|_| {
-        PrepareExecutionError::invalid("published SST descriptor is invalid")
-    })?;
+    let prepared_sst = PreparedSstV1::new(file_id, size, physical_sha256)
+        .map_err(|_| PrepareExecutionError::invalid("published SST descriptor is invalid"))?;
 
     if runtime
         .dfs
@@ -1116,9 +1089,9 @@ fn physical_sha256(bytes: &[u8]) -> Result<[u8; 32], PrepareExecutionError> {
     let digest = file_system::sha256(bytes).map_err(|error| {
         PrepareExecutionError::source_or_build("compute physical SST SHA-256", error)
     })?;
-    digest.try_into().map_err(|_| {
-        PrepareExecutionError::invalid("physical SST SHA-256 has an invalid length")
-    })
+    digest
+        .try_into()
+        .map_err(|_| PrepareExecutionError::invalid("physical SST SHA-256 has an invalid length"))
 }
 
 /// Reads the exact execution-scoped manifest object with a bounded allocation.
@@ -1126,9 +1099,8 @@ pub async fn read_prepared_result_bytes(
     runtime: &ValidatedTargetRuntime<'_>,
     identity: &PrepareExecutionIdentity,
 ) -> Result<Option<Bytes>, PrepareExecutionError> {
-    let relative_path = prepared_result_relative_path(identity).map_err(|_| {
-        PrepareExecutionError::invalid("prepared result path identity is invalid")
-    })?;
+    let relative_path = prepared_result_relative_path(identity)
+        .map_err(|_| PrepareExecutionError::invalid("prepared result path identity is invalid"))?;
     let key = runtime.dfs.prepared_result_key(&relative_path);
     read_control_object(runtime.dfs.output_store.as_ref(), &key).await
 }
@@ -1158,9 +1130,9 @@ async fn read_control_object(
             reason: "object is empty",
         });
     }
-    let max_read = announced_size.checked_add(1).ok_or_else(|| {
-        PrepareExecutionError::invalid("prepared result read bound overflowed")
-    })?;
+    let max_read = announced_size
+        .checked_add(1)
+        .ok_or_else(|| PrepareExecutionError::invalid("prepared result read bound overflowed"))?;
 
     let bytes = match store.read_control(key, max_read).await {
         Ok(bytes) => bytes,
@@ -1198,9 +1170,8 @@ pub async fn publish_prepared_result(
     decode_prepared_result(prepared_result.as_bytes(), identity).map_err(|_| {
         PrepareExecutionError::invalid("canonical prepared result does not match its identity")
     })?;
-    let relative_path = prepared_result_relative_path(identity).map_err(|_| {
-        PrepareExecutionError::invalid("prepared result path identity is invalid")
-    })?;
+    let relative_path = prepared_result_relative_path(identity)
+        .map_err(|_| PrepareExecutionError::invalid("prepared result path identity is invalid"))?;
     let key = runtime.dfs.prepared_result_key(&relative_path);
     let frozen = prepared_result.bytes();
 
@@ -1230,11 +1201,7 @@ pub async fn publish_prepared_result(
             if let Some(existing) =
                 read_control_object(runtime.dfs.output_store.as_ref(), &key).await?
             {
-                verify_existing_prepared_result(
-                    &existing,
-                    prepared_result.as_bytes(),
-                    identity,
-                )?;
+                verify_existing_prepared_result(&existing, prepared_result.as_bytes(), identity)?;
                 Ok(prepared_result.hash())
             } else {
                 Err(PrepareExecutionError::dependency(
@@ -1341,11 +1308,7 @@ mod tests {
 
     impl ScriptedStore {
         fn push_sst_put_actions(&self, actions: impl IntoIterator<Item = PutAction>) {
-            self.state
-                .lock()
-                .unwrap()
-                .sst_put_actions
-                .extend(actions);
+            self.state.lock().unwrap().sst_put_actions.extend(actions);
         }
 
         fn push_control_put_actions(&self, actions: impl IntoIterator<Item = PutAction>) {
@@ -1357,11 +1320,7 @@ mod tests {
         }
 
         fn push_sst_size_actions(&self, actions: impl IntoIterator<Item = SizeAction>) {
-            self.state
-                .lock()
-                .unwrap()
-                .sst_size_actions
-                .extend(actions);
+            self.state.lock().unwrap().sst_size_actions.extend(actions);
         }
 
         fn push_control_size_actions(&self, actions: impl IntoIterator<Item = SizeAction>) {
@@ -1403,7 +1362,11 @@ mod tests {
                 data: data.clone(),
                 hint,
             });
-            match state.sst_put_actions.pop_front().unwrap_or(PutAction::Success) {
+            match state
+                .sst_put_actions
+                .pop_front()
+                .unwrap_or(PutAction::Success)
+            {
                 PutAction::Success => {
                     state.data.insert(file_id, data);
                     Ok(())
@@ -1457,9 +1420,7 @@ mod tests {
                     .map(|data| data.len() as u64)
                     .ok_or(TargetStoreError::NotFound),
                 SizeAction::Value(size) => Ok(size),
-                SizeAction::Dependency => {
-                    Err(TargetStoreError::dependency(ScriptedStoreFailure))
-                }
+                SizeAction::Dependency => Err(TargetStoreError::dependency(ScriptedStoreFailure)),
             }
         }
 
@@ -1525,9 +1486,7 @@ mod tests {
                     .map(|data| data.len() as u64)
                     .ok_or(TargetStoreError::NotFound),
                 SizeAction::Value(size) => Ok(size),
-                SizeAction::Dependency => {
-                    Err(TargetStoreError::dependency(ScriptedStoreFailure))
-                }
+                SizeAction::Dependency => Err(TargetStoreError::dependency(ScriptedStoreFailure)),
             }
         }
     }
@@ -1555,7 +1514,10 @@ mod tests {
         async fn allocate_file_id(&self) -> Result<u64, PrepareExecutionError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.ids.lock().unwrap().pop_front().ok_or_else(|| {
-                PrepareExecutionError::dependency("allocate scripted file ID", InvalidFileIdAllocation)
+                PrepareExecutionError::dependency(
+                    "allocate scripted file ID",
+                    InvalidFileIdAllocation,
+                )
             })
         }
     }
@@ -1635,7 +1597,10 @@ mod tests {
         let explicit_default = namespace("default");
         assert_eq!(implicit_default.backend(), TargetBackend::S3);
         assert_eq!(implicit_default.effective_prefix(), "default");
-        assert_eq!(implicit_default.fingerprint(), explicit_default.fingerprint());
+        assert_eq!(
+            implicit_default.fingerprint(),
+            explicit_default.fingerprint()
+        );
         assert_eq!(
             hex::encode(implicit_default.fingerprint()),
             "c7abf8b7fc9bcabef2444ed797d5a708c13d82d8b39c4291c139086b47ffbe2e"
@@ -1645,14 +1610,16 @@ mod tests {
         assert_ne!(implicit_default.fingerprint(), changed_prefix.fingerprint());
         assert!(TargetBackend::try_from("S3").is_err());
         assert!(TargetBackend::try_from("local").is_err());
-        assert!(TargetNamespaceDescriptor::new(
-            TargetBackend::S3,
-            "endpoint-secret-free".to_owned(),
-            "bucket".to_owned(),
-            "/bad".to_owned(),
-            1,
-        )
-        .is_err());
+        assert!(
+            TargetNamespaceDescriptor::new(
+                TargetBackend::S3,
+                "endpoint-secret-free".to_owned(),
+                "bucket".to_owned(),
+                "/bad".to_owned(),
+                1,
+            )
+            .is_err()
+        );
         assert!(matches!(
             TargetNamespaceDescriptor::new(
                 TargetBackend::S3,
@@ -1675,10 +1642,8 @@ mod tests {
         #[error("sensitive endpoint and object key: secret/key")]
         struct SensitiveDependency;
 
-        let prepare_error = PrepareExecutionError::dependency(
-            "publish target object",
-            SensitiveDependency,
-        );
+        let prepare_error =
+            PrepareExecutionError::dependency("publish target object", SensitiveDependency);
         let debug = format!("{prepare_error:?}");
         assert!(debug.contains("Dependency"));
         assert!(debug.contains("publish target object"));
@@ -1689,10 +1654,8 @@ mod tests {
         assert!(!display.contains("secret/key"));
         assert!(std::error::Error::source(&prepare_error).is_none());
 
-        let build_error = PrepareExecutionError::source_or_build(
-            "convert source SST",
-            SensitiveDependency,
-        );
+        let build_error =
+            PrepareExecutionError::source_or_build("convert source SST", SensitiveDependency);
         assert!(!format!("{build_error:?}").contains("secret/key"));
         assert!(!build_error.to_string().contains("secret/key"));
         assert!(std::error::Error::source(&build_error).is_none());
@@ -1727,7 +1690,10 @@ mod tests {
             &target_runtime,
         )
         .unwrap_err();
-        assert!(matches!(error, PrepareExecutionError::TargetMismatch { .. }));
+        assert!(matches!(
+            error,
+            PrepareExecutionError::TargetMismatch { .. }
+        ));
         assert_untouched(&store, &allocator);
 
         let error = preflight_target(
@@ -1744,7 +1710,10 @@ mod tests {
             &target_runtime,
         )
         .unwrap_err();
-        assert!(matches!(error, PrepareExecutionError::TargetMismatch { .. }));
+        assert!(matches!(
+            error,
+            PrepareExecutionError::TargetMismatch { .. }
+        ));
         assert_untouched(&store, &allocator);
 
         let unsupported_store = Arc::new(ScriptedStore::default());
@@ -1912,10 +1881,7 @@ mod tests {
     async fn test_publish_sst_fails_closed_after_two_unconfirmed_puts() {
         let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
-        store.push_sst_put_actions([
-            PutAction::FailBeforeCommit,
-            PutAction::FailBeforeCommit,
-        ]);
+        store.push_sst_put_actions([PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]);
         let target_runtime = runtime(
             ns.clone(),
             8,
@@ -2061,7 +2027,10 @@ mod tests {
             panic!("expected the manifest PUT after the exact pre-read");
         };
         assert_eq!(data.as_ref(), canonical.as_bytes());
-        assert!(key.as_str().starts_with("restore-target/restore-staging/v1/"));
+        assert!(
+            key.as_str()
+                .starts_with("restore-target/restore-staging/v1/")
+        );
         assert!(!key.as_str().contains("restore-target/restore-target/"));
     }
 
@@ -2176,10 +2145,7 @@ mod tests {
     async fn test_publish_prepared_result_fails_after_two_unconfirmed_puts() {
         let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
-        store.push_control_put_actions([
-            PutAction::FailBeforeCommit,
-            PutAction::FailBeforeCommit,
-        ]);
+        store.push_control_put_actions([PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]);
         let target_runtime = runtime(
             ns.clone(),
             8,
@@ -2237,10 +2203,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, PrepareExecutionError::Corruption { .. }));
-        assert!(!corrupt_store
-            .events()
-            .iter()
-            .any(|event| matches!(event, StoreEvent::PutControl { .. })));
+        assert!(
+            !corrupt_store
+                .events()
+                .iter()
+                .any(|event| matches!(event, StoreEvent::PutControl { .. }))
+        );
 
         let conflicting_store = Arc::new(ScriptedStore::default());
         let conflicting_runtime = runtime(
@@ -2267,19 +2235,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, PrepareExecutionError::Conflict { .. }));
-        assert!(!conflicting_store
-            .events()
-            .iter()
-            .any(|event| matches!(event, StoreEvent::PutControl { .. })));
+        assert!(
+            !conflicting_store
+                .events()
+                .iter()
+                .any(|event| matches!(event, StoreEvent::PutControl { .. }))
+        );
     }
 
     #[tokio::test]
     async fn test_read_prepared_result_bytes_checks_size_before_get() {
         let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
-        store.push_control_size_actions([SizeAction::Value(
-            MAX_PREPARED_RESULT_BYTES as u64 + 1,
-        )]);
+        store.push_control_size_actions([SizeAction::Value(MAX_PREPARED_RESULT_BYTES as u64 + 1)]);
         let target_runtime = runtime(
             ns.clone(),
             8,
@@ -2400,14 +2368,20 @@ mod tests {
             shard_id: u64,
             shard_ver: u64,
         },
-        PutControl { key: String, file_name: String },
+        PutControl {
+            key: String,
+            file_name: String,
+        },
         ReadControl {
             key: String,
             file_name: String,
             start_off: Option<u64>,
             end_off: Option<u64>,
         },
-        SizeControl { key: String, file_name: String },
+        SizeControl {
+            key: String,
+            file_name: String,
+        },
     }
 
     struct RecordingDfs {
@@ -2495,15 +2469,12 @@ mod tests {
             file_name: String,
             opts: GetObjectOptions,
         ) -> dfs::Result<Bytes> {
-            self.events
-                .lock()
-                .unwrap()
-                .push(DfsEvent::ReadControl {
-                    key,
-                    file_name,
-                    start_off: opts.start_off,
-                    end_off: opts.end_off,
-                });
+            self.events.lock().unwrap().push(DfsEvent::ReadControl {
+                key,
+                file_name,
+                start_off: opts.start_off,
+                end_off: opts.end_off,
+            });
             Ok(Bytes::from_static(b"ctl"))
         }
 
@@ -2525,12 +2496,9 @@ mod tests {
             sst_data: Bytes::from_static(b"sst"),
             events: Mutex::new(Vec::new()),
         });
-        let access = TargetDfsAccess::from_dfs(
-            ns,
-            TargetStoreCapabilities::stage5_v1(),
-            dfs.clone(),
-        )
-        .unwrap();
+        let access =
+            TargetDfsAccess::from_dfs(ns, TargetStoreCapabilities::stage5_v1(), dfs.clone())
+                .unwrap();
         let hint = DfsWriteHint::new(42, 7).unwrap();
         let key = FullObjectKey("restore-target/control/prepared.pb".to_owned());
 
@@ -2591,9 +2559,7 @@ mod tests {
         for event in &events[3..] {
             match event {
                 DfsEvent::PutControl { key, file_name }
-                | DfsEvent::ReadControl {
-                    key, file_name, ..
-                }
+                | DfsEvent::ReadControl { key, file_name, .. }
                 | DfsEvent::SizeControl { key, file_name } => {
                     assert_eq!(key, "restore-target/control/prepared.pb");
                     assert_eq!(file_name, CONTROL_OBJECT_FILE_NAME);
@@ -2612,12 +2578,9 @@ mod tests {
             sst_data: Bytes::from_static(b"oversized-object"),
             events: Mutex::new(Vec::new()),
         });
-        let access = TargetDfsAccess::from_dfs(
-            ns,
-            TargetStoreCapabilities::stage5_v1(),
-            dfs.clone(),
-        )
-        .unwrap();
+        let access =
+            TargetDfsAccess::from_dfs(ns, TargetStoreCapabilities::stage5_v1(), dfs.clone())
+                .unwrap();
         let hint = DfsWriteHint::new(42, 7).unwrap();
 
         let bytes = access.output_store.read_sst(77, 9, hint).await.unwrap();

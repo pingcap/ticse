@@ -60,8 +60,9 @@ impl RewrittenLegacyEntries {
 
     /// Borrows the converter as a pull-based regular-table stream.
     ///
-    /// One owner can open this stream exactly once. Dropping the returned stream
-    /// releases the borrow so the owner can be consumed by [`Self::into_result`].
+    /// One owner can open this stream exactly once. Dropping the returned
+    /// stream releases the borrow so the owner can be consumed by
+    /// [`Self::into_result`].
     pub(super) fn table_stream<'a>(
         &'a mut self,
         options: &LegacyIngestFileBuildOptions,
@@ -315,8 +316,7 @@ mod tests {
         let fixture = LegacySstFixture::new();
         let (source, _) = fixture.rewritten_ssts();
         let options = build_options();
-        let mut entries =
-            RewrittenLegacyEntries::new(fixture.importer.clone(), source).unwrap();
+        let mut entries = RewrittenLegacyEntries::new(fixture.importer.clone(), source).unwrap();
         {
             let _stream = entries.table_stream(&options).unwrap().unwrap();
         }
@@ -352,10 +352,7 @@ mod tests {
         .unwrap();
         let mut outputs = Vec::new();
         {
-            let mut stream = entries
-                .table_stream(&build_options())
-                .unwrap()
-                .unwrap();
+            let mut stream = entries.table_stream(&build_options()).unwrap().unwrap();
             let mut file_id = 9100;
             while stream.has_next() {
                 outputs.push(stream.build_next(file_id).unwrap());

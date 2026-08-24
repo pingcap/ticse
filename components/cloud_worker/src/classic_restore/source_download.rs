@@ -98,9 +98,7 @@ impl DownloadedLegacySsts {
     /// The returned cleanup guard must remain alive until all source consumers
     /// finish. It can then be cleaned explicitly, while drop remains the
     /// cancellation and unwind fallback.
-    pub(super) fn into_source_and_cleanup(
-        self,
-    ) -> (RewrittenLegacySsts, ImporterFilesCleanup) {
+    pub(super) fn into_source_and_cleanup(self) -> (RewrittenLegacySsts, ImporterFilesCleanup) {
         (self.source, self.cleanup)
     }
 }
