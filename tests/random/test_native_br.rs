@@ -419,9 +419,9 @@ pub(crate) fn spawn_restore_keyspace(
 
             let mut restored_keyspace = None;
             'inner_retry: for retry in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
-                let Some(remaining) = remaining_timeout(start_time, timeout) else {
+                if remaining_timeout(start_time, timeout).is_none() {
                     break 'next_restore;
-                };
+                }
                 let _guard = target_keyspace_lock_guard.is_none().then(|| {
                     let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                     runtime.block_on(lock.mutex_lock())
@@ -450,7 +450,10 @@ pub(crate) fn spawn_restore_keyspace(
                         source_keyspace,
                         target_keyspace,
                         restore_id,
-                        remaining,
+                        // The restore task runs asynchronously in tikv-worker. Once it is
+                        // submitted, wait with a fresh timeout so the random workload does not
+                        // exit while the task is still mutating the target keyspace.
+                        timeout,
                     ) {
                         Ok((progress, expected)) => {
                             restored_keyspace = Some(restore_keyspace::RestoredKeyspace {
