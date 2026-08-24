@@ -140,6 +140,7 @@ fn test_commit_ts_column_for_interval_and_point_ranges() {
             descriptor,
             ranges,
             None,
+            None,
             true,
             ScanRescheduleOptions::default(),
         )
@@ -173,7 +174,7 @@ fn test_tikv_storage_reused_scanner_updates_load_commit_ts() {
     let engine = cluster.get_kvengine(node_id);
     let snap = engine.get_snap_access(region_id).unwrap();
     let region_snapshot = RegionSnapshot::from_snapshot(snap, None, None);
-    let store = CloudStore::new(region_snapshot, read_ts, TsSet::Empty, true);
+    let store = CloudStore::new(region_snapshot, read_ts, TsSet::Empty, true, false);
     let mut storage = TikvStorage::new(store, false);
 
     // Reuse the same forward scanner while toggling whether commit timestamps
@@ -240,6 +241,7 @@ fn test_reject_commit_ts_with_cse_columnar_features() {
                 descriptor.clone(),
                 vec![],
                 None,
+                None,
                 allow_columnar_scanner,
                 ScanRescheduleOptions::default(),
             );
@@ -290,6 +292,7 @@ fn test_reject_commit_ts_column() {
         false,
         false,
         false,
+        None,
         ScanRescheduleOptions::default(),
     );
     let error = match result {
@@ -360,6 +363,7 @@ fn test_backward_cloud_store_scanner_returns_put_commit_ts_below_many_locks() {
         read_ts,
         None,
         None,
+        false,
         false,
         true,
     )
@@ -461,6 +465,7 @@ fn test_cloud_store_scanner_commit_ts_ignores_lock_and_rollback() {
             read_ts,
             None,
             None,
+            false,
             false,
             true,
         )

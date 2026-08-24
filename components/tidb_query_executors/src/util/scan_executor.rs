@@ -132,7 +132,10 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 // Retrieved one row from point range or non-point range.
                 batch_bytes = batch_bytes.saturating_add(row.key().len() + row.value().len());
 
-                if let Err(e) = self.imp.process_kv_pair(row.key(), row.value(), columns, row.commit_ts()) {
+                if let Err(e) =
+                    self.imp
+                        .process_kv_pair(row.key(), row.value(), columns, row.commit_ts())
+                {
                     // When there are errors in `process_kv_pair`, columns' length may not be
                     // identical. For example, the filling process may be partially done so that
                     // first several columns have N rows while the rest have N-1 rows. Since we do

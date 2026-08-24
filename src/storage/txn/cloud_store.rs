@@ -1286,7 +1286,7 @@ impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
 }
 
 #[cfg(test)]
-mod  tests {
+mod tests {
     use std::{
         sync::{
             Arc,
@@ -1461,7 +1461,7 @@ mod  tests {
             Some(Key::from_raw(&kb.i_to_outer_key(upper))),
             false,
             check_has_newer_ts_data,
-            false
+            false,
         )
         .unwrap()
     }
