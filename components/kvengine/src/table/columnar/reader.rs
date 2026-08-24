@@ -486,6 +486,7 @@ pub(crate) struct ColumnarColumnReader {
     decryption_buf: Vec<u8>,
     packs_filter: Option<Arc<FilterOpResults>>,
     tag: String,
+    loaded_packs: u64,
 }
 
 impl ColumnarColumnReader {
@@ -529,6 +530,7 @@ impl ColumnarColumnReader {
             decryption_buf: vec![],
             packs_filter,
             tag,
+            loaded_packs: 0,
         })
     }
 
@@ -671,6 +673,9 @@ impl ColumnarColumnReader {
                 &mut self.decryption_buf,
             )
             .await?;
+        // Count only successful physical loads; cache hits and filtered packs
+        // do not contribute to late-materialization read statistics.
+        self.loaded_packs = self.loaded_packs.saturating_add(1);
         debug!("{}: load_pack: {}", self.tag(), pack_idx);
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
@@ -944,13 +949,16 @@ impl HybridBatch {
             })?;
             let mut accessor =
                 LateColumnAccessor::new(file, schema, late_column_id, encryption_key.clone())?;
-            skipped_packs = skipped_packs
-                .saturating_add(accessor.count_skipped_packs(candidate_slots, selected_slots)?);
-            if !selected_slots.is_empty() {
+            let total_packs = accessor.count_candidate_packs(candidate_slots)?;
+            let selected_packs = if selected_slots.is_empty() {
+                0
+            } else {
                 accessor
                     .read_slots_into(selected_slots, &mut values)
-                    .await?;
-            }
+                    .await?
+                    .packs_loaded
+            };
+            skipped_packs = skipped_packs.saturating_add(total_packs.saturating_sub(selected_packs));
         }
 
         let mut output = ColumnBuffer::new_from_col_info(col_info);
@@ -964,6 +972,7 @@ impl HybridBatch {
         }
         Ok((output, skipped_packs))
     }
+
 }
 
 /// Reads selected rows from one column without using the cursor-oriented
@@ -1005,37 +1014,30 @@ impl LateColumnAccessor {
         Ok(Self { reader })
     }
 
-    fn count_skipped_packs(
+    fn count_candidate_packs(
         &self,
         candidate_slots: &[LateReadSlot],
-        selected_slots: &[LateReadSlot],
     ) -> crate::table::Result<u64> {
         if self.reader.is_default_val {
             return Ok(0);
         }
 
-        let pack_indexes = |slots: &[LateReadSlot]| -> crate::table::Result<HashSet<usize>> {
-            slots
-                .iter()
-                .map(|slot| {
-                    self.reader
-                        .col_meta
-                        .pack_offsets
-                        .find_pack_idx(slot.physical_row_idx)
-                        .ok_or_else(|| {
-                            table::Error::Other(format!(
-                                "physical row {} is outside late column {}",
-                                slot.physical_row_idx,
-                                self.reader.col_meta.col_info.get_column_id()
-                            ))
-                        })
-                })
-                .collect()
-        };
-
-        let candidate_packs = pack_indexes(candidate_slots)?;
-        let selected_packs = pack_indexes(selected_slots)?;
-        Ok(candidate_packs.difference(&selected_packs).count() as u64)
+        let pack_offsets = &self.reader.col_meta.pack_offsets;
+        let mut candidate_packs =
+            HashSet::with_capacity(candidate_slots.len().min(pack_offsets.num_packs()));
+        for slot in candidate_slots {
+            let pack_idx = pack_offsets
+                .find_pack_idx(slot.physical_row_idx)
+                .ok_or_else(|| {
+                    table::Error::Other(format!(
+                        "physical row {} is outside late column {}",
+                        slot.physical_row_idx,
+                        self.reader.col_meta.col_info.get_column_id()
+                    ))
+                })?;
+            candidate_packs.insert(pack_idx);
+        }
+        Ok(candidate_packs.len() as u64)
     }
 
     /// Materializes all requested rows in `selected_output_idx` order. Every
@@ -1083,6 +1085,7 @@ impl LateColumnAccessor {
             }
         }
 
+        let loaded_packs_before = self.reader.loaded_packs;
         let mut stats = LateColumnReadStats::default();
         if self.reader.is_default_val {
             for slot in slots {
@@ -1117,7 +1120,6 @@ impl LateColumnAccessor {
                         "late column accessor unexpectedly skipped a requested pack".to_string(),
                     ));
                 }
-                stats.packs_loaded = stats.packs_loaded.saturating_add(1);
                 for slot in pack_slots {
                     let row_idx = slot.physical_row_idx as usize;
                     let pack_row_idx =
@@ -1145,6 +1147,11 @@ impl LateColumnAccessor {
                 }
             }
         }
+
+        stats.packs_loaded = self
+            .reader
+            .loaded_packs
+            .saturating_sub(loaded_packs_before);
 
         Ok(stats)
     }
