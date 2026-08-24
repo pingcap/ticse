@@ -283,6 +283,7 @@ struct OnlineSnapshotShardRequest {
 struct OnlineSnapshotAccess {
     store_id: u64,
     snap_access: SnapAccess,
+    term: u64,
     _dump_permit: OwnedSemaphorePermit,
 }
 
@@ -1348,9 +1349,20 @@ impl StatusServer {
         let snap_access = shard
             .try_new_snap_access()
             .map_err(|err| make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        let term = shard
+            .get_property(TERM_KEY)
+            .and_then(|term| term.as_ref().try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| {
+                make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{} has missing or malformed {}", shard.tag(), TERM_KEY),
+                )
+            })?;
         Ok(OnlineSnapshotAccess {
             store_id,
             snap_access,
+            term,
             _dump_permit: dump_permit,
         })
     }
@@ -1381,6 +1393,7 @@ impl StatusServer {
         let OnlineSnapshotAccess {
             store_id,
             snap_access,
+            term,
             _dump_permit,
         } = access;
         let mem_table_kv_size = snap_access.full_mem_table_kv_size();
@@ -1407,7 +1420,7 @@ impl StatusServer {
             let _dump_permit = _dump_permit;
             init_task_local_sync(move || {
                 let mem_data = snap_access.build_full_mem_data();
-                let snap_data = snap_access.marshal_online_snapshot();
+                let snap_data = snap_access.marshal_online_snapshot(term);
                 let mem_data_len = mem_data.len();
                 let snap_data_len = snap_data.len();
                 let mut response = DelegateResponse::default();
@@ -1487,6 +1500,7 @@ impl StatusServer {
         let OnlineSnapshotAccess {
             store_id,
             snap_access,
+            term: _,
             _dump_permit,
         } = access;
         let shard_id = request.shard_id;

@@ -523,9 +523,10 @@ Why:
   reappear. Reconstruction uses the default Crossbeam backend for every CF, so
   large captured values remain supported and all CFs retain one backend.
 - Online metadata uses a dedicated marshal path that records the captured
-  `base_version`, the same `write_sequence` in `Snapshot.data_sequence`, and
-  range-filtered pending delete prefixes. Legacy marshal intentionally leaves
-  the data sequence unset.
+  `base_version`, the same `write_sequence` in `Snapshot.data_sequence`, the
+  shard `TERM_KEY` needed by restore-side lock resolution, and range-filtered
+  pending delete prefixes. Legacy marshal intentionally leaves the data
+  sequence unset.
 - Full-CF capture exposes the cumulative memtable skiplist KV bytes as a cheap,
   conservative input to Store-side memory admission. It excludes txn-file
   contents because the payload carries only their references.

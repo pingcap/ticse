@@ -205,7 +205,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     if !use_builtin_dfs {
         let object_cache = cluster.create_object_cache_randomly();
         let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
-        let active_online_snapshot_sources = Arc::new(Mutex::new(HashSet::new()));
+        let active_source_restores = Arc::new(Mutex::new(HashSet::new()));
         for _ in 0..RESTORE_CONCURRENCY {
             handles.push(spawn_restore_keyspace(
                 cluster.get_pd_client(),
@@ -223,7 +223,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 cluster.tikv_worker_endpoints(),
                 pd_client.get_security_mgr(),
                 switches.online_snapshot_restore_ratio,
-                active_online_snapshot_sources.clone(),
+                active_source_restores.clone(),
             ));
         }
         let load_data_task_timeout =
