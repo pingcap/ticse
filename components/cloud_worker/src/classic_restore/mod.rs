@@ -4,6 +4,7 @@
 mod cse_build;
 mod prepared_result;
 mod source_download;
+mod target_store;
 
 #[cfg(test)]
 mod fixture;
@@ -18,4 +19,11 @@ pub use prepared_result::{
 pub use source_download::{
     LegacySourceContext, LegacySstDownloadInput, LegacySstDownloadPlan,
     build_cse_ssts_from_external_legacy,
+};
+pub use target_store::{
+    BuilderCompatibility, CompressionProfile, CseTableFormat, CseValueFormat, DfsWriteHint,
+    InternalChecksum, KvengineTargetFileIdAllocator, PrepareExecutionError,
+    RegularTableBuildProfile, SegmentationAlgorithm, TARGET_NAMESPACE_LAYOUT_REVISION_V1,
+    TargetBackend, TargetBuildContract, TargetEncryptionProfile, TargetFileIdAllocator,
+    TargetNamespaceDescriptor, TargetRuntimeAccess,
 };
