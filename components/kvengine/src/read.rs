@@ -587,6 +587,7 @@ pub struct SnapAccessCore {
     get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
+    term: Option<Bytes>,
     encryption_key: Option<EncryptionKey>,
     encryption_meta_bytes: Option<Bytes>,
     storage_class_spec: StorageClassSpec,
@@ -613,6 +614,7 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
+            term: shard.get_property(TERM_KEY),
             // Production callers must enter through `try_new_snap_access`, which
             // ensures the key is ready before constructing `SnapAccessCore`.
             encryption_key: shard.try_get_encryption_key().unwrap_or_else(|err| {
@@ -1571,6 +1573,9 @@ impl SnapAccessCore {
         let snapshot = cs.mut_snapshot();
         snapshot.set_base_version(self.base_version);
         snapshot.set_data_sequence(self.write_sequence);
+        if let Some(term) = &self.term {
+            set_shard_property(TERM_KEY, snapshot.mut_properties(), term.to_vec());
+        }
 
         let deleting_prefixes = self
             .deleting_prefixes
@@ -4534,7 +4539,7 @@ mod tests {
     use crate::{
         ChangeSet, DEL_PREFIXES_KEY, DeletePrefixes, ENCRYPTION_META_KEY, EXTRA_CF,
         GLOBAL_SHARD_END_KEY, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange, SnapAccess,
-        TXN_FILE_REF, UserMeta, WRITE_CF,
+        TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, FileType, InMemFs},
@@ -4889,6 +4894,8 @@ mod tests {
             &MasterKey::new(&[1u8; 32]),
             Arc::new(EncryptionKeyManager::new()),
         );
+        let term = 11_u64;
+        shard.set_property(TERM_KEY, &term.to_le_bytes());
 
         let chunk_id = 77;
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
@@ -4955,6 +4962,10 @@ mod tests {
         let snapshot_data = source_snapshot.marshal_online_snapshot();
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&snapshot_data).unwrap();
+        assert_eq!(
+            get_shard_property(TERM_KEY, change_set.get_snapshot().get_properties()),
+            Some(term.to_le_bytes().to_vec())
+        );
         let txn_file_ref_data =
             get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties())
                 .expect("online snapshot must carry unresolved txn-file refs");
