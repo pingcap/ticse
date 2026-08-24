@@ -1298,6 +1298,11 @@ Key rfstore specific metrics.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.
+- Region heartbeat storage-size categories are mutually exclusive. A Region
+  classified as columnar contributes only to `tiflash_used`; otherwise its KV
+  size is split between the Standard and IA `used` series. Do not report the
+  same Region in both `used` and `tiflash_used`, because existing queries
+  aggregate these categories independently.
 - IA storage-size samples always report the full IA KV size. The deprecated
   `raftstore.ia-kv-size-discount` key remains parseable for configuration
   compatibility, but its value is ignored and it is omitted from serialized

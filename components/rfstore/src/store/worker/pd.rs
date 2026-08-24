@@ -232,15 +232,27 @@ struct StorageSizeMetricValues {
 }
 
 impl StorageSizeMetricValues {
-    fn from_region_report(
-        standard_kv_size: Option<u64>,
-        ia_kv_size: Option<u64>,
+    /// Classifies a region heartbeat into mutually exclusive storage metrics.
+    ///
+    /// Existing queries aggregate `used` and `tiflash_used` independently.
+    /// Reporting a columnar region in both categories double counts its KV
+    /// size, so a columnar region must only contribute to `tiflash_used`.
+    fn from_region_heartbeat(
+        standard_kv_size: u64,
+        ia_kv_size: u64,
         columnar_kv_size: Option<u64>,
     ) -> Self {
+        if let Some(columnar_kv_size) = columnar_kv_size {
+            return Self {
+                tiflash_used_standard: columnar_kv_size,
+                ..Default::default()
+            };
+        }
+
         Self {
-            used_standard: standard_kv_size.unwrap_or_default(),
-            used_ia: ia_kv_size.unwrap_or_default(),
-            tiflash_used_standard: columnar_kv_size.unwrap_or_default(),
+            used_standard: standard_kv_size,
+            used_ia: ia_kv_size,
+            tiflash_used_standard: 0,
         }
     }
 
@@ -1813,15 +1825,14 @@ impl PdRunner {
             let ia_kv_size = region_stat.approximate_ia_kv_size;
             let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
 
-            self.update_region_storage_size_metric(
-                region.id,
-                keyspace_id,
-                Some(standard_kv_size),
-                Some(ia_kv_size),
+            let values = StorageSizeMetricValues::from_region_heartbeat(
+                standard_kv_size,
+                ia_kv_size,
                 columnar_kv_size,
             );
+            self.update_region_storage_size_metric(region.id, keyspace_id, Some(values));
         } else {
-            self.update_region_storage_size_metric(region.id, keyspace_id, None, None, None);
+            self.update_region_storage_size_metric(region.id, keyspace_id, None);
         }
 
         let changed = self
@@ -1966,9 +1977,7 @@ impl PdRunner {
         &mut self,
         region_id: u64,
         keyspace_id: Option<u32>,
-        standard_kv_size: Option<u64>,
-        ia_kv_size: Option<u64>,
-        columnar_kv_size: Option<u64>,
+        values: Option<StorageSizeMetricValues>,
     ) {
         let previous = self.region_storage_size_metrics.remove(&region_id);
         let previous_keyspace_id = previous.as_ref().map(|metric| metric.keyspace_id);
@@ -1997,20 +2006,16 @@ impl PdRunner {
             return;
         };
 
+        let values = values.unwrap_or_default();
         debug!(
             "update STORE_SIZE_GAUGE_VEC";
             "region_id" => region_id,
             "keyspace_id" => keyspace_id,
-            "standard_kv_size" => standard_kv_size,
-            "ia_kv_size" => ia_kv_size,
-            "columnar_kv_size" => columnar_kv_size,
+            "standard_kv_size" => values.used_standard,
+            "ia_kv_size" => values.used_ia,
+            "columnar_kv_size" => values.tiflash_used_standard,
         );
 
-        let values = StorageSizeMetricValues::from_region_report(
-            standard_kv_size,
-            ia_kv_size,
-            columnar_kv_size,
-        );
         Self::set_region_storage_size_metric(
             region_id,
             Some(keyspace_id),
@@ -2585,7 +2590,7 @@ impl PdRunner {
             let tag = PeerTag::new(self.store_id, RegionIdVer::new(region_id, 0));
             info!("remove peer statistic record in pd"; "region" => tag)
         }
-        self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None);
+        self.update_region_storage_size_metric(region_id, keyspace_id, None);
     }
 
     fn handle_store_infos(
@@ -2871,7 +2876,7 @@ impl PdRunner {
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None)
+            self.update_region_storage_size_metric(region_id, keyspace_id, None)
         }
     }
 
@@ -4357,30 +4362,31 @@ mod tests {
     }
 
     #[test]
-    fn test_storage_size_metric_values_from_region_report() {
-        let values = StorageSizeMetricValues::from_region_report(Some(60), Some(40), Some(30));
-        assert!(!values.is_empty());
+    fn test_row_region_storage_size_metric_splits_standard_and_ia() {
+        let values = StorageSizeMetricValues::from_region_heartbeat(60, 40, None);
         assert_eq!(
             values,
             StorageSizeMetricValues {
                 used_standard: 60,
                 used_ia: 40,
-                tiflash_used_standard: 30,
+                tiflash_used_standard: 0,
             }
         );
+    }
 
-        let values = StorageSizeMetricValues::from_region_report(Some(80), None, Some(20));
-        assert!(!values.is_empty());
+    #[test]
+    fn test_columnar_region_storage_size_metric_excludes_used() {
+        // Even if the row-store heartbeat contains Standard and IA sizes, a
+        // columnar classification must not expose either as `used`.
+        let values = StorageSizeMetricValues::from_region_heartbeat(60, 40, Some(30));
         assert_eq!(
             values,
             StorageSizeMetricValues {
-                used_standard: 80,
+                used_standard: 0,
                 used_ia: 0,
-                tiflash_used_standard: 20,
+                tiflash_used_standard: 30,
             }
         );
-
-        assert!(StorageSizeMetricValues::default().is_empty());
     }
 
     #[test]
