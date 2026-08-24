@@ -28,6 +28,7 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
 };
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use crate::{
     Error, MAX_EPOCH_BACKWARD, NotifyOnDrop, Result, WalChunkMeta,
@@ -190,8 +191,6 @@ pub(crate) struct LightweightBackupConfig {
     // so we need another compress configuration.
     pub(crate) rlog_compression_type: CompressionType,
 
-    pub(crate) rlog_cache_capacity: usize,
-    pub(crate) rlog_cache_size_threshold: usize,
     pub(crate) memory_limit: usize,
 
     pub(crate) flush_chunk_interval: Option<ReadableDuration>,
@@ -207,8 +206,6 @@ impl LightweightBackupConfig {
         snapshot_rlog_max_object_size: usize,
         compression_type: CompressionType,
         rlog_compression_type: CompressionType,
-        rlog_cache_capacity: usize,
-        rlog_cache_size_threshold: usize,
         memory_limit: usize,
         flush_chunk_interval: Option<ReadableDuration>,
     ) -> Self {
@@ -221,8 +218,6 @@ impl LightweightBackupConfig {
             snapshot_rlog_max_object_size,
             compression_type,
             rlog_compression_type,
-            rlog_cache_capacity,
-            rlog_cache_size_threshold,
             memory_limit,
             flush_chunk_interval,
         }
@@ -239,9 +234,11 @@ struct BackgroundSnapshot {
     join_handle: JoinHandle<Result<()>>,
 }
 
+pub(crate) type SnapshotRequestToken = Uuid;
+
 enum SnapshotState {
     Idle,
-    Preparing,
+    Preparing(SnapshotRequestToken),
     WaitingWal(PreparedSnapshot),
     Persisting(BackgroundSnapshot),
 }
@@ -330,6 +327,7 @@ pub(crate) struct ObjectStorageWorker {
     // snapshot.
     skip_sync_before_epoch: u32,
     statistic: Arc<DfsMeter>,
+    enabled: bool,
 }
 
 impl ObjectStorageWorker {
@@ -344,6 +342,7 @@ impl ObjectStorageWorker {
     pub(crate) fn new(
         config: LightweightBackupConfig,
         dfs: Arc<dyn Dfs>,
+        initially_enabled: bool,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -378,6 +377,7 @@ impl ObjectStorageWorker {
             skip_sync_before_epoch: 0,
             statistic,
             last_chunk_upload_time: Instant::now(),
+            enabled: initially_enabled,
         }
     }
 
@@ -400,6 +400,12 @@ impl ObjectStorageWorker {
         let mut check_epoch = self.persisted_snap_delayed_to_epoch + 1;
         let store_id = self.get_engine_id();
         loop {
+            // Do not inspect the open epoch. During process startup the async
+            // WAL may still be catching up from the sync WAL, so its current
+            // offset is not yet authoritative. Runtime enable follows the same
+            // path and lets the ordinary Sync resend the open epoch from offset
+            // zero. Overlapping chunks are supported, and the extra upload is
+            // acceptable because on-demand backups are infrequent.
             if check_epoch >= self.epoch_id {
                 return Ok(());
             }
@@ -479,33 +485,17 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        match self.init() {
-            Ok(()) => {
-                if self.need_snapshot_after_init() {
-                    // Send task to compact worker to trigger a snapshot.
-                    self.compact_worker_tx
-                        .send(CompactTask::PrepareSnapshot)
-                        .unwrap();
-                    self.snapshot_state = SnapshotState::Preparing;
-                }
-                info!("dfs worker init ok, set healthy");
-                self.healthy.set_healthy();
-            }
-            Err(err) => {
-                error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
-                // calling set_unhealthy to update metrics to trigger alarm.
-                self.healthy.set_unhealthy();
-                // trigger snapshot to recover the healthy.
-                self.compact_worker_tx
-                    .send(CompactTask::PrepareSnapshot)
-                    .unwrap();
-                self.snapshot_state = SnapshotState::Preparing;
-            }
+        if self.enabled {
+            self.start();
+        } else {
+            self.healthy.set_unhealthy();
         }
         loop {
             let recv_res = self.task_rx.recv_timeout(Duration::from_millis(100));
-            self.try_wait_uploads();
-            self.try_wait_snap_and_recover_healthy();
+            if self.enabled {
+                self.try_wait_uploads();
+                self.try_wait_snap_and_recover_healthy();
+            }
             let task = match recv_res {
                 Ok(task) => task,
                 Err(err) => {
@@ -521,52 +511,162 @@ impl ObjectStorageWorker {
                 return;
             }
             match task {
+                ObjectStorageTask::SetEnabled { enabled, callback } => {
+                    self.handle_set_enabled(enabled, callback);
+                }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
+                    if !self.enabled {
+                        continue;
+                    }
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
-                        error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
+                        error!("dfs worker handle_sync failed, exit"; "err" => ?err);
                         self.set_unhealthy(epoch_id);
+                        return;
                     }
                 }
-                ObjectStorageTask::Rotate { epoch_id, file_off } => {
+                ObjectStorageTask::Rotate {
+                    epoch_id,
+                    file_off,
+                    require_snapshot,
+                } => {
+                    if !self.enabled {
+                        continue;
+                    }
                     if self.need_sync_on_rotate(epoch_id, file_off) {
                         info!("{} dfs worker need sync before rotate", self.get_engine_id();
                             "current_epoch" => self.epoch_id, "current_sync_off" => self.sync_off,
                             "epoch_id" => epoch_id, "file_off" => file_off,
                         );
                         if let Err(err) = self.handle_sync(epoch_id, file_off) {
-                            error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
+                            error!("dfs worker handle_sync failed, exit"; "err" => ?err);
                             self.set_unhealthy(epoch_id);
-                            // always update epoch_id on rotate, so the epoch_id never fall
-                            // behind and we never rebuild_wal after first sync.
+                            // Always update epoch_id on rotate, so it cannot
+                            // fall behind indefinitely after a failed sync.
                             self.reset(epoch_id + 1);
                             return;
                         }
                     }
-                    self.handle_rotate(epoch_id);
+                    self.handle_rotate(epoch_id, require_snapshot);
                 }
                 ObjectStorageTask::Flush(notify) => {
-                    // Send flush task before close in normal case. If close without flush, we can
-                    // construct the case for wal chunk recovery in random test.
-                    if !self.buf.is_empty() {
-                        self.next_chunk(false);
+                    if self.enabled {
+                        // Flush is ordered after every Sync already forwarded
+                        // by the service worker.
+                        if !self.buf.is_empty() {
+                            self.next_chunk(false);
+                        }
+                        self.wait_uploads();
+                        self.wait_snap_and_recover_healthy();
                     }
-                    self.wait_uploads();
-                    self.wait_snap_and_recover_healthy();
                     drop(notify);
                 }
-                ObjectStorageTask::Snapshot(res) => match res {
-                    Ok(prepared_snap) => {
-                        self.handle_snapshot(prepared_snap);
+                ObjectStorageTask::Snapshot {
+                    request_token,
+                    result,
+                } => {
+                    if !self.enabled {
+                        continue;
                     }
-                    Err(err) => {
-                        error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
-                        self.set_unhealthy(self.epoch_id);
-                        self.snapshot_state = SnapshotState::Idle;
-                    }
-                },
+                    self.handle_snapshot_completion(request_token, result);
+                }
                 ObjectStorageTask::Close => unreachable!(),
             }
         }
+    }
+
+    fn handle_snapshot_completion(
+        &mut self,
+        request_token: SnapshotRequestToken,
+        result: Result<PreparedSnapshot>,
+    ) {
+        let is_current_request = matches!(
+            &self.snapshot_state,
+            SnapshotState::Preparing(expected_token) if *expected_token == request_token
+        );
+        if !is_current_request {
+            info!("ignore stale snapshot completion";
+                "request_token" => ?request_token,
+            );
+            return;
+        }
+        match result {
+            Ok(prepared_snap) => self.handle_snapshot(prepared_snap),
+            Err(err) => {
+                error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
+                self.set_unhealthy(self.epoch_id);
+                self.snapshot_state = SnapshotState::Idle;
+            }
+        }
+    }
+
+    fn handle_set_enabled(
+        &mut self,
+        enabled: bool,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    ) {
+        if self.enabled == enabled {
+            let _ = callback.send(Ok(()));
+            return;
+        }
+        self.enabled = enabled;
+        if enabled {
+            // Enabling only changes ownership. Let the caller poll health
+            // while this worker runs its ordinary initialization below.
+            let _ = callback.send(Ok(()));
+            self.start();
+        } else {
+            self.stop();
+            let _ = callback.send(Ok(()));
+        }
+    }
+
+    fn start(&mut self) {
+        // The normal lifecycle starts only after construction or `stop`, so this state
+        // is already clean. Reset it defensively to keep each enable generation
+        // independent: stale upload results or snapshot state must not affect
+        // initialization or recover the newly enabled worker to healthy.
+        self.reset_lifecycle_state();
+        self.reset(self.service_worker_epoch.load(Ordering::SeqCst));
+
+        match self.init() {
+            Ok(()) => {
+                if self.need_snapshot_after_init() {
+                    self.request_snapshot();
+                }
+                info!("dfs worker init ok, set healthy");
+                self.healthy.set_healthy();
+            }
+            Err(err) => {
+                error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
+                // calling set_unhealthy to update metrics to trigger alarm.
+                self.healthy.set_unhealthy();
+                // trigger snapshot to recover the healthy.
+                self.request_snapshot();
+            }
+        }
+    }
+
+    fn request_snapshot(&mut self) {
+        let request_token = SnapshotRequestToken::new_v4();
+        self.compact_worker_tx
+            .send(CompactTask::PrepareSnapshot(request_token))
+            .unwrap();
+        self.snapshot_state = SnapshotState::Preparing(request_token);
+    }
+
+    fn stop(&mut self) {
+        self.reset_lifecycle_state();
+        // To clean up buffered wals.
+        self.reset(self.epoch_id);
+    }
+
+    fn reset_lifecycle_state(&mut self) {
+        self.healthy.set_unhealthy();
+        self.background_uploads.clear();
+        self.upload_results.clear();
+        self.snapshot_state = SnapshotState::Idle;
+        self.persisted_snap_delayed_to_epoch = 0;
+        self.skip_sync_before_epoch = 0;
     }
 
     fn try_wait_uploads(&mut self) {
@@ -785,12 +885,9 @@ impl ObjectStorageWorker {
         assert_eq!(epoch_id, self.epoch_id);
         assert!(file_off >= self.sync_off);
         if file_off == self.sync_off {
-            // Should not happen, but not a fatal error. Allow for safety.
-            warn!("{}: handle_sync: no new data", store_id;
-                "epoch_id" => epoch_id, "file_off" => file_off,
-                "self.epoch_id" => self.epoch_id, "start_off" => self.start_off, "sync_off" => self.sync_off,
-            );
-            debug_assert!(false);
+            // Runtime enable always sends the latest async position. It can
+            // already equal the remote tail reconstructed by init.
+            return Ok(());
         }
 
         let sync_len = file_off - self.sync_off;
@@ -866,7 +963,7 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32) {
+    fn handle_rotate(&mut self, epoch_id: u32, require_snapshot: bool) {
         debug!("{}: handle_rotate epoch {}", self.get_engine_id(), epoch_id);
         if self.skip_sync_before_epoch <= epoch_id {
             // Call next_chunk even self.buf is empty. This can cover the case the last
@@ -883,8 +980,7 @@ impl ObjectStorageWorker {
                 );
                 return;
             }
-            let _ = self.compact_worker_tx.send(CompactTask::PrepareSnapshot);
-            self.snapshot_state = SnapshotState::Preparing;
+            self.request_snapshot();
         }
     }
 
@@ -1236,9 +1332,23 @@ impl ChunkHeader {
 
 #[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
-    Sync { epoch_id: u32, file_off: u64 }, // Sync the `epoch_id` wal file to `file_off`.
-    Rotate { epoch_id: u32, file_off: u64 }, // Rotate to next epoch.
-    Snapshot(Result<PreparedSnapshot>),
+    SetEnabled {
+        enabled: bool,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    Sync {
+        epoch_id: u32,
+        file_off: u64,
+    }, // Sync the `epoch_id` wal file to `file_off`.
+    Rotate {
+        epoch_id: u32,
+        file_off: u64,
+        require_snapshot: bool,
+    }, // Rotate to next epoch.
+    Snapshot {
+        request_token: SnapshotRequestToken,
+        result: Result<PreparedSnapshot>,
+    },
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
     Close,
 }
@@ -1339,7 +1449,10 @@ impl Drop for MemoryLimiterGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{
+        sync::{Mutex, mpsc as std_mpsc},
+        time::Duration,
+    };
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -1503,6 +1616,203 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum PausedSnapshotStage {
+        Preparing,
+        WaitingWal,
+        Persisting,
+    }
+
+    fn new_snapshot_lifecycle_test_worker() -> (
+        ObjectStorageWorker,
+        tikv_util::mpsc::Receiver<CompactTask>,
+        Arc<SnapshotUploadTestDfs>,
+    ) {
+        let (_, task_rx) = tikv_util::mpsc::unbounded();
+        let (compact_tx, compact_rx) = tikv_util::mpsc::unbounded();
+        let dfs = Arc::new(SnapshotUploadTestDfs::new());
+        let worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                std::env::temp_dir(),
+                1024 * 1024,
+                0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+                1,
+                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                1 << 20,
+                None,
+            ),
+            dfs.clone(),
+            true,
+            EPOCH_SNAPSHOT_LEN,
+            4,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            task_rx,
+            compact_tx,
+            Arc::new(AtomicU32::new(EPOCH_SNAPSHOT_LEN)),
+            Arc::new(DfsMeter::default()),
+        );
+        (worker, compact_rx, dfs)
+    }
+
+    fn new_test_prepared_snapshot() -> PreparedSnapshot {
+        let mut manifest = rfenginepb::ChangeSet::default();
+        manifest.set_epoch_id(1);
+        let mut store_meta = StoreBackupMeta::default();
+        store_meta.set_store_id(1);
+        store_meta.set_epoch(1);
+        store_meta.set_manifest(manifest);
+        PreparedSnapshot {
+            store_meta,
+            rlog_obj: PreparedSnapshotRlogObject::Inline {
+                key: "stale-snapshot".to_string(),
+                data: Bytes::from_static(b"stale"),
+            },
+        }
+    }
+
+    fn take_snapshot_request(
+        compact_rx: &tikv_util::mpsc::Receiver<CompactTask>,
+    ) -> SnapshotRequestToken {
+        match compact_rx.recv().unwrap() {
+            CompactTask::PrepareSnapshot(request_token) => request_token,
+            _ => panic!("expected snapshot request"),
+        }
+    }
+
+    fn pause_background_completion(
+        dfs: &SnapshotUploadTestDfs,
+    ) -> (
+        tokio::sync::oneshot::Sender<Result<()>>,
+        JoinHandle<Result<()>>,
+        std_mpsc::Receiver<()>,
+    ) {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (completed_tx, completed_rx) = std_mpsc::channel();
+        let join_handle = dfs.get_runtime().spawn(async move {
+            started_tx.send(()).unwrap();
+            let result = release_rx.await.unwrap();
+            completed_tx.send(()).unwrap();
+            result
+        });
+        dfs.get_runtime().block_on(async {
+            tokio::task::yield_now().await;
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        (release_tx, join_handle, completed_rx)
+    }
+
+    #[test]
+    fn test_stale_snapshot_completions_do_not_change_reenabled_worker() {
+        for paused_stage in [
+            PausedSnapshotStage::Preparing,
+            PausedSnapshotStage::WaitingWal,
+            PausedSnapshotStage::Persisting,
+        ] {
+            for completion_succeeds in [true, false] {
+                let (mut worker, compact_rx, dfs) = new_snapshot_lifecycle_test_worker();
+
+                // Pause A at the selected snapshot stage.
+                worker.request_snapshot();
+                let stale_request_token = take_snapshot_request(&compact_rx);
+                let paused_background = match paused_stage {
+                    PausedSnapshotStage::Preparing => None,
+                    PausedSnapshotStage::WaitingWal => {
+                        let (release, join_handle, completed) =
+                            pause_background_completion(dfs.as_ref());
+                        worker.background_uploads.push_back(BackgroundWal {
+                            chunk: WalChunkMeta {
+                                key: "stale-wal".to_string(),
+                                epoch: 1,
+                                start_off: 0,
+                                end_off: 1,
+                                last: true,
+                            },
+                            join_handle,
+                        });
+                        worker.handle_snapshot(new_test_prepared_snapshot());
+                        assert!(matches!(
+                            &worker.snapshot_state,
+                            SnapshotState::WaitingWal(_)
+                        ));
+                        Some((release, completed))
+                    }
+                    PausedSnapshotStage::Persisting => {
+                        let (release, join_handle, completed) =
+                            pause_background_completion(dfs.as_ref());
+                        worker.snapshot_state = SnapshotState::Persisting(BackgroundSnapshot {
+                            delayed_to_epoch_id: 1,
+                            join_handle,
+                        });
+                        Some((release, completed))
+                    }
+                };
+
+                // Finish disabling A, then start B with a new snapshot request.
+                let (disable_callback, _disable_result) = tokio::sync::oneshot::channel();
+                worker.handle_set_enabled(false, disable_callback);
+                let (enable_callback, _enable_result) = tokio::sync::oneshot::channel();
+                worker.handle_set_enabled(true, enable_callback);
+                let current_request_token = take_snapshot_request(&compact_rx);
+                assert!(matches!(
+                    &worker.snapshot_state,
+                    SnapshotState::Preparing(request_token)
+                        if *request_token == current_request_token
+                ));
+                assert!(!worker.healthy.is_healthy());
+
+                // Complete A after B has started.
+                if let Some((release, completed)) = paused_background {
+                    let result = if completion_succeeds {
+                        Ok(())
+                    } else {
+                        Err(Error::Dfs("stale snapshot completion".to_string()))
+                    };
+                    release.send(result).unwrap();
+                    dfs.get_runtime().block_on(async {
+                        tokio::task::yield_now().await;
+                    });
+                    completed.recv_timeout(Duration::from_secs(1)).unwrap();
+                    worker.try_wait_uploads();
+                    worker.try_wait_snap_and_recover_healthy();
+                } else {
+                    let result = if completion_succeeds {
+                        Ok(new_test_prepared_snapshot())
+                    } else {
+                        Err(Error::Dfs("stale snapshot completion".to_string()))
+                    };
+                    worker.handle_snapshot_completion(stale_request_token, result);
+                }
+
+                assert!(
+                    matches!(
+                        &worker.snapshot_state,
+                        SnapshotState::Preparing(request_token)
+                            if *request_token == current_request_token
+                    ),
+                    "stage {:?}, completion_succeeds {}",
+                    paused_stage,
+                    completion_succeeds,
+                );
+                assert!(
+                    !worker.healthy.is_healthy(),
+                    "stage {:?}, completion_succeeds {}",
+                    paused_stage,
+                    completion_succeeds,
+                );
+                assert_eq!(worker.skip_sync_before_epoch, 0);
+                assert_eq!(worker.persisted_snap_delayed_to_epoch, 0);
+                assert!(worker.background_uploads.is_empty());
+                assert!(worker.upload_results.is_empty());
+                assert!(dfs.calls().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn test_prepared_snapshot_rlog_object_uploads_inline_with_put() {
         let dfs = Arc::new(SnapshotUploadTestDfs::new());
@@ -1613,12 +1923,11 @@ mod tests {
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
                 1 << 20,
                 None,
             ),
             dfs,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -1668,12 +1977,11 @@ mod tests {
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
                 1 << 20,
                 None,
             ),
             dfs,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -1712,8 +2020,6 @@ mod tests {
 
         random_bytes
     }
-
-    use std::time::Duration;
 
     use rstest::rstest;
 
@@ -1769,12 +2075,11 @@ mod tests {
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
                 1 << 20,
                 flush_interval.map(ReadableDuration),
             ),
             dfs,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),

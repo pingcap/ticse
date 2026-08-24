@@ -6,7 +6,6 @@ use std::{
     collections::HashMap,
     fmt, fs,
     io::Write,
-    ops::Deref,
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
@@ -784,6 +783,14 @@ pub(crate) struct BrContext {
 }
 
 impl BrContext {
+    async fn should_run_restore_instant_backup(&self) -> Result<bool> {
+        if v1x::all_dfs_workers_disabled(&self.pd_client).await? {
+            info!("restore keyspace: skip instant backup because DFS workers are disabled");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn make_byte_limiter(
         &self,
         max_throughput: ReadableSize,
@@ -972,17 +979,25 @@ impl BrContext {
         // We need to register rfengine cache first, so when the instant backup is done
         // and we fill the cache, the registered keyspace id can be used to load
         // related rfengines to the cache.
-        self.register_rfengine_cache(&config, keyspace_name, &restore_source)?;
-        // Instant backup must be performed before every restore.
-        // Otherwise the data from previous backup to now will be lost, and can not be
-        // restored by PiTR.
-        progress_reporter.report_step(RestoreStep::InstantBackup);
-        let instant_backup = self.runtime.block_on(
-            self.backup_worker
-                .instant_backup_with_retry(config.native_br.instant_backup_timeout.0),
-        )?;
-        info!("restore keyspace: instant backup: {:?}", instant_backup;
-            "keyspace" => &keyspace_name, "target_keyspace" => &target_keyspace_name);
+        self.register_rfengine_cache(keyspace_name, &restore_source)?;
+        // Preserve the current data for PiTR while DFS workers maintain a continuous
+        // recovery chain. When every worker is disabled, that guarantee is already
+        // unavailable, so an instant backup would provide no additional protection.
+        let should_run_instant_backup = self
+            .runtime
+            .block_on(self.should_run_restore_instant_backup())?;
+        let instant_backup = if should_run_instant_backup {
+            progress_reporter.report_step(RestoreStep::InstantBackup);
+            let instant_backup = self.runtime.block_on(
+                self.backup_worker
+                    .instant_backup_with_retry(config.native_br.instant_backup_timeout.0),
+            )?;
+            info!("restore keyspace: instant backup: {:?}", instant_backup;
+                "keyspace" => &keyspace_name, "target_keyspace" => &target_keyspace_name);
+            Some(instant_backup)
+        } else {
+            None
+        };
 
         let get_truncate_ts =
             |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
@@ -1006,15 +1021,17 @@ impl BrContext {
                 get_truncate_ts(Some(utc_time), restore_type),
             ),
         };
-        let rfengien_cache_may_hit = match truncate_ts {
-            Some(ts) => instant_backup.safe_ts <= ts && ts <= instant_backup.backup_ts,
-            None => false,
-        };
-        let rfengine_cache = if rfengien_cache_may_hit {
-            self.fill_rfengine_cache(instant_backup.backup_file.name(), instant_backup.backup_ts);
-            self.rfengine_cache.clone()
-        } else {
-            None
+        let rfengine_cache = match (truncate_ts, instant_backup.as_deref()) {
+            (Some(ts), Some(instant_backup))
+                if instant_backup.safe_ts <= ts && ts <= instant_backup.backup_ts =>
+            {
+                self.fill_rfengine_cache(
+                    instant_backup.backup_file.name(),
+                    instant_backup.backup_ts,
+                );
+                self.rfengine_cache.clone()
+            }
+            _ => None,
         };
 
         let limiter = self.make_throughput_limiter(
@@ -1043,7 +1060,6 @@ impl BrContext {
 
     fn register_rfengine_cache(
         &self,
-        config: &Config,
         keyspace_name: &str,
         restore_source: &RestoreSource,
     ) -> Result<()> {
@@ -1061,13 +1077,8 @@ impl BrContext {
             RestoreSource::InstantBackup(utc_time) => utc_time,
         };
         let truncate_ts = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0).into_inner();
-        let mut pd_control = PdControl::new(config.pd.clone(), self.pd_client.get_security_mgr())?;
-        pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
-        let keyspace = self
-            .runtime
-            .block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
-        assert_eq!(keyspace_name, keyspace.name);
-        rfengine_cache.register_keyspace(keyspace.id, truncate_ts);
+        let keyspace = self.pd_client.load_keyspace(keyspace_name.to_owned())?;
+        rfengine_cache.register_keyspace(keyspace.get_id(), truncate_ts);
         Ok(())
     }
 
@@ -1282,6 +1293,8 @@ pub struct NativeBrConfig {
     /// Whether to tolerate unavailability of no more than one store when
     /// restore.
     pub restore_tolerate_err: bool,
+    /// Whether restore may tolerate only explicitly supported transient errors.
+    pub restore_strict_tolerate: bool,
     /// Whether to use rfengine cache on restore.
     pub retore_use_rfengine_cache: bool,
 
@@ -1328,6 +1341,7 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
+            restore_strict_tolerate: false,
             retore_use_rfengine_cache: false,
             restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
             restore_concurrency_per_core: 1.0,
@@ -1652,14 +1666,16 @@ pub mod v1x {
         ops::Add,
         path::Path,
         sync::Arc,
+        time::Duration,
     };
 
     use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
-    use futures::{TryStreamExt, stream::FuturesUnordered};
+    use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs};
     use kvenginepb::PackedBackup;
+    use kvproto::metapb::Store;
     use native_br::{
         archive::get_latest_archive_date,
         backup::{IncrementalBackupFile, backup_file_full_path},
@@ -2198,11 +2214,16 @@ pub mod v1x {
                 let br_cx = br_cx.clone();
                 let dfs = Arc::clone(&*dfs);
 
-                ReportRestoreStepTrait::report_step(reporter.as_ref(), RestoreStep::InstantBackup);
-                br_cx
-                    .backup_worker
-                    .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
-                    .await?;
+                if br_cx.should_run_restore_instant_backup().await? {
+                    ReportRestoreStepTrait::report_step(
+                        reporter.as_ref(),
+                        RestoreStep::InstantBackup,
+                    );
+                    br_cx
+                        .backup_worker
+                        .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
+                        .await?;
+                }
                 let restored = spawn_blocking(move || {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
@@ -3213,6 +3234,64 @@ pub mod v1x {
         })
     }
 
+    const DFS_WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[derive(Deserialize)]
+    struct StoreConfigResponse {
+        rfengine: StoreRfengineConfig,
+    }
+
+    #[derive(Deserialize)]
+    struct StoreRfengineConfig {
+        #[serde(rename = "lightweight-backup")]
+        lightweight_backup: bool,
+    }
+
+    async fn store_dfs_worker_is_disabled(
+        store: Store,
+        security_mgr: Arc<security::SecurityManager>,
+        client: security::HttpClient,
+    ) -> bool {
+        let disabled = async {
+            let uri = security_mgr
+                .build_uri(format!("{}/config", store.status_address))
+                .map_err(|err| Error::Other(box_err!("failed to build config URI: {}", err)))?;
+            let request = Request::get(uri).body(Body::empty())?;
+            let (_, body) =
+                send_request_to_store(request, &store, &client, DFS_WORKER_REQUEST_TIMEOUT).await?;
+            let config: StoreConfigResponse = serde_json::from_slice(&body)?;
+            Ok::<_, Error>(!config.rfengine.lightweight_backup)
+        }
+        .await;
+        disabled.unwrap_or_else(|err| {
+            warn!(
+                "failed to get store config when checking DFS worker state";
+                "store_id" => store.id,
+                "status_address" => &store.status_address,
+                "err" => ?err,
+            );
+            false
+        })
+    }
+
+    pub(super) async fn all_dfs_workers_disabled(pdc: &Arc<dyn PdClient>) -> Result<bool> {
+        let stores = crate::get_all_stores_except_tiflash(pdc)?;
+        if stores.is_empty() {
+            return Ok(false);
+        }
+        let security_mgr = pdc.get_security_mgr();
+        let client = security_mgr
+            .http_client(hyper::Client::builder())
+            .map_err(|err| Error::Other(box_err!("failed to create http client: {}", err)))?;
+        let disabled: Vec<_> = stores
+            .into_iter()
+            .map(|store| store_dfs_worker_is_disabled(store, security_mgr.clone(), client.clone()))
+            .collect::<FuturesUnordered<_>>()
+            .collect()
+            .await;
+        Ok(disabled.into_iter().all(|disabled| disabled))
+    }
+
     async fn flush_all_wal(pdc: &Arc<dyn PdClient>) -> Result<()> {
         let mut stores = pdc.get_all_stores(true)?;
         stores.retain(|store| {
@@ -3690,7 +3769,7 @@ impl BrContext {
 
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_utils {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use chrono::{DateTime, NaiveDate, Utc};
     use security::{HttpResult, RestfulClient, SecurityManager};
@@ -3750,6 +3829,11 @@ pub mod test_utils {
                 cluster_id,
                 inner: RestfulClient::new("native_br_cli", endpoints, security_mgr)?,
             })
+        }
+
+        /// Sets the timeout used by each HTTP request and by endpoint retries.
+        pub fn set_timeout(&mut self, request_timeout: Duration, retry_timeout: Duration) {
+            self.inner.set_timeout(request_timeout, retry_timeout);
         }
 
         pub async fn list_backups(
@@ -4060,6 +4144,18 @@ pub mod test_utils {
                         .await
                 ))
             })
+        }
+
+        /// Creates a lightweight backup without blocking the calling async
+        /// executor.
+        pub async fn create_lightweight_backup_async(
+            &self,
+        ) -> HttpResult<CreateLightweightBackupResponse> {
+            Ok(box_try!(
+                self.inner
+                    .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
+                    .await
+            ))
         }
     }
 }

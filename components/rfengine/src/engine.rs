@@ -1,7 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[cfg(any(test, feature = "testexport"))]
-use std::sync::atomic::AtomicBool;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
@@ -14,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -48,7 +46,7 @@ use crate::{
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
-    service_worker::{ServiceTask, ServiceWorker, WalProgress},
+    service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
@@ -134,8 +132,8 @@ pub struct RfEngineCore {
     /// A unique id for this engine instance.
     pub(crate) engine_id: Arc<AtomicU64>,
 
-    /// Whether lightweight backup mode is enabled.
-    pub(crate) lightweight: bool,
+    /// Whether lightweight backup mode is enabled at runtime.
+    pub(crate) lightweight: Arc<AtomicBool>,
 
     pub(crate) dfs_worker_healthy: Healthy,
 
@@ -203,9 +201,9 @@ impl RfEngineCore {
                 "invalid config: compaction_batch_size must be non-zero".to_owned(),
             ));
         }
-        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
+        if cfg.rlog_cache_capacity.0 > 0 && cfg.rlog_cache_size_threshold.0 == 0 {
             return Err(Error::Other(
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                "invalid config: rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
                     .to_owned(),
             ));
         }
@@ -272,7 +270,7 @@ impl RfEngineCore {
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
-            lightweight: cfg.lightweight_backup,
+            lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
@@ -348,6 +346,7 @@ impl RfEngineCore {
                 manifest,
                 compacted_epoch.clone(),
                 lightweight_backup_args,
+                en.lightweight.clone(),
                 dfs_worker_healthy,
                 compact_rate_limiter,
                 #[cfg(any(test, feature = "testexport"))]
@@ -401,9 +400,9 @@ impl RfEngineCore {
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
         let last_rotation_gap =
             Duration::from_millis(now_unix_millis().saturating_sub(last_rotation) as u64);
-        let need_rotate = self
-            .force_rotation_interval
-            .is_some_and(|interval| self.lightweight && last_rotation_gap > interval);
+        let need_rotate = self.force_rotation_interval.is_some_and(|interval| {
+            self.lightweight.load(Ordering::SeqCst) && last_rotation_gap > interval
+        });
         let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
         if rotated {
             self.last_rotate_time
@@ -620,6 +619,24 @@ impl RfEngineCore {
         self.try_send_task(ServiceTask::GetProgress { callback });
     }
 
+    /// Returns the current runtime state of the DFS worker.
+    pub async fn get_dfs_worker_status(&self) -> Result<DfsWorkerStatus> {
+        let (callback, receiver) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::GetDfsWorkerStatus { callback });
+        receiver
+            .await
+            .map_err(|_| Error::Other("DFS worker dropped the status request".to_string()))?
+    }
+
+    /// Enables or disables lightweight backup for this process at runtime.
+    pub async fn set_lightweight_backup_enabled(&self, enabled: bool) -> Result<()> {
+        let (callback, receiver) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::SetLightweightBackup { enabled, callback });
+        receiver.await.map_err(|_| {
+            Error::Other("DFS worker dropped the runtime configuration request".to_string())
+        })?
+    }
+
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
@@ -640,7 +657,7 @@ impl RfEngineCore {
     }
 
     pub fn is_lightweight_backup_enabled(&self) -> bool {
-        self.lightweight
+        self.lightweight.load(Ordering::SeqCst)
     }
 
     pub fn is_dfs_worker_healthy(&self) -> bool {
@@ -654,6 +671,12 @@ impl RfEngineCore {
             match task {
                 ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
                 ServiceTask::GetProgress { callback } => callback(Err(Error::Other(err_msg))),
+                ServiceTask::GetDfsWorkerStatus { callback } => {
+                    let _ = callback.send(Err(Error::Other(err_msg)));
+                }
+                ServiceTask::SetLightweightBackup { callback, .. } => {
+                    let _ = callback.send(Err(Error::Other(err_msg)));
+                }
                 ServiceTask::Backup(task) => (task.callback)(Err(Error::Backup(err_msg))),
                 _ => {}
             }
@@ -1463,21 +1486,26 @@ mod tests {
     }
 
     #[test]
-    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+    fn test_open_validates_rlog_cache_configuration() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::new(128 * 1024_usize);
-        cfg.lightweight_backup = true;
         cfg.rlog_cache_size_threshold = ReadableSize(0);
 
         match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
             Err(Error::Other(msg)) => assert_eq!(
                 msg,
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                "invalid config: rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
             ),
             Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
             Err(err) => panic!("unexpected error: {:?}", err),
         }
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        cfg.rlog_cache_capacity = ReadableSize(0);
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None)
+            .expect("zero capacity should disable the rlog cache");
+        engine.stop_worker(true);
     }
 
     #[test]

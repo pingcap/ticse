@@ -29,7 +29,8 @@ object storage via HTTP and gRPC entrypoints.
         | (cluster meta)  |         | (rfengine, kv)   |
         +--------+--------+         +--------+---------+
                  |                           |
-                 | lightweight backup RPC    | /rfengine/backup
+                 | lightweight backup RPC    | /rfengine/backup + flush
+                 |                            | runtime DFS worker control
                  | (meta, GC safepoint)      |
                  v                           v
             +----+-------------------------------+
@@ -136,6 +137,19 @@ This is the only "map" section; details are elsewhere.
 
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
+
+### Backup request ownership invariant
+
+The current deployment routes cluster backup requests to one designated cloud
+worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
+Temporary DFS-worker enablement still uses the ordinary instant-backup path and
+therefore enters the same `BackupRunner` queue; there is no separate on-demand
+backup entry point.
+
+The worker protects second-based backup names within that owner. If backup
+routing is changed to allow multiple owners, equivalent cluster-wide
+coordination is required first.
+
 ## Lightweight backup: correctness and operational behavior
 
 Lightweight backup is the "source of truth" for restore flows in this crate.
@@ -145,17 +159,21 @@ silent data loss.
 ### High-level sequence
 
 ```
-backup_worker -> backup_cluster -> backup_stores -> /rfengine/backup
+backup entry -> backup_stores -> /rfengine/backup
              \-> backup_pd_keyspace_meta (etcd)
              \-> write ClusterBackupMeta to S3
-             \-> update GC service safe point
 ```
 
 Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
-- **GC safe point update after success**: The safe point is only moved
-  after the backup completes, so failed backups do not block GC.
+- **GC protection follows the entry point**:
+  - `backup_cluster` advances the shared native-BR service safepoint only after
+    a successful backup.
+  - A periodic `BackupWorker` attempts to pin that shared service at
+    initialization and advances it after successful batches. When periodic
+    backup is disabled, instant requests do not manage the shared service
+    safepoint.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -163,9 +181,6 @@ Key design choices:
 
 `backup_cluster` drives the core flow and writes the meta file.
 Important logic that often surprises maintainers:
-- **Service safe point update** happens after a successful backup.
-  This means the first backup is not immediately usable for restore,
-  because the safe point was not set before it.
 - **Tolerated store errors** are allowed to a configured limit.
   The backup meta records tolerated stores to inform later restore logic.
 - **Missing stores are detected after fan-out** by comparing PD store
@@ -182,6 +197,11 @@ Why tolerate store errors at all?
 - A single store can be transiently unavailable.
 - It is better to succeed with metadata that declares partial coverage
   than to fail and block all backup progress.
+
+A caller that temporarily enables DFS workers uses the same ordinary instant
+backup and `/rfengine/backup` fan-out. The cloud-worker instant-backup endpoint
+issues the existing cluster WAL Flush before returning; native_br has no
+dedicated on-demand path or per-store flush mode.
 
 ### backup_pd_keyspace_meta and etcd behavior
 
@@ -225,19 +245,19 @@ Why use several explicit PD paths?
 ### Backup naming and conflict avoidance
 
 Incremental backup files are named by UTC second.
-Two subtle safeguards exist:
-- `backup_worker` enforces `MIN_BACKUP_INTERVAL` to avoid same-second names.
-- Batches are merged so requests within the same window share the same backup.
+`BackupWorker` serializes periodic and instant requests and retries a batch when
+its name matches the last successful backup. Client-composed temporary
+enablement uses this same queue.
 
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
 ### Backup worker batching and delay
 
-The worker exists because callers need a cheap "instant backup" API.
-Its behavior is more nuanced than it looks:
+The worker coordinates instant and periodic requests:
 - **batch_interval** controls when a batch is collected.
-- **backup_delay** defers execution to allow WAL flush to complete.
+- **backup_delay** defers instant and periodic batch execution to allow WAL
+  flush to complete.
 - **periodic_backup_interval** injects periodic requests into the queue.
 
 Why introduce a delay at all?
@@ -809,6 +829,8 @@ Use higher values for large keyspaces to avoid split storms.
 In-place keyspace restore removes TiFlash replicas first:
 - TiFlash may lag or keep stale data.
 - The restore waits for TiFlash to acknowledge removal before proceeding.
+- If PD reports no TiFlash stores, restore skips TiFlash placement-rule HTTP
+  calls entirely.
 
 If this step times out, investigate TiFlash availability and
 placement rule configurations.

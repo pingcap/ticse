@@ -338,7 +338,7 @@ mod tests {
     fn test_compact_epoch_with_empty_batches() {
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(1);
 
         let result = pool
@@ -362,7 +362,7 @@ mod tests {
         init_logger();
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);
@@ -395,7 +395,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing_dir = dir.path().join("missing");
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);

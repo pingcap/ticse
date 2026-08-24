@@ -112,6 +112,7 @@ pub struct ServerCluster {
     nodes_count: usize,
     tikv_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
+    tikv_api_worker: Option<CloudWorker>,
     schema_manager: Option<CloudWorker>,
     stopped: bool,
 
@@ -168,6 +169,7 @@ impl ServerCluster {
             nodes_count,
             tikv_worker_configs: Default::default(),
             tikv_workers: Default::default(),
+            tikv_api_worker: None,
             schema_manager: None,
             stopped: false,
             memory_capacity_ratio,
@@ -355,6 +357,9 @@ impl ServerCluster {
             self.stop_node(node_id);
         }
         for (_, worker) in self.tikv_workers.drain() {
+            worker.shutdown();
+        }
+        if let Some(worker) = self.tikv_api_worker.take() {
             worker.shutdown();
         }
         if let Some(schema_manager) = self.schema_manager.take() {
@@ -1081,6 +1086,45 @@ impl ServerCluster {
         for (_, child) in self.tikv_workers.drain() {
             child.shutdown();
         }
+    }
+
+    /// Starts a CloudWorker dedicated to native backup and restore APIs.
+    pub fn start_tikv_api_worker(&mut self, worker_id: u16, native_br: NativeBrConfig) {
+        assert!(self.tikv_api_worker.is_none());
+        let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
+            panic!("no tikv config found");
+        });
+        let data_dir = self.tmp_dir.path().join(format!("tikv-api-{worker_id}"));
+        std::fs::create_dir_all(&data_dir)
+            .unwrap_or_else(|err| panic!("create dir {data_dir:?} failed: {err:?}"));
+
+        // Store-side tests use aggressive DFS timeouts to exercise failures. The API
+        // worker itself should use the normal client defaults, like other CloudWorkers.
+        let mut dfs = tikv_config.dfs.clone();
+        dfs.conn_options = DFSConnOptions::default();
+        let config = cloud_worker::Config {
+            addr: tikv_worker_addr(worker_id),
+            cop_addr: String::new(),
+            pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+            security: tikv_config.security.clone(),
+            dfs,
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            native_br,
+            memory_upper_threshold: TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF,
+            ..Default::default()
+        };
+
+        let mut worker = CloudWorker::new(config, None, 2, self.get_pure_pd_client());
+        worker.start();
+        self.tikv_api_worker = Some(worker);
+    }
+
+    /// Returns the fixed endpoint of the dedicated native-BR API worker.
+    pub fn tikv_api_endpoint(&self) -> &str {
+        self.tikv_api_worker
+            .as_ref()
+            .expect("tikv-api worker is not started")
+            .addr()
     }
 
     pub async fn tikv_workers_must_healthy(&self, timeout: Duration) {
