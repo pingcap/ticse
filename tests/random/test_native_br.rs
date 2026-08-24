@@ -169,11 +169,10 @@ fn do_restore_keyspace_from_online_snapshot(
         sleep(ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL);
     }
 
-    Err(box_err!(
-        "online snapshot restore {} did not finish within {:?}",
-        restore_id,
-        timeout
-    ))
+    panic!(
+        "online snapshot restore {} remained non-terminal after {:?}; the submitted task may still be running",
+        restore_id, timeout
+    );
 }
 
 pub(crate) struct BackupWorkload {
@@ -617,12 +616,12 @@ pub(crate) fn check_br(online_snapshot_restore_ratio: f64) {
     }
 }
 
-struct OnlineSnapshotSourceGuard {
+struct SourceRestoreGuard {
     source_keyspace: u32,
     active_sources: Arc<Mutex<HashSet<u32>>>,
 }
 
-impl OnlineSnapshotSourceGuard {
+impl SourceRestoreGuard {
     fn try_acquire(active_sources: Arc<Mutex<HashSet<u32>>>, source_keyspace: u32) -> Option<Self> {
         if !active_sources.lock().unwrap().insert(source_keyspace) {
             return None;
@@ -634,7 +633,7 @@ impl OnlineSnapshotSourceGuard {
     }
 }
 
-impl Drop for OnlineSnapshotSourceGuard {
+impl Drop for SourceRestoreGuard {
     fn drop(&mut self) {
         let removed = self
             .active_sources
@@ -661,7 +660,7 @@ pub(crate) fn spawn_restore_keyspace(
     tikv_worker_endpoints: Vec<String>,
     security_manager: Arc<SecurityManager>,
     online_snapshot_restore_ratio: f64,
-    active_online_snapshot_sources: Arc<Mutex<HashSet<u32>>>,
+    active_source_restores: Arc<Mutex<HashSet<u32>>>,
 ) -> JoinHandle<()> {
     let dfs = dfs.clone();
     std::thread::spawn(move || {
@@ -698,9 +697,13 @@ pub(crate) fn spawn_restore_keyspace(
             let source_keyspace = backup.keyspace_id;
             let online_snapshot =
                 source_keyspace > 0 && rng.gen_bool(online_snapshot_restore_ratio);
-            let online_snapshot_source_guard = if online_snapshot {
-                let Some(guard) = OnlineSnapshotSourceGuard::try_acquire(
-                    active_online_snapshot_sources.clone(),
+            let branching = online_snapshot || (source_keyspace > 0 && rng.gen_bool(0.5));
+            // An online snapshot reads the live source while an in-place restore mutates
+            // it. Serialize those roles across restore workers. A branching
+            // backup restore does not mutate its source and needs no guard.
+            let source_restore_guard = if source_keyspace > 0 && (online_snapshot || !branching) {
+                let Some(guard) = SourceRestoreGuard::try_acquire(
+                    active_source_restores.clone(),
                     source_keyspace,
                 ) else {
                     sleep(Duration::from_millis(100).min(remaining));
@@ -710,7 +713,6 @@ pub(crate) fn spawn_restore_keyspace(
             } else {
                 None
             };
-            let branching = online_snapshot || (source_keyspace > 0 && rng.gen_bool(0.5));
             let (target_keyspace, target_keyspace_lock_guard) = if branching {
                 let (new_keyspace, lock_guard) = runtime.block_on(create_new_keyspace(
                     &pd_client,
@@ -756,9 +758,9 @@ pub(crate) fn spawn_restore_keyspace(
 
             let mut restored_keyspace = None;
             'inner_retry: for retry in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
-                let Some(remaining) = remaining_timeout(start_time, timeout) else {
+                if remaining_timeout(start_time, timeout).is_none() {
                     break 'next_restore;
-                };
+                }
                 let _guard = target_keyspace_lock_guard.is_none().then(|| {
                     let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                     runtime.block_on(lock.mutex_lock())
@@ -787,7 +789,10 @@ pub(crate) fn spawn_restore_keyspace(
                         source_keyspace,
                         target_keyspace,
                         restore_id,
-                        remaining,
+                        // The restore task runs asynchronously in tikv-worker. Once it is
+                        // submitted, wait with a fresh timeout so the random workload does not
+                        // exit while the task is still mutating the target keyspace.
+                        timeout,
                     ) {
                         Ok((progress, expected)) => {
                             restored_keyspace = Some(restore_keyspace::RestoredKeyspace {
@@ -809,7 +814,10 @@ pub(crate) fn spawn_restore_keyspace(
                                 "err" => ?err,
                             );
                             let Some(remaining) = remaining_timeout(start_time, timeout) else {
-                                break 'next_restore;
+                                panic!(
+                                    "{} online snapshot restore {} attempt failed after workload timeout: {:?}",
+                                    tag, restore_id, err
+                                );
                             };
                             sleep(Duration::from_millis(250).min(remaining));
                             continue 'inner_retry;
@@ -913,7 +921,7 @@ pub(crate) fn spawn_restore_keyspace(
                 RESTORE_TOLERATED_ERR_COUNTER
                     .fetch_add(restored_keyspace.tolerated_err, Ordering::Relaxed);
             }
-            drop(online_snapshot_source_guard);
+            drop(source_restore_guard);
 
             let Some(remaining) = remaining_timeout(start_time, timeout) else {
                 break;
