@@ -26,8 +26,8 @@ type KeyspaceLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
 /// Minimal PD HTTP control surface backed by an in-memory [`TestPdClient`].
 ///
 /// TestPD exposes the gRPC APIs but not PD's HTTP APIs. This server supports
-/// the keyspace lookup, scheduling rule, transfer-region, and Store-capacity
-/// endpoints needed by native BR integration and random tests.
+/// the keyspace lookup, scheduling rule, and transfer-region endpoints needed
+/// by native BR integration and random tests.
 pub struct TestPdControlServer {
     endpoint: String,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -111,8 +111,6 @@ async fn handle_request(
     const KEYSPACE_PREFIX: &str = "/pd/api/v2/keyspaces/";
     const LABEL_RULE_PATH: &str = "/pd/api/v1/config/region-label/rule";
     const OPERATORS_PATH: &str = "/pd/api/v1/operators";
-    const STORES_PATH: &str = "/pd/api/v1/stores";
-    const STORE_PREFIX: &str = "/pd/api/v1/store/";
 
     let method = request.method().clone();
     let path = request.uri().path().to_string();
@@ -164,31 +162,6 @@ async fn handle_request(
                 &format!("failed to read transfer-region request: {err}"),
             ),
         }
-    } else if method == Method::GET && path == STORES_PATH {
-        match pd_client.get_all_stores_async(false).await {
-            Ok(stores) => json_response(
-                StatusCode::OK,
-                serde_json::json!({
-                    "count": stores.len(),
-                    "stores": stores
-                        .into_iter()
-                        .map(|store| store_info_json(
-                            store.get_id(),
-                            &format!("{:?}", store.get_state()),
-                        ))
-                        .collect::<Vec<_>>(),
-                }),
-            ),
-            Err(err) => text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to get Stores: {err}"),
-            ),
-        }
-    } else if method == Method::GET && path.starts_with(STORE_PREFIX) {
-        match path[STORE_PREFIX.len()..].parse::<u64>() {
-            Ok(store_id) => json_response(StatusCode::OK, store_info_json(store_id, "Up")),
-            Err(err) => text_response(StatusCode::BAD_REQUEST, &format!("invalid Store ID: {err}")),
-        }
     } else {
         text_response(
             StatusCode::NOT_FOUND,
@@ -196,24 +169,6 @@ async fn handle_request(
         )
     };
     Ok(response)
-}
-
-fn store_info_json(store_id: u64, state_name: &str) -> serde_json::Value {
-    serde_json::json!({
-        "store": {
-            "id": store_id,
-            "address": "",
-            "status_address": "",
-            "git_hash": "",
-            "state_name": state_name,
-        },
-        "status": {
-            "capacity": "1TiB",
-            "available": "1TiB",
-            "leader_count": 0,
-            "region_count": 0,
-        },
-    })
 }
 
 fn apply_transfer_region(
@@ -406,34 +361,4 @@ fn text_response(status: StatusCode, message: &str) -> Response<Body> {
         .status(status)
         .body(Body::from(message.to_string()))
         .unwrap()
-}
-
-#[cfg(test)]
-mod tests {
-    use kvproto::metapb::Store;
-    use pd_client::{Config, pd_control::PdControl};
-
-    use super::*;
-
-    #[test]
-    fn test_pd_control_server_lists_stores() {
-        let runtime = Runtime::new().unwrap();
-        let pd_client = Arc::new(TestPdClient::new(1, false));
-        pd_client.set_bootstrap(true);
-        let mut store = Store::default();
-        store.set_id(7);
-        pd_client.put_store(store).unwrap();
-
-        let server = TestPdControlServer::start(&runtime, pd_client, |_| None);
-        let pd_control = PdControl::new(
-            Config::new(vec![server.endpoint().to_owned()]),
-            Default::default(),
-        )
-        .unwrap();
-        let stores = runtime.block_on(pd_control.get_stores()).unwrap();
-
-        assert_eq!(stores.len(), 1);
-        assert_eq!(stores[0].store.id, 7);
-        assert_eq!(stores[0].status.available.0, 1 << 40);
-    }
 }

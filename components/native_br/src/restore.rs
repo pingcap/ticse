@@ -503,9 +503,6 @@ pub struct RestoreConfig {
     /// Maximum number of target voter peers that online snapshot placement may
     /// leave on Stores not used by the corresponding source Region.
     pub online_snapshot_max_unaligned_voter_peers: usize,
-    /// Maximum estimated bytes that online snapshot restore may need to load
-    /// for target voter peers left outside the corresponding source placement.
-    pub online_snapshot_max_missing_bytes: ReadableSize,
     /// Hard wall-clock timeout for one online snapshot branch attempt.
     pub online_snapshot_attempt_timeout: ReadableDuration,
     /// Maximum number of source Regions captured concurrently by an online
@@ -547,7 +544,6 @@ impl Default for RestoreConfig {
             coarse_split_regions_factor: 64, // It's about 32 GiB when region size is 500 MiB.
             online_snapshot_max_unaligned_voter_peers:
                 DEFAULT_ONLINE_SNAPSHOT_MAX_UNALIGNED_VOTER_PEERS,
-            online_snapshot_max_missing_bytes: ReadableSize(u64::MAX),
             online_snapshot_attempt_timeout: DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT,
             online_snapshot_capture_concurrency: DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
             restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,

@@ -43,8 +43,9 @@ use crate::{
     limiter::ThroughputLimiter,
     restore::RestoreConfig,
     restore_keyspace::{
-        OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline, RestoreStep,
-        RestoredKeyspace, RetainFileFilter, restore_captured_online_snapshots, scan_regions,
+        OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline, RestoreScheduleGuard,
+        RestoreScheduleGuardState, RestoreStep, RestoredKeyspace, RetainFileFilter,
+        restore_captured_online_snapshots, scan_regions,
     },
 };
 
@@ -528,6 +529,7 @@ async fn capture_region(
     branch_ts: u64,
     timeout: Duration,
     max_retry: usize,
+    scheduling_guard: RestoreScheduleGuardState,
     deadline: RestoreDeadline,
 ) -> Result<OnlineSnapshotShard> {
     let expected_region_id = region.get_id();
@@ -536,13 +538,11 @@ async fn capture_region(
 
     for _ in 0..max_retry.max(1) {
         deadline.remaining("source Region capture")?;
+        scheduling_guard.check_healthy()?;
         if region.get_id() != expected_region_id
             || region.get_region_epoch().get_version() != expected_region_ver
         {
-            return Err(box_err!(
-                "source Region {} epoch changed during online snapshot capture",
-                expected_region_id
-            ));
+            return Err(Error::SourceRegionEpochChanged(expected_region_id));
         }
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
         if !prepared_stores.lock().await.contains(&store.get_id()) {
@@ -578,10 +578,7 @@ async fn capture_region(
                 if response.has_region_error() {
                     let region_error = response.get_region_error();
                     if region_error.has_epoch_not_match() {
-                        return Err(box_err!(
-                            "source Region {} epoch changed during capture",
-                            expected_region_id
-                        ));
+                        return Err(Error::SourceRegionEpochChanged(expected_region_id));
                     }
                     last_error = Some(box_err!(
                         "source Region {} leader changed: {:?}",
@@ -633,6 +630,7 @@ async fn capture_region(
                             region.get_id()
                         ));
                     }
+                    scheduling_guard.check_healthy()?;
                     return Ok(OnlineSnapshotShard {
                         leader,
                         region,
@@ -650,10 +648,7 @@ async fn capture_region(
             .get_region_leader_by_id(expected_region_id)
             .await?
         else {
-            return Err(box_err!(
-                "source Region {} disappeared during capture",
-                expected_region_id
-            ));
+            return Err(Error::SourceRegionEpochChanged(expected_region_id));
         };
         region = new_region;
         leader = new_leader;
@@ -666,6 +661,122 @@ async fn capture_region(
             expected_region_id
         )
     }))
+}
+
+fn validate_source_split_refinement(
+    previous: &[(Region, Peer)],
+    current: &[(Region, Peer)],
+) -> Result<()> {
+    let (Some((previous_first, _)), Some((previous_last, _))) = (previous.first(), previous.last())
+    else {
+        return Err(box_err!("previous source Region scan is empty"));
+    };
+    let (Some((current_first, _)), Some((current_last, _))) = (current.first(), current.last())
+    else {
+        return Err(box_err!("source Region scan after split is empty"));
+    };
+    if current_first.get_start_key() != previous_first.get_start_key()
+        || current_last.get_end_key() != previous_last.get_end_key()
+    {
+        return Err(box_err!(
+            "source Region topology crossed the capture range boundary; merge detected"
+        ));
+    }
+
+    let current_boundaries = current
+        .iter()
+        .map(|(region, _)| region.get_start_key().to_vec())
+        .chain(
+            current
+                .last()
+                .map(|(region, _)| region.get_end_key().to_vec()),
+        )
+        .collect::<HashSet<_>>();
+    for boundary in previous
+        .iter()
+        .skip(1)
+        .map(|(region, _)| region.get_start_key())
+    {
+        if !current_boundaries.contains(boundary) {
+            return Err(box_err!(
+                "source Region boundary {} disappeared during capture; merge detected",
+                log_wrappers::hex_encode_upper(boundary)
+            ));
+        }
+    }
+    if current.len() <= previous.len() {
+        return Err(box_err!(
+            "source Region epoch changed without a split-only topology refinement"
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_source_regions_allowing_splits(
+    pd_client: Arc<dyn PdClient>,
+    prepared_stores: Arc<tokio::sync::Mutex<HashSet<u64>>>,
+    security_manager: &SecurityManager,
+    client: &HttpClient,
+    source_keyspace_id: u32,
+    mut regions: Vec<(Region, Peer)>,
+    branch_ts: u64,
+    timeout: Duration,
+    max_retry: usize,
+    capture_concurrency: usize,
+    scheduling_guard: RestoreScheduleGuardState,
+    deadline: RestoreDeadline,
+) -> Result<Vec<OnlineSnapshotShard>> {
+    loop {
+        scheduling_guard.check_healthy()?;
+        deadline.remaining("online snapshot capture")?;
+        let previous_regions = regions.clone();
+        let results = stream::iter(regions)
+            .map(|(region, leader)| {
+                capture_region(
+                    pd_client.clone(),
+                    prepared_stores.clone(),
+                    security_manager,
+                    client,
+                    region,
+                    leader,
+                    branch_ts,
+                    timeout,
+                    max_retry,
+                    scheduling_guard.clone(),
+                    deadline,
+                )
+            })
+            .buffer_unordered(capture_concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut captured = Vec::with_capacity(results.len());
+        let mut epoch_changed = false;
+        let mut first_error = None;
+        for result in results {
+            match result {
+                Ok(snapshot) => captured.push(snapshot),
+                Err(Error::SourceRegionEpochChanged(_)) => epoch_changed = true,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+        if !epoch_changed {
+            return first_error.map_or_else(|| Ok(captured), Err);
+        }
+
+        scheduling_guard.check_healthy()?;
+        let current_regions = scan_source_regions(pd_client.as_ref(), source_keyspace_id).await?;
+        validate_source_split_refinement(&previous_regions, &current_regions)?;
+        info!(
+            "source Regions split during online snapshot capture; recapture descendants";
+            "previous_regions" => previous_regions.len(),
+            "current_regions" => current_regions.len(),
+            "branch_ts" => branch_ts,
+        );
+        regions = current_regions;
+    }
 }
 
 async fn prepare_current_leader_stores(
@@ -963,6 +1074,10 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         deadline.remaining("online snapshot capture")?;
         let security_manager = pd_client.get_security_mgr();
         let client = box_try!(security_manager.http_client(hyper::Client::builder()));
+        let (source_start, source_end) = ApiV2::get_keyspace_range_by_id(source.id);
+        let source_ranges = vec![(source_start.as_slice(), source_end.as_slice())];
+        let source_schedule_guard =
+            RestoreScheduleGuard::install(pd_control.clone(), &source_ranges, true, runtime)?;
         let regions = runtime.block_on(scan_source_regions(pd_client.as_ref(), source.id))?;
         let prepared_stores = Arc::new(tokio::sync::Mutex::new(runtime.block_on(
             prepare_current_leader_stores(
@@ -977,25 +1092,22 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         )?));
         fence.check_healthy()?;
         safe_point.check_healthy()?;
-        let snapshots = runtime.block_on(
-            stream::iter(regions)
-                .map(|(region, leader)| {
-                    capture_region(
-                        pd_client.clone(),
-                        prepared_stores.clone(),
-                        &security_manager,
-                        &client,
-                        region,
-                        leader,
-                        branch_ts,
-                        config.timeout_restore_snapshot.0,
-                        config.max_retry,
-                        deadline,
-                    )
-                })
-                .buffer_unordered(capture_concurrency)
-                .try_collect::<Vec<_>>(),
-        )?;
+        let snapshots = runtime.block_on(capture_source_regions_allowing_splits(
+            pd_client.clone(),
+            prepared_stores.clone(),
+            &security_manager,
+            &client,
+            source.id,
+            regions,
+            branch_ts,
+            config.timeout_restore_snapshot.0,
+            config.max_retry,
+            capture_concurrency,
+            source_schedule_guard.state(),
+            deadline,
+        ))?;
+        source_schedule_guard.check_healthy()?;
+        drop(source_schedule_guard);
         runtime.block_on(fence.check_no_new_stores(pd_client.as_ref()))?;
         let prepared_store_ids = runtime.block_on(async { prepared_stores.lock().await.clone() });
         info!(
@@ -1074,6 +1186,48 @@ mod tests {
             32
         );
         validate_capture_concurrency(0).unwrap_err();
+    }
+
+    fn source_region(id: u64, start: &[u8], end: &[u8]) -> (Region, Peer) {
+        let mut peer = Peer::default();
+        peer.set_id(id);
+        peer.set_store_id(1);
+        let mut region = Region::default();
+        region.set_id(id);
+        region.set_start_key(start.to_vec());
+        region.set_end_key(end.to_vec());
+        region.mut_peers().push(peer.clone());
+        (region, peer)
+    }
+
+    #[test]
+    fn test_source_split_refinement_accepts_new_boundaries() {
+        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
+        let current = vec![
+            source_region(1, b"a", b"g"),
+            source_region(3, b"g", b"m"),
+            source_region(2, b"m", b"z"),
+        ];
+
+        validate_source_split_refinement(&previous, &current).unwrap();
+    }
+
+    #[test]
+    fn test_source_split_refinement_rejects_missing_old_boundary() {
+        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
+        let current = vec![source_region(1, b"a", b"z")];
+
+        let err = validate_source_split_refinement(&previous, &current).unwrap_err();
+        assert!(err.to_string().contains("merge"), "{err:?}");
+    }
+
+    #[test]
+    fn test_source_split_refinement_rejects_non_split_epoch_change() {
+        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
+        let current = vec![source_region(3, b"a", b"m"), source_region(2, b"m", b"z")];
+
+        let err = validate_source_split_refinement(&previous, &current).unwrap_err();
+        assert!(err.to_string().contains("without a split-only"), "{err:?}");
     }
 
     fn start_fence_server(

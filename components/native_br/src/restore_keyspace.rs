@@ -5,10 +5,15 @@ use std::{
     cmp,
     collections::hash_map::Entry,
     default::Default,
-    fmt, fs, mem, ops,
+    fmt, fs,
+    future::Future,
+    mem, ops,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant as StdInstant},
 };
@@ -25,6 +30,7 @@ use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
 use engine_traits::ObjectCacheWithHook;
 use file_system::{IoRateLimitMode, IoRateLimiter};
+use futures::{StreamExt, stream::FuturesUnordered};
 use http::{Request, header};
 use hyper::Body;
 use itertools::Itertools;
@@ -66,7 +72,10 @@ use tikv_util::{
     defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
     retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
 };
-use tokio::{runtime::Runtime, sync::Semaphore};
+use tokio::{
+    runtime::Runtime,
+    sync::{Semaphore, watch},
+};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -108,7 +117,11 @@ const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
 pub(crate) const SCAN_REGION_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
-const RETAIN_FILE_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+/// Files younger than this interval cannot reach the production DFS GC cutoff,
+/// which is at least thirty minutes, even with a fifteen-minute safety margin.
+const RECENT_FILE_RETAIN_SKIP_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const RESTORE_SCHEDULE_GUARD_TTL: Duration = Duration::from_secs(60);
+const RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 
 const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
 const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
@@ -152,10 +165,39 @@ pub struct RestoredKeyspace {
     pub resolved_ts: TimeStamp,
 }
 
+#[derive(Clone, Debug)]
+struct RestoreRegionFence {
+    region_id: u64,
+    version: u64,
+    conf_ver: Option<u64>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct RestoreSnapshotRequest {
+    change_set: pb::ChangeSet,
+    expected_conf_ver: Option<u64>,
+}
+
+impl RestoreSnapshotRequest {
+    fn fence(&self) -> RestoreRegionFence {
+        let snapshot = self.change_set.get_restore_shard();
+        RestoreRegionFence {
+            region_id: self.change_set.get_shard_id(),
+            version: self.change_set.get_shard_ver(),
+            conf_ver: self.expected_conf_ver,
+            start: snapshot.get_outer_start().to_vec(),
+            end: snapshot.get_outer_end().to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RestoredSnapshots {
     pub count: u64,
     pub restore_bytes: u64,
+    retry_regions: Vec<RestoreRegionFence>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -242,6 +284,218 @@ impl RestoreDeadline {
 
     pub(crate) fn cap_timeout(&self, timeout: Duration, phase: &str) -> Result<Duration> {
         Ok(cmp::min(timeout, self.remaining(phase)?))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RestoreScheduleGuardState {
+    healthy: Arc<AtomicBool>,
+    valid_until: Option<Arc<Mutex<StdInstant>>>,
+}
+
+impl RestoreScheduleGuardState {
+    pub(crate) fn check_healthy(&self) -> Result<()> {
+        let expired = self
+            .valid_until
+            .as_ref()
+            .is_some_and(|valid_until| StdInstant::now() >= *valid_until.lock().unwrap());
+        if !expired && self.healthy.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            self.healthy.store(false, Ordering::Release);
+            Err(box_err!(
+                "online snapshot schedule=deny lease expired during restore"
+            ))
+        }
+    }
+}
+
+/// Owns a renewable `schedule=deny` rule. A renewal failure is tolerated only
+/// while the last conservatively acknowledged TTL is still valid. Once that
+/// deadline passes the state is terminal because a later PUT cannot prove that
+/// no scheduler ran during the lease gap.
+pub(crate) struct RestoreScheduleGuard {
+    state: RestoreScheduleGuardState,
+    stop_tx: Option<watch::Sender<bool>>,
+}
+
+impl RestoreScheduleGuard {
+    pub(crate) fn install(
+        pd: PdControl,
+        key_ranges: &[(&[u8], &[u8])],
+        required: bool,
+        runtime: &Runtime,
+    ) -> Result<Self> {
+        let rule = pd_client::pd_control::LabelRule {
+            id: uuid::Uuid::new_v4().to_string(),
+            labels: vec![pd_client::pd_control::RegionLabel {
+                key: "schedule".into(),
+                value: "deny".into(),
+                ttl: "1m".into(),
+            }],
+            rule_type: "key-range".into(),
+            data: key_ranges
+                .iter()
+                .map(|(start, end)| {
+                    let encoded_start_key = Key::from_raw(start).into_encoded();
+                    let encoded_end_key = Key::from_raw(end).into_encoded();
+                    pd_client::pd_control::KeyRangeRule {
+                        start_key: log_wrappers::hex_encode_upper(encoded_start_key),
+                        end_key: log_wrappers::hex_encode_upper(encoded_end_key),
+                    }
+                })
+                .collect(),
+        };
+        let rule = Arc::new(rule);
+        if !required {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            runtime.spawn(async move {
+                info!("start optional restore scheduling guard");
+                if let Err(err) = pd.set_region_label_rule(&rule).await {
+                    warn!("install optional restore scheduling guard failed: {err:?}");
+                }
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                info!("stop optional restore scheduling guard");
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL) => {
+                            if let Err(err) = pd.set_region_label_rule(&rule).await {
+                                warn!("renew optional restore scheduling guard failed: {err:?}");
+                            }
+                        }
+                    }
+                }
+            });
+            return Ok(Self {
+                state: RestoreScheduleGuardState {
+                    healthy: Arc::new(AtomicBool::new(true)),
+                    valid_until: None,
+                },
+                stop_tx: Some(stop_tx),
+            });
+        }
+
+        let install_started_at = StdInstant::now();
+        if let Err(err) = runtime.block_on(pd.set_region_label_rule(&rule)) {
+            return Err(err.into());
+        }
+        let Some(initial_deadline) = install_started_at.checked_add(RESTORE_SCHEDULE_GUARD_TTL)
+        else {
+            return Err(box_err!("restore scheduling guard deadline overflowed"));
+        };
+        if StdInstant::now() >= initial_deadline {
+            return Err(box_err!(
+                "initial schedule=deny installation exceeded its TTL"
+            ));
+        }
+
+        let state = RestoreScheduleGuardState {
+            healthy: Arc::new(AtomicBool::new(true)),
+            valid_until: Some(Arc::new(Mutex::new(initial_deadline))),
+        };
+        let renew_state = state.clone();
+        let renew_valid_until = state.valid_until.as_ref().unwrap().clone();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        runtime.spawn(async move {
+            let mut valid_until = initial_deadline;
+            let mut renew_at = install_started_at
+                .checked_add(RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL)
+                .unwrap_or(install_started_at);
+            loop {
+                let now = StdInstant::now();
+                if now >= valid_until {
+                    error!("online snapshot schedule=deny lease expired");
+                    renew_state.healthy.store(false, Ordering::Release);
+                    break;
+                }
+
+                let wake_at = cmp::min(renew_at, valid_until);
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {}
+                }
+                if *stop_rx.borrow() {
+                    break;
+                }
+
+                let now = StdInstant::now();
+                if now >= valid_until {
+                    error!("online snapshot schedule=deny lease expired");
+                    renew_state.healthy.store(false, Ordering::Release);
+                    break;
+                }
+                if now < renew_at {
+                    continue;
+                }
+
+                let renewal_started_at = now;
+                let renewal_timeout = valid_until.saturating_duration_since(renewal_started_at);
+                let renewal =
+                    tokio::time::timeout(renewal_timeout, pd.set_region_label_rule(&rule));
+                let renewal_result = tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    result = renewal => result,
+                };
+                match renewal_result {
+                    Ok(Ok(())) => {
+                        let Some(next_deadline) =
+                            renewal_started_at.checked_add(RESTORE_SCHEDULE_GUARD_TTL)
+                        else {
+                            error!("restore scheduling guard deadline overflowed");
+                            renew_state.healthy.store(false, Ordering::Release);
+                            break;
+                        };
+                        valid_until = next_deadline;
+                        *renew_valid_until.lock().unwrap() = next_deadline;
+                    }
+                    Ok(Err(err)) => {
+                        warn!("renew region schedule=deny rule failed: {:?}", err);
+                    }
+                    Err(_) => {
+                        error!("renew region schedule=deny rule timed out at lease deadline");
+                        renew_state.healthy.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+                renew_at = StdInstant::now()
+                    .checked_add(RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL)
+                    .unwrap_or(valid_until);
+            }
+        });
+
+        Ok(Self {
+            state,
+            stop_tx: Some(stop_tx),
+        })
+    }
+
+    pub(crate) fn state(&self) -> RestoreScheduleGuardState {
+        self.state.clone()
+    }
+
+    pub(crate) fn check_healthy(&self) -> Result<()> {
+        self.state.check_healthy()
+    }
+}
+
+impl Drop for RestoreScheduleGuard {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.send(true);
+        }
     }
 }
 
@@ -794,22 +1048,13 @@ pub(crate) fn prepare_and_restore_cluster(
     reporter.report_step(RestoreStep::SplitRegions);
     cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let key_range = vec![(
         target_keyspace_start.as_slice(),
         target_keyspace_end.as_slice(),
     )];
-    if let Err(err) = cluster.pause_merge_and_scheduler_during_restore(&key_range, stop_rx, runtime)
-    {
-        if !cluster.static_region_metas.is_empty() {
-            return Err(err);
-        }
-        warn!(
-            "Keyspace {} failed to install optional restore scheduling guard: {:?}",
-            keyspace_tag, err
-        );
-    }
-    defer! { {let _ = stop_tx.send(true);} }
+    let scheduling_guard = cluster.pause_merge_and_scheduler_during_restore(&key_range, runtime)?;
+    let scheduling_guard_state =
+        (!cluster.static_region_metas.is_empty()).then(|| scheduling_guard.state());
 
     if !cluster.static_region_metas.is_empty() {
         check_restore_deadline(deadline, "online snapshot placement")?;
@@ -831,6 +1076,7 @@ pub(crate) fn prepare_and_restore_cluster(
             target_regions,
             placement_timeout,
             config.online_snapshot_max_unaligned_voter_peers,
+            scheduling_guard_state.as_ref().unwrap(),
             runtime,
         )?;
     }
@@ -846,6 +1092,7 @@ pub(crate) fn prepare_and_restore_cluster(
     let mut rng = rand::thread_rng();
     let mut restored_target_files = Vec::new();
     let mut restored_target_file_ids = HashSet::default();
+    let mut retry_region_fences = Vec::new();
     // NOTE: must call `bo::on_error` before every "continue".
     loop {
         check_restore_deadline(deadline, "RestoreShard retry")?;
@@ -861,6 +1108,11 @@ pub(crate) fn prepare_and_restore_cluster(
                 continue;
             }
         };
+        if let Some(state) = &scheduling_guard_state {
+            state.check_healthy()?;
+            validate_restore_retry_topology(&retry_region_fences, &target_regions)?;
+            retry_region_fences.clear();
+        }
 
         let target_regions_total_cnt = target_regions.len();
         if !success_ranges.is_empty() {
@@ -902,16 +1154,30 @@ pub(crate) fn prepare_and_restore_cluster(
             sstables_cnt,
             target_shards.len(),
         );
-        cluster.check_online_snapshot_restore_admission(
-            &aligned_regions,
-            &target_shards,
-            config.online_snapshot_max_missing_bytes.0,
-            runtime,
-        )?;
         let target_shards_for_retain = retain_file_filter.is_some().then(|| target_shards.clone());
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
-        let mut snapshots = cluster.generate_snapshots(target_shards);
+        let expected_conf_vers = aligned_regions
+            .iter()
+            .map(|aligned| {
+                (
+                    aligned.target_region.id,
+                    aligned.target_region.epoch.get_conf_ver(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut snapshots = cluster
+            .generate_snapshots(target_shards)
+            .into_iter()
+            .map(|change_set| RestoreSnapshotRequest {
+                expected_conf_ver: scheduling_guard_state.as_ref().map(|_| {
+                    *expected_conf_vers
+                        .get(&change_set.get_shard_id())
+                        .expect("target Region epoch must match generated RestoreShard")
+                }),
+                change_set,
+            })
+            .collect::<Vec<_>>();
         let snapshots_count = snapshots.len();
         // Because we scatter regions then split it to finer region, continous regions
         // are probably placed to the same store.
@@ -928,8 +1194,16 @@ pub(crate) fn prepare_and_restore_cluster(
             &config,
             &mut bo,
             &limiter,
+            scheduling_guard_state.clone(),
             deadline,
         )?;
+        if let Some(state) = &scheduling_guard_state {
+            // A lease can expire while the final batch of HTTP requests is in
+            // flight. Validate it after every request has completed before
+            // accepting that batch, including the last successful one.
+            state.check_healthy()?;
+        }
+        retry_region_fences = ret.retry_regions.clone();
         reporter.report_step(RestoreStep::RestoreSnapshotsFinished);
         restore_bytes += ret.restore_bytes;
         if let Some(target_shards) = target_shards_for_retain {
@@ -946,8 +1220,10 @@ pub(crate) fn prepare_and_restore_cluster(
             }
         }
         step!(
-            "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
-            ret,
+            "Keyspace {keyspace_tag} restore {snapshots_count} regions, restored {} regions, {} bytes, retry {} regions",
+            ret.count,
+            ret.restore_bytes,
+            ret.retry_regions.len(),
         );
 
         if success_ranges.covered(&target_keyspace_start, &target_keyspace_end) {
@@ -963,7 +1239,7 @@ pub(crate) fn prepare_and_restore_cluster(
     // The target-keyspace scheduling guard is needed only until the final
     // RestoreShard has completed. PD removes the TTL-backed rule naturally
     // after renewals stop.
-    let _ = stop_tx.send(true);
+    drop(scheduling_guard);
 
     check_restore_deadline(deadline, "file retention")?;
     reporter.report_step(RestoreStep::RetainSstFiles);
@@ -1035,7 +1311,8 @@ fn skip_recent_files_from_retain(files: &mut Vec<TableFile>, now_physical_ms: u6
         // younger than the DFS GC grace period therefore proves the file is
         // not yet eligible for logical deletion.
         let created_at_ms = TimeStamp::new(file.id).physical();
-        now_physical_ms.saturating_sub(created_at_ms) >= RETAIN_FILE_MIN_AGE.as_millis() as u64
+        now_physical_ms.saturating_sub(created_at_ms)
+            >= RECENT_FILE_RETAIN_SKIP_INTERVAL.as_millis() as u64
     });
     original_file_count - files.len()
 }
@@ -3349,149 +3626,12 @@ impl BackupCluster {
         Ok(unaligned)
     }
 
-    fn calculate_online_snapshot_missing_bytes(
-        &self,
-        aligned_regions: &[AlignedRegion],
-        target_shards: &[ShardMeta],
-    ) -> Result<HashMap<u64, u64>> {
-        if self.static_region_metas.is_empty() {
-            return Ok(HashMap::default());
-        }
-        if aligned_regions.len() != target_shards.len() {
-            return Err(box_err!(
-                "online snapshot admission has {} aligned Regions but {} target shards",
-                aligned_regions.len(),
-                target_shards.len()
-            ));
-        }
-
-        let mut missing_files = HashMap::<u64, HashMap<(FileType, u64), u64>>::default();
-        for (aligned, target_shard) in aligned_regions.iter().zip(target_shards) {
-            if aligned.target_region.id != target_shard.id {
-                return Err(box_err!(
-                    "online snapshot admission Region {} does not match target shard {}",
-                    aligned.target_region.id,
-                    target_shard.id
-                ));
-            }
-            let [source_shard_id] = aligned.backup_shards_id.as_slice() else {
-                return Err(box_err!(
-                    "target Region {} is not aligned to exactly one online source shard",
-                    aligned.target_region.id
-                ));
-            };
-            let Some((source_region, _)) = self.static_region_metas.get(source_shard_id) else {
-                return Err(box_err!(
-                    "source Region metadata is missing for shard {}",
-                    source_shard_id
-                ));
-            };
-            let source_stores = source_region
-                .get_peers()
-                .iter()
-                .filter(|peer| peer.get_role() == PeerRole::Voter)
-                .map(|peer| peer.get_store_id())
-                .collect::<HashSet<_>>();
-
-            for store_id in aligned
-                .target_region
-                .peers
-                .iter()
-                .filter(|peer| peer.get_role() == PeerRole::Voter)
-                .map(|peer| peer.get_store_id())
-                .filter(|store_id| !source_stores.contains(store_id))
-            {
-                let store_files = missing_files.entry(store_id).or_default();
-                for file in Self::get_shard_files(target_shard.id, target_shard) {
-                    store_files
-                        .entry((file.ftype, file.id))
-                        .or_insert(file.size);
-                }
-            }
-        }
-
-        missing_files
-            .into_iter()
-            .map(|(store_id, files)| {
-                let bytes = files.into_values().try_fold(0_u64, |sum, size| {
-                    sum.checked_add(size).ok_or_else(|| -> Error {
-                        box_err!(
-                            "online snapshot missing-byte estimate overflowed for Store {}",
-                            store_id
-                        )
-                    })
-                })?;
-                Ok((store_id, bytes))
-            })
-            .collect()
-    }
-
-    fn check_online_snapshot_restore_admission(
-        &self,
-        aligned_regions: &[AlignedRegion],
-        target_shards: &[ShardMeta],
-        max_missing_bytes: u64,
-        runtime: &Runtime,
-    ) -> Result<()> {
-        let missing_bytes =
-            self.calculate_online_snapshot_missing_bytes(aligned_regions, target_shards)?;
-        if missing_bytes.is_empty() {
-            return Ok(());
-        }
-        let total_missing_bytes = missing_bytes.values().try_fold(0_u64, |sum, bytes| {
-            sum.checked_add(*bytes).ok_or_else(|| -> Error {
-                box_err!("online snapshot total missing-byte estimate overflowed")
-            })
-        })?;
-        if total_missing_bytes > max_missing_bytes {
-            return Err(box_err!(
-                "online snapshot placement needs an estimated {} bytes, limit is {} bytes",
-                total_missing_bytes,
-                max_missing_bytes
-            ));
-        }
-
-        let Some(pd_control) = self.pd_control.clone() else {
-            return Err(box_err!(
-                "online snapshot capacity admission requires PD HTTP control"
-            ));
-        };
-        let store_available_bytes = runtime
-            .block_on(pd_control.get_stores())?
-            .into_iter()
-            .map(|store| (store.store.id, store.status.available.0))
-            .collect::<HashMap<_, _>>();
-        for (&store_id, &bytes) in &missing_bytes {
-            let Some(&available_bytes) = store_available_bytes.get(&store_id) else {
-                return Err(box_err!(
-                    "online snapshot placement target Store {} is missing from PD",
-                    store_id
-                ));
-            };
-            if bytes > available_bytes {
-                return Err(box_err!(
-                    "online snapshot placement needs an estimated {} bytes on Store {}, but only {} bytes are available",
-                    bytes,
-                    store_id,
-                    available_bytes
-                ));
-            }
-        }
-        info!(
-            "online snapshot capacity admission passed";
-            "keyspace" => self.tag(),
-            "missing_bytes" => total_missing_bytes,
-            "max_missing_bytes" => max_missing_bytes,
-            "stores" => ?missing_bytes,
-        );
-        Ok(())
-    }
-
     fn align_online_snapshot_placement(
         &mut self,
         target_regions: Vec<RawRegion>,
         timeout: Duration,
         max_unaligned_voter_peers: usize,
+        scheduling_guard: &RestoreScheduleGuardState,
         runtime: &Runtime,
     ) -> Result<()> {
         if self.static_region_metas.is_empty() {
@@ -3573,6 +3713,7 @@ impl BackupCluster {
             let mut pending = targets;
             let mut last_submit = HashMap::<u64, std::time::Instant>::default();
             while !pending.is_empty() && begin.saturating_elapsed() < timeout {
+                scheduling_guard.check_healthy()?;
                 let active_operators = pd_control
                     .get_operators()
                     .await?
@@ -3617,6 +3758,8 @@ impl BackupCluster {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
+
+            scheduling_guard.check_healthy()?;
 
             if !pending.is_empty() {
                 let active_operators = pd_control
@@ -3680,12 +3823,11 @@ impl BackupCluster {
         Ok(())
     }
 
-    pub fn pause_merge_and_scheduler_during_restore(
+    pub(crate) fn pause_merge_and_scheduler_during_restore(
         &self,
         key_ranges: &[(&[u8], &[u8])],
-        mut stop_rx: tokio::sync::watch::Receiver<bool>,
         runtime: &Runtime,
-    ) -> Result<()> {
+    ) -> Result<RestoreScheduleGuard> {
         let required = !self.static_region_metas.is_empty();
         let Some(pd) = self.pd_control.clone() else {
             if required {
@@ -3693,62 +3835,15 @@ impl BackupCluster {
                     "online snapshot target scheduling guard requires PD HTTP control"
                 ));
             }
-            return Ok(());
+            return Ok(RestoreScheduleGuard {
+                state: RestoreScheduleGuardState {
+                    healthy: Arc::new(AtomicBool::new(true)),
+                    valid_until: None,
+                },
+                stop_tx: None,
+            });
         };
-        let rule = pd_client::pd_control::LabelRule {
-            id: uuid::Uuid::new_v4().to_string(),
-            labels: vec![pd_client::pd_control::RegionLabel {
-                key: "schedule".into(),
-                value: "deny".into(),
-                ttl: "1m".into(),
-            }],
-            rule_type: "key-range".into(),
-            data: key_ranges
-                .iter()
-                .map(|(s, e)| {
-                    let encoded_start_key = Key::from_raw(s).into_encoded();
-                    let encoded_end_key = Key::from_raw(e).into_encoded();
-                    pd_client::pd_control::KeyRangeRule {
-                        start_key: log_wrappers::hex_encode_upper(encoded_start_key),
-                        end_key: log_wrappers::hex_encode_upper(encoded_end_key),
-                    }
-                })
-                .collect::<Vec<_>>(),
-        };
-        let rule_arc = Arc::new(rule);
-        if required {
-            runtime.block_on(pd.set_region_label_rule(&rule_arc))?;
-        }
-
-        runtime.spawn({
-            let pd = pd.clone();
-            let rule = rule_arc.clone();
-            async move {
-                info!("start to pause pd merge and scheduler");
-                if !required {
-                    if let Err(e) = pd.set_region_label_rule(&rule).await {
-                        warn!("install optional restore scheduling guard failed: {e:?}");
-                    }
-                }
-                loop {
-                    tokio::select! {
-                        changed = stop_rx.changed() => {
-                            if changed.is_err() || *stop_rx.borrow() {
-                                info!("stop pause pd merge and scheduler");
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(Duration::from_secs(20)) => {
-                            info!("pause pd merge and scheduler in the tick");
-                            if let Err(e) = pd.set_region_label_rule(&rule).await {
-                                warn!("renew region rule failed: {e:?}");
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        Ok(())
+        RestoreScheduleGuard::install(pd, key_ranges, required, runtime)
     }
 
     fn pre_split_and_scatter_regions(
@@ -5122,19 +5217,165 @@ async fn get_target_regions_with_retry(
     .await
 }
 
+/// Verifies that every failed online RestoreShard range has only been refined
+/// by splits. A merge necessarily produces a current Region that crosses one
+/// of the failed request's old boundaries. Split descendants inherit the
+/// parent's conf version, so a different value is an independent membership
+/// change and is terminal.
+fn validate_restore_retry_topology(
+    retry_regions: &[RestoreRegionFence],
+    current_regions: &[RawRegion],
+) -> Result<()> {
+    for expected in retry_regions
+        .iter()
+        .filter(|expected| expected.conf_ver.is_some())
+    {
+        let descendants = current_regions
+            .iter()
+            .filter(|region| region.raw_end > expected.start && region.raw_start < expected.end)
+            .collect::<Vec<_>>();
+        let Some(first) = descendants.first() else {
+            return Err(box_err!(
+                "online RestoreShard Region {} range disappeared while retrying",
+                expected.region_id
+            ));
+        };
+        let mut cursor = expected.start.clone();
+        for region in &descendants {
+            if region.raw_start != cursor || region.raw_end > expected.end {
+                return Err(box_err!(
+                    "online RestoreShard detected a merge across Region {}:{} range while retrying",
+                    expected.region_id,
+                    expected.version
+                ));
+            }
+            let actual_conf_ver = region.epoch.get_conf_ver();
+            let expected_conf_ver = expected.conf_ver.unwrap();
+            if actual_conf_ver != expected_conf_ver {
+                return Err(Error::RegionConfVerNotMatch {
+                    expected: expected_conf_ver,
+                    actual: actual_conf_ver,
+                });
+            }
+            cursor.clone_from(&region.raw_end);
+        }
+        if first.raw_start != expected.start || cursor != expected.end {
+            return Err(box_err!(
+                "online RestoreShard detected a merge across Region {}:{} range while retrying",
+                expected.region_id,
+                expected.version
+            ));
+        }
+        if descendants.len() > 1
+            || descendants[0].id != expected.region_id
+            || descendants[0].epoch.get_version() != expected.version
+        {
+            info!(
+                "online RestoreShard will rebuild snapshots for split descendants";
+                "original_region_id" => expected.region_id,
+                "original_region_version" => expected.version,
+                "descendant_regions" => ?descendants.iter().map(|region| region.id).collect::<Vec<_>>(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn can_retry_restore_snapshot_batch(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::StoreDiskFull(_)
+            | Error::RegionVerNotMatch { .. }
+            | Error::RegionNotFoundOrNoLeader(_)
+            | Error::PdError(_)
+    )
+}
+
+enum RestoreSnapshotTaskOutcome {
+    Finished(Result<RestoreShardResponse>),
+    SkippedAfterTerminalError,
+    JoinFailed(String),
+}
+
+/// Runs one RestoreShard batch to quiescence.
+///
+/// A terminal request error prevents queued tasks from starting, but requests
+/// that may already have reached a Store are never aborted. The function waits
+/// for every spawned task so its caller can safely publish a terminal task
+/// state and stop renewing the scheduling guard after this future returns.
+async fn run_restore_snapshot_batch<F>(
+    requests: Vec<(RestoreRegionFence, F)>,
+    concurrency: usize,
+) -> Vec<(RestoreRegionFence, RestoreSnapshotTaskOutcome)>
+where
+    F: Future<Output = Result<RestoreShardResponse>> + Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let stop_queued_requests = Arc::new(AtomicBool::new(false));
+    let mut handles = FuturesUnordered::new();
+
+    for (fence, request) in requests {
+        let semaphore = semaphore.clone();
+        let stop_queued_requests = stop_queued_requests.clone();
+        let handle = tokio::spawn(async move {
+            let _permit = match semaphore.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    stop_queued_requests.store(true, Ordering::Release);
+                    return RestoreSnapshotTaskOutcome::Finished(Err(box_err!(
+                        "RestoreShard batch semaphore closed: {}",
+                        err
+                    )));
+                }
+            };
+            if stop_queued_requests.load(Ordering::Acquire) {
+                return RestoreSnapshotTaskOutcome::SkippedAfterTerminalError;
+            }
+
+            let result = request.await;
+            if result
+                .as_ref()
+                .is_err_and(|err| !can_retry_restore_snapshot_batch(err))
+            {
+                stop_queued_requests.store(true, Ordering::Release);
+            }
+            RestoreSnapshotTaskOutcome::Finished(result)
+        });
+        handles.push(async move { (fence, handle.await) });
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    while let Some((fence, result)) = handles.next().await {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                stop_queued_requests.store(true, Ordering::Release);
+                RestoreSnapshotTaskOutcome::JoinFailed(err.to_string())
+            }
+        };
+        results.push((fence, outcome));
+    }
+    results
+}
+
 fn restore_snapshots(
     tag: &str,
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
     reporter: &Arc<dyn ReportRestoreStepTrait>,
-    snapshots: Vec<pb::ChangeSet>,
+    snapshots: Vec<RestoreSnapshotRequest>,
     success_ranges: &mut MergeRanges,
     config: &RestoreConfig,
     bo: &mut Backoff,
     limiter: &Option<Arc<ThroughputLimiter>>,
+    scheduling_guard: Option<RestoreScheduleGuardState>,
     deadline: Option<RestoreDeadline>,
 ) -> Result<RestoredSnapshots> {
-    let (snapshots_size, need_calibrate) = estimate_snapshot_size(&snapshots, limiter, REPLICAS);
+    let (snapshots_size, need_calibrate) = estimate_snapshot_size(
+        snapshots.iter().map(|snapshot| &snapshot.change_set),
+        limiter,
+        REPLICAS,
+    );
     debug_assert_eq!(snapshots.len(), snapshots_size.len());
 
     let security_mgr = pd_client.get_security_mgr();
@@ -5148,7 +5389,6 @@ fn restore_snapshots(
     let configured_concurrency = config.restore_snapshot_concurrency.max(1);
     let restore_snapshot_concurrency = configured_concurrency.min(max_concurrency);
 
-    let semaphore = Arc::new(Semaphore::new(restore_snapshot_concurrency));
     info!(
         "using restore snapshot concurrency";
         "restore_snapshot_concurrency" => restore_snapshot_concurrency,
@@ -5158,73 +5398,89 @@ fn restore_snapshots(
         "max_by_factor" => max_concurrency
     );
 
-    let mut handles = Vec::with_capacity(snapshots.len());
-    for (snap, snapshot_size) in snapshots.into_iter().zip(snapshots_size.into_iter()) {
+    let mut requests = Vec::with_capacity(snapshots.len());
+    for (snapshot, snapshot_size) in snapshots.into_iter().zip(snapshots_size.into_iter()) {
         let pd_client = pd_client.clone();
         let client = client.clone();
         let reporter = reporter.clone();
-        let shard_id = snap.shard_id;
-        let start = snap.get_restore_shard().get_outer_start().to_vec();
-        let end = snap.get_restore_shard().get_outer_end().to_vec();
+        let fence = snapshot.fence();
         let limiter = limiter.clone();
-        let semaphore = semaphore.clone();
-        let task = async move {
-            let _permit = box_try!(semaphore.acquire().await);
-            request_restore_snapshot(
-                pd_client,
-                client,
-                reporter,
-                snap,
-                timeout,
-                limiter,
-                snapshot_size,
-                need_calibrate,
-                deadline,
-            )
-            .await
-        };
-        handles.push((shard_id, runtime.spawn(task), start, end));
+        let scheduling_guard = scheduling_guard.clone();
+        let request = request_restore_snapshot(
+            pd_client,
+            client,
+            reporter,
+            snapshot.change_set,
+            snapshot.expected_conf_ver,
+            timeout,
+            limiter,
+            snapshot_size,
+            need_calibrate,
+            scheduling_guard,
+            deadline,
+        );
+        requests.push((fence, request));
     }
-
-    let is_error_retryable = |err: &Error| {
-        matches!(
-            err,
-            Error::RegionVerNotMatch { .. }
-                | Error::RegionNotFoundOrNoLeader(_)
-                | Error::PdError(_)
-        )
-    };
+    let results = runtime.block_on(run_restore_snapshot_batch(
+        requests,
+        restore_snapshot_concurrency,
+    ));
 
     let mut disk_full_regions = vec![];
     let mut disk_full_stores: HashSet<u64> = HashSet::default();
     let mut restored = RestoredSnapshots::default();
-    for (shard_id, h, start, end) in handles {
-        match runtime.block_on(h).unwrap() {
+    let mut terminal_error = None;
+    for (fence, outcome) in results {
+        let result = match outcome {
+            RestoreSnapshotTaskOutcome::Finished(result) => result,
+            RestoreSnapshotTaskOutcome::SkippedAfterTerminalError => continue,
+            RestoreSnapshotTaskOutcome::JoinFailed(err) => {
+                let err = box_err!(
+                    "RestoreShard task for Region {} failed to join: {}",
+                    fence.region_id,
+                    err
+                );
+                error!("{} request_restore_snapshot task failed: {:?}", tag, err);
+                if terminal_error.is_none() {
+                    terminal_error = Some(err);
+                }
+                continue;
+            }
+        };
+        match result {
             Ok(resp) => {
-                success_ranges.insert(start, end);
+                success_ranges.insert(fence.start, fence.end);
                 restored.count += 1;
                 restored.restore_bytes += resp.restore_bytes;
             }
             Err(Error::StoreDiskFull(stores_id)) => {
-                disk_full_regions.push(shard_id);
+                disk_full_regions.push(fence.region_id);
                 disk_full_stores.extend(stores_id);
+                restored.retry_regions.push(fence);
             }
-            Err(e) if is_error_retryable(&e) => {
+            Err(e) if can_retry_restore_snapshot_batch(&e) => {
                 let range = (
-                    InnerKey::from_outer_key(&start),
-                    InnerKey::from_outer_end_key(&end),
+                    InnerKey::from_outer_key(&fence.start),
+                    InnerKey::from_outer_end_key(&fence.end),
                 );
                 info!("{} request_restore_snapshot error: {:?}, retry", tag, e; "range" => ?range);
+                restored.retry_regions.push(fence);
             }
             Err(e) => {
                 let range = (
-                    InnerKey::from_outer_key(&start),
-                    InnerKey::from_outer_end_key(&end),
+                    InnerKey::from_outer_key(&fence.start),
+                    InnerKey::from_outer_end_key(&fence.end),
                 );
                 error!("{} request_restore_snapshot error: {:?}", tag, e; "range" => ?range);
-                return Err(e);
+                if terminal_error.is_none() {
+                    terminal_error = Some(e);
+                }
             }
         }
+    }
+
+    if let Some(err) = terminal_error {
+        return Err(err);
     }
 
     if !disk_full_regions.is_empty() {
@@ -5233,9 +5489,17 @@ fn restore_snapshots(
             "regions" => ?disk_full_regions, "stores" => ?stores);
         bo.on_error(Error::StoreDiskFull(stores))?;
 
-        if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
-            warn!("{} scatter regions failed", tag;
-                "regions" => ?disk_full_regions, "err" => ?err);
+        if scheduling_guard.is_none() {
+            if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
+                warn!("{} scatter regions failed", tag;
+                    "regions" => ?disk_full_regions, "err" => ?err);
+            }
+        } else {
+            warn!(
+                "{} keep online RestoreShard placement unchanged after disk-full error",
+                tag;
+                "regions" => ?disk_full_regions,
+            );
         }
     }
 
@@ -5247,10 +5511,12 @@ async fn request_restore_snapshot(
     client: security::HttpClient,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     cs: pb::ChangeSet,
+    expected_conf_ver: Option<u64>,
     timeout: Duration,
     limiter: Option<Arc<ThroughputLimiter>>,
     snapshot_size: SnapshotSize,
     restore_size_need_calibrate: bool,
+    scheduling_guard: Option<RestoreScheduleGuardState>,
     deadline: Option<RestoreDeadline>,
 ) -> Result<RestoreShardResponse> {
     let security_mgr = pd_client.get_security_mgr();
@@ -5261,6 +5527,9 @@ async fn request_restore_snapshot(
     defer! { metrics::NATIVE_BR_RESTORE_SNAPSHOT_REQUEST_SECS.observe(start_time.saturating_elapsed_secs()) }
     'retry: while start_time.saturating_elapsed() < timeout {
         check_restore_deadline(deadline, "RestoreShard request")?;
+        if let Some(guard) = &scheduling_guard {
+            guard.check_healthy()?;
+        }
         retry_cnt += 1;
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
             Some((region, leader)) => (region, leader),
@@ -5276,7 +5545,17 @@ async fn request_restore_snapshot(
             }
         };
 
-        let region_ver = region.get_region_epoch().get_version();
+        let region_epoch = region.get_region_epoch();
+        if let Some(expected_conf_ver) = expected_conf_ver {
+            let actual_conf_ver = region_epoch.get_conf_ver();
+            if actual_conf_ver != expected_conf_ver {
+                return Err(Error::RegionConfVerNotMatch {
+                    expected: expected_conf_ver,
+                    actual: actual_conf_ver,
+                });
+            }
+        }
+        let region_ver = region_epoch.get_version();
         let shard_ver = cs.get_shard_ver();
         if region_ver != shard_ver {
             metrics::NATIVE_BR_RESTORE_ERROR
@@ -5334,7 +5613,17 @@ async fn request_restore_snapshot(
             NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
         });
 
-        let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
+        if let Some(guard) = &scheduling_guard {
+            guard.check_healthy()?;
+        }
+        let path = match expected_conf_ver {
+            Some(expected_conf_ver) => format!(
+                "{}/restore-shard?expected_conf_ver={}",
+                &store.status_address, expected_conf_ver
+            ),
+            None => format!("{}/restore-shard", &store.status_address),
+        };
+        let uri = security_mgr.build_uri(path)?;
         let req = Request::post(uri)
             .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
             .body(Body::from(post_data.clone()))
@@ -5361,14 +5650,28 @@ async fn request_restore_snapshot(
                 } else if err.has_epoch_not_match() {
                     metrics::NATIVE_BR_RESTORE_ERROR
                         .with_label_values(&["restore_snapshot::epoch_not_match"]);
-                    return Err(Error::RegionVerNotMatch {
-                        expected: shard_ver,
-                        actual: err
-                            .get_epoch_not_match()
-                            .get_current_regions()
-                            .first()
-                            .map_or(0, |r| r.get_region_epoch().get_version()),
-                    });
+                    let current_epoch = err
+                        .get_epoch_not_match()
+                        .get_current_regions()
+                        .first()
+                        .map(|region| region.get_region_epoch());
+                    if let Some(expected_conf_ver) = expected_conf_ver {
+                        let actual_conf_ver = current_epoch.map_or(0, |epoch| epoch.get_conf_ver());
+                        if actual_conf_ver != expected_conf_ver {
+                            return Err(Error::RegionConfVerNotMatch {
+                                expected: expected_conf_ver,
+                                actual: actual_conf_ver,
+                            });
+                        }
+                    }
+                    let actual_version = current_epoch.map_or(0, |epoch| epoch.get_version());
+                    if actual_version != shard_ver {
+                        return Err(Error::RegionVerNotMatch {
+                            expected: shard_ver,
+                            actual: actual_version,
+                        });
+                    }
+                    return Err(Error::RegionConfChangePending(cs.get_shard_id()));
                 } else if err.has_not_leader() && err.get_not_leader().has_leader() {
                     metrics::NATIVE_BR_RESTORE_ERROR
                         .with_label_values(&["restore_snapshot::not_leader"]);
@@ -5410,14 +5713,14 @@ async fn request_restore_snapshot(
     last_err.expect("there must be error")
 }
 
-fn estimate_snapshot_size(
-    snapshots: &[pb::ChangeSet],
+fn estimate_snapshot_size<'a>(
+    snapshots: impl IntoIterator<Item = &'a pb::ChangeSet>,
     limiter: &Option<Arc<ThroughputLimiter>>,
     replicas: usize,
 ) -> (Vec<SnapshotSize>, bool /* need_calibrate */) {
     let mut total_snapshot_size = 0;
     let snapshots_size = snapshots
-        .iter()
+        .into_iter()
         .map(|cs| {
             let snapshot_size = ThroughputLimiter::estimate_snapshot_size_locally(cs);
             total_snapshot_size += snapshot_size.estimated_size;
@@ -5554,9 +5857,15 @@ impl Backoff {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap, convert::Infallible, net::TcpListener, sync::atomic::AtomicUsize,
+    };
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+    use hyper::{
+        Response, Server,
+        service::{make_service_fn, service_fn},
+    };
     use kvengine::{
         UserMeta, WriteBatch,
         dfs::test_util::new_test_s3fs,
@@ -5595,6 +5904,222 @@ mod tests {
     }
 
     impl GetSecurityManager for RegionScanPdClient {}
+
+    fn retry_region_fence(start: &[u8], end: &[u8], conf_ver: u64) -> RestoreRegionFence {
+        RestoreRegionFence {
+            region_id: 10,
+            version: 20,
+            conf_ver: Some(conf_ver),
+            start: start.to_vec(),
+            end: end.to_vec(),
+        }
+    }
+
+    fn raw_region(id: u64, start: &[u8], end: &[u8], version: u64, conf_ver: u64) -> RawRegion {
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_version(version);
+        epoch.set_conf_ver(conf_ver);
+        RawRegion {
+            id,
+            raw_start: start.to_vec(),
+            raw_end: end.to_vec(),
+            epoch,
+            peers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_restore_retry_accepts_split_descendants() {
+        let expected = retry_region_fence(b"a", b"z", 7);
+        let current = vec![
+            raw_region(10, b"a", b"m", 21, 7),
+            raw_region(11, b"m", b"z", 21, 7),
+        ];
+
+        validate_restore_retry_topology(&[expected], &current).unwrap();
+    }
+
+    #[test]
+    fn test_restore_retry_rejects_merge_across_old_boundary() {
+        let expected = retry_region_fence(b"m", b"z", 7);
+        let current = vec![raw_region(9, b"a", b"z", 21, 7)];
+
+        let err = validate_restore_retry_topology(&[expected], &current).unwrap_err();
+        assert!(err.to_string().contains("merge"), "{err:?}");
+    }
+
+    #[test]
+    fn test_restore_retry_rejects_conf_ver_change() {
+        let expected = retry_region_fence(b"a", b"z", 7);
+        let current = vec![raw_region(10, b"a", b"z", 20, 8)];
+
+        assert!(matches!(
+            validate_restore_retry_topology(&[expected], &current),
+            Err(Error::RegionConfVerNotMatch {
+                expected: 7,
+                actual: 8
+            })
+        ));
+    }
+
+    #[test]
+    fn test_restore_snapshot_batch_drains_in_flight_and_skips_queued_after_terminal_error() {
+        async fn request(
+            active_requests_ready: Arc<tokio::sync::Barrier>,
+            release_in_flight: Arc<tokio::sync::Notify>,
+            started_requests: Arc<AtomicUsize>,
+            terminal_finished: Arc<AtomicBool>,
+            in_flight_finished: Arc<AtomicBool>,
+        ) -> Result<RestoreShardResponse> {
+            match started_requests.fetch_add(1, Ordering::AcqRel) {
+                0 => {
+                    active_requests_ready.wait().await;
+                    terminal_finished.store(true, Ordering::Release);
+                    Err(Error::RegionConfVerNotMatch {
+                        expected: 1,
+                        actual: 2,
+                    })
+                }
+                1 => {
+                    active_requests_ready.wait().await;
+                    release_in_flight.notified().await;
+                    in_flight_finished.store(true, Ordering::Release);
+                    Ok(RestoreShardResponse::default())
+                }
+                request_index => panic!("queued request {request_index} unexpectedly started"),
+            }
+        }
+
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            let active_requests_ready = Arc::new(tokio::sync::Barrier::new(2));
+            let release_in_flight = Arc::new(tokio::sync::Notify::new());
+            let started_requests = Arc::new(AtomicUsize::new(0));
+            let terminal_finished = Arc::new(AtomicBool::new(false));
+            let in_flight_finished = Arc::new(AtomicBool::new(false));
+            let requests = (0..3)
+                .map(|kind| {
+                    (
+                        retry_region_fence(&[kind], &[kind + 1], 1),
+                        request(
+                            active_requests_ready.clone(),
+                            release_in_flight.clone(),
+                            started_requests.clone(),
+                            terminal_finished.clone(),
+                            in_flight_finished.clone(),
+                        ),
+                    )
+                })
+                .collect();
+
+            let batch = tokio::spawn(run_restore_snapshot_batch(requests, 2));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !terminal_finished.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(!batch.is_finished());
+            assert!(!in_flight_finished.load(Ordering::Acquire));
+            assert_eq!(started_requests.load(Ordering::Acquire), 2);
+
+            release_in_flight.notify_one();
+            let results = tokio::time::timeout(Duration::from_secs(5), batch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(in_flight_finished.load(Ordering::Acquire));
+            assert_eq!(started_requests.load(Ordering::Acquire), 2);
+
+            let mut succeeded = 0;
+            let mut terminal = 0;
+            let mut skipped = 0;
+            for (_, outcome) in results {
+                match outcome {
+                    RestoreSnapshotTaskOutcome::Finished(Ok(_)) => succeeded += 1,
+                    RestoreSnapshotTaskOutcome::Finished(Err(Error::RegionConfVerNotMatch {
+                        ..
+                    })) => terminal += 1,
+                    RestoreSnapshotTaskOutcome::SkippedAfterTerminalError => skipped += 1,
+                    RestoreSnapshotTaskOutcome::Finished(Err(err)) => {
+                        panic!("unexpected RestoreShard error: {err:?}")
+                    }
+                    RestoreSnapshotTaskOutcome::JoinFailed(err) => {
+                        panic!("unexpected RestoreShard join error: {err}")
+                    }
+                }
+            }
+            assert_eq!((succeeded, terminal, skipped), (1, 1, 1));
+        });
+    }
+
+    #[test]
+    fn test_restore_schedule_guard_state_rejects_expired_lease() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let state = RestoreScheduleGuardState {
+            healthy: healthy.clone(),
+            valid_until: Some(Arc::new(Mutex::new(StdInstant::now()))),
+        };
+
+        let err = state.check_healthy().unwrap_err();
+        assert!(err.to_string().contains("lease expired"), "{err:?}");
+        assert!(!healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_optional_restore_schedule_guard_install_does_not_wait_for_pd() {
+        let runtime = Runtime::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (request_started_tx, request_started_rx) = std::sync::mpsc::sync_channel(1);
+        let release_request = Arc::new(tokio::sync::Notify::new());
+        let server_release_request = release_request.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_handle = {
+            let _runtime_guard = runtime.enter();
+            runtime.spawn(
+                Server::from_tcp(listener)
+                    .unwrap()
+                    .serve(make_service_fn(move |_| {
+                        let request_started_tx = request_started_tx.clone();
+                        let release_request = server_release_request.clone();
+                        async move {
+                            Ok::<_, Infallible>(service_fn(move |_| {
+                                let request_started_tx = request_started_tx.clone();
+                                let release_request = release_request.clone();
+                                async move {
+                                    let _ = request_started_tx.send(());
+                                    release_request.notified().await;
+                                    Ok::<_, Infallible>(Response::new(Body::from("\"ok\"")))
+                                }
+                            }))
+                        }
+                    }))
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    }),
+            )
+        };
+
+        let mut pd =
+            PdControl::new(pd_client::Config::new(vec![endpoint]), Default::default()).unwrap();
+        pd.set_timeout(Duration::from_secs(5));
+        let started_at = StdInstant::now();
+        let guard = RestoreScheduleGuard::install(pd, &[(b"a", b"z")], false, &runtime).unwrap();
+        let elapsed = started_at.elapsed();
+
+        request_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        drop(guard);
+        release_request.notify_one();
+        let _ = shutdown_tx.send(());
+        runtime.block_on(server_handle).unwrap().unwrap();
+
+        assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+    }
 
     #[test]
     fn test_scan_regions_accepts_empty_start_sentinel() {
@@ -5865,61 +6390,6 @@ mod tests {
     }
 
     #[test]
-    fn test_online_snapshot_missing_bytes_only_counts_unaligned_voters() {
-        const KEYSPACE_ID: u32 = 42;
-
-        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
-        let dir = TempDirBuilder::new()
-            .prefix("online-snapshot-admission")
-            .tempdir()
-            .unwrap();
-        let mut cluster = BackupCluster::of_packed(
-            &new_test_packed_backup(KEYSPACE_ID),
-            dir.path().to_path_buf(),
-            Arc::new(MockPdClient) as Arc<dyn PdClient>,
-            None,
-            dfs,
-            RestoreConfig::default(),
-            KEYSPACE_ID,
-            123,
-            None,
-        )
-        .unwrap();
-
-        let peer = |peer_id, store_id| {
-            let mut peer = metapb::Peer::default();
-            peer.set_id(peer_id);
-            peer.set_store_id(store_id);
-            peer
-        };
-        let mut source_region = metapb::Region::default();
-        source_region.set_id(1);
-        source_region.set_peers(vec![peer(1, 1), peer(2, 2), peer(3, 3)].into());
-        cluster
-            .static_region_metas
-            .insert(1, (source_region, peer(1, 1)));
-
-        let aligned = AlignedRegion {
-            target_region: RawRegion {
-                id: 10,
-                peers: vec![peer(10, 1), peer(11, 2), peer(12, 4)],
-                ..Default::default()
-            },
-            backup_shards_id: vec![1],
-        };
-        let mut l0 = pb::L0Create::default();
-        l0.set_size(1234);
-        let mut target_shard = ShardMeta::default();
-        target_shard.id = 10;
-        target_shard.add_file(100, kvengine::FileMeta::from_l0_table(&l0));
-
-        let missing = cluster
-            .calculate_online_snapshot_missing_bytes(&[aligned], &[target_shard])
-            .unwrap();
-        assert_eq!(missing, HashMap::from_iter([(4, 1234)]));
-    }
-
-    #[test]
     fn test_resolve_master_key_prefers_injected_key() {
         let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
         let injected = MasterKey::new(&[7; 32]);
@@ -6038,7 +6508,7 @@ mod tests {
             shard_id: 1,
             size: 1,
         };
-        let min_age_ms = RETAIN_FILE_MIN_AGE.as_millis() as u64;
+        let min_age_ms = RECENT_FILE_RETAIN_SKIP_INTERVAL.as_millis() as u64;
         let mut files = vec![
             file(NOW_PHYSICAL_MS - min_age_ms - 1),
             file(NOW_PHYSICAL_MS - min_age_ms),

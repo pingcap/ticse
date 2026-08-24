@@ -473,9 +473,7 @@ U = Sum_r |target_voter_stores(r) - source_voter_stores(r)|
 
 If an unavailable source Store affects many peers, `U` exceeds the limit and the branch fails before causing large-scale DFS downloads.
 
-After placement, `tikv-api` recalculates expected missing files/bytes for every Store and for the whole task using the final target Store sets. Restore fails admission if the unaligned-peer count, missing bytes, or Store free-space requirement exceeds its limit.
-
-After all target Regions complete their placement attempts and final-state validation, `tikv-api` computes `U` and performs missing-byte admission globally. The first `RestoreShard` starts only after both checks pass.
+After all target Regions complete their placement attempts and final-state validation, `tikv-api` computes `U`. The first `RestoreShard` starts only after the unaligned-peer check passes. There is no aggregate missing-byte or PD available-space admission check: txn and schema files can be shared by many Shards, so summing per-Shard estimates can materially overstate physical space. Existing RestoreShard preparation and Store/follower disk checks remain authoritative and can fail the hidden target after some Regions have already completed.
 
 The target scheduling guard reuses native BR's key-range Region Label. The rule covers the entire target keyspace, sets `schedule=deny` with a finite TTL, and is refreshed periodically by `tikv-api`. The guard reduces background scheduler and merge movement; epoch, voter Store, and leader validation still runs before `RestoreShard`.
 
@@ -619,14 +617,15 @@ When a persisted task record is loaded after an incomplete execution, the task i
 - Revalidate Store state, peer roles, Region ID, and epoch after every operator.
 - Obey placement rules, Store labels, disk state, and replica count.
 - After operator retries are exhausted, calculate `U` from the final target voter Store sets, not from the number of failed requests. If `U` exceeds `max_unaligned_voter_peers`, terminate the attempt before any `RestoreShard`.
-- If `U` remains within the threshold, continue with the final placement and perform restore-size calibration and disk-space checks.
+- If `U` remains within the threshold, continue with the final placement. Existing restore-size calibration throttles downloads, while Store/follower disk checks remain the capacity authority during RestoreShard.
 
 ### Restore Failures
 
 - **NotLeader**: query PD again and retry.
 - **Region version mismatch**: reread and realign target Regions within the current attempt. If execution cannot continue safely, terminate the attempt; a whole-task retry restores every range again.
-- **Store disk full**: after new placement, recalculate `U` and expected missing bytes. Fail the attempt if either admission check fails.
-- **Partial success**: keep the target hidden and do not recover range progress after the attempt fails. The next attempt starts with source capture and restores every target range again.
+- **Store disk full**: keep online placement unchanged and retry within the existing backoff/deadline. If the error remains terminal, fail the hidden target without a global capacity precheck.
+- **Terminal batch error**: stop queued RestoreShard requests from starting, keep the scheduling lease active, and drain requests already in flight before reporting task failure.
+- **Partial success**: keep the target hidden and do not recover range progress after the attempt fails. The next attempt starts with source capture and restores every target range again only after the previous batch is quiescent.
 
 ## Performance Model
 
@@ -670,11 +669,10 @@ The first implementation reuses existing native BR restore throttling and adds:
 - online dump concurrency of half the available CPU cores on each TiKV Store, rounded down with a minimum of one, and a 512 MiB hard limit per response;
 - build online snapshot payloads on the blocking pool so CPU-bound serialization does not occupy status-server async workers;
 - `online-snapshot-max-unaligned-voter-peers`, default 10;
-- `online-snapshot-max-missing-bytes`, with no extra aggregate limit by default;
-- per-Store missing-file estimates deduplicated by `(file_type, file_id)` and checked against the Store's available bytes reported by PD;
+- existing restore-size calibration and Store/follower disk checks during RestoreShard, without an aggregate missing-byte or PD available-space admission check;
 - `online-snapshot-attempt-timeout`, default six hours.
 
-Missing-byte admission conservatively estimates only unaligned voter peers. Local hits and final downloads for aligned peers remain handled by the existing `RestoreShard` prepare/calibration path.
+Aggregate missing-byte admission is intentionally omitted because txn and schema files can be shared by many Shards and repeated per-Shard accounting can substantially exceed physical usage. Local hits, final downloads, and disk rejection remain handled by the existing RestoreShard prepare/calibration path.
 
 `tikv-api` needs one shared per-Store limit to avoid simultaneously running large numbers of source captures, target placements, and restore preparations on the same Store.
 
@@ -699,7 +697,8 @@ Implementation should remain close to existing interfaces:
   - Add the online snapshot source adapter and `tikv-api` branch phases.
   - Reuse `LockResolver`, `flush_shards`, `truncate_ts`, target alignment, target snapshot generation, restore retry, schema selection, vector retain/reset, and derived-file enumeration from the shared PITR/native BR path.
   - Reuse `pause_merge_and_scheduler_during_restore` with one `schedule=deny` rule covering the entire target keyspace for the placement/restore window. Stop renewal after the last `RestoreShard` succeeds or the attempt terminates.
-  - Separate placement and restore into global phases. After placement settles for every target Region, calculate final `U` and missing bytes. Start `RestoreShard` only after both `max_unaligned_voter_peers` and capacity admission pass.
+  - Separate placement and restore into global phases. After placement settles for every target Region, calculate final `U` and start RestoreShard only after `max_unaligned_voter_peers` passes. Leave capacity enforcement to the existing Store/follower checks during RestoreShard.
+  - On a terminal RestoreShard error, stop queued requests, drain every in-flight request under the scheduling lease, and only then report the attempt as failed.
   - After every target range has been restored, build deduplicated `R_target`, perform the second source `file_refs` dump, validate exact coverage, and pass only `R_target - S_source` to the existing retain framework. On any validation failure, discard partial results and retain all target references.
 - `components/native_br/src/lock.rs`
   - If the online source does not create per-Store rfengine instances, allow captured static Region metadata to satisfy recovery apply.
@@ -772,7 +771,7 @@ Metrics must not use keyspace ID, Region ID, branch job ID, or Store ID as label
 - optional target leader alignment;
 - one temporary scheduling guard covering the complete target keyspace, renewed only through the last successful `RestoreShard`;
 - recalibration of local/missing files after placement;
-- a default limit of 10 final unaligned voter peers together with missing-byte/disk admission.
+- a default limit of 10 final unaligned voter peers, with Store/follower disk checks performed during RestoreShard.
 
 ## Testing
 
@@ -809,7 +808,7 @@ Metrics must not use keyspace ID, Region ID, branch job ID, or Store ID as label
 - cover fully successful target peer placement and 1 to 10 final unaligned peers proceeding with final placement;
 - fail before `RestoreShard` with 11 final unaligned peers;
 - allow an unavailable source Store that affects a few peers, and fail when it affects enough peers to exceed the limit;
-- fail when unaligned peers remain within the count limit but expected missing bytes or target Store capacity exceeds admission;
+- inject Store/follower disk rejection after placement and verify that the target remains hidden and whole-task retry begins only after the previous RestoreShard batch is quiescent;
 - wait for and rescan topology around a pre-existing active placement operator; if it exceeds the attempt deadline, fail and calculate placement from current topology on the next retry;
 - verify local file hits when target peers match source peers;
 - verify DFS loading when target peers do not match source peers;

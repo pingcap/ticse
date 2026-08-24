@@ -504,8 +504,12 @@ that are needed to resolve committed transactions.
 `online_snapshot.rs` supplies a live-source adapter for near-current branches.
 It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
 the selected `branch_ts`, prepares only current leader Stores with the existing
-backup-ts barrier, and captures every source Region from its leader. A leader
-transfer lazily prepares another initially fenced Store before retrying capture.
+backup-ts barrier, and holds a source-keyspace `schedule=deny` lease while
+capturing every source Region from its leader. A leader transfer lazily prepares
+another initially fenced Store before retrying capture. A Region split discards
+the partial capture and re-captures the refined Region set at the same
+`branch_ts`; a disappeared old boundary, range-crossing merge, or other
+non-split epoch change fails the attempt.
 Fence acquisition records all TiKV Store IDs known to PD, including tombstones.
 If a new Store ID appears before capture completes or before final retention
 completes, the attempt fails and retries from scratch. The fenced Store set is
@@ -540,18 +544,25 @@ Normal/PITR restore keeps its established behavior of patching the target only
 for exported metadata encryption.
 
 Before the first `RestoreShard`, online restore attempts to align target voters
-with source voter Stores. It tolerates a configured number of unaligned voters,
-but rejects an attempt when their deduplicated estimated missing bytes exceed
-the configured total or a target Store's available bytes. A target-keyspace
-`schedule=deny` rule is renewed only through the last successful
-`RestoreShard`.
+with source voter Stores and tolerates a configured number of unaligned voters.
+A target-keyspace `schedule=deny` lease is held through the last successful
+`RestoreShard`. A transient renewal failure is tolerated only until the last
+conservatively acknowledged TTL expires; crossing that deadline is terminal for
+the attempt. Each online `RestoreShard` also fences the target Region's
+`conf_ver` at the leader and rejects an already pending configuration change.
+Version-only changes are reconciled only when the current topology is a
+split-only refinement of the failed request range; merges and configuration
+changes fail the attempt. Disk-full retries keep placement unchanged instead of
+scattering Regions under this fence.
 
 After target restore, a second metadata-only source dump enumerates current
 typed file references, including txn chunks from `TXN_FILE_REF`. The retain
 filter processes only `R_target - S_source`; any dump or coverage validation
 error safely falls back to all of `R_target`. Final retain also skips files
-whose TSO-based file IDs are less than ten minutes old, because DFS GC cannot
-have marked them for deletion within that grace period.
+whose TSO-based file IDs are less than fifteen minutes old. Production DFS GC
+enforces a thirty-minute minimum start-time safety interval, leaving another
+fifteen minutes for clock drift and operational delay. Test-only DFS GC profiles
+may use a shorter interval.
 
 ### Region pre-splitting and scatter
 
@@ -624,6 +635,11 @@ Each snapshot is sent to the **current leader** of the region:
 
 Concurrency is controlled by a semaphore to limit in-flight requests.
 This prevents excessive memory and network usage.
+If one request returns a terminal error, the batch prevents queued requests
+from starting but does not abort requests that may already have reached a
+Store. It keeps the scheduling lease active and drains every spawned task
+before returning the error, so a persisted terminal restore state means no
+local batch task from the failed attempt is still running.
 
 ### Throughput throttling (optional)
 

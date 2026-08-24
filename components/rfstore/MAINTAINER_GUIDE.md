@@ -1007,6 +1007,11 @@ Merged engine mode.
 
 Restore shard flow (runtime).
 - The request validates range and leader before proposing.
+- Online requests additionally require the leader's preprocessed `conf_ver` to
+  match the captured value and reject an already pending Raft configuration
+  change. This closes the gap between the client PD check and proposal; a later
+  configuration change remains safe because it is ordered after restore in the
+  same Raft log.
 - The snapshot base version is adjusted using current shard write sequence.
 - `learner_skip_idx` is advanced to avoid sending restore to learners.
 - Preprocess sets `pending_truncate` to trigger later log truncation.
