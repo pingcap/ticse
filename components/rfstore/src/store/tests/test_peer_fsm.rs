@@ -20,8 +20,8 @@ use kvproto::{
     metapb,
     pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
-        AdminCmdType, AdminRequest, CmdType, CommitMergeRequest, PrepareMergeRequest,
-        RaftCmdRequest, Request,
+        AdminCmdType, AdminRequest, BatchSplitRequest, CmdType, CommitMergeRequest,
+        PrepareMergeRequest, RaftCmdRequest, RaftRequestHeader, Request, SplitRequest,
     },
     raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
 };
@@ -1305,6 +1305,57 @@ fn test_validate_split_region() {
         );
     }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_preprocess_pending_split_rejects_default_api_v2_keyspace() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let start = api_version::ApiV2::get_txn_keyspace_prefix(0);
+    let end = api_version::ApiV2::get_txn_keyspace_prefix(1);
+    let mut raw_split_key = start.clone();
+    raw_split_key.extend_from_slice(b"d_row");
+
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&end));
+    let epoch = region.get_region_epoch().clone();
+    let region_id = region.get_id();
+    fsm.peer.mut_store().set_region(region);
+
+    let mut split = SplitRequest::default();
+    split.set_split_key(encode_bytes(&raw_split_key));
+    split.set_new_region_id(region_id + 100);
+    split.mut_new_peer_ids().push(fsm.peer.peer_id() + 100);
+    let mut splits = BatchSplitRequest::default();
+    splits.mut_requests().push(split);
+    let mut admin = AdminRequest::default();
+    admin.set_cmd_type(AdminCmdType::BatchSplit);
+    admin.set_splits(splits);
+    let mut header = RaftRequestHeader::default();
+    header.set_region_id(region_id);
+    header.set_region_epoch(epoch);
+    let mut req = RaftCmdRequest::default();
+    req.set_header(header);
+    req.set_admin_request(admin);
+
+    let mut entry = Entry::default();
+    entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
+    entry.set_term(fsm.peer.term());
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+    let err = preprocess_ref
+        .preprocess_pending_splits(&mut preprocess_ctx, &entry, &req)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("legacy EXTRA_CF encoding is active"),
+        "unexpected error: {:?}",
+        err
+    );
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

@@ -103,7 +103,7 @@ fn new_read_index_request(
     cmd
 }
 
-fn ensure_default_api_v2_split_safe(region: &Region) -> Result<()> {
+pub(crate) fn ensure_default_api_v2_split_safe(region: &Region) -> Result<()> {
     if region.get_start_key().is_empty() {
         return Ok(());
     }

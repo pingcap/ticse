@@ -2721,6 +2721,7 @@ impl PreprocessRef<'_> {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return Err(err);
         }
+        crate::store::peer_fsm::ensure_default_api_v2_split_safe(self.get_preprocessed_region())?;
         let shard_meta = self.shard_meta();
         if shard_meta.seq >= entry.index {
             // Duplicated split should happen only in restore snapshot. In this scene, the
