@@ -305,6 +305,14 @@ lazy_static! {
             &["phase"]
         )
         .unwrap();
+
+    pub static ref LEGACY_EXTRA_CF_SPLIT_DENIED_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_legacy_extra_cf_split_denied_total",
+            "Total number of splits denied while legacy EXTRA_CF encoding may be active",
+            &["phase"]
+        )
+        .unwrap();
 }
 
 #[inline]
@@ -315,4 +323,11 @@ pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usiz
     TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL
         .with_label_values(&[phase])
         .inc_by(lock_count as u64);
+}
+
+#[inline]
+pub(crate) fn record_legacy_extra_cf_split_denied(phase: &'static str) {
+    LEGACY_EXTRA_CF_SPLIT_DENIED_TOTAL
+        .with_label_values(&[phase])
+        .inc();
 }

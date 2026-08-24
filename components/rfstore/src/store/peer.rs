@@ -81,7 +81,7 @@ use crate::{
     errors::*,
     store::metrics::{
         RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
-        record_txn_file_split_denied,
+        record_legacy_extra_cf_split_denied, record_txn_file_split_denied,
     },
 };
 
@@ -2721,7 +2721,7 @@ impl PreprocessRef<'_> {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return Err(err);
         }
-        crate::store::peer_fsm::ensure_legacy_extra_cf_split_safe(
+        if let Err(err) = crate::store::peer_fsm::ensure_legacy_extra_cf_split_safe(
             ctx.cfg.allow_legacy_extra_cf_split,
             self.get_preprocessed_region(),
             req.get_admin_request()
@@ -2729,7 +2729,10 @@ impl PreprocessRef<'_> {
                 .get_requests()
                 .iter()
                 .map(|split| split.get_split_key()),
-        )?;
+        ) {
+            record_legacy_extra_cf_split_denied("preprocess_pending_splits");
+            return Err(err);
+        }
         let shard_meta = self.shard_meta();
         if shard_meta.seq >= entry.index {
             // Duplicated split should happen only in restore snapshot. In this scene, the

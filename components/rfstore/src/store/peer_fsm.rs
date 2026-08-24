@@ -66,7 +66,7 @@ use crate::{
         metrics::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
             STORE_INGEST_CONVERT_TASK_STATUS, TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL,
-            record_txn_file_split_denied,
+            record_legacy_extra_cf_split_denied, record_txn_file_split_denied,
         },
         msg::Callback,
         notify_req_region_removed,
@@ -1853,6 +1853,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.region(),
             split_keys.iter().map(Vec::as_slice),
         ) {
+            record_legacy_extra_cf_split_denied("schedule_ask_split");
             warn!(
                 "skip split while legacy EXTRA_CF encoding is active";
                 "tag" => self.peer.tag(),
@@ -2058,11 +2059,14 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.to_owned()],
             ));
         }
-        ensure_legacy_extra_cf_split_safe(
+        if let Err(err) = ensure_legacy_extra_cf_split_safe(
             self.ctx.cfg.allow_legacy_extra_cf_split,
             region,
             split_keys.iter().map(Vec::as_slice),
-        )?;
+        ) {
+            record_legacy_extra_cf_split_denied("validate_split_region");
+            return Err(err);
+        }
         if !self.peer.get_store().initial_flushed() {
             return Err(Error::Transport(DiscardReason::Full));
         }
