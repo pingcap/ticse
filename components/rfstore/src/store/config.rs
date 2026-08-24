@@ -752,6 +752,11 @@ pub struct Config {
     #[online_config(skip)]
     pub enable_raft_log_export: bool,
 
+    /// Target object size for committed Raft log segments. A partial segment is
+    /// published only when backup explicitly flushes the exporter.
+    #[online_config(skip)]
+    pub raft_log_export_segment_size: ReadableSize,
+
     pub peer_idle_duration: ReadableDuration,
 
     // Deprecated! This configuration no longer has any effect.
@@ -925,6 +930,7 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             enable_raft_log_export: false,
+            raft_log_export_segment_size: ReadableSize::mb(256),
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -1133,6 +1139,13 @@ impl Config {
             self.raft_worker_max_batch_size,
         ) {
             return Err(box_err!(error));
+        }
+        if self.raft_log_export_segment_size.0 == 0
+            || usize::try_from(self.raft_log_export_segment_size.0).is_err()
+        {
+            return Err(box_err!(
+                "raftstore.raft-log-export-segment-size must fit in usize and be greater than 0"
+            ));
         }
 
         if self.txn_file_lock_active_resolve.concurrency == 0 {
@@ -1578,6 +1591,7 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        raft-log-export-segment-size = "512MiB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1611,6 +1625,7 @@ mod tests {
             ReadableDuration::secs(7)
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.raft_log_export_segment_size, ReadableSize::mb(512));
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);

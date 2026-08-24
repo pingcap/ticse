@@ -388,8 +388,10 @@ temporary rfengine:
   peer's durable commit. `publish_raft_log_backup_meta` selects one gap-free
   region tree and freezes an exact baseline and end segment for every region.
 - Restore validates cluster identity, the backup timestamp, segment checksums,
-  entry continuity and duplicates, selected end segments, and archived file
-  dependencies while streaming segments into the temporary rfengine.
+  entry continuity and duplicates, and selected end segments while streaming
+  segments into the temporary rfengine.
+- Manifest construction also reads baseline segments one at a time because a
+  configured export segment can be hundreds of MiB.
 - Recovery applies user writes, transaction-file references, ingest, and
   property changes. It skips Raft admin and physical layout records and fails
   closed on unexpected topology or encryption state.

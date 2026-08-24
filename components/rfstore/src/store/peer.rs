@@ -1048,7 +1048,7 @@ impl Peer {
             return;
         };
         let advance = self.export_advance(self.durable_commit_index);
-        if let Err(err) = scheduler.schedule_force(advance) {
+        if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance)) {
             error!(
                 "failed to schedule durable raft log export";
                 "tag" => self.tag(),

@@ -492,12 +492,21 @@ Optional committed-log export.
 - `enable_raft_log_export` starts one store-level worker for single-replica PITR.
 - Only commit indexes confirmed by `Persisted` are exported; leader activation
   resends the last durable boundary so restart and leadership changes resume.
+- The worker-owned `StagedSegmentState` stages work from multiple Regions in
+  one segment. A full segment publishes automatically; backup explicitly
+  flushes a partial segment before collecting export positions.
+- The worker main loop only coordinates staging and flush barriers; Region
+  preparation and segment publication run as background async jobs.
+- `raft_log_export_segment_size` is restart-only and defaults to 256 MiB.
+  Publishing one segment advances all included `RegionExportState` records in
+  one rfengine write batch; failed publish or state persistence retains the
+  staged segment for retry.
 - A baseline is eligible only after initial flush produced a self-contained
   `ShardMeta`. Export state is bound to peer, epoch, and range and is durably
   invalidated while a replacement baseline is pending.
-- Dependencies and the immutable segment are published before export state
-  advances. Raft-log GC is fenced at the exported index, and archived
-  dependency keys make crash retries idempotent.
+- Dependency metadata retains the original cluster file IDs. The immutable
+  segment is published before export state advances, and Raft-log GC is fenced
+  at the exported index.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
@@ -1237,6 +1246,8 @@ Worker pools and batching.
   Raft-worker aggregation, and IO-worker aggregation, leaving framing headroom
   below rfengine's `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
+- `raft_log_export_segment_size` controls the target committed-log object size;
+  partial objects are published only by an explicit backup flush.
 
 Metadata persistence.
 - `enable_kv_engine_meta_diff` enables diff based meta persistence.

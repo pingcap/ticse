@@ -437,6 +437,7 @@ const REMOVE_DELAY: Duration = Duration::from_secs(90);
 
 pub struct InMemFs {
     files: dashmap::DashMap<u64, Bytes>,
+    objects: dashmap::DashMap<String, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
 }
@@ -451,6 +452,7 @@ impl InMemFs {
     pub fn new() -> Self {
         Self {
             files: Default::default(),
+            objects: Default::default(),
             pending_remove: Default::default(),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -460,6 +462,11 @@ impl InMemFs {
                 .build()
                 .unwrap(),
         }
+    }
+
+    /// Returns an object without entering the async runtime.
+    pub fn object(&self, key: &str) -> Option<Bytes> {
+        self.objects.get(key).map(|data| data.clone())
     }
 }
 
@@ -519,6 +526,25 @@ impl Dfs for InMemFs {
 
     fn get_prefix(&self) -> String {
         "in_mem_fs".to_string()
+    }
+
+    async fn get_object(
+        &self,
+        key: String,
+        _file_name: String,
+        _opts: GetObjectOptions,
+    ) -> Result<Bytes> {
+        self.object(&key)
+            .ok_or_else(|| Error::Other(format!("missing object {key}")))
+    }
+
+    async fn put_object(&self, key: String, data: Bytes, _file_name: String) -> Result<()> {
+        self.objects.insert(key, data);
+        Ok(())
+    }
+
+    async fn exist(&self, key: String, _file_name: String) -> Result<bool> {
+        Ok(self.objects.contains_key(&key))
     }
 }
 

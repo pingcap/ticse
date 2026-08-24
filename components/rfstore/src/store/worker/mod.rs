@@ -13,7 +13,9 @@ mod split_controller;
 mod split_validator;
 mod txn_file_lock_resolve;
 
-pub(crate) use self::raft_log_export::{ExportAdvance, RaftLogExportRunner, exported_index};
+pub(crate) use self::raft_log_export::{
+    ExportAdvance, RaftLogExportRunner, RaftLogExportScheduler, RaftLogExportTask, exported_index,
+};
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},

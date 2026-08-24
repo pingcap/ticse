@@ -4,6 +4,7 @@
 use core::panic;
 use std::{
     collections::{HashMap, HashSet, btree_map::BTreeMap},
+    convert::TryFrom,
     ops::{
         Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut,
@@ -77,7 +78,10 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        worker::{DiskCheckRunner, DiskCheckTask, ExportAdvance, RaftLogExportRunner, ReadRunner},
+        worker::{
+            DiskCheckRunner, DiskCheckTask, ExportAdvance, RaftLogExportRunner,
+            RaftLogExportScheduler, RaftLogExportTask, ReadRunner,
+        },
     },
 };
 
@@ -92,7 +96,7 @@ struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
-    raft_log_export_worker: Option<LazyWorker<ExportAdvance>>,
+    raft_log_export_worker: Option<LazyWorker<RaftLogExportTask>>,
     read_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
@@ -260,6 +264,8 @@ impl RaftBatchSystem {
                 engines.kv.get_dfs(),
                 pd_client.clone(),
                 cluster_id,
+                usize::try_from(self.conf.value().raft_log_export_segment_size.0).unwrap(),
+                scheduler.clone(),
             );
             assert!(worker.start_with_timer(runner));
             raft_log_export_worker = Some(worker);
@@ -1155,7 +1161,7 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
-    pub(crate) raft_log_export_scheduler: Option<Scheduler<ExportAdvance>>,
+    pub(crate) raft_log_export_scheduler: Option<RaftLogExportScheduler>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1791,6 +1797,23 @@ impl<'a> StoreMsgHandler<'a> {
                 callback,
             } => {
                 self.on_get_region_by_id(region_id, callback);
+            }
+            StoreMsg::FlushRaftLogExport { callback } => {
+                let Some(scheduler) = &self.ctx.global.raft_log_export_scheduler else {
+                    callback(Ok(()));
+                    return apply_region;
+                };
+                let task = RaftLogExportTask::Flush(callback);
+                if let Err(err) = scheduler.schedule_force(task) {
+                    let message = err.to_string();
+                    let RaftLogExportTask::Flush(callback) = err.into_inner() else {
+                        unreachable!();
+                    };
+                    callback(Err(box_err!(
+                        "failed to schedule raft log export flush: {}",
+                        message
+                    )));
+                }
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 tikv_util::set_current_region_thread_local(region_id);

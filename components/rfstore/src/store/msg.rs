@@ -290,6 +290,9 @@ pub enum StoreMsg {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     },
+    FlushRaftLogExport {
+        callback: Box<dyn FnOnce(crate::Result<()>) + Send>,
+    },
     ApplyResult {
         region_id: u64,
         peer_id: u64,

@@ -3325,6 +3325,21 @@ impl StatusServer {
                     info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     estimate_backup_size_by(&ctx.kvengine, meta.mut_keyspace_size());
                     meta.set_has_missing_commit_record(!wait_backup_ts_ok);
+                    let (callback, future) = paired_future_callback();
+                    ctx.router
+                        .send_store_msg(StoreMsg::FlushRaftLogExport { callback });
+                    match future.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            warn!("{}: flush raft log export failed {:?}", meta.store_id, err);
+                        }
+                        Err(err) => {
+                            warn!(
+                                "{}: wait raft log export flush failed {:?}",
+                                meta.store_id, err
+                            );
+                        }
+                    }
                     match ctx.rfengine.get_region_export_states() {
                         Ok(mut states) => {
                             // Publish only positions that cover the peer's current durable

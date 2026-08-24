@@ -1565,7 +1565,8 @@ impl RaftIdleWorker {
             );
             if let Some(scheduler) = &self.ctx.global.raft_log_export_scheduler {
                 for advance in self.ctx.pending_export_advances.drain(..) {
-                    if let Err(err) = scheduler.schedule_force(advance) {
+                    if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance))
+                    {
                         error!(
                             "failed to schedule idle peer raft log export";
                             "region_id" => advance.region_id,

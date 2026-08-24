@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    convert::TryFrom,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -13,10 +12,9 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
 use collections::HashMap as TiKvHashMap;
 use engine_traits::GetObjectOptions;
-use futures::{StreamExt, stream};
 use kvengine::{
     ShardMeta,
-    dfs::{Dfs, FileType, copy_object_within_storage},
+    dfs::{Dfs, FileType},
 };
 use kvproto::metapb;
 use pd_client::{PdClient, pd_control::PdControl};
@@ -29,9 +27,7 @@ use rfenginepb::{
 use rfstore::store::{
     TERM_KEY,
     peer_storage::decode_snap_data,
-    worker::raft_log_export::{
-        decode_segment, dependency_archive_key, restore_entry, segment_key, segment_object_prefix,
-    },
+    worker::raft_log_export::{decode_segment, restore_entry, segment_key, segment_object_prefix},
     write_synthetic_recovery_peer,
 };
 use tempfile::Builder as TempDirBuilder;
@@ -49,7 +45,6 @@ use crate::{
     },
 };
 
-const SEGMENT_READ_CONCURRENCY: usize = 32;
 /// Store ID used by the temporary rfengine built for committed-log restore.
 pub const COMMITTED_LOG_RESTORE_STORE_ID: u64 = 1;
 
@@ -166,19 +161,6 @@ async fn read_segment(dfs: &dyn Dfs, cluster_id: u64, segment_id: u64) -> Result
         )));
     }
     Ok(segment)
-}
-
-fn dependency_file_type(dependency: &FileDependency) -> Result<FileType> {
-    u8::try_from(dependency.file_type)
-        .ok()
-        .and_then(FileType::from_u8)
-        .filter(|file_type| *file_type != FileType::RaftLogSegment)
-        .ok_or_else(|| {
-            committed_log_error(format!(
-                "invalid dependency type {} for file {}",
-                dependency.file_type, dependency.file_id
-            ))
-        })
 }
 
 fn committed_log_error(message: impl Into<String>) -> Error {
@@ -707,54 +689,6 @@ pub fn materialize_raft_log_engine(
     Ok(engine)
 }
 
-async fn validate_archived_dependencies(
-    dfs: &dyn Dfs,
-    cluster_id: u64,
-    dependencies: &[FileDependency],
-) -> Result<()> {
-    let checks = stream::iter(dependencies.iter().map(|dependency| async move {
-        let file_type = dependency_file_type(dependency)?;
-        let key =
-            dependency_archive_key(&dfs.get_prefix(), cluster_id, file_type, dependency.file_id);
-        if !dfs.exist(key.clone(), key).await? {
-            return Err(committed_log_error(format!(
-                "archived dependency {}:{} is missing",
-                dependency.file_type, dependency.file_id
-            )));
-        }
-        Ok::<(), Error>(())
-    }))
-    .buffer_unordered(SEGMENT_READ_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
-    for check in checks {
-        check?;
-    }
-    Ok(())
-}
-
-async fn restore_archived_dependencies(
-    dfs: &dyn Dfs,
-    cluster_id: u64,
-    dependencies: &[FileDependency],
-) -> Result<()> {
-    let copies = stream::iter(dependencies.iter().map(|dependency| async move {
-        let file_type = dependency_file_type(dependency)?;
-        let source =
-            dependency_archive_key(&dfs.get_prefix(), cluster_id, file_type, dependency.file_id);
-        let target = dfs.file_key(dependency.file_id, file_type);
-        copy_object_within_storage(dfs, &source, &target).await?;
-        Ok::<(), Error>(())
-    }))
-    .buffer_unordered(SEGMENT_READ_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
-    for copy in copies {
-        copy?;
-    }
-    Ok(())
-}
-
 /// Builds a keyspace archive manifest from the durable candidates returned by
 /// store backup RPCs.
 ///
@@ -773,33 +707,28 @@ pub async fn build_raft_log_backup_meta(
         .filter(|state| state.base_segment_id != 0)
         .collect::<Vec<_>>();
 
-    let segment_ids = exports
-        .iter()
-        .map(|state| state.base_segment_id)
-        .collect::<BTreeSet<_>>();
-    let loaded = stream::iter(segment_ids.into_iter().map(|segment_id| async move {
-        read_segment(dfs, cluster_meta.cluster_id, segment_id)
-            .await
-            .map(|segment| (segment_id, segment))
-    }))
-    .buffer_unordered(SEGMENT_READ_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
-    let mut segments = HashMap::with_capacity(loaded.len());
-    for segment in loaded {
-        let (segment_id, segment) = segment?;
-        segments.insert(segment_id, segment);
+    let mut exports_by_segment = BTreeMap::<u64, Vec<RegionExportState>>::new();
+    for state in exports {
+        exports_by_segment
+            .entry(state.base_segment_id)
+            .or_default()
+            .push(state);
     }
 
     let mut candidates = Vec::new();
-    for state in exports {
-        let segment = &segments[&state.base_segment_id];
-        candidates.extend(
-            segment
-                .baselines
-                .iter()
-                .filter_map(|baseline| RegionCandidate::from_export(&state, baseline)),
-        );
+    for (segment_id, states) in exports_by_segment {
+        // Export segments can be hundreds of MiB. Extract their baseline
+        // candidates one object at a time instead of retaining every base
+        // segment while constructing the manifest.
+        let segment = read_segment(dfs, cluster_meta.cluster_id, segment_id).await?;
+        for state in states {
+            candidates.extend(
+                segment
+                    .baselines
+                    .iter()
+                    .filter_map(|baseline| RegionCandidate::from_export(&state, baseline)),
+            );
+        }
     }
 
     let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
@@ -834,7 +763,6 @@ pub async fn build_raft_log_backup_meta(
         })
         .collect::<Vec<_>>()
         .into();
-    validate_archived_dependencies(dfs, meta.cluster_id, &meta.dependency_objects).await?;
     Ok(meta)
 }
 
@@ -933,11 +861,6 @@ pub fn restore_keyspace_from_committed_log(
     let (cluster_meta, _) = load_norm_backup_meta(dfs.clone(), backup_name)?;
     let raft_log_meta = load_raft_log_backup_meta(dfs.as_ref(), backup_name)?;
     validate_raft_log_backup_meta(&raft_log_meta, &cluster_meta, keyspace_id)?;
-    dfs.get_runtime().block_on(restore_archived_dependencies(
-        dfs.as_ref(),
-        raft_log_meta.cluster_id,
-        &raft_log_meta.dependency_objects,
-    ))?;
 
     let engine_dir = TempDirBuilder::new()
         .prefix("committed-log-rfengine")
