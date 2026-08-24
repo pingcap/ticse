@@ -1360,6 +1360,30 @@ fn test_preprocess_pending_split_rejects_default_api_v2_keyspace() {
     mark_shutdown();
 }
 
+#[test]
+fn test_default_api_v2_split_gate_checks_region_overlap_and_split_keys() {
+    let default_start = api_version::ApiV2::get_txn_keyspace_prefix(0);
+    let default_end = api_version::ApiV2::get_txn_keyspace_prefix(1);
+    let mut internal = default_start.clone();
+    internal.extend_from_slice(b"d_row");
+    let internal = encode_bytes(&internal);
+    let boundaries = [encode_bytes(&default_start), encode_bytes(&default_end)];
+
+    let global_region = metapb::Region::default();
+    let err = ensure_default_api_v2_split_safe(&global_region, [internal.as_slice()]).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("legacy EXTRA_CF encoding is active"),
+        "unexpected error: {:?}",
+        err
+    );
+    ensure_default_api_v2_split_safe(&global_region, boundaries.iter().map(Vec::as_slice)).unwrap();
+
+    let mut following_region = metapb::Region::default();
+    following_region.set_start_key(encode_bytes(&default_end));
+    ensure_default_api_v2_split_safe(&following_region, [internal.as_slice()]).unwrap();
+}
+
 use rstest::rstest;
 
 fn callback_expect_no_error() -> Callback {
