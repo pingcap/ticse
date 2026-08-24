@@ -477,7 +477,10 @@ pub(crate) fn spawn_restore_keyspace(
                                 "err" => ?err,
                             );
                             let Some(remaining) = remaining_timeout(start_time, timeout) else {
-                                break 'next_restore;
+                                panic!(
+                                    "{} online snapshot restore {} attempt failed after workload timeout: {:?}",
+                                    tag, restore_id, err
+                                );
                             };
                             sleep(Duration::from_millis(250).min(remaining));
                             continue 'inner_retry;
