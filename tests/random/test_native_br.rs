@@ -154,11 +154,10 @@ fn do_restore_keyspace_from_online_snapshot(
         sleep(ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL);
     }
 
-    Err(box_err!(
-        "online snapshot restore {} did not finish within {:?}",
-        restore_id,
-        timeout
-    ))
+    panic!(
+        "online snapshot restore {} remained non-terminal after {:?}; the submitted task may still be running",
+        restore_id, timeout
+    );
 }
 
 pub(crate) fn spawn_backup(
