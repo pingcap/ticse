@@ -54119,7 +54119,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_task_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -54127,7 +54127,7 @@
               "intervalFactor": 1,
               "legendFormat": "cpu-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_task_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -54774,7 +54774,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
+              "expr": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -54782,7 +54782,7 @@
               "intervalFactor": 1,
               "legendFormat": "cpu-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
+              "query": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
               "refId": "",
               "step": 10,
               "target": ""
@@ -86691,7 +86691,7 @@
         "multi": true,
         "name": "keyspace_id",
         "options": [],
-        "query": "label_values({__name__=~\"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total\"}, keyspace_id)",
+        "query": "label_values({__name__=~\"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count\"}, keyspace_id)",
         "refresh": 2,
         "regex": null,
         "sort": 1,

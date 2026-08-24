@@ -4,7 +4,7 @@
 This source is the only hand-maintained dashboard definition.  Regenerate the
 adjacent JSON after editing it:
 
-    python3 tenant_resource_diagnosis.py -o tenant_resource_diagnosis.json
+    python3 shared_resource_diagnosis.py -o shared_resource_diagnosis.json
 """
 
 from __future__ import annotations
@@ -17,12 +17,8 @@ DATASOURCE = DS
 RATE = "$__rate_interval"
 TIKV = 'k8s_cluster="$k8s_cluster",job="tidb-tikv",tidb_cluster="$tidb_cluster",instance=~"$tikv_instance"'
 USER = 'k8s_cluster="$k8s_cluster",scope="user",tidb_cluster=~"$cluster_id"'
-USER_KEYSPACE = (
-    'k8s_cluster="$k8s_cluster",scope="user",keyspace_name=~"$cluster_id"'
-)
-USER_PHYSICAL = (
-    'k8s_cluster="$k8s_cluster",scope="user",tidb_cluster="$tidb_cluster"'
-)
+USER_KEYSPACE = 'k8s_cluster="$k8s_cluster",scope="user",keyspace_name=~"$cluster_id"'
+USER_PHYSICAL = 'k8s_cluster="$k8s_cluster",scope="user",tidb_cluster="$tidb_cluster"'
 PD = 'k8s_cluster="$k8s_cluster",job="tidb-pd",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
 FAIR = TIKV + ',name=~"unified-read.*",keyspace_id=~"$keyspace_id"'
 
@@ -41,7 +37,7 @@ def _selector(base: str, extra: str) -> str:
 
 def _normalized(expr: str, source_label: str) -> str:
     return (
-        'label_replace('
+        "label_replace("
         + expr
         + ', "logical_cluster_id", "$1", "'
         + source_label
@@ -236,9 +232,7 @@ def dashboard() -> dict:
             0,
             1,
             "count("
-            + logical_cluster_aggregate(
-                "tidb_server_query_total", aggregate="count"
-            )
+            + logical_cluster_aggregate("tidb_server_query_total", aggregate="count")
             + ")",
             w=4,
         ),
@@ -305,9 +299,7 @@ def dashboard() -> dict:
             "Connections",
             20,
             1,
-            "sum("
-            + logical_cluster_aggregate("tidb_server_connections")
-            + ")",
+            "sum(" + logical_cluster_aggregate("tidb_server_connections") + ")",
             "short",
             4,
         ),
@@ -583,9 +575,7 @@ def dashboard() -> dict:
             [
                 target(
                     "topk(10, "
-                    + logical_cluster_aggregate(
-                        "up", extra='job="tidb-server"'
-                    )
+                    + logical_cluster_aggregate("up", extra='job="tidb-server"')
                     + ")",
                     "up · {{logical_cluster_id}}",
                 ),
@@ -595,9 +585,7 @@ def dashboard() -> dict:
                         "up", extra='job="tidb-server"', aggregate="count"
                     )
                     + " - on (logical_cluster_id) "
-                    + logical_cluster_aggregate(
-                        "up", extra='job="tidb-server"'
-                    )
+                    + logical_cluster_aggregate("up", extra='job="tidb-server"')
                     + ")",
                     "down · {{logical_cluster_id}}",
                     ref_id="B",
@@ -824,7 +812,7 @@ def dashboard() -> dict:
             "Read CPU cores",
             0,
             80,
-            "sum(rate(tikv_yatp_pool_keyspace_task_cpu_seconds_total{"
+            "sum(rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
             + FAIR
             + "}["
             + RATE
@@ -836,7 +824,7 @@ def dashboard() -> dict:
             "Active keyspaces",
             6,
             80,
-            "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_cpu_seconds_total{"
+            "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
             + FAIR
             + "}["
             + RATE
@@ -871,7 +859,7 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_cpu_seconds_total{"
+                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
                     + FAIR
                     + "}["
                     + RATE
@@ -983,7 +971,7 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_cpu_seconds_total{"
+                    "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
                     + FAIR
                     + "}["
                     + RATE
@@ -1031,7 +1019,7 @@ def dashboard() -> dict:
         ),
     ]
     return {
-        "uid": "tenant-resource-diagnosis",
+        "uid": "shared-resource-diagnosis",
         "title": "Shared Resource One Page",
         "tags": ["cluster", "shared-resource", "resource-control", "tidb", "tikv"],
         "inputs": [
@@ -1096,9 +1084,9 @@ def dashboard() -> dict:
                     "label": "Keyspace ID",
                     "type": "query",
                     "datasource": DATASOURCE,
-                    "definition": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total",k8s_cluster="$k8s_cluster",job="tidb-tikv",tidb_cluster="$tidb_cluster",name=~"unified-read.*"}, keyspace_id)',
+                    "definition": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count",k8s_cluster="$k8s_cluster",job="tidb-tikv",tidb_cluster="$tidb_cluster",name=~"unified-read.*"}, keyspace_id)',
                     "query": {
-                        "query": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total",k8s_cluster="$k8s_cluster",job="tidb-tikv",tidb_cluster="$tidb_cluster",name=~"unified-read.*"}, keyspace_id)',
+                        "query": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count",k8s_cluster="$k8s_cluster",job="tidb-tikv",tidb_cluster="$tidb_cluster",name=~"unified-read.*"}, keyspace_id)',
                         "refId": "StandardVariableQuery",
                     },
                     "includeAll": True,
