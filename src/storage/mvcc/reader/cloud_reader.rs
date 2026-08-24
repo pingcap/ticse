@@ -10,7 +10,10 @@ use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write,
 
 use crate::storage::{
     kv::Error as KvError,
-    mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS},
+    mvcc::{
+        Result, TxnCommitRecord,
+        metrics::{EXTRA_CF_PREFIX_NEIGHBOR_SKIPPED_COUNTER, EXTRA_CF_SCAN_ITERATIONS},
+    },
 };
 
 // Context for scanning in-memory pessimistic locks.
@@ -199,6 +202,9 @@ impl CloudReader {
         while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
             iterations += 1;
             if !extra_key_matches_raw_key(&raw_key, extra_iter.key()) {
+                EXTRA_CF_PREFIX_NEIGHBOR_SKIPPED_COUNTER
+                    .with_label_values(&["write_conflict"])
+                    .inc();
                 extra_iter.next();
                 continue;
             }
@@ -660,6 +666,9 @@ impl CloudReader {
                 break;
             }
             if !extra_key_matches_raw_key(&raw_key, extra_iter.key()) {
+                EXTRA_CF_PREFIX_NEIGHBOR_SKIPPED_COUNTER
+                    .with_label_values(&["get_extras"])
+                    .inc();
                 extra_iter.next();
                 continue;
             }

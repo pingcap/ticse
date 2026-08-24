@@ -126,6 +126,13 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 25).unwrap()
     )
     .unwrap();
+    pub static ref EXTRA_CF_PREFIX_NEIGHBOR_SKIPPED_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_storage_extra_cf_prefix_neighbor_skipped_total",
+            "Total number of prefix-neighbor records skipped during exact-key EXTRA_CF reads",
+            &["operation"]
+        )
+        .unwrap();
     pub static ref MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC: MvccCommitRejectByBackupTsCounterVec = {
         register_static_int_counter_vec!(
             MvccCommitRejectByBackupTsCounterVec,
