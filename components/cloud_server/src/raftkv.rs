@@ -439,7 +439,23 @@ impl Engine for RaftKv {
             })();
         }
 
-        let req = modifies_to_requests(ctx, &mut batch);
+        let standard_requests = if !batch.extra.one_pc
+            && batch.extra.req_type == ReqType::Noop
+            && batch.txn_file.is_none()
+        {
+            match modifies_to_delete_range_requests(&mut batch) {
+                Ok(requests) => Some(requests),
+                Err(err) => {
+                    res = Err(err);
+                    Some(Vec::new())
+                }
+            }
+        } else {
+            None
+        };
+        let custom_req = standard_requests
+            .is_none()
+            .then(|| modifies_to_requests(ctx, &mut batch));
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
         if txn_extra.one_pc {
@@ -448,7 +464,11 @@ impl Engine for RaftKv {
 
         let mut cmd = RaftCmdRequest::default();
         cmd.set_header(header);
-        cmd.set_custom_request(req);
+        if let Some(requests) = standard_requests {
+            cmd.set_requests(requests.into());
+        } else {
+            cmd.set_custom_request(custom_req.unwrap());
+        }
 
         self.schedule_txn_extra(txn_extra);
 
@@ -843,6 +863,22 @@ pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomReque
         }
     }
     builder.build()
+}
+
+fn modifies_to_delete_range_requests(data: &mut WriteData) -> kv::Result<Vec<Request>> {
+    let modifies = std::mem::take(&mut data.modifies);
+    let mut requests = Vec::with_capacity(modifies.len());
+    for modify in modifies {
+        if !matches!(modify, Modify::DeleteRange(..)) {
+            return Err(KvErrorInner::Other(box_err!(
+                "ReqType::Noop only supports DeleteRange in cloud engine: {:?}",
+                modify
+            ))
+            .into());
+        }
+        requests.push(modify.into());
+    }
+    Ok(requests)
 }
 
 fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
@@ -2440,5 +2476,48 @@ mod tests {
         assert!(saw_shared_commit);
         assert!(saw_non_shared_lock_delete);
         assert!(saw_shared_lock_delete);
+    }
+
+    #[test]
+    fn test_noop_delete_range_uses_standard_raft_requests() {
+        let mut data = WriteData::from_modifies(vec![Modify::DeleteRange(
+            CF_WRITE,
+            Key::from_raw(b"start"),
+            Key::from_raw(b"end"),
+            true,
+        )]);
+
+        let requests = modifies_to_delete_range_requests(&mut data).unwrap();
+        assert!(data.modifies.is_empty());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].get_cmd_type(), CmdType::DeleteRange);
+        let delete_range = requests[0].get_delete_range();
+        assert_eq!(delete_range.get_cf(), CF_WRITE);
+        assert_eq!(
+            delete_range.get_start_key(),
+            Key::from_raw(b"start").as_encoded()
+        );
+        assert_eq!(
+            delete_range.get_end_key(),
+            Key::from_raw(b"end").as_encoded()
+        );
+        assert!(delete_range.get_notify_only());
+    }
+
+    #[test]
+    fn test_noop_non_delete_range_fails_closed() {
+        let mut data = WriteData::from_modifies(vec![Modify::Put(
+            CF_DEFAULT,
+            Key::from_raw(b"key"),
+            b"value".to_vec(),
+        )]);
+
+        let err = modifies_to_delete_range_requests(&mut data).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ReqType::Noop only supports DeleteRange"),
+            "unexpected error: {:?}",
+            err
+        );
     }
 }
