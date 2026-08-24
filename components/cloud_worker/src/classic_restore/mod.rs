@@ -2,12 +2,19 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 mod cse_build;
+mod prepared_result;
 mod source_download;
 
 #[cfg(test)]
 mod fixture;
 
 pub use cse_build::{RewrittenLegacySsts, build_cse_ssts_from_rewritten_legacy};
+pub use prepared_result::{
+    CanonicalPreparedResultV1, MAX_PREPARED_ID_BYTES, MAX_PREPARED_RESULT_BYTES,
+    MAX_PREPARED_RESULT_OUTPUTS, PREPARED_RESULT_SHA256_LENGTH, PrepareExecutionIdentity,
+    PreparedResultError, PreparedResultRelativePath, PreparedResultResult, PreparedResultV1,
+    PreparedSstV1, decode_prepared_result, encode_prepared_result, prepared_result_relative_path,
+};
 pub use source_download::{
     LegacySourceContext, LegacySstDownloadInput, LegacySstDownloadPlan,
     build_cse_ssts_from_external_legacy,

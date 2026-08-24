@@ -1,0 +1,21 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
+
+syntax = "proto3";
+
+package classic_restorepb;
+
+message PreparedResultV1 {
+  uint32 protocol_version = 1;
+  bytes restore_id = 2;
+  bytes task_id = 3;
+  uint64 prepare_execution_id = 4;
+  bytes task_spec_hash = 5;
+  repeated PreparedSstV1 outputs = 6;
+}
+
+message PreparedSstV1 {
+  uint64 file_id = 1;
+  uint64 size = 2;
+  bytes physical_sha256 = 3;
+}
