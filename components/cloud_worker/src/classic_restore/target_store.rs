@@ -1608,18 +1608,16 @@ mod tests {
 
         let changed_prefix = namespace("another-prefix");
         assert_ne!(implicit_default.fingerprint(), changed_prefix.fingerprint());
-        assert!(TargetBackend::try_from("S3").is_err());
-        assert!(TargetBackend::try_from("local").is_err());
-        assert!(
-            TargetNamespaceDescriptor::new(
-                TargetBackend::S3,
-                "endpoint-secret-free".to_owned(),
-                "bucket".to_owned(),
-                "/bad".to_owned(),
-                1,
-            )
-            .is_err()
-        );
+        TargetBackend::try_from("S3").unwrap_err();
+        TargetBackend::try_from("local").unwrap_err();
+        TargetNamespaceDescriptor::new(
+            TargetBackend::S3,
+            "endpoint-secret-free".to_owned(),
+            "bucket".to_owned(),
+            "/bad".to_owned(),
+            1,
+        )
+        .unwrap_err();
         assert!(matches!(
             TargetNamespaceDescriptor::new(
                 TargetBackend::S3,

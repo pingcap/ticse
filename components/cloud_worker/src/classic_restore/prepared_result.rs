@@ -32,6 +32,7 @@ const PREPARED_RESULT_HASH_DOMAIN: &[u8] = b"tikv/classic-restore/prepared-resul
 #[allow(bare_trait_objects)]
 #[allow(box_pointers)]
 #[allow(dead_code)]
+#[allow(elided_lifetimes_in_paths)]
 #[allow(missing_docs)]
 #[allow(non_camel_case_types)]
 #[allow(non_snake_case)]

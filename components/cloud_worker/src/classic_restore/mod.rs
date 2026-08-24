@@ -5,6 +5,9 @@ mod cse_build;
 mod prepare_execution;
 mod prepared_result;
 mod source_download;
+// Stage 5 lands the production target adapters before the Stage 6 service
+// factory wires their deliberately private constructors into the worker.
+#[allow(dead_code)]
 mod target_store;
 
 #[cfg(test)]
