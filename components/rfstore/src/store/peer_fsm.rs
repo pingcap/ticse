@@ -104,9 +104,13 @@ fn new_read_index_request(
 }
 
 pub(crate) fn ensure_legacy_extra_cf_split_safe<'a>(
+    allow_legacy_extra_cf_split: bool,
     region: &Region,
     split_keys: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
+    if allow_legacy_extra_cf_split {
+        return Ok(());
+    }
     fn decode_region_key(encoded: &[u8], bound: &str) -> Result<Vec<u8>> {
         if encoded.is_empty() {
             return Ok(Vec::new());
@@ -1845,6 +1849,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if let Err(err) = ensure_legacy_extra_cf_split_safe(
+            self.ctx.cfg.allow_legacy_extra_cf_split,
             self.fsm.peer.region(),
             split_keys.iter().map(Vec::as_slice),
         ) {
@@ -2053,7 +2058,11 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.to_owned()],
             ));
         }
-        ensure_legacy_extra_cf_split_safe(region, split_keys.iter().map(Vec::as_slice))?;
+        ensure_legacy_extra_cf_split_safe(
+            self.ctx.cfg.allow_legacy_extra_cf_split,
+            region,
+            split_keys.iter().map(Vec::as_slice),
+        )?;
         if !self.peer.get_store().initial_flushed() {
             return Err(Error::Transport(DiscardReason::Full));
         }

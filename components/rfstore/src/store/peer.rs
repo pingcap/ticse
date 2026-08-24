@@ -2722,6 +2722,7 @@ impl PreprocessRef<'_> {
             return Err(err);
         }
         crate::store::peer_fsm::ensure_legacy_extra_cf_split_safe(
+            ctx.cfg.allow_legacy_extra_cf_split,
             self.get_preprocessed_region(),
             req.get_admin_request()
                 .get_splits()

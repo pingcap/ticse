@@ -1370,18 +1370,20 @@ fn test_default_api_v2_split_gate_checks_region_overlap_and_split_keys() {
     let boundaries = [encode_bytes(&default_start), encode_bytes(&default_end)];
 
     let global_region = metapb::Region::default();
-    let err = ensure_legacy_extra_cf_split_safe(&global_region, [internal.as_slice()]).unwrap_err();
+    let err = ensure_legacy_extra_cf_split_safe(false, &global_region, [internal.as_slice()])
+        .unwrap_err();
     assert!(
         err.to_string()
             .contains("legacy EXTRA_CF encoding is active"),
         "unexpected error: {:?}",
         err
     );
-    ensure_legacy_extra_cf_split_safe(&global_region, boundaries.iter().map(Vec::as_slice)).unwrap();
+    ensure_legacy_extra_cf_split_safe(false, &global_region, boundaries.iter().map(Vec::as_slice))
+        .unwrap();
 
     let mut following_region = metapb::Region::default();
     following_region.set_start_key(encode_bytes(&default_end));
-    ensure_legacy_extra_cf_split_safe(&following_region, [internal.as_slice()]).unwrap();
+    ensure_legacy_extra_cf_split_safe(false, &following_region, [internal.as_slice()]).unwrap();
 }
 
 #[test]
@@ -1395,7 +1397,7 @@ fn test_legacy_extra_cf_split_gate_rejects_nonzero_api_v2_keyspace() {
     let mut region = metapb::Region::default();
     region.set_start_key(encode_bytes(&keyspace_start));
     region.set_end_key(encode_bytes(&keyspace_end));
-    let err = ensure_legacy_extra_cf_split_safe(&region, [internal.as_slice()]).unwrap_err();
+    let err = ensure_legacy_extra_cf_split_safe(false, &region, [internal.as_slice()]).unwrap_err();
     assert!(
         err.to_string()
             .contains("API v2 transaction keyspace split is disabled"),
@@ -1404,7 +1406,9 @@ fn test_legacy_extra_cf_split_gate_rejects_nonzero_api_v2_keyspace() {
     );
 
     let boundaries = [encode_bytes(&keyspace_start), encode_bytes(&keyspace_end)];
-    ensure_legacy_extra_cf_split_safe(&region, boundaries.iter().map(Vec::as_slice)).unwrap();
+    ensure_legacy_extra_cf_split_safe(false, &region, boundaries.iter().map(Vec::as_slice))
+        .unwrap();
+    ensure_legacy_extra_cf_split_safe(true, &region, [internal.as_slice()]).unwrap();
 }
 
 use rstest::rstest;
