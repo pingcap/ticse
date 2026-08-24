@@ -694,12 +694,18 @@ impl BlockCacheConfig {
 }
 
 /// Configuration for read-only cloud I/O capacity observation.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IoCapacityConfig {
     /// Enables the observer at process startup. Changes require a restart.
     pub enabled: bool,
+}
+
+impl Default for IoCapacityConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -854,7 +860,7 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
-        assert!(!cfg.io_capacity.enabled);
+        assert!(cfg.io_capacity.enabled);
         assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
         assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
         cfg.validate().unwrap();

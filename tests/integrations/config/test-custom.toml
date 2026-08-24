@@ -143,7 +143,7 @@ max-region-speed-limit = "60MB"
 min-region-speed-limit = "10MB"
 
 [storage.io-capacity]
-enabled = true
+enabled = false
 
 [storage.io-rate-limit]
 max-bytes-per-sec = "1000MB"

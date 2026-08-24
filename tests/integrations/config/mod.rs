@@ -707,7 +707,7 @@ fn test_serde_custom_tikv_config() {
             high_pri_pool_ratio: 0.8,
             memory_allocator: Some(String::from("nodump")),
         },
-        io_capacity: IoCapacityConfig { enabled: true },
+        io_capacity: IoCapacityConfig { enabled: false },
         io_rate_limit: IoRateLimitConfig {
             max_bytes_per_sec: ReadableSize::mb(1000),
             mode: IoRateLimitMode::AllIo,
