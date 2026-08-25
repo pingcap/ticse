@@ -470,6 +470,7 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+        req.debug_assert_input_files_cover_inputs();
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
                 current_data_key_from_encryption_meta_bytes(
@@ -733,6 +734,48 @@ impl CompactionRequest {
 
     pub fn add_input_file(&mut self, file_id: u64, file_meta: FileMeta) {
         self.input_files.insert(file_id, file_meta);
+    }
+
+    /// Every input id the compactor may want to stream must carry a `FileMeta`.
+    /// A missed `add_input_file` at a request-building site costs no error and
+    /// no test failure of its own — it just silently reads the file whole — so
+    /// this runs under every debug build that compacts anything.
+    fn debug_assert_input_files_cover_inputs(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let mut expected: Vec<u64> = vec![];
+        match &self.compaction_tp {
+            CompactionType::L0(c) => {
+                expected.extend(&c.l0_tables);
+                expected.extend(c.multi_cf_l1_tables.iter().flatten());
+            }
+            CompactionType::L1Plus(c) => {
+                expected.extend(&c.upper_level);
+                expected.extend(&c.lower_level);
+            }
+            CompactionType::Major(c) => {
+                expected.extend(&c.l0_tables);
+                expected.extend(&c.blob_tables);
+                expected.extend(c.ln_tables.values().flatten().flat_map(|(_, ids)| ids));
+            }
+            // Only the row SSTs are attached; columnar inputs never stream.
+            CompactionType::InPlaceWithColumnar(c) => {
+                expected.extend(c.file_ids.iter().map(|(id, ..)| *id))
+            }
+            _ => return,
+        }
+        let missing: Vec<u64> = expected
+            .into_iter()
+            .filter(|id| !self.input_files.contains_key(id))
+            .collect();
+        debug_assert!(
+            missing.is_empty(),
+            "{} compaction inputs have no FileMeta: {:?}. A request-building site is \
+             missing an add_input_file call.",
+            self.get_tag(),
+            missing
+        );
     }
 
     /// Bytes to reserve from the worker-wide memory limiter for this
