@@ -3338,6 +3338,12 @@ impl BackupCluster {
             .filter(|(table_id, _)| target.columnar_table_ids.contains(table_id))
             .copied()
             .collect();
+        target.fts_index_metas = source
+            .fts_index_metas
+            .iter()
+            .filter(|(table_id, _)| target.columnar_table_ids.contains(table_id))
+            .map(|(&table_id, indexes)| (table_id, indexes.clone()))
+            .collect();
         target.fts_l0_snap_version = source.fts_l0_snap_version;
         target.fts_l0_files = source
             .fts_l0_files
@@ -3371,6 +3377,7 @@ impl BackupCluster {
             // Do not carry a fileless watermark that could suppress rebuilding
             // historical columnar data.
             target.fts_indexes.clear();
+            target.fts_index_metas.clear();
             target.fts_l0_snap_version = Default::default();
             target.fts_l0_files.clear();
             target.fts_l1_files.clear();
@@ -4703,6 +4710,7 @@ mod tests {
             BackupCluster::copy_retained_fts(&shard.meta, &mut target),
             1
         );
+        assert_eq!(target.fts_index_metas, shard.meta.fts_index_metas);
         assert_eq!(
             BackupCluster::copy_retained_vector_indexes(
                 &shard.meta,
@@ -4747,6 +4755,7 @@ mod tests {
             0
         );
         assert!(non_overlapping_target.fts_indexes.is_empty());
+        assert!(non_overlapping_target.fts_index_metas.is_empty());
 
         shard.meta.fts_l0_files[0].set_id(TRUNCATE_TS + 1);
         let retention =
