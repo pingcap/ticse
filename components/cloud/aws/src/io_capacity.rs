@@ -27,8 +27,6 @@ use crate::util::{new_credentials_provider, new_http_client};
 
 const MIB: u64 = 1024 * 1024;
 const MB: u64 = 1_000_000;
-const GP3_BASELINE_IOPS: u64 = 3_000;
-const GP3_BASELINE_THROUGHPUT_MIB: u64 = 125;
 const NO_VOLUME_MODIFICATION: &str = "InvalidVolumeModification.NotFound";
 
 #[derive(Deserialize)]
@@ -240,11 +238,7 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
             let Some(volume) = volumes_by_id.get(&volume_id) else {
                 continue;
             };
-            let (baseline, sustained) = volume_capacities(
-                volume.volume_type().map(|value| value.as_str()),
-                volume.iops(),
-                volume.throughput(),
-            );
+            let sustained = volume_capacity(volume.iops(), volume.throughput());
             let modification = modifications.get(&volume_id).copied();
             volumes.push(VolumeCapacity {
                 st_dev: device.st_dev,
@@ -254,7 +248,7 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
                     .map(|value| value.as_str().to_owned())
                     .unwrap_or_default(),
                 storage_kind: VolumeStorageKind::CloudBlock,
-                baseline,
+                baseline: IoCapacity::default(),
                 sustained,
                 burst: IoCapacity::default(),
                 modification,
@@ -276,23 +270,6 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
     }
 }
 
-fn volume_capacities(
-    volume_type: Option<&str>,
-    iops: Option<i32>,
-    throughput_mib: Option<i32>,
-) -> (IoCapacity, IoCapacity) {
-    let sustained = volume_capacity(iops, throughput_mib);
-    let baseline = if volume_type == Some("gp3") {
-        aggregate_capacity(
-            Some(GP3_BASELINE_THROUGHPUT_MIB * MIB),
-            Some(GP3_BASELINE_IOPS),
-        )
-    } else {
-        IoCapacity::default()
-    };
-    (baseline, sustained)
-}
-
 fn volume_capacity(iops: Option<i32>, throughput_mib: Option<i32>) -> IoCapacity {
     IoCapacity {
         bytes_per_sec: IoDimension {
@@ -303,19 +280,6 @@ fn volume_capacity(iops: Option<i32>, throughput_mib: Option<i32>) -> IoCapacity
         },
         iops: IoDimension {
             aggregate: iops.and_then(non_negative_i32),
-            ..Default::default()
-        },
-    }
-}
-
-fn aggregate_capacity(bytes_per_sec: Option<u64>, iops: Option<u64>) -> IoCapacity {
-    IoCapacity {
-        bytes_per_sec: IoDimension {
-            aggregate: bytes_per_sec,
-            ..Default::default()
-        },
-        iops: IoDimension {
-            aggregate: iops,
             ..Default::default()
         },
     }
@@ -601,20 +565,10 @@ mod tests {
     }
 
     #[test]
-    fn separates_gp3_baseline_from_provisioned_capacity() {
-        let (baseline, sustained) = volume_capacities(Some("gp3"), Some(4_000), Some(300));
+    fn uses_provisioned_volume_capacity() {
+        let sustained = volume_capacity(Some(4_000), Some(300));
 
-        assert_eq!(baseline.iops.aggregate, Some(3_000));
-        assert_eq!(baseline.bytes_per_sec.aggregate, Some(125 * 1024 * 1024));
         assert_eq!(sustained.iops.aggregate, Some(4_000));
         assert_eq!(sustained.bytes_per_sec.aggregate, Some(300 * 1024 * 1024));
-    }
-
-    #[test]
-    fn leaves_unknown_volume_baseline_unavailable() {
-        let (baseline, sustained) = volume_capacities(Some("future"), Some(4_000), Some(300));
-
-        assert_eq!(baseline, IoCapacity::default());
-        assert_eq!(sustained.iops.aggregate, Some(4_000));
     }
 }
