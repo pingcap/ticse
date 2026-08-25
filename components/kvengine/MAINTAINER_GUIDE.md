@@ -1219,13 +1219,15 @@ Invariants:
   exact handle/version lookup in row storage. Indexed source placeholders are
   therefore ignored values and never use NULL as a control signal.
 - FTS readers expose immutable `FtsRuntimeStats` snapshots that are merged once
-  when a table reader is retired. Merge input rows are counted only when they
-  cross the `ColumnarMergeReader` output boundary, not when a child reader
-  preloads them. The FTS merge/MVCC wrapper defers physical range seek and first
-  block preload to `try_read_block`, keeping that work inside both merge/MVCC
-  and outer shard timing. `FtsUnindexedReader` separately times child `seek` and
-  `read` calls; that value is a subset of inclusive merge/MVCC time. Field
-  semantics are defined in `doc/features/fts_observability_contract.md`.
+  when a table reader is retired. Indexed and unindexed input rows are counted
+  when their child readers successfully return them. A returned block can
+  therefore include rows that the merge reader preloads but never consumes
+  after an upstream early stop. The FTS merge/MVCC wrapper defers physical range
+  seek and first block preload to `try_read_block`, keeping that work inside
+  both merge/MVCC and outer shard timing. `FtsUnindexedReader` separately times
+  child `seek` and `read` calls; that value is a subset of inclusive merge/MVCC
+  time. Field semantics are defined in
+  `doc/features/fts_observability_contract.md`.
 
 ## 21. TxnFile And Lock Handling
 

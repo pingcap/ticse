@@ -13,8 +13,8 @@ use crate::table::{
 /// Runtime statistics collected by one or more FTS shard readers.
 ///
 /// Time fields are cumulative active CPU/wait time measured at the
-/// reader boundary named by the field; they are not statement wall-clock latency.
-///
+/// reader boundary named by the field; they are not statement wall-clock
+/// latency.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FtsRuntimeStats {
     // Query and shard summary.
@@ -37,7 +37,8 @@ pub struct FtsRuntimeStats {
     /// Tantivy ResultIter yields matching documents
     ///              tantivy_match_count
     ///                       │
-    ///                       │ source-local MVCC visibility + handle range checks
+    ///                       │ source-local MVCC visibility
+    ///                       │ + handle range checks
     ///                       ▼
     ///           index_source_visible_count
     ///                       │
@@ -74,9 +75,9 @@ pub struct FtsRuntimeStats {
     pub index_cross_source_mvcc_time_sum_ns: u64,
 
     // Merge and MVCC.
-    /// Number of indexed rows actually consumed by the merge reader.
+    /// Number of rows returned by FTS index readers after final TopK.
     pub index_hit_count: u64,
-    /// Number of unindexed rows actually consumed by the merge reader.
+    /// Number of rows returned by unindexed child readers.
     pub unindexed_read_count: u64,
     /// Cumulative time spent seeking and reading unindexed child readers.
     pub unindexed_read_time_sum_ns: u64,
@@ -148,16 +149,7 @@ pub(crate) fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos() as u64
 }
 
-/// Identifies which FTS input path supplied rows to the merge reader.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FtsMergeInputKind {
-    /// Rows materialized from Tantivy index hits.
-    Indexed,
-    /// Rows read from storage that still require fallback evaluation.
-    Unindexed,
-}
-
-/// Marks an ordinary columnar source as unindexed FTS merge input.
+/// Collects FTS statistics for an ordinary unindexed columnar source.
 pub(crate) struct FtsUnindexedReader {
     inner: Box<dyn ColumnarReader>,
     runtime_stats: FtsRuntimeStats,
@@ -189,6 +181,9 @@ impl ColumnarReader for FtsUnindexedReader {
         let start = Instant::now();
         let result = self.inner.read(block, limit).await;
         self.runtime_stats.unindexed_read_time_sum_ns += elapsed_ns(start);
+        if let Ok(rows) = &result {
+            self.runtime_stats.unindexed_read_count += *rows as u64;
+        }
         result
     }
 
@@ -208,10 +203,6 @@ impl ColumnarReader for FtsUnindexedReader {
         let mut stats = self.runtime_stats;
         stats.merge(&self.inner.fts_runtime_stats());
         stats
-    }
-
-    fn fts_merge_input_kind(&self) -> Option<FtsMergeInputKind> {
-        Some(FtsMergeInputKind::Unindexed)
     }
 }
 

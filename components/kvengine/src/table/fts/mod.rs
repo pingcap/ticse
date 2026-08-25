@@ -25,5 +25,5 @@ pub use level::*;
 pub use options::*;
 pub use packed_file::*;
 pub use reader::*;
-pub use stats::{FtsMergeInputKind, FtsRuntimeStats};
+pub use stats::FtsRuntimeStats;
 pub(crate) use stats::{FtsMergeMvccReader, FtsQueryStatsReader, FtsUnindexedReader, elapsed_ns};

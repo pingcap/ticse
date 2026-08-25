@@ -311,6 +311,7 @@ impl ColumnarReader for FtsIndexColumnarReader {
         block.append(&self.block, self.idx, read_end);
         let read_rows = read_end - self.idx;
         self.idx = read_end;
+        self.runtime_stats.index_hit_count += read_rows as u64;
         Ok(read_rows)
     }
 
@@ -321,10 +322,6 @@ impl ColumnarReader for FtsIndexColumnarReader {
 
     fn fts_runtime_stats(&self) -> FtsRuntimeStats {
         self.runtime_stats
-    }
-
-    fn fts_merge_input_kind(&self) -> Option<crate::table::fts::FtsMergeInputKind> {
-        Some(crate::table::fts::FtsMergeInputKind::Indexed)
     }
 }
 
@@ -460,10 +457,7 @@ mod tests {
         assert_eq!(stats.index_cross_source_mvcc_input_count, 1);
         assert_eq!(stats.index_cross_source_mvcc_output_count, 1);
         assert!(stats.index_cross_source_mvcc_time_sum_ns > 0);
-        assert_eq!(
-            reader.fts_merge_input_kind(),
-            Some(crate::table::fts::FtsMergeInputKind::Indexed)
-        );
+        assert_eq!(stats.index_hit_count, 1);
     }
     #[test]
     fn accepts_exact_i64_source_column_and_uses_resolved_layout() {

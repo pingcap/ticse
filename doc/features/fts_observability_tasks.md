@@ -24,8 +24,8 @@
 任务：
 
 - 评审字段定义和多 task 聚合规则。
-- 批准 O1 使用可准确采集的 `index_hit_count`，替代过滤前
-  `match_count`。
+- 批准 O1 使用按索引 child reader 返回边界采集的 `index_hit_count`，替代过滤前
+  `match_count`；该字段不跟踪 Merge 的精确消费量。
 - 批准暂缓过滤评估次数和过滤独立耗时。
 - 批准 parser 和错误类型的有限标签集合。
 - 决策完成后更新产品 spec。
@@ -119,8 +119,9 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
   `tantivy_index_count`，包括 L0、L1、L2 和 delta source。
 - 在条件式和 full fallback 路径的每个 shard 中统计 merge + MVCC 阶段的输出行数和
   inclusive 耗时；该阶段的 shard 数复用 `shard_count`。
-- 在 Merge 输入边界分别统计实际消费的 `index_hit_count` 和
-  `unindexed_read_count`；两者之和作为派生的 merge + MVCC 输入行数，不单独存储。
+- 在索引和未索引 child reader 成功返回时分别统计 `index_hit_count` 和
+  `unindexed_read_count`。两者之和表示 child reader 已返回的输入行数；不再跟踪或存储
+  Merge 精确消费的输入行数。
 - 在 `FtsUnindexedReader` 调用 child reader 的 `seek` 和 `read` 边界累计
   `unindexed_read_time_sum_ns`；该时间包含首批预读，是 merge + MVCC inclusive 耗时
   的子集，不包含 Merge 排序和 MVCC 过滤。
@@ -148,10 +149,11 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 - Tantivy index 计数覆盖 L0、L1、L2、delta source 和范围裁剪场景。
 - merge + MVCC 统计覆盖条件式 fallback、full fallback、零输入 shard、删除标记、
   多版本和 handle range 场景。
-- 测试验证派生的 merge + MVCC 输入等于索引命中数与未索引读取数之和，且输出不大于
-  该派生输入；fallback 评估数和 FTS 候选输出均不大于 merge + MVCC 输出。
-- 测试覆盖索引命中已物化、但因上游提前结束未被 Merge 消费的场景，确保未消费行
-  不进入 `index_hit_count`。
+- 测试验证 child reader 已返回的输入行数等于索引命中数与未索引读取数之和，且
+  merge + MVCC 输出不大于该值；fallback 评估数和 FTS 候选输出均不大于 merge + MVCC
+  输出。
+- 测试覆盖索引和未索引 child reader 成功返回的行分别进入对应计数；不要求排除因
+  Merge 预取或上游提前结束而未被消费的行。
 - 测试验证 `unindexed_read_time_sum_ns` 覆盖未索引 child 的 seek、首批预读、后续读取
   和错误返回，且重复读取统计快照不会改变累计值。
 - 测试验证 fallback 匹配数不大于评估数，并覆盖匹配后被 TopK 裁剪的场景。
@@ -193,8 +195,9 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
   总数、full fallback shard 数、Tantivy index 数、merge + MVCC 累计时间、未索引读取
   累计时间、fallback 处理累计时间、回表累计时间和各类行数求和。
 - `used_row_lookup` 跨 Cop task 和计划节点使用逻辑 OR 聚合。
-- merge + MVCC 输入在聚合后通过 `index_hit_count + unindexed_read_count` 派生，不能
-  单独累加一个输入字段。
+- child reader 已返回的输入行数在聚合后通过 `index_hit_count +
+  unindexed_read_count` 派生，不能将其解释为 Merge 精确消费量，也不能单独累加一个
+  输入字段。
 - fallback 评估数和匹配数分别求和；完整 summary 的命中率根据两者总和计算，不能
   直接平均各 Cop task 的命中率。
 - 平均 shard fallback eval 耗时使用累计处理时间除以 `shard_count`；summary 为 partial
@@ -300,7 +303,8 @@ FTS-OBS-003 和 FTS-OBS-102 继续完成。
 - 在 TiDB 语句边界只记录一次查询次数、结果、错误类型和端到端耗时。
 - 在 CSE shard 查询边界记录完整 FTS reader 活跃执行时间、索引路径耗时、实际查询的
   Tantivy index 数、inclusive merge + MVCC 耗时及其输出行数、未索引 child seek/read
-  累计耗时、fallback reader self time、实际回表调用的累计耗时、实际消费的索引命中文档数、未索引读取行数、
+  累计耗时、fallback reader self time、实际回表调用的累计耗时、索引 child reader 成功
+  返回的命中文档数、未索引 child reader 成功返回的行数、
   fallback 评估数、fallback 匹配数和实际输出行数。
 - 记录 FTS shard 总数、full fallback shard 数和 full fallback 查询耗时，支持计算索引
   路径 shard 数、full fallback 比例及平均 full fallback shard 查询耗时。

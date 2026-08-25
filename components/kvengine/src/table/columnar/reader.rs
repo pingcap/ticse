@@ -164,11 +164,6 @@ pub trait ColumnarReader: Send {
     fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
         crate::table::fts::FtsRuntimeStats::default()
     }
-
-    /// Classifies rows from this reader at an FTS merge input boundary.
-    fn fts_merge_input_kind(&self) -> Option<crate::table::fts::FtsMergeInputKind> {
-        None
-    }
 }
 
 pub(crate) struct ColumnarTableReader {
@@ -1424,7 +1419,6 @@ pub(crate) struct ColumnarMergeReader {
     origin_heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
     first_batch_end_row_idx: usize,
-    fts_runtime_stats: crate::table::fts::FtsRuntimeStats,
 }
 
 pub(crate) struct ColumnarReaderBuffer {
@@ -1496,7 +1490,6 @@ impl ColumnarMergeReader {
             origin_heap: vec![],
             is_int_handle,
             first_batch_end_row_idx: 0,
-            fts_runtime_stats: crate::table::fts::FtsRuntimeStats::default(),
         }
     }
 
@@ -1634,15 +1627,6 @@ impl ColumnarReader for ColumnarMergeReader {
             );
 
             block.append(&first.block, first.row_idx, first.row_idx + remain);
-            match first.reader.fts_merge_input_kind() {
-                Some(crate::table::fts::FtsMergeInputKind::Indexed) => {
-                    self.fts_runtime_stats.index_hit_count += remain as u64;
-                }
-                Some(crate::table::fts::FtsMergeInputKind::Unindexed) => {
-                    self.fts_runtime_stats.unindexed_read_count += remain as u64;
-                }
-                None => {}
-            }
             first.row_idx += remain;
             read_row += remain;
             if first.row_idx == first.block.handles.length() {
@@ -1689,7 +1673,7 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 
     fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
-        let mut stats = self.fts_runtime_stats;
+        let mut stats = crate::table::fts::FtsRuntimeStats::default();
         for reader in &self.heap {
             stats.merge(&reader.reader.fts_runtime_stats());
         }
@@ -3882,7 +3866,6 @@ pub mod tests {
         schema: Schema,
         blocks: VecDeque<Block>,
         read_calls: Arc<Mutex<usize>>,
-        fts_merge_input_kind: Option<crate::table::fts::FtsMergeInputKind>,
     }
 
     impl MockColumnarReader {
@@ -3891,13 +3874,7 @@ pub mod tests {
                 schema,
                 blocks: blocks.into(),
                 read_calls,
-                fts_merge_input_kind: None,
             }
-        }
-
-        fn with_fts_merge_input_kind(mut self, kind: crate::table::fts::FtsMergeInputKind) -> Self {
-            self.fts_merge_input_kind = Some(kind);
-            self
         }
     }
 
@@ -3921,10 +3898,6 @@ pub mod tests {
             } else {
                 Ok(0)
             }
-        }
-
-        fn fts_merge_input_kind(&self) -> Option<crate::table::fts::FtsMergeInputKind> {
-            self.fts_merge_input_kind
         }
     }
 
@@ -4380,49 +4353,6 @@ pub mod tests {
             block.columns[1].push_value(format!("v{i}").as_bytes());
         }
         block
-    }
-
-    #[test]
-    fn fts_merge_input_stats_count_only_consumed_rows() {
-        let schema = new_schema(1, false);
-        let source_block = build_clean_block(&schema, 0, 5, 10);
-        let read_calls = Arc::new(Mutex::new(0));
-        let source =
-            MockColumnarReader::new(schema.clone(), vec![source_block], Arc::clone(&read_calls))
-                .with_fts_merge_input_kind(crate::table::fts::FtsMergeInputKind::Indexed);
-        let unindexed_source = MockColumnarReader::new(
-            schema.clone(),
-            vec![build_clean_block(&schema, 10, 12, 10)],
-            Arc::new(Mutex::new(0)),
-        )
-        .with_fts_merge_input_kind(crate::table::fts::FtsMergeInputKind::Unindexed);
-        let mut reader = ColumnarMergeReader::new(
-            schema.clone(),
-            vec![Box::new(source), Box::new(unindexed_source)],
-        );
-
-        block_on(reader.seek(&[])).unwrap();
-        assert_eq!(*read_calls.lock().unwrap(), 1);
-
-        let mut output = Block::new(&schema);
-        assert_eq!(block_on(reader.read(&mut output, 2)).unwrap(), 2);
-        let first_snapshot = reader.fts_runtime_stats();
-        assert_eq!(first_snapshot.index_hit_count, 2);
-        assert_eq!(first_snapshot.unindexed_read_count, 0);
-
-        // The source materialized five rows during seek, but three have not
-        // crossed the merge output boundary and must not be counted yet.
-        assert_eq!(reader.fts_runtime_stats(), first_snapshot);
-
-        output.reset();
-        assert_eq!(block_on(reader.read(&mut output, 10)).unwrap(), 5);
-        let final_stats = reader.fts_runtime_stats();
-        assert_eq!(final_stats.index_hit_count, 5);
-        assert_eq!(final_stats.unindexed_read_count, 2);
-        assert_eq!(
-            final_stats.index_hit_count + final_stats.unindexed_read_count,
-            7
-        );
     }
 
     fn column_pack_ranges(col_meta: &ColumnMeta) -> Vec<(u64, u64)> {
