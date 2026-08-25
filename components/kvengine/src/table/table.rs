@@ -97,6 +97,19 @@ macro_rules! next_version_async {
     }};
 }
 
+/// Async `next_all_version`, expanded inline. Prefer this over
+/// `Iterator::next_all_version_async` in hot merge loops: the trait method is
+/// boxed by `#[maybe_async::async_trait]`, so every step would allocate, while
+/// this expands the sync check and allocates nothing inside a loaded block.
+#[macro_export]
+macro_rules! next_all_version_async {
+    ($expr:expr) => {{
+        if !$crate::next_version_async!($expr) {
+            $crate::next_async!($expr);
+        }
+    }};
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.

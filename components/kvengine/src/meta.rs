@@ -2219,7 +2219,9 @@ impl BoundedDataSet for ShardMeta {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct FileMeta {
     pub cf: i8,
     pub level: u8,
@@ -4482,5 +4484,43 @@ mod tests {
             None,
             "Non-Major Case 5: Should ignore overlap with columnar files"
         );
+    }
+
+    #[test]
+    fn test_file_meta_json_round_trip_keeps_every_field() {
+        let original = FileMeta::new(
+            WRITE_CF as i32,
+            2,
+            FileType::Columnar,
+            b"smallest",
+            b"biggest",
+            17,
+            4096,
+            Some(SnapVersion::from(9)),
+        );
+        let decoded: FileMeta =
+            serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        assert_eq!(decoded.cf, original.cf);
+        assert_eq!(decoded.level, original.level);
+        assert_eq!(decoded.file_type, original.file_type);
+        assert_eq!(decoded.smallest, original.smallest);
+        assert_eq!(decoded.biggest, original.biggest);
+        assert_eq!(decoded.l0_size, original.l0_size);
+        assert_eq!(decoded.table_meta_off, original.table_meta_off);
+        assert_eq!(decoded.snap_version, original.snap_version);
+    }
+
+    #[test]
+    fn test_file_meta_decodes_missing_fields_to_default() {
+        let decoded: FileMeta = serde_json::from_str("{}").unwrap();
+        let default = FileMeta::default();
+        assert_eq!(decoded.cf, default.cf);
+        assert_eq!(decoded.level, default.level);
+        assert_eq!(decoded.file_type, default.file_type);
+        assert_eq!(decoded.smallest, default.smallest);
+        assert_eq!(decoded.biggest, default.biggest);
+        assert_eq!(decoded.l0_size, default.l0_size);
+        assert_eq!(decoded.table_meta_off, default.table_meta_off);
+        assert_eq!(decoded.snap_version, default.snap_version);
     }
 }

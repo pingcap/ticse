@@ -189,36 +189,12 @@ impl IaFile {
     }
 
     fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<()> {
-        let segment_size = self.mgr.segment_size();
-        let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
-
-        let idx_data = self.read_table_meta(footer.index_offset as u64, footer.index_len())?;
-        sstable::validate_checksum_with_fix(
-            &idx_data,
-            footer,
+        self.segment_offsets = sst_segment_offsets(
             self.table_meta_file.as_ref(),
-            &EncryptionState::Disabled,
+            self.table_meta_off,
+            footer,
+            self.mgr.segment_size() as u64,
         )?;
-        let idx = sstable::Index::new(idx_data)?;
-        builder.push_from_sstable_idx(&idx);
-        builder.push_boundary(footer.data_len() as u64);
-
-        if footer.old_data_len() > 0 {
-            debug_assert!(footer.old_index_len() > 0);
-            let old_idx_data =
-                self.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
-            sstable::validate_checksum_with_fix(
-                &old_idx_data,
-                footer,
-                self.table_meta_file.as_ref(),
-                &EncryptionState::Disabled,
-            )?;
-            let old_idx = sstable::Index::new(old_idx_data)?;
-            builder.push_from_sstable_idx(&old_idx);
-            builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
-        }
-
-        self.segment_offsets = builder.finish();
         debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
         Ok(())
     }
@@ -443,14 +419,12 @@ impl IaFile {
             from_ia_region,
         };
 
-        let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
-        let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        let index = Index::new_for_blob(table_offsets_data)?;
-        for pos in 0..index.num_blocks() {
-            builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
-        }
-        builder.push_boundary(table_meta_off);
-        f.segment_offsets = builder.finish();
+        f.segment_offsets = blob_segment_offsets(
+            table_meta_file.as_ref(),
+            table_meta_off,
+            &footer,
+            segment_size,
+        )?;
 
         Ok(f)
     }
@@ -803,14 +777,68 @@ impl IaMmapSource {
     }
 }
 
-struct SegmentOffsetsBuilder {
+/// Reads an SST's index out of its meta tail and returns the file's segment
+/// boundaries. The new region's boundaries come first and end at
+/// `footer.data_len()`; the old region's follow when there is one. Shared with
+/// `compaction::prefetch` so there is one definition of a segment boundary.
+///
+/// `table_meta_off` is where the meta tail starts in the file; `meta` is that
+/// tail, addressed from 0.
+pub(crate) fn sst_segment_offsets(
+    meta: &dyn File,
+    table_meta_off: u64,
+    footer: &sstable::Footer,
+    segment_size: u64,
+) -> Result<Vec<u64>> {
+    let read_meta = |off: u64, len: usize| meta.read(off - table_meta_off, len);
+    let mut builder = SegmentOffsetsBuilder::new(segment_size);
+
+    let idx_data = read_meta(footer.index_offset as u64, footer.index_len())?;
+    sstable::validate_checksum_with_fix(&idx_data, footer, meta, &EncryptionState::Disabled)?;
+    builder.push_from_sstable_idx(&sstable::Index::new(idx_data)?);
+    builder.push_boundary(footer.data_len() as u64);
+
+    if footer.old_data_len() > 0 {
+        debug_assert!(footer.old_index_len() > 0);
+        let old_idx_data = read_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+        sstable::validate_checksum_with_fix(
+            &old_idx_data,
+            footer,
+            meta,
+            &EncryptionState::Disabled,
+        )?;
+        builder.push_from_sstable_idx(&sstable::Index::new(old_idx_data)?);
+        builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
+    }
+    Ok(builder.finish())
+}
+
+/// Reads a blob table's index out of its meta tail and returns the file's
+/// segment boundaries. Shared with `compaction::prefetch`.
+pub(crate) fn blob_segment_offsets(
+    meta: &dyn File,
+    table_meta_off: u64,
+    footer: &blobtable::builder::BlobFooter,
+    segment_size: u64,
+) -> Result<Vec<u64>> {
+    let index_data = meta.read(0, footer.index_len())?;
+    let index = Index::new_for_blob(index_data)?;
+    let mut builder = SegmentOffsetsBuilder::new(segment_size);
+    for pos in 0..index.num_blocks() {
+        builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
+    }
+    builder.push_boundary(table_meta_off);
+    Ok(builder.finish())
+}
+
+pub(crate) struct SegmentOffsetsBuilder {
     segment_size: u64,
     offsets: Vec<u64>,
     last_off: u64,
 }
 
 impl SegmentOffsetsBuilder {
-    fn new(segment_size: u64) -> Self {
+    pub(crate) fn new(segment_size: u64) -> Self {
         debug_assert!(segment_size > 0);
         Self {
             segment_size,
@@ -819,19 +847,19 @@ impl SegmentOffsetsBuilder {
         }
     }
 
-    fn push_block_off(&mut self, off: u64) {
+    pub(crate) fn push_block_off(&mut self, off: u64) {
         if off >= self.last_off + self.segment_size {
             self.push_boundary(off);
         }
     }
 
-    fn push_boundary(&mut self, off: u64) {
+    pub(crate) fn push_boundary(&mut self, off: u64) {
         debug_assert!(off > self.last_off);
         self.offsets.push(off);
         self.last_off = off;
     }
 
-    fn push_from_sstable_idx(&mut self, idx: &sstable::Index) {
+    pub(crate) fn push_from_sstable_idx(&mut self, idx: &sstable::Index) {
         for pos in 0..idx.num_blocks() {
             let addr = idx.get_block_addr(pos);
             self.push_block_off(addr.curr_off as u64);
@@ -859,12 +887,12 @@ impl SegmentOffsetsBuilder {
         }
     }
 
-    fn finish(self) -> Vec<u64> {
+    pub(crate) fn finish(self) -> Vec<u64> {
         self.offsets
     }
 }
 
-fn align_to_segment(
+pub(crate) fn align_to_segment(
     file_id: u64,
     segment_offsets: &[u64],
     start_off: u64,

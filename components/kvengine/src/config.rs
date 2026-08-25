@@ -13,7 +13,7 @@ use crate::{
     compaction::CURRENT_COMPACTOR_VERSION,
     ia::{
         manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
-        util::IaConfig,
+        util::{IaConfig, IaMode},
     },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
@@ -412,6 +412,13 @@ impl Config {
             if !keyspace_set.insert(cfg.keyspace) {
                 return Err(format!("duplicate keyspace {}", cfg.keyspace).into());
             }
+        }
+        if self.ia.mode == IaMode::NoCache {
+            return Err(
+                "kvengine.ia.mode must be `cached` or `disabled`: the tikv-server read path \
+                 depends on the IA cache and it runs no compaction"
+                    .into(),
+            );
         }
         if self.ia.io_rate_limiter_refill_period.0.is_zero() {
             return Err("ia.io-rate-limiter-refill-period must be positive".into());

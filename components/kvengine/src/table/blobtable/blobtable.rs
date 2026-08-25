@@ -202,6 +202,74 @@ impl BlobTable {
         self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
     }
 
+    /// Reads one blob entry from either a preloaded (`from_bytes`) or a
+    /// file-backed (`new`) table. `need_decompress` keeps the caller's choice
+    /// of returning the stored bytes as-is; the scratch buffers keep their
+    /// allocations across merge iterations. Returns owned `Bytes` because the
+    /// file-backed branch produces a temporary that cannot borrow from `self`.
+    pub async fn read_blob_async(
+        &self,
+        blob_ref: &BlobRef,
+        need_decompress: bool,
+        decompressed_buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Bytes> {
+        let entry_len = BLOB_ENTRY_META_SIZE + blob_ref.len as usize;
+        let entry_bytes = match &self.preloaded_data {
+            Some(preloaded) => {
+                preloaded.slice(blob_ref.offset as usize..blob_ref.offset as usize + entry_len)
+            }
+            None => {
+                let file = self
+                    .file
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("file is not set"));
+                if file.is_sync() {
+                    file.read(blob_ref.offset as u64, entry_len)?
+                } else {
+                    file.read_async(blob_ref.offset as u64, entry_len).await?
+                }
+            }
+        };
+        let meta_slice = &entry_bytes[..BLOB_ENTRY_META_SIZE];
+        let mut data_slice = &entry_bytes[BLOB_ENTRY_META_SIZE..];
+        verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
+
+        if let Some(encryption_key) = &encryption_key {
+            decryption_buf.clear();
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .map_err(|_| {
+                    Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
+                })?;
+            encryption_key.decrypt(
+                data_slice,
+                // Must use blob_ref.fid instead of self.id(), since self.file is not
+                // initialized by BlobTable::from_bytes() at preload.
+                blob_ref.fid,
+                blob_ref.offset,
+                decryption_buf,
+            );
+            data_slice = decryption_buf;
+        }
+        if need_decompress
+            && self.decompress(
+                meta_slice,
+                data_slice,
+                blob_ref.len,
+                blob_ref.original_len,
+                decompressed_buf,
+            )?
+        {
+            return Ok(Bytes::copy_from_slice(decompressed_buf));
+        }
+        if encryption_key.is_some() {
+            return Ok(Bytes::copy_from_slice(data_slice));
+        }
+        Ok(entry_bytes.slice(BLOB_ENTRY_META_SIZE..))
+    }
+
     // If data is compressed and the caller want it to be decpressed, the buf will
     // be used to store decompressed data, and the returned slice is a reference
     // to the decompressed data. Otherwise, the returned slice is a reference to

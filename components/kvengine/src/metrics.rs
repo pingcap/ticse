@@ -869,3 +869,53 @@ lazy_static! {
     )
     .unwrap();
 }
+
+// Streamed compaction inputs. Their own block: the blocks above are at the
+// `histogram_opts!` macro recursion limit, so adding a histogram to one of
+// them fails to compile.
+//
+// The pair that separates the two possible causes of a slow merge is
+// `starved_total` (the window was empty, so the depth is too small) against
+// `wait_seconds` (the window was full but S3 was slow).
+lazy_static! {
+    pub static ref COMPACTION_PREFETCH_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_prefetch_wait_seconds",
+        "Time a compaction read waited for a prefetched segment",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COMPACTION_PREFETCH_STARVED_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_compaction_prefetch_starved_total",
+        "Times the prefetch window was empty when a compaction read consumed it",
+    )
+    .unwrap();
+    pub static ref COMPACTION_PREFETCH_INFLIGHT_SEGMENTS: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_prefetch_inflight_segments",
+        "Segments held or being fetched across all compaction prefetch buffers",
+    )
+    .unwrap();
+    pub static ref COMPACTION_PREFETCH_INFLIGHT_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_prefetch_inflight_bytes",
+        "Bytes held across all compaction prefetch buffers",
+    )
+    .unwrap();
+    pub static ref COMPACTION_PREFETCH_WASTED_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_compaction_prefetch_wasted_bytes_total",
+        "Bytes fetched for compaction and then skipped past without being read",
+    )
+    .unwrap();
+    pub static ref COMPACTION_PREFETCH_BACKWARD_READ_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_prefetch_backward_read_total",
+            "Compaction reads that went backwards over a streamed file. Should stay at zero; \
+             non-zero means the monotonic-read invariant is broken.",
+            &["file_type"]
+        )
+        .unwrap();
+    pub static ref COMPACTION_PREFETCH_META_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_prefetch_meta_seconds",
+        "Time to download every input file's meta tail before a streamed compaction starts",
+        exponential_buckets(0.001, 2.0, 20).unwrap()
+    )
+    .unwrap();
+}

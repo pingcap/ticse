@@ -23,6 +23,7 @@ use kvengine::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
+    ia::manager::IaManager,
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
@@ -51,6 +52,7 @@ use tikv::{
     server::status_server::StatusServer,
 };
 use tikv_util::{
+    config::ReadableSize,
     deadline::Deadline,
     defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
@@ -105,6 +107,11 @@ pub(crate) struct Context {
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
+    /// Where remote compaction fetches input segments. `None` when IA is off.
+    /// Independent of `ia_ctx`: under `no-cache` this is `Some` while `ia_ctx`
+    /// is `Disabled`, which is what keeps checksum and analyze on whole-file
+    /// reads under `strict_file_memory_quota`.
+    pub segment_source: Option<IaManager>,
     pub read_columnar: bool,
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
@@ -314,6 +321,24 @@ async fn handle_compaction_internal(
     resp
 }
 
+/// Inputs below this never stream. The threshold has to clear both the prefetch
+/// window and the ~150 ms fixed startup cost of downloading every meta tail;
+/// 64 MiB fails both, at an 84 MB window and only 128 ms of download saved.
+const STREAMING_MIN_INPUT: u64 = ReadableSize::mb(128).0;
+
+/// The one predicate that decides whether a compaction streams its inputs.
+/// Both the memory reservation and `CompactionCtx::segment_source` come from
+/// this, so admission and routing can never disagree.
+fn streaming_source_for(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
+    if ctx.config.compaction_limiter.prefetch_segments == 0
+        || comp_req.input_files.is_empty()
+        || comp_req.input_size < STREAMING_MIN_INPUT
+    {
+        return None;
+    }
+    ctx.segment_source.clone()
+}
+
 /// Execute a remote compaction request submitted by a tikv node.
 ///
 /// Performs three layers of admission control before building a
@@ -370,10 +395,21 @@ async fn execute_remote_compaction(
             None
         };
 
-    // Memory limit: acquires `input_size * 2` from the worker-wide `memory_limiter`
-    // for both reading and writing. If the limit is exceeded, returns HTTP 503.
+    // One predicate decides both the admitted size and whether the compaction
+    // streams, so the two can never disagree. With `prefetch-segments = 0` this
+    // is `None` throughout: no meta tail is downloaded, no buffer is created,
+    // and every input is an `InMemFile` — byte-for-byte the pre-change path.
+    let segment_source = streaming_source_for(&comp_req, ctx);
+    let prefetch_depth = if segment_source.is_some() {
+        ctx.config.compaction_limiter.prefetch_segments
+    } else {
+        0
+    };
+
+    // Memory limit: reserves the compaction's peak resident bytes from the
+    // worker-wide `memory_limiter`. If the limit is exceeded, returns HTTP 503.
     let memory_limiter = ctx.memory_limiter.clone();
-    let request_size = comp_req.input_size * 2;
+    let request_size = comp_req.memory_size(prefetch_depth, ctx.config.ia.segment_size as u64);
     let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
         Err(exceeded_size) => {
@@ -436,6 +472,8 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        segment_source,
+        prefetch_depth,
     };
 
     // The actual compaction runs asynchronously on the thread pool.
