@@ -72,13 +72,12 @@ use crate::{
         MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK,
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
-        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter,
+        RAFT_INIT_LOG_INDEX, RAFT_LOG_EXPORT_STATE_PREFIX, RaftApplyState, RaftCommand,
+        RaftContext, ReadIndexContext, SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg,
+        Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
-        exported_index,
         ingest::convert_sst,
-        load_last_peer_state,
+        load_last_peer_state, load_valid_export_state,
         metrics::{
             COLD_CAMPAIGN_EVENT_COUNTER_VEC, INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER,
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
@@ -90,7 +89,7 @@ use crate::{
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
-        write_engine_meta, write_engine_meta_diff,
+        write_engine_meta, write_engine_meta_diff, write_export_state,
     },
 };
 
@@ -851,6 +850,10 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
+            CasualMessage::RaftLogExportState(state) => self
+                .fsm
+                .peer
+                .broadcast_raft_log_export_state(self.ctx, state),
         }
     }
 
@@ -1601,6 +1604,11 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm
                 .peer
                 .update_last_leader_committed_idx(committed_index);
+        }
+
+        if msg.extra_ctx.starts_with(RAFT_LOG_EXPORT_STATE_PREFIX) {
+            self.fsm.peer.on_raft_log_export_state(self.ctx, &msg);
+            return Ok(());
         }
 
         if msg.has_extra_msg() {
@@ -3393,10 +3401,11 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        let commit_advanced = ready.commit_index > self.fsm.peer.durable_commit_index;
         self.fsm.peer.durable_commit_index =
             self.fsm.peer.durable_commit_index.max(ready.commit_index);
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
-        if self.fsm.peer.is_leader() {
+        if self.fsm.peer.is_leader() && commit_advanced {
             self.fsm.peer.schedule_export_advance(self.ctx);
         }
     }
@@ -3542,15 +3551,15 @@ impl<'a> PeerMsgHandler<'a> {
         fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
-        let engines = &self.ctx.global.engines;
         if !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
-            || engines.raft.has_dependents(region_id)
+            || self.ctx.global.engines.raft.has_dependents(region_id)
             || self.peer.pending_merge_state.is_some()
         {
             return;
         }
 
+        let engines = &self.ctx.global.engines;
         let last_idx = self.peer.get_store().last_index();
         let replicated_idx = if self.peer.is_leader() {
             self.peer
@@ -3588,8 +3597,15 @@ impl<'a> PeerMsgHandler<'a> {
         // export enabled, an absent or invalid state fences GC at the current
         // truncated index until a self-contained baseline has been published.
         let truncated_idx = self.peer.get_store().truncated_index();
+        let export_state = if self.ctx.cfg.enable_raft_log_export {
+            load_valid_export_state(&engines.raft, peer_id, self.peer.region(), truncated_idx)
+        } else {
+            None
+        };
         let export_fence = if self.ctx.cfg.enable_raft_log_export {
-            exported_index(&engines.raft, region_id, peer_id).unwrap_or(truncated_idx)
+            export_state
+                .as_ref()
+                .map_or(truncated_idx, |state| state.exported_index)
         } else {
             u64::MAX
         };
@@ -3655,6 +3671,13 @@ impl<'a> PeerMsgHandler<'a> {
         );
 
         if to_truncate_idx > truncated_idx {
+            if let Some(state) = export_state {
+                if let Err(err) = write_export_state(&mut self.ctx.raft_wb, peer_id, &state) {
+                    error!("failed to stage raft log export state with truncation";
+                        "tag" => self.peer.tag(), "err" => ?err);
+                    return;
+                }
+            }
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
             let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);

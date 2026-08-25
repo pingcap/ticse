@@ -3347,8 +3347,20 @@ impl StatusServer {
                             // while the exporter catches up, without freezing a manifest
                             // that omits writes already acknowledged before this backup.
                             states.retain(|state| {
+                                let Some(region_info) =
+                                    ctx.region_info_accessor.find_region_by_id(state.region_id)
+                                else {
+                                    return false;
+                                };
+                                let Some(peer_id) = region_info.leader_peer().map(|peer| peer.id)
+                                else {
+                                    return false;
+                                };
+                                if !region_info.is_leader() {
+                                    return false;
+                                }
                                 let Some(region_state) =
-                                    load_last_peer_state(&ctx.rfengine, state.peer_id)
+                                    load_last_peer_state(&ctx.rfengine, peer_id)
                                 else {
                                     return false;
                                 };
@@ -3356,20 +3368,27 @@ impl StatusServer {
                                     return false;
                                 }
                                 let region = region_state.get_region();
-                                if region.peers.len() != 1 || region.peers[0].id != state.peer_id {
+                                if region.id != state.region_id
+                                    || !region.peers.iter().any(|peer| peer.id == peer_id)
+                                {
                                     return false;
                                 }
                                 let version = region.get_region_epoch().get_version();
                                 if state.epoch_version != version
                                     || state.start_key != region.start_key
                                     || state.end_key != region.end_key
+                                    || state.base_segment_id == 0
                                     || state.end_segment_id < state.base_segment_id
+                                    || state.exported_index
+                                        < ctx
+                                            .rfengine
+                                            .get_truncated_index(peer_id)
+                                            .unwrap_or_default()
                                 {
                                     return false;
                                 }
-                                let Some(data) = ctx
-                                    .rfengine
-                                    .get_state(state.peer_id, &raft_state_key(version))
+                                let Some(data) =
+                                    ctx.rfengine.get_state(peer_id, &raft_state_key(version))
                                 else {
                                     return false;
                                 };

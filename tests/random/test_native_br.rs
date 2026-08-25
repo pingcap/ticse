@@ -588,7 +588,7 @@ pub(crate) fn spawn_restore_keyspace(
 }
 
 #[derive(Default)]
-struct DummyStepReporter {}
+pub(crate) struct DummyStepReporter {}
 
 impl ReportRestoreStepTrait for DummyStepReporter {
     fn report_step(&self, _step: RestoreStep) {}

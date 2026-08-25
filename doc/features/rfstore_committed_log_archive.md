@@ -28,7 +28,7 @@ baseline record 进入 segment 后，rfstore 还需要记住它在导出流中�
 
 ### export state
 
-<u><code>RaftLogExportWorker</code></u> 是 rfstore 中负责持续导出 committed Raft entries 的 store 级后台 worker。它为每个 region 在 rfengine 中持久化一份 <u><code>RegionExportState</code></u>：
+<u><code>RaftLogExportWorker</code></u> 是 rfstore 中负责持续导出 committed Raft entries 的 store 级后台 worker。它为每个 region 在 rfengine 中维护一份 <u><code>RegionExportState</code></u>：
 
 ```text
 RegionExportState {
@@ -58,9 +58,9 @@ ExportAdvance(region_id, peer_id, durable_commit_index)
 
 worker 按 index 顺序读取当前 export state 之后的 committed entries。读取结果保留完整的 entry 流，包括数据命令、管理命令、region 元数据和不改变状态的 no-op entries。期望的下一条 entry 不存在时，本轮读取停在缺口之前。
 
-读出的 entries 被聚合到 `RaftEntrySegment` 并作为不可变对象发布。worker 同时收集这些 entries 新引入的外部文件依赖。segment 发布成功后，worker 将新的 `exported_index` 和合并后的 `dependency_objects` 一起持久化到 export state。备份因此只会看到依赖已经完整记录的连续日志区间。
+读出的 entries 被聚合到 `RaftEntrySegment` 并作为不可变对象发布。worker 同时收集这些 entries 新引入的外部文件依赖。segment 发布成功后，worker 将新的 `exported_index` 和合并后的 `dependency_objects` 一起更新到 rfengine 内存中的 export state，备份主动 flush partial segment 后即可取得该位置。这个更新不单独触发本地 WAL sync；Raft-log GC 在持久化 truncation 时必须把当前 export state 写进同一个 write batch。这样，崩溃可能丢失尚未持久化的位置并造成重导出，但不能留下超前于 export state 的持久化 truncation。备份因此只会看到依赖已经完整记录的连续日志区间。
 
-这份状态也传播给 region 的其他 replicas，使新 leader 可以从已知的连续位置继续导出。如果进程在 segment 发布前退出，重启后从原 `exported_index + 1` 重新读取。如果 segment 已发布而 export state 尚未持久化，重启可能重新导出相同的 entries；恢复按 `(region_id, index)` 识别这些重叠。
+这份状态也传播给 region 的其他 replicas，使新 leader 可以从已知的连续位置继续导出。主动 transfer leader 时，目标 replica 在回复 pre-transfer request 前先应用其中携带的 export state。如果进程在 segment 发布前退出，重启后从原 `exported_index + 1` 重新读取。如果 segment 已发布而 export state 尚未随 truncation 持久化，重启可能重新导出相同的 entries；恢复按 `(region_id, index)` 识别这些重叠。
 
 至此，export state 记录导出结果，`RaftEntrySegment` 则承载 baseline 和日志本身。下面先描述恢复所依赖的逻辑内容，再说明 segment ID 如何支持顺序读取。
 

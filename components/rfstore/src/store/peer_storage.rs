@@ -819,6 +819,7 @@ impl PeerStorage {
             PeerState::Normal,
             None,
         );
+        let last_index = snap.get_metadata().get_index();
         if ctx.cfg.enable_raft_log_export {
             // A replacement snapshot may truncate entries beyond an older export
             // position without changing the Region epoch. Invalidate that position in
@@ -829,9 +830,9 @@ impl PeerStorage {
                 self.peer_id,
                 &region,
                 self.keyspace_id,
+                last_index,
             );
         }
-        let last_index = snap.get_metadata().get_index();
         let last_term = snap.get_metadata().get_term();
         self.raft_state.last_index = last_index;
         self.raft_state.commit = last_index;
@@ -943,10 +944,14 @@ fn invalidate_raft_log_export_state(
     peer_id: u64,
     region: &metapb::Region,
     keyspace_id: u32,
+    snapshot_index: u64,
 ) {
     let mut export_state = RegionExportState::new();
     export_state.region_id = region.id;
-    export_state.peer_id = peer_id;
+    export_state.exported_index = snapshot_index;
+    export_state.epoch_version = region.get_region_epoch().version;
+    export_state.start_key = region.start_key.clone();
+    export_state.end_key = region.end_key.clone();
     wb.set_state(
         peer_id,
         region.id,
@@ -1496,7 +1501,7 @@ fn validate_states(
 #[cfg(test)]
 mod committed_log_tests {
     use super::*;
-    use crate::store::worker::raft_log_export::{exported_index, load_export_state};
+    use crate::store::worker::raft_log_export::load_export_state;
 
     #[test]
     fn test_snapshot_replacement_invalidates_same_epoch_export_state() {
@@ -1516,7 +1521,6 @@ mod committed_log_tests {
 
         let mut old_state = RegionExportState::new();
         old_state.region_id = region.id;
-        old_state.peer_id = peer_id;
         old_state.base_segment_id = 101;
         old_state.end_segment_id = 101;
         old_state.exported_index = 120;
@@ -1533,17 +1537,17 @@ mod committed_log_tests {
             &old_state.write_to_bytes().unwrap(),
         );
         engine.write(wb).unwrap();
-        assert_eq!(exported_index(&engine, region.id, peer_id), Some(120));
-        assert_eq!(exported_index(&engine, region.id + 1, peer_id), None);
+        assert_eq!(
+            load_export_state(&engine, peer_id).unwrap(),
+            Some(old_state)
+        );
 
         let mut wb = rfengine::WriteBatch::new();
-        invalidate_raft_log_export_state(&mut wb, peer_id, &region, keyspace_id);
+        invalidate_raft_log_export_state(&mut wb, peer_id, &region, keyspace_id, 120);
         engine.write(wb).unwrap();
 
         let invalidated = load_export_state(&engine, peer_id).unwrap().unwrap();
         assert_eq!(invalidated.region_id, region.id);
-        assert_eq!(invalidated.peer_id, peer_id);
         assert_eq!(invalidated.base_segment_id, 0);
-        assert_eq!(exported_index(&engine, region.id, peer_id), None);
     }
 }

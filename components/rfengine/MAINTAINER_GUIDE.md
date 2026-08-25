@@ -394,6 +394,8 @@ Rationale:
 - `PeerData` holds raft logs and state keys for a peer.
 - `PeerMeta` stores region id, truncated index, keyspace id, and state map.
 - The state map is a `BTreeMap<Bytes, Bytes>` for ordered traversal.
+- Valid committed-log export states are checked and advanced monotonically
+  under the same per-peer lock as truncation and Region state updates.
 
 Rationale:
 

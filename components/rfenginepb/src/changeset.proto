@@ -114,7 +114,6 @@ message FileDependency {
 
 message RegionExportState {
     uint64 region_id = 1;
-    uint64 peer_id = 2;
     uint64 base_segment_id = 3;
     uint64 exported_index = 4;
     repeated FileDependency dependency_objects = 5;

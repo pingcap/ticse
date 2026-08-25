@@ -938,6 +938,7 @@ impl CompactWorker {
 /// - `file_last_idx`: rlog file last index
 /// - `start_idx`: start index of the target range (inclusive)
 /// - `end_idx`: end index of the target range (inclusive)
+/// - `max_size`: stop after decoded entries reach this size
 pub(crate) fn fetch_entries_from_rlog(
     dir: &Path,
     peer_id: u64,
@@ -945,6 +946,7 @@ pub(crate) fn fetch_entries_from_rlog(
     file_last_idx: u64,
     start_idx: u64, // inclusive
     end_idx: u64,   // inclusive
+    max_size: Option<usize>,
 ) -> Result<Vec<RaftLogOp>> {
     if start_idx > end_idx {
         return Ok(Vec::new());
@@ -1010,6 +1012,7 @@ pub(crate) fn fetch_entries_from_rlog(
 
     let mut result = Vec::with_capacity((end_idx - start_idx + 1) as usize);
     let mut log_buf: Vec<u8> = Vec::new();
+    let mut total_size = 0;
     for log_idx in start_idx..=end_idx {
         let (log_start, log_end) = entry_offsets(log_idx);
         let len = log_end - log_start;
@@ -1026,7 +1029,12 @@ pub(crate) fn fetch_entries_from_rlog(
             )));
         }
         let entry = RaftLogOp::decode(log_bytes);
+        total_size += entry.to_entry().compute_size() as usize;
         result.push(entry);
+        // Avoid decoding an entire offloaded rlog range for one size-limited fetch.
+        if max_size.is_some_and(|max_size| total_size >= max_size) {
+            break;
+        }
     }
     Ok(result)
 }
@@ -1976,6 +1984,7 @@ mod tests {
                 raft_log_file.last_index,
                 start_idx,
                 end_idx,
+                None,
             );
             match expected_len {
                 Ok(expected_len) => {

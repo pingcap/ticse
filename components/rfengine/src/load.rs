@@ -211,6 +211,7 @@ impl RfEngineCore {
             last,
             first.max(peer_data.truncated_idx + 1),
             last,
+            None,
         )?;
         for log in logs {
             peer_data.raft_logs.append(peer_id, log);

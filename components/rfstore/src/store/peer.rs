@@ -64,6 +64,7 @@ use raftstore::{
     },
 };
 use rfengine::KV_ENGINE_META_KEY;
+use rfenginepb::RegionExportState;
 use tikv_util::{
     Either, box_err,
     codec::bytes::decode_bytes,
@@ -81,10 +82,16 @@ use super::*;
 use crate::{
     RaftRouter,
     errors::*,
-    store::metrics::{
-        COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
-        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
-        record_txn_file_split_denied,
+    store::{
+        metrics::{
+            COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC,
+            ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
+            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
+        },
+        worker::{
+            RAFT_LOG_EXPORT_STATE_PREFIX, apply_export_state, export_state_is_valid,
+            load_valid_export_state, write_export_state,
+        },
     },
 };
 
@@ -2047,6 +2054,19 @@ impl Peer {
                 _ => {}
             }
             if ss.raft_state != StateRole::Leader {
+                ctx.pending_export_advances.retain(|advance| {
+                    advance.region_id != self.region_id || advance.peer_id != self.peer_id()
+                });
+                if let Some(scheduler) = &ctx.global.raft_log_export_scheduler {
+                    let task = RaftLogExportTask::Cancel {
+                        region_id: self.region_id,
+                        peer_id: self.peer_id(),
+                    };
+                    if let Err(err) = scheduler.schedule_force(task) {
+                        error!("failed to cancel raft log export";
+                            "tag" => self.tag(), "err" => ?err);
+                    }
+                }
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
             }
@@ -2312,6 +2332,74 @@ impl Peer {
         }
     }
 
+    pub(crate) fn broadcast_raft_log_export_state(
+        &self,
+        ctx: &mut RaftContext,
+        state: RegionExportState,
+    ) {
+        if !self.is_leader()
+            || !export_state_is_valid(&state, self.region(), self.get_store().truncated_index())
+        {
+            return;
+        }
+        let data = match Self::encode_raft_log_export_state(&state) {
+            Ok(data) => data,
+            Err(err) => {
+                error!("failed to encode raft log export state"; "tag" => self.tag(), "err" => ?err);
+                return;
+            }
+        };
+        let trans = if ctx.worker_type == WorkerType::Idle {
+            &mut ctx.global.trans_idle
+        } else {
+            &mut ctx.global.trans
+        };
+        for peer in self
+            .region()
+            .get_peers()
+            .iter()
+            .filter(|peer| peer.id != self.peer_id())
+        {
+            let mut msg = self.prepare_raft_message();
+            msg.set_to_peer(peer.clone());
+            // Make old nodes drop this as an extra message instead of stepping the
+            // empty inner message as MsgHup and starting an election.
+            let mut extra_msg = ExtraMessage::default();
+            extra_msg.set_type(ExtraMessageType::MsgPreLoadRegionResponse);
+            msg.set_extra_msg(extra_msg);
+            msg.set_extra_ctx(data.clone());
+            if let Err(err) = trans.send(msg) {
+                error!("failed to propagate raft log export state";
+                    "tag" => self.tag(), "target" => ?peer, "err" => ?err);
+            }
+        }
+    }
+
+    fn encode_raft_log_export_state(state: &RegionExportState) -> Result<Vec<u8>> {
+        let state = state.write_to_bytes()?;
+        let mut data = Vec::with_capacity(RAFT_LOG_EXPORT_STATE_PREFIX.len() + state.len());
+        data.extend_from_slice(RAFT_LOG_EXPORT_STATE_PREFIX);
+        data.extend_from_slice(&state);
+        Ok(data)
+    }
+
+    pub(crate) fn on_raft_log_export_state(&self, ctx: &mut RaftContext, msg: &RaftMessage) {
+        if msg.get_from_peer().id != self.leader_id() {
+            return;
+        }
+        let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
+            &msg.extra_ctx[RAFT_LOG_EXPORT_STATE_PREFIX.len()..],
+        ) else {
+            return;
+        };
+        // Keep propagated progress memory-only. Truncation persists the current
+        // state in its own write batch, so propagation never adds WAL traffic.
+        if let Err(err) = apply_export_state(&ctx.global.engines.raft, self.peer_id(), state) {
+            error!("failed to apply propagated raft log export state";
+                "tag" => self.tag(), "err" => ?err);
+        }
+    }
+
     pub(crate) fn handle_raft_ready(
         &mut self,
         ctx: &mut RaftContext,
@@ -2461,10 +2549,11 @@ impl Peer {
             let ready_number = ready.number();
             self.raft_group.advance_append_async(ready);
             self.on_persist_ready(ctx, ready_number);
-            self.durable_commit_index = self
-                .durable_commit_index
-                .max(self.get_store().commit_index());
-            if self.is_leader() && ctx.global.raft_log_export_scheduler.is_some() {
+            let commit_index = self.get_store().commit_index();
+            let commit_advanced = commit_index > self.durable_commit_index;
+            self.durable_commit_index = self.durable_commit_index.max(commit_index);
+            if self.is_leader() && commit_advanced && ctx.global.raft_log_export_scheduler.is_some()
+            {
                 ctx.pending_export_advances
                     .push(self.export_advance(self.durable_commit_index));
             }
@@ -3557,18 +3646,32 @@ impl Peer {
             return;
         }
 
-        if ctx.cfg.enable_raft_log_export
-            && exported_index(&ctx.global.engines.raft, self.region_id, self.peer_id())
-                .is_none_or(|exported_index| exported_index < idx)
-        {
-            info!(
-                "{} waits for raft log export before pending truncation", self.tag();
-                "truncate_index" => idx,
-            );
-            return;
-        }
-
         if self.get_store().truncated_index() < idx && idx <= applied_index {
+            let export_state = if ctx.cfg.enable_raft_log_export {
+                let state = load_valid_export_state(
+                    &ctx.global.engines.raft,
+                    self.peer_id(),
+                    self.region(),
+                    idx,
+                );
+                if state.is_none() {
+                    info!(
+                        "{} waits for raft log export before pending truncation", self.tag();
+                        "truncate_index" => idx,
+                    );
+                    return;
+                }
+                state
+            } else {
+                None
+            };
+            if let Some(state) = export_state {
+                if let Err(err) = write_export_state(&mut ctx.raft_wb, self.peer_id(), &state) {
+                    error!("failed to stage raft log export state with truncation";
+                        "tag" => self.tag(), "err" => ?err);
+                    return;
+                }
+            }
             self.mut_store()
                 .truncate_raft_log(&mut ctx.raft_wb, idx, term);
             self.pending_truncate = None;
@@ -4294,7 +4397,7 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
+    fn pre_transfer_leader(&mut self, peer: &metapb::Peer, export_state: Option<Vec<u8>>) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4321,6 +4424,9 @@ impl Peer {
         // log is always its current term. Not just set term because raft library
         // forbids setting it for MsgTransferLeader messages.
         msg.set_log_term(self.term());
+        if let Some(export_state) = export_state {
+            msg.set_context(export_state.into());
+        }
         self.raft_group.raft.msgs.push(msg);
         true
     }
@@ -4929,7 +5035,7 @@ impl Peer {
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
     pub(crate) fn execute_transfer_leader(
         &mut self,
-        _ctx: &mut RaftContext,
+        ctx: &mut RaftContext,
         msg: &eraftpb::Message,
     ) {
         let pending_snapshot =
@@ -4943,6 +5049,36 @@ impl Peer {
                 "pending_snapshot" => pending_snapshot,
             );
             return;
+        }
+
+        if ctx.cfg.enable_raft_log_export
+            && msg.get_context().starts_with(RAFT_LOG_EXPORT_STATE_PREFIX)
+        {
+            let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
+                &msg.get_context()[RAFT_LOG_EXPORT_STATE_PREFIX.len()..],
+            ) else {
+                info!("reject transferring leader with invalid raft log export state";
+                    "tag" => self.tag(), "from" => msg.get_from());
+                return;
+            };
+            let exported_index = state.exported_index;
+            if let Err(err) = apply_export_state(&ctx.global.engines.raft, self.peer_id(), state) {
+                error!("failed to apply raft log export state before leader transfer";
+                    "tag" => self.tag(), "from" => msg.get_from(), "err" => ?err);
+                return;
+            }
+            if load_valid_export_state(
+                &ctx.global.engines.raft,
+                self.peer_id(),
+                self.region(),
+                self.get_store().truncated_index(),
+            )
+            .is_none_or(|state| state.exported_index < exported_index)
+            {
+                info!("reject transferring leader without raft log export state";
+                    "tag" => self.tag(), "from" => msg.get_from());
+                return;
+            }
         }
 
         let mut msg = eraftpb::Message::new();
@@ -4981,7 +5117,25 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(peer);
+        let export_state = if ctx.cfg.enable_raft_log_export {
+            load_valid_export_state(
+                &ctx.global.engines.raft,
+                self.peer_id(),
+                self.region(),
+                self.get_store().truncated_index(),
+            )
+            .and_then(|state| match Self::encode_raft_log_export_state(&state) {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    error!("failed to encode raft log export state for leader transfer";
+                        "tag" => self.tag(), "err" => ?err);
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let transferred = self.pre_transfer_leader(peer, export_state);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as

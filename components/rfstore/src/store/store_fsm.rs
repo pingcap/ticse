@@ -266,6 +266,7 @@ impl RaftBatchSystem {
                 cluster_id,
                 usize::try_from(self.conf.value().raft_log_export_segment_size.0).unwrap(),
                 scheduler.clone(),
+                self.router.clone(),
             );
             assert!(worker.start_with_timer(runner));
             raft_log_export_worker = Some(worker);

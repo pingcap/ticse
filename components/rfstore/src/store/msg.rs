@@ -795,6 +795,7 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
+    RaftLogExportState(rfenginepb::RegionExportState),
 }
 
 impl fmt::Debug for CasualMessage {
@@ -863,6 +864,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
+            }
+            CasualMessage::RaftLogExportState(state) => {
+                write!(fmt, "propagate raft log export state {}", state.region_id)
             }
         }
     }

@@ -28,7 +28,7 @@ use chrono::Utc;
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
 use futures::{Future, FutureExt};
 use kvengine::dfs::Dfs;
-use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
+use kvproto::raft_serverpb::{PeerState, RegionLocalState, StoreIdent};
 use protobuf::Message;
 use raft_proto::eraftpb;
 use rfenginepb::{
@@ -653,14 +653,14 @@ impl RfEngineCore {
                 ))
             })?;
             if state.region_id == region_id
-                && state.peer_id == peer_id
                 && state.base_segment_id != 0
                 && state.end_segment_id >= state.base_segment_id
+                && state.exported_index >= self.get_truncated_index(peer_id).unwrap_or_default()
             {
                 states.push(state);
             }
         }
-        states.sort_unstable_by_key(|state| (state.region_id, state.peer_id));
+        states.sort_unstable_by_key(|state| state.region_id);
         Ok(states)
     }
 
@@ -1182,6 +1182,10 @@ impl PeerData {
 
     pub(crate) fn apply(&mut self, batch: &PeerBatch) -> Vec<RaftLogBlock> {
         debug_assert_eq!(self.peer_id, batch.peer_id);
+        let incoming_export_state = batch.get_state(RAFT_LOG_EXPORT_STATE_KEY);
+        let previous_export_state = incoming_export_state
+            .filter(|state| !state.is_empty())
+            .and_then(|_| self.get_state_bytes(RAFT_LOG_EXPORT_STATE_KEY));
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
             let truncated = self.raft_logs.append(self.peer_id, op.clone());
@@ -1205,7 +1209,72 @@ impl PeerData {
             self.truncated_idx = truncated_index;
         }
         self.meta.merge(&batch.meta, false);
+        if incoming_export_state.is_some_and(|state| {
+            !state.is_empty()
+                && !self.should_apply_export_state(
+                    state,
+                    previous_export_state.as_deref(),
+                    batch.truncated_idx > 0,
+                )
+        }) {
+            if let Some(state) = previous_export_state {
+                self.set_state(RAFT_LOG_EXPORT_STATE_KEY, &state);
+            } else {
+                self.remove_state(RAFT_LOG_EXPORT_STATE_KEY);
+            }
+        }
         truncated_blocks
+    }
+
+    fn should_apply_export_state(
+        &self,
+        data: &[u8],
+        previous: Option<&[u8]>,
+        force_invalidation: bool,
+    ) -> bool {
+        let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(data) else {
+            return false;
+        };
+        let Some(region_state) = self.get_latest_peer_state() else {
+            return false;
+        };
+        let region = region_state.get_region();
+        if region_state.state != PeerState::Normal
+            || state.region_id != region.id
+            || state.end_segment_id < state.base_segment_id
+            || state.exported_index < self.truncated_idx
+            || state.epoch_version != region.get_region_epoch().version
+            || state.start_key != region.start_key
+            || state.end_key != region.end_key
+        {
+            return false;
+        }
+        if state.base_segment_id == 0 {
+            if force_invalidation {
+                return true;
+            }
+            return previous
+                .and_then(|data| protobuf::parse_from_bytes::<RegionExportState>(data).ok())
+                .is_none_or(|current| {
+                    current.base_segment_id == 0
+                        || current.region_id != state.region_id
+                        || current.epoch_version != state.epoch_version
+                        || current.start_key != state.start_key
+                        || current.end_key != state.end_key
+                        || current.exported_index < self.truncated_idx
+                });
+        }
+        previous
+            .and_then(|data| protobuf::parse_from_bytes::<RegionExportState>(data).ok())
+            .is_none_or(|current| {
+                current.base_segment_id == 0
+                    || current.region_id != state.region_id
+                    || current.end_segment_id < current.base_segment_id
+                    || current.epoch_version != state.epoch_version
+                    || current.start_key != state.start_key
+                    || current.end_key != state.end_key
+                    || current.exported_index < state.exported_index
+            })
     }
 
     pub(crate) fn get_stats(&self) -> PeerStats {

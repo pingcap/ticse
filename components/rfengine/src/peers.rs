@@ -100,6 +100,7 @@ impl RaftPeers {
             peer_file.last_index,
             target_index,
             target_index,
+            None,
         )?
         .into_iter()
         .next()
@@ -471,6 +472,7 @@ impl RaftPeers {
                     peer_file.last_index,
                     range.start,
                     range.end,
+                    max_size.map(|max_size| max_size.saturating_sub(total_size)),
                 )
                 .map_err(|_| crate::Error::EntriesUnavailable)?;
                 for entry in entries {

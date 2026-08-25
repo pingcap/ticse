@@ -747,7 +747,7 @@ pub struct Config {
     pub raft_log_gc_no_kv_count: u64,
 
     /// Continuously export durable committed Raft entries for single-replica
-    /// PITR. The archive worker and its Raft-log GC fence are disabled by
+    /// PITR. The export worker and its Raft-log GC fence are disabled by
     /// default.
     #[online_config(skip)]
     pub enable_raft_log_export: bool,

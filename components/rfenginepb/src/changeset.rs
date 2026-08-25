@@ -3905,7 +3905,6 @@ impl ::protobuf::reflect::ProtobufValue for FileDependency {
 pub struct RegionExportState {
     // message fields
     pub region_id: u64,
-    pub peer_id: u64,
     pub base_segment_id: u64,
     pub exported_index: u64,
     pub dependency_objects: ::protobuf::RepeatedField<FileDependency>,
@@ -3942,21 +3941,6 @@ impl RegionExportState {
     // Param is passed by value, moved
     pub fn set_region_id(&mut self, v: u64) {
         self.region_id = v;
-    }
-
-    // uint64 peer_id = 2;
-
-
-    pub fn get_peer_id(&self) -> u64 {
-        self.peer_id
-    }
-    pub fn clear_peer_id(&mut self) {
-        self.peer_id = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_peer_id(&mut self, v: u64) {
-        self.peer_id = v;
     }
 
     // uint64 base_segment_id = 3;
@@ -4118,13 +4102,6 @@ impl ::protobuf::Message for RegionExportState {
                     let tmp = is.read_uint64()?;
                     self.region_id = tmp;
                 },
-                2 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint64()?;
-                    self.peer_id = tmp;
-                },
                 3 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
@@ -4177,9 +4154,6 @@ impl ::protobuf::Message for RegionExportState {
         if self.region_id != 0 {
             my_size += ::protobuf::rt::value_size(1, self.region_id, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.peer_id != 0 {
-            my_size += ::protobuf::rt::value_size(2, self.peer_id, ::protobuf::wire_format::WireTypeVarint);
-        }
         if self.base_segment_id != 0 {
             my_size += ::protobuf::rt::value_size(3, self.base_segment_id, ::protobuf::wire_format::WireTypeVarint);
         }
@@ -4210,9 +4184,6 @@ impl ::protobuf::Message for RegionExportState {
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
         if self.region_id != 0 {
             os.write_uint64(1, self.region_id)?;
-        }
-        if self.peer_id != 0 {
-            os.write_uint64(2, self.peer_id)?;
         }
         if self.base_segment_id != 0 {
             os.write_uint64(3, self.base_segment_id)?;
@@ -4285,11 +4256,6 @@ impl ::protobuf::Message for RegionExportState {
                     |m: &mut RegionExportState| { &mut m.region_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "peer_id",
-                    |m: &RegionExportState| { &m.peer_id },
-                    |m: &mut RegionExportState| { &mut m.peer_id },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "base_segment_id",
                     |m: &RegionExportState| { &m.base_segment_id },
                     |m: &mut RegionExportState| { &mut m.base_segment_id },
@@ -4347,7 +4313,6 @@ impl ::protobuf::Message for RegionExportState {
 impl ::protobuf::Clear for RegionExportState {
     fn clear(&mut self) {
         self.region_id = 0;
-        self.peer_id = 0;
         self.base_segment_id = 0;
         self.exported_index = 0;
         self.dependency_objects.clear();
@@ -4365,7 +4330,6 @@ impl ::protobuf::PbPrint for RegionExportState {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.region_id, "region_id", buf);
-        ::protobuf::PbPrint::fmt(&self.peer_id, "peer_id", buf);
         ::protobuf::PbPrint::fmt(&self.base_segment_id, "base_segment_id", buf);
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", buf);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", buf);
@@ -4384,7 +4348,6 @@ impl ::std::fmt::Debug for RegionExportState {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.region_id, "region_id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.peer_id, "peer_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.base_segment_id, "base_segment_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", &mut s);
@@ -6396,38 +6359,37 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\
     \x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0\":\n\x0eFileDependency\x12\x13\
     \n\tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01\
-    (\x04B\0:\0\"\x81\x02\n\x11RegionExportState\x12\x13\n\tregion_id\x18\
-    \x01\x20\x01(\x04B\0\x12\x11\n\x07peer_id\x18\x02\x20\x01(\x04B\0\x12\
-    \x19\n\x0fbase_segment_id\x18\x03\x20\x01(\x04B\0\x12\x18\n\x0eexported_\
-    index\x18\x04\x20\x01(\x04B\0\x122\n\x12dependency_objects\x18\x05\x20\
-    \x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x17\n\repoch_version\x18\x06\
-    \x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x07\x20\x01(\x0cB\0\x12\x11\n\
-    \x07end_key\x18\x08\x20\x01(\x0cB\0\x12\x18\n\x0eend_segment_id\x18\t\
-    \x20\x01(\x04B\0:\0\"\xa3\x01\n\x0fRaftLogBaseline\x12\x13\n\tregion_id\
-    \x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\
-    \0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\
-    \x04\x20\x01(\x0cB\0\x12\x0f\n\x05index\x18\x05\x20\x01(\x04B\0\x12\x0e\
-    \n\x04term\x18\x06\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x07\x20\
-    \x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\
-    \x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\
-    \n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01\
-    (\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04\
-    data\x18\x06\x20\x01(\x0cB\0:\0\"\xbd\x01\n\x10RaftEntrySegment\x12\x11\
-    \n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\
-    \x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftLogBas\
-    elineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.RaftEntryRecor\
-    dB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\ncluster_id\
-    \x18\x06\x20\x01(\x04B\0:\0\"\xb9\x01\n\x10RegionBackupMeta\x12\x13\n\tr\
-    egion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\
-    \x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07e\
-    nd_key\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0fbase_segment_id\x18\x05\x20\
-    \x01(\x04B\0\x12\x18\n\x0eexported_index\x18\x06\x20\x01(\x04B\0\x12\x18\
-    \n\x0eend_segment_id\x18\x07\x20\x01(\x04B\0:\0\"\xb6\x01\n\x11RaftLogBa\
-    ckupMeta\x12\x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bkeys\
-    pace_id\x18\x02\x20\x01(\rB\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\
-    \0\x12)\n\x07regions\x18\x04\x20\x03(\x0b2\x16.rfpb.RegionBackupMetaB\0\
-    \x122\n\x12dependency_objects\x18\x05\x20\x03(\x0b2\x14.rfpb.FileDepende\
-    ncyB\0:\0B\0b\x06proto3\
+    (\x04B\0:\0\"\xee\x01\n\x11RegionExportState\x12\x13\n\tregion_id\x18\
+    \x01\x20\x01(\x04B\0\x12\x19\n\x0fbase_segment_id\x18\x03\x20\x01(\x04B\
+    \0\x12\x18\n\x0eexported_index\x18\x04\x20\x01(\x04B\0\x122\n\x12depende\
+    ncy_objects\x18\x05\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x17\n\r\
+    epoch_version\x18\x06\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x07\x20\
+    \x01(\x0cB\0\x12\x11\n\x07end_key\x18\x08\x20\x01(\x0cB\0\x12\x18\n\x0ee\
+    nd_segment_id\x18\t\x20\x01(\x04B\0:\0\"\xa3\x01\n\x0fRaftLogBaseline\
+    \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\
+    \x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
+    \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12\x0f\n\x05index\x18\x05\
+    \x20\x01(\x04B\0\x12\x0e\n\x04term\x18\x06\x20\x01(\x04B\0\x12\x17\n\rsn\
+    apshot_data\x18\x07\x20\x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\
+    \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\
+    \x20\x01(\x04B\0\x12\x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nen\
+    try_type\x18\x04\x20\x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\
+    \x01(\rB\0\x12\x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"\xbd\x01\n\x10R\
+    aftEntrySegment\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nse\
+    gment_id\x18\x02\x20\x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\
+    \x15.rfpb.RaftLogBaselineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15\
+    .rfpb.RaftEntryRecordB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\
+    \x14\n\ncluster_id\x18\x06\x20\x01(\x04B\0:\0\"\xb9\x01\n\x10RegionBacku\
+    pMeta\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_vers\
+    ion\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
+    \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0fbase_segment_\
+    id\x18\x05\x20\x01(\x04B\0\x12\x18\n\x0eexported_index\x18\x06\x20\x01(\
+    \x04B\0\x12\x18\n\x0eend_segment_id\x18\x07\x20\x01(\x04B\0:\0\"\xb6\x01\
+    \n\x11RaftLogBackupMeta\x12\x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\
+    \x12\x15\n\x0bkeyspace_id\x18\x02\x20\x01(\rB\0\x12\x13\n\tbackup_ts\x18\
+    \x03\x20\x01(\x04B\0\x12)\n\x07regions\x18\x04\x20\x03(\x0b2\x16.rfpb.Re\
+    gionBackupMetaB\0\x122\n\x12dependency_objects\x18\x05\x20\x03(\x0b2\x14\
+    .rfpb.FileDependencyB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
