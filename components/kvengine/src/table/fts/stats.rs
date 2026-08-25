@@ -12,52 +12,12 @@ use crate::table::{
 
 /// Runtime statistics collected by one or more FTS shard readers.
 ///
-/// All counters use ordinary arithmetic when merged. Time fields are cumulative
-/// active CPU/wait time measured at the reader boundary named by the field;
-/// they are not statement wall-clock latency.
+/// Time fields are cumulative active CPU/wait time measured at the
+/// reader boundary named by the field; they are not statement wall-clock latency.
 ///
-/// The index-path counters follow this pipeline:
-///
-/// ```text
-/// Tantivy ResultIter yields matching documents
-///              tantivy_match_count
-///                       │
-///                       │ source-local MVCC visibility + handle range checks
-///                       ▼
-///           index_source_visible_count
-///                       │
-///                       │ soft TopK
-///                       ▼
-///     index_cross_source_mvcc_input_count
-///                       │
-///                       │ cross-source MVCC deduplication
-///                       ▼
-///     index_cross_source_mvcc_output_count
-///                       │
-///                       │ final TopK
-///                       ▼
-///              final index hits
-/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FtsRuntimeStats {
-    /// Cumulative time spent in the complete FTS index path.
-    pub index_query_time_sum_ns: u64,
-    /// Cumulative time spent preparing delta and stable index search sources,
-    /// including global BM25 statistics, before collecting hits.
-    pub index_prepare_time_sum_ns: u64,
-    /// Number of documents yielded by Tantivy result iterators.
-    pub tantivy_match_count: u64,
-    /// Number of Tantivy matches that pass source-local visibility and handle
-    /// range checks.
-    pub index_source_visible_count: u64,
-    /// Cumulative time spent checking candidates for newer versions in other
-    /// index sources.
-    pub index_cross_source_mvcc_time_sum_ns: u64,
-    /// Number of candidates entering the newer-version check after soft TopK.
-    pub index_cross_source_mvcc_input_count: u64,
-    /// Number of candidates remaining after the newer-version check and before
-    /// final TopK.
-    pub index_cross_source_mvcc_output_count: u64,
+    // Query and shard summary.
     /// Number of FTS shard readers represented by this summary.
     pub shard_count: u64,
     /// Cumulative active time in the outermost FTS shard reader.
@@ -66,35 +26,80 @@ pub struct FtsRuntimeStats {
     pub full_fallback_shard_count: u64,
     /// Cumulative outermost-reader active time for full fallback shards.
     pub full_fallback_query_time_sum_ns: u64,
+    /// Number of query tokens produced while constructing this FTS query.
+    ///
+    /// This is a query property. Every shard represented by one executor must
+    /// report the same value, so merge keeps one value instead of adding it.
+    pub query_token_count: u64,
+
+    // Indexed path.
+    /// The index-path counters follow this pipeline:
+    /// Tantivy ResultIter yields matching documents
+    ///              tantivy_match_count
+    ///                       │
+    ///                       │ source-local MVCC visibility + handle range checks
+    ///                       ▼
+    ///           index_source_visible_count
+    ///                       │
+    ///                       │ soft TopK
+    ///                       ▼
+    ///     index_cross_source_mvcc_input_count
+    ///                       │
+    ///                       │ cross-source MVCC deduplication
+    ///                       ▼
+    ///     index_cross_source_mvcc_output_count
+    ///                       │
+    ///                       │ final TopK
+    ///                       ▼
+    ///              final index hits
+    /// Cumulative time spent in the complete FTS index path.
+    pub index_query_time_sum_ns: u64,
+    /// Cumulative time spent preparing delta and stable index search sources,
+    /// including global BM25 statistics, before collecting hits.
+    pub index_prepare_time_sum_ns: u64,
     /// Number of Tantivy index instances for which `search_new` was invoked.
     pub tantivy_index_count: u64,
-    /// Inclusive cumulative time spent in the merge and MVCC stage.
-    pub merge_mvcc_time_sum_ns: u64,
-    /// Number of visible rows emitted by the merge and MVCC stage.
-    pub merge_mvcc_output_count: u64,
+    /// Number of documents yielded by Tantivy result iterators.
+    pub tantivy_match_count: u64,
+    /// Number of Tantivy matches that pass source-local visibility and handle
+    /// range checks.
+    pub index_source_visible_count: u64,
+    /// Number of candidates entering the newer-version check after soft TopK.
+    pub index_cross_source_mvcc_input_count: u64,
+    /// Number of candidates remaining after the newer-version check and before
+    /// final TopK.
+    pub index_cross_source_mvcc_output_count: u64,
+    /// Cumulative time spent checking candidates for newer versions in other
+    /// index sources.
+    pub index_cross_source_mvcc_time_sum_ns: u64,
+
+    // Merge and MVCC.
     /// Number of indexed rows actually consumed by the merge reader.
     pub index_hit_count: u64,
     /// Number of unindexed rows actually consumed by the merge reader.
     pub unindexed_read_count: u64,
     /// Cumulative time spent seeking and reading unindexed child readers.
     pub unindexed_read_time_sum_ns: u64,
+    /// Number of visible rows emitted by the merge and MVCC stage.
+    pub merge_mvcc_output_count: u64,
+    /// Inclusive cumulative time spent in the merge and MVCC stage.
+    pub merge_mvcc_time_sum_ns: u64,
+
+    // Fallback evaluation.
     /// Number of rows evaluated by a fallback evaluator.
     pub fallback_eval_count: u64,
-    /// Cumulative fallback reader self time, excluding inner-reader reads.
-    pub fallback_eval_time_sum_ns: u64,
     /// Number of fallback evaluations that matched before result trimming.
     pub fallback_match_count: u64,
+    /// Cumulative fallback reader self time, excluding inner-reader reads.
+    pub fallback_eval_time_sum_ns: u64,
+
+    // Filter output and row lookup.
     /// Number of candidate rows emitted by the FTS filter stage.
     pub fts_candidate_count: u64,
-    /// Cumulative time spent in exact row lookup calls.
-    pub row_lookup_time_sum_ns: u64,
     /// Whether at least one exact row lookup call was made.
     pub used_row_lookup: bool,
-    /// Number of query tokens produced while constructing this FTS query.
-    ///
-    /// This is a query property. Every shard represented by one executor must
-    /// report the same value, so merge keeps one value instead of adding it.
-    pub query_token_count: u64,
+    /// Cumulative time spent in exact row lookup calls.
+    pub row_lookup_time_sum_ns: u64,
 }
 
 impl FtsRuntimeStats {
@@ -107,29 +112,34 @@ impl FtsRuntimeStats {
                 debug_assert_eq!(self.query_token_count, other.query_token_count);
             }
         }
-        self.index_query_time_sum_ns += other.index_query_time_sum_ns;
-        self.index_prepare_time_sum_ns += other.index_prepare_time_sum_ns;
-        self.tantivy_match_count += other.tantivy_match_count;
-        self.index_source_visible_count += other.index_source_visible_count;
-        self.index_cross_source_mvcc_time_sum_ns += other.index_cross_source_mvcc_time_sum_ns;
-        self.index_cross_source_mvcc_input_count += other.index_cross_source_mvcc_input_count;
-        self.index_cross_source_mvcc_output_count += other.index_cross_source_mvcc_output_count;
         self.shard_count += other.shard_count;
         self.shard_query_time_sum_ns += other.shard_query_time_sum_ns;
         self.full_fallback_shard_count += other.full_fallback_shard_count;
         self.full_fallback_query_time_sum_ns += other.full_fallback_query_time_sum_ns;
+
+        self.index_query_time_sum_ns += other.index_query_time_sum_ns;
+        self.index_prepare_time_sum_ns += other.index_prepare_time_sum_ns;
         self.tantivy_index_count += other.tantivy_index_count;
-        self.merge_mvcc_time_sum_ns += other.merge_mvcc_time_sum_ns;
-        self.merge_mvcc_output_count += other.merge_mvcc_output_count;
+        self.tantivy_match_count += other.tantivy_match_count;
+        self.index_source_visible_count += other.index_source_visible_count;
+        self.index_cross_source_mvcc_input_count += other.index_cross_source_mvcc_input_count;
+        self.index_cross_source_mvcc_output_count += other.index_cross_source_mvcc_output_count;
+        self.index_cross_source_mvcc_time_sum_ns += other.index_cross_source_mvcc_time_sum_ns;
+
         self.index_hit_count += other.index_hit_count;
         self.unindexed_read_count += other.unindexed_read_count;
         self.unindexed_read_time_sum_ns += other.unindexed_read_time_sum_ns;
+
+        self.merge_mvcc_output_count += other.merge_mvcc_output_count;
+        self.merge_mvcc_time_sum_ns += other.merge_mvcc_time_sum_ns;
+
         self.fallback_eval_count += other.fallback_eval_count;
-        self.fallback_eval_time_sum_ns += other.fallback_eval_time_sum_ns;
         self.fallback_match_count += other.fallback_match_count;
+        self.fallback_eval_time_sum_ns += other.fallback_eval_time_sum_ns;
+
         self.fts_candidate_count += other.fts_candidate_count;
-        self.row_lookup_time_sum_ns += other.row_lookup_time_sum_ns;
         self.used_row_lookup |= other.used_row_lookup;
+        self.row_lookup_time_sum_ns += other.row_lookup_time_sum_ns;
     }
 }
 
@@ -496,85 +506,85 @@ mod tests {
     #[test]
     fn runtime_stats_merge_uses_sum_boolean_or_and_one_query_token_count() {
         let mut lhs = FtsRuntimeStats {
-            index_query_time_sum_ns: 1,
-            index_prepare_time_sum_ns: 19,
-            tantivy_match_count: 20,
-            index_source_visible_count: 21,
-            index_cross_source_mvcc_time_sum_ns: 22,
-            index_cross_source_mvcc_input_count: 23,
-            index_cross_source_mvcc_output_count: 24,
             shard_count: 2,
             shard_query_time_sum_ns: 3,
             full_fallback_shard_count: 4,
             full_fallback_query_time_sum_ns: 5,
+            query_token_count: 18,
+            index_query_time_sum_ns: 1,
+            index_prepare_time_sum_ns: 19,
             tantivy_index_count: 6,
-            merge_mvcc_time_sum_ns: 7,
-            merge_mvcc_output_count: 8,
+            tantivy_match_count: 20,
+            index_source_visible_count: 21,
+            index_cross_source_mvcc_input_count: 23,
+            index_cross_source_mvcc_output_count: 24,
+            index_cross_source_mvcc_time_sum_ns: 22,
             index_hit_count: 9,
             unindexed_read_count: 10,
             unindexed_read_time_sum_ns: 11,
+            merge_mvcc_output_count: 8,
+            merge_mvcc_time_sum_ns: 7,
             fallback_eval_count: 12,
-            fallback_eval_time_sum_ns: 13,
             fallback_match_count: 14,
+            fallback_eval_time_sum_ns: 13,
             fts_candidate_count: 15,
-            row_lookup_time_sum_ns: 16,
             used_row_lookup: false,
-            query_token_count: 18,
+            row_lookup_time_sum_ns: 16,
         };
         lhs.merge(&FtsRuntimeStats {
-            index_query_time_sum_ns: 2,
-            index_prepare_time_sum_ns: 20,
-            tantivy_match_count: 21,
-            index_source_visible_count: 22,
-            index_cross_source_mvcc_time_sum_ns: 23,
-            index_cross_source_mvcc_input_count: 24,
-            index_cross_source_mvcc_output_count: 25,
             shard_count: 3,
             shard_query_time_sum_ns: 4,
             full_fallback_shard_count: 5,
             full_fallback_query_time_sum_ns: 6,
+            query_token_count: 18,
+            index_query_time_sum_ns: 2,
+            index_prepare_time_sum_ns: 20,
             tantivy_index_count: 7,
-            merge_mvcc_time_sum_ns: 8,
-            merge_mvcc_output_count: 9,
+            tantivy_match_count: 21,
+            index_source_visible_count: 22,
+            index_cross_source_mvcc_input_count: 24,
+            index_cross_source_mvcc_output_count: 25,
+            index_cross_source_mvcc_time_sum_ns: 23,
             index_hit_count: 10,
             unindexed_read_count: 11,
             unindexed_read_time_sum_ns: 12,
+            merge_mvcc_output_count: 9,
+            merge_mvcc_time_sum_ns: 8,
             fallback_eval_count: 13,
-            fallback_eval_time_sum_ns: 14,
             fallback_match_count: 15,
+            fallback_eval_time_sum_ns: 14,
             fts_candidate_count: 16,
-            row_lookup_time_sum_ns: 17,
             used_row_lookup: true,
-            query_token_count: 18,
+            row_lookup_time_sum_ns: 17,
         });
 
         assert_eq!(
             lhs,
             FtsRuntimeStats {
-                index_query_time_sum_ns: 3,
-                index_prepare_time_sum_ns: 39,
-                tantivy_match_count: 41,
-                index_source_visible_count: 43,
-                index_cross_source_mvcc_time_sum_ns: 45,
-                index_cross_source_mvcc_input_count: 47,
-                index_cross_source_mvcc_output_count: 49,
                 shard_count: 5,
                 shard_query_time_sum_ns: 7,
                 full_fallback_shard_count: 9,
                 full_fallback_query_time_sum_ns: 11,
+                query_token_count: 18,
+                index_query_time_sum_ns: 3,
+                index_prepare_time_sum_ns: 39,
                 tantivy_index_count: 13,
-                merge_mvcc_time_sum_ns: 15,
-                merge_mvcc_output_count: 17,
+                tantivy_match_count: 41,
+                index_source_visible_count: 43,
+                index_cross_source_mvcc_input_count: 47,
+                index_cross_source_mvcc_output_count: 49,
+                index_cross_source_mvcc_time_sum_ns: 45,
                 index_hit_count: 19,
                 unindexed_read_count: 21,
                 unindexed_read_time_sum_ns: 23,
+                merge_mvcc_output_count: 17,
+                merge_mvcc_time_sum_ns: 15,
                 fallback_eval_count: 25,
-                fallback_eval_time_sum_ns: 27,
                 fallback_match_count: 29,
+                fallback_eval_time_sum_ns: 27,
                 fts_candidate_count: 31,
-                row_lookup_time_sum_ns: 33,
                 used_row_lookup: true,
-                query_token_count: 18,
+                row_lookup_time_sum_ns: 33,
             }
         );
     }
