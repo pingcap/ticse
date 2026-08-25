@@ -1096,7 +1096,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
     }
     check_restore_deadline(deadline, "target Region split")?;
     reporter.report_step(RestoreStep::SplitRegions);
-    cluster.pre_split_and_scatter_regions(&config, deadline, runtime)?;
+    cluster.pre_split_regions(&config, deadline, runtime)?;
 
     let key_range = vec![(
         target_keyspace_start.as_slice(),
@@ -1956,11 +1956,15 @@ impl OnlineSnapshotPlacementPlan {
             config.timeout_split_regions.0,
             "online snapshot target Region split",
         )?;
+        // Exact source-voter placement follows this split pass, so preserve
+        // the inherited placement instead of creating scatter operators.
+        let scatter_coarse_regions = false;
         split_regions_for_keys(
             &format!("target-keyspace-{target_keyspace_id}"),
             pd_client.as_ref(),
             coarse_split_keys,
             split_keys,
+            scatter_coarse_regions,
             split_timeout,
             Some(deadline),
             runtime,
@@ -2161,6 +2165,7 @@ fn split_regions_for_keys(
     pd_client: &dyn PdClient,
     coarse_split_keys: Vec<Vec<u8>>,
     split_keys: Vec<Vec<u8>>,
+    scatter_coarse_regions: bool,
     timeout: Duration,
     deadline: Option<RestoreDeadline>,
     runtime: &Runtime,
@@ -2171,7 +2176,7 @@ fn split_regions_for_keys(
             tag,
             pd_client,
             coarse_split_keys,
-            true,
+            scatter_coarse_regions,
             timeout,
             deadline,
             runtime,
@@ -4322,7 +4327,7 @@ impl BackupCluster {
         RestoreScheduleGuard::install(pd, key_ranges, required, runtime)
     }
 
-    fn pre_split_and_scatter_regions(
+    fn pre_split_regions(
         &self,
         config: &RestoreConfig,
         deadline: Option<RestoreDeadline>,
@@ -4362,9 +4367,14 @@ impl BackupCluster {
             }
         }
 
+        // Online snapshot restore follows every split reconciliation with an
+        // exact source-voter placement pass. A best-effort scatter would only
+        // create unrelated PD operators that the placement pass must wait for.
+        let scatter_coarse_regions = self.static_region_metas.is_empty();
         self.split_regions_for_keys(
             coarse_split_keys,
             split_keys,
+            scatter_coarse_regions,
             config.timeout_split_regions.0,
             deadline,
             runtime,
@@ -4375,6 +4385,7 @@ impl BackupCluster {
         &self,
         coarse_split_keys: Vec<Vec<u8>>,
         split_keys: Vec<Vec<u8>>,
+        scatter_coarse_regions: bool,
         timeout: Duration,
         deadline: Option<RestoreDeadline>,
         runtime: &Runtime,
@@ -4384,6 +4395,7 @@ impl BackupCluster {
             self.pd_client.as_ref(),
             coarse_split_keys,
             split_keys,
+            scatter_coarse_regions,
             timeout,
             deadline,
             runtime,
@@ -6351,6 +6363,29 @@ mod tests {
 
     impl GetSecurityManager for SlowSplitPdClient {}
 
+    struct RecordingSplitPdClient {
+        split_calls: Arc<AtomicUsize>,
+        scatter_calls: Arc<AtomicUsize>,
+    }
+
+    impl PdClient for RecordingSplitPdClient {
+        fn split_regions_with_retry(
+            &self,
+            _keys: Vec<Vec<u8>>,
+            _timeout: Duration,
+        ) -> futures::future::BoxFuture<'_, pd_client::Result<Vec<u64>>> {
+            self.split_calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(vec![1]) })
+        }
+
+        fn scatter_regions_by_id(&self, _regions_id: Vec<u64>) -> pd_client::Result<()> {
+            self.scatter_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    impl GetSecurityManager for RecordingSplitPdClient {}
+
     struct RegionScanPdClient {
         region: pdpb::Region,
     }
@@ -6571,6 +6606,45 @@ mod tests {
         assert!(err.to_string().contains("split batch timed out"), "{err:?}");
         assert_eq!(calls.load(Ordering::Acquire), 1);
         assert!(started_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_split_regions_can_preserve_exact_placement() {
+        let runtime = Runtime::new().unwrap();
+        let split_calls = Arc::new(AtomicUsize::new(0));
+        let scatter_calls = Arc::new(AtomicUsize::new(0));
+        let pd_client = RecordingSplitPdClient {
+            split_calls: split_calls.clone(),
+            scatter_calls: scatter_calls.clone(),
+        };
+
+        split_regions_for_keys(
+            "online-target",
+            &pd_client,
+            vec![b"coarse".to_vec()],
+            vec![b"fine".to_vec()],
+            false,
+            Duration::from_secs(30),
+            None,
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(split_calls.load(Ordering::Acquire), 2);
+        assert_eq!(scatter_calls.load(Ordering::Acquire), 0);
+
+        split_regions_for_keys(
+            "ordinary-target",
+            &pd_client,
+            vec![b"coarse".to_vec()],
+            Vec::new(),
+            true,
+            Duration::from_secs(30),
+            None,
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(split_calls.load(Ordering::Acquire), 3);
+        assert_eq!(scatter_calls.load(Ordering::Acquire), 1);
     }
 
     #[test]

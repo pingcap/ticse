@@ -596,6 +596,9 @@ The logic uses two levels:
 
 Scatter is best-effort:
 - Failure to scatter is not fatal but may lead to temporary hotspots.
+- Online snapshot restore disables this coarse scatter because each split pass
+  is followed by exact source-voter placement; scatter operators would only
+  conflict with and delay that placement.
 
 ### Alignment of backup shards to target regions
 
