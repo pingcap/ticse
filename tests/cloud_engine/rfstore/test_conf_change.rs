@@ -736,8 +736,8 @@ fn test_learner_with_slow_snapshot() {
     cluster.stop_node(3);
     pd_client.must_add_peer(r1, new_peer(3, 3));
     // Ensure raftstore will gc all applied raft logs.
-    // We must write more than `RAFT_LOG_BLOCK_CAP`(255) kv to ensure raft log gc is
-    // tirggered.
+    // We must write more than `RAFT_LOG_BLOCK_CAP` (255) entries to ensure
+    // raft log GC makes the stopped peer require a snapshot.
     (0..300).for_each(|_| cluster.must_put(b"k2", b"v2"));
 
     // peer 3 will be promoted by snapshot instead of normal proposal.

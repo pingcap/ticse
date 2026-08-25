@@ -3,11 +3,7 @@
 
 use std::{collections::HashMap, convert::TryFrom, sync::Arc, time::Duration};
 
-use kvproto::{
-    kvrpcpb::KeyRange,
-    metapb::{self, Peer},
-    pdpb::QueryKind,
-};
+use kvproto::{kvrpcpb::KeyRange, metapb, pdpb::QueryKind};
 use pd_client::{BucketMeta, BucketStat, merge_bucket_stats, new_bucket_stats};
 use rand::Rng;
 use tikv_util::store::{QueryStats, is_read_query};
@@ -17,13 +13,12 @@ use crate::store::worker::{
     split_config::{DEFAULT_SAMPLE_NUM, get_sample_num},
 };
 
-// RegionInfo will maintain key_ranges with sample_num length by reservoir
-// sampling. And it will save qps num and peer.
+// RegionInfo maintains up to sample_num key ranges by reservoir sampling and
+// tracks query and flow statistics.
 #[derive(Debug, Clone)]
 pub struct RegionInfo {
     pub sample_num: usize,
     pub query_stats: QueryStats,
-    pub peer: Peer,
     pub key_ranges: Vec<KeyRange>,
     pub flow: FlowStatistics,
     report_interval: Duration,
@@ -34,11 +29,7 @@ impl RegionInfo {
         RegionInfo {
             sample_num,
             query_stats: QueryStats::default(),
-            // Most Regions only see a few requests in one reporting window. Let
-            // larger configured reservoirs grow with observations instead of
-            // eagerly reserving the full capacity for every active Region.
-            key_ranges: Vec::with_capacity(sample_num.min(DEFAULT_SAMPLE_NUM)),
-            peer: Peer::default(),
+            key_ranges: Vec::new(),
             flow: FlowStatistics::default(),
             report_interval: Duration::from_secs(1),
         }
@@ -72,6 +63,12 @@ impl RegionInfo {
     }
 
     fn add_key_ranges_with_rng<R: Rng + ?Sized>(&mut self, key_ranges: Vec<KeyRange>, rng: &mut R) {
+        if !key_ranges.is_empty() && self.key_ranges.capacity() == 0 {
+            // Most Regions only see flow or query-count updates. Allocate the
+            // reservoir only when range sampling is actually enabled.
+            self.key_ranges
+                .reserve(self.sample_num.min(DEFAULT_SAMPLE_NUM));
+        }
         for (i, key_range) in key_ranges.into_iter().enumerate() {
             // Reservoir weights are based on the raw number of observations.
             // Rate normalization is only for load-threshold evaluation.
@@ -94,24 +91,18 @@ impl RegionInfo {
     fn add_query_num(&mut self, kind: QueryKind, query_num: u64) {
         self.query_stats.add_query_num(kind, query_num);
     }
-
-    fn update_peer(&mut self, peer: &Peer) {
-        if self.peer != *peer {
-            self.peer = peer.clone();
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ReadStats {
     // RegionID -> RegionInfo
-    // There're three methods could insert a `RegionInfo` into the map:
+    // There are four methods that can insert a `RegionInfo` into the map:
     //   1. add_query_num
     //   2. add_query_num_batch
-    //   3. add_flow
-    // Among these three methods, `add_flow` will not update `key_ranges` of `RegionInfo`,
-    // and due to this, an `RegionInfo` without `key_ranges` may occur. The caller should be aware
-    // of this.
+    //   3. add_query_count
+    //   4. add_flow
+    // The count-only and flow methods do not update `key_ranges`, so callers
+    // must handle a `RegionInfo` without sampled ranges.
     pub region_infos: HashMap<u64, RegionInfo>,
     pub sample_num: usize,
     pub region_buckets: HashMap<u64, BucketStat>,
@@ -126,20 +117,13 @@ impl ReadStats {
         }
     }
 
-    pub fn add_query_num(
-        &mut self,
-        region_id: u64,
-        peer: &Peer,
-        key_range: KeyRange,
-        kind: QueryKind,
-    ) {
-        self.add_query_num_batch(region_id, peer, vec![key_range], kind);
+    pub fn add_query_num(&mut self, region_id: u64, key_range: KeyRange, kind: QueryKind) {
+        self.add_query_num_batch(region_id, vec![key_range], kind);
     }
 
     pub fn add_query_num_batch(
         &mut self,
         region_id: u64,
-        peer: &Peer,
         key_ranges: Vec<KeyRange>,
         kind: QueryKind,
     ) {
@@ -149,10 +133,19 @@ impl ReadStats {
             .region_infos
             .entry(region_id)
             .or_insert_with(|| RegionInfo::new(sample_num));
-        region_info.update_peer(peer);
         if is_read_query(kind) {
             region_info.add_key_ranges(key_ranges);
         }
+        region_info.add_query_num(kind, query_num);
+    }
+
+    /// Records query counts without allocating or sampling key ranges.
+    pub fn add_query_count(&mut self, region_id: u64, kind: QueryKind, query_num: u64) {
+        let sample_num = self.sample_num;
+        let region_info = self
+            .region_infos
+            .entry(region_id)
+            .or_insert_with(|| RegionInfo::new(sample_num));
         region_info.add_query_num(kind, query_num);
     }
 
@@ -260,12 +253,7 @@ mod tests {
     #[test]
     fn test_read_qps_uses_report_interval() {
         let mut read_stats = ReadStats::with_sample_num(1);
-        read_stats.add_query_num_batch(
-            1,
-            &Peer::default(),
-            vec![KeyRange::default(); 6],
-            QueryKind::Get,
-        );
+        read_stats.add_query_num_batch(1, vec![KeyRange::default(); 6], QueryKind::Get);
         read_stats.region_infos.get_mut(&1).unwrap().flow.read_bytes = 120;
 
         assert_eq!(read_stats.region_infos[&1].get_read_qps(), 6);
@@ -281,11 +269,27 @@ mod tests {
     }
 
     #[test]
-    fn test_region_info_limits_initial_reservoir_allocation() {
-        let region_info = RegionInfo::new(usize::MAX);
+    fn test_region_info_allocates_reservoir_lazily() {
+        let mut region_info = RegionInfo::new(usize::MAX);
 
         assert_eq!(region_info.sample_num, usize::MAX);
+        assert_eq!(region_info.key_ranges.capacity(), 0);
+
+        region_info.add_key_ranges(vec![KeyRange::default()]);
+
         assert_eq!(region_info.key_ranges.capacity(), DEFAULT_SAMPLE_NUM);
+    }
+
+    #[test]
+    fn test_query_count_does_not_allocate_key_range_reservoir() {
+        let mut read_stats = ReadStats::with_sample_num(DEFAULT_SAMPLE_NUM);
+
+        read_stats.add_query_count(1, QueryKind::Get, 3);
+
+        let region_info = &read_stats.region_infos[&1];
+        assert_eq!(region_info.query_stats.get_read_query_num(), 3);
+        assert!(region_info.key_ranges.is_empty());
+        assert_eq!(region_info.key_ranges.capacity(), 0);
     }
 
     #[test]

@@ -1087,7 +1087,8 @@ Flow stats reporting.
 - When load-based split is enabled, cloud reads defer query samples until their
   final async read, next to flow accounting and without another yield, so both
   parts enter the same read-pool TLS window. When it is disabled, producers use
-  the original direct accounting path and do not construct the deferred guard.
+  direct count-only accounting: they do not construct the deferred guard or a
+  sampled key range, and `RegionInfo` does not retain telemetry `Peer` state.
 - Point gets create the deferred guard only when their actual read task starts
   and borrow the request key until recording, so queued or in-flight reads do
   not retain another encoded point range. Snapshot errors are recorded directly;
@@ -1104,9 +1105,11 @@ Flow stats reporting.
   next real heartbeat still needs a full interval.
 - The same always-on resource-metering collector feeds heartbeat observability
   and load-based split. Load split must not register or toggle a second
-  collector. Its region and hottest-range calculations use unified-read CPU
-  time, and disabling or semantically reconfiguring detection discards queued
-  samples and prior recorder history.
+  collector. Its Region and request-range calculations use unified-read CPU
+  time. A request contributes its CPU once; multiple forward raw outer-key
+  ranges are represented by their minimum start and maximum end, with an empty
+  end meaning unbounded. Disabling or semantically reconfiguring detection
+  discards queued samples and prior recorder history.
 - A load-split config or read-pool-size change drains observations already in
   the bounded channels, primes a new thread-CPU baseline, and skips that
   detection tick. A TLS or resource-metering window already in progress can
@@ -1121,9 +1124,23 @@ Flow stats reporting.
   to the Region leader is not implemented. Region refreshes are also performed
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
-- CPU-range half split candidates are not emitted by this path. They are added
-  together with the load split checker that consumes the recorded hottest key
-  range.
+- CPU-range fallback candidates are routed through the current peer FSM after
+  the PD Region refresh. Exact non-empty point ranges remain in CPU accounting,
+  but the controller excludes them from split fallback and continues with the
+  next hottest non-point range. When point and non-point ranges in one Region
+  have equal CPU, the non-point range wins the tie. The raw tuple cannot
+  distinguish an API v1 empty-key point from a fully unbounded scan;
+  `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
+  this fallback guarantee. The peer rejects other point ranges again, then
+  revalidates leadership and epoch, converts the recorded raw outer-key range
+  to Region encoding, intersects it with the current Region, and first uses a
+  current bucket boundary strictly inside that range. A non-point range without
+  an internal bucket boundary uses the middle boundary from the current Region.
+  A range outside the current Region and bucket metadata without an internal
+  boundary produce no candidate. Analyze and checksum requests carry no ranges
+  in their resource-metering tags, and the load-split CPU collector ignores
+  records without ranges. Dispatch failures before candidate selection are
+  counted separately from final Raft split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
