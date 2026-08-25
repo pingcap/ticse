@@ -893,6 +893,10 @@ Backup:
 - `native_br_backup_missing_commit_record`: backup consistency warning.
 - `native_br_backup_batch_size`: batch sizes in backup worker.
 
+Archive:
+- `native_br_archive_candidate_skipped_total{reason=...}`: candidates skipped
+  after reconstruction proves they are unsafe to use as an archive boundary.
+
 Restore:
 - `native_br_restore_error{type=...}`: categorized restore failures.
 - `native_br_restore_pending_data_size`: throttler queue size.
