@@ -2726,6 +2726,7 @@ mod tests {
     };
     use parking_lot::Mutex;
     use prometheus::IntGauge;
+    use tikv_kv::BTreeEngine;
     use tikv_util::{
         config::ReadableSize,
         task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
