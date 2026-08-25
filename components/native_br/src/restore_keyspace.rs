@@ -2307,6 +2307,15 @@ impl BackupCluster {
             };
             assert_eq!(region_id, meta.shard_id);
 
+            if rf
+                .load_region_state(peer_id, meta.shard_ver)
+                .is_some_and(|state| {
+                    state.get_state() == kvproto::raft_serverpb::PeerState::Tombstone
+                })
+            {
+                continue;
+            }
+
             let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
             prefix_shards.push(shard);
         }
@@ -2485,7 +2494,7 @@ impl BackupCluster {
         );
 
         if is_full_range {
-            self.verify_full_shards();
+            self.verify_full_shards()?;
         }
         Ok(())
     }
@@ -2957,8 +2966,7 @@ impl BackupCluster {
     fn verify_snapshot_shards(&self) -> Result<()> {
         debug_assert!(!self.sorted_shards.is_empty());
         if self.is_full_range() {
-            self.verify_full_shards();
-            return Ok(());
+            return self.verify_full_shards();
         }
 
         let first_shard = self.get_sorted_shard(0);
@@ -2991,23 +2999,33 @@ impl BackupCluster {
         Ok(())
     }
 
-    fn verify_full_shards(&self) {
+    fn verify_full_shards(&self) -> Result<()> {
         let first_shard = self.get_sorted_shard(0);
         let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
         if first_shard.start() != self.keyspace_start {
-            warn!("start key of first region not match: {:?}", first_shard);
+            return Err(Error::ShardRangeIntegrityError(format!(
+                "start key of first region not match: {:?}",
+                first_shard
+            )));
         }
         if last_shard.end() != self.keyspace_end {
-            warn!("end key of last region not match: {:?}", last_shard);
+            return Err(Error::ShardRangeIntegrityError(format!(
+                "end key of last region not match: {:?}",
+                last_shard
+            )));
         }
 
         for shards_id in self.sorted_shards.windows(2) {
             let left = self.get_shard(shards_id[0]).unwrap();
             let right = self.get_shard(shards_id[1]).unwrap();
             if left.end() != right.start() {
-                warn!("region boundary not match: {:?}, {:?}", left, right);
+                return Err(Error::ShardRangeIntegrityError(format!(
+                    "region boundary not match: {:?}, {:?}",
+                    left, right
+                )));
             }
         }
+        Ok(())
     }
 
     fn get_sorted_shard(&self, sorted_idx: usize) -> &BackupShard {
@@ -5092,6 +5110,105 @@ mod tests {
     impl PdClient for MockPdClient {}
 
     impl GetSecurityManager for MockPdClient {}
+
+    #[test]
+    fn test_collect_full_shards_excludes_tombstone_peer() {
+        const STORE_ID: u64 = 1;
+        const REGION_ID: u64 = 2;
+        const PEER_ID: u64 = 3;
+        const REGION_VERSION: u64 = 4;
+
+        let dir = TempDirBuilder::new()
+            .prefix("collect-full-shards-tombstone")
+            .tempdir()
+            .unwrap();
+        let rf =
+            RfEngine::open(dir.path(), &rfengine::RfEngineConfig::default(), None, None).unwrap();
+        let peer = metapb::Peer {
+            id: PEER_ID,
+            store_id: STORE_ID,
+            ..Default::default()
+        };
+        let region = metapb::Region {
+            id: REGION_ID,
+            end_key: GLOBAL_SHARD_END_KEY.to_vec(),
+            region_epoch: Some(metapb::RegionEpoch {
+                version: REGION_VERSION,
+                ..Default::default()
+            })
+            .into(),
+            peers: vec![peer].into(),
+            ..Default::default()
+        };
+        let mut change_set =
+            rfstore::store::initial_change_set(REGION_ID, REGION_VERSION).change_set;
+        change_set
+            .mut_snapshot()
+            .set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+        let mut wb = rfengine::WriteBatch::new();
+        rfstore::store::write_peer_state(
+            &mut wb,
+            PEER_ID,
+            &region,
+            kvproto::raft_serverpb::PeerState::Tombstone,
+            None,
+        );
+        wb.set_state(
+            PEER_ID,
+            REGION_ID,
+            0,
+            rfengine::KV_ENGINE_META_KEY,
+            &change_set.write_to_bytes().unwrap(),
+        );
+        rf.write(wb).unwrap();
+
+        let shards = BackupCluster::collect_full_shards(STORE_ID, &rf).unwrap();
+
+        assert!(
+            shards.is_empty(),
+            "persisted tombstone peers must not participate in full-range reconstruction"
+        );
+    }
+
+    #[test]
+    fn test_verify_full_shards_rejects_gaps_and_overlaps() {
+        let dir = TempDirBuilder::new()
+            .prefix("verify-full-shards-noncontiguous")
+            .tempdir()
+            .unwrap();
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        for second_start in [&b"n"[..], &b"l"[..]] {
+            let mut cluster = BackupCluster::new_snapshot_restore_cluster(
+                1,
+                0,
+                dir.path().to_path_buf(),
+                Arc::new(MockPdClient),
+                None,
+                dfs.clone(),
+                RestoreConfig::default(),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+            cluster.keyspace_start.clear();
+            cluster.keyspace_end = GLOBAL_SHARD_END_KEY.to_vec();
+            for (region_id, start, end) in [
+                (1, &[][..], &b"m"[..]),
+                (2, second_start, GLOBAL_SHARD_END_KEY),
+            ] {
+                let mut shard = BackupShard::default();
+                shard.region_id = region_id;
+                shard.meta.range = ShardRange::new(start, end);
+                cluster.shards.insert(region_id, shard);
+                cluster.sorted_shards.push(region_id);
+            }
+
+            let error = cluster.verify_full_shards().unwrap_err();
+
+            assert!(matches!(error, Error::ShardRangeIntegrityError(_)));
+        }
+    }
 
     struct RegionScanPdClient {
         region: pdpb::Region,

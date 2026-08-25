@@ -324,7 +324,9 @@ enum ArchiveCandidateErrorClass {
 
 fn classify_archive_candidate_error(error: &Error) -> ArchiveCandidateErrorClass {
     match error {
-        Error::RejectReplayRestore => ArchiveCandidateErrorClass::SkipCandidate,
+        Error::RejectReplayRestore | Error::ShardRangeIntegrityError(_) => {
+            ArchiveCandidateErrorClass::SkipCandidate
+        }
         _ => ArchiveCandidateErrorClass::Fatal,
     }
 }
@@ -493,7 +495,7 @@ impl ArchiveState {
             Err(error) => match classify_archive_candidate_error(&error) {
                 ArchiveCandidateErrorClass::SkipCandidate => {
                     warn!(
-                        "archive backup candidate rejected during replay; skipping candidate date and trying next backup date";
+                        "archive backup candidate rejected during reconstruction; skipping candidate date and trying next backup date";
                         "candidate_backup_date" => %backup_date,
                         "candidate_backup" => if self.current_backup_name.is_empty() {
                             "<unknown>"
@@ -2079,10 +2081,15 @@ mod tests {
 
     #[test]
     fn test_classify_archive_candidate_error() {
-        let cases: [(&str, fn() -> Error, ArchiveCandidateErrorClass); 3] = [
+        let cases: [(&str, fn() -> Error, ArchiveCandidateErrorClass); 4] = [
             (
                 "reject replay restore",
                 || Error::RejectReplayRestore,
+                ArchiveCandidateErrorClass::SkipCandidate,
+            ),
+            (
+                "shard range integrity error",
+                || Error::ShardRangeIntegrityError("gap".to_string()),
                 ArchiveCandidateErrorClass::SkipCandidate,
             ),
             (
@@ -2214,6 +2221,45 @@ mod tests {
         assert!(matches!(error, Error::ArchiveError(message) if message == "fatal"));
         assert_eq!(state.current_date, date_b);
         assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_shard_range_failure_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_shard_range_failure_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_b);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    Err(Error::ShardRangeIntegrityError("gap".to_string()))
+                })
+                .unwrap()
+        );
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_c);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_c))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
 
         oss.shutdown();
     }
