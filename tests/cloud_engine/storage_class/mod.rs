@@ -7,9 +7,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use hyper::{Body, Request};
+use hyper::{Body, Request, StatusCode};
 use kvengine::{
-    self, STORAGE_CLASS_KEY,
+    self, STORAGE_CLASS_KEY, StorageClassStatusResp,
     metrics::ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
     table::{BoundedDataSet, DataBound, sstable::BlockCacheType},
     table_id::encode_table_prefix_key,
@@ -85,6 +85,7 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
             table_count,
         ));
     let kvengine = cluster.get_kvengine(node_id);
+    let status_addr = cluster.status_addr(node_id);
     assert!(kvengine.is_ia_enabled());
     let mut client = cluster.new_client();
     let ctx = Mutex::new(EvalContext::default());
@@ -149,6 +150,21 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         || "failed to get ln files".to_string(),
     );
 
+    // STANDARD maps to the default local storage class.
+    must_wait(
+        || {
+            let status = dfs.get_runtime().block_on(request_storage_class_status(
+                &status_addr,
+                keyspace_id,
+                backend_table_id,
+                "STANDARD",
+            ));
+            status.total > 0 && status.ready == status.total
+        },
+        10,
+        || "storage class status did not become STANDARD".to_string(),
+    );
+
     // Change Local files to IA
     let sc_spec_ia = StorageClassSpec::from(StorageClass::Ia);
     update_schema(&mut client, sc_spec_ia.clone());
@@ -174,8 +190,44 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         10,
         || "failed to reload ia file".to_string(),
     );
+    let ia_status = dfs.get_runtime().block_on(request_storage_class_status(
+        &status_addr,
+        keyspace_id,
+        backend_table_id,
+        "IA",
+    ));
+    assert!(ia_status.total > 0);
+    assert_eq!(ia_status.ready, ia_status.total);
+    let standard_status = dfs.get_runtime().block_on(request_storage_class_status(
+        &status_addr,
+        keyspace_id,
+        backend_table_id,
+        "STANDARD",
+    ));
+    assert_eq!(standard_status.ready, 0);
+    assert_eq!(standard_status.total, ia_status.total);
+    let invalid_target_status = dfs
+        .get_runtime()
+        .block_on(request_storage_class_status_response(
+            &status_addr,
+            keyspace_id,
+            backend_table_id,
+            Some("ARCHIVE"),
+        ))
+        .status();
+    assert_eq!(invalid_target_status, StatusCode::BAD_REQUEST);
+    let missing_target_status = dfs
+        .get_runtime()
+        .block_on(request_storage_class_status_response(
+            &status_addr,
+            keyspace_id,
+            backend_table_id,
+            None,
+        ))
+        .status();
+    assert_eq!(missing_target_status, StatusCode::BAD_REQUEST);
+
     let (expected_sst_files, expected_sst_ia_files) = collect_local_sst_files_by_type(&kvengine);
-    let status_addr = cluster.status_addr(node_id);
     let files_with_type = dfs
         .get_runtime()
         .block_on(request_files_with_type(&status_addr, "sst"));
@@ -245,6 +297,14 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         10,
         || "failed to reload local file or remove storage class property".to_string(),
     );
+    let standard_status = dfs.get_runtime().block_on(request_storage_class_status(
+        &status_addr,
+        keyspace_id,
+        backend_table_id,
+        "STANDARD",
+    ));
+    assert!(standard_status.total > 0);
+    assert_eq!(standard_status.ready, standard_status.total);
     client.verify_data_with_ref_store();
 
     // Change to auto IA (unspecified -> IA)
@@ -730,6 +790,38 @@ async fn request_files_with_type(status_addr: &str, filter: &str) -> HashMap<Str
     assert!(resp.status().is_success());
     let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
     serde_json::from_slice(&body).unwrap()
+}
+
+async fn request_storage_class_status(
+    status_addr: &str,
+    keyspace_id: u32,
+    table_id: i64,
+    target: &str,
+) -> StorageClassStatusResp {
+    let resp =
+        request_storage_class_status_response(status_addr, keyspace_id, table_id, Some(target))
+            .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn request_storage_class_status_response(
+    status_addr: &str,
+    keyspace_id: u32,
+    table_id: i64,
+    target: Option<&str>,
+) -> hyper::Response<Body> {
+    let target = target
+        .map(|target| format!("&target={target}"))
+        .unwrap_or_default();
+    let uri = format!(
+        "http://{status_addr}/kvengine/storage_class_status?keyspace_id={keyspace_id}&table_id={table_id}{target}"
+    )
+    .parse::<hyper::Uri>()
+    .unwrap();
+    let req = Request::get(uri).body(Body::empty()).unwrap();
+    hyper::Client::new().request(req).await.unwrap()
 }
 
 async fn create_keyspace_region_without_splitting_table(
