@@ -4297,6 +4297,17 @@ mod tests {
         expr
     }
 
+    fn db9_int64_const_expr(value: i64) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(Db9TypeKind::Db9TypeKindInt64));
+        let mut constant = Db9ConstantExpr::default();
+        let mut wire = Db9Value::default();
+        wire.set_int64_value(value);
+        constant.set_value(wire);
+        expr.set_constant(constant);
+        expr
+    }
+
     fn db9_func_expr(name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
         let mut expr = Db9Expr::default();
         expr.set_return_type(db9_type(return_kind));
@@ -4392,6 +4403,75 @@ mod tests {
         assert_eq!(second_row.get_values()[0].get_int64_value(), 7);
         assert_eq!(second_row.get_values()[1].get_text_value(), "bravo");
         assert!(!second_row.get_values()[2].get_bool_value());
+    }
+
+    #[test]
+    fn test_db9_short_row_materializes_before_filter_projection_and_limit() {
+        let db_id = 7;
+        let table_id = 12;
+
+        // Store two one-column physical rows beneath a two-column descriptor.
+        let mut engine = TestKvEngine::new().unwrap();
+        for (pk, id) in [(1_u8, 1_i64), (2_u8, 2_i64)] {
+            put_db9_committed_row(
+                &mut engine,
+                crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, pk]),
+                crate::coprocessor::db9::test_encode_row(vec![
+                    crate::coprocessor::db9::TestStoredValue::Int64(id),
+                ]),
+                (10 + id) as u64,
+                (20 + id) as u64,
+            );
+        }
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine);
+
+        // Make every pushed operator observe the materialized value 42.
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        let mut added = db9_column("added", Db9TypeKind::Db9TypeKindInt64);
+        let mut missing = Db9Value::default();
+        missing.set_int64_value(42);
+        added.set_missing_value(missing);
+        dag.mut_table().mut_columns().push(added);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let mut selection = Db9Expr::default();
+        selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
+        let mut binary = Db9BinaryExpr::default();
+        binary.set_left(db9_column_expr(1, "added", Db9TypeKind::Db9TypeKindInt64));
+        binary.set_op(Db9BinaryOp::Db9BinaryOpEq);
+        binary.set_right(db9_int64_const_expr(42));
+        selection.set_binary(binary);
+        dag.set_selection(selection);
+        dag.mut_projections().push(db9_named_expr(
+            "added",
+            db9_column_expr(1, "added", Db9TypeKind::Db9TypeKindInt64),
+        ));
+        dag.mut_limit().set_limit(1);
+
+        // Execute through the endpoint, not the runtime helper in isolation.
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+
+        // The filter accepted both physical rows and the pushed limit returned one.
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 42);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
     }
 
     #[test]
@@ -5672,7 +5752,7 @@ mod tests {
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(
             resp.get_other_error()
-                .contains("unsupported DB9 codec_version 0, expected 3"),
+                .contains("unsupported DB9 codec_version 0, expected 4"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );

@@ -230,7 +230,7 @@ fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 2")
+            .contains("unsupported DB9 codec_version 0, expected 4")
     );
     validate_codec_version(DB9_CODEC_VERSION).unwrap();
 }
@@ -1894,23 +1894,21 @@ fn test_db9_named_table(columns: &[(&str, Db9TypeKind)]) -> Db9TableInfo {
 }
 
 #[test]
-fn encode_response_row_allows_short_physical_rows() {
+fn encode_response_row_rejects_unmaterialized_short_rows() {
     let row = StoredRow {
         values: vec![StoredValue::Int64(7)],
     };
-    let encoded = encode_response_row(
+    let error = encode_response_row(
         &test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindText]),
         row,
     )
-    .unwrap();
+    .expect_err("response encoding must receive a complete logical row");
 
-    assert_eq!(encoded.get_values().len(), 2);
-    assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
-    assert!(encoded.get_values()[1].has_null_value());
+    assert!(error.to_string().contains("logical row width 1"));
 }
 
 #[test]
-fn encode_response_row_ignores_stale_trailing_values_from_old_wide_rows() {
+fn encode_response_row_rejects_stale_trailing_values_from_old_wide_rows() {
     let row = StoredRow {
         values: vec![
             StoredValue::Int64(7),
@@ -1918,15 +1916,13 @@ fn encode_response_row_ignores_stale_trailing_values_from_old_wide_rows() {
             StoredValue::Boolean(true),
         ],
     };
-    let encoded = encode_response_row(
+    let error = encode_response_row(
         &test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindText]),
         row,
     )
-    .unwrap();
+    .expect_err("response encoding must reject rows wider than the descriptor");
 
-    assert_eq!(encoded.get_values().len(), 2);
-    assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
-    assert_eq!(encoded.get_values()[1].get_text_value(), "alpha");
+    assert!(error.to_string().contains("logical row width 3"));
 }
 
 #[test]
@@ -5150,45 +5146,49 @@ fn between_uses_three_valued_logic() {
 }
 
 #[test]
-fn schema_evolved_column_refs_evaluate_to_null() {
-    let table = test_db9_named_table(&[
-        ("id", Db9TypeKind::Db9TypeKindInt64),
-        ("name", Db9TypeKind::Db9TypeKindText),
-    ]);
+fn short_rows_must_be_materialized_before_expression_evaluation() {
+    let table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindText]);
     let row = StoredRow {
         values: vec![StoredValue::Int64(7)],
     };
-    let mut expr = Db9Expr::default();
-    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
-    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
-    column_ref.set_column_index(1);
-    column_ref.set_column_name("name".to_owned());
-    expr.set_column_ref(column_ref);
 
-    assert_eq!(eval_expr(&expr, &table, &row).unwrap(), StoredValue::Null);
+    let error = eval_expr(
+        &test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
+        &table,
+        &row,
+    )
+    .expect_err("expression evaluation must not synthesize NULL for a short row");
+    assert!(error.to_string().contains("logical row width 1"));
+}
+
+fn test_materialize_logical_row(table: &Db9TableInfo, row: StoredRow) -> Result<StoredRow> {
+    let missing_values = table
+        .get_columns()
+        .iter()
+        .map(decode_column_missing_value)
+        .collect::<Result<Vec<_>>>()?;
+    materialize_logical_row(table, &missing_values, row)
 }
 
 #[test]
-fn schema_evolved_missing_columns_work_in_filters() {
-    let table = test_db9_named_table(&[
-        ("id", Db9TypeKind::Db9TypeKindInt64),
-        ("name", Db9TypeKind::Db9TypeKindText),
-    ]);
-    let row = StoredRow {
-        values: vec![StoredValue::Int64(7)],
-    };
-    let mut column_expr = Db9Expr::default();
-    column_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
-    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
-    column_ref.set_column_index(1);
-    column_ref.set_column_name("name".to_owned());
-    column_expr.set_column_ref(column_ref);
-
-    let mut filter = Db9Expr::default();
-    filter.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindBoolean));
-    let mut is_null = kvproto::db9_coprocessor::Db9IsNullExpr::default();
-    is_null.set_expr(column_expr);
-    filter.set_is_null(is_null);
+fn typed_missing_columns_are_materialized_before_filters() {
+    let mut table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt32]);
+    let mut missing = Db9Value::default();
+    missing.set_int32_value(42);
+    table.mut_columns()[1].set_missing_value(missing);
+    let row = test_materialize_logical_row(
+        &table,
+        StoredRow {
+            values: vec![StoredValue::Int64(7)],
+        },
+    )
+    .unwrap();
+    let filter = test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpEq,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+        test_db9_int32_const_expr(42),
+    );
 
     assert!(row_matches_selection(&filter, &table, &row).unwrap());
 }
@@ -5255,7 +5255,7 @@ fn scan_prefix_mismatch_error_redacts_raw_keys() {
 }
 
 #[test]
-fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
+fn column_refs_require_name_and_wire_ordinal_to_agree() {
     let table = test_db9_named_table(&[
         ("id", Db9TypeKind::Db9TypeKindInt64),
         ("name", Db9TypeKind::Db9TypeKindText),
@@ -5270,8 +5270,14 @@ fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
     column_ref.set_column_name("name".to_owned());
     expr.set_column_ref(column_ref);
 
+    let error = eval_expr(&expr, &table, &row)
+        .expect_err("column metadata mismatch must fail before reading a row value");
+    assert!(error.to_string().contains("does not match table column"));
+
+    let mut matching = expr;
+    matching.mut_column_ref().set_column_index(1);
     assert_eq!(
-        eval_expr(&expr, &table, &row).unwrap(),
+        eval_expr(&matching, &table, &row).unwrap(),
         StoredValue::Text("alice".to_owned())
     );
 }
@@ -5811,6 +5817,147 @@ fn string_output_context_restores_after_unwind() {
         DB9_STRING_OUTPUT_CONTEXT.with(Cell::get),
         Db9StringOutputContext::Other
     ));
+}
+
+#[test]
+fn logical_row_materializes_typed_missing_suffix_values_before_execution() {
+    let mut table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("added", Db9TypeKind::Db9TypeKindInt64),
+    ]);
+    let mut missing = Db9Value::default();
+    missing.set_int64_value(42);
+    table.mut_columns()[1].set_missing_value(missing);
+
+    let row = test_materialize_logical_row(
+        &table,
+        StoredRow {
+            values: vec![StoredValue::Int64(7)],
+        },
+    )
+    .expect("typed logical suffix value should materialize");
+
+    assert_eq!(
+        row.values,
+        vec![StoredValue::Int64(7), StoredValue::Int64(42)]
+    );
+}
+
+#[test]
+fn logical_row_distinguishes_explicit_null_from_absent_missing_value() {
+    let mut table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("added", Db9TypeKind::Db9TypeKindText),
+    ]);
+    let mut missing = Db9Value::default();
+    missing.set_null_value(Db9Null::default());
+    table.mut_columns()[1].set_missing_value(missing);
+
+    let row = test_materialize_logical_row(
+        &table,
+        StoredRow {
+            values: vec![StoredValue::Int64(7)],
+        },
+    )
+    .expect("an explicit typed NULL should materialize");
+
+    assert_eq!(row.values, vec![StoredValue::Int64(7), StoredValue::Null]);
+}
+
+#[test]
+fn logical_row_rejects_short_rows_without_a_typed_missing_value() {
+    let table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("added", Db9TypeKind::Db9TypeKindInt64),
+    ]);
+
+    let error = test_materialize_logical_row(
+        &table,
+        StoredRow {
+            values: vec![StoredValue::Int64(7)],
+        },
+    )
+    .expect_err("unpaired short row must fail closed");
+
+    assert!(
+        error
+            .to_string()
+            .contains("without a logical missing value")
+    );
+}
+
+#[test]
+fn request_surface_rejects_malformed_or_mistyped_missing_values() {
+    let mut missing_type =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+    let mut added = Db9ColumnInfo::default();
+    added.set_name("added".to_owned());
+    let mut explicit_null = Db9Value::default();
+    explicit_null.set_null_value(Db9Null::default());
+    added.set_missing_value(explicit_null);
+    missing_type.mut_table().mut_columns().push(added);
+    let error = validate_db9_request_expression_surface(&missing_type)
+        .expect_err("every table column must carry data type metadata");
+    assert!(error.to_string().contains("missing data type metadata"));
+
+    let mut unspecified_type =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+    let mut added = Db9ColumnInfo::default();
+    added.set_name("added".to_owned());
+    added.set_data_type(Db9Type::default());
+    let mut explicit_null = Db9Value::default();
+    explicit_null.set_null_value(Db9Null::default());
+    added.set_missing_value(explicit_null);
+    unspecified_type.mut_table().mut_columns().push(added);
+    let error = validate_db9_request_expression_surface(&unspecified_type)
+        .expect_err("unspecified table column types must fail request validation");
+    assert!(error.to_string().contains("invalid data type metadata"));
+    assert!(error.to_string().contains("type is unspecified"));
+
+    let mut incomplete_array_type =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+    let mut added = Db9ColumnInfo::default();
+    added.set_name("added".to_owned());
+    added.set_data_type(test_db9_type(Db9TypeKind::Db9TypeKindArray));
+    let mut explicit_null = Db9Value::default();
+    explicit_null.set_null_value(Db9Null::default());
+    added.set_missing_value(explicit_null);
+    incomplete_array_type.mut_table().mut_columns().push(added);
+    let error = validate_db9_request_expression_surface(&incomplete_array_type)
+        .expect_err("array table column types must declare an element type");
+    assert!(error.to_string().contains("invalid data type metadata"));
+    assert!(error.to_string().contains("missing its element type"));
+
+    for kind in [
+        Db9TypeKind::Db9TypeKindTsvector,
+        Db9TypeKind::Db9TypeKindTsquery,
+    ] {
+        let mut unreferenced_type =
+            test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+        let mut added = Db9ColumnInfo::default();
+        added.set_name("unreferenced".to_owned());
+        added.set_data_type(test_db9_type(kind));
+        unreferenced_type.mut_table().mut_columns().push(added);
+        validate_db9_request_expression_surface(&unreferenced_type)
+            .expect("known unreferenced table column types must remain valid metadata");
+    }
+
+    let mut missing_payload = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
+    missing_payload.mut_columns()[0].set_missing_value(Db9Value::default());
+    let mut request = Db9DagRequest::default();
+    request.set_table(missing_payload);
+    let error = validate_db9_request_expression_surface(&request)
+        .expect_err("missing oneof payload must fail request validation");
+    assert!(error.to_string().contains("without a typed payload"));
+
+    let mut type_mismatch = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
+    let mut missing = Db9Value::default();
+    missing.set_int64_value(42);
+    type_mismatch.mut_columns()[0].set_missing_value(missing);
+    request.set_table(type_mismatch);
+    let error = validate_db9_request_expression_surface(&request)
+        .expect_err("declared and wire missing-value types must match");
+    assert!(error.to_string().contains("does not match"));
 }
 
 pub(in crate::coprocessor::db9) fn with_db9_string_output_byte_limit<T>(

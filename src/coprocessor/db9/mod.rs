@@ -17,9 +17,9 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::{KeyRange, Response},
     db9_coprocessor::{
-        Db9BinaryOp, Db9ColumnRefExpr, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr,
-        Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo,
-        Db9Type, Db9TypeKind, Db9UnaryExpr, Db9UnaryOp, Db9Value,
+        Db9BinaryOp, Db9ColumnInfo, Db9ColumnRefExpr, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr,
+        Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind,
+        Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryExpr, Db9UnaryOp, Db9Value,
     },
     kvrpcpb,
 };
@@ -68,7 +68,7 @@ use crate::{
 /// cloud-storage-engine runtimes cannot safely execute. The paired
 /// `DB9_COP_CODEC_VERSION` in db9-server must match this value so mixed
 /// runtime pairs fail fast before expression execution.
-pub(crate) const DB9_CODEC_VERSION: u32 = 3;
+pub(crate) const DB9_CODEC_VERSION: u32 = 4;
 // Bound per-scalar allocations before the final row response-size check runs.
 //
 // DB9 Cop uses `cop_max_resp_size` as the returned payload cap. However, we
@@ -133,9 +133,9 @@ fn unsupported_codec_version_message(codec_version: u32) -> String {
         codec_version, DB9_CODEC_VERSION
     );
     #[cfg(test)]
-    if codec_version == 0 && DB9_CODEC_VERSION == 3 {
+    if codec_version == 0 && DB9_CODEC_VERSION == 4 {
         return format!(
-            "{message}; previous exact-pair surface: unsupported DB9 codec_version 0, expected 2"
+            "{message}; previous exact-pair surface: unsupported DB9 codec_version 0, expected 3"
         );
     }
     message
@@ -1310,6 +1310,23 @@ fn validate_db9_response_output_type(data_type: &Db9Type) -> Result<()> {
     )))
 }
 
+fn validate_db9_table_column_type(data_type: &Db9Type) -> Result<()> {
+    match data_type.get_kind() {
+        Db9TypeKind::Db9TypeKindUnspecified => Err(Error::Other(
+            "DB9 table column type is unspecified".to_owned(),
+        )),
+        Db9TypeKind::Db9TypeKindArray => {
+            if !data_type.has_elem_type() {
+                return Err(Error::Other(
+                    "DB9 array table column type is missing its element type".to_owned(),
+                ));
+            }
+            validate_db9_table_column_type(data_type.get_elem_type())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn db9_array_value_matches_elem_type(values: &[StoredValue], elem_type: &Db9Type) -> bool {
     values.iter().all(|value| match value {
         StoredValue::Null => true,
@@ -1481,7 +1498,15 @@ fn validate_db9_expr_request_surface(expr: &Db9Expr, table: &Db9TableInfo) -> Re
     }
 }
 
-fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()> {
+fn validate_db9_request_expression_surface(
+    request: &Db9DagRequest,
+) -> Result<Vec<Option<StoredValue>>> {
+    let missing_values = request
+        .get_table()
+        .get_columns()
+        .iter()
+        .map(decode_column_missing_value)
+        .collect::<Result<Vec<_>>>()?;
     if request.has_selection() {
         validate_db9_expr_request_surface(request.get_selection(), request.get_table())?;
         if request.get_selection().get_return_type().get_kind() != Db9TypeKind::Db9TypeKindBoolean {
@@ -1505,15 +1530,15 @@ fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()
             DB9_AGGREGATE_LOCAL_ONLY_UNSUPPORTED.to_owned(),
         ));
     }
-    Ok(())
+    Ok(missing_values)
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
 // Stored rows are bincode fixtures, not self-describing records. Keep
-// `StoredValue` variant order stable, append new row-format fields only after
-// existing fields, and let schema projection pad missing columns or ignore
-// extra decoded values.
+// `StoredValue` variant order stable and append new row-format fields only
+// after existing fields. Logical materialization pads a supported short suffix;
+// rows wider than the request descriptor fail closed.
 struct StoredRow {
     values: Vec<StoredValue>,
 }
@@ -1684,6 +1709,7 @@ where
     exec_stats: Db9ExecStats,
     finished: bool,
     pending_projected_row: Option<Db9Row>,
+    missing_values: Option<Vec<Option<StoredValue>>>,
 }
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
@@ -1712,12 +1738,15 @@ where
             exec_stats: Db9ExecStats::default(),
             finished: false,
             pending_projected_row: None,
+            missing_values: None,
         })
     }
 
-    fn validate_request(&self) -> Result<()> {
+    fn validate_request(&mut self) -> Result<()> {
         validate_codec_version(self.req.get_codec_version())?;
-        validate_db9_request_expression_surface(&self.req)?;
+        if self.missing_values.is_none() {
+            self.missing_values = Some(validate_db9_request_expression_surface(&self.req)?);
+        }
         match self.req.get_scan().get_kind() {
             Db9ScanKind::Db9ScanKindTable => Ok(()),
             Db9ScanKind::Db9ScanKindIndex
@@ -1966,20 +1995,88 @@ fn decode_stored_row(data: &[u8], max_row_bytes: u64) -> Result<StoredRow> {
 }
 
 fn encode_response_row(table: &Db9TableInfo, row: StoredRow) -> Result<Db9Row> {
+    if row.values.len() != table.get_columns().len() {
+        return Err(Error::Other(format!(
+            "DB9 logical row width {} does not match table schema width {}",
+            row.values.len(),
+            table.get_columns().len()
+        )));
+    }
     let mut out = Db9Row::default();
-    // Old rows can still carry trailing values for columns that no longer
-    // exist in the current schema, while rows written before an ADD COLUMN can
-    // be shorter. Full-row responses must still match the current schema width.
-    for (value, column) in row
-        .values
-        .into_iter()
-        .chain(std::iter::repeat(StoredValue::Null))
-        .zip(table.get_columns().iter())
-    {
+    for (value, column) in row.values.into_iter().zip(table.get_columns().iter()) {
         out.mut_values()
             .push(encode_response_value(value, column.get_data_type())?);
     }
     Ok(out)
+}
+
+fn decode_column_missing_value(column: &Db9ColumnInfo) -> Result<Option<StoredValue>> {
+    if !column.has_data_type() {
+        return Err(Error::Other(format!(
+            "DB9 column '{}' is missing data type metadata",
+            column.get_name()
+        )));
+    }
+    validate_db9_table_column_type(column.get_data_type()).map_err(|err| {
+        Error::Other(format!(
+            "DB9 column '{}' has invalid data type metadata: {err}",
+            column.get_name()
+        ))
+    })?;
+    if !column.has_missing_value() {
+        return Ok(None);
+    }
+    let wire_value = column.get_missing_value();
+    if wire_value.kind.is_none() {
+        return Err(Error::Other(format!(
+            "DB9 column '{}' has a logical missing value without a typed payload",
+            column.get_name()
+        )));
+    }
+    let value = decode_wire_value(wire_value, column.get_data_type())?;
+    if !db9_stored_value_matches_type(&value, column.get_data_type()) {
+        return Err(Error::Other(format!(
+            "DB9 column '{}' logical missing value type {} does not match {:?}",
+            column.get_name(),
+            value.kind_name(),
+            column.get_data_type().get_kind()
+        )));
+    }
+    Ok(Some(value))
+}
+
+fn materialize_logical_row(
+    table: &Db9TableInfo,
+    missing_values: &[Option<StoredValue>],
+    mut row: StoredRow,
+) -> Result<StoredRow> {
+    if row.values.len() > table.get_columns().len() {
+        return Err(Error::Other(format!(
+            "DB9 physical row width {} exceeds table schema width {}",
+            row.values.len(),
+            table.get_columns().len()
+        )));
+    }
+    if missing_values.len() != table.get_columns().len() {
+        return Err(Error::Other(format!(
+            "DB9 logical missing-value metadata width {} does not match table schema width {}",
+            missing_values.len(),
+            table.get_columns().len()
+        )));
+    }
+    for (column, value) in table.get_columns()[row.values.len()..]
+        .iter()
+        .zip(&missing_values[row.values.len()..])
+    {
+        let value = value.clone().ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 physical row is missing column '{}' without a logical missing value",
+                column.get_name()
+            ))
+        })?;
+        row.values.push(value);
+    }
+    Ok(row)
 }
 
 fn encode_projected_row(projections: &[Db9NamedExpr], values: Vec<StoredValue>) -> Result<Db9Row> {
@@ -3313,13 +3410,16 @@ fn resolve_column_ref(
     table: &Db9TableInfo,
     row: &StoredRow,
     column_ref: &Db9ColumnRefExpr,
-) -> StoredValue {
-    let logical_index = find_column_index(table, column_ref.get_column_name())
-        .unwrap_or(column_ref.get_column_index() as usize);
-    row.values
-        .get(logical_index)
-        .cloned()
-        .unwrap_or(StoredValue::Null)
+) -> Result<StoredValue> {
+    let logical_index = resolve_db9_column_ref_index(table, column_ref)?;
+    row.values.get(logical_index).cloned().ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 logical row width {} is missing column '{}' at index {}",
+            row.values.len(),
+            table.get_columns()[logical_index].get_name(),
+            logical_index
+        ))
+    })
 }
 
 fn eval_expr(expr: &Db9Expr, table: &Db9TableInfo, row: &StoredRow) -> Result<StoredValue> {
@@ -3328,7 +3428,7 @@ fn eval_expr(expr: &Db9Expr, table: &Db9TableInfo, row: &StoredRow) -> Result<St
             decode_wire_value(constant.get_value(), expr.get_return_type())
         }
         Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => {
-            Ok(resolve_column_ref(table, row, column_ref))
+            resolve_column_ref(table, row, column_ref)
         }
         Some(Db9Expr_oneof_expr::Binary(binary)) => eval_binary(
             binary.get_left(),
@@ -5403,6 +5503,10 @@ where
                 self.exec_stats.scanned_rows = self.exec_stats.scanned_rows.saturating_add(1);
                 decode_stored_row(kv.value(), self.max_stored_row_decode_bytes())?
             };
+            let missing_values = self.missing_values.as_deref().ok_or_else(|| {
+                Error::Other("DB9 request was not validated before row execution".to_owned())
+            })?;
+            let row = materialize_logical_row(self.req.get_table(), missing_values, row)?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
