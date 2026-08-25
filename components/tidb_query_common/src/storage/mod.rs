@@ -27,12 +27,6 @@ pub struct OwnedKvPairEntry {
     pub commit_ts: Option<u64>,
 }
 
-impl From<OwnedKvPairEntry> for OwnedKvPair {
-    fn from(entry: OwnedKvPairEntry) -> Self {
-        (entry.key, entry.value)
-    }
-}
-
 /// The abstract storage interface. The table scan and index scan executor
 /// relies on a `Storage` implementation to provide source data.
 #[maybe_async::async_trait]
@@ -54,20 +48,12 @@ pub trait Storage: Send {
     fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>>;
 
     #[maybe_async]
-    fn scan_next(&mut self) -> Result<Option<OwnedKvPair>>;
-
-    #[maybe_async]
     fn get_entry(
         &mut self,
         is_key_only: bool,
         load_commit_ts: bool,
         range: PointRange,
     ) -> Result<Option<OwnedKvPairEntry>>;
-
-    // TODO: Use const generics.
-    // TODO: Use reference is better.
-    #[maybe_async]
-    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<OwnedKvPair>>;
 
     fn met_uncacheable_data(&self) -> Option<bool>;
 
@@ -106,16 +92,6 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     #[maybe_async]
     async fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>> {
         (**self).scan_next_entry().await
-    }
-
-    #[maybe_async]
-    async fn scan_next(&mut self) -> Result<Option<OwnedKvPair>> {
-        (**self).scan_next().await
-    }
-
-    #[maybe_async]
-    async fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<OwnedKvPair>> {
-        (**self).get(is_key_only, range).await
     }
 
     #[maybe_async]

@@ -122,10 +122,6 @@ impl super::Storage for FixtureStorage {
         }
     }
 
-    fn scan_next(&mut self) -> Result<Option<super::OwnedKvPair>> {
-        Ok(self.scan_next_entry()?.map(Into::into))
-    }
-
     #[maybe_async]
     async fn get_entry(
         &mut self,
@@ -151,10 +147,6 @@ impl super::Storage for FixtureStorage {
         }
     }
 
-    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<super::OwnedKvPair>> {
-        Ok(self.get_entry(is_key_only, false, range)?.map(Into::into))
-    }
-
     fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {}
 
     fn scanned_bytes(&self) -> usize {
@@ -169,7 +161,15 @@ impl super::Storage for FixtureStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::Storage;
+    use crate::storage::{OwnedKvPairEntry, Storage};
+
+    fn entry(key: &[u8], value: &[u8]) -> OwnedKvPairEntry {
+        OwnedKvPairEntry {
+            key: key.to_vec(),
+            value: value.to_vec(),
+            commit_ts: None,
+        }
+    }
 
     #[test]
     fn test_basic() {
@@ -183,17 +183,31 @@ mod tests {
         let mut storage = FixtureStorage::from(data);
 
         // Get Key only = false
-        assert_eq!(storage.get(false, PointRange::from("a")).unwrap(), None);
         assert_eq!(
-            storage.get(false, PointRange::from("foo")).unwrap(),
-            Some((b"foo".to_vec(), b"1".to_vec()))
+            storage
+                .get_entry(false, false, PointRange::from("a"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            storage
+                .get_entry(false, false, PointRange::from("foo"))
+                .unwrap(),
+            Some(entry(b"foo", b"1"))
         );
 
         // Get Key only = true
-        assert_eq!(storage.get(true, PointRange::from("a")).unwrap(), None);
         assert_eq!(
-            storage.get(true, PointRange::from("foo")).unwrap(),
-            Some((b"foo".to_vec(), Vec::new()))
+            storage
+                .get_entry(true, false, PointRange::from("a"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            storage
+                .get_entry(true, false, PointRange::from("foo"))
+                .unwrap(),
+            Some(entry(b"foo", b""))
         );
 
         // Scan Backward = false, Key only = false
@@ -202,25 +216,22 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"foo".to_vec(), b"1".to_vec()))
+            storage.scan_next_entry().unwrap(),
+            Some(entry(b"foo", b"1"))
         );
 
         let mut s2 = storage.clone();
-        assert_eq!(
-            s2.scan_next().unwrap(),
-            Some((b"foo_2".to_vec(), b"3".to_vec()))
-        );
+        assert_eq!(s2.scan_next_entry().unwrap(), Some(entry(b"foo_2", b"3")));
 
         assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"foo_2".to_vec(), b"3".to_vec()))
+            storage.scan_next_entry().unwrap(),
+            Some(entry(b"foo_2", b"3"))
         );
-        assert_eq!(storage.scan_next().unwrap(), None);
-        assert_eq!(storage.scan_next().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
 
-        assert_eq!(s2.scan_next().unwrap(), None);
-        assert_eq!(s2.scan_next().unwrap(), None);
+        assert_eq!(s2.scan_next_entry().unwrap(), None);
+        assert_eq!(s2.scan_next_entry().unwrap(), None);
 
         // Scan Backward = false, Key only = false
         storage
@@ -228,29 +239,23 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"bar".to_vec(), b"2".to_vec()))
+            storage.scan_next_entry().unwrap(),
+            Some(entry(b"bar", b"2"))
         );
-        assert_eq!(storage.scan_next().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
 
         // Scan Backward = false, Key only = true
         storage
             .begin_scan(false, true, false, IntervalRange::from(("bar", "foo_")))
             .unwrap();
 
+        assert_eq!(storage.scan_next_entry().unwrap(), Some(entry(b"bar", b"")));
         assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"bar".to_vec(), Vec::new()))
+            storage.scan_next_entry().unwrap(),
+            Some(entry(b"bar_2", b""))
         );
-        assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"bar_2".to_vec(), Vec::new()))
-        );
-        assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"foo".to_vec(), Vec::new()))
-        );
-        assert_eq!(storage.scan_next().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), Some(entry(b"foo", b"")));
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
 
         // Scan Backward = true, Key only = false
         storage
@@ -258,25 +263,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"foo_2".to_vec(), b"3".to_vec()))
+            storage.scan_next_entry().unwrap(),
+            Some(entry(b"foo_2", b"3"))
         );
         assert_eq!(
-            storage.scan_next().unwrap(),
-            Some((b"foo".to_vec(), b"1".to_vec()))
+            storage.scan_next_entry().unwrap(),
+            Some(entry(b"foo", b"1"))
         );
-        assert_eq!(storage.scan_next().unwrap(), None);
-        assert_eq!(storage.scan_next().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
 
         // Scan empty range
         storage
             .begin_scan(false, false, false, IntervalRange::from(("faa", "fab")))
             .unwrap();
-        assert_eq!(storage.scan_next().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
 
         storage
             .begin_scan(false, false, false, IntervalRange::from(("foo", "foo")))
             .unwrap();
-        assert_eq!(storage.scan_next().unwrap(), None);
+        assert_eq!(storage.scan_next_entry().unwrap(), None);
     }
 }

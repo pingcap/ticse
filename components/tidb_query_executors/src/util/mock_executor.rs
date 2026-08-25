@@ -14,8 +14,8 @@ use tidb_query_common::{
     Result,
     error::StorageError,
     storage::{
-        FindRegionResult, IntervalRange, OwnedKvPair, OwnedKvPairEntry, PointRange,
-        RegionStorageAccessor, Result as StorageResult, StateRole, Storage,
+        FindRegionResult, IntervalRange, OwnedKvPairEntry, PointRange, RegionStorageAccessor,
+        Result as StorageResult, StateRole, Storage,
     },
 };
 use tidb_query_datatype::{
@@ -270,24 +270,12 @@ impl Storage for MockStorage {
         unimplemented!()
     }
 
-    fn scan_next(&mut self) -> StorageResult<Option<OwnedKvPair>> {
-        unimplemented!()
-    }
-
     fn get_entry(
         &mut self,
         _is_key_only: bool,
         _load_commit_ts: bool,
         _range: PointRange,
     ) -> StorageResult<Option<OwnedKvPairEntry>> {
-        unimplemented!()
-    }
-
-    fn get(
-        &mut self,
-        _is_key_only: bool,
-        _range: PointRange,
-    ) -> StorageResult<Option<OwnedKvPair>> {
         unimplemented!()
     }
 
