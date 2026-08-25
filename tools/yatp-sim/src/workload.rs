@@ -206,9 +206,10 @@ impl<'a> WorkloadRunner<'a> {
             }
         }
 
-        // Count every configured open-loop arrival even if the controller was
-        // too busy to process its deadline before generation stopped.
-        self.suppress_unprocessed_open_loop_arrivals();
+        // Reconcile every configured open-loop deadline before the read pool
+        // starts draining. A controller wake slightly after the boundary must
+        // not turn an otherwise admissible final arrival into suppression.
+        self.submit_remaining_open_loop_arrivals()?;
         let generation_end_elapsed = started_at.elapsed();
         let has_drain_work = self.outstanding_task_count() > 0;
         self.metrics
@@ -301,7 +302,7 @@ impl<'a> WorkloadRunner<'a> {
             }
             self.events.pop();
             if now >= self.runtimes[event.runtime_id].end_time {
-                self.suppress_remaining_open_loop_arrivals(event.runtime_id);
+                self.submit_remaining_open_loop_arrivals_for(event.runtime_id)?;
                 continue;
             }
             match self.runtimes[event.runtime_id].config.arrival_mode {
@@ -500,27 +501,40 @@ impl<'a> WorkloadRunner<'a> {
         Ok(())
     }
 
-    fn suppress_unprocessed_open_loop_arrivals(&mut self) {
+    fn submit_remaining_open_loop_arrivals(&mut self) -> Result<()> {
         for runtime_id in 0..self.runtimes.len() {
-            self.suppress_remaining_open_loop_arrivals(runtime_id);
+            self.submit_remaining_open_loop_arrivals_for(runtime_id)?;
         }
+        Ok(())
     }
 
-    fn suppress_remaining_open_loop_arrivals(&mut self, runtime_id: usize) {
-        let runtime = &mut self.runtimes[runtime_id];
-        if runtime.config.arrival_mode != ArrivalMode::OpenLoop {
-            return;
+    fn submit_remaining_open_loop_arrivals_for(&mut self, runtime_id: usize) -> Result<()> {
+        let (total_arrivals, remaining, available) = {
+            let runtime = &self.runtimes[runtime_id];
+            if runtime.config.arrival_mode != ArrivalMode::OpenLoop {
+                return Ok(());
+            }
+            (
+                runtime.total_arrivals,
+                runtime
+                    .total_arrivals
+                    .saturating_sub(runtime.next_offer_sequence),
+                runtime.config.concurrency - runtime.outstanding,
+            )
+        };
+        if remaining == 0 {
+            return Ok(());
         }
-        let unprocessed = runtime
-            .total_arrivals
-            .saturating_sub(runtime.next_offer_sequence);
-        if unprocessed == 0 {
-            return;
+
+        let submitted = remaining.min(available as u64);
+        for _ in 0..submitted {
+            self.submit_next(runtime_id)?;
         }
-        self.metrics.record_offered(runtime.runtime_id, unprocessed);
+        self.metrics.record_offered(runtime_id, remaining);
         self.metrics
-            .record_suppressed(runtime.runtime_id, unprocessed);
-        runtime.next_offer_sequence = runtime.total_arrivals;
+            .record_suppressed(runtime_id, remaining - submitted);
+        self.runtimes[runtime_id].next_offer_sequence = total_arrivals;
+        Ok(())
     }
 
     fn wait_for_outstanding(
@@ -657,6 +671,20 @@ mod tests {
     use super::*;
     use crate::{config::SimulatorConfig, metrics::KeyspaceMetricStore, pool::SimulatorReadPool};
 
+    fn run_test_workload(source: &str) -> ReportData {
+        let config = SimulatorConfig::parse(source).unwrap();
+        let metric_store = KeyspaceMetricStore::new().unwrap();
+        let pool =
+            SimulatorReadPool::new(&config.read_pool, metric_store.keyspace_metrics()).unwrap();
+        let handle = pool.handle();
+        let worker_cpu_time = pool.worker_cpu_time_source();
+
+        let report = run(&config, &handle, metric_store, worker_cpu_time).unwrap();
+        drop(handle);
+        pool.shutdown();
+        report
+    }
+
     #[test]
     fn test_workload_collects_slow_tasks_and_keyspace_queue_metrics() {
         let config = SimulatorConfig::parse(
@@ -769,6 +797,106 @@ slice-cpu-us = 50
         assert_eq!(runtime.arrival_deadline(1), Duration::from_millis(500));
         assert_eq!(runtime.total_arrivals, 2);
         assert!(runtime.arrival_deadline(runtime.total_arrivals - 1) < runtime.end_time);
+    }
+
+    #[test]
+    fn test_open_loop_submits_deadline_immediately_before_end() {
+        let report = run_test_workload(
+            r#"
+duration = "20ms"
+stats-print-interval = "100ms"
+cooldown-duration = "0s"
+report-path = "unused.html"
+summary-path = "unused.json"
+
+[read-pool]
+workers = 1
+
+[[keyspace-groups]]
+name = "test"
+
+[[keyspace-groups.tasks]]
+name = "read"
+arrival-mode = "open-loop"
+qps = 50.0000025
+concurrency = 2
+task-cpu-us = 1
+slice-cpu-us = 1
+"#,
+        );
+
+        let task = &report.summary.total.tasks[0];
+        assert_eq!(task.offered, 2);
+        assert_eq!(task.submitted, 2);
+        assert_eq!(task.suppressed, 0);
+        assert_eq!(task.completed, 2);
+    }
+
+    #[test]
+    fn test_open_loop_reconciles_task_end_before_global_end() {
+        let report = run_test_workload(
+            r#"
+duration = "40ms"
+stats-print-interval = "100ms"
+cooldown-duration = "0s"
+report-path = "unused.html"
+summary-path = "unused.json"
+
+[read-pool]
+workers = 1
+
+[[keyspace-groups]]
+name = "test"
+
+[[keyspace-groups.tasks]]
+name = "read"
+arrival-mode = "open-loop"
+qps = 50.0000025
+concurrency = 2
+task-cpu-us = 1
+slice-cpu-us = 1
+duration = "20ms"
+"#,
+        );
+
+        let task = &report.summary.total.tasks[0];
+        assert_eq!(task.offered, 2);
+        assert_eq!(task.submitted, 2);
+        assert_eq!(task.suppressed, 0);
+        assert_eq!(task.completed, 2);
+    }
+
+    #[test]
+    fn test_open_loop_endpoint_still_suppresses_at_concurrency_limit() {
+        let report = run_test_workload(
+            r#"
+duration = "20ms"
+stats-print-interval = "100ms"
+cooldown-duration = "0s"
+report-path = "unused.html"
+summary-path = "unused.json"
+
+[read-pool]
+workers = 1
+
+[[keyspace-groups]]
+name = "test"
+
+[[keyspace-groups.tasks]]
+name = "read"
+arrival-mode = "open-loop"
+qps = 50.0000025
+concurrency = 1
+task-cpu-us = 50000
+slice-cpu-us = 50000
+"#,
+        );
+
+        let task = &report.summary.total.tasks[0];
+        assert_eq!(task.offered, 2);
+        assert_eq!(task.submitted, 1);
+        assert_eq!(task.suppressed, 1);
+        assert_eq!(task.completed, 1);
     }
 
     #[test]

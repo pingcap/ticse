@@ -544,9 +544,13 @@ arrival as `offered`, every accepted arrival as `submitted`, and the rest as
 offered = submitted + suppressed
 ```
 
-If the controller reaches the generation boundary before it has processed all
-earlier deadlines, those remaining arrivals are also recorded as suppressed
-rather than silently dropped.
+If the controller wakes after a task's generation boundary, it still reconciles
+all configured deadlines inside the half-open window. Remaining arrivals are
+submitted with their original intended timestamps when concurrency is
+available, so generator lag and intended-arrival latency expose the late
+controller wake. Only arrivals that exceed the task's concurrency limit are
+suppressed. This prevents normal timer overshoot at the final deadline from
+being misclassified as workload suppression.
 
 #### Closed-loop arrivals
 
@@ -629,6 +633,11 @@ frequency, host load, and OS scheduling remain real-time effects.
 
 At the global `duration`, the simulator stops producing open-loop arrivals and
 closed-loop replacements.
+
+Before drain or cancellation starts, the controller reconciles any open-loop
+deadlines that belong to the configured half-open generation windows but were
+not processed before their boundary. Their intended timestamps do not change;
+late handling remains visible as generator lag.
 
 - `drain-on-stop = true` waits for every submitted task to finish all remaining
   explicit slices or cooperative quanta before destroying the pool.
