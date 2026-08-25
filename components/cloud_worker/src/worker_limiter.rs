@@ -11,7 +11,12 @@ use std::{
 
 use dashmap::DashMap;
 use slog_global::warn;
-use tikv_util::{config::ReadableDuration, defer, sys::SysQuota, time::Instant};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    defer,
+    sys::SysQuota,
+    time::Instant,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::metrics::{

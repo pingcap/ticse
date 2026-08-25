@@ -365,7 +365,9 @@ fn start_server_impl(
     // + in-flight bytes OOM the pod. Under `no-cache` and `disabled` the worker
     // runs analyze/checksum/compaction with fill_cache=false, so the cache stays
     // empty and subtracting its 20% would just waste budget.
-    let cop_block_cache_in_use = config.ia_mode() == IaMode::Cached;
+    let cop_block_cache_in_use = config.ia_mode() == IaMode::Cached
+        && !config.ia.mem_cap.is_zero()
+        && !config.ia.disk_cap.is_zero();
     let memory_limiter_cap = if cop_block_cache_in_use {
         memory_upper_threshold.saturating_sub(cop_block_cache_size)
     } else {
@@ -628,7 +630,12 @@ fn create_ia_ctx(
     dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<(IaCtx, Option<IaManager>), String> {
+    let caps_are_zero = config.ia.mem_cap.is_zero() || config.ia.disk_cap.is_zero();
     match config.ia_mode() {
+        // Zero caps have always been how a worker turns IA off, and `mode`
+        // defaults to `cached`, so honouring them here is what keeps every
+        // existing config starting unchanged.
+        IaMode::Cached if caps_are_zero => Ok((IaCtx::disabled(&config.ia), None)),
         IaMode::Cached => {
             let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
@@ -1213,25 +1220,16 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
-        // Reject the caps rather than ignore them: a worker set to `no-cache`
-        // with a leftover `mem-cap` from a copied config should fail loudly, not
-        // silently run without the cache it looks like it asked for.
-        match self.ia.mode {
-            IaMode::Cached => {
-                if self.ia.mem_cap.is_zero() || self.ia.disk_cap.is_zero() {
-                    return Err(
-                        "ia.mode = \"cached\" requires a non-zero ia.mem-cap and ia.disk-cap"
-                            .into(),
-                    );
-                }
-            }
-            IaMode::NoCache | IaMode::Disabled => {
-                if !self.ia.mem_cap.is_zero() || !self.ia.disk_cap.is_zero() {
-                    return Err(
-                        "ia.mem-cap and ia.disk-cap must be 0 unless ia.mode = \"cached\"".into(),
-                    );
-                }
-            }
+        // Reject a leftover cap under the two modes that keep nothing: a worker
+        // set to `no-cache` with a `mem-cap` copied from another config should
+        // fail loudly, not silently run without the cache it looks like it asked
+        // for. `cached` with zero caps is NOT an error — that is how IA has
+        // always been turned off, and rejecting it would fail every existing
+        // config that does so at startup.
+        if self.ia.mode != IaMode::Cached
+            && (!self.ia.mem_cap.is_zero() || !self.ia.disk_cap.is_zero())
+        {
+            return Err("ia.mem-cap and ia.disk-cap must be 0 unless ia.mode = \"cached\"".into());
         }
         Ok(())
     }
@@ -1361,16 +1359,17 @@ report-wru = false
     }
 
     #[test]
-    fn test_validate_rejects_cap_and_mode_mismatch() {
-        // `cached` needs both caps.
+    fn test_validate_rejects_leftover_caps_but_keeps_zero_cap_cached_configs() {
+        // Zeroing the caps is how IA has always been turned off, and `mode`
+        // defaults to `cached`. Every such config must still start.
+        let mut cfg = config_with_ia(IaMode::Cached, "0%", "0%");
+        assert!(cfg.validate().is_ok());
         let mut cfg = config_with_ia(IaMode::Cached, "0%", "70%");
-        assert!(cfg.validate().is_err());
-        let mut cfg = config_with_ia(IaMode::Cached, "15%", "0%");
-        assert!(cfg.validate().is_err());
+        assert!(cfg.validate().is_ok());
         let mut cfg = config_with_ia(IaMode::Cached, "15%", "70%");
         assert!(cfg.validate().is_ok());
 
-        // A leftover cap under `no-cache` must fail loudly, not be ignored.
+        // A leftover cap under a mode that keeps nothing must fail loudly.
         let mut cfg = config_with_ia(IaMode::NoCache, "15%", "0%");
         assert!(cfg.validate().is_err());
         let mut cfg = config_with_ia(IaMode::NoCache, "0%", "0%");

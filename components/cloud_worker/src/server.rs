@@ -394,7 +394,7 @@ async fn execute_remote_compaction(
     // streams, so the two can never disagree. With `prefetch-segments = 0` this
     // is `None` throughout: no meta tail is downloaded, no buffer is created,
     // and every input is an `InMemFile` — byte-for-byte the pre-change path.
-    let segment_source = streaming_source_for(&comp_req, ctx);
+    let segment_source = streaming_source_for(&comp_req, &ctx);
     let prefetch_depth = if segment_source.is_some() {
         ctx.config.compaction_limiter.prefetch_segments
     } else {
@@ -1042,6 +1042,40 @@ fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use kvengine::{CompactionType, FileMeta};
+    use tikv_util::config::ReadableSize;
+
+    fn request_with(input_size: u64, with_meta: bool) -> CompactionRequest {
+        let mut req = CompactionRequest {
+            input_size,
+            compaction_tp: CompactionType::Major(Default::default()),
+            ..Default::default()
+        };
+        if with_meta {
+            req.add_input_file(1, FileMeta::default());
+        }
+        req
+    }
+
+    /// The predicate is the whole back-out story: whatever turns it off must
+    /// also turn off the memory reservation, or admission and routing disagree.
+    #[test]
+    fn test_memory_size_falls_back_to_double_input_when_not_streaming() {
+        let streaming = request_with(ReadableSize::mb(256).0, true);
+        // Not streaming, for each of the three reasons in `streaming_source_for`.
+        assert_eq!(
+            streaming.memory_size(0, ReadableSize::mb(4).0),
+            ReadableSize::mb(512).0,
+            "prefetch-segments = 0 must reserve the whole-file amount"
+        );
+        assert_eq!(
+            request_with(ReadableSize::mb(256).0, false).memory_size(2, ReadableSize::mb(4).0),
+            ReadableSize::mb(512).0,
+            "an old server sending no input_files must reserve the whole-file amount"
+        );
+        // Streaming reserves less than the whole-file amount for the same input.
+        assert!(streaming.memory_size(2, ReadableSize::mb(4).0) < ReadableSize::mb(512).0);
+    }
     use kvproto::coprocessor::Request;
     use tipb::{ExecType, Executor, TopN};
 
@@ -1128,44 +1162,5 @@ mod tests {
         assert!(!set_topn_paging_size(&mut req, 50_000));
         assert_eq!(req.get_paging_size(), 50_000);
         assert_eq!(req.get_data(), &[0xff]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use kvengine::{CompactionType, FileMeta};
-
-    use super::*;
-
-    fn request_with(input_size: u64, with_meta: bool) -> CompactionRequest {
-        let mut req = CompactionRequest {
-            input_size,
-            compaction_tp: CompactionType::Major(Default::default()),
-            ..Default::default()
-        };
-        if with_meta {
-            req.add_input_file(1, FileMeta::default());
-        }
-        req
-    }
-
-    /// The predicate is the whole back-out story: whatever turns it off must
-    /// also turn off the memory reservation, or admission and routing disagree.
-    #[test]
-    fn test_memory_size_falls_back_to_double_input_when_not_streaming() {
-        let streaming = request_with(ReadableSize::mb(256).0, true);
-        // Not streaming, for each of the three reasons in `streaming_source_for`.
-        assert_eq!(
-            streaming.memory_size(0, ReadableSize::mb(4).0),
-            ReadableSize::mb(512).0,
-            "prefetch-segments = 0 must reserve the whole-file amount"
-        );
-        assert_eq!(
-            request_with(ReadableSize::mb(256).0, false).memory_size(2, ReadableSize::mb(4).0),
-            ReadableSize::mb(512).0,
-            "an old server sending no input_files must reserve the whole-file amount"
-        );
-        // Streaming reserves less than the whole-file amount for the same input.
-        assert!(streaming.memory_size(2, ReadableSize::mb(4).0) < ReadableSize::mb(512).0);
     }
 }
