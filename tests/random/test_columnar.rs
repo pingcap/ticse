@@ -78,10 +78,72 @@ const FULLTEXT_TAGS: &[&str] = &[
 ];
 const FULLTEXT_LANG_CODES: &[&str] = &["ja", "zh", "en"];
 const FULLTEXT_EXTRA_WORDS: &[&str] = &["premium", "wireless", "降噪", "长续航", "audio", "smart"];
+const LEGACY_FULLTEXT_QUERY_COLUMNS: &[&str] = &["description"];
+const MULTI_COLUMN_FULLTEXT_QUERY_COLUMNS: &[&str] = &["title", "description"];
+const MULTI_COLUMN_FULLTEXT_TEXT_PARSERS: &[&str] = &[
+    "STANDARD",
+    "MULTILINGUAL",
+    "NGRAM(MIN_GRAM = 2, MAX_GRAM = 4)",
+];
 
 // Generate a random vector dimension between 1 and 64.
 lazy_static::lazy_static! {
     static ref VECTOR_DIMENSION: u32 = rand::random::<u32>() % 64 + 1;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FulltextIndexMode {
+    LegacySingleColumn,
+    MultiColumn,
+}
+
+impl FulltextIndexMode {
+    fn new(enable_multi_column: bool) -> Self {
+        if enable_multi_column {
+            Self::MultiColumn
+        } else {
+            Self::LegacySingleColumn
+        }
+    }
+
+    fn query_columns(self) -> &'static [&'static str] {
+        match self {
+            Self::LegacySingleColumn => LEGACY_FULLTEXT_QUERY_COLUMNS,
+            Self::MultiColumn => MULTI_COLUMN_FULLTEXT_QUERY_COLUMNS,
+        }
+    }
+}
+
+fn fulltext_table_ddl(index_mode: FulltextIndexMode) -> String {
+    let fulltext_index = match index_mode {
+        FulltextIndexMode::LegacySingleColumn => {
+            "FULLTEXT INDEX idx_fulltext (description) WITH PARSER MULTILINGUAL".to_string()
+        }
+        FulltextIndexMode::MultiColumn => {
+            let text_parser = MULTI_COLUMN_FULLTEXT_TEXT_PARSERS
+                .choose(&mut rand::thread_rng())
+                .unwrap();
+            format!(
+                "FULLTEXT INDEX idx_fulltext (
+                    title WITH ({text_parser}),
+                    description WITH ({text_parser}),
+                    tags WITH (EXACT),
+                    lang WITH (EXACT)
+                )"
+            )
+        }
+    };
+    format!(
+        "create table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT,
+            tags VARCHAR(128),
+            lang VARCHAR(8),
+            created_at DATETIME,
+            {fulltext_index}
+            )"
+    )
 }
 
 pub(crate) async fn prepare_columnar(
@@ -91,6 +153,7 @@ pub(crate) async fn prepare_columnar(
     vector_common_handle: bool,
     enable_vector_workload: bool,
     enable_fulltext_workload: bool,
+    enable_multi_column_fulltext_workload: bool,
 ) {
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
@@ -104,6 +167,7 @@ pub(crate) async fn prepare_columnar(
     let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
     info!("{} prepare columnar table", tag);
+    let fulltext_index_mode = FulltextIndexMode::new(enable_multi_column_fulltext_workload);
 
     let decimal_precision: u8 = rand::random::<u8>() % 50 + 10;
     let decimal_points: u8 = rand::random::<u8>() % decimal_precision.min(10);
@@ -176,17 +240,11 @@ pub(crate) async fn prepare_columnar(
     }
 
     if enable_fulltext_workload {
-        sqls.push(format!(
-            "create table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            title TEXT NOT NULL,
-            description TEXT,
-            tags VARCHAR(128),
-            lang VARCHAR(8),
-            created_at DATETIME,
-            FULLTEXT INDEX idx_fulltext (description) WITH PARSER MULTILINGUAL
-            )"
-        ));
+        info!(
+            "{} prepare fulltext table with mode {:?}",
+            tag, fulltext_index_mode
+        );
+        sqls.push(fulltext_table_ddl(fulltext_index_mode));
         sqls.push(format!(
             "alter table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` set tiflash replica 1"
         ));
@@ -331,9 +389,15 @@ pub(crate) async fn run_columnar_workload(
         info!("run_columnar_workload, run fulltext search workload");
         let pool_copy = pool.clone();
         let running_copy = running.clone();
+        let fulltext_index_mode =
+            FulltextIndexMode::new(switches.enable_columnar_multi_column_fulltext_workload);
         handles.push(tokio::spawn(async move {
-            let fulltext_workload =
-                FulltextSearchWorkload::new(pool_copy, running_copy, keyspace_id);
+            let fulltext_workload = FulltextSearchWorkload::new(
+                pool_copy,
+                running_copy,
+                keyspace_id,
+                fulltext_index_mode,
+            );
             fulltext_workload.run_workload().await;
         }));
     }
@@ -2023,7 +2087,7 @@ struct FulltextDocument {
 }
 
 impl FulltextDocument {
-    fn random(rng: &mut ThreadRng) -> Self {
+    fn random(rng: &mut ThreadRng, index_mode: FulltextIndexMode) -> Self {
         let base_title = FULLTEXT_SAMPLE_TITLES.choose(rng).unwrap();
         let snippet = FULLTEXT_SAMPLE_TITLES.choose(rng).unwrap();
         let keyword = FULLTEXT_QUERY_KEYWORDS.choose(rng).unwrap();
@@ -2033,12 +2097,15 @@ impl FulltextDocument {
             "{snippet} {keyword} {extra_word} {}",
             random_str(rng, 8, true)
         );
-        let tags = format!(
-            "{}|{}|{}",
-            FULLTEXT_TAGS.choose(rng).unwrap(),
-            FULLTEXT_TAGS.choose(rng).unwrap(),
-            keyword
-        );
+        let tags = match index_mode {
+            FulltextIndexMode::LegacySingleColumn => format!(
+                "{}|{}|{}",
+                FULLTEXT_TAGS.choose(rng).unwrap(),
+                FULLTEXT_TAGS.choose(rng).unwrap(),
+                keyword
+            ),
+            FulltextIndexMode::MultiColumn => FULLTEXT_TAGS.choose(rng).unwrap().to_string(),
+        };
         let lang = FULLTEXT_LANG_CODES.choose(rng).unwrap().to_string();
         let created_at =
             NaiveDateTime::from_timestamp_opt(rng.gen_range(1_577_836_800..1_893_456_000), 0)
@@ -2053,20 +2120,33 @@ impl FulltextDocument {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FulltextExactFilter {
+    column: &'static str,
+    value: &'static str,
+}
+
 struct FulltextSearchWorkload {
     pool: Pool<MySql>,
     running: Running,
     keyspace_id: u32,
     max_id: Arc<AtomicU64>,
+    index_mode: FulltextIndexMode,
 }
 
 impl FulltextSearchWorkload {
-    fn new(pool: Pool<MySql>, running: Running, keyspace_id: u32) -> Self {
+    fn new(
+        pool: Pool<MySql>,
+        running: Running,
+        keyspace_id: u32,
+        index_mode: FulltextIndexMode,
+    ) -> Self {
         Self {
             pool,
             running,
             keyspace_id,
             max_id: Arc::new(AtomicU64::new(0)),
+            index_mode,
         }
     }
 
@@ -2076,12 +2156,16 @@ impl FulltextSearchWorkload {
             running: self.running.clone(),
             keyspace_id: self.keyspace_id,
             max_id: self.max_id.clone(),
+            index_mode: self.index_mode,
         }
     }
 
     async fn run_workload(&self) {
         let tag = format!("fulltext-workload-{}", self.keyspace_id);
-        info!("{} starting fulltext workload", tag);
+        info!(
+            "{} starting fulltext workload with mode {:?}",
+            tag, self.index_mode
+        );
         let mut handles = Vec::new();
 
         let self_clone = self.clone_for_workload();
@@ -2125,7 +2209,7 @@ impl FulltextSearchWorkload {
     fn generate_insert_sqls(&self, rng: &mut ThreadRng) -> Vec<String> {
         (0..FULLTEXT_INSERT_BATCH_SIZE)
             .map(|_| {
-                let document = FulltextDocument::random(rng);
+                let document = FulltextDocument::random(rng, self.index_mode);
                 let created_at = document.created_at.format("%Y-%m-%d %H:%M:%S");
                 format!(
                     "INSERT INTO `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
@@ -2170,12 +2254,16 @@ impl FulltextSearchWorkload {
     }
 
     async fn run_single_search_round(&self, tag: &str) -> Result<()> {
-        let keyword = {
+        let (keyword, query_column, exact_filter) = {
             let mut rng = rand::thread_rng();
-            FULLTEXT_QUERY_KEYWORDS
-                .choose(&mut rng)
-                .unwrap()
-                .to_string()
+            (
+                FULLTEXT_QUERY_KEYWORDS
+                    .choose(&mut rng)
+                    .unwrap()
+                    .to_string(),
+                self.random_query_column(&mut rng),
+                self.random_exact_filter(&mut rng),
+            )
         };
 
         let mut tx = self
@@ -2183,23 +2271,32 @@ impl FulltextSearchWorkload {
             .begin()
             .await
             .context("fulltext search begin tx")?;
-        let fts_sql = self.build_search_sql(&keyword, "description");
+        info!(
+            "{} fulltext search round, keyword={}, column={}, exact_filter={:?}",
+            tag, keyword, query_column, exact_filter
+        );
+        let fts_sql = self.build_search_sql(&keyword, query_column, exact_filter.as_ref());
 
         let fts_rows = crate::sql_util::query(&fts_sql)
             .fetch_all(&mut *tx)
             .await
-            .with_context(|| format!("column search keyword {}", keyword))?;
+            .with_context(|| format!("column search keyword {} on {}", keyword, query_column))?;
 
-        let fts_count: i64 = crate::sql_util::query(self.build_count_sql(&keyword, "description"))
-            .fetch_one(&mut *tx)
-            .await
-            .with_context(|| format!("column count keyword {}", keyword))?
-            .get("cnt");
+        let fts_count: i64 = crate::sql_util::query(self.build_count_sql(
+            &keyword,
+            query_column,
+            exact_filter.as_ref(),
+        ))
+        .fetch_one(&mut *tx)
+        .await
+        .with_context(|| format!("column count keyword {} on {}", keyword, query_column))?
+        .get("cnt");
         if fts_count != fts_rows.len() as i64 {
             error!(
-                "{} fts search keyword {} result count mismatch, fts count: {}, fts rows count: {}",
+                "{} fts search keyword {} on {} result count mismatch, fts count: {}, fts rows count: {}",
                 tag,
                 keyword,
+                query_column,
                 fts_count,
                 fts_rows.len()
             );
@@ -2207,78 +2304,93 @@ impl FulltextSearchWorkload {
             let new_fts_rows = crate::sql_util::query(&fts_sql)
                 .fetch_all(&mut *tx)
                 .await
-                .with_context(|| format!("column search keyword {}", keyword))?;
+                .with_context(|| {
+                    format!("column search keyword {} on {}", keyword, query_column)
+                })?;
             // Dump the inconsistent rows.
             if fts_rows.len() != new_fts_rows.len() {
                 info!(
-                    "{} fts search keyword {} result count mismatch, fts rows count: {}, new fts rows count: {}",
+                    "{} fts search keyword {} on {} result count mismatch, fts rows count: {}, new fts rows count: {}",
                     tag,
                     keyword,
+                    query_column,
                     fts_rows.len(),
                     new_fts_rows.len()
                 );
                 for row in &fts_rows {
                     let id: i64 = row.get("id");
-                    let description: String = row.get("description");
-                    info!("  [OLD] id={}, description={}", id, description);
+                    let indexed_text: String = row.get("indexed_text");
+                    info!("  [OLD] id={}, indexed_text={}", id, indexed_text);
                 }
                 for row in &new_fts_rows {
                     let id: i64 = row.get("id");
-                    let description: String = row.get("description");
-                    info!("  [NEW] id={}, description={}", id, description);
+                    let indexed_text: String = row.get("indexed_text");
+                    info!("  [NEW] id={}, indexed_text={}", id, indexed_text);
                 }
             }
             assert_eq!(
                 new_fts_rows.len(),
                 fts_count as usize,
-                "fts search keyword {} result count mismatch, fts count: {}, fts rows count: {}",
+                "fts search keyword {} on {} result count mismatch, fts count: {}, fts rows count: {}",
                 keyword,
+                query_column,
                 fts_count,
                 new_fts_rows.len()
             );
         }
 
         info!(
-            "{} fts search keyword {} result count: {}",
-            tag, keyword, fts_count
+            "{} fts search keyword {} on {} result count: {}",
+            tag, keyword, query_column, fts_count
         );
 
         // For keyword "bluetooth", we query use `like` to check the result.
         if keyword == "bluetooth" {
+            let escaped_keyword = escape_sql_string(&keyword);
+            let exact_filter_clause = Self::build_exact_filter_clause(exact_filter.as_ref());
             let like_sql = format!(
-                "SELECT id, description FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE description LIKE '%{}%' COLLATE utf8mb4_general_ci ORDER BY id ASC",
-                keyword
+                "SELECT id, {column} AS indexed_text FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                WHERE {column} LIKE '%{keyword}%' COLLATE utf8mb4_general_ci{exact_filter_clause} \
+                ORDER BY id ASC",
+                column = query_column,
+                keyword = escaped_keyword
             );
             let like_rows: Vec<_> = crate::sql_util::query(&like_sql)
                 .fetch_all(&mut *tx)
                 .await
-                .with_context(|| format!("like search keyword {}", keyword))?;
+                .with_context(|| format!("like search keyword {} on {}", keyword, query_column))?;
             let like_count = like_rows.len() as i64;
 
             info!(
-                "{} like search keyword {} result count: {}, fts count: {}",
-                tag, keyword, like_count, fts_count
+                "{} like search keyword {} on {} result count: {}, fts count: {}",
+                tag, keyword, query_column, like_count, fts_count
             );
 
             if like_count != fts_count {
-                info!("{} like search results for '{}':", tag, keyword);
+                info!(
+                    "{} like search results for '{}' on {}:",
+                    tag, keyword, query_column
+                );
                 for row in &like_rows {
                     let id: i64 = row.get("id");
-                    let description: String = row.get("description");
-                    info!("  [LIKE] id={}, description={}", id, description);
+                    let indexed_text: String = row.get("indexed_text");
+                    info!("  [LIKE] id={}, indexed_text={}", id, indexed_text);
                 }
-                info!("{} fts search results for '{}':", tag, keyword);
+                info!(
+                    "{} fts search results for '{}' on {}:",
+                    tag, keyword, query_column
+                );
                 for row in &fts_rows {
                     let id: i64 = row.get("id");
-                    let description: String = row.get("description");
-                    info!("  [FTS] id={}, description={}", id, description);
+                    let indexed_text: String = row.get("indexed_text");
+                    info!("  [FTS] id={}, indexed_text={}", id, indexed_text);
                 }
             }
 
             assert_eq!(
                 like_count, fts_count,
-                "like search keyword {} result count mismatch, fts count: {}, like count: {}",
-                keyword, fts_count, like_count
+                "like search keyword {} on {} result count mismatch, fts count: {}, like count: {}",
+                keyword, query_column, fts_count, like_count
             );
         }
 
@@ -2286,24 +2398,68 @@ impl FulltextSearchWorkload {
         Ok(())
     }
 
-    fn build_search_sql(&self, keyword: &str, column: &str) -> String {
+    fn random_query_column(&self, rng: &mut ThreadRng) -> &'static str {
+        self.index_mode.query_columns().choose(rng).unwrap()
+    }
+
+    fn random_exact_filter(&self, rng: &mut ThreadRng) -> Option<FulltextExactFilter> {
+        if self.index_mode == FulltextIndexMode::LegacySingleColumn {
+            return None;
+        }
+
+        if rng.gen_bool(0.5) {
+            Some(FulltextExactFilter {
+                column: "tags",
+                value: FULLTEXT_TAGS.choose(rng).unwrap(),
+            })
+        } else {
+            Some(FulltextExactFilter {
+                column: "lang",
+                value: FULLTEXT_LANG_CODES.choose(rng).unwrap(),
+            })
+        }
+    }
+
+    fn build_exact_filter_clause(exact_filter: Option<&FulltextExactFilter>) -> String {
+        exact_filter.map_or_else(String::new, |filter| {
+            format!(
+                " AND {} = '{}'",
+                filter.column,
+                escape_sql_string(filter.value)
+            )
+        })
+    }
+
+    fn build_search_sql(
+        &self,
+        keyword: &str,
+        column: &str,
+        exact_filter: Option<&FulltextExactFilter>,
+    ) -> String {
         let escaped_keyword = escape_sql_string(keyword);
+        let exact_filter_clause = Self::build_exact_filter_clause(exact_filter);
         format!(
-            "SELECT id, description, fts_match_word('{keyword}', {column}) AS score \
+            "SELECT id, {column} AS indexed_text, fts_match_word('{keyword}', {column}) AS score \
             FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
-            WHERE fts_match_word('{keyword}', {column}) \
+            WHERE fts_match_word('{keyword}', {column}){exact_filter_clause} \
             ORDER BY id ASC",
             keyword = escaped_keyword,
             column = column
         )
     }
 
-    fn build_count_sql(&self, keyword: &str, column: &str) -> String {
+    fn build_count_sql(
+        &self,
+        keyword: &str,
+        column: &str,
+        exact_filter: Option<&FulltextExactFilter>,
+    ) -> String {
         let escaped_keyword = escape_sql_string(keyword);
+        let exact_filter_clause = Self::build_exact_filter_clause(exact_filter);
         format!(
             "SELECT COUNT(*) as cnt \
             FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
-            WHERE fts_match_word('{keyword}', {column})",
+            WHERE fts_match_word('{keyword}', {column}){exact_filter_clause}",
             keyword = escaped_keyword,
             column = column
         )
