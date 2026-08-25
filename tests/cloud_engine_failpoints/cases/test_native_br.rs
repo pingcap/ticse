@@ -27,14 +27,16 @@ use kvproto::{
 };
 use native_br::{
     archive, backup,
+    common::send_request_to_store,
     packing::CopiedPackedBackup,
     restore::RestoreConfig,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
-use pd_client::PdClient;
+use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use rand::Rng;
-use security::{SecurityConfig, SecurityManager};
+use rfengine::service_worker::DfsWorkerStatus;
+use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, TryWaiter, alloc_node_id,
     alloc_node_id_vec,
@@ -42,6 +44,7 @@ use test_cloud_server::{
         ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt, RequestOptions,
         TxnMutations, TxnWriteMethod,
     },
+    keyspace::CreateKeyspaceOptions,
     oss::prepare_dfs,
     util::Mutation,
 };
@@ -55,6 +58,60 @@ use crate::cases::{cfg_notify_once, i_to_keyspace_key, new_security_config, rand
 
 const TEST_CMEK_ID: &str = "random";
 const TEST_CMEK_VENDOR: &str = "test";
+
+async fn set_lightweight_backup(cluster: &ServerCluster, enabled: bool) {
+    let pd_client = cluster.get_pd_client();
+    let security_mgr = pd_client.get_security_mgr();
+    let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
+    let change = serde_json::json!({"rfengine.lightweight-backup": enabled});
+    for store in get_all_stores_except_tiflash_async(pd_client.as_ref(), true)
+        .await
+        .unwrap()
+    {
+        let uri = security_mgr
+            .build_uri(format!("{}/config", store.status_address))
+            .unwrap();
+        let request = hyper::Request::post(uri)
+            .body(hyper::Body::from(serde_json::to_vec(&change).unwrap()))
+            .unwrap();
+        send_request_to_store(request, &store, &http_client, Duration::from_secs(30))
+            .await
+            .unwrap();
+    }
+}
+
+async fn all_dfs_workers_match(
+    cluster: &ServerCluster,
+    expected: impl Fn(DfsWorkerStatus) -> bool,
+) -> bool {
+    let pd_client = cluster.get_pd_client();
+    let security_mgr = pd_client.get_security_mgr();
+    let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
+    let stores = get_all_stores_except_tiflash_async(pd_client.as_ref(), true)
+        .await
+        .unwrap();
+    if stores.is_empty() {
+        return false;
+    }
+    for store in stores {
+        let uri = security_mgr
+            .build_uri(format!("{}/rfengine/dfs_worker", store.status_address))
+            .unwrap();
+        let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
+        let Ok((_, body)) =
+            send_request_to_store(request, &store, &http_client, Duration::from_secs(30)).await
+        else {
+            return false;
+        };
+        let Ok(status) = serde_json::from_slice(&body) else {
+            return false;
+        };
+        if !expected(status) {
+            return false;
+        }
+    }
+    true
+}
 
 #[test]
 fn test_backup_on_scaling_up() {
@@ -347,10 +404,11 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
 
-    let mock_get_keyspace_fp = "pd_ctl::mock_get_keyspace_by_name";
-    let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
     let mock_get_keyspace_offline_pd = "offline_pd::mock_get_keyspace_by_name";
+    let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
+    let fail_load_keyspace = "test_pd::load_keyspace";
     fail::cfg(mock_get_keyspace_offline_pd, "return").unwrap();
+    fail::cfg(fail_load_keyspace, "return").unwrap();
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -375,6 +433,20 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 
     let pd_client = cluster.get_pd_client();
     let cluster_id = pd_client.get_cluster_id().unwrap();
+
+    // Register both fixed IDs in mock PD, not just their Region boundaries.
+    // Cross-keyspace restore synchronizes the target encryption config through
+    // PD after retaining the restored files.
+    assert_eq!(
+        cluster.keyspace_manager().new_keyspace_id(KEYSPACE_B_ID),
+        KEYSPACE_B_ID
+    );
+    cluster.keyspace_manager().create_keyspaces(
+        &[KEYSPACE_A_ID, KEYSPACE_B_ID],
+        vec![format!("ks{KEYSPACE_A_ID}"), format!("ks{KEYSPACE_B_ID}")],
+        &CreateKeyspaceOptions::default(),
+        None,
+    );
 
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_A_ID);
@@ -470,8 +542,8 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
         || "restore not error".to_string(),
     );
 
-    // Mock PD control & retry.
-    fail::cfg(mock_get_keyspace_fp, "return").unwrap();
+    // Restore PD keyspace lookup and retry.
+    fail::remove(fail_load_keyspace);
     fail::cfg(mock_no_tiflash, "return").unwrap();
 
     // Restore tikv worker.
@@ -552,7 +624,6 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
         assert_eq!(deleted, 0);
     }
 
-    fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_no_tiflash);
     fail::remove(mock_get_keyspace_offline_pd);
 
@@ -795,6 +866,150 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
+}
+
+#[test]
+fn test_on_demand_backup_restores_disabled_period_writes() {
+    const SOURCE_KEYSPACE_ID: u32 = 1;
+    const RESTORE_KEYSPACE_ID: u32 = 2;
+    const PACK_TASK_ID: u64 = 1;
+    const RESTORE_TASK_ID: u64 = 2;
+    const DATA_LEN: usize = 100;
+    const VALUE_SIZE: usize = 64;
+
+    let mock_get_keyspace = "pd_ctl::mock_get_keyspace_by_name";
+    let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
+    let mock_offline_keyspace = "offline_pd::mock_get_keyspace_by_name";
+    fail::cfg(mock_get_keyspace, "return").unwrap();
+    fail::cfg(mock_no_tiflash, "return").unwrap();
+    fail::cfg(mock_offline_keyspace, "return").unwrap();
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("on_demand_backup_");
+    let nodes = alloc_node_id_vec(3);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(nodes, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = false;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(vec![alloc_node_id()], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let source_keyspace = format!("ks{SOURCE_KEYSPACE_ID}");
+    let restore_keyspace = format!("ks{RESTORE_KEYSPACE_ID}");
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        SOURCE_KEYSPACE_ID,
+        source_keyspace.clone(),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        RESTORE_KEYSPACE_ID,
+        restore_keyspace.clone(),
+        &Default::default(),
+        false,
+    ));
+
+    let cluster_id = cluster.get_pd_client().get_cluster_id().unwrap();
+    let mut br_client = NativeBrSvcClient::new(
+        cluster_id,
+        cluster.tikv_worker_endpoints(),
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+    br_client.set_timeout(Duration::from_secs(30), Duration::from_secs(30));
+    assert!(block_on(all_dfs_workers_match(&cluster, |status| {
+        !status.enabled && !status.running
+    })));
+
+    // Write the only copy of the test data while WAL upload is disabled.
+    let mut client = cluster.new_client();
+    client.split_keyspace(SOURCE_KEYSPACE_ID);
+    client.split_keyspace(RESTORE_KEYSPACE_ID);
+    let source_key = i_to_keyspace_key(SOURCE_KEYSPACE_ID);
+    client.put_kv(0..DATA_LEN, &source_key, random_value::<VALUE_SIZE>);
+    client.verify_data_with_ref_store();
+    let mut expected = client.dump_ref_store();
+    expected.rewrite_keyspace_prefix(RESTORE_KEYSPACE_ID);
+
+    // Compose the on-demand operation through each store's config/status API
+    // and the ordinary instant-backup endpoint.
+    block_on(set_lightweight_backup(&cluster, true));
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || {
+            block_on(all_dfs_workers_match(&cluster, |status| {
+                status.enabled && status.running && status.healthy
+            }))
+        },
+        || "DFS workers did not become ready".to_string(),
+    );
+    let backup = block_on(br_client.create_lightweight_backup_async()).unwrap();
+    block_on(set_lightweight_backup(&cluster, false));
+    assert!(block_on(all_dfs_workers_match(&cluster, |status| {
+        !status.enabled && !status.running
+    })));
+
+    // Pack the backup before restore. Offline packing requires complete WAL
+    // chunks in DFS, so the test cannot pass via the online WAL fallback.
+    block_on(br_client.pack_backup(PACK_TASK_ID, &backup.backup_name, &source_keyspace)).unwrap();
+    TryWaiter::timeout(60).interval(1).must_wait(
+        || {
+            let task = block_on(br_client.get_task_status(PACK_TASK_ID)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "packing on-demand backup failed: {:?}",
+                task.state()
+            );
+            task.state().is_done()
+        },
+        || "packing on-demand backup did not finish".to_string(),
+    );
+    let pack_task = block_on(br_client.get_task_status(PACK_TASK_ID)).unwrap();
+    let TaskState::Done { info } = pack_task.state() else {
+        unreachable!()
+    };
+    let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
+
+    // Restore the packed backup into a separate keyspace. This path only uses
+    // the WAL materialized by packing and cannot read the source stores' WAL.
+    block_on(br_client.restore_packed_backup(
+        RESTORE_TASK_ID,
+        &packed_backup.path,
+        &restore_keyspace,
+        None,
+    ))
+    .unwrap();
+    TryWaiter::timeout(60).interval(1).must_wait(
+        || {
+            let task = block_on(br_client.get_task_status(RESTORE_TASK_ID)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "restore from packed on-demand backup failed: {:?}",
+                task.state()
+            );
+            task.state().is_done()
+        },
+        || "restore from packed on-demand backup did not finish".to_string(),
+    );
+
+    let (existed, deleted) = client
+        .verify_data_with_given_ref_store(&expected, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(existed, DATA_LEN);
+    assert_eq!(deleted, 0);
+    assert!(block_on(all_dfs_workers_match(&cluster, |status| {
+        !status.enabled && !status.running
+    })));
+
+    fail::remove(mock_get_keyspace);
+    fail::remove(mock_no_tiflash);
+    fail::remove(mock_offline_keyspace);
+    cluster.stop();
+    oss.shutdown();
 }
 
 #[test]
