@@ -1,0 +1,10 @@
+services:
+  tikv-worker:
+    # Keep the default worker config untouched. This override is accepted only
+    # by a debug build because it enables an unauthenticated test endpoint.
+    image: ${TIKV_COMPOSE_IMAGE:?set TIKV_COMPOSE_IMAGE to a local debug image}
+    command: ["-ec", "mkdir -p /var/lib/tikv-worker /var/log/tikv-worker && exec /tikv-worker --config /etc/tikv-worker/classic-restore.toml --log-file /var/log/tikv-worker/tikv-worker.log"]
+    ports:
+      - "127.0.0.1:${CLASSIC_RESTORE_WORKER_PORT:-19000}:19000"
+    volumes:
+      - ./configs/tikv-worker-classic-restore.toml:/etc/tikv-worker/classic-restore.toml:ro

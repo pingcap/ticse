@@ -17,7 +17,7 @@ pub(crate) use runtime::ClassicRestoreRuntime;
 pub(crate) use service::{ClassicRestoreServiceError, ClassicRestoreShutdownOutcome};
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 
 pub use cse_build::{RewrittenLegacySsts, build_cse_ssts_from_rewritten_legacy};
 pub use prepare_execution::{PublishedPrepareExecution, prepare_execution};

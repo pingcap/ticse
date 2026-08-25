@@ -1386,6 +1386,9 @@ fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
 }
 
 #[cfg(test)]
+mod classic_restore_integration_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{
         Arc,

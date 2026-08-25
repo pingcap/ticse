@@ -30,6 +30,7 @@ http = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
 k8s-openapi = { workspace = true }
+keys = { workspace = true }
 kube = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
@@ -80,7 +81,6 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 [dev-dependencies]
 encryption = { workspace = true }
 external_storage_export = { workspace = true }
-keys = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 legacy_sst = { workspace = true }
 rand = "0.8.3"

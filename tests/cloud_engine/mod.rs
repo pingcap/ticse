@@ -26,6 +26,7 @@ use tokio::runtime::Runtime;
 mod backup;
 mod builtin_dfs;
 mod cdc;
+mod classic_restore_prepare;
 mod columnar;
 mod delete_range;
 mod delta_scanner;

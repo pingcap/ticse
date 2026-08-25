@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     convert::{TryFrom, TryInto},
     fmt,
+    ops::Bound,
 };
 
 use engine_traits::{CF_DEFAULT, CF_WRITE};
@@ -330,6 +331,7 @@ fn validate_source_ssts(
     cipher: Option<&CipherInfo>,
 ) -> Result<(), PrepareRequestError> {
     let mut seen = HashSet::with_capacity(source_ssts.len());
+    let mut has_write_sst = false;
     for source in source_ssts {
         if source.get_name().is_empty()
             || source.get_name().len() > MAX_OBJECT_NAME_BYTES
@@ -340,6 +342,9 @@ fn validate_source_ssts(
             || !source.has_rewrite_rule()
             || source.get_range().get_start().len() > MAX_KEY_BYTES
             || source.get_range().get_end().len() > MAX_KEY_BYTES
+            || (!source.get_range().get_start().is_empty()
+                && !source.get_range().get_end().is_empty()
+                && source.get_range().get_start() >= source.get_range().get_end())
             || source.get_rewrite_rule().get_old_key_prefix().len() > MAX_KEY_BYTES
             || source.get_rewrite_rule().get_new_key_prefix().len() > MAX_KEY_BYTES
             || source.get_cipher_iv().len() > MAX_KEY_BYTES
@@ -349,9 +354,16 @@ fn validate_source_ssts(
         reject_unknown(source)?;
         reject_unknown(source.get_range())?;
         reject_unknown(source.get_rewrite_rule())?;
+        if source.get_rewrite_rule().get_ignore_after_timestamp() != 0
+            || source.get_rewrite_rule().get_ignore_before_timestamp() != 0
+        {
+            return Err(PrepareRequestError::unsupported());
+        }
         if !seen.insert((source.get_name(), source.get_cf_name())) {
             return Err(PrepareRequestError::invalid());
         }
+        validate_rewrite_range(source)?;
+        has_write_sst |= source.get_cf_name() == CF_WRITE;
         if cipher.is_some() && source.get_cipher_iv().len() != 16 {
             return Err(PrepareRequestError::invalid());
         }
@@ -359,7 +371,42 @@ fn validate_source_ssts(
             return Err(PrepareRequestError::invalid());
         }
     }
+    if !has_write_sst {
+        return Err(PrepareRequestError::invalid());
+    }
     checked_source_length(source_ssts)?;
+    Ok(())
+}
+
+fn validate_rewrite_range(source: &wire::SourceSstV1) -> Result<(), PrepareRequestError> {
+    let range = source.get_range();
+    let rewrite = source.get_rewrite_rule();
+    let start = if range.get_start().is_empty() {
+        Bound::Unbounded
+    } else {
+        Bound::Included(range.get_start())
+    };
+    let end = if range.get_end().is_empty() {
+        Bound::Unbounded
+    } else {
+        Bound::Excluded(range.get_end())
+    };
+
+    // download_ext reverses the Region range from the rewritten keyspace back
+    // into the source keyspace before iterating the downloaded SST. Prove that
+    // operation can succeed while request validation is still pure and IO-free.
+    keys::rewrite::rewrite_prefix_of_start_bound(
+        rewrite.get_new_key_prefix(),
+        rewrite.get_old_key_prefix(),
+        start,
+    )
+    .map_err(|_| PrepareRequestError::invalid())?;
+    keys::rewrite::rewrite_prefix_of_end_bound(
+        rewrite.get_new_key_prefix(),
+        rewrite.get_old_key_prefix(),
+        end,
+    )
+    .map_err(|_| PrepareRequestError::invalid())?;
     Ok(())
 }
 
@@ -532,14 +579,20 @@ fn build_download_plan(
     let region_epoch = task_spec.get_region_epoch().clone();
     let mut ssts = Vec::with_capacity(task_spec.get_source_ssts().len());
     for mut source in task_spec.take_source_ssts().into_vec() {
+        let importer_range = source.take_range();
+        // Classic restore crops transactional source SSTs to a logical
+        // [start, end) Region range. An empty end is the unbounded sentinel;
+        // every nonempty end is passed to download_ext as an explicit
+        // exclusive bound before Keyspace MVCC encoding.
+        let importer_end_exclusive = !importer_range.get_end().is_empty();
         let mut importer_meta = SstMeta::new();
         importer_meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
-        importer_meta.set_range(source.take_range());
+        importer_meta.set_range(importer_range);
         importer_meta.set_length(source.get_length());
         importer_meta.set_cf_name(source.take_cf_name());
         importer_meta.set_region_id(region_id);
         importer_meta.set_region_epoch(region_epoch.clone());
-        importer_meta.set_end_key_exclusive(false);
+        importer_meta.set_end_key_exclusive(importer_end_exclusive);
         importer_meta.set_api_version(api_version);
         importer_meta.set_cipher_iv(source.take_cipher_iv());
         ssts.push(LegacySstDownloadInput {
@@ -1245,7 +1298,7 @@ mod tests {
                 assert_eq!(meta.get_region_epoch().get_conf_ver(), 7);
                 assert_eq!(meta.get_region_epoch().get_version(), 9);
                 assert_eq!(meta.get_api_version(), api_version);
-                assert!(!meta.get_end_key_exclusive());
+                assert!(meta.get_end_key_exclusive());
                 assert_eq!(meta.get_range().get_start(), b"new/a");
                 assert_eq!(meta.get_range().get_end(), b"new/z");
                 assert_eq!(input.rewrite_rule.get_old_key_prefix(), b"old/");
@@ -1258,6 +1311,44 @@ mod tests {
             assert_eq!(plan.ssts[1].object_name, "data/default.sst");
             assert_eq!(plan.ssts[1].importer_meta.get_cf_name(), CF_DEFAULT);
             assert_eq!(plan.ssts[1].importer_meta.get_length(), 202);
+        }
+    }
+
+    #[test]
+    fn test_decode_keeps_empty_crop_bounds_unbounded_for_importer() {
+        let mut task = task_spec(ApiVersion::V2);
+        for source in task.mut_source_ssts().iter_mut() {
+            source.mut_range().clear_start();
+            source.mut_range().clear_end();
+        }
+        let decoded = decode_request(&request_for_task(&task)).unwrap();
+
+        for input in &decoded.download_plan().ssts {
+            assert!(input.importer_meta.get_range().get_start().is_empty());
+            assert!(input.importer_meta.get_range().get_end().is_empty());
+            assert!(!input.importer_meta.get_end_key_exclusive());
+        }
+    }
+
+    #[test]
+    fn test_decode_accepts_rewrite_successor_and_one_sided_unbounded_ranges() {
+        let mut successor = task_spec(ApiVersion::V1);
+        for source in successor.mut_source_ssts().iter_mut() {
+            let end = keys::next_key(source.get_rewrite_rule().get_new_key_prefix());
+            source.mut_range().set_end(end);
+        }
+        decode_request(&request_for_task(&successor)).unwrap();
+
+        for clear_start in [true, false] {
+            let mut task = task_spec(ApiVersion::V1);
+            for source in task.mut_source_ssts().iter_mut() {
+                if clear_start {
+                    source.mut_range().clear_start();
+                } else {
+                    source.mut_range().clear_end();
+                }
+            }
+            decode_request(&request_for_task(&task)).unwrap();
         }
     }
 
@@ -1365,6 +1456,63 @@ mod tests {
         );
         let mut task = task_spec(ApiVersion::V1);
         task.mut_source_ssts()[0].clear_rewrite_rule();
+        assert_error_kind(
+            &request_for_task(&task),
+            PrepareRequestErrorKind::InvalidArgument,
+        );
+        let mut task = task_spec(ApiVersion::V1);
+        task.mut_source_ssts()[0]
+            .mut_range()
+            .set_start(b"new/z".to_vec());
+        task.mut_source_ssts()[0]
+            .mut_range()
+            .set_end(b"new/a".to_vec());
+        assert_error_kind(
+            &request_for_task(&task),
+            PrepareRequestErrorKind::InvalidArgument,
+        );
+        let mut task = task_spec(ApiVersion::V1);
+        task.mut_source_ssts()[0]
+            .mut_range()
+            .set_end(b"new/a".to_vec());
+        assert_error_kind(
+            &request_for_task(&task),
+            PrepareRequestErrorKind::InvalidArgument,
+        );
+        let mut task = task_spec(ApiVersion::V1);
+        task.mut_source_ssts()[0]
+            .mut_range()
+            .set_start(b"a".to_vec());
+        assert_error_kind(
+            &request_for_task(&task),
+            PrepareRequestErrorKind::InvalidArgument,
+        );
+        let mut task = task_spec(ApiVersion::V1);
+        task.mut_source_ssts()[0].mut_range().set_end(b"z".to_vec());
+        assert_error_kind(
+            &request_for_task(&task),
+            PrepareRequestErrorKind::InvalidArgument,
+        );
+        let mut task = task_spec(ApiVersion::V1);
+        task.mut_source_ssts()[0]
+            .mut_rewrite_rule()
+            .set_ignore_after_timestamp(1);
+        assert_error_kind(
+            &request_for_task(&task),
+            PrepareRequestErrorKind::Unsupported,
+        );
+        let mut task = task_spec(ApiVersion::V1);
+        task.mut_source_ssts()[0]
+            .mut_rewrite_rule()
+            .set_ignore_before_timestamp(1);
+        assert_error_kind(
+            &request_for_task(&task),
+            PrepareRequestErrorKind::Unsupported,
+        );
+        let mut task = task_spec(ApiVersion::V1);
+        for source in task.mut_source_ssts().iter_mut() {
+            source.set_cf_name(CF_DEFAULT.to_owned());
+        }
         assert_error_kind(
             &request_for_task(&task),
             PrepareRequestErrorKind::InvalidArgument,

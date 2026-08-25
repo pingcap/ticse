@@ -15,6 +15,7 @@ use sst_importer::{SstImporter, sst_importer::DownloadExt, sst_meta_to_path};
 use tikv_util::{box_err, time::Limiter};
 
 use super::{RewrittenLegacySsts, build_cse_ssts_from_rewritten_legacy};
+use crate::metrics::CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL;
 
 /// Source settings shared by every legacy SST in one download plan.
 pub struct LegacySourceContext {
@@ -218,6 +219,10 @@ fn validate_download_plan(
 pub(super) struct ImporterFilesCleanup {
     importer: Arc<SstImporter>,
     metas: Vec<SstMeta>,
+    #[cfg(test)]
+    delete_for_test: Option<Arc<dyn Fn(&SstMeta) -> bool + Send + Sync>>,
+    #[cfg(test)]
+    observe_drop_for_test: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl ImporterFilesCleanup {
@@ -225,6 +230,28 @@ impl ImporterFilesCleanup {
         Self {
             importer,
             metas: Vec::new(),
+            #[cfg(test)]
+            delete_for_test: None,
+            #[cfg(test)]
+            observe_drop_for_test: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test<Delete, Observe>(
+        importer: Arc<SstImporter>,
+        delete: Delete,
+        observe_drop: Observe,
+    ) -> Self
+    where
+        Delete: Fn(&SstMeta) -> bool + Send + Sync + 'static,
+        Observe: Fn(bool) + Send + Sync + 'static,
+    {
+        Self {
+            importer,
+            metas: Vec::new(),
+            delete_for_test: Some(Arc::new(delete)),
+            observe_drop_for_test: Some(Arc::new(observe_drop)),
         }
     }
 
@@ -241,16 +268,7 @@ impl ImporterFilesCleanup {
     }
 
     fn cleanup_tracked(&mut self) -> rfstore::Result<()> {
-        let mut failed_metas = Vec::new();
-        let mut failed_count = 0;
-        for meta in std::mem::take(&mut self.metas) {
-            if self.importer.delete_redacted(&meta).is_err() {
-                failed_count += 1;
-                failed_metas.push(meta);
-            }
-        }
-        self.metas = failed_metas;
-
+        let failed_count = self.delete_tracked_once();
         if failed_count == 0 {
             Ok(())
         } else {
@@ -260,16 +278,48 @@ impl ImporterFilesCleanup {
             )))
         }
     }
+
+    fn delete_tracked_once(&mut self) -> usize {
+        let mut failed_metas = Vec::new();
+        for meta in std::mem::take(&mut self.metas) {
+            if !self.delete(&meta) {
+                failed_metas.push(meta);
+            }
+        }
+        let failed_count = failed_metas.len();
+        self.metas = failed_metas;
+        failed_count
+    }
+
+    fn delete(&self, meta: &SstMeta) -> bool {
+        #[cfg(test)]
+        if let Some(delete) = &self.delete_for_test {
+            return delete(meta);
+        }
+        self.importer.delete_redacted(meta).is_ok()
+    }
+
+    fn record_drop_outcome(&self, residue_free: bool) {
+        if residue_free {
+            CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL.execution.ok.inc();
+        } else {
+            CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL.execution.error.inc();
+        }
+        #[cfg(test)]
+        if let Some(observe_drop) = &self.observe_drop_for_test {
+            observe_drop(residue_free);
+        }
+    }
 }
 
 impl Drop for ImporterFilesCleanup {
     fn drop(&mut self) {
-        let mut failed_count = 0;
-        for meta in std::mem::take(&mut self.metas) {
-            if self.importer.delete_redacted(&meta).is_err() {
-                failed_count += 1;
-            }
-        }
+        // This is the single authoritative observation point for an execution
+        // guard. Explicit cleanup may already have made one attempt; Drop then
+        // performs the existing fallback retry on only the retained failures.
+        // Cancellation and unwind arrive here without an explicit attempt.
+        let failed_count = self.delete_tracked_once();
+        self.record_drop_outcome(failed_count == 0);
         if failed_count > 0 {
             warn!(
                 "failed to clean classic restore importer files";
@@ -301,7 +351,14 @@ pub(super) fn finish_with_cleanup<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use kvengine::{WRITE_CF_BOTTOM_LEVEL, table::ChecksumType};
 
@@ -322,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn test_downloads_record_logical_inclusive_ranges() {
+    fn test_downloads_record_actual_inclusive_ranges() {
         let fixture = ExternalLegacySstFixture::new();
         let (plan, _) = fixture.download_plan();
         let runtime = runtime();
@@ -407,6 +464,105 @@ mod tests {
 
         cleanup.cleanup().unwrap();
         fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_cleanup_metric_uses_successful_drop_retry_as_final_outcome() {
+        let fixture = ExternalLegacySstFixture::new();
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls_for_hook = delete_calls.clone();
+        let drop_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let drop_outcomes_for_hook = drop_outcomes.clone();
+        let mut cleanup = ImporterFilesCleanup::new_for_test(
+            fixture.importer,
+            move |_| delete_calls_for_hook.fetch_add(1, Ordering::SeqCst) > 0,
+            move |residue_free| {
+                drop_outcomes_for_hook.lock().unwrap().push(residue_free);
+            },
+        );
+        cleanup.track(SstMeta::new());
+
+        // Preserve the caller-visible first-attempt error. Drop performs the
+        // existing retry and records its successful final residue outcome.
+        assert!(cleanup.cleanup().is_err());
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*drop_outcomes.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn test_cleanup_metric_records_explicit_success_once() {
+        let fixture = ExternalLegacySstFixture::new();
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls_for_hook = delete_calls.clone();
+        let drop_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let drop_outcomes_for_hook = drop_outcomes.clone();
+        let mut cleanup = ImporterFilesCleanup::new_for_test(
+            fixture.importer,
+            move |_| {
+                delete_calls_for_hook.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            move |residue_free| {
+                drop_outcomes_for_hook.lock().unwrap().push(residue_free);
+            },
+        );
+        cleanup.track(SstMeta::new());
+
+        cleanup.cleanup().unwrap();
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*drop_outcomes.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn test_cleanup_metric_reports_residue_after_failed_drop_retry() {
+        let fixture = ExternalLegacySstFixture::new();
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls_for_hook = delete_calls.clone();
+        let drop_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let drop_outcomes_for_hook = drop_outcomes.clone();
+        let mut cleanup = ImporterFilesCleanup::new_for_test(
+            fixture.importer,
+            move |_| {
+                delete_calls_for_hook.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+            move |residue_free| {
+                drop_outcomes_for_hook.lock().unwrap().push(residue_free);
+            },
+        );
+        cleanup.track(SstMeta::new());
+
+        assert!(cleanup.cleanup().is_err());
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*drop_outcomes.lock().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn test_cleanup_metric_records_pure_drop_during_unwind_once() {
+        let fixture = ExternalLegacySstFixture::new();
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls_for_hook = delete_calls.clone();
+        let drop_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let drop_outcomes_for_hook = drop_outcomes.clone();
+
+        let unwind = catch_unwind(AssertUnwindSafe(move || {
+            let mut cleanup = ImporterFilesCleanup::new_for_test(
+                fixture.importer,
+                move |_| {
+                    delete_calls_for_hook.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                move |residue_free| {
+                    drop_outcomes_for_hook.lock().unwrap().push(residue_free);
+                },
+            );
+            cleanup.track(SstMeta::new());
+            panic!("exercise cleanup guard unwind");
+        }));
+
+        assert!(unwind.is_err());
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*drop_outcomes.lock().unwrap(), vec![true]);
     }
 
     #[test]

@@ -49,6 +49,7 @@ make_static_metric! {
         "action" => {
             startup,
             shutdown,
+            execution,
         },
         "result" => {
             ok,
@@ -111,7 +112,7 @@ lazy_static! {
     pub static ref CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL: ClassicRestoreStagingCleanupCounterVec = register_static_int_counter_vec!(
         ClassicRestoreStagingCleanupCounterVec,
         "tikv_worker_classic_restore_prepare_staging_cleanup_total",
-        "Total number of process-owned Classic Restore staging cleanup attempts",
+        "Total number of process-owned Classic Restore staging cleanup outcomes; execution reports final residue after Drop fallback",
         &["action", "result"]
     )
     .unwrap();
