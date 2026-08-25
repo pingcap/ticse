@@ -1363,17 +1363,17 @@ report-wru = false
         // Zeroing the caps is how IA has always been turned off, and `mode`
         // defaults to `cached`. Every such config must still start.
         let mut cfg = config_with_ia(IaMode::Cached, "0%", "0%");
-        assert!(cfg.validate().is_ok());
+        cfg.validate().unwrap();
         let mut cfg = config_with_ia(IaMode::Cached, "0%", "70%");
-        assert!(cfg.validate().is_ok());
+        cfg.validate().unwrap();
         let mut cfg = config_with_ia(IaMode::Cached, "15%", "70%");
-        assert!(cfg.validate().is_ok());
+        cfg.validate().unwrap();
 
         // A leftover cap under a mode that keeps nothing must fail loudly.
         let mut cfg = config_with_ia(IaMode::NoCache, "15%", "0%");
         assert!(cfg.validate().is_err());
         let mut cfg = config_with_ia(IaMode::NoCache, "0%", "0%");
-        assert!(cfg.validate().is_ok());
+        cfg.validate().unwrap();
         let mut cfg = config_with_ia(IaMode::Disabled, "0%", "70%");
         assert!(cfg.validate().is_err());
     }
@@ -1386,6 +1386,6 @@ report-wru = false
         let mut cfg: Config =
             toml::from_str("[compaction-limiter]\nprefetch-segments = 0\n").unwrap();
         assert_eq!(cfg.compaction_limiter.prefetch_segments, 0);
-        assert!(cfg.validate().is_ok());
+        cfg.validate().unwrap();
     }
 }
