@@ -1,13 +1,21 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::{collections::HashMap, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 use async_trait::async_trait;
 use aws_config::{
     BehaviorVersion, Region, imds::client::Client as ImdsClient, provider_config::ProviderConfig,
 };
-use aws_sdk_ec2::{Client, config::HttpClient, types::InstanceBandwidthWeighting};
+use aws_sdk_ec2::{
+    Client,
+    config::HttpClient,
+    types::{Filter, InstanceBandwidthWeighting},
+};
+use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use cloud::{
     CapacityModificationState, CapacityProbeIssue, Error, InstanceCapacity, IoCapacity,
     IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity,
@@ -21,6 +29,7 @@ const MIB: u64 = 1024 * 1024;
 const MB: u64 = 1_000_000;
 const GP3_BASELINE_IOPS: u64 = 3_000;
 const GP3_BASELINE_THROUGHPUT_MIB: u64 = 125;
+const NO_VOLUME_MODIFICATION: &str = "InvalidVolumeModification.NotFound";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +80,59 @@ impl AwsIoCapacityProvider {
             });
         }
         None
+    }
+
+    async fn volume_modifications(
+        &self,
+        volume_ids: &[String],
+    ) -> (
+        HashMap<String, CapacityModificationState>,
+        Vec<CapacityProbeIssue>,
+    ) {
+        let requested: HashSet<_> = volume_ids.iter().map(String::as_str).collect();
+        let filter = Filter::builder()
+            .name("volume-id")
+            .set_values(Some(volume_ids.to_vec()))
+            .build();
+        let result = self
+            .client
+            .describe_volumes_modifications()
+            .filters(filter)
+            .send()
+            .await;
+        let mut modifications = HashMap::new();
+        let mut issues = Vec::new();
+        match result {
+            Ok(output) => {
+                if output.next_token().is_some() {
+                    issues.push(CapacityProbeIssue::new(
+                        "modification",
+                        "DescribeVolumesModifications unexpectedly returned a pagination token",
+                    ));
+                    return (HashMap::new(), issues);
+                }
+                for modification in output.volumes_modifications() {
+                    let Some(id) = modification.volume_id() else {
+                        issues.push(CapacityProbeIssue::new(
+                            "modification",
+                            "DescribeVolumesModifications returned an entry without a volume ID",
+                        ));
+                        return (HashMap::new(), issues);
+                    };
+                    if !requested.contains(id) {
+                        issues.push(CapacityProbeIssue::new(
+                            "modification",
+                            format!("DescribeVolumesModifications returned unexpected volume {id}"),
+                        ));
+                        return (HashMap::new(), issues);
+                    }
+                    modifications.insert(id.to_owned(), capacity_modification(modification));
+                }
+            }
+            Err(error) if is_no_volume_modification(&error) => {}
+            Err(error) => issues.push(modification_probe_issue(&error)),
+        }
+        (modifications, issues)
     }
 }
 
@@ -152,8 +214,8 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
         };
 
         let volume_ids: Vec<_> = devices.iter().filter_map(Self::volume_id).collect();
-        let (volume_output, modification_output, issues) = if volume_ids.is_empty() {
-            (None, None, Vec::new())
+        let (volume_output, modifications, issues) = if volume_ids.is_empty() {
+            (None, HashMap::new(), Vec::new())
         } else {
             let volumes = self
                 .client
@@ -162,33 +224,9 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
                 .send()
                 .await
                 .map_err(other)?;
-            let (modifications, issues) = match self
-                .client
-                .describe_volumes_modifications()
-                .set_volume_ids(Some(volume_ids))
-                .send()
-                .await
-            {
-                Ok(modifications) => (Some(modifications), Vec::new()),
-                Err(error) => (
-                    None,
-                    vec![CapacityProbeIssue::new(
-                        "modification",
-                        format!("DescribeVolumesModifications failed: {error}"),
-                    )],
-                ),
-            };
+            let (modifications, issues) = self.volume_modifications(&volume_ids).await;
             (Some(volumes), modifications, issues)
         };
-        let modifications: HashMap<_, _> = modification_output
-            .iter()
-            .flat_map(|output| output.volumes_modifications())
-            .filter_map(|modification| {
-                modification
-                    .volume_id()
-                    .map(|id| (id.to_owned(), modification))
-            })
-            .collect();
         let volumes_by_id: HashMap<_, _> = volume_output
             .iter()
             .flat_map(|output| output.volumes())
@@ -207,10 +245,7 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
                 volume.iops(),
                 volume.throughput(),
             );
-            let modification = modifications
-                .get(&volume_id)
-                .copied()
-                .map(capacity_modification);
+            let modification = modifications.get(&volume_id).copied();
             volumes.push(VolumeCapacity {
                 st_dev: device.st_dev,
                 volume_id,
@@ -297,6 +332,25 @@ fn capacity_modification(
     }
 }
 
+fn is_no_volume_modification(error: &impl ProvideErrorMetadata) -> bool {
+    error.code() == Some(NO_VOLUME_MODIFICATION)
+}
+
+fn modification_probe_issue(
+    error: &(impl ProvideErrorMetadata + std::fmt::Display),
+) -> CapacityProbeIssue {
+    let details = match (error.code(), error.message()) {
+        (Some(code), Some(message)) => format!("code={code}, message={message}"),
+        (Some(code), None) => format!("code={code}"),
+        (None, Some(message)) => format!("message={message}"),
+        (None, None) => error.to_string(),
+    };
+    CapacityProbeIssue::new(
+        "modification",
+        format!("DescribeVolumesModifications failed: {details}"),
+    )
+}
+
 fn decimal_mb_per_sec(value: f64) -> Option<u64> {
     (value.is_finite() && value >= 0.0).then_some((value * MB as f64) as u64)
 }
@@ -315,11 +369,46 @@ fn other(error: impl std::error::Error + Send + Sync + 'static) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use aws_credential_types::Credentials;
     use aws_smithy_runtime::client::http::test_util::{ReplayEvent, StaticReplayClient};
     use aws_smithy_types::body::SdkBody;
     use http::Uri;
 
     use super::*;
+
+    const EC2_ENDPOINT: &str = "https://ec2.us-west-2.amazonaws.com/";
+    const FILTER_REQUEST: &str = "Action=DescribeVolumesModifications&Version=2016-11-15&Filter.1.Name=volume-id&Filter.1.Value.1=vol-data&Filter.1.Value.2=vol-raft";
+
+    fn test_provider(events: Vec<ReplayEvent>) -> (AwsIoCapacityProvider, StaticReplayClient) {
+        let http_client = StaticReplayClient::new(events);
+        let config = aws_sdk_ec2::Config::builder()
+            .behavior_version(BehaviorVersion::v2024_03_28())
+            .region(Region::new("us-west-2"))
+            .credentials_provider(Credentials::from_keys("abc", "xyz", None))
+            .http_client(http_client.clone())
+            .build();
+        (
+            AwsIoCapacityProvider {
+                client: Client::from_conf(config),
+                instance_id: "i-test".to_owned(),
+            },
+            http_client,
+        )
+    }
+
+    fn modification_replay(response: &str) -> ReplayEvent {
+        ReplayEvent::new(
+            http::Request::builder()
+                .uri(Uri::from_static(EC2_ENDPOINT))
+                .method("POST")
+                .body(SdkBody::from(FILTER_REQUEST))
+                .unwrap(),
+            http::Response::builder()
+                .status(200)
+                .body(SdkBody::from(response))
+                .unwrap(),
+        )
+    }
 
     #[tokio::test]
     async fn imds_client_uses_configured_http_client() {
@@ -390,6 +479,125 @@ mod tests {
             .build();
         let modification = capacity_modification(&value);
         assert_eq!(modification, CapacityModificationState::Modifying);
+    }
+
+    #[tokio::test]
+    async fn filter_returns_only_modified_volume() {
+        let response = r#"<DescribeVolumesModificationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+            <requestId>request-id</requestId>
+            <volumeModificationSet>
+                <item>
+                    <volumeId>vol-raft</volumeId>
+                    <modificationState>optimizing</modificationState>
+                </item>
+            </volumeModificationSet>
+        </DescribeVolumesModificationsResponse>"#;
+        let (provider, http_client) = test_provider(vec![modification_replay(response)]);
+
+        let (modifications, issues) = provider
+            .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
+            .await;
+
+        assert_eq!(
+            modifications,
+            HashMap::from([("vol-raft".to_owned(), CapacityModificationState::Optimizing)])
+        );
+        assert!(issues.is_empty());
+        http_client.assert_requests_match(&[]);
+    }
+
+    #[tokio::test]
+    async fn filter_returns_empty_set_for_unmodified_volumes() {
+        let response = r#"<DescribeVolumesModificationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+            <requestId>request-id</requestId>
+            <volumeModificationSet/>
+        </DescribeVolumesModificationsResponse>"#;
+        let (provider, http_client) = test_provider(vec![modification_replay(response)]);
+
+        let (modifications, issues) = provider
+            .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
+            .await;
+
+        assert!(modifications.is_empty());
+        assert!(issues.is_empty());
+        http_client.assert_requests_match(&[]);
+    }
+
+    #[tokio::test]
+    async fn rejects_partial_paginated_modification_response() {
+        let response = r#"<DescribeVolumesModificationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+            <requestId>request-id</requestId>
+            <volumeModificationSet>
+                <item>
+                    <volumeId>vol-raft</volumeId>
+                    <modificationState>modifying</modificationState>
+                </item>
+            </volumeModificationSet>
+            <nextToken>next-page</nextToken>
+        </DescribeVolumesModificationsResponse>"#;
+        let (provider, http_client) = test_provider(vec![modification_replay(response)]);
+
+        let (modifications, issues) = provider
+            .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
+            .await;
+
+        assert!(modifications.is_empty());
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].error.contains("pagination token"));
+        http_client.assert_requests_match(&[]);
+    }
+
+    #[tokio::test]
+    async fn rejects_modification_for_unrequested_volume() {
+        let response = r#"<DescribeVolumesModificationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+            <requestId>request-id</requestId>
+            <volumeModificationSet>
+                <item>
+                    <volumeId>vol-other</volumeId>
+                    <modificationState>modifying</modificationState>
+                </item>
+            </volumeModificationSet>
+        </DescribeVolumesModificationsResponse>"#;
+        let (provider, http_client) = test_provider(vec![modification_replay(response)]);
+
+        let (modifications, issues) = provider
+            .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
+            .await;
+
+        assert!(modifications.is_empty());
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].error.contains("unexpected volume vol-other"));
+        http_client.assert_requests_match(&[]);
+    }
+
+    #[test]
+    fn missing_modification_is_not_an_issue() {
+        let error = aws_sdk_ec2::operation::describe_volumes_modifications::DescribeVolumesModificationsError::generic(
+            aws_smithy_types::error::ErrorMetadata::builder()
+                .code(NO_VOLUME_MODIFICATION)
+                .message("Modification for volume 'vol-012345' does not exist.")
+                .build(),
+        );
+
+        assert!(is_no_volume_modification(&error));
+    }
+
+    #[test]
+    fn modification_issue_keeps_service_metadata() {
+        let error = aws_sdk_ec2::operation::describe_volumes_modifications::DescribeVolumesModificationsError::generic(
+            aws_smithy_types::error::ErrorMetadata::builder()
+                .code("UnauthorizedOperation")
+                .message("not authorized")
+                .build(),
+        );
+
+        let issue = modification_probe_issue(&error);
+
+        assert_eq!(issue.stage, "modification");
+        assert_eq!(
+            issue.error,
+            "DescribeVolumesModifications failed: code=UnauthorizedOperation, message=not authorized"
+        );
     }
 
     #[test]
