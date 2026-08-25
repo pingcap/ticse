@@ -3,11 +3,35 @@
 set -euo pipefail
 root_dir=$(realpath "$(dirname "$(realpath "$0")")/..")
 
+usage() {
+    echo "Usage: $0 [--serverless]"
+}
+
+generate_serverless=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --serverless)
+            generate_serverless=true
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
 docker run \
     --rm \
     --network host \
     -v "$root_dir/metrics:/metrics" \
     -e PYTHONDONTWRITEBYTECODE=1 \
+    -e GENERATE_SERVERLESS="$generate_serverless" \
     docker.io/pyfound/black:26.5.1 \
     bash -c "
         set -euo pipefail
@@ -16,6 +40,9 @@ docker run \
         black /metrics/grafana/*.py
         for dashboard in /metrics/grafana/*.dashboard.py; do
             name=\$(basename \$dashboard .dashboard.py)
+            if [[ \"\$GENERATE_SERVERLESS\" == false && \"\$name\" == *_serverless ]]; then
+                continue
+            fi
             generate-dashboard \
                 -o /metrics/grafana/\$name.json \
                 /metrics/grafana/\$name.dashboard.py
