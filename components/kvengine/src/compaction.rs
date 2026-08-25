@@ -5465,7 +5465,14 @@ async fn compact_destroy_range(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek_async(req.inner_start()).await;
+                    // Async seek only when an input may be streamed: the async path loads
+                    // blocks through `File::read_async`, which a whole-file `InMemFile`
+                    // input rejects.
+                    if ctx.segment_source.is_some() {
+                        iter.seek_async(req.inner_start()).await;
+                    } else {
+                        iter.seek(req.inner_start());
+                    }
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5498,7 +5505,14 @@ async fn compact_destroy_range(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.seek_async(req.inner_start()).await;
+            // Async seek only when an input may be streamed: the async path loads
+            // blocks through `File::read_async`, which a whole-file `InMemFile`
+            // input rejects.
+            if ctx.segment_source.is_some() {
+                iter.seek_async(req.inner_start()).await;
+            } else {
+                iter.seek(req.inner_start());
+            }
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5791,7 +5805,14 @@ async fn compact_truncate_ts(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.rewind_async().await;
+                    // Async seek only when an input may be streamed: the async path loads
+                    // blocks through `File::read_async`, which a whole-file `InMemFile`
+                    // input rejects.
+                    if ctx.segment_source.is_some() {
+                        iter.rewind_async().await;
+                    } else {
+                        iter.rewind();
+                    }
                     while iter.valid() {
                         let key = iter.key();
                         let value = iter.value();
@@ -5824,7 +5845,14 @@ async fn compact_truncate_ts(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.rewind_async().await;
+            // Async seek only when an input may be streamed: the async path loads
+            // blocks through `File::read_async`, which a whole-file `InMemFile`
+            // input rejects.
+            if ctx.segment_source.is_some() {
+                iter.rewind_async().await;
+            } else {
+                iter.rewind();
+            }
             while iter.valid() {
                 let key = iter.key();
                 let value = iter.value();
@@ -6100,7 +6128,14 @@ async fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek_async(req.inner_start()).await;
+                    // Async seek only when an input may be streamed: the async path loads
+                    // blocks through `File::read_async`, which a whole-file `InMemFile`
+                    // input rejects.
+                    if ctx.segment_source.is_some() {
+                        iter.seek_async(req.inner_start()).await;
+                    } else {
+                        iter.seek(req.inner_start());
+                    }
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -6131,7 +6166,14 @@ async fn compact_trim_over_bound(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.seek_async(req.inner_start()).await;
+            // Async seek only when an input may be streamed: the async path loads
+            // blocks through `File::read_async`, which a whole-file `InMemFile`
+            // input rejects.
+            if ctx.segment_source.is_some() {
+                iter.seek_async(req.inner_start()).await;
+            } else {
+                iter.seek(req.inner_start());
+            }
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -6679,7 +6721,14 @@ async fn compact_for_cf(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek_async(start).await;
+    // Async seek only when an input may be streamed: the async path loads
+    // blocks through `File::read_async`, which a whole-file `InMemFile`
+    // input rejects.
+    if ctx.segment_source.is_some() {
+        iter.seek_async(start).await;
+    } else {
+        iter.seek(start);
+    }
     while iter.valid() && iter.key() < end {
         let mut val = iter.value();
         let key = iter.key();
@@ -9404,6 +9453,7 @@ mod tests {
     };
     use protobuf::Message;
     use tidb_query_datatype::FieldTypeTp;
+    use tikv_util::config::ReadableSize;
 
     use super::*;
     use crate::table::{
@@ -9825,6 +9875,60 @@ mod tests {
                 assert_eq!(a_data, b_data, "output sst {} differs", a.get_id());
             }
         });
+    }
+
+    /// One streamable lower-level input, so the per-level walk in `memory_size`
+    /// has a level to find. A `Default` payload has no levels at all and could
+    /// never stream, which would make the comparison vacuous.
+    fn l1_plus_request(input_size: u64, with_meta: bool) -> CompactionRequest {
+        let mut req = CompactionRequest {
+            input_size,
+            compaction_tp: CompactionType::L1Plus(L1PlusCompaction {
+                cf: WRITE_CF as isize,
+                level: 2,
+                lower_level: vec![1],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if with_meta {
+            req.add_input_file(
+                1,
+                FileMeta {
+                    cf: WRITE_CF as i8,
+                    level: 2,
+                    table_meta_off: input_size as u32,
+                    ..Default::default()
+                },
+            );
+        }
+        req
+    }
+
+    /// Whatever turns streaming off must also restore the whole-file
+    /// reservation, or admission and routing disagree about the same request.
+    #[test]
+    fn test_memory_size_falls_back_to_double_input_when_not_streaming() {
+        let input = ReadableSize::mb(256).0;
+        let whole = input * 2;
+        let segment_size = ReadableSize::mb(4).0;
+
+        let streaming = l1_plus_request(input, true);
+        assert_eq!(
+            streaming.memory_size(0, segment_size),
+            whole,
+            "prefetch-segments = 0 must reserve the whole-file amount"
+        );
+        assert_eq!(
+            l1_plus_request(input, false).memory_size(2, segment_size),
+            whole,
+            "an old server sending no input_files must reserve the whole-file amount"
+        );
+        // Streaming replaces the input's share with a bounded prefetch window.
+        assert_eq!(
+            streaming.memory_size(2, segment_size),
+            2 * 3 * segment_size + input
+        );
     }
 
     #[test]

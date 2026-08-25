@@ -644,9 +644,11 @@ mod tests {
     #[test]
     fn test_ring_holds_at_most_depth_plus_one_segments() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
         let source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source);
+            let mut buffer = buffer_with(1, source.clone());
             let first = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&first[..], &[0, 1, 2, 3]);
             assert_eq!(buffer.ring.len(), 2);
@@ -662,9 +664,11 @@ mod tests {
     #[test]
     fn test_second_read_inside_one_segment_does_not_refetch() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
         let source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(0, source);
+            let mut buffer = buffer_with(0, source.clone());
             let a = buffer.read(FILE_ID, 0, 4).await.unwrap();
             let b = buffer.read(FILE_ID, 8, 4).await.unwrap();
             assert_eq!(&a[..], &[0, 1, 2, 3]);
@@ -676,9 +680,11 @@ mod tests {
     #[test]
     fn test_forward_skip_succeeds_and_refills() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
         let source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source);
+            let mut buffer = buffer_with(1, source.clone());
             buffer.read(FILE_ID, 0, 1).await.unwrap();
             // Jump two segments ahead in one read: normal when a seek lands past
             // the tables the merge already finished with.
@@ -692,9 +698,11 @@ mod tests {
     #[test]
     fn test_backward_read_is_an_error() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
         let source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source);
+            let mut buffer = buffer_with(1, source.clone());
             buffer.read(FILE_ID, 32, 4).await.unwrap();
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
@@ -708,9 +716,11 @@ mod tests {
     #[test]
     fn test_read_stitches_across_segments() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
         let source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(2, source);
+            let mut buffer = buffer_with(2, source.clone());
             // A blob value larger than one segment spans three here.
             let data = buffer.read(FILE_ID, 8, 40).await.unwrap();
             assert_eq!(data.len(), 40);
@@ -721,9 +731,11 @@ mod tests {
     #[test]
     fn test_drop_aborts_inflight_fetches() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
         let source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source);
+            let mut buffer = buffer_with(1, source.clone());
             buffer.cursor = Some(0);
             buffer.spawn(0);
             let Slot::InFlight(handle) = &buffer.ring[0] else {
@@ -732,9 +744,18 @@ mod tests {
             let abort_handle = handle.abort_handle();
             drop(buffer);
             // Switching the fetch to `spawn_blocking` would silently break this
-            // and nothing else would notice, so it gets its own test.
-            tokio::task::yield_now().await;
-            assert!(abort_handle.is_finished());
+            // and nothing else would notice, so it gets its own test. The
+            // cancellation needs the runtime to poll the task once.
+            for _ in 0..100 {
+                if abort_handle.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                abort_handle.is_finished(),
+                "dropping the buffer must abort its in-flight fetch"
+            );
         });
     }
 }
