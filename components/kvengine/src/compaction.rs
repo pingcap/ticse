@@ -4710,6 +4710,20 @@ async fn load_table_files_from_dfs(
         .copied()
         .filter(|id| !streamed.iter().any(|(sid, _)| sid == id))
         .collect();
+    if let Some((_, input_files)) = sst_level {
+        // The only signal that separates a missed request-building site from a
+        // legacy `table_meta_off == 0`: both degrade to a whole-file download
+        // with no error anywhere.
+        let no_meta: Vec<u64> = whole
+            .iter()
+            .copied()
+            .filter(|id| !input_files.contains_key(id))
+            .collect();
+        if !no_meta.is_empty() {
+            warn!("compaction level ids have no input file meta, reading them whole";
+                "ids" => ?no_meta);
+        }
+    }
 
     let mut tasks = Vec::with_capacity(whole.len());
     for &id in &whole {

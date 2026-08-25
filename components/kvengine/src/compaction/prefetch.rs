@@ -60,15 +60,28 @@ struct PrefetchBuffer {
     source: IaManager,
 }
 
+/// Empties a slot and undoes its share of both gauges. The forward-skip path
+/// and `Drop` both go through here so the two cannot drift apart.
+fn clear_slot(slot: &mut Slot) {
+    match std::mem::replace(slot, Slot::Empty) {
+        Slot::InFlight(handle) => {
+            handle.abort();
+            COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
+        }
+        Slot::Ready(data) => {
+            COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
+            COMPACTION_PREFETCH_INFLIGHT_BYTES.sub(data.len() as i64);
+        }
+        Slot::Empty => {}
+    }
+}
+
 impl Drop for PrefetchBuffer {
     fn drop(&mut self) {
         // Dropping the last `Arc<Prefetcher>` must stop the downloads: a failed
         // compaction should not keep paying for segments nobody will read.
         for slot in &mut self.ring {
-            if let Slot::InFlight(handle) = slot {
-                handle.abort();
-                COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
-            }
+            clear_slot(slot);
         }
     }
 }
@@ -111,18 +124,10 @@ impl PrefetchBuffer {
         COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.inc();
     }
 
-    /// Releases the segment at `index` without reading it, and starts the one
-    /// entering the far end of the ring.
+    /// Releases the segment at `index` without reading it.
     fn release(&mut self, index: usize) {
         let slot = self.slot_of(index);
-        match std::mem::replace(&mut self.ring[slot], Slot::Empty) {
-            Slot::InFlight(handle) => {
-                handle.abort();
-                COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
-            }
-            Slot::Ready(_) => COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec(),
-            Slot::Empty => {}
-        }
+        clear_slot(&mut self.ring[slot]);
     }
 
     /// Index of the segment holding `off` in `file_id`, or an error when the
@@ -302,33 +307,22 @@ impl Prefetcher {
 
         for ((file_id, file_meta), meta) in files.iter().zip(metas) {
             let meta_off = file_meta.table_meta_off as u64;
-            let meta_file = InMemFile::new(*file_id, meta.clone());
-            let footer_data = meta_file.read_footer(SsTable::footer_size())?;
-            let mut footer = sstable::Footer::default();
-            footer.unmarshal(&footer_data);
-            if !footer.is_match() {
-                return Err(Error::IaMgr(format!(
-                    "prefetch: sst {file_id} footer not match"
-                )));
-            }
-            let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
-            let new_region_end = footer.data_len() as u64;
-            let split = offsets.partition_point(|&off| off <= new_region_end);
+            let layout = SstLayout::parse(*file_id, &meta, meta_off, segment_size)?;
             push_segments(
                 *file_id,
-                &offsets[..split],
+                layout.new_region(),
                 &mut new_segments,
                 &mut new_ranges,
             );
-            if footer.old_data_len() > 0 {
-                push_segments(
-                    *file_id,
-                    &offsets[split - 1..],
-                    &mut old_segments,
-                    &mut old_ranges,
-                );
+            if let Some(old_region) = layout.old_region() {
+                push_segments(*file_id, old_region, &mut old_segments, &mut old_ranges);
             }
-            opened.push((*file_id, meta_off + meta.len() as u64, meta, new_region_end));
+            opened.push((
+                *file_id,
+                meta_off + meta.len() as u64,
+                meta,
+                layout.new_region_end,
+            ));
         }
 
         let new_buffer = self.add_buffer(PrefetchBuffer::new(
@@ -414,6 +408,48 @@ impl Prefetcher {
             }) as Arc<dyn File>);
         }
         Ok(opened)
+    }
+}
+
+/// One SST's segment boundaries, split at the boundary between its new and old
+/// regions. The two regions are physically disjoint, and
+/// `SegmentOffsetsBuilder` pushes `footer.data_len()` as an explicit boundary,
+/// so the split is exact.
+struct SstLayout {
+    offsets: Vec<u64>,
+    split: usize,
+    new_region_end: u64,
+    has_old_region: bool,
+}
+
+impl SstLayout {
+    fn parse(file_id: u64, meta: &Bytes, meta_off: u64, segment_size: u64) -> Result<Self> {
+        let meta_file = InMemFile::new(file_id, meta.clone());
+        let footer_data = meta_file.read_footer(SsTable::footer_size())?;
+        let mut footer = sstable::Footer::default();
+        footer.unmarshal(&footer_data);
+        if !footer.is_match() {
+            return Err(Error::IaMgr(format!(
+                "prefetch: sst {file_id} footer not match"
+            )));
+        }
+        let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
+        let new_region_end = footer.data_len() as u64;
+        Ok(Self {
+            split: offsets.partition_point(|&off| off <= new_region_end),
+            offsets,
+            new_region_end,
+            has_old_region: footer.old_data_len() > 0,
+        })
+    }
+
+    fn new_region(&self) -> &[u64] {
+        &self.offsets[..self.split]
+    }
+
+    fn old_region(&self) -> Option<&[u64]> {
+        // Starts one back so the shared boundary opens the first old segment.
+        self.has_old_region.then(|| &self.offsets[self.split - 1..])
     }
 }
 
