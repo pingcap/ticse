@@ -75,9 +75,6 @@ tracker = { workspace = true }
 url = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
-[build-dependencies]
-protobuf-codegen-pure = { workspace = true }
-
 [dev-dependencies]
 encryption = { workspace = true }
 external_storage_export = { workspace = true }

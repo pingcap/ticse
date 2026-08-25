@@ -4,6 +4,7 @@
 use std::{collections::HashSet, convert::TryFrom, fmt};
 
 use bytes::Bytes;
+use kvproto::classic_restorepb as wire;
 use protobuf::Message;
 
 /// Maximum accepted or produced size of one canonical `PreparedResultV1`.
@@ -25,29 +26,6 @@ const RESTORE_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/restore-path/v1\0";
 const TASK_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/task-path/v1\0";
 const PREPARE_EXECUTION_PATH_DOMAIN: &[u8] = b"tikv/classic-restore/prepare-execution-path/v1\0";
 const PREPARED_RESULT_HASH_DOMAIN: &[u8] = b"tikv/classic-restore/prepared-result/v1\0";
-
-#[allow(unknown_lints)]
-#[allow(clippy::all)]
-#[allow(renamed_and_removed_lints)]
-#[allow(bare_trait_objects)]
-#[allow(box_pointers)]
-#[allow(dead_code)]
-#[allow(elided_lifetimes_in_paths)]
-#[allow(missing_docs)]
-#[allow(non_camel_case_types)]
-#[allow(non_snake_case)]
-#[allow(non_upper_case_globals)]
-#[allow(static_mut_refs)]
-#[allow(trivial_casts)]
-#[allow(unsafe_code)]
-#[allow(unused_imports)]
-#[allow(unused_results)]
-mod wire {
-    include!(concat!(
-        env!("OUT_DIR"),
-        "/classic_restore_prepared_result.rs"
-    ));
-}
 
 /// Errors produced while validating, encoding, or locating a prepared result.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -97,7 +75,7 @@ pub enum PreparedResultError {
     /// validation.
     #[error("cannot decode prepared result protobuf: {0}")]
     WireDecode(String),
-    /// The protobuf runtime could not encode the private wire DTO.
+    /// The protobuf runtime could not encode the shared wire DTO.
     #[error("cannot encode prepared result protobuf: {0}")]
     WireEncode(String),
     /// The bytes have another protobuf spelling for the parsed domain value.

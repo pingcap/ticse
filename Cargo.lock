@@ -2329,7 +2329,6 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "protobuf 2.8.0",
- "protobuf-codegen-pure",
  "quick_cache",
  "rand 0.8.5",
  "replication_worker",
@@ -5556,7 +5555,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
+source = "git+https://github.com/RidRisR/kvproto.git?rev=6b6ecc21ff3a53ad3d0c29d4f833facfa83df625#6b6ecc21ff3a53ad3d0c29d4f833facfa83df625"
 dependencies = [
  "bytes",
  "futures 0.3.28",
