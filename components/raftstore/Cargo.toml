@@ -26,7 +26,6 @@ crossbeam = { workspace = true }
 crossbeam-skiplist = { workspace = true }
 derivative = { workspace = true }
 encryption = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
@@ -81,6 +80,4 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 encryption_export = { workspace = true }
-engine_rocks = { workspace = true }
 panic_hook = { workspace = true }
-test_sst_importer = { workspace = true }

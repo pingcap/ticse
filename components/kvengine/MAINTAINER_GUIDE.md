@@ -11,6 +11,11 @@ It intentionally:
 Status: describes current behavior as implemented in `components/kvengine`.
 If you change a design invariant, update this doc in the same patch.
 
+Terminology note: CSE is maintained as a separate project from TiKV. New
+CSE-owned code, comments, and documentation should refer to the product as CSE.
+Keep `TiKV` only when naming inherited upstream APIs, crates or binaries,
+compatibility behavior, historical sources, or external TiKV-specific concepts.
+
 ## Contents
 
 1. Scope And Reading Strategy
@@ -348,6 +353,41 @@ Invariant:
 
 - Last (oldest) memtable SnapVersion must match the L0 SnapVersion flushed from it.
 
+Memtable storage invariants:
+
+- `kvengine.enable-crossbeam-memtable` selects the production shard backend at
+  startup. Crossbeam is the default; set the option to false to use the
+  original Arena skiplist. Every new, split, or switched memtable inherits the
+  selected backend. Code paths without a production shard configuration,
+  including remote memtable reconstruction, also default to Crossbeam.
+- Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
+  above 16 MiB are accepted only when the Crossbeam backend is enabled.
+- In the Crossbeam backend, versions for one key form an immutable newest-first
+  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
+  allocations stay stable.
+- Crossbeam writes to one skiplist are serialized; reads and iterators remain
+  concurrent. Point reads and iterators own the value nodes backing their raw
+  `Value` views, so a removed chain can be reclaimed after its active readers
+  release it. Uniquely owned version tails are detached iteratively during
+  destruction to avoid recursive drops for hot keys with deep version chains.
+- The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
+  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
+  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
+  node reference, while navigation and release pin the calling thread. Any
+  Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
+  release, and drop order, then rerun the forward/reverse deletion and
+  cross-thread iterator tests.
+- Write batches keep legal Arena-sized values in the reusable packed buffer.
+  Values whose encoded size exceeds the Arena limit use one dedicated `Bytes`
+  allocation; Crossbeam value nodes clone that backing without copying the
+  payload, and batch reset releases its reference. Dedicated backing is per
+  value so one surviving entry cannot retain unrelated deleted values.
+- `MemTable::size()` remains cumulative submitted bytes and controls switching
+  and flush scheduling. Memory limiters use the separate `memory_usage()` value:
+  Arena preserves its existing accounting, while Crossbeam tracks keys, values,
+  and stable node overhead until active readers and epoch reclamation release
+  them, so deleted churn does not remain charged until the whole memtable drops.
+
 ### 7.2 Forced Switch And Initial Flush
 
 - Split and merge require a forced memtable switch, even if empty.
@@ -430,6 +470,10 @@ Why:
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
 - Reads may prefetch blob data to reduce tail latency.
+- Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
+  payloads. Coprocessor cache admission only needs to know whether a newer
+  version exists and must not add object-store IO or failures for an invisible
+  value.
 
 Why:
 
@@ -452,14 +496,56 @@ Why:
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
 - Remote ChangeSet snapshots carry storage-class properties so worker-side
   preparation preserves IA/Auto-IA read and throttling policy.
-- Memtable data supports multiple formats (V1/V2) for compatibility.
+- Memtable data supports multiple formats (V1/V2/V3) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
+- Skiplist serialization filters WRITE_CF versions newer than the request
+  timestamp. It also reports whether such a version was skipped so the origin
+  TiKV can veto remote coprocessor cache admission; the worker cannot recover
+  evidence that was omitted from its reconstructed snapshot.
+- Marshaled remote-read snapshots intentionally leave both
+  `Snapshot.base_version` and `Snapshot.data_sequence` unset. These fields
+  describe persisted shard snapshot metadata, while this ChangeSet contains a
+  range-selected read view and `SnapAccess` cannot report an accurate persisted
+  `data_sequence`. Do not encode the captured in-memory `write_sequence` into
+  either field. The origin TiKV retains `SnapAccess`, combines origin and
+  worker cache-admission evidence, and stamps remote coprocessor
+  `cache_last_version` after worker execution instead.
+- V3 is reserved for online snapshot branch capture. It serializes every CF,
+  every version visible at the captured apply boundary, raw value metadata,
+  and tombstones, then appends WRITE_CF txn file refs. Because `LOCK_CF` uses
+  physical `SnapVersion`s and the writable memtable remains shared, V3 filters
+  lock versions newer than the captured `base_version + write_sequence` while
+  retaining older versions of the same key. Unresolved txn-file locks remain
+  separate from memtables, so online snapshot metadata derives `TXN_FILE_REF`
+  from the same captured `ShardData` and recovery reloads those lock files
+  before lock resolution.
+  Restore insertion must preserve tombstones so an old immutable value cannot
+  reappear. Reconstruction uses the default Crossbeam backend for every CF, so
+  large captured values remain supported and all CFs retain one backend.
+- Online metadata uses a dedicated marshal path that records the captured
+  `base_version`, the same `write_sequence` in `Snapshot.data_sequence`, the
+  shard `TERM_KEY` needed by restore-side lock resolution, and range-filtered
+  pending delete prefixes. Legacy marshal intentionally leaves the data
+  sequence unset.
+- Full-CF capture exposes the cumulative memtable skiplist KV bytes as a cheap,
+  conservative input to Store-side memory admission. It excludes txn-file
+  contents because the payload carries only their references.
+- `SnapAccess::get_all_files_with_type` is the authoritative shard-level
+  referenced-file enumeration used by metadata-only online dumps. Txn chunks
+  are enumerated directly from the captured `ShardData`: unresolved lock txn
+  files and WRITE_CF memtable txn files. Neither snapshot construction nor file
+  enumeration reparses the `TXN_FILE_REF` property. New immutable file types
+  must be added there and to DFS GC together.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
 - With IA enabled, relax table size estimation to avoid double-counting.
 
 Why:
 
 - Remote coprocessor requests must be self-contained;
+- Worker reconstruction must not depend on the omitted persisted-version
+  fields for remote-read correctness;
+- Coprocessor cache validation tokens must come from the origin snapshot, not
+  the worker reconstruction;
 - Memory limits prevent a single remote read from exhausting the process.
 
 ## 9. Iterators And Multi-Source Merging
@@ -620,6 +706,19 @@ Why:
 
 - IngestFiles introduces externally built tables (bulk import).
 - An ingest id property deduplicates repeated ingestion.
+- Legacy BR conversion sets the ingest id property and does not run the
+  load-data apply-time overlap check. Level selection uses one applied
+  `ShardData` snapshot for both WRITE_CF L0 and L1+ ranges; without an L0
+  overlap, ingest stays at the topmost WRITE_CF L1+ level to avoid racing with
+  compaction. Raft preprocess can expose an L0 before async apply installs it
+  in `ShardData`, so conversion waits for that boundary. On timeout, it falls
+  back to one `ShardMeta` snapshot and conservatively uses all-CF physical L0
+  ranges because L0 metadata does not retain CF ranges. Before apply,
+  rfstore revalidates same-level WRITE_CF overlap so a compaction that raced
+  with conversion cannot violate L1+ ordering.
+- Load-data omits the ingest id property. Its WRITE_CF level selector ignores
+  L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
+  when the committed ChangeSet is preprocessed.
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
@@ -840,6 +939,8 @@ Why:
 - SchemaFile stores table schemas used for columnar and vector building.
 - Standalone file with checksum and format version.
 - SchemaFile includes per-table and per-partition storage class specs.
+- `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
+  schema manager updates and restore-time schema reconstruction.
 
 Why:
 
@@ -991,24 +1092,42 @@ Why:
 ### 20.2 Tracking And Watermarks
 
 - tracked_indexes: set of (table id, index id).
-  - Used in read path - untracked indexes fall back to brute-force scan.
+  - Used in read path to select indexed reads and to resolve the physical layout
+    for indexed and brute-force execution. All FTS queries require a resolved
+    tracked layout; an untracked index is not executable.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
   - New tracked indexes choose their field layout when tracked metadata is first
     built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
     keeps the legacy single-field `"body"` layout for rolling-upgrade
-    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
-    `col_ids`. This switch is online configurable because it only affects
-    future tracked-index metadata.
+    compatibility. `false` records
+    `FtsFieldLayoutIndexFieldOrdinalString` with complete
+    `FullTextIndexFieldDef` entries in `FullTextIndexDef.index_fields` order.
+    This switch is online configurable because it only affects future
+    tracked-index metadata.
   - After tracked metadata is written, that recorded layout becomes the source
     of truth for both read and write paths. Changing the config later only
     affects future tracked indexes.
+  - Legacy tracked metadata may contain only the physical `"body"` layout and
+    omit index-field definitions. Match-expression reads hydrate that missing
+    logical field definition from the current table schema before resolving
+    `(column id, analyzer)` references; non-empty tracked field definitions
+    remain authoritative and are validated against the schema.
   - Remote compaction requests from older binaries may omit tracked-layout
     metadata entirely. In that compatibility path, the worker must reconstruct
     legacy single-field `"body"` layout from schema definitions so old
     requests continue to build the same physical index format.
-  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
-    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
-    and Tantivy field ids are the positions in that sorted `col_ids` list.
+  - For `FtsFieldLayoutIndexFieldOrdinalString`, tracked metadata preserves the
+    complete `FullTextIndexDef.index_fields` definitions and their order.
+    Tantivy field names are `field_idx.to_string()`, and Tantivy field ids are
+    the corresponding positions in that ordered list. A column ID may appear
+    more than once when the schema assigns multiple analyzers to the same
+    column; each occurrence remains a distinct physical field by ordinal.
+  - Tracked `index_fields` are physical index-format metadata. Their order,
+    analyzer options, and BM25 settings are immutable for a (table id, index id),
+    and stable-index builders and delta writers must use the same tracked values.
+    Field-local tokenizer names intentionally omit analyzer parameters, so a
+    schema mismatch must fail or clear and rebuild the index under new metadata;
+    postings produced by incompatible analyzers must never be merged.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
@@ -1028,6 +1147,9 @@ Invariants:
 - Columnar L0 compaction must not compact away columnar L0 files that are not
   tracked by FTS yet (newer than watermark or explicitly pending), because the
   incremental indexer and read fallback rely on those L0 files.
+- Scored searches aggregate BM25 document frequencies per complete Tantivy
+  term and token totals per physical field across every selected FTS source
+  before comparing or pruning cross-source results.
 
 ### 20.3 `safe_ts` Pruning And Full-L2 Compaction
 
@@ -1039,6 +1161,59 @@ Invariants:
   all L2 files of an LP; it can be triggered by
   `fts_build_options.l2_full_compact_dead_ratio` and
   `fts_build_options.l2_full_compact_dead_bytes`.
+
+### 20.4 Query Evaluation And Brute-Force Fallback
+
+- A resolved `clara_fts::Query` owns the physical Tantivy schema, tokenizer
+  registry, source-column-to-field bindings, and the fields and terms needed by
+  BM25. Indexed search and brute-force fallback therefore use the same lowered
+  Tantivy query and analyzer configuration.
+- `CloudColumnarReaders` shares only the immutable request-level
+  `FtsQueryInfo`. `SnapAccessCore::new_fts_reader` resolves that request into a
+  fresh, complete `QueryCore` for each concrete table/shard reader. Clones
+  inside that reader's indexed/fallback chain deliberately share the same
+  lazily prepared BM25 statistics. Queries and prepared BM25 statistics must
+  not be shared across table readers or shard snapshots.
+- Whole-table fallback builds the complete query from the tracked index's
+  physical layout even when columnar reads are disabled or the indexed reader
+  cannot be constructed. Legacy and match-expression queries both require a
+  resolved tracked layout; an unresolved layout is an error and must never be
+  inferred from the number of fields in the current schema. The legacy layout
+  is exactly one text `"body"` field using a standard or multilingual analyzer.
+  Ordinal layout supports one or more physical fields and is required for
+  multi-field definitions.
+- Brute-force readers materialize a Tantivy document from every source column
+  referenced by the resolved query. One source column may populate multiple
+  physical fields when the index defines multiple analyzers for that column.
+  Source columns omitted from the TableScan projection recover their
+  `ColumnInfo` only from the complete table schema. Match-expression requests
+  identify source fields in their expression metadata and may leave the legacy
+  `FtsQueryInfo.columns` field empty; request-level columns must not replace
+  physical schema metadata.
+- `BruteScoredSearcher` prepares each document once with Tantivy's
+  single-document preparer. The prepared document supplies both evaluator input
+  and per-field token/term statistics, so the read path must not tokenize the
+  source text independently.
+- When indexed shard statistics have been prepared, fallback rows use those
+  aggregate BM25 statistics and remain score-compatible with indexed hits.
+  Otherwise, the single-document evaluator uses valid empty BM25 statistics;
+  scores do not depend on other fallback rows or block boundaries.
+- In conditional fallback, a non-NULL score means the indexed path already
+  evaluated the row. Such rows are never re-evaluated and are retained
+  regardless of the score's numeric value; in particular, zero is a valid
+  filter-mode match score. Only rows with a NULL score invoke the
+  single-document evaluator, and rows that remain unmatched are filtered.
+  Consequently, query kinds unsupported by Tantivy's single-document evaluator
+  fail only when an actual fallback row is encountered.
+- The conditional reader's physical input contains only source columns
+  referenced by the resolved query expression, with their original table
+  nullability, plus a nullable internal score. TableScan columns used only for
+  projection must not be read before filtering.
+- Query source columns are consumed and discarded by the conditional reader.
+  Its output contains only handle/version and, for scored queries, a non-NULL
+  score. `FtsJoinReader` materializes every final projected physical column by
+  exact handle/version lookup in row storage. Indexed source placeholders are
+  therefore ignored values and never use NULL as a control signal.
 
 ## 21. TxnFile And Lock Handling
 
@@ -1180,8 +1355,27 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Remote-read memory admission uses the configured small queue cap, plus a
-  fixed concurrent-read buffer with a small segment-size multiplier.
+- IA cache cap updates refresh the small/main queue max caps. Static live caps
+  change immediately. Dynamic cap reductions immediately clamp the current
+  live caps and schedule a queue trim; increases take effect on the next
+  total-data-size notification.
+- Online memory-cap updates must be at least `64 * segment-size`, matching the
+  dynamic small-queue floor. Startup keeps the existing behavior, and a
+  disk-only update does not revalidate an unchanged memory cap.
+- Online cap updates require IA to be enabled at startup; they cannot enable a
+  disabled IA manager.
+- A new remote segment larger than the live small queue is rejected before
+  its remote read starts. A read that already passed this check is allowed to
+  finish across an online shrink; S3-FIFO then trims it against the new live
+  cap. Existing and restart-restored main-store segments remain readable and
+  are governed by normal main-queue trimming.
+- Remote-read memory admission starts at the configured small queue cap plus
+  the larger of one full small queue or the fixed concurrent-read buffer. The
+  extra queue-sized headroom guarantees that one largest legal item can finish
+  loading and trigger eviction even when the small queue is full. Admission
+  grows with online memory-cap increases but remains at its high-water mark
+  after decreases; active S3-FIFO trimming enforces the lower live cache cap
+  without revoking in-use permits.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1277,6 +1471,8 @@ Why:
 
 - Store limiter throttles write throughput based on memtable usage.
 - Region limiter controls per-shard memtable and L0 growth.
+- Submitted memtable size and estimated live memory usage are separate stats;
+  store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
 
 Why:

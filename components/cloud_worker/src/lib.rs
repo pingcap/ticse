@@ -101,6 +101,7 @@ const RG_CONFIG_PATH: &str = "resource_group/controller";
 
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
+const COP_TOPN_MAX_PUSHDOWN_ROWS_DEFAULT: u64 = 0;
 
 struct ServerFuture {
     http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,
@@ -464,6 +465,7 @@ fn start_server_impl(
         txn_chunk_handler,
         master_key,
         encryption_key_manager,
+        keyspace_encryption_info_cache: Default::default(),
         memory_limiter,
         block_cache,
         columnar_meta_cache,
@@ -989,6 +991,12 @@ pub struct Config {
     pub cop_remote_dfs_cache_ttl: ReadableDuration,
     // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
+    /// Compatibility override for TiKV HTTP remote-offload requests from
+    /// versions that still send the `u32::MAX` paging sentinel. Non-partition
+    /// TopN limits above this value bypass TopN. Zero disables both DAG parsing
+    /// and rewriting. New deployments should use TiKV's corresponding remote
+    /// coprocessor configuration instead.
+    pub cop_topn_max_pushdown_rows: u64,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,
     pub checksum_type: ChecksumType,
@@ -1093,6 +1101,7 @@ impl Default for Config {
             cop_block_size: ReadableSize::kb(32),
             cop_remote_dfs_cache_ttl: ReadableDuration::minutes(10),
             cop_max_resp_size: ReadableSize::mb(32),
+            cop_topn_max_pushdown_rows: COP_TOPN_MAX_PUSHDOWN_ROWS_DEFAULT,
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
             checksum_type: ChecksumType::Crc32,
@@ -1144,6 +1153,7 @@ impl Config {
             skip_keyspace_meta: self.native_br.backup_skip_keyspace_meta,
         }
     }
+
     pub fn to_restore_config(&self) -> RestoreConfig {
         let tolerate_err = usize::from(self.native_br.restore_tolerate_err);
         RestoreConfig {
@@ -1158,7 +1168,10 @@ impl Config {
             max_retry: self.native_br.restore_max_retry,
             store_concurrency: self.native_br.restore_store_concurrency,
             tolerate_err,
+            strict_tolerate: self.native_br.restore_strict_tolerate,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
+            online_snapshot_attempt_timeout: self.native_br.online_snapshot_attempt_timeout,
+            online_snapshot_capture_concurrency: self.native_br.online_snapshot_capture_concurrency,
             lower_memory: self.native_br.lower_memory,
             cache_for_decompressed_wal_chunks: self
                 .native_br
@@ -1241,6 +1254,14 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_cop_topn_max_pushdown_rows_config() {
+        assert_eq!(Config::default().cop_topn_max_pushdown_rows, 0);
+
+        let cfg: Config = toml::from_str("cop-topn-max-pushdown-rows = 12345").unwrap();
+        assert_eq!(cfg.cop_topn_max_pushdown_rows, 12_345);
     }
 
     #[test]

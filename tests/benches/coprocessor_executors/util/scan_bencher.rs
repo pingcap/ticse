@@ -9,7 +9,7 @@ use test_coprocessor::*;
 use tidb_query_executors::interface::*;
 use tikv::{
     coprocessor::RequestHandler,
-    storage::{RocksEngine, Store as TxnStore},
+    storage::{BTreeEngine, Store as TxnStore},
 };
 use tipb::ColumnInfo;
 
@@ -23,7 +23,7 @@ pub trait ScanExecutorBuilder: 'static {
     fn build(
         columns: &[ColumnInfo],
         ranges: &[KeyRange],
-        store: &Store<RocksEngine>,
+        store: &Store<BTreeEngine>,
         parameters: Self::P,
     ) -> Self::E;
 }
@@ -36,7 +36,7 @@ pub trait ScanExecutorDagHandlerBuilder: 'static {
         batch: bool,
         columns: &[ColumnInfo],
         ranges: &[KeyRange],
-        store: &Store<RocksEngine>,
+        store: &Store<BTreeEngine>,
         parameters: Self::P,
     ) -> Box<dyn RequestHandler>;
 }
@@ -54,7 +54,7 @@ where
         b: &mut criterion::Bencher<'_, M>,
         columns: &[ColumnInfo],
         ranges: &[KeyRange],
-        store: &Store<RocksEngine>,
+        store: &Store<BTreeEngine>,
         parameters: P,
     );
 
@@ -109,7 +109,7 @@ where
         b: &mut criterion::Bencher<'_, M>,
         columns: &[ColumnInfo],
         ranges: &[KeyRange],
-        store: &Store<RocksEngine>,
+        store: &Store<BTreeEngine>,
         parameters: B::P,
     ) {
         crate::util::bencher::BatchNext1024Bencher::new(|| {
@@ -161,7 +161,7 @@ where
         b: &mut criterion::Bencher<'_, M>,
         columns: &[ColumnInfo],
         ranges: &[KeyRange],
-        store: &Store<RocksEngine>,
+        store: &Store<BTreeEngine>,
         parameters: B::P,
     ) {
         crate::util::bencher::DagHandleBencher::new(|| {

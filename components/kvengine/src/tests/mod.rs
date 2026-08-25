@@ -35,7 +35,7 @@ use crate::{
     table::{
         BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
         file::{File, InMemFile},
-        memtable::CfTable,
+        memtable::{CfTable, MemTableImplementation},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
@@ -53,7 +53,29 @@ const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 #[maybe_async::test]
 async fn test_engine() {
     ::test_util::init_log_for_test();
-    let (engine, applier_tx) = new_test_engine();
+    for implementation in [
+        MemTableImplementation::Arena,
+        MemTableImplementation::Crossbeam,
+    ] {
+        test_engine_with_memtable_implementation(implementation).await;
+    }
+}
+
+#[maybe_async::both]
+async fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = implementation == MemTableImplementation::Crossbeam;
+        });
+    assert_eq!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .get_writable_mem_table()
+            .implementation(),
+        implementation
+    );
+
     // FIXME(youjiali1995): split has bugs.
     //
     // let mut keys = vec![];
@@ -88,6 +110,60 @@ async fn test_engine() {
     )
     .await;
     check_iterator(begin, end, &engine).await;
+}
+
+#[maybe_async::test]
+async fn test_large_value_survives_memtable_flush() {
+    const OLD_ARENA_LIMIT: usize = 16 * 1024 * 1024;
+
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = true;
+        });
+    let initial_mem_table_count = engine.get_shard_stat(1).mem_table_count;
+    let key = b"large-value";
+    let value = vec![b'x'; OLD_ARENA_LIMIT + 1];
+
+    let mut batch = WriteBatch::new(1);
+    batch.put(WRITE_CF, key, &value, 0, &[], 1);
+    write_data(batch, &applier_tx);
+
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Crossbeam
+    );
+    {
+        let snap = shard.new_snap_access();
+        let item = snap.get(WRITE_CF, key, u64::MAX).await;
+        assert_eq!(item.get_value(), value);
+    }
+
+    switch_mem_table(&applier_tx);
+    assert!(try_wait(
+        || engine.get_shard_stat(1).mem_table_count == initial_mem_table_count,
+        10,
+    ));
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Crossbeam
+    );
+
+    let snap = shard.new_snap_access();
+    let item = snap.get(WRITE_CF, key, u64::MAX).await;
+    assert_eq!(item.get_value(), value);
+}
+
+#[test]
+fn test_default_engine_uses_crossbeam_memtable() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Crossbeam
+    );
 }
 
 #[test]
@@ -290,7 +366,7 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 
     let old_stats = engine.collect_store_usage_stats();
     assert!(
-        old_stats.total_data_size > 0,
+        old_stats.row_size > 0,
         "expected persisted data before cloning shard version: {:?}",
         old_stats
     );
@@ -301,9 +377,38 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 
     let new_stats = engine.collect_store_usage_stats();
     assert_eq!(new_stats.mem_tables_size, old_stats.mem_tables_size);
-    assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
+    assert_eq!(
+        new_stats.mem_tables_memory_usage,
+        old_stats.mem_tables_memory_usage
+    );
+    assert_eq!(new_stats.row_size, old_stats.row_size);
+    assert_eq!(new_stats.leader_row_size, old_stats.leader_row_size);
+    assert_eq!(
+        new_stats.leader_columnar_size,
+        old_stats.leader_columnar_size
+    );
+    assert_eq!(new_stats.leader_fts_size, old_stats.leader_fts_size);
+    assert_eq!(new_stats.leader_vector_size, old_stats.leader_vector_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
+}
+
+#[test]
+fn test_shard_registry_reclaims_single_replaced_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let old_shard = engine.get_shard(1).unwrap();
+    let old_shard_ref = Arc::downgrade(&old_shard);
+    let new_shard = engine.new_shard_version(&old_shard, old_shard.get_write_sequence() + 1);
+
+    let replaced_shard = engine.insert_shard(Arc::new(new_shard));
+    drop(old_shard);
+    drop(replaced_shard);
+
+    assert!(
+        old_shard_ref.upgrade().is_none(),
+        "a replaced shard should not wait for another registry retirement"
+    );
 }
 
 #[test]
@@ -331,9 +436,47 @@ fn test_collect_store_usage_stats_matches_full_stats() {
         || {
             let store_usage_stats = engine.collect_store_usage_stats();
             let all_shard_stats = engine.get_all_shard_stats();
+            let mut leader_row = 0u64;
+            let mut leader_columnar = 0u64;
+            let mut leader_fts = 0u64;
+            let mut leader_vector = 0u64;
+            for shard in &all_shard_stats {
+                if !shard.active {
+                    continue;
+                }
+                leader_row += shard.l0_table_size;
+                for cf in &shard.cfs {
+                    for level in &cf.levels {
+                        leader_row += level.data_size;
+                    }
+                }
+                leader_columnar += shard
+                    .columnar_levels
+                    .iter()
+                    .map(|l| l.data_size)
+                    .sum::<u64>();
+                leader_fts += shard.fts_levels.iter().map(|l| l.data_size).sum::<u64>();
+                leader_vector += shard.vector_indexes.data_size;
+            }
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
-                && store_usage_stats.total_data_size == engine_stats.total_data_size
+                && store_usage_stats.row_size
+                    + engine_stats
+                        .columnar_levels
+                        .iter()
+                        .map(|l| l.data_size)
+                        .sum::<u64>()
+                    + engine_stats
+                        .fts_levels
+                        .iter()
+                        .map(|l| l.data_size)
+                        .sum::<u64>()
+                    + engine_stats.vector_indexes.data_size
+                    == engine_stats.total_data_size
+                && store_usage_stats.leader_row_size == leader_row
+                && store_usage_stats.leader_columnar_size == leader_columnar
+                && store_usage_stats.leader_fts_size == leader_fts
+                && store_usage_stats.leader_vector_size == leader_vector
                 && store_usage_stats.ia == engine_stats.ia
                 && (0..NUM_CFS).all(|cf| {
                     store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]

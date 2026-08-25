@@ -9,22 +9,25 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
-use tikv_util::info;
+use prometheus::IntGauge;
+use tikv_util::{info, warn};
 
 use crate::{
     cpu_config::CpuThrottleConfig,
     metrics::{
         CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
-        CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
+        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO, CPU_THROTTLE_FAIR_ALLOCATIONS,
+        CPU_THROTTLE_FAIR_CHARGE_SCALE, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
         CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY, CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US,
         CPU_THROTTLE_GLOBAL_REFILL_RATE, CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE,
         CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_DEBT_US,
         CPU_THROTTLE_KEYSPACE_INFLIGHT_US, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS, CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
-        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_TENANT_CAP_QUOTA_US,
-        CPU_THROTTLE_TENANT_CAP_RATIO, CPU_TOKEN_RUNTIME_ALLOCATIONS,
-        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label, remove_keyspace_label,
+        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO,
+        CPU_THROTTLE_TENANT_CAP_QUOTA_US, CPU_THROTTLE_TENANT_CAP_RATIO,
+        CPU_TOKEN_RUNTIME_ALLOCATIONS, CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label,
+        remove_keyspace_label,
     },
 };
 
@@ -107,6 +110,18 @@ fn token_balance_to_debt(token_balance: i64) -> u64 {
     }
 }
 
+fn atomic_saturating_add(value: &AtomicU64, delta: u64) -> u64 {
+    let mut current = value.load(Ordering::Relaxed);
+    loop {
+        let new_value = current.saturating_add(delta);
+        match value.compare_exchange_weak(current, new_value, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return new_value,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn burst_cap_us(capacity_us: u64, burst_threshold: f64) -> u64 {
     if capacity_us == u64::MAX {
         return u64::MAX;
@@ -142,6 +157,99 @@ fn throttle_error_label(err: &ThrottleError) -> &'static str {
         ThrottleError::KeyspaceFairShareExceeded { .. } => "fair_share_exceeded",
         ThrottleError::KeyspaceCpuExhaustedNoBurst { .. } => "keyspace_exhausted_no_burst",
         ThrottleError::RequestTimeout => "request_timeout",
+    }
+}
+
+/// Fixed-point unit for the fair-gate charge scale. Using fixed point keeps
+/// the per-poll charge path free of floating-point work.
+pub(crate) const FAIR_CHARGE_SCALE_ONE: u64 = 1 << 16;
+
+/// Convert a base/effective ratio pair into a fixed-point charge scale.
+///
+/// `effective_ratio <= 0` means the override is disabled and returns
+/// [`FAIR_CHARGE_SCALE_ONE`]. Otherwise the scale is
+/// `base_ratio / effective_ratio`: a lower effective ratio yields a scale above
+/// 1.0, so the same measured CPU consumes proportionally more tokens.
+pub(crate) fn fair_charge_scale_from_ratios(base_ratio: f64, effective_ratio: f64) -> u64 {
+    if base_ratio <= 0.0 || effective_ratio <= 0.0 || base_ratio == effective_ratio {
+        return FAIR_CHARGE_SCALE_ONE;
+    }
+    let scale = (base_ratio / effective_ratio) * FAIR_CHARGE_SCALE_ONE as f64;
+    if !scale.is_finite() || scale <= 0.0 {
+        return FAIR_CHARGE_SCALE_ONE;
+    }
+    (scale.round() as u64).max(1)
+}
+
+/// Bits reserved for the carried remainder in the packed charge state. The
+/// remainder is always less than [`FAIR_CHARGE_SCALE_ONE`], so 16 bits suffice.
+const FAIR_CHARGE_RESIDUE_BITS: u32 = 16;
+const FAIR_CHARGE_RESIDUE_MASK: u64 = (1 << FAIR_CHARGE_RESIDUE_BITS) - 1;
+
+/// Pack a scale and its carried remainder into one word.
+///
+/// Keeping them in a single atomic makes an exchange-rate change and the
+/// remainder that belongs to it a single transition. A charge cannot then read
+/// one scale, be preempted, and commit a remainder that belongs to another.
+const fn pack_fair_charge_state(scale: u64, residue_q: u64) -> u64 {
+    (scale << FAIR_CHARGE_RESIDUE_BITS) | (residue_q & FAIR_CHARGE_RESIDUE_MASK)
+}
+
+const fn unpack_fair_charge_state(state: u64) -> (u64, u64) {
+    (
+        state >> FAIR_CHARGE_RESIDUE_BITS,
+        state & FAIR_CHARGE_RESIDUE_MASK,
+    )
+}
+
+/// Apply the current charge scale to a measured CPU amount, carrying the
+/// fractional part forward.
+///
+/// Rounding each delta independently is wrong here. The fair gate charges at
+/// every poll checkpoint, so deltas are often a handful of microseconds, and a
+/// per-delta rounding error is a fixed fraction of a tiny number:
+///
+/// - scale 0.667, delta 1us: rounds to 1 token, so a stream of 1us deltas is
+///   charged 1:1 and the override is silently ignored.
+/// - scale below 0.5, delta 1us: rounds to 0 tokens, so a stream of short
+///   dispatches consumes nothing at all.
+///
+/// Instead accumulate the exact scaled amount in fixed point, charge only whole
+/// tokens, and keep the sub-token remainder for the next call. The total
+/// charged then tracks the exact product to within one token regardless of how
+/// the CPU time is split across calls.
+///
+/// The scale is read from the same word as the remainder it is combined with,
+/// so a concurrent scale change either loses this CAS (and the charge retries
+/// under the new scale) or happens entirely after it. A remainder is therefore
+/// never applied to a scale it was not produced under.
+fn accumulate_fair_charge(cpu_delta_us: u64, state: &AtomicU64) -> u64 {
+    let one = u128::from(FAIR_CHARGE_SCALE_ONE);
+
+    loop {
+        let packed = state.load(Ordering::Acquire);
+        let (scale, residue) = unpack_fair_charge_state(packed);
+        if scale == FAIR_CHARGE_SCALE_ONE {
+            // No override in force. There is no remainder to keep, so skip the
+            // CAS entirely and leave the state untouched.
+            return cpu_delta_us;
+        }
+
+        let total_q = u128::from(cpu_delta_us) * u128::from(scale) + u128::from(residue);
+        let tokens = total_q / one;
+        // The remainder is always < FAIR_CHARGE_SCALE_ONE, so it fits the field.
+        let new_residue = (total_q % one) as u64;
+        if state
+            .compare_exchange(
+                packed,
+                pack_fair_charge_state(scale, new_residue),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return tokens.min(u128::from(u64::MAX)) as u64;
+        }
     }
 }
 
@@ -181,44 +289,65 @@ fn scale_refill_rate_by_reference(
     scaled.min(u64::MAX as u128) as u64
 }
 
-fn update_keyspace_inflight_metrics(keyspace_id: u32, inflight_us: u64, capacity_us: u64) {
-    let keyspace_label = keyspace_label(keyspace_id);
-    let keyspace_label = keyspace_label.as_ref();
-    CPU_THROTTLE_KEYSPACE_INFLIGHT_US
-        .with_label_values(&[keyspace_label])
-        .set(clamp_gauge_value(inflight_us));
-    let debt = inflight_us.saturating_sub(capacity_us);
-    CPU_THROTTLE_KEYSPACE_DEBT_US
-        .with_label_values(&[keyspace_label])
-        .set(clamp_gauge_value(debt));
+#[derive(Debug)]
+pub(crate) struct KeyspaceInflightState {
+    allocated_us: AtomicU64,
+    bucket_available: IntGauge,
+    inflight: IntGauge,
+    debt: IntGauge,
 }
 
 fn update_global_bucket_metrics(bucket: &CpuTokenBucket) {
-    CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(bucket.available()));
-    CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US.set(clamp_gauge_value(bucket.debt()));
+    CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE
+        .set(clamp_gauge_value(bucket.metric_cpu_us(bucket.available())));
+    CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US.set(clamp_gauge_value(bucket.metric_cpu_us(bucket.debt())));
 }
 
-fn inflight_add(inflight: &DashMap<u32, AtomicU64>, keyspace_id: u32, delta_us: u64) -> u64 {
-    let entry = inflight
-        .entry(keyspace_id)
-        .or_insert_with(|| AtomicU64::new(0));
-    entry.fetch_add(delta_us, Ordering::AcqRel) + delta_us
+fn update_global_bucket_limit_metrics(bucket: &CpuTokenBucket) {
+    CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY
+        .set(clamp_gauge_value(bucket.metric_cpu_us(bucket.capacity())));
+    CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(
+        bucket.metric_cpu_us(bucket.current_refill_rate()),
+    ));
 }
 
-fn inflight_sub(inflight: &DashMap<u32, AtomicU64>, keyspace_id: u32, delta_us: u64) -> u64 {
-    let entry = match inflight.get(&keyspace_id) {
-        Some(entry) => entry,
-        None => return 0, // Return 0 if keyspace does not exist.
-    };
-    loop {
-        let current = entry.load(Ordering::Acquire);
-        let new_value = current.saturating_sub(delta_us);
-        if entry
-            .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return new_value;
+impl KeyspaceInflightState {
+    fn new(keyspace_id: u32) -> Self {
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
+        Self {
+            allocated_us: AtomicU64::new(0),
+            bucket_available: CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
+                .with_label_values(&[keyspace_label]),
+            inflight: CPU_THROTTLE_KEYSPACE_INFLIGHT_US.with_label_values(&[keyspace_label]),
+            debt: CPU_THROTTLE_KEYSPACE_DEBT_US.with_label_values(&[keyspace_label]),
         }
+    }
+
+    fn add(&self, delta_us: u64) -> u64 {
+        self.allocated_us.fetch_add(delta_us, Ordering::AcqRel) + delta_us
+    }
+
+    fn sub(&self, delta_us: u64) -> u64 {
+        let mut current = self.allocated_us.load(Ordering::Acquire);
+        loop {
+            let new_value = current.saturating_sub(delta_us);
+            match self.allocated_us.compare_exchange_weak(
+                current,
+                new_value,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return new_value,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn update_inflight_metrics(&self, inflight_us: u64, capacity_us: u64) {
+        self.inflight.set(clamp_gauge_value(inflight_us));
+        self.debt
+            .set(clamp_gauge_value(inflight_us.saturating_sub(capacity_us)));
     }
 }
 
@@ -238,13 +367,25 @@ fn atomic_saturating_sub(value: &AtomicU64, delta_us: u64) -> u64 {
 const ADAPTIVE_ESTIMATE_ALPHA: f64 = 0.2;
 const ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS: u64 = 5000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct AdaptiveEstimateEntry {
-    estimate_us: u64,
-    window_id: u64,
-    sum_us: u64,
-    count: u64,
-    last_log_ms: u64,
+    estimate_us: AtomicU64,
+    window_id: AtomicU64,
+    sum_us: AtomicU64,
+    count: AtomicU64,
+    last_log_ms: AtomicU64,
+}
+
+impl AdaptiveEstimateEntry {
+    fn new(estimate_us: u64, window_id: u64) -> Self {
+        Self {
+            estimate_us: AtomicU64::new(estimate_us.max(1)),
+            window_id: AtomicU64::new(window_id),
+            sum_us: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            last_log_ms: AtomicU64::new(0),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -253,7 +394,7 @@ pub(crate) struct AdaptiveEstimator {
     default_estimate_us: u64,
     interval_ms: u64,
     start_instant: Instant,
-    estimates: DashMap<u32, AdaptiveEstimateEntry>,
+    estimates: DashMap<u32, Arc<AdaptiveEstimateEntry>>,
 }
 
 impl AdaptiveEstimator {
@@ -268,13 +409,7 @@ impl AdaptiveEstimator {
         for (keyspace_id, estimate_us) in initial {
             estimates.insert(
                 keyspace_id,
-                AdaptiveEstimateEntry {
-                    estimate_us: estimate_us.max(1),
-                    window_id: 0,
-                    sum_us: 0,
-                    count: 0,
-                    last_log_ms: 0,
-                },
+                Arc::new(AdaptiveEstimateEntry::new(estimate_us, 0)),
             );
         }
         AdaptiveEstimator {
@@ -289,7 +424,7 @@ impl AdaptiveEstimator {
     fn get(&self, keyspace_id: u32) -> u64 {
         self.estimates
             .get(&keyspace_id)
-            .map(|v| v.value().estimate_us)
+            .map(|v| v.value().estimate_us.load(Ordering::Relaxed))
             .unwrap_or(self.default_estimate_us)
     }
 
@@ -303,42 +438,75 @@ impl AdaptiveEstimator {
             return;
         }
         let window_id = self.current_window_id();
-        let mut entry = self
-            .estimates
-            .entry(keyspace_id)
-            .or_insert(AdaptiveEstimateEntry {
-                estimate_us: self.default_estimate_us,
-                window_id,
-                sum_us: 0,
-                count: 0,
-                last_log_ms: 0,
+        let entry = if let Some(entry) = self.estimates.get(&keyspace_id) {
+            Arc::clone(entry.value())
+        } else {
+            let entry = self.estimates.entry(keyspace_id).or_insert_with(|| {
+                Arc::new(AdaptiveEstimateEntry::new(
+                    self.default_estimate_us,
+                    window_id,
+                ))
             });
-        if entry.window_id != window_id {
-            if let Some(avg) = entry.sum_us.checked_div(entry.count) {
-                let old_est = entry.estimate_us;
-                let new_est = (entry.estimate_us as f64 * (1.0 - self.alpha)
-                    + avg as f64 * self.alpha) as u64;
-                entry.estimate_us = new_est.max(1);
+            Arc::clone(entry.value())
+        };
+        loop {
+            let observed_window_id = entry.window_id.load(Ordering::Acquire);
+            if observed_window_id >= window_id {
+                break;
+            }
+            if entry
+                .window_id
+                .compare_exchange(
+                    observed_window_id,
+                    window_id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+
+            let sum_us = entry.sum_us.swap(0, Ordering::AcqRel);
+            let count = entry.count.swap(0, Ordering::AcqRel);
+            if let Some(avg) = sum_us.checked_div(count) {
+                let old_estimate_us = entry.estimate_us.load(Ordering::Relaxed);
+                let new_estimate_us =
+                    (old_estimate_us as f64 * (1.0 - self.alpha) + avg as f64 * self.alpha) as u64;
+                let new_estimate_us = new_estimate_us.max(1);
+                entry.estimate_us.store(new_estimate_us, Ordering::Relaxed);
+
                 let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-                if elapsed_ms.saturating_sub(entry.last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
+                let last_log_ms = entry.last_log_ms.load(Ordering::Relaxed);
+                if elapsed_ms.saturating_sub(last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
+                    && entry
+                        .last_log_ms
+                        .compare_exchange(
+                            last_log_ms,
+                            elapsed_ms,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
                 {
-                    entry.last_log_ms = elapsed_ms;
                     info!(
                         "[CPU throttle] Adaptive estimate updated";
                         "keyspace_id" => keyspace_id,
-                        "window_id" => entry.window_id,
+                        "window_id" => observed_window_id,
                         "avg_cpu_us" => avg,
-                        "old_estimate_us" => old_est,
-                        "new_estimate_us" => entry.estimate_us,
+                        "old_estimate_us" => old_estimate_us,
+                        "new_estimate_us" => new_estimate_us,
                     );
                 }
             }
-            entry.window_id = window_id;
-            entry.sum_us = 0;
-            entry.count = 0;
+            break;
         }
-        entry.sum_us = entry.sum_us.saturating_add(actual_cpu_us);
-        entry.count = entry.count.saturating_add(1);
+
+        // These statistics are advisory. Saturating CAS loops preserve the old
+        // overflow behavior without serializing every request on a DashMap write
+        // lock.
+        atomic_saturating_add(&entry.sum_us, actual_cpu_us);
+        atomic_saturating_add(&entry.count, 1);
     }
 }
 
@@ -516,6 +684,10 @@ pub struct CpuTokenBucket {
     /// Current refill rate (tokens per refill interval), can be adjusted
     /// dynamically
     current_refill_rate_us: AtomicU64,
+    /// CPU microseconds represented by one token, in fixed point, used only to
+    /// preserve the `_us` contract of global bucket metrics. Non-global
+    /// buckets leave this at 1.0.
+    metric_cpu_per_token_q: AtomicU64,
     /// Refill interval
     refill_interval: Duration,
     /// Last refill timestamp, as elapsed milliseconds since `start_instant`.
@@ -555,6 +727,7 @@ impl CpuTokenBucket {
             token_balance: AtomicI64::new(token_amount_to_i64(capacity_us)),
             base_refill_rate_us: AtomicU64::new(refill_rate_us),
             current_refill_rate_us: AtomicU64::new(refill_rate_us),
+            metric_cpu_per_token_q: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
             refill_interval,
             last_refill_elapsed_ms: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
@@ -574,6 +747,24 @@ impl CpuTokenBucket {
 
     fn capacity_as_i64(&self) -> i64 {
         token_amount_to_i64(self.capacity_us.load(Ordering::Acquire))
+    }
+
+    fn set_metric_charge_scale(&self, scale_q: u64) {
+        let scale_q = scale_q.max(1);
+        let numerator =
+            u128::from(FAIR_CHARGE_SCALE_ONE).saturating_mul(u128::from(FAIR_CHARGE_SCALE_ONE));
+        let cpu_per_token_q = numerator / u128::from(scale_q);
+        self.metric_cpu_per_token_q.store(
+            cpu_per_token_q.min(u128::from(u64::MAX)) as u64,
+            Ordering::Release,
+        );
+    }
+
+    fn metric_cpu_us(&self, tokens: u64) -> u64 {
+        let cpu_per_token_q = self.metric_cpu_per_token_q.load(Ordering::Acquire);
+        let cpu_us = u128::from(tokens).saturating_mul(u128::from(cpu_per_token_q))
+            >> FAIR_CHARGE_RESIDUE_BITS;
+        cpu_us.min(u128::from(u64::MAX)) as u64
     }
 
     /// Try to allocate tokens from the bucket
@@ -912,8 +1103,8 @@ pub struct CpuTokenHandle {
     pub(crate) keyspace_bucket: Option<Arc<CpuTokenBucket>>,
     /// Reference to the low-priority DAG global bucket (optional)
     pub(crate) low_priority_bucket: Option<Arc<CpuTokenBucket>>,
-    /// Keyspace inflight allocation tracking (optional)
-    pub(crate) keyspace_inflight_allocated_us: Option<Arc<DashMap<u32, AtomicU64>>>,
+    /// Cached keyspace inflight state and metric handles (optional)
+    pub(crate) keyspace_inflight_state: Option<Arc<KeyspaceInflightState>>,
     /// Tokens allocated from the low-priority DAG global bucket
     pub(crate) low_priority_allocated_us: AtomicU64,
     /// Low-priority DAG inflight allocation tracking (optional)
@@ -1201,10 +1392,11 @@ impl CpuTokenHandle {
                 .set(clamp_gauge_value(bucket.available()));
         }
         if let Some(ref bucket) = self.keyspace_bucket {
-            let keyspace_label = keyspace_label(self.keyspace_id);
-            CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-                .with_label_values(&[keyspace_label.as_ref()])
-                .set(clamp_gauge_value(bucket.available()));
+            if let Some(ref state) = self.keyspace_inflight_state {
+                state
+                    .bucket_available
+                    .set(clamp_gauge_value(bucket.available()));
+            }
         }
     }
 
@@ -1430,20 +1622,20 @@ impl CpuTokenHandle {
     }
 
     fn inflight_add(&self, delta_us: u64) {
-        if let (Some(ref inflight), Some(ref bucket)) =
-            (&self.keyspace_inflight_allocated_us, &self.keyspace_bucket)
+        if let (Some(ref state), Some(ref bucket)) =
+            (&self.keyspace_inflight_state, &self.keyspace_bucket)
         {
-            let new_value = inflight_add(inflight, self.keyspace_id, delta_us);
-            update_keyspace_inflight_metrics(self.keyspace_id, new_value, bucket.capacity());
+            let new_value = state.add(delta_us);
+            state.update_inflight_metrics(new_value, bucket.capacity());
         }
     }
 
     fn inflight_sub(&self, delta_us: u64) {
-        if let (Some(ref inflight), Some(ref bucket)) =
-            (&self.keyspace_inflight_allocated_us, &self.keyspace_bucket)
+        if let (Some(ref state), Some(ref bucket)) =
+            (&self.keyspace_inflight_state, &self.keyspace_bucket)
         {
-            let new_value = inflight_sub(inflight, self.keyspace_id, delta_us);
-            update_keyspace_inflight_metrics(self.keyspace_id, new_value, bucket.capacity());
+            let new_value = state.sub(delta_us);
+            state.update_inflight_metrics(new_value, bucket.capacity());
         }
     }
 
@@ -1524,6 +1716,30 @@ pub struct CpuThrottleManager {
     global_bucket: Arc<CpuTokenBucket>,
     /// Whether the keyspace-fair read pool owns global CPU accounting.
     fair_global_cpu_gate_registered: AtomicBool,
+    /// Packed fair-gate charge state: the fixed-point scale in the high bits
+    /// and the carried sub-token remainder in the low
+    /// [`FAIR_CHARGE_RESIDUE_BITS`].
+    ///
+    /// A scale of [`FAIR_CHARGE_SCALE_ONE`] means 1.0 (no override). Larger
+    /// values make each microsecond of measured CPU cost more tokens, which
+    /// lowers the effective CPU ratio without resizing the bucket.
+    ///
+    /// The two live in one word so that changing the exchange rate and
+    /// discarding the remainder that belonged to the old rate is a single
+    /// atomic transition. See
+    /// [`CpuThrottleManager::update_fair_max_read_cpu_ratio`].
+    fair_charge_state: AtomicU64,
+    /// Read CPU ratio config is asking for (f64 bits), whether or not the fair
+    /// gate can enforce it. Metrics only.
+    requested_max_read_cpu_ratio_bits: AtomicU64,
+    /// Read CPU ratio the global bucket was sized from at startup (f64 bits).
+    /// The enforced ratio is derived from this and the charge scale, so it is
+    /// the anchor for the effective gauge. Metrics only.
+    startup_max_read_cpu_ratio_bits: AtomicU64,
+    /// Serializes the one-time startup anchor initialization with online fair
+    /// ratio updates. These transitions publish several related atomics and
+    /// metrics, while the hot charge path remains lock-free.
+    fair_charge_update_mutex: Mutex<()>,
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: Arc<CpuTokenBucket>,
     /// Tokens currently held by in-flight low-priority DAG requests.
@@ -1553,8 +1769,8 @@ pub struct CpuThrottleManager {
     /// the same lock while clearing quota + removing buckets, so the two paths
     /// cannot interleave.
     tenant_cap_lifecycle: Mutex<()>,
-    /// Per-keyspace inflight allocated tokens (microseconds)
-    keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
+    /// Per-keyspace inflight allocated tokens and cached metric handles
+    keyspace_inflight_states: Arc<DashMap<u32, Arc<KeyspaceInflightState>>>,
     /// Whether the low-priority DAG global bucket is enabled
     low_priority_dag_enabled: AtomicBool,
     /// Low-priority DAG global ratio (f64 bits)
@@ -1570,6 +1786,10 @@ pub struct CpuThrottleManager {
     config: Arc<CpuThrottleConfig>,
     /// Dynamic adjustment enabled flag
     dynamic_adjustment_enabled: AtomicBool,
+    /// Serializes dynamic refill updates against fair-gate registration and
+    /// online configuration. This runs on periodic usage/config paths, not on
+    /// the per-poll fair CPU charge path.
+    dynamic_adjustment_mutex: Mutex<()>,
     /// High watermark for dynamic adjustment (f64 bits)
     high_watermark_bits: AtomicU64,
     /// Low watermark for dynamic adjustment (f64 bits)
@@ -1637,6 +1857,30 @@ impl CpuThrottleManager {
         CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE.set(clamp_gauge_value(
             self.low_priority_dag_bucket.current_refill_rate(),
         ));
+    }
+
+    /// Remove every refill-rate change made by dynamic adjustment.
+    ///
+    /// The fair gate owns the global bucket directly, so leaving an earlier
+    /// dynamic reduction in place would silently stack two independent CPU
+    /// controls. Keyspace and low-priority rates are restored as well to keep
+    /// manager state and metrics internally consistent.
+    fn restore_dynamic_refill_rates(&self) {
+        self.global_bucket.restore_base_rate();
+        update_global_bucket_limit_metrics(&self.global_bucket);
+
+        self.low_priority_dag_bucket.restore_base_rate();
+        self.update_low_priority_dag_bucket_metrics();
+
+        for entry in self.keyspace_buckets.iter() {
+            let keyspace_id = *entry.key();
+            let bucket = entry.value();
+            bucket.restore_base_rate();
+            let keyspace_label = keyspace_label(keyspace_id);
+            CPU_THROTTLE_KEYSPACE_REFILL_RATE
+                .with_label_values(&[keyspace_label.as_ref()])
+                .set(clamp_gauge_value(bucket.current_refill_rate()));
+        }
     }
 }
 
@@ -1725,7 +1969,7 @@ impl CpuThrottleManager {
             keyspace_quotas.insert(*keyspace_id, millicores);
             config_keyspaces.insert(*keyspace_id);
         }
-        let keyspace_inflight_allocated_us = Arc::new(DashMap::new());
+        let keyspace_inflight_states = Arc::new(DashMap::new());
         let low_priority_dag_enabled = AtomicBool::new(config.low_priority_dag_global_enabled);
         let low_priority_dag_ratio_bits =
             AtomicU64::new(config.low_priority_dag_global_ratio.to_bits());
@@ -1792,9 +2036,8 @@ impl CpuThrottleManager {
             }
         }
 
-        CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY.set(clamp_gauge_value(global_capacity_us));
         update_global_bucket_metrics(&global_bucket);
-        CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(global_bucket.current_refill_rate()));
+        update_global_bucket_limit_metrics(&global_bucket);
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY
             .set(clamp_gauge_value(low_priority_dag_bucket.capacity()));
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE
@@ -1826,6 +2069,10 @@ impl CpuThrottleManager {
         CpuThrottleManager {
             global_bucket,
             fair_global_cpu_gate_registered: AtomicBool::new(false),
+            fair_charge_state: AtomicU64::new(pack_fair_charge_state(FAIR_CHARGE_SCALE_ONE, 0)),
+            requested_max_read_cpu_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
+            startup_max_read_cpu_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
+            fair_charge_update_mutex: Mutex::new(()),
             low_priority_dag_bucket,
             low_priority_dag_inflight_allocated_us,
             keyspace_buckets,
@@ -1838,7 +2085,7 @@ impl CpuThrottleManager {
             last_tenant_cap_cleanup: Arc::new(RwLock::new(Instant::now())),
             tenant_cap_idle_ttl_ms,
             tenant_cap_lifecycle,
-            keyspace_inflight_allocated_us,
+            keyspace_inflight_states,
             low_priority_dag_enabled,
             low_priority_dag_ratio_bits,
             low_priority_dag_global_cpu_us: global_cpu_us,
@@ -1846,6 +2093,7 @@ impl CpuThrottleManager {
             burst_window_ms,
             config: Arc::new(config),
             dynamic_adjustment_enabled,
+            dynamic_adjustment_mutex: Mutex::new(()),
             high_watermark_bits,
             low_watermark_bits,
             fair_allocation_enabled,
@@ -2010,12 +2258,7 @@ impl CpuThrottleManager {
                 if now.saturating_duration_since(*entry.value()) < idle_ttl {
                     return None;
                 }
-                let inflight_us = self
-                    .keyspace_inflight_allocated_us
-                    .get(&keyspace_id)
-                    .map(|v| v.load(Ordering::Acquire))
-                    .unwrap_or(0);
-                if inflight_us == 0 {
+                if self.keyspace_inflight_us(keyspace_id) == 0 {
                     Some(keyspace_id)
                 } else {
                     None
@@ -2035,12 +2278,7 @@ impl CpuThrottleManager {
             if !still_stale {
                 continue;
             }
-            let inflight_us = self
-                .keyspace_inflight_allocated_us
-                .get(&keyspace_id)
-                .map(|v| v.load(Ordering::Acquire))
-                .unwrap_or(0);
-            if inflight_us == 0 {
+            if self.keyspace_inflight_us(keyspace_id) == 0 {
                 self.remove_tenant_cap_keyspace(keyspace_id);
             }
         }
@@ -2139,7 +2377,7 @@ impl CpuThrottleManager {
             global_bucket: self.global_bucket.clone(),
             keyspace_bucket: None,
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -2223,8 +2461,63 @@ impl CpuThrottleManager {
 
     /// Mark this manager as owned by a keyspace-fair global CPU gate.
     pub fn register_fair_global_cpu_gate(&self) {
-        self.fair_global_cpu_gate_registered
-            .store(true, Ordering::Release);
+        {
+            let _guard = self.dynamic_adjustment_mutex.lock().unwrap();
+            self.fair_global_cpu_gate_registered
+                .store(true, Ordering::Release);
+            let dynamic_adjustment_was_enabled = self
+                .dynamic_adjustment_enabled
+                .swap(false, Ordering::AcqRel);
+            self.restore_dynamic_refill_rates();
+            if dynamic_adjustment_was_enabled {
+                warn!(
+                    "[CPU throttle] Dynamic adjustment disabled for fair global CPU gate";
+                );
+            }
+        }
+        let (scale, _) = unpack_fair_charge_state(self.fair_charge_state.load(Ordering::Acquire));
+        self.global_bucket.set_metric_charge_scale(scale);
+        update_global_bucket_metrics(&self.global_bucket);
+        update_global_bucket_limit_metrics(&self.global_bucket);
+        // The effective-ratio gauge depends on whether a gate exists, and
+        // registration can happen after the ratios were published.
+        self.publish_read_cpu_ratio_metrics();
+    }
+
+    /// Initialize the startup ratio used as the fair gate's token-space anchor.
+    ///
+    /// Both the read limiter and the usage subscriber can observe the manager
+    /// during startup. Only the first initialization wins, so a later observer
+    /// cannot reset an already-applied fairness override.
+    pub(crate) fn initialize_fair_max_read_cpu_ratio(&self, startup_ratio: f64) {
+        let _guard = self.fair_charge_update_mutex.lock().unwrap();
+        if self.startup_max_read_cpu_ratio_bits.load(Ordering::Acquire) == 0.0f64.to_bits() {
+            self.update_fair_charge_scale(startup_ratio, startup_ratio);
+        }
+    }
+
+    /// Override the fair global CPU gate's effective read CPU ratio.
+    ///
+    /// `0` restores the startup ratio. The caller validates non-zero values;
+    /// this method only translates the configured ratio into the charge scale
+    /// anchored at the startup token-bucket ratio.
+    pub fn update_fair_max_read_cpu_ratio(&self, max_read_cpu_ratio: f64) {
+        let _guard = self.fair_charge_update_mutex.lock().unwrap();
+        let startup_ratio =
+            f64::from_bits(self.startup_max_read_cpu_ratio_bits.load(Ordering::Acquire));
+        if startup_ratio <= 0.0 {
+            warn!(
+                "[CPU throttle] Fair max read CPU ratio update ignored before startup ratio initialization";
+                "max_read_cpu_ratio" => max_read_cpu_ratio,
+            );
+            return;
+        }
+        let effective_ratio = if max_read_cpu_ratio == 0.0 {
+            startup_ratio
+        } else {
+            max_read_cpu_ratio
+        };
+        self.update_fair_charge_scale(startup_ratio, effective_ratio);
     }
 
     /// Charge actual fair read-pool dispatch CPU usage to the global bucket.
@@ -2237,13 +2530,131 @@ impl CpuThrottleManager {
     ///
     /// Returns `true` when the charge creates global debt and the caller should
     /// yield.
+    ///
+    /// The charge is scaled by the current fair-gate charge scale, so the
+    /// fairness read-CPU-ratio override takes effect here rather than by
+    /// resizing the bucket. See
+    /// [`CpuThrottleManager::update_fair_max_read_cpu_ratio`].
     pub fn consume_fair_global_cpu(&self, cpu_delta_us: u64) -> bool {
         self.global_bucket.refill();
         if cpu_delta_us > 0 {
-            self.global_bucket.allocate_with_debt(cpu_delta_us);
+            let tokens = accumulate_fair_charge(cpu_delta_us, &self.fair_charge_state);
+            if tokens > 0 {
+                self.global_bucket.allocate_with_debt(tokens);
+            }
         }
         update_global_bucket_metrics(&self.global_bucket);
         self.global_bucket.debt() > 0
+    }
+
+    /// Hot-update the effective read CPU ratio for the fair global CPU gate.
+    ///
+    /// Instead of resizing the global bucket, this changes the exchange rate
+    /// between measured CPU and tokens. Because the bucket's capacity and
+    /// refill rate stay in token space, scaling the charge divides both the
+    /// sustained rate and the burst depth by the same factor:
+    ///
+    /// ```text
+    /// effective sustained CPU = refill_rate / scale
+    /// effective burst depth   = capacity    / scale
+    /// ```
+    ///
+    /// Both land exactly on `effective_ratio`, so this is equivalent to a full
+    /// resize while remaining a single atomic store with no reconciliation of
+    /// in-flight state.
+    ///
+    /// Tokens already in the bucket keep their token value, so an outstanding
+    /// balance or debt is retroactively reinterpreted at the new rate. Existing
+    /// debt is not bounded by one bucket capacity: `allocate_with_debt` lets
+    /// the balance go arbitrarily negative, so a deeply indebted bucket
+    /// needs proportionally more refill intervals to recover.
+    /// Reinterpretation does not create debt, it only rescales what is
+    /// already owed.
+    ///
+    /// This only affects the fair gate. The legacy DAG admission path compares
+    /// token counts against measured CPU in several places and still requires a
+    /// restart to change its ratio.
+    fn update_fair_charge_scale(&self, base_ratio: f64, effective_ratio: f64) {
+        let scale = fair_charge_scale_from_ratios(base_ratio, effective_ratio);
+        // One store publishes the new rate and discards the remainder that
+        // belonged to the old one. A remainder accumulated under the old scale
+        // has no meaning under the new one, and splitting this into two writes
+        // would let a concurrent charge commit a remainder across the boundary.
+        let previous_state = self
+            .fair_charge_state
+            .swap(pack_fair_charge_state(scale, 0), Ordering::AcqRel);
+        let (previous_scale, _) = unpack_fair_charge_state(previous_state);
+
+        self.startup_max_read_cpu_ratio_bits
+            .store(base_ratio.to_bits(), Ordering::Release);
+        self.requested_max_read_cpu_ratio_bits
+            .store(effective_ratio.to_bits(), Ordering::Release);
+        let gate_registered = self.fair_global_cpu_gate_registered.load(Ordering::Acquire);
+        self.global_bucket
+            .set_metric_charge_scale(if gate_registered {
+                scale
+            } else {
+                FAIR_CHARGE_SCALE_ONE
+            });
+        // Republish all global bucket gauges so their `_us` values immediately
+        // reflect the new token-to-CPU exchange rate.
+        update_global_bucket_metrics(&self.global_bucket);
+        update_global_bucket_limit_metrics(&self.global_bucket);
+        self.publish_read_cpu_ratio_metrics();
+        CPU_THROTTLE_FAIR_CHARGE_SCALE.set(scale as f64 / FAIR_CHARGE_SCALE_ONE as f64);
+
+        if previous_scale != scale {
+            info!(
+                "[CPU throttle] Fair gate charge scale updated";
+                "base_max_read_cpu_ratio" => base_ratio,
+                "effective_max_read_cpu_ratio" => effective_ratio,
+                "scale" => scale as f64 / FAIR_CHARGE_SCALE_ONE as f64,
+                "fair_gate_registered" => gate_registered,
+                "in_force" => gate_registered,
+            );
+        }
+    }
+
+    /// Current fair-gate charge scale as a float. Test and metrics helper.
+    pub fn fair_charge_scale(&self) -> f64 {
+        let (scale, _) = unpack_fair_charge_state(self.fair_charge_state.load(Ordering::Acquire));
+        scale as f64 / FAIR_CHARGE_SCALE_ONE as f64
+    }
+
+    /// Publish both ratio gauges from stored state.
+    ///
+    /// The effective gauge reports what is actually in force: without a
+    /// registered fair gate the override enforces nothing, so publishing the
+    /// requested value there would claim a throttle that does not exist.
+    fn publish_read_cpu_ratio_metrics(&self) {
+        CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO.set(f64::from_bits(
+            self.requested_max_read_cpu_ratio_bits
+                .load(Ordering::Acquire),
+        ));
+        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO.set(self.enforced_max_read_cpu_ratio());
+    }
+
+    /// The read CPU ratio the fair gate actually enforces.
+    ///
+    /// Derived from the startup ratio and the live charge scale rather than
+    /// from the requested gauge. Without a registered fair gate nothing is
+    /// enforced through the scale, so this reports the startup ratio.
+    pub fn enforced_max_read_cpu_ratio(&self) -> f64 {
+        let startup = f64::from_bits(self.startup_max_read_cpu_ratio_bits.load(Ordering::Acquire));
+        if !self.fair_global_cpu_gate_registered.load(Ordering::Acquire) {
+            return startup;
+        }
+        let scale = self.fair_charge_scale();
+        if scale <= 0.0 {
+            return startup;
+        }
+        startup / scale
+    }
+
+    #[cfg(test)]
+    fn fair_charge_residue_q(&self) -> u64 {
+        let (_, residue) = unpack_fair_charge_state(self.fair_charge_state.load(Ordering::Acquire));
+        residue
     }
 
     /// Discard simulated fair-gate debt before leaving dry-run mode.
@@ -2329,7 +2740,7 @@ impl CpuThrottleManager {
                         global_bucket: self.global_bucket.clone(),
                         keyspace_bucket: None,
                         low_priority_bucket: None,
-                        keyspace_inflight_allocated_us: None,
+                        keyspace_inflight_state: None,
                         low_priority_allocated_us: AtomicU64::new(0),
                         low_priority_inflight_allocated_us: None,
                         is_burst: AtomicBool::new(false),
@@ -2417,9 +2828,7 @@ impl CpuThrottleManager {
                     global_bucket: self.global_bucket.clone(),
                     keyspace_bucket: Some(bucket.clone()),
                     low_priority_bucket: None,
-                    keyspace_inflight_allocated_us: Some(
-                        self.keyspace_inflight_allocated_us.clone(),
-                    ),
+                    keyspace_inflight_state: Some(self.keyspace_inflight_state(keyspace_id)),
                     low_priority_allocated_us: AtomicU64::new(0),
                     low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(false),
@@ -2649,7 +3058,7 @@ impl CpuThrottleManager {
                     global_bucket: self.global_bucket.clone(),
                     keyspace_bucket: None,
                     low_priority_bucket: None,
-                    keyspace_inflight_allocated_us: None,
+                    keyspace_inflight_state: None,
                     low_priority_allocated_us: AtomicU64::new(0),
                     low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(true),
@@ -2872,7 +3281,10 @@ impl CpuThrottleManager {
 
     /// Adjust refill rates based on CPU usage (for dynamic adjustment feature)
     pub fn adjust_refill_rates(&self) {
-        if !self.dynamic_adjustment_enabled.load(Ordering::Acquire) {
+        let _guard = self.dynamic_adjustment_mutex.lock().unwrap();
+        if !self.dynamic_adjustment_enabled.load(Ordering::Acquire)
+            || self.fair_global_cpu_gate_registered.load(Ordering::Acquire)
+        {
             return;
         }
 
@@ -2888,7 +3300,7 @@ impl CpuThrottleManager {
             let new_rate =
                 (self.global_bucket.base_refill_rate() as f64 * (1.0 - reduction * 0.5)) as u64;
             self.global_bucket.set_refill_rate(new_rate);
-            CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(new_rate));
+            update_global_bucket_limit_metrics(&self.global_bucket);
 
             CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                 .with_label_values(&["global", "decrease"])
@@ -2915,8 +3327,7 @@ impl CpuThrottleManager {
         } else if global_ratio < low_watermark {
             // Low watermark: restore base rate
             self.global_bucket.restore_base_rate();
-            CPU_THROTTLE_GLOBAL_REFILL_RATE
-                .set(clamp_gauge_value(self.global_bucket.base_refill_rate()));
+            update_global_bucket_limit_metrics(&self.global_bucket);
             CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                 .with_label_values(&["global", "increase"])
                 .inc();
@@ -3022,12 +3433,24 @@ impl CpuThrottleManager {
         high_watermark: f64,
         low_watermark: f64,
     ) {
-        self.dynamic_adjustment_enabled
-            .store(enabled, Ordering::Release);
+        let _guard = self.dynamic_adjustment_mutex.lock().unwrap();
         self.high_watermark_bits
             .store(high_watermark.to_bits(), Ordering::Release);
         self.low_watermark_bits
             .store(low_watermark.to_bits(), Ordering::Release);
+        if self.fair_global_cpu_gate_registered.load(Ordering::Acquire) {
+            self.dynamic_adjustment_enabled
+                .store(false, Ordering::Release);
+            self.restore_dynamic_refill_rates();
+            if enabled {
+                warn!(
+                    "[CPU throttle] Dynamic adjustment ignored for fair global CPU gate";
+                );
+            }
+        } else {
+            self.dynamic_adjustment_enabled
+                .store(enabled, Ordering::Release);
+        }
     }
 
     /// Update low-priority DAG global throttle settings (hot update).
@@ -3271,15 +3694,32 @@ impl CpuThrottleManager {
             .map(|b| b.available())
     }
 
+    fn keyspace_inflight_state(&self, keyspace_id: u32) -> Arc<KeyspaceInflightState> {
+        if let Some(state) = self.keyspace_inflight_states.get(&keyspace_id) {
+            return Arc::clone(state.value());
+        }
+        let state = self
+            .keyspace_inflight_states
+            .entry(keyspace_id)
+            .or_insert_with(|| Arc::new(KeyspaceInflightState::new(keyspace_id)));
+        Arc::clone(state.value())
+    }
+
+    /// Reads the inflight allocation of a keyspace without registering state or
+    /// Prometheus label values for keyspaces that have never allocated tokens.
+    fn keyspace_inflight_us(&self, keyspace_id: u32) -> u64 {
+        self.keyspace_inflight_states
+            .get(&keyspace_id)
+            .map(|state| state.allocated_us.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
     fn update_keyspace_quota_inner(&self, keyspace_id: u32, quota_us: u64) {
         let refill_interval = Duration::from_millis(self.refill_interval_ms.max(1));
         let capacity_us =
             refill_rate_to_capacity(quota_us, self.refill_interval_ms, self.burst_window_ms);
-        let inflight_us = self
-            .keyspace_inflight_allocated_us
-            .get(&keyspace_id)
-            .map(|v| v.load(Ordering::Acquire))
-            .unwrap_or(0);
+        let inflight_state = self.keyspace_inflight_state(keyspace_id);
+        let inflight_us = inflight_state.allocated_us.load(Ordering::Acquire);
         let bucket = if let Some(entry) = self.keyspace_buckets.get(&keyspace_id) {
             let bucket = entry.value().clone();
             bucket.update_quota_reserving_inflight(capacity_us, quota_us, inflight_us);
@@ -3335,13 +3775,13 @@ impl CpuThrottleManager {
         CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY
             .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(capacity_us));
-        CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-            .with_label_values(&[keyspace_label])
+        inflight_state
+            .bucket_available
             .set(clamp_gauge_value(bucket.available()));
         CPU_THROTTLE_KEYSPACE_REFILL_RATE
             .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(bucket.current_refill_rate()));
-        update_keyspace_inflight_metrics(keyspace_id, inflight_us, capacity_us);
+        inflight_state.update_inflight_metrics(inflight_us, capacity_us);
     }
 
     /// Add or update keyspace bucket.
@@ -3439,7 +3879,7 @@ impl CpuThrottleManager {
         self.keyspace_buckets.remove(&keyspace_id);
         self.keyspace_quotas.remove(&keyspace_id);
         self.burst_usage_tracker.remove_keyspace(keyspace_id);
-        self.keyspace_inflight_allocated_us.remove(&keyspace_id);
+        self.keyspace_inflight_states.remove(&keyspace_id);
 
         let keyspace_label = keyspace_label(keyspace_id);
         let keyspace_label = keyspace_label.as_ref();
@@ -3521,7 +3961,7 @@ impl CpuThrottleManager {
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, time::Duration};
+    use std::{sync::Barrier, thread, time::Duration};
 
     use tikv_util::sys::SysQuota;
 
@@ -3877,7 +4317,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
@@ -3921,7 +4361,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -3962,7 +4402,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -4021,7 +4461,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
@@ -4119,6 +4559,267 @@ mod tests {
         assert!(handle.allocate_more(200));
         assert_eq!(manager.global_available(), 700);
         assert_eq!(manager.keyspace_available(1), Some(100));
+    }
+
+    #[test]
+    fn test_fair_charge_scale_from_ratios() {
+        // Override disabled or equal to base: no scaling.
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.6),
+            FAIR_CHARGE_SCALE_ONE
+        );
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.0),
+            FAIR_CHARGE_SCALE_ONE
+        );
+
+        // Lower effective ratio costs proportionally more tokens.
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.3),
+            2 * FAIR_CHARGE_SCALE_ONE
+        );
+        // Raising the ratio above the startup value discounts each charge.
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.9),
+            (FAIR_CHARGE_SCALE_ONE as f64 * 2.0 / 3.0).round() as u64
+        );
+
+        // 1000us of CPU at ratio 0.6 -> 0.9 costs ~667 tokens.
+        let state = fair_charge_state_for(0.6, 0.9);
+        assert_eq!(accumulate_fair_charge(1_000, &state), 666);
+        // And the inverse direction doubles the cost.
+        let state = fair_charge_state_for(0.6, 0.3);
+        assert_eq!(accumulate_fair_charge(1_000, &state), 2_000);
+    }
+
+    #[test]
+    fn test_global_bucket_metric_values_follow_registered_fair_scale() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+
+        // An override is inert without a fair gate, so token values still map
+        // one-to-one to CPU microseconds.
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.global_bucket.metric_cpu_us(1_000), 1_000);
+
+        // Registering the gate makes each CPU microsecond cost two tokens. The
+        // existing `_us` metrics therefore convert 1,000 tokens back to 500us.
+        manager.register_fair_global_cpu_gate();
+        assert_eq!(manager.global_bucket.metric_cpu_us(1_000), 500);
+
+        manager.update_fair_charge_scale(0.6, 0.6);
+        assert_eq!(manager.global_bucket.metric_cpu_us(1_000), 1_000);
+    }
+
+    #[test]
+    fn test_fair_max_read_cpu_ratio_override_uses_startup_anchor() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.initialize_fair_max_read_cpu_ratio(0.6);
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_max_read_cpu_ratio(0.3);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.3).abs() < f64::EPSILON);
+
+        // A second startup observer must not reset the live override.
+        manager.initialize_fair_max_read_cpu_ratio(0.8);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.3).abs() < f64::EPSILON);
+
+        manager.update_fair_max_read_cpu_ratio(0.0);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.6).abs() < f64::EPSILON);
+    }
+
+    /// A packed charge state at the scale implied by the given ratios, with no
+    /// carried remainder.
+    fn fair_charge_state_for(base_ratio: f64, effective_ratio: f64) -> AtomicU64 {
+        let scale = fair_charge_scale_from_ratios(base_ratio, effective_ratio);
+        AtomicU64::new(pack_fair_charge_state(scale, 0))
+    }
+
+    #[test]
+    fn test_fair_charge_state_packing_roundtrip() {
+        for scale in [1, FAIR_CHARGE_SCALE_ONE, 99 * FAIR_CHARGE_SCALE_ONE] {
+            for residue in [0, 1, FAIR_CHARGE_SCALE_ONE - 1] {
+                let (got_scale, got_residue) =
+                    unpack_fair_charge_state(pack_fair_charge_state(scale, residue));
+                assert_eq!((got_scale, got_residue), (scale, residue));
+            }
+        }
+    }
+
+    #[test]
+    fn test_fair_charge_accumulates_fraction_across_small_deltas() {
+        // Rounding each delta independently would charge 1 token per 1us delta
+        // here, ignoring the override entirely. Carrying the remainder keeps the
+        // total on the exact product.
+        let state = fair_charge_state_for(0.6, 0.9);
+        let charged: u64 = (0..1_000).map(|_| accumulate_fair_charge(1, &state)).sum();
+        assert!(
+            (666..=667).contains(&charged),
+            "1000 x 1us at scale 2/3 should total ~667 tokens, got {charged}"
+        );
+
+        // A scale below 0.5 would round every 1us delta to zero, letting short
+        // dispatches run free forever.
+        let state = fair_charge_state_for(0.3, 0.9);
+        let (scale, _) = unpack_fair_charge_state(state.load(Ordering::Acquire));
+        assert!(scale < FAIR_CHARGE_SCALE_ONE / 2);
+        let charged: u64 = (0..300).map(|_| accumulate_fair_charge(1, &state)).sum();
+        assert!(
+            (99..=101).contains(&charged),
+            "300 x 1us at scale 1/3 should total ~100 tokens, got {charged}"
+        );
+    }
+
+    #[test]
+    fn test_fair_charge_split_matches_single_charge() {
+        // Splitting the same CPU time across many calls must not change the
+        // total charged, beyond a single token of rounding.
+        let state = fair_charge_state_for(0.6, 0.7);
+        let single = accumulate_fair_charge(10_000, &state);
+
+        let state = fair_charge_state_for(0.6, 0.7);
+        let split: u64 = (0..10_000).map(|_| accumulate_fair_charge(1, &state)).sum();
+
+        assert!(
+            single.abs_diff(split) <= 1,
+            "single={single} split={split} must agree within one token"
+        );
+    }
+
+    #[test]
+    fn test_fair_charge_state_never_mixes_scale_and_residue() {
+        // Hammer the charge path while flipping the scale underneath it. Because
+        // scale and remainder share one word, every observed state must be a
+        // scale that was actually published together with a remainder produced
+        // under it -- never a remainder carried across a scale boundary.
+        const WORKERS: usize = 4;
+        const ITERATIONS: usize = 20_000;
+
+        let scale_a = fair_charge_scale_from_ratios(0.6, 0.9);
+        let scale_b = fair_charge_scale_from_ratios(0.6, 0.3);
+        let state = Arc::new(AtomicU64::new(pack_fair_charge_state(scale_a, 0)));
+        let start = Arc::new(Barrier::new(WORKERS + 1));
+
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let state = state.clone();
+                let start = start.clone();
+                thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..ITERATIONS {
+                        accumulate_fair_charge(1, &state);
+                        let (scale, residue) =
+                            unpack_fair_charge_state(state.load(Ordering::Acquire));
+                        assert!(
+                            scale == scale_a || scale == scale_b,
+                            "observed unpublished scale {scale}"
+                        );
+                        assert!(
+                            residue < FAIR_CHARGE_SCALE_ONE,
+                            "remainder {residue} escaped its field"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        start.wait();
+        for i in 0..ITERATIONS {
+            let scale = if i % 2 == 0 { scale_b } else { scale_a };
+            // Mirrors update_fair_charge_scale: one store publishes the new rate
+            // and drops the remainder that belonged to the old one.
+            state.store(pack_fair_charge_state(scale, 0), Ordering::Release);
+            thread::yield_now();
+        }
+
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_fair_charge_scale_change_clears_stale_residue() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_charge_scale(0.6, 0.9);
+        // Leave a partial remainder behind.
+        assert!(!manager.consume_fair_global_cpu(1));
+
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.fair_charge_residue_q(), 0);
+    }
+
+    #[test]
+    fn test_fair_charge_scale_changes_effective_rate_and_burst_depth() {
+        let config = test_cpu_throttle_config();
+        // refill_interval_ms = 100, burst_window default gives a 10x deeper
+        // bucket than one interval's refill rate.
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.register_fair_global_cpu_gate();
+
+        let capacity = manager.global_capacity();
+        let refill_rate = manager.global_refill_rate();
+
+        // Halving the effective ratio doubles the cost of each charge, so both
+        // the burst depth and the sustained rate halve in real CPU terms.
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+
+        // Burst depth: draining the whole bucket now takes half the real CPU.
+        assert!(!manager.consume_fair_global_cpu(capacity / 2));
+        assert_eq!(manager.global_available(), 0);
+        assert_eq!(manager.global_debt(), 0);
+
+        // The bucket itself was never resized.
+        assert_eq!(manager.global_capacity(), capacity);
+        assert_eq!(manager.global_refill_rate(), refill_rate);
+
+        // Sustained rate: one interval's refill covers half the real CPU it
+        // used to.
+        assert!(manager.consume_fair_global_cpu(1));
+    }
+
+    #[test]
+    fn test_fair_charge_scale_disable_restores_unscaled_charges() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!(!manager.consume_fair_global_cpu(100));
+        assert_eq!(manager.global_available(), 800);
+
+        // Restoring the startup ratio disables the override exactly, with no
+        // accumulated drift.
+        manager.update_fair_charge_scale(0.6, 0.6);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+        assert!(!manager.consume_fair_global_cpu(100));
+        assert_eq!(manager.global_available(), 700);
+    }
+
+    #[test]
+    fn test_fair_charge_scale_does_not_affect_legacy_admission() {
+        let mut config = test_cpu_throttle_config();
+        config.enforce_global_limit = true;
+        let manager = CpuThrottleManager::new(config, 1_000, [(1, 1_000)].into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        manager.update_fair_charge_scale(0.6, 0.3);
+
+        // Legacy admission still charges estimated CPU 1:1. Its unit mixing
+        // between tokens and measured CPU is why the override is fair-gate
+        // only.
+        let handle = manager.try_allocate(1, 400, deadline).unwrap();
+        assert_eq!(manager.global_available(), 600);
+        assert_eq!(manager.keyspace_available(1), Some(600));
+        drop(handle);
     }
 
     #[test]
@@ -4266,6 +4967,44 @@ mod tests {
     }
 
     #[test]
+    fn test_adaptive_estimator_records_concurrent_observations() {
+        const KEYSPACE_ID: u32 = 42;
+        const THREADS: u64 = 8;
+        const OBSERVATIONS_PER_THREAD: u64 = 10_000;
+        const ACTUAL_CPU_US: u64 = 200;
+
+        // Keep every observation in the same window so this test isolates the
+        // lock-free aggregation path used by concurrent coprocessor requests.
+        let estimator = Arc::new(AdaptiveEstimator::new(
+            1_000,
+            60_000,
+            std::collections::HashMap::new(),
+        ));
+        let mut threads = Vec::new();
+        for _ in 0..THREADS {
+            let estimator = Arc::clone(&estimator);
+            threads.push(thread::spawn(move || {
+                for _ in 0..OBSERVATIONS_PER_THREAD {
+                    estimator.observe(KEYSPACE_ID, ACTUAL_CPU_US);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let entry = estimator.estimates.get(&KEYSPACE_ID).unwrap();
+        assert_eq!(
+            entry.count.load(Ordering::Relaxed),
+            THREADS * OBSERVATIONS_PER_THREAD
+        );
+        assert_eq!(
+            entry.sum_us.load(Ordering::Relaxed),
+            THREADS * OBSERVATIONS_PER_THREAD * ACTUAL_CPU_US
+        );
+    }
+
+    #[test]
     fn test_low_priority_dag_refill_rate_tracks_global_scale() {
         let mut config = test_cpu_throttle_config();
         config.enable_dynamic_adjustment = true;
@@ -4285,6 +5024,46 @@ mod tests {
         );
 
         manager.update_usage(0.4, std::collections::HashMap::new());
+        manager.adjust_refill_rates();
+        assert_eq!(manager.global_bucket.current_refill_rate(), 100_000);
+        assert_eq!(
+            manager.low_priority_dag_bucket.current_refill_rate(),
+            60_000
+        );
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_disables_dynamic_refill_adjustment() {
+        let mut config = test_cpu_throttle_config();
+        config.enable_dynamic_adjustment = true;
+        config.high_watermark = 0.8;
+        config.low_watermark = 0.5;
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 0.6;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+
+        // Demonstrate the failure mode: a usage ratio evaluated against a
+        // smaller denominator can drive the legacy feedback controller to a
+        // zero refill rate.
+        manager.update_usage(1.4, std::collections::HashMap::new());
+        manager.adjust_refill_rates();
+        assert_eq!(manager.global_bucket.current_refill_rate(), 0);
+        assert_eq!(manager.low_priority_dag_bucket.current_refill_rate(), 0);
+
+        // Registering the fair gate removes the stale reduction and disables
+        // the legacy feedback controller.
+        manager.register_fair_global_cpu_gate();
+        assert!(!manager.is_dynamic_adjustment_enabled());
+        assert_eq!(manager.global_bucket.current_refill_rate(), 100_000);
+        assert_eq!(
+            manager.low_priority_dag_bucket.current_refill_rate(),
+            60_000
+        );
+
+        // An accidental online attempt to re-enable it remains inert.
+        manager.update_dynamic_adjustment(true, 0.8, 0.5);
+        assert!(!manager.is_dynamic_adjustment_enabled());
         manager.adjust_refill_rates();
         assert_eq!(manager.global_bucket.current_refill_rate(), 100_000);
         assert_eq!(
@@ -5156,7 +5935,7 @@ mod tests {
             global_bucket,
             keyspace_bucket: None,
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(true),
@@ -5196,7 +5975,7 @@ mod tests {
             global_bucket,
             keyspace_bucket: None,
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(true),
@@ -5249,7 +6028,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: None,
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(true),
@@ -5323,7 +6102,7 @@ mod tests {
                 Duration::from_millis(100),
                 0,
             ));
-            let keyspace_inflight_allocated_us = Arc::new(DashMap::new());
+            let keyspace_inflight_state = Arc::new(KeyspaceInflightState::new(1));
 
             let handle = Arc::new(CpuTokenHandle {
                 keyspace_id: 1,
@@ -5334,7 +6113,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: Some(keyspace_inflight_allocated_us.clone()),
+                keyspace_inflight_state: Some(keyspace_inflight_state.clone()),
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
@@ -5382,10 +6161,7 @@ mod tests {
             assert_eq!(global_bucket.available(), capacity - expected_total);
             assert_eq!(keyspace_bucket.available(), capacity - expected_total);
 
-            let inflight = keyspace_inflight_allocated_us
-                .get(&1)
-                .map(|value| value.load(Ordering::Acquire))
-                .unwrap_or(0);
+            let inflight = keyspace_inflight_state.allocated_us.load(Ordering::Acquire);
             assert_eq!(inflight, expected_total);
 
             drop(handle);
@@ -5393,10 +6169,7 @@ mod tests {
             assert_eq!(global_bucket.available(), capacity);
             assert_eq!(keyspace_bucket.available(), capacity);
 
-            let inflight_after_drop = keyspace_inflight_allocated_us
-                .get(&1)
-                .map(|value| value.load(Ordering::Acquire))
-                .unwrap_or(0);
+            let inflight_after_drop = keyspace_inflight_state.allocated_us.load(Ordering::Acquire);
             assert_eq!(inflight_after_drop, 0);
         }
     }

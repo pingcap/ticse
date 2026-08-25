@@ -9,6 +9,20 @@ use prometheus::*;
 lazy_static! {
     static ref KEYSPACE_LABEL_CACHE: DashMap<u32, Arc<str>> = DashMap::new();
 
+    pub static ref ACTIVE_KEYSPACE_READ_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_active_keyspace_read_bytes",
+        "Total bytes read by active keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
+    pub static ref REQUEST_WAIT_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_request_wait_duration_seconds",
+        "Bucketed histogram of request wait duration",
+        &["type"],
+        exponential_buckets(0.0001, 2.0, 15).unwrap()  // 100us ~ 3s
+    )
+    .unwrap();
+
     // CPU Throttle Metrics
     pub static ref CPU_THROTTLE_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_allocations_total",
@@ -26,25 +40,25 @@ lazy_static! {
 
     pub static ref CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_global_bucket_available_us",
-        "Available CPU tokens in global bucket (microseconds)"
+        "Available global CPU budget in microseconds at the current fair-gate charge scale"
     )
     .unwrap();
 
     pub static ref CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_global_bucket_debt_us",
-        "CPU token debt in the global bucket (microseconds)"
+        "Global CPU debt in microseconds at the current fair-gate charge scale"
     )
     .unwrap();
 
     pub static ref CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_global_bucket_capacity_us",
-        "Capacity of global CPU token bucket (microseconds)"
+        "Global CPU bucket capacity in microseconds at the current fair-gate charge scale"
     )
     .unwrap();
 
     pub static ref CPU_THROTTLE_GLOBAL_REFILL_RATE: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_global_refill_rate_us_per_interval",
-        "Current global CPU token refill rate (microseconds per interval)"
+        "Current global CPU refill rate in microseconds per interval at the fair-gate charge scale"
     )
     .unwrap();
 
@@ -119,6 +133,34 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Multiplier applied to measured CPU before charging the global bucket on
+    /// the fair gate path. 1.0 means no fairness override. Global bucket
+    /// gauges with a `_us` suffix are already converted back to CPU
+    /// microseconds using this scale.
+    pub static ref CPU_THROTTLE_FAIR_CHARGE_SCALE: Gauge = register_gauge!(
+        "tikv_cpu_throttle_fair_charge_scale",
+        "Fair-gate CPU charge scale (1.0 means no fairness read CPU ratio override)"
+    )
+    .unwrap();
+
+    /// The ratio actually enforced. Equals the requested ratio only when a fair
+    /// global CPU gate is registered; otherwise the override is inert and this
+    /// reports the startup ratio.
+    pub static ref CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_cpu_throttle_effective_max_read_cpu_ratio",
+        "Read CPU ratio currently in force on the fair gate"
+    )
+    .unwrap();
+
+    /// The ratio requested by config, whether or not it is in force. Compare
+    /// against the effective gauge to spot an override set on a node whose fair
+    /// gate is disabled.
+    pub static ref CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_cpu_throttle_requested_max_read_cpu_ratio",
+        "Read CPU ratio requested by the keyspace-fair read-pool config"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_TENANT_CAP_QUOTA_US: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_tenant_cap_quota_us",
         "Computed uniform per-tenant CPU cap quota in microseconds per refill interval"
@@ -166,6 +208,13 @@ lazy_static! {
             "tikv_cpu_throttle_low_priority_dag_wait_duration_seconds",
             "Histogram of total low-priority DAG wait duration inside the read pool",
             &["result"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
+            "Histogram of low-priority DAG keyspace wait duration"
         )
         .unwrap();
 

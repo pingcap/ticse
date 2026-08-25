@@ -24,7 +24,7 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
-use kvengine::dfs::{self, Dfs};
+use kvengine::dfs::{self, Dfs, FileType};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
@@ -1278,6 +1278,12 @@ pub struct StorePeer {
 pub struct RegionMetaGetter {
     pub shard_store_map: Arc<HashMap<u64 /* shard_id */, StorePeer>>,
     pub raft_engines: Arc<HashMap<u64 /* store_id */, rfengine::RfEngine>>,
+    /// Region metadata captured together with an online leader snapshot.
+    ///
+    /// Online snapshot restore has no local rfengine reconstruction, so lock
+    /// resolution uses this immutable metadata instead.
+    pub static_regions:
+        Arc<HashMap<u64 /* shard_id */, (metapb::Region, metapb::Peer /* leader */)>>,
 }
 
 impl fmt::Debug for RegionMetaGetter {
@@ -1287,6 +1293,10 @@ impl fmt::Debug for RegionMetaGetter {
             .field(
                 "raft_engines",
                 &self.raft_engines.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "static_regions",
+                &self.static_regions.keys().collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -1299,6 +1309,16 @@ impl RegionMetaGetter {
         shard_ver: u64,
         kvengine_store_id: u64,
     ) -> Option<metapb::Region> {
+        if let Some((region, leader)) = self.static_regions.get(&shard_id) {
+            if region.get_region_epoch().get_version() != shard_ver {
+                return None;
+            }
+            let mut region = region.clone();
+            let mut leader = leader.clone();
+            leader.set_store_id(kvengine_store_id);
+            region.set_peers(vec![leader].into());
+            return Some(region);
+        }
         self.shard_store_map.get(&shard_id).and_then(|sp| {
             self.raft_engines.get(&sp.store_id).map(|rf| {
                 let mut region_state =
@@ -1341,6 +1361,17 @@ pub struct TableFile {
     pub(crate) shard_id: u64,
     /// Estimated file size in bytes. Used for rate limiting pre-consume.
     pub(crate) size: u64,
+}
+
+/// Returns whether a file can be rebuilt from retained row and schema data.
+pub(crate) fn is_derived_file_type(ftype: FileType) -> bool {
+    matches!(
+        ftype,
+        FileType::Columnar
+            | FileType::VectorIndex
+            | FileType::FtsPackedFile
+            | FileType::FtsDedicatedFile
+    )
 }
 
 pub fn with_retry<T, E, F, FnOnError, FnNextSleep>(
