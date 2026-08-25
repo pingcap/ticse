@@ -1145,14 +1145,14 @@ def Server() -> RowPanel:
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
-                        legend_format="sched-tokio-pool-mean",
+                        legend_format="sched-tokio-pool-mean-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_tokio_pool_mean_first_poll_delay_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="unified-read-pool-tokio-mean",
+                        legend_format="unified-read-pool-tokio-mean-{{instance}}",
                     ),
                 ],
                 thresholds=[GraphThreshold(value=1.0)],
@@ -3029,7 +3029,7 @@ def RaftLog() -> RowPanel:
                             "tikv_worker_pending_task_total",
                             label_selectors=['name=~"async-read-worker"'],
                         ),
-                        legend_format="pending-task",
+                        legend_format="pending-task-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -3139,14 +3139,14 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_yatp_pool_schedule_wait_duration",
                             label_selectors=['name=~"unified-read.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_tokio_pool_mean_first_poll_delay_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3181,14 +3181,14 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_yatp_task_poll_duration",
                             label_selectors=['name=~"unified-read.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_tokio_pool_mean_poll_duration_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3202,7 +3202,7 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_tokio_pool_mean_scheduled_duration_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3222,7 +3222,7 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_tokio_pool_mean_idle_duration_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3236,7 +3236,7 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_tokio_pool_first_poll_total",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="tokio",
+                        legend_format="tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3590,11 +3590,11 @@ def Storage() -> RowPanel:
                 targets=[
                     target(
                         expr="tikv_concurrency_manager_max_ts_limit",
-                        legend_format="max_ts_limit",
+                        legend_format="max_ts_limit-{{instance}}",
                     ),
                     target(
                         expr="tikv_concurrency_manager_max_ts",
-                        legend_format="max_ts",
+                        legend_format="max_ts-{{instance}}",
                     ),
                 ],
             )
@@ -3943,13 +3943,13 @@ def Scheduler() -> RowPanel:
                             "tikv_yatp_pool_schedule_wait_duration",
                             label_selectors=['name=~"sched-yatp-pool.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4049,13 +4049,13 @@ def SchedulerWorkerPool() -> RowPanel:
                             "tikv_yatp_pool_schedule_wait_duration",
                             label_selectors=['name=~"sched-yatp-pool.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4090,13 +4090,13 @@ def SchedulerWorkerPool() -> RowPanel:
                             "tikv_yatp_task_poll_duration",
                             label_selectors=['name=~"sched-yatp-pool.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_poll_duration_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4109,7 +4109,7 @@ def SchedulerWorkerPool() -> RowPanel:
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_scheduled_duration_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4128,7 +4128,7 @@ def SchedulerWorkerPool() -> RowPanel:
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_idle_duration_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4141,7 +4141,7 @@ def SchedulerWorkerPool() -> RowPanel:
                         expr=expr_sum_rate(
                             "tikv_scheduler_tokio_pool_first_poll_total",
                         ),
-                        legend_format="tokio",
+                        legend_format="tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -6069,14 +6069,14 @@ def KvEngine() -> RowPanel:
                         expr=expr_sum(
                             "kv_engine_in_use_blob_size_bytes",
                         ),
-                        legend_format="in_use",
+                        legend_format="in_use-{{instance}}",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_sum(
                             "kv_engine_total_blob_size_bytes",
                         ),
-                        legend_format="total",
+                        legend_format="total-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7610,7 +7610,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                             label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
-                        legend_format="success",
+                        legend_format="success-{{instance}}",
                         additional_groupby=True,
                     ),
                     target(
@@ -7619,7 +7619,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                             label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
-                        legend_format="error",
+                        legend_format="error-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7644,7 +7644,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                             label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
-                        legend_format="wal_epoch_overwritten",
+                        legend_format="wal_epoch_overwritten-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -9976,14 +9976,14 @@ def ResourceControl() -> RowPanel:
                             "tikv_cpu_throttle_allocations_total",
                             by_labels=["instance", "result"],
                         ),
-                        legend_format="{{ result }}",
+                        legend_format="{{instance}}-{{ result }}",
                     ),
                     target(
                         expr=expr_sum_rate(
                             "tikv_cpu_throttle_low_priority_dag_allocations_total",
                             by_labels=["instance", "result"],
                         ),
-                        legend_format="low-pri-{{ result }}",
+                        legend_format="{{instance}}-low-pri-{{ result }}",
                     ),
                 ],
             ),
@@ -10030,7 +10030,7 @@ def ResourceControl() -> RowPanel:
                             "tikv_cpu_throttle_refill_rate_adjustments_total",
                             by_labels=["instance", "level", "direction"],
                         ),
-                        legend_format="{{ level }}-{{ direction }}",
+                        legend_format="{{instance}}-{{ level }}-{{ direction }}",
                     ),
                 ],
             ),
@@ -10686,7 +10686,7 @@ def PressureStall() -> RowPanel:
                 targets.append(
                     target(
                         expr=expr_operator(base, "/", 100),
-                        legend_format=f"{level}-{window}",
+                        legend_format=f"{level}-{window}-{{{{instance}}}}",
                     )
                 )
 
