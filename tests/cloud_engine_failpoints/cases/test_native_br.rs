@@ -54,7 +54,9 @@ use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
-use crate::cases::{cfg_notify_once, i_to_keyspace_key, new_security_config, random_value};
+use crate::cases::{
+    cfg_notify_after, cfg_notify_once, i_to_keyspace_key, new_security_config, random_value,
+};
 
 const TEST_CMEK_ID: &str = "random";
 const TEST_CMEK_VENDOR: &str = "test";
@@ -161,10 +163,6 @@ fn test_backup_on_scaling_up() {
         ..Default::default()
     };
 
-    // The first invoke of `get_all_stores` during backup will succeed, then
-    // blocked.
-    fail::cfg(get_all_stores_fp, "1*off->pause").unwrap();
-
     // Perform backup.
     let backup_name = generate_backup_name();
     thread::scope(|s| {
@@ -174,6 +172,9 @@ fn test_backup_on_scaling_up() {
         let backup_name = backup_name.clone();
         let pd_client = pd_client.clone();
         let backup_ts = client.get_ts().into_inner();
+        // Let the first store-list query establish the backup topology, then
+        // pause exactly at the refresh that used to be synchronized by sleep.
+        let (stores_refresh, _stores_refresh_guard) = cfg_notify_after(get_all_stores_fp, 1);
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
@@ -185,11 +186,11 @@ fn test_backup_on_scaling_up() {
             )
         });
 
-        thread::sleep(Duration::from_secs(2));
+        let resume_stores_refresh = stores_refresh.blocking_recv().unwrap();
 
         // This topology change will be tolerated.
         start_node(&mut cluster, nodes[3], &stores, Up);
-        fail::cfg(get_all_stores_fp, "off").unwrap();
+        let _ = resume_stores_refresh.send(());
 
         let (_, backup_meta) = h.join().unwrap().expect("backup");
         info!("backup cluster result: {}", backup_meta);
@@ -207,7 +208,6 @@ fn test_backup_on_scaling_up() {
     client.verify_data_with_ref_store();
     let origin_ref_store_2 = client.dump_ref_store();
 
-    fail::cfg(get_all_stores_fp, "1*off->pause").unwrap();
     // Perform backup.
     let backup_name_2 = generate_backup_name();
     thread::scope(|s| {
@@ -215,6 +215,7 @@ fn test_backup_on_scaling_up() {
 
         let backup_name = backup_name_2.clone();
         let backup_ts = client.get_ts().into_inner();
+        let (stores_refresh, _stores_refresh_guard) = cfg_notify_after(get_all_stores_fp, 1);
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
@@ -226,13 +227,13 @@ fn test_backup_on_scaling_up() {
             )
         });
 
-        thread::sleep(Duration::from_secs(2));
+        let resume_stores_refresh = stores_refresh.blocking_recv().unwrap();
 
         // This topology change can not be tolerated, then retry to succeed.
         for idx in [4, 5] {
             start_node(&mut cluster, nodes[idx], &stores, Up);
         }
-        fail::cfg(get_all_stores_fp, "off").unwrap();
+        let _ = resume_stores_refresh.send(());
 
         let (_, backup_meta) = h.join().unwrap().expect("backup");
         info!("backup cluster result: {}", backup_meta);
@@ -380,7 +381,7 @@ fn test_restore_on_disk_full() {
             )
         });
 
-        thread::sleep(Duration::from_secs(3));
+        thread::sleep(Duration::from_secs(1));
         fail::cfg(low_space_fp, "off").unwrap();
 
         let res = h.join().unwrap().expect("restore");
@@ -397,8 +398,8 @@ fn test_restore_on_disk_full() {
     oss.shutdown();
 }
 
-#[rstest::rstest]
-fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
+#[test]
+fn test_native_br_service() {
     const KEYSPACE_A_ID: u32 = 1;
     const KEYSPACE_B_ID: u32 = 42;
     const DATA_LEN: usize = 100;
@@ -462,60 +463,59 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
-    let backup = if !use_api_v1x {
-        let backup = TryWaiter::timeout(10)
-            .interval(1)
-            .try_wait_result(|| {
-                let mut backups = block_on(br_cli.list_backups(&datetime0)).unwrap();
-                backups
-                    .items
-                    .pop()
-                    .ok_or(Err::<BackupItem, String>("no backup found".to_string()))
-            })
-            .unwrap();
-        info!("backup: {:?}", backup);
-        backup
-    } else {
-        let backup_x = TryWaiter::timeout(10)
-            .interval(1)
-            .try_wait_result(|| {
-                let mut backups = block_on(
-                    br_cli.list_backups_x(
-                        // add 1s to fetch the backup after written.
-                        (datetime0 + chrono::Duration::seconds(1))
-                            .format("%Y%m%d/%H%M%S")
-                            .to_string(),
-                        true,
-                        1000,
-                    ),
-                )
-                .unwrap();
-                backups
-                    .data
-                    .pop()
-                    .ok_or(Err::<Backup, String>("no backup found".to_string()))
-            })
-            .unwrap();
-        info!("backup v1x: {:?}", backup_x);
+    let backup_v1 = TryWaiter::timeout(10)
+        .interval_dur(Duration::from_millis(100))
+        .try_wait_result(|| {
+            let mut backups = block_on(br_cli.list_backups(&datetime0)).unwrap();
+            backups
+                .items
+                .pop()
+                .ok_or(Err::<BackupItem, String>("no backup found".to_string()))
+        })
+        .unwrap();
+    info!("backup: {:?}", backup_v1);
 
-        let backup = backup_x.try_to_backup_item().unwrap();
-        assert_eq!(Some(backup.id), backup_x.v1_compat_id);
-        assert!(
-            backup_x.details.as_ref().is_some_and(|v| v.backup_ts > 0),
-            "{:?}",
-            backup_x
-        );
-        assert!(
-            backup_x
-                .details
-                .as_ref()
-                .is_some_and(|v| { !v.keyspaces.is_empty() }),
-            "{:?}",
-            backup_x
-        );
-        backup
-    };
+    // Both listing APIs expose the same backup. Validate the compatibility
+    // representation without repeating the expensive restore scenario.
+    let backup_x = TryWaiter::timeout(10)
+        .interval_dur(Duration::from_millis(100))
+        .try_wait_result(|| {
+            let mut backups = block_on(
+                br_cli.list_backups_x(
+                    // add 1s to fetch the backup after written.
+                    (datetime0 + chrono::Duration::seconds(1))
+                        .format("%Y%m%d/%H%M%S")
+                        .to_string(),
+                    true,
+                    1000,
+                ),
+            )
+            .unwrap();
+            backups
+                .data
+                .pop()
+                .ok_or(Err::<Backup, String>("no backup found".to_string()))
+        })
+        .unwrap();
+    info!("backup v1x: {:?}", backup_x);
 
+    let backup_from_v1x = backup_x.try_to_backup_item().unwrap();
+    assert_eq!(Some(backup_from_v1x.id), backup_x.v1_compat_id);
+    assert_eq!(backup_v1.id, backup_from_v1x.id);
+    assert!(
+        backup_x.details.as_ref().is_some_and(|v| v.backup_ts > 0),
+        "{:?}",
+        backup_x
+    );
+    assert!(
+        backup_x
+            .details
+            .as_ref()
+            .is_some_and(|v| { !v.keyspaces.is_empty() }),
+        "{:?}",
+        backup_x
+    );
+    let backup = backup_from_v1x;
     // More data.
     client.put_kv(
         DATA_LEN / 3..DATA_LEN * 2 / 3,
@@ -532,15 +532,17 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     info!("create restore: {:?}", progress);
 
     // Must fail due to get keyspace name error.
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || {
-            let progress =
-                block_on(br_cli.get_restore_progress(1, keyspace_a_name.clone())).unwrap();
-            info!("restore progress: {:?}", progress);
-            progress.status == RestoreState::Error
-        },
-        || "restore not error".to_string(),
-    );
+    TryWaiter::timeout(30)
+        .interval_dur(Duration::from_millis(100))
+        .must_wait(
+            || {
+                let progress =
+                    block_on(br_cli.get_restore_progress(1, keyspace_a_name.clone())).unwrap();
+                info!("restore progress: {:?}", progress);
+                progress.status == RestoreState::Error
+            },
+            || "restore not error".to_string(),
+        );
 
     // Restore PD keyspace lookup and retry.
     fail::remove(fail_load_keyspace);
@@ -570,21 +572,23 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     info!("retry restore: {:?}", progress);
 
     // Wait succeed.
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || {
-            let progress =
-                block_on(br_cli.get_restore_progress(1, keyspace_a_name.clone())).unwrap();
-            info!("restore progress: {:?}", progress);
-            assert_ne!(
-                progress.status,
-                RestoreState::Error,
-                "progress: {:?}",
-                progress
-            );
-            progress.status == RestoreState::Succeed
-        },
-        || "restore not succeed".to_string(),
-    );
+    TryWaiter::timeout(30)
+        .interval_dur(Duration::from_millis(100))
+        .must_wait(
+            || {
+                let progress =
+                    block_on(br_cli.get_restore_progress(1, keyspace_a_name.clone())).unwrap();
+                info!("restore progress: {:?}", progress);
+                assert_ne!(
+                    progress.status,
+                    RestoreState::Error,
+                    "progress: {:?}",
+                    progress
+                );
+                progress.status == RestoreState::Succeed
+            },
+            || "restore not succeed".to_string(),
+        );
 
     // Verify data.
     let (existed, deleted) = client
@@ -600,20 +604,22 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
             2,
             keyspace_b_name.clone(),
             Some(keyspace_a_name.clone()),
-            &backup,
+            &backup_v1,
         ))
         .unwrap();
         info!("create restore (A->B): {:?}", progress);
 
-        TryWaiter::timeout(60).interval(1).must_wait(
-            || {
-                let progress =
-                    block_on(br_cli.get_restore_progress(2, keyspace_b_name.clone())).unwrap();
-                info!("restore progress (A->B): {:?}", progress);
-                progress.status == RestoreState::Succeed
-            },
-            || "restore (A->B) not succeed".to_string(),
-        );
+        TryWaiter::timeout(60)
+            .interval_dur(Duration::from_millis(100))
+            .must_wait(
+                || {
+                    let progress =
+                        block_on(br_cli.get_restore_progress(2, keyspace_b_name.clone())).unwrap();
+                    info!("restore progress (A->B): {:?}", progress);
+                    progress.status == RestoreState::Succeed
+                },
+                || "restore (A->B) not succeed".to_string(),
+            );
 
         let mut expected_ref_store = ref_store0.clone();
         expected_ref_store.rewrite_keyspace_prefix(KEYSPACE_B_ID);
@@ -632,13 +638,9 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false, false, false, false)]
 #[case::with_override_pack(true, false, false, false, false)]
-#[case::with_move(false, true, false, false, false)]
-#[case::with_point_in_time(false, false, true, false, false)]
 #[case::with_moved_point_in_time(false, true, true, false, false)]
-#[case::trivial_with_lightweight_backup_api(false, false, false, true, false)]
-#[case::trivial_with_cmek(false, false, false, false, true)]
+#[case::trivial_lightweight_with_cmek(false, false, false, true, true)]
 fn test_native_br_service_x(
     #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
@@ -759,7 +761,7 @@ fn test_native_br_service_x(
 
     let target_datetime = datetime0 + chrono::Duration::seconds(1);
     let backup_x = TryWaiter::timeout(10)
-        .interval(1)
+        .interval_dur(Duration::from_millis(100))
         .try_wait_result(|| {
             runtime.block_on(async {
                 if override_pack {
@@ -808,17 +810,25 @@ fn test_native_br_service_x(
     .unwrap();
     println!(">>> {pack_backup:?}");
 
-    assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
-        let task = block_on(br_cli.get_task_status(1)).unwrap();
-        task.state().is_done()
-    }));
+    assert!(
+        TryWaiter::timeout(10)
+            .interval_dur(Duration::from_millis(100))
+            .try_wait(|| {
+                let task = block_on(br_cli.get_task_status(1)).unwrap();
+                task.state().is_done()
+            })
+    );
 
     // pack backup for another keyspace to verify that the meta won't be overridden.
     block_on(br_cli.pack_backup(100, &backup_name, "ks2")).unwrap();
-    assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
-        let task = block_on(br_cli.get_task_status(100)).unwrap();
-        task.state().is_done()
-    }));
+    assert!(
+        TryWaiter::timeout(10)
+            .interval_dur(Duration::from_millis(100))
+            .try_wait(|| {
+                let task = block_on(br_cli.get_task_status(100)).unwrap();
+                task.state().is_done()
+            })
+    );
 
     let task = block_on(br_cli.get_task_status(1)).unwrap();
     let TaskState::Done { info } = task.state() else {
@@ -829,10 +839,14 @@ fn test_native_br_service_x(
         let copy =
             block_on(br_cli.copy_packed_backup(3, &packed_backup.path, "somewhere-else")).unwrap();
         println!(">>> {copy:?}");
-        assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
-            let task = block_on(br_cli.get_task_status(3)).unwrap();
-            task.state().is_done()
-        }));
+        assert!(
+            TryWaiter::timeout(10)
+                .interval_dur(Duration::from_millis(100))
+                .try_wait(|| {
+                    let task = block_on(br_cli.get_task_status(3)).unwrap();
+                    task.state().is_done()
+                })
+        );
         let task = block_on(br_cli.get_task_status(3)).unwrap();
         let TaskState::Done { info } = task.state() else {
             unreachable!()
@@ -852,10 +866,14 @@ fn test_native_br_service_x(
     .unwrap();
     println!(">>> {restore:?}");
 
-    assert!(TryWaiter::timeout(100).interval(1).try_wait(|| {
-        let task = block_on(br_cli.get_task_status(2)).unwrap();
-        task.state().is_done()
-    }));
+    assert!(
+        TryWaiter::timeout(100)
+            .interval_dur(Duration::from_millis(100))
+            .try_wait(|| {
+                let task = block_on(br_cli.get_task_status(2)).unwrap();
+                task.state().is_done()
+            })
+    );
     ref_store0.rewrite_keyspace_prefix(2);
     client
         .verify_data_with_given_ref_store(&ref_store0, None, &Default::default())

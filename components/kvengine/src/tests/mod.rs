@@ -401,6 +401,15 @@ fn test_shard_registry_reclaims_single_replaced_shard() {
     let old_shard_ref = Arc::downgrade(&old_shard);
     let new_shard = engine.new_shard_version(&old_shard, old_shard.get_write_sequence() + 1);
 
+    // The load worker sends its completion token before dropping the loaded shard.
+    for _ in 0..100_000 {
+        if Arc::strong_count(&old_shard) == 2 {
+            break;
+        }
+        thread::yield_now();
+    }
+    assert_eq!(Arc::strong_count(&old_shard), 2);
+
     let replaced_shard = engine.insert_shard(Arc::new(new_shard));
     drop(old_shard);
     drop(replaced_shard);
