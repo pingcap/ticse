@@ -558,14 +558,16 @@ Keyspace fairness and admission:
   `CloudStoreScanner` also checkpoints while its initialization scans lock
   entries and while `next_inner` skips bottom-level MVCC entries, so neither
   loop can hide arbitrarily long physical scans inside one upper `next` call.
+  KV ScanLock applies the same cadence to its persisted `LOCK_CF` scan,
+  including entries skipped by the initial seek or rejected by its filter.
   Physical lock/write entry deltas are accounted exactly once. A single engine
   iterator operation or lock-value parse remains non-interruptible and is
   charged at the next safe boundary.
 - Storage exposes online cadences for the range loop (32 operations), BatchGet
-  loop (32 keys), and bottom CloudStore cooperative checks (512 iterator
-  entries). A request snapshots all three values at its start. All three
-  cadences invoke both independent helpers. Zero disables only the checkpoint
-  owned by that setting.
+  loop (32 keys), and physical-entry checks shared by bottom CloudStore scans
+  and storage-backed KV ScanLock (512 iterator entries). A request snapshots
+  all three values at its start. All three cadences invoke both independent
+  helpers. Zero disables only the checkpoints owned by that setting.
 
 ### 8.3 Remote coprocessor execution
 
