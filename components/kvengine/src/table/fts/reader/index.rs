@@ -356,6 +356,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             let results_iter = src.reader.search_new(&self.query)?;
             hits.reserve(results_iter.size_hint().0);
             for (doc_id, score) in results_iter {
+                runtime_stats.tantivy_match_count += 1;
                 // Some fast visibility checks are performed for all possible results before
                 // TopK.
                 let Some((pk, version, _is_deleted)) =
@@ -373,6 +374,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                         continue;
                     }
                 }
+                runtime_stats.index_source_visible_count += 1;
                 hits.push(Hit {
                     source_idx: idx,
                     doc_id,
@@ -395,12 +397,11 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
 
         // Now perform a full visibility check for the candidates.
         // We do this in-place to avoid extra allocation.
-        runtime_stats.index_mvcc_input_count += hits.len() as u64;
+        runtime_stats.index_cross_source_mvcc_input_count += hits.len() as u64;
         let start = Instant::now();
-        let visibility_result: Result<u64> = async {
+        let visibility_result: Result<()> = async {
             let len = hits.len();
             let mut write_idx = 0;
-            let mut filtered_count = 0;
             let mut i = 0;
             while i < len {
                 let hit = &hits[i];
@@ -412,17 +413,16 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                         hits.swap(i, write_idx);
                     }
                     write_idx += 1;
-                } else {
-                    filtered_count += 1;
                 }
                 i += 1;
             }
             hits.truncate(write_idx);
-            Ok(filtered_count)
+            Ok(())
         }
         .await;
         runtime_stats.index_cross_source_mvcc_time_sum_ns += elapsed_ns(start);
-        runtime_stats.index_mvcc_filtered_count += visibility_result?;
+        visibility_result?;
+        runtime_stats.index_cross_source_mvcc_output_count += hits.len() as u64;
 
         // Finally keep only TopK if needed.
         if let Some(top_k) = top_k {
@@ -610,6 +610,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(runtime_stats.tantivy_index_count, 1);
+        assert_eq!(runtime_stats.tantivy_match_count, 7);
+        assert_eq!(runtime_stats.index_source_visible_count, 2);
+        assert_eq!(runtime_stats.index_cross_source_mvcc_input_count, 2);
+        assert_eq!(runtime_stats.index_cross_source_mvcc_output_count, 2);
         assert_eq!(hits.len(), 2);
         assert_hits(&hits, &[(10, 9), (30, 6)]);
     }
@@ -791,8 +795,10 @@ mod tests {
             .unwrap();
         assert_eq!(runtime_stats.tantivy_index_count, 2);
         assert!(runtime_stats.index_prepare_time_sum_ns > 0);
-        assert_eq!(runtime_stats.index_mvcc_input_count, 5);
-        assert_eq!(runtime_stats.index_mvcc_filtered_count, 1);
+        assert_eq!(runtime_stats.tantivy_match_count, 5);
+        assert_eq!(runtime_stats.index_source_visible_count, 5);
+        assert_eq!(runtime_stats.index_cross_source_mvcc_input_count, 5);
+        assert_eq!(runtime_stats.index_cross_source_mvcc_output_count, 4);
         assert!(runtime_stats.index_cross_source_mvcc_time_sum_ns > 0);
 
         assert_hits(&hits, &[(10, 8), (11, 5), (20, 6), (25, 3)]);

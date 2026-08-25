@@ -15,6 +15,29 @@ use crate::table::{
 /// All counters use ordinary arithmetic when merged. Time fields are cumulative
 /// active CPU/wait time measured at the reader boundary named by the field;
 /// they are not statement wall-clock latency.
+///
+/// The index-path counters follow this pipeline:
+///
+/// ```text
+/// Tantivy ResultIter yields matching documents
+///              tantivy_match_count
+///                       │
+///                       │ source-local MVCC visibility + handle range checks
+///                       ▼
+///           index_source_visible_count
+///                       │
+///                       │ soft TopK
+///                       ▼
+///     index_cross_source_mvcc_input_count
+///                       │
+///                       │ cross-source MVCC deduplication
+///                       ▼
+///     index_cross_source_mvcc_output_count
+///                       │
+///                       │ final TopK
+///                       ▼
+///              final index hits
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FtsRuntimeStats {
     /// Cumulative time spent in the complete FTS index path.
@@ -22,14 +45,19 @@ pub struct FtsRuntimeStats {
     /// Cumulative time spent preparing delta and stable index search sources,
     /// including global BM25 statistics, before collecting hits.
     pub index_prepare_time_sum_ns: u64,
+    /// Number of documents yielded by Tantivy result iterators.
+    pub tantivy_match_count: u64,
+    /// Number of Tantivy matches that pass source-local visibility and handle
+    /// range checks.
+    pub index_source_visible_count: u64,
     /// Cumulative time spent checking candidates for newer versions in other
     /// index sources.
     pub index_cross_source_mvcc_time_sum_ns: u64,
     /// Number of candidates entering the newer-version check after soft TopK.
-    pub index_mvcc_input_count: u64,
-    /// Number of candidates removed because another index source has a newer
-    /// version.
-    pub index_mvcc_filtered_count: u64,
+    pub index_cross_source_mvcc_input_count: u64,
+    /// Number of candidates remaining after the newer-version check and before
+    /// final TopK.
+    pub index_cross_source_mvcc_output_count: u64,
     /// Number of FTS shard readers represented by this summary.
     pub shard_count: u64,
     /// Cumulative active time in the outermost FTS shard reader.
@@ -81,9 +109,11 @@ impl FtsRuntimeStats {
         }
         self.index_query_time_sum_ns += other.index_query_time_sum_ns;
         self.index_prepare_time_sum_ns += other.index_prepare_time_sum_ns;
+        self.tantivy_match_count += other.tantivy_match_count;
+        self.index_source_visible_count += other.index_source_visible_count;
         self.index_cross_source_mvcc_time_sum_ns += other.index_cross_source_mvcc_time_sum_ns;
-        self.index_mvcc_input_count += other.index_mvcc_input_count;
-        self.index_mvcc_filtered_count += other.index_mvcc_filtered_count;
+        self.index_cross_source_mvcc_input_count += other.index_cross_source_mvcc_input_count;
+        self.index_cross_source_mvcc_output_count += other.index_cross_source_mvcc_output_count;
         self.shard_count += other.shard_count;
         self.shard_query_time_sum_ns += other.shard_query_time_sum_ns;
         self.full_fallback_shard_count += other.full_fallback_shard_count;
@@ -468,9 +498,11 @@ mod tests {
         let mut lhs = FtsRuntimeStats {
             index_query_time_sum_ns: 1,
             index_prepare_time_sum_ns: 19,
-            index_cross_source_mvcc_time_sum_ns: 20,
-            index_mvcc_input_count: 21,
-            index_mvcc_filtered_count: 22,
+            tantivy_match_count: 20,
+            index_source_visible_count: 21,
+            index_cross_source_mvcc_time_sum_ns: 22,
+            index_cross_source_mvcc_input_count: 23,
+            index_cross_source_mvcc_output_count: 24,
             shard_count: 2,
             shard_query_time_sum_ns: 3,
             full_fallback_shard_count: 4,
@@ -492,9 +524,11 @@ mod tests {
         lhs.merge(&FtsRuntimeStats {
             index_query_time_sum_ns: 2,
             index_prepare_time_sum_ns: 20,
-            index_cross_source_mvcc_time_sum_ns: 21,
-            index_mvcc_input_count: 22,
-            index_mvcc_filtered_count: 23,
+            tantivy_match_count: 21,
+            index_source_visible_count: 22,
+            index_cross_source_mvcc_time_sum_ns: 23,
+            index_cross_source_mvcc_input_count: 24,
+            index_cross_source_mvcc_output_count: 25,
             shard_count: 3,
             shard_query_time_sum_ns: 4,
             full_fallback_shard_count: 5,
@@ -519,9 +553,11 @@ mod tests {
             FtsRuntimeStats {
                 index_query_time_sum_ns: 3,
                 index_prepare_time_sum_ns: 39,
-                index_cross_source_mvcc_time_sum_ns: 41,
-                index_mvcc_input_count: 43,
-                index_mvcc_filtered_count: 45,
+                tantivy_match_count: 41,
+                index_source_visible_count: 43,
+                index_cross_source_mvcc_time_sum_ns: 45,
+                index_cross_source_mvcc_input_count: 47,
+                index_cross_source_mvcc_output_count: 49,
                 shard_count: 5,
                 shard_query_time_sum_ns: 7,
                 full_fallback_shard_count: 9,

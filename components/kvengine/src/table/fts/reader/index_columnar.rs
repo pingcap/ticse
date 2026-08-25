@@ -455,8 +455,10 @@ mod tests {
         assert_eq!(stats.tantivy_index_count, 1);
         assert!(stats.index_query_time_sum_ns > 0);
         assert!(stats.index_prepare_time_sum_ns > 0);
-        assert_eq!(stats.index_mvcc_input_count, 1);
-        assert_eq!(stats.index_mvcc_filtered_count, 0);
+        assert_eq!(stats.tantivy_match_count, 1);
+        assert_eq!(stats.index_source_visible_count, 1);
+        assert_eq!(stats.index_cross_source_mvcc_input_count, 1);
+        assert_eq!(stats.index_cross_source_mvcc_output_count, 1);
         assert!(stats.index_cross_source_mvcc_time_sum_ns > 0);
         assert_eq!(
             reader.fts_merge_input_kind(),
