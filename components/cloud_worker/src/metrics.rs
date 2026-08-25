@@ -18,6 +18,43 @@ make_static_metric! {
     pub struct RemoteCopFailedRequestsCounterVec: IntCounter {
         "type" => ServiceFailureType,
     }
+
+    pub struct ClassicRestorePrepareRequestsCounterVec: IntCounter {
+        "result" => {
+            success,
+            unspecified,
+            invalid_argument,
+            unsupported,
+            busy,
+            execution_failed,
+            cancelled,
+            conflict,
+            corruption,
+            internal,
+            target_mismatch,
+            source_backend_mismatch,
+        },
+    }
+
+    pub struct ClassicRestorePrepareSingleflightCounterVec: IntCounter {
+        "action" => {
+            start,
+            join,
+            conflict,
+            terminal_replay,
+        },
+    }
+
+    pub struct ClassicRestoreStagingCleanupCounterVec: IntCounter {
+        "action" => {
+            startup,
+            shutdown,
+        },
+        "result" => {
+            ok,
+            error,
+        },
+    }
 }
 
 lazy_static! {
@@ -33,6 +70,49 @@ lazy_static! {
         "tikv_worker_native_br_counter",
         "The counter of native br operations",
         &["type"],
+    )
+    .unwrap();
+
+    pub static ref CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL: ClassicRestorePrepareRequestsCounterVec = register_static_int_counter_vec!(
+        ClassicRestorePrepareRequestsCounterVec,
+        "tikv_worker_classic_restore_prepare_requests_total",
+        "Total number of Classic Restore Prepare HTTP requests by final result; unspecified means no wire response",
+        &["result"]
+    )
+    .unwrap();
+
+    pub static ref CLASSIC_RESTORE_PREPARE_REQUEST_DURATION: Histogram = register_histogram!(
+        "tikv_worker_classic_restore_prepare_request_duration_seconds",
+        "End-to-end duration of Classic Restore Prepare HTTP handlers",
+        exponential_buckets(0.01, 2.0, 20).unwrap() // 10ms ~ 1.46h
+    )
+    .unwrap();
+
+    pub static ref CLASSIC_RESTORE_PREPARE_RUNNING_EXECUTIONS: IntGauge = register_int_gauge!(
+        "tikv_worker_classic_restore_prepare_running_executions",
+        "Number of physical Classic Restore Prepare executions holding an execution permit"
+    )
+    .unwrap();
+
+    pub static ref CLASSIC_RESTORE_PREPARE_WAITING_ADMISSIONS: IntGauge = register_int_gauge!(
+        "tikv_worker_classic_restore_prepare_waiting_admissions",
+        "Number of physical Classic Restore Prepare executions waiting for an execution permit"
+    )
+    .unwrap();
+
+    pub static ref CLASSIC_RESTORE_PREPARE_SINGLEFLIGHT_TOTAL: ClassicRestorePrepareSingleflightCounterVec = register_static_int_counter_vec!(
+        ClassicRestorePrepareSingleflightCounterVec,
+        "tikv_worker_classic_restore_prepare_singleflight_total",
+        "Total number of Classic Restore Prepare singleflight decisions by action",
+        &["action"]
+    )
+    .unwrap();
+
+    pub static ref CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL: ClassicRestoreStagingCleanupCounterVec = register_static_int_counter_vec!(
+        ClassicRestoreStagingCleanupCounterVec,
+        "tikv_worker_classic_restore_prepare_staging_cleanup_total",
+        "Total number of process-owned Classic Restore staging cleanup attempts",
+        &["action", "result"]
     )
     .unwrap();
 

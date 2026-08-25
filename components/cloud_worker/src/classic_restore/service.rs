@@ -24,6 +24,10 @@ use super::{
     PREPARED_RESULT_SHA256_LENGTH, PrepareExecutionError, PublishedPrepareExecution,
     ValidatedPrepareTask,
 };
+use crate::metrics::{
+    CLASSIC_RESTORE_PREPARE_RUNNING_EXECUTIONS, CLASSIC_RESTORE_PREPARE_SINGLEFLIGHT_TOTAL,
+    CLASSIC_RESTORE_PREPARE_WAITING_ADMISSIONS,
+};
 
 const DEFAULT_MAX_CONCURRENT_PREPARES: usize = 2;
 const DEFAULT_MAX_QUEUED_PREPARES: usize = 32;
@@ -54,6 +58,10 @@ pub struct ClassicRestoreConfig {
     pub terminal_tombstone_limit: usize,
     /// Allows Local source backends in debug and test builds only.
     pub test_only_allow_local_source: bool,
+    /// Allows the current unauthenticated Worker HTTP listener in debug and
+    /// test builds only. Production must provide an authenticated transport
+    /// before this endpoint can be enabled.
+    pub test_only_allow_unauthenticated_http: bool,
 }
 
 impl Default for ClassicRestoreConfig {
@@ -67,6 +75,7 @@ impl Default for ClassicRestoreConfig {
             target_sst_size: ReadableSize(DEFAULT_TARGET_SST_SIZE),
             terminal_tombstone_limit: DEFAULT_TERMINAL_TOMBSTONE_LIMIT,
             test_only_allow_local_source: false,
+            test_only_allow_unauthenticated_http: false,
         }
     }
 }
@@ -97,11 +106,20 @@ impl ClassicRestoreConfig {
         if self.terminal_tombstone_limit == 0 {
             return Err("classic restore terminal tombstone limit must be greater than 0".into());
         }
-        if self.test_only_allow_local_source && !cfg!(debug_assertions) {
-            return Err("classic restore Local source is unavailable in release builds".into());
+        if (self.test_only_allow_local_source || self.test_only_allow_unauthenticated_http)
+            && !cfg!(any(test, debug_assertions))
+        {
+            return Err(
+                "classic restore test-only capabilities are unavailable in release builds".into(),
+            );
         }
         if !self.enabled {
             return Ok(());
+        }
+        if !self.test_only_allow_unauthenticated_http {
+            return Err(
+                "classic restore requires an authenticated HTTP transport in production".into(),
+            );
         }
 
         let staging_dir = Path::new(&self.staging_dir);
@@ -184,29 +202,24 @@ impl Error for ClassicRestoreServiceError {}
 fn clone_pipeline_error(error: &PrepareExecutionError) -> PrepareExecutionError {
     match error {
         PrepareExecutionError::InvalidInput { reason } => {
-            PrepareExecutionError::InvalidInput { reason: *reason }
+            PrepareExecutionError::InvalidInput { reason }
         }
         PrepareExecutionError::TargetMismatch { target } => {
-            PrepareExecutionError::TargetMismatch { target: *target }
+            PrepareExecutionError::TargetMismatch { target }
         }
         PrepareExecutionError::Unsupported { feature } => {
-            PrepareExecutionError::Unsupported { feature: *feature }
+            PrepareExecutionError::Unsupported { feature }
         }
-        PrepareExecutionError::Conflict { object } => {
-            PrepareExecutionError::Conflict { object: *object }
+        PrepareExecutionError::Conflict { object } => PrepareExecutionError::Conflict { object },
+        PrepareExecutionError::Corruption { object, reason } => {
+            PrepareExecutionError::Corruption { object, reason }
         }
-        PrepareExecutionError::Corruption { object, reason } => PrepareExecutionError::Corruption {
-            object: *object,
-            reason: *reason,
-        },
         PrepareExecutionError::Cancelled => PrepareExecutionError::Cancelled,
-        PrepareExecutionError::Dependency { operation } => PrepareExecutionError::Dependency {
-            operation: *operation,
-        },
+        PrepareExecutionError::Dependency { operation } => {
+            PrepareExecutionError::Dependency { operation }
+        }
         PrepareExecutionError::SourceOrBuild { operation } => {
-            PrepareExecutionError::SourceOrBuild {
-                operation: *operation,
-            }
+            PrepareExecutionError::SourceOrBuild { operation }
         }
     }
 }
@@ -288,10 +301,11 @@ impl ClassicRestoreService {
         &self,
         task: ValidatedPrepareTask,
     ) -> Result<PublishedPrepareExecution, ClassicRestoreServiceError> {
-        self.inner
-            .runner
-            .preflight(&task)
-            .map_err(ClassicRestoreServiceError::Pipeline)?;
+        let preflight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.runner.preflight(&task)
+        }))
+        .map_err(|_| ClassicRestoreServiceError::Internal)?;
+        preflight.map_err(ClassicRestoreServiceError::Pipeline)?;
 
         let key = ExecutionKey::from_task(&task)?;
         let task_spec_hash = *task.identity().task_spec_hash();
@@ -345,6 +359,15 @@ impl ClassicRestoreService {
     /// Stops admission, cooperatively cancels running executions, and waits for
     /// all detached owners up to `grace`.
     pub async fn shutdown(&self, grace: Duration) -> ClassicRestoreShutdownOutcome {
+        self.begin_shutdown();
+        self.inner.wait_for_owners(grace).await
+    }
+
+    /// Synchronously stops admission and requests cancellation for all current
+    /// physical owners. This operation is idempotent so process shutdown can
+    /// fail closed before constructing the independent timer runtime used for
+    /// the bounded asynchronous wait.
+    pub(super) fn begin_shutdown(&self) {
         let cancellations = {
             let mut registry = self.inner.registry.lock().unwrap();
             registry.lifecycle = Lifecycle::Draining;
@@ -369,7 +392,6 @@ impl ClassicRestoreService {
         for cancellation in cancellations {
             cancellation.cancel();
         }
-        self.inner.wait_for_owners(grace).await
     }
 
     /// Verifies that admission is permanently closed and no detached owner can
@@ -519,13 +541,18 @@ impl ServiceInner {
 
         if let Some(entry) = registry.entries.get(&key) {
             if entry.task_spec_hash() != &task_spec_hash {
+                CLASSIC_RESTORE_PREPARE_SINGLEFLIGHT_TOTAL.conflict.inc();
                 return Claim::Return(Err(ClassicRestoreServiceError::Conflict));
             }
             return match entry {
                 RegistryEntry::Admitting(execution) | RegistryEntry::Running { execution, .. } => {
+                    CLASSIC_RESTORE_PREPARE_SINGLEFLIGHT_TOTAL.join.inc();
                     Claim::Wait(execution.result.clone())
                 }
                 RegistryEntry::Failed { error, .. } | RegistryEntry::Cancelled { error, .. } => {
+                    CLASSIC_RESTORE_PREPARE_SINGLEFLIGHT_TOTAL
+                        .terminal_replay
+                        .inc();
                     Claim::Return(Err(error.clone()))
                 }
             };
@@ -554,7 +581,7 @@ impl ServiceInner {
                         _permit: permit,
                     },
                 );
-                registry.running += 1;
+                increment_phase(&mut registry, OwnerPhase::Running);
                 None
             }
             Err(TryAcquireError::NoPermits) => {
@@ -568,7 +595,7 @@ impl ServiceInner {
                 registry
                     .entries
                     .insert(key, RegistryEntry::Admitting(execution.clone()));
-                registry.admitting += 1;
+                increment_phase(&mut registry, OwnerPhase::Admitting);
                 Some(deadline)
             }
             Err(TryAcquireError::Closed) => {
@@ -576,6 +603,7 @@ impl ServiceInner {
             }
         };
         registry.assert_invariants(self.registry_limit);
+        CLASSIC_RESTORE_PREPARE_SINGLEFLIGHT_TOTAL.start.inc();
         Claim::Start {
             execution,
             sender,
@@ -610,8 +638,8 @@ impl ServiceInner {
             },
         );
         debug_assert!(matches!(old, Some(RegistryEntry::Admitting(_))));
-        registry.admitting -= 1;
-        registry.running += 1;
+        decrement_phase(&mut registry, OwnerPhase::Admitting);
+        increment_phase(&mut registry, OwnerPhase::Running);
         registry.assert_invariants(self.registry_limit);
         Ok(())
     }
@@ -773,9 +801,41 @@ fn normalize_outcome(
 }
 
 fn decrement_phase(registry: &mut RegistryState, phase: OwnerPhase) {
+    match phase_metric(phase) {
+        PhaseMetric::WaitingAdmission => {
+            registry.admitting -= 1;
+            CLASSIC_RESTORE_PREPARE_WAITING_ADMISSIONS.dec();
+        }
+        PhaseMetric::RunningExecution => {
+            registry.running -= 1;
+            CLASSIC_RESTORE_PREPARE_RUNNING_EXECUTIONS.dec();
+        }
+    }
+}
+
+fn increment_phase(registry: &mut RegistryState, phase: OwnerPhase) {
+    match phase_metric(phase) {
+        PhaseMetric::WaitingAdmission => {
+            registry.admitting += 1;
+            CLASSIC_RESTORE_PREPARE_WAITING_ADMISSIONS.inc();
+        }
+        PhaseMetric::RunningExecution => {
+            registry.running += 1;
+            CLASSIC_RESTORE_PREPARE_RUNNING_EXECUTIONS.inc();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseMetric {
+    WaitingAdmission,
+    RunningExecution,
+}
+
+fn phase_metric(phase: OwnerPhase) -> PhaseMetric {
     match phase {
-        OwnerPhase::Admitting => registry.admitting -= 1,
-        OwnerPhase::Running => registry.running -= 1,
+        OwnerPhase::Admitting => PhaseMetric::WaitingAdmission,
+        OwnerPhase::Running => PhaseMetric::RunningExecution,
     }
 }
 
@@ -995,11 +1055,36 @@ mod tests {
         }
     }
 
+    struct PanicPreflightRunner {
+        preflight_calls: AtomicUsize,
+        run_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PrepareTaskRunner for PanicPreflightRunner {
+        fn preflight(&self, _task: &ValidatedPrepareTask) -> Result<(), PrepareExecutionError> {
+            self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("test preflight panic");
+        }
+
+        async fn run(
+            &self,
+            _task: ValidatedPrepareTask,
+            _cancellation: CancellationToken,
+        ) -> Result<PublishedPrepareExecution, PrepareExecutionError> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            Err(PrepareExecutionError::SourceOrBuild {
+                operation: "run invoked after preflight panic",
+            })
+        }
+    }
+
     fn test_config() -> ClassicRestoreConfig {
         ClassicRestoreConfig {
             enabled: true,
             staging_dir: "/tmp/classic-restore-service-test".to_owned(),
             wait_timeout: ReadableDuration::millis(100),
+            test_only_allow_unauthenticated_http: true,
             ..ClassicRestoreConfig::default()
         }
     }
@@ -1123,32 +1208,36 @@ mod tests {
 
         let mut config = test_config();
         config.staging_dir = "relative".to_owned();
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         config.staging_dir = "/".to_owned();
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         config.staging_dir = "/tmp/../unsafe".to_owned();
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         config.staging_dir = "/tmp/./unsafe".to_owned();
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
 
         let mut config = test_config();
         config.max_concurrent_prepares = 0;
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         let mut config = test_config();
         config.max_concurrent_prepares = Semaphore::MAX_PERMITS + 1;
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         let mut config = test_config();
         config.max_queued_prepares = 0;
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         let mut config = test_config();
         config.wait_timeout = ReadableDuration::millis(0);
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         let mut config = test_config();
         config.target_sst_size = ReadableSize(0);
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
         let mut config = test_config();
         config.terminal_tombstone_limit = 0;
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
+
+        let mut config = test_config();
+        config.test_only_allow_unauthenticated_http = false;
+        config.validate().unwrap_err();
     }
 
     #[test]
@@ -1213,6 +1302,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_preflight_panic_returns_internal_without_starting_execution() {
+        let runner = Arc::new(PanicPreflightRunner {
+            preflight_calls: AtomicUsize::new(0),
+            run_calls: AtomicUsize::new(0),
+        });
+        let service = ClassicRestoreService::new(
+            &test_config(),
+            Handle::current(),
+            Handle::current(),
+            runner.clone(),
+        )
+        .unwrap();
+
+        assert_internal(service.prepare(task(b"r", b"preflight-panic", 14, 0)).await);
+        assert_eq!(runner.preflight_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.run_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_stopped_worker_runtime_resolves_owner_as_internal() {
         let runner = Arc::new(BlockingRunner::new(false));
         let worker_runtime = tokio::runtime::Builder::new_current_thread()
@@ -1258,11 +1366,9 @@ mod tests {
 
         admission_runtime.shutdown_background();
         let mut joiner = spawn_prepare(service.clone(), task(b"r", b"admission-stop", 16, 0));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut joiner)
-                .await
-                .is_err()
-        );
+        tokio::time::timeout(Duration::from_millis(20), &mut joiner)
+            .await
+            .unwrap_err();
 
         runner.release(1);
         assert_source_failure(first.await.unwrap());
@@ -1378,7 +1484,9 @@ mod tests {
         runner.wait_for_calls(1).await;
         let admitting = spawn_prepare(service.clone(), task(b"r", b"admitting", 10, 0));
         wait_for_admitting(&service, 1).await;
-        assert!(service.ensure_quiescent_for_cleanup().is_err());
+        service.ensure_quiescent_for_cleanup().unwrap_err();
+        service.begin_shutdown();
+        assert_busy(service.prepare(task(b"r", b"new", 11, 0)).await);
 
         assert_eq!(
             service.shutdown(Duration::from_secs(1)).await,
@@ -1391,8 +1499,20 @@ mod tests {
             ))
         ));
         assert_busy(admitting.await.unwrap());
-        assert!(service.ensure_quiescent_for_cleanup().is_ok());
+        service.ensure_quiescent_for_cleanup().unwrap();
         assert_busy(service.prepare(task(b"r", b"new", 11, 0)).await);
+    }
+
+    #[test]
+    fn test_registry_phases_map_to_one_process_gauge() {
+        assert_eq!(
+            phase_metric(OwnerPhase::Admitting),
+            PhaseMetric::WaitingAdmission
+        );
+        assert_eq!(
+            phase_metric(OwnerPhase::Running),
+            PhaseMetric::RunningExecution
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1406,7 +1526,7 @@ mod tests {
             service.shutdown(Duration::from_millis(10)).await,
             ClassicRestoreShutdownOutcome::TimedOut
         );
-        assert!(service.ensure_quiescent_for_cleanup().is_err());
+        service.ensure_quiescent_for_cleanup().unwrap_err();
         runner.release(1);
         assert_source_failure(running.await.unwrap());
     }

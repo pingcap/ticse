@@ -1410,13 +1410,13 @@ mod tests {
     #[test]
     fn test_allows_runtime_s3_credentials_but_rejects_binding_credentials() {
         let request = request_for_task(&task_spec(ApiVersion::V1));
-        assert!(decode_request(&request).is_ok());
+        decode_request(&request).unwrap();
 
         let mut ambient = request_for_task(&task_spec(ApiVersion::V1));
         ambient
             .mut_runtime_access()
             .set_storage_backend(s3_backend(false));
-        assert!(decode_request(&ambient).is_ok());
+        decode_request(&ambient).unwrap();
 
         let mut task = task_spec(ApiVersion::V1);
         task.mut_source_backend_binding()
@@ -1499,7 +1499,7 @@ mod tests {
             let runtime = request.mut_runtime_access().mut_storage_backend().mut_s3();
             runtime.set_provider(provider.to_owned());
             runtime.clear_endpoint();
-            assert!(decode_request(&request).is_ok());
+            decode_request(&request).unwrap();
         }
 
         let mut task = task_spec(ApiVersion::V1);
@@ -1545,9 +1545,7 @@ mod tests {
                 .kind(),
             PrepareRequestErrorKind::Unsupported
         );
-        assert!(
-            decode_prepare_task_request(&bytes, SourceBackendCapability::with_test_local()).is_ok()
-        );
+        decode_prepare_task_request(&bytes, SourceBackendCapability::with_test_local()).unwrap();
 
         request
             .mut_runtime_access()

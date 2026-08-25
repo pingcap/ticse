@@ -34,6 +34,7 @@ use super::{
     },
     target_store::{TargetDfsAccess, TargetStoreCapabilities, preflight_target},
 };
+use crate::metrics::CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL;
 
 const IMPORTER_V1_DIR: &str = "v1";
 const IMPORTER_V2_DIR: &str = "v2";
@@ -144,6 +145,15 @@ impl ClassicRestoreRuntime {
         self.service.prepare(task).await
     }
 
+    /// Synchronously closes admission and cancels current executions.
+    ///
+    /// Process shutdown invokes this before creating any fallible thread or
+    /// timer runtime so failures in that orchestration cannot leave the HTTP
+    /// service accepting new work.
+    pub(crate) fn begin_shutdown(&self) {
+        self.service.begin_shutdown();
+    }
+
     /// Stops admission and waits up to `grace` for detached owners.
     ///
     /// A `TimedOut` result does not permit staging cleanup.
@@ -201,6 +211,7 @@ impl ClassicRestoreImporterSet {
 }
 
 /// The only local directories owned by the Classic Restore Prepare service.
+#[derive(Debug)]
 struct OwnedStagingDirectories {
     v1: PathBuf,
     v2: PathBuf,
@@ -208,6 +219,16 @@ struct OwnedStagingDirectories {
 
 impl OwnedStagingDirectories {
     fn prepare(configured_root: &str) -> Result<Self, ClassicRestoreRuntimeInitError> {
+        let result = Self::prepare_inner(configured_root);
+        if result.is_ok() {
+            CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL.startup.ok.inc();
+        } else {
+            CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL.startup.error.inc();
+        }
+        result
+    }
+
+    fn prepare_inner(configured_root: &str) -> Result<Self, ClassicRestoreRuntimeInitError> {
         let root = prepare_staging_root(Path::new(configured_root))?;
         let staging = Self {
             v1: root.join(IMPORTER_V1_DIR),
@@ -701,12 +722,12 @@ mod tests {
         let root = temp.path().join("classic-restore");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(OwnedStagingDirectories::prepare(root.to_str().unwrap()).is_err());
+        OwnedStagingDirectories::prepare(root.to_str().unwrap()).unwrap_err();
 
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(root.join("v1")).unwrap();
         fs::set_permissions(root.join("v1"), fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(OwnedStagingDirectories::prepare(root.to_str().unwrap()).is_err());
+        OwnedStagingDirectories::prepare(root.to_str().unwrap()).unwrap_err();
     }
 
     #[cfg(unix)]
@@ -721,7 +742,7 @@ mod tests {
         fs::create_dir_all(root.join("outside")).unwrap();
         symlink(root.join("outside"), root.join("v2")).unwrap();
 
-        assert!(OwnedStagingDirectories::prepare(root.to_str().unwrap()).is_err());
+        OwnedStagingDirectories::prepare(root.to_str().unwrap()).unwrap_err();
         assert_eq!(fs::read(root.join("v1/stale")).unwrap(), b"keep-on-error");
         assert!(root.join("outside").is_dir());
     }
@@ -737,17 +758,17 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         symlink(&outside, &root).unwrap();
 
-        assert!(OwnedStagingDirectories::prepare(root.to_str().unwrap()).is_err());
+        OwnedStagingDirectories::prepare(root.to_str().unwrap()).unwrap_err();
         assert!(outside.is_dir());
     }
 
     #[test]
     fn test_staging_rejects_root_and_parent_components() {
-        assert!(OwnedStagingDirectories::prepare("/").is_err());
+        OwnedStagingDirectories::prepare("/").unwrap_err();
 
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("child").join("..");
-        assert!(OwnedStagingDirectories::prepare(path.to_str().unwrap()).is_err());
+        OwnedStagingDirectories::prepare(path.to_str().unwrap()).unwrap_err();
     }
 
     #[test]
@@ -776,7 +797,7 @@ mod tests {
         assert!(Arc::ptr_eq(&v1, &importers.v1));
         assert!(Arc::ptr_eq(&v2, &importers.v2));
         assert!(!Arc::ptr_eq(&v1, &v2));
-        assert!(importers.select(ApiVersion::V1ttl).is_err());
+        importers.select(ApiVersion::V1ttl).err().unwrap();
     }
 
     #[test]
@@ -823,16 +844,16 @@ mod tests {
 
         let mut config = s3_config();
         config.allow_fallback_local = true;
-        assert!(target_namespace_from_config(&config).is_err());
+        target_namespace_from_config(&config).unwrap_err();
         let mut config = s3_config();
         config.backend = "s3-typo".to_owned();
-        assert!(target_namespace_from_config(&config).is_err());
+        target_namespace_from_config(&config).unwrap_err();
         let mut config = s3_config();
         config.s3_bucket.clear();
-        assert!(target_namespace_from_config(&config).is_err());
+        target_namespace_from_config(&config).unwrap_err();
         let mut config = s3_config();
         config.s3_endpoint.clear();
-        assert!(target_namespace_from_config(&config).is_err());
+        target_namespace_from_config(&config).unwrap_err();
     }
 
     #[test]
@@ -842,13 +863,13 @@ mod tests {
         config.prefix = "target-prefix".to_owned();
         config.azure.container = "target-container".to_owned();
         config.azure.connection_string = "secret-connection-string".to_owned();
-        assert!(target_namespace_from_config(&config).is_err());
+        target_namespace_from_config(&config).unwrap_err();
 
         config.azure.account_name = "target-account".to_owned();
-        assert!(target_namespace_from_config(&config).is_err());
+        target_namespace_from_config(&config).unwrap_err();
 
         config.azure.endpoint = "https://target-account.example".to_owned();
-        assert!(target_namespace_from_config(&config).is_ok());
+        target_namespace_from_config(&config).unwrap();
     }
 
     #[test]

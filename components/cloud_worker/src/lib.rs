@@ -52,7 +52,7 @@ use kvengine::{
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
-use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
+use metrics::{CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL, WORKER_MEMORY_LIMITER_CURRENT_USED};
 use pd_client::{PdClient, keyspace::init_keyspace_manager};
 use prometheus::labels;
 use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
@@ -81,7 +81,7 @@ use tokio::sync::oneshot;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
-    classic_restore::ClassicRestoreConfig,
+    classic_restore::{ClassicRestoreConfig, ClassicRestoreRuntime, ClassicRestoreShutdownOutcome},
     common::{Running, RunningController},
     load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
@@ -104,6 +104,7 @@ const RG_CONFIG_PATH: &str = "resource_group/controller";
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
 const COP_TOPN_MAX_PUSHDOWN_ROWS_DEFAULT: u64 = 0;
+const CLASSIC_RESTORE_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 struct ServerFuture {
     http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,
@@ -221,7 +222,7 @@ fn start_server_impl(
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
-    let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
+    let dfs = kvengine::dfs::new_dfs_from_config(dfs_config.clone());
 
     init_keyspace_manager(pd.clone(), &config.pd);
 
@@ -259,6 +260,27 @@ fn start_server_impl(
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
     let cluster_id = pd.get_cluster_id().unwrap();
+    let classic_restore = if config.classic_restore.enabled {
+        Some(Arc::new(
+            ClassicRestoreRuntime::new(
+                &config.classic_restore,
+                cluster_id,
+                pd.clone(),
+                dfs.clone(),
+                &dfs_config,
+                config.cop_block_size.0,
+                compression_lvl,
+                checksum_type,
+                hyper_runtime.handle().clone(),
+                thread_pool.handle().clone(),
+            )
+            .unwrap_or_else(|error| {
+                fatal!("failed to initialize classic restore runtime: {}", error)
+            }),
+        ))
+    } else {
+        None
+    };
     if !is_load_data_worker && config.worker_scaler.run {
         let scaler_cfg = config.worker_scaler.clone();
         let worker_scaler = thread_pool
@@ -485,6 +507,7 @@ fn start_server_impl(
         rsmeter_pubsub_service,
         strict_file_memory_quota,
         strict_file_memory_quota_wait_timeout,
+        classic_restore,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -561,6 +584,9 @@ fn start_server_impl(
 }
 
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    if let Some(classic_restore) = ctx.classic_restore.clone() {
+        stop_classic_restore(classic_restore, force);
+    }
     if let Some(rep_scheduler) = &ctx.rep_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
         if force {
@@ -574,6 +600,96 @@ fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: 
         .resource_metering_workers
         .into_iter()
         .for_each(|worker| worker.stop());
+}
+
+fn stop_classic_restore(classic_restore: Arc<ClassicRestoreRuntime>, force: bool) {
+    // Fail closed before either the OS thread or its independent timer runtime
+    // can fail to start. `shutdown` repeats this idempotent transition before
+    // waiting, closing the race with future lifecycle refactors.
+    classic_restore.begin_shutdown();
+    let grace = if force {
+        Duration::ZERO
+    } else {
+        CLASSIC_RESTORE_SHUTDOWN_GRACE
+    };
+    let shutdown_runtime = classic_restore.clone();
+    let shutdown_thread = match thread::Builder::new()
+        .name("classic-restore-shutdown".into())
+        .spawn_wrapper(move || {
+            // Drive the shutdown deadline independently from the worker
+            // runtime. Converter work may synchronously occupy every worker
+            // thread; using that runtime's timer would make this supposedly
+            // bounded process shutdown wait unboundedly.
+            let timer_runtime = build_classic_restore_shutdown_runtime()?;
+            Ok::<_, std::io::Error>(timer_runtime.block_on(shutdown_runtime.shutdown(grace)))
+        }) {
+        Ok(shutdown_thread) => shutdown_thread,
+        Err(error) => {
+            error!(
+                "failed to start classic restore shutdown thread";
+                "error" => ?error,
+                "staging" => "retained",
+            );
+            return;
+        }
+    };
+    let outcome = match shutdown_thread.join() {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            error!(
+                "failed to create classic restore shutdown timer runtime";
+                "error" => ?error,
+                "staging" => "retained",
+            );
+            return;
+        }
+        Err(_) => {
+            error!(
+                "classic restore shutdown thread panicked";
+                "staging" => "retained",
+            );
+            return;
+        }
+    };
+
+    if outcome == ClassicRestoreShutdownOutcome::TimedOut {
+        if force {
+            info!(
+                "classic restore force shutdown did not drain executions";
+                "staging" => "retained",
+            );
+        } else {
+            warn!(
+                "classic restore shutdown timed out before executions drained";
+                "staging" => "retained",
+            );
+        }
+        return;
+    }
+    if !should_cleanup_classic_restore(force, outcome) {
+        return;
+    }
+    match classic_restore.cleanup_after_quiescence() {
+        Ok(()) => CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL.shutdown.ok.inc(),
+        Err(error) => {
+            CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL.shutdown.error.inc();
+            error!(
+                "failed to clean classic restore staging directories";
+                "error" => %error,
+                "staging" => "retained",
+            );
+        }
+    }
+}
+
+fn build_classic_restore_shutdown_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+}
+
+fn should_cleanup_classic_restore(force: bool, outcome: ClassicRestoreShutdownOutcome) -> bool {
+    !force && outcome == ClassicRestoreShutdownOutcome::Drained
 }
 
 fn sleep_with_running(running: &Running, duration: Duration) {
@@ -1263,6 +1379,74 @@ mod tests {
 
         let cfg: Config = toml::from_str("cop-topn-max-pushdown-rows = 12345").unwrap();
         assert_eq!(cfg.cop_topn_max_pushdown_rows, 12_345);
+    }
+
+    #[test]
+    fn test_classic_restore_config_toml_round_trip() {
+        let classic_restore = ClassicRestoreConfig {
+            enabled: true,
+            staging_dir: "/tmp/tikv-worker-classic-restore".to_owned(),
+            max_concurrent_prepares: 7,
+            max_queued_prepares: 19,
+            wait_timeout: ReadableDuration::secs(11),
+            target_sst_size: ReadableSize::mb(48),
+            terminal_tombstone_limit: 321,
+            test_only_allow_local_source: true,
+            test_only_allow_unauthenticated_http: true,
+        };
+        let mut config = Config::default();
+        config.classic_restore = classic_restore.clone();
+
+        let encoded = toml::to_string_pretty(&config).unwrap();
+        assert!(encoded.contains("[classic-restore]"));
+
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.classic_restore, classic_restore);
+    }
+
+    #[test]
+    fn test_classic_restore_cleanup_requires_normal_drained_shutdown() {
+        assert!(should_cleanup_classic_restore(
+            false,
+            ClassicRestoreShutdownOutcome::Drained,
+        ));
+        assert!(!should_cleanup_classic_restore(
+            true,
+            ClassicRestoreShutdownOutcome::Drained,
+        ));
+        assert!(!should_cleanup_classic_restore(
+            false,
+            ClassicRestoreShutdownOutcome::TimedOut,
+        ));
+        assert!(!should_cleanup_classic_restore(
+            true,
+            ClassicRestoreShutdownOutcome::TimedOut,
+        ));
+    }
+
+    #[test]
+    fn test_classic_restore_shutdown_timer_is_independent_of_worker_starvation() {
+        let worker_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked_worker = worker_runtime.spawn(async move {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let timer_runtime = build_classic_restore_shutdown_runtime().unwrap();
+        let timeout = timer_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(20), std::future::pending::<()>()).await
+        });
+
+        timeout.unwrap_err();
+        release_tx.send(()).unwrap();
+        worker_runtime.block_on(blocked_worker).unwrap();
     }
 
     #[test]
