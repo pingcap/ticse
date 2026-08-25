@@ -5,6 +5,7 @@ mod cse_build;
 mod prepare_execution;
 mod prepared_result;
 mod source_download;
+mod task_spec;
 // Stage 5 lands the production target adapters before the Stage 6 service
 // factory wires their deliberately private constructors into the worker.
 #[allow(dead_code)]
@@ -31,4 +32,9 @@ pub use target_store::{
     RegularTableBuildProfile, SegmentationAlgorithm, TARGET_NAMESPACE_LAYOUT_REVISION_V1,
     TargetBackend, TargetBuildContract, TargetEncryptionProfile, TargetFileIdAllocator,
     TargetNamespaceDescriptor, TargetRuntimeAccess,
+};
+pub use task_spec::{
+    MAX_PREPARE_REQUEST_BYTES, MAX_RUNTIME_ACCESS_BYTES, MAX_SOURCE_SSTS, MAX_TASK_SPEC_BYTES,
+    MAX_TASK_SPEC_WIRE_FIELDS, PrepareRequestError, PrepareRequestErrorKind,
+    SourceBackendCapability, ValidatedPrepareTask, decode_prepare_task_request,
 };
