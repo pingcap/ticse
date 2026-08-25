@@ -33,7 +33,7 @@
 - Always ensure format is ok (`make format`) before you finish your work.
 - Run `make clippy` before you finish your work when the change touches Rust-related files such as `*.rs`, `Cargo.toml`, or other Cargo/workspace project files. If there are no Rust-related file changes, skip `make clippy`.
 - Treat `make clippy` warnings as failures when `make clippy` is required for the submitted changes; fix warnings, do not leave them as "pass with warnings".
-- When changing Grafana dashboard sources (`metrics/grafana/*.dashboard.py`), regenerate the generated dashboards with `./scripts/gen-tikv-details-dashboard` and commit the resulting `.json` and `.json.sha256` files. Do not hand-edit generated dashboard JSON unless explicitly instructed.
+- When changing Grafana dashboard sources (`metrics/grafana/*.dashboard.py`), regenerate tracked dashboards with `./scripts/gen-tikv-details-dashboard` and commit the resulting tracked `.json` and `.json.sha256` files. Generate serverless JSON manually with `./scripts/gen-tikv-details-dashboard --serverless`; serverless JSON and checksums are ignored local artifacts and are not checked. Do not hand-edit generated dashboard JSON unless explicitly instructed.
 - **NEVER** use git to discard or revert any changes not made by you - they are proposely changed by user and you should live with that.
 
 ## Engineering Rules

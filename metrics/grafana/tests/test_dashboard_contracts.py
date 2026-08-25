@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
+REPO_ROOT = ROOT.parent.parent
+GENERATOR = REPO_ROOT / "scripts" / "gen-tikv-details-dashboard"
 DETAILS_SOURCE = ROOT / "tikv_details.dashboard.py"
 DETAILS_JSON = ROOT / "tikv_details.json"
 SERVERLESS_DETAILS_JSON = ROOT / "tikv_details_serverless.json"
@@ -21,6 +23,14 @@ def jq(filter_expression: str, *paths: Path) -> str:
         text=True,
     )
     return result.stdout.strip()
+
+
+def setUpModule() -> None:
+    _ = subprocess.run(
+        [str(GENERATOR), "--serverless"],
+        check=True,
+        cwd=REPO_ROOT,
+    )
 
 
 class DashboardContractsTest(unittest.TestCase):
@@ -102,12 +112,30 @@ class DashboardContractsTest(unittest.TestCase):
                 """.[0] as $details | .[1] as $worker |
                 ($worker.__inputs == $details.__inputs) and
                 ([$worker.panels[].title] == ["Cloud Worker Service",
-                "Cloud Worker - Native BR", "Cloud Worker - Schema Manager", "IA"]) and
+                "Cloud Worker - Native BR", "Cloud Worker - Schema Manager", "IA",
+                "Thread CPU"]) and
                 ([$details.panels[].title] |
                 index("Cloud Worker Service") == null and
                 index("Cloud Worker - Native BR") == null and
                 index("Cloud Worker - Schema Manager") == null)""",
                 SERVERLESS_DETAILS_JSON,
+                SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_serverless_worker_dashboard_shows_worker_thread_cpu(self):
+        self.assertEqual(
+            jq(
+                """.[0] | [.panels[] | select(.title == "Thread CPU") |
+                .panels[].targets[]?.expr] as $expressions |
+                ($expressions | length == 2) and
+                any($expressions[]; contains("tikv_worker_thread_cpu_seconds_total")) and
+                any($expressions[];
+                contains("tikv_worker_thread_cpu_detail_seconds_total")) and
+                all($expressions[];
+                contains("instance=~\\\"${worker_instance:regex}\\\"") and
+                contains("container=~\\\"tikv-worker|cop-worker\\\""))""",
                 SERVERLESS_WORKER_JSON,
             ),
             "true",

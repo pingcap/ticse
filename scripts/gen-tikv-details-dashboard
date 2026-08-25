@@ -4,7 +4,12 @@ set -euo pipefail
 root_dir=$(realpath "$(dirname "$(realpath "$0")")/..")
 
 usage() {
-    echo "Usage: $0 [--serverless]"
+    cat <<EOF
+Usage: $0 [--serverless]
+
+By default, generate tracked dashboards only.
+Use --serverless to also generate local serverless JSON and checksums.
+EOF
 }
 
 generate_serverless=false

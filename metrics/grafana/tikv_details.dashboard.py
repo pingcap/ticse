@@ -74,6 +74,7 @@ def stacked_thread_cpu_panel(
     by_labels: list[str] = ["instance"],
     thresholds: list[GraphThreshold] | None = None,
     additional_groupby: bool = False,
+    metric_namespace: str = "tikv",
 ) -> Panel:
     base_legend = " ".join([f"{{{{{b}}}}}" for b in by_labels]).strip()
     all_labels = by_labels + ["kind"]
@@ -81,7 +82,7 @@ def stacked_thread_cpu_panel(
     targets = [
         target(
             expr=expr_sum_rate(
-                "tikv_thread_cpu_detail_seconds_total",
+                f"{metric_namespace}_thread_cpu_detail_seconds_total",
                 label_selectors=[label_selector],
                 by_labels=all_labels,
             ),
@@ -118,6 +119,7 @@ def total_thread_cpu_panel(
     by_labels: list[str] = ["instance"],
     thresholds: list[GraphThreshold] | None = None,
     additional_groupby: bool = False,
+    metric_namespace: str = "tikv",
 ) -> Panel:
     legend = " ".join([f"{{{{{b}}}}}" for b in by_labels]).strip()
     return graph_panel(
@@ -127,7 +129,7 @@ def total_thread_cpu_panel(
         targets=[
             target(
                 expr=expr_sum_rate(
-                    "tikv_thread_cpu_seconds_total",
+                    f"{metric_namespace}_thread_cpu_seconds_total",
                     label_selectors=[label_selector],
                     by_labels=by_labels,
                 ),
@@ -150,6 +152,7 @@ def thread_cpu_panel_pair(
     by_labels: list[str] = ["instance"],
     thresholds: list[GraphThreshold] | None = None,
     additional_groupby: bool = False,
+    metric_namespace: str = "tikv",
 ) -> list[Panel]:
     return [
         total_thread_cpu_panel(
@@ -159,6 +162,7 @@ def thread_cpu_panel_pair(
             by_labels=by_labels,
             thresholds=thresholds,
             additional_groupby=additional_groupby,
+            metric_namespace=metric_namespace,
         ),
         stacked_thread_cpu_panel(
             title=f"{title} (by kind)",
@@ -167,6 +171,7 @@ def thread_cpu_panel_pair(
             by_labels=by_labels,
             thresholds=thresholds,
             additional_groupby=additional_groupby,
+            metric_namespace=metric_namespace,
         ),
     ]
 
@@ -1663,6 +1668,20 @@ def ThreadCPU() -> RowPanel:
                 ],
             ),
         ]
+    )
+    return layout.row_panel
+
+
+def WorkerThreadCPU() -> RowPanel:
+    layout = Layout(title="Thread CPU")
+    layout.row(
+        thread_cpu_panel_pair(
+            title="Worker Threads CPU",
+            description="The CPU utilization of TiKV and coprocessor worker threads",
+            label_selector='name=~".+"',
+            by_labels=["container", "instance", "name"],
+            metric_namespace="tikv_worker",
+        )
     )
     return layout.row_panel
 

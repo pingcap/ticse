@@ -45,7 +45,12 @@ worker_ia_policy = attr.evolve(
     ),
 )
 with use_promql_policy(worker_ia_policy):
-    panels.append(details["IA"]())
+    panels.extend(
+        [
+            details["IA"](),
+            details["WorkerThreadCPU"](),
+        ]
+    )
 
 serverless_templates = serverless_details["ServerlessTemplates"]()
 worker_templates = attr.evolve(
