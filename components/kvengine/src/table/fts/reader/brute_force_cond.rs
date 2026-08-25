@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
+use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use bytes::Buf;
@@ -61,6 +61,7 @@ pub struct FtsBruteForceCondReader<R> {
     topk_emit_pos: usize,
     /// Whether the inner reader has been fully drained for the current range.
     topk_ready: bool,
+    runtime_stats: crate::table::fts::FtsRuntimeStats,
 }
 
 impl FtsBruteForceCondReader<()> {
@@ -176,6 +177,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             topk_results: Vec::new(),
             topk_emit_pos: 0,
             topk_ready: false,
+            runtime_stats: crate::table::fts::FtsRuntimeStats::default(),
         })
     }
 
@@ -205,6 +207,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                     continue;
                 }
                 has_unindexed = true;
+                self.runtime_stats.fallback_eval_count += 1;
                 let document = self
                     .document_builder
                     .build(block, row)
@@ -214,6 +217,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                     .evaluate_document(&document)
                     .map_err(|error| Error::Other(error.to_string()))?;
                 if let DocumentEvaluation::Match(score) = evaluation {
+                    self.runtime_stats.fallback_match_count += 1;
                     self.score_results.push(clara_fts::ScoredResult {
                         doc_id: row as u32,
                         score,
@@ -392,24 +396,40 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
                         .inner
                         .try_read_block(&mut self.inner_block, read_limit)
                         .await?;
+                    let processing_start = Instant::now();
                     if read_rows > 0 {
-                        let kept = self.transform_block()?;
+                        let transform_result = self.transform_block();
+                        self.runtime_stats.fallback_eval_time_sum_ns +=
+                            crate::table::fts::elapsed_ns(processing_start);
+                        let kept = transform_result?;
                         if kept > 0 {
+                            let processing_start = Instant::now();
                             self.feed_block_to_topk(topk_limit);
+                            self.runtime_stats.fallback_eval_time_sum_ns +=
+                                crate::table::fts::elapsed_ns(processing_start);
                         }
+                    } else {
+                        self.runtime_stats.fallback_eval_time_sum_ns +=
+                            crate::table::fts::elapsed_ns(processing_start);
                     }
                     if drained {
                         break;
                     }
                 }
+                let processing_start = Instant::now();
                 self.topk_results.clear();
                 self.topk_results.extend(self.topk_heap.drain());
                 self.topk_emit_pos = 0;
                 self.topk_ready = true;
                 block.reset();
+                self.runtime_stats.fallback_eval_time_sum_ns +=
+                    crate::table::fts::elapsed_ns(processing_start);
             }
 
+            let processing_start = Instant::now();
             if self.topk_emit_pos >= self.topk_results.len() {
+                self.runtime_stats.fallback_eval_time_sum_ns +=
+                    crate::table::fts::elapsed_ns(processing_start);
                 return Ok((0, true));
             }
 
@@ -421,6 +441,9 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
             }
             self.topk_emit_pos += emit;
             let drained = self.topk_emit_pos >= self.topk_results.len();
+            self.runtime_stats.fts_candidate_count += emit as u64;
+            self.runtime_stats.fallback_eval_time_sum_ns +=
+                crate::table::fts::elapsed_ns(processing_start);
             return Ok((emit, drained));
         }
 
@@ -429,17 +452,33 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
             .try_read_block(&mut self.inner_block, limit)
             .await?;
         if read_rows == 0 {
+            let processing_start = Instant::now();
             block.reset();
+            self.runtime_stats.fallback_eval_time_sum_ns +=
+                crate::table::fts::elapsed_ns(processing_start);
             return Ok((0, drained));
         }
-        let kept = self.transform_block()?;
-        self.project_result_block(block);
+        let processing_start = Instant::now();
+        let transform_result = self.transform_block();
+        if transform_result.is_ok() {
+            self.project_result_block(block);
+        }
+        self.runtime_stats.fallback_eval_time_sum_ns +=
+            crate::table::fts::elapsed_ns(processing_start);
+        let kept = transform_result?;
+        self.runtime_stats.fts_candidate_count += kept as u64;
         Ok((kept, drained))
     }
 
     #[inline]
     fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
         self.inner.runtime_stats()
+    }
+
+    fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
+        let mut stats = self.runtime_stats;
+        stats.merge(&self.inner.fts_runtime_stats());
+        stats
     }
 }
 
@@ -715,6 +754,11 @@ mod tests {
         assert_eq!(score_col.get_not_null_value(0).get_f64_le(), 0.9);
         assert_eq!(score_col.get_not_null_value(1).get_f64_le(), 0.0);
         assert!(score_col.get_not_null_value(2).get_f64_le() > 0.0);
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.fallback_eval_count, 3);
+        assert_eq!(stats.fallback_match_count, 1);
+        assert_eq!(stats.fts_candidate_count, 3);
+        assert!(stats.fallback_eval_time_sum_ns > 0);
     }
 
     #[tokio::test]
@@ -862,6 +906,10 @@ mod tests {
         assert_eq!(score_col.get_not_null_value(1).get_f64_le(), -0.2);
         assert!(score_col.get_not_null_value(2).get_f64_le() > 0.0);
         assert!(score_col.get_not_null_value(3).get_f64_le() > 0.0);
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.fallback_eval_count, 4);
+        assert_eq!(stats.fallback_match_count, 2);
+        assert_eq!(stats.fts_candidate_count, 4);
     }
 
     #[test]
@@ -948,6 +996,41 @@ mod tests {
             });
         });
         assert!(output.eq(&expected));
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.fallback_eval_count, 0);
+        assert_eq!(stats.fallback_match_count, 0);
+        assert_eq!(stats.fts_candidate_count, 3);
+    }
+
+    #[tokio::test]
+    async fn fallback_match_count_is_before_topk_trimming() {
+        let schema = build_schema();
+        let block = new_block::<IntPk>(&schema, |row| {
+            for handle in 1..=5 {
+                row(handle, 20, false, |datum| {
+                    datum("rust document");
+                    datum.null();
+                });
+            }
+        });
+        let mut reader = FtsBruteForceCondReader::new(
+            MockColumnarFilterReader::new(schema.clone(), block),
+            &make_scored_query(&PlainFtsQueryInfo {
+                query: "rust".into(),
+                column_id: TEXT_COL_ID,
+                index_id: 1,
+                top_k: 3,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        let output = reader.read_all().await;
+        assert_eq!(output.length(), 3);
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.fallback_eval_count, 5);
+        assert_eq!(stats.fallback_match_count, 5);
+        assert_eq!(stats.fts_candidate_count, 3);
     }
 
     #[tokio::test]

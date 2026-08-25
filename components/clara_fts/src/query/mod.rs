@@ -65,6 +65,12 @@ struct QueryPhysicalContext {
 struct QueryCore {
     info: tipb::FtsQueryInfo,
 
+    /// Number of query tokens emitted while lowering this executable query.
+    ///
+    /// This reuses the parser/analyzer work required for query construction;
+    /// observability must not tokenize the query text a second time.
+    query_token_count: u64,
+
     /// Executable query for indexed search and single-document evaluation.
     tantivy_query: Box<dyn TantivyQuery + 'static>,
 
@@ -180,6 +186,7 @@ impl Query {
         let mut subqueries = Vec::new();
         let mut bm25_terms = Vec::new();
         let mut seen_bm25_terms = HashSet::new();
+        let mut query_token_count = 0;
         let field = selected_field.field();
         let record_option = if selected_field.enable_bm25() {
             tantivy::schema::IndexRecordOption::WithFreqs
@@ -189,6 +196,7 @@ impl Query {
         {
             let mut token_stream = tokenizer.token_stream(info.get_query_text());
             while token_stream.advance() {
+                query_token_count += 1;
                 let token = token_stream.token_mut();
                 let text = std::mem::take(&mut token.text);
 
@@ -215,6 +223,7 @@ impl Query {
 
         Ok(Query(Arc::new(QueryCore {
             info,
+            query_token_count,
             tantivy_query: Box::new(BooleanQuery::new(subqueries)),
             physical_context: QueryPhysicalContext {
                 schema,
@@ -301,6 +310,7 @@ impl Query {
         )?;
         Ok(Query(Arc::new(QueryCore {
             info,
+            query_token_count: lowered.query_token_count,
             tantivy_query: lowered.query,
             physical_context: QueryPhysicalContext {
                 schema,
@@ -316,6 +326,12 @@ impl Query {
     #[inline]
     pub fn info(&self) -> &tipb::FtsQueryInfo {
         &self.0.info
+    }
+
+    /// Returns the number of tokens emitted while lowering this query.
+    #[inline]
+    pub fn query_token_count(&self) -> u64 {
+        self.0.query_token_count
     }
 
     #[inline]
@@ -624,6 +640,40 @@ mod tests {
         assert_eq!(query.document_fields()[0].field(), crate::SINGLE_TEXT_FIELD);
         assert!(query.bm25_terms().is_empty());
         assert!(query.bm25_fields().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_token_count_reuses_tokens_from_query_lowering() -> Result<()> {
+        let mut legacy_info = PlainFtsQueryInfo {
+            query: "rust rust search".to_string(),
+            ..Default::default()
+        }
+        .as_query_info();
+        legacy_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let legacy_fields = vec![standard_index_field(test_util::DEFAULT_FTS_COLUMN_ID, true)];
+        let legacy_query = Query::new_with_index_layout(
+            legacy_info,
+            &legacy_fields,
+            &crate::IndexLayout::legacy_body(),
+        )?;
+        assert_eq!(legacy_query.query_token_count(), 3);
+
+        let layout = crate::IndexLayout::from_field_names(["0", "1"]);
+        let index_fields = vec![
+            standard_index_field(101, true),
+            standard_index_field(202, true),
+        ];
+        let mut match_info = PlainFtsQueryInfo::default().as_query_info();
+        match_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        match_info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "rust search",
+            vec![field_ref(101, "STANDARD_V1"), field_ref(202, "STANDARD_V1")],
+        ));
+        let match_query = Query::new_with_index_layout(match_info, &index_fields, &layout)?;
+        assert_eq!(match_query.query_token_count(), 4);
         Ok(())
     }
 
