@@ -31,6 +31,7 @@ use kvproto::{
     kvrpcpb::ApiVersion,
 };
 use tikv_util::{
+    AsyncSafeRuntime,
     codec::{
         bytes::{decode_bytes_in_place, encode_bytes},
         stream_event::{EventEncoder, EventIterator, Iterator as EIterator},
@@ -40,7 +41,7 @@ use tikv_util::{
     sys::SysQuota,
     time::{Instant, Limiter},
 };
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::Handle;
 use txn_types::{Key, TimeStamp, WriteRef};
 
 use crate::{
@@ -57,13 +58,20 @@ use crate::{
 #[derive(Default, Debug, Clone)]
 pub struct DownloadExt<'a> {
     cache_key: Option<&'a str>,
+    redact_log_details: bool,
 }
 
 impl<'a> DownloadExt<'a> {
-    pub fn cache_key(self, key: &'a str) -> Self {
-        Self {
-            cache_key: Some(key),
-        }
+    pub fn cache_key(mut self, key: &'a str) -> Self {
+        self.cache_key = Some(key);
+        self
+    }
+
+    /// Omits source object, key, metadata, local-path, and dependency details
+    /// from logs emitted by the download path.
+    pub fn redact_log_details(mut self) -> Self {
+        self.redact_log_details = true;
+        self
     }
 }
 
@@ -103,7 +111,7 @@ pub struct SstImporter {
     compression_types: HashMap<CfName, SstCompressionType>,
 
     cached_storage: CacheMap<StorageBackend>,
-    download_rt: Runtime,
+    download_rt: AsyncSafeRuntime,
     file_locks: Arc<DashMap<String, (CacheKvFile, Instant)>>,
     mem_use: AtomicU64,
     mem_limit: ReadableSize,
@@ -118,9 +126,11 @@ impl SstImporter {
     ) -> Result<SstImporter> {
         let switcher = ImportModeSwitcher::new(cfg);
         let cached_storage = CacheMap::default();
-        let download_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let download_rt = AsyncSafeRuntime::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
         download_rt.spawn(cached_storage.gc_loop());
 
         let memory_limit = (SysQuota::memory_limit_in_bytes() as f64) * cfg.memory_use_ratio;
@@ -175,13 +185,32 @@ impl SstImporter {
     }
 
     pub fn delete(&self, meta: &SstMeta) -> Result<()> {
+        self.delete_impl(meta, false)
+    }
+
+    /// Deletes one importer file without logging its metadata, path, or error
+    /// chain. This is intended for callers carrying request-time credentials or
+    /// user key material.
+    pub fn delete_redacted(&self, meta: &SstMeta) -> Result<()> {
+        self.delete_impl(meta, true)
+    }
+
+    fn delete_impl(&self, meta: &SstMeta, redact_log_details: bool) -> Result<()> {
         match self.dir.delete(meta, self.key_manager.as_deref()) {
             Ok(path) => {
-                info!("delete"; "path" => ?path);
+                if redact_log_details {
+                    info!("delete importer file"; "details" => "redacted");
+                } else {
+                    info!("delete"; "path" => ?path);
+                }
                 Ok(())
             }
             Err(e) => {
-                error!(%e; "delete failed"; "meta" => ?meta,);
+                if redact_log_details {
+                    error!("delete importer file failed"; "details" => "redacted");
+                } else {
+                    error!(%e; "delete failed"; "meta" => ?meta,);
+                }
                 Err(e)
             }
         }
@@ -245,12 +274,20 @@ impl SstImporter {
         speed_limiter: Limiter,
         ext: DownloadExt<'_>,
     ) -> Result<Option<Range>> {
-        info!("download start";
-            "meta" => ?meta,
-            "name" => name,
-            "rewrite_rule" => ?rewrite_rule,
-            "speed_limit" => speed_limiter.speed_limit(),
-        );
+        let redact_log_details = ext.redact_log_details;
+        if redact_log_details {
+            info!("download start";
+                "details" => "redacted",
+                "speed_limit" => speed_limiter.speed_limit(),
+            );
+        } else {
+            info!("download start";
+                "meta" => ?meta,
+                "name" => name,
+                "rewrite_rule" => ?rewrite_rule,
+                "speed_limit" => speed_limiter.speed_limit(),
+            );
+        }
         let r = self.do_download_ext(
             request_type,
             meta,
@@ -263,11 +300,22 @@ impl SstImporter {
         );
         match r.await {
             Ok(r) => {
-                info!("download"; "meta" => ?meta, "name" => name, "range" => ?r);
+                if redact_log_details {
+                    info!("download";
+                        "details" => "redacted",
+                        "empty" => r.is_none(),
+                    );
+                } else {
+                    info!("download"; "meta" => ?meta, "name" => name, "range" => ?r);
+                }
                 Ok(r)
             }
             Err(e) => {
-                error!(%e; "download failed"; "meta" => ?meta, "name" => name,);
+                if redact_log_details {
+                    error!("download failed"; "details" => "redacted");
+                } else {
+                    error!(%e; "download failed"; "meta" => ?meta, "name" => name,);
+                }
                 Err(e)
             }
         }
@@ -305,6 +353,7 @@ impl SstImporter {
                 speed_limiter,
                 "",
                 restore_config,
+                false,
             ))
     }
 
@@ -337,6 +386,7 @@ impl SstImporter {
         speed_limiter: &Limiter,
         cache_key: &str,
         restore_config: external_storage_export::RestoreConfig,
+        redact_log_details: bool,
     ) -> Result<()> {
         let start_read = Instant::now();
         if let Some(p) = dst_file.parent() {
@@ -378,10 +428,14 @@ impl SstImporter {
             .with_label_values(&["read"])
             .observe(start_read.saturating_elapsed().as_secs_f64());
 
-        debug!("downloaded file succeed";
-            "name" => src_file_name,
-            "url"  => %util::url_for(&ext_storage),
-        );
+        if redact_log_details {
+            debug!("downloaded file succeed"; "details" => "redacted");
+        } else {
+            debug!("downloaded file succeed";
+                "name" => src_file_name,
+                "url"  => %util::url_for(&ext_storage),
+            );
+        }
         Ok(())
     }
 
@@ -879,6 +933,7 @@ impl SstImporter {
             speed_limiter,
             ext.cache_key.unwrap_or(""),
             restore_config,
+            ext.redact_log_details,
         )
         .await?;
 
@@ -887,21 +942,29 @@ impl SstImporter {
         let sst_reader = legacy_sst_reader::open(&path.temp, self.key_manager.as_deref())?;
         sst_reader.verify_checksum()?;
 
-        info!("downloaded file and verified";
-            "meta" => ?meta,
-            "name" => name,
-            "path" => dst_file_name,
-        );
+        if ext.redact_log_details {
+            info!("downloaded file and verified"; "details" => "redacted");
+        } else {
+            info!("downloaded file and verified";
+                "meta" => ?meta,
+                "name" => name,
+                "path" => dst_file_name,
+            );
+        }
 
         // undo key rewrite so we could compare with the keys inside SST
         let old_prefix = rewrite_rule.get_old_key_prefix();
         let new_prefix = rewrite_rule.get_new_key_prefix();
 
-        info!(
-            "rewrite key";
-            "old prefix" => log_wrappers::Value::key(old_prefix),
-            "new prefix" => log_wrappers::Value::key(new_prefix)
-        );
+        if ext.redact_log_details {
+            info!("rewrite key"; "details" => "redacted");
+        } else {
+            info!(
+                "rewrite key";
+                "old prefix" => log_wrappers::Value::key(old_prefix),
+                "new prefix" => log_wrappers::Value::key(new_prefix)
+            );
+        }
 
         let range_start = meta.get_range().get_start();
         let range_end = meta.get_range().get_end();
@@ -2905,6 +2968,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(importer.import_support_download(), true);
+    }
+
+    #[test]
+    fn test_importer_can_be_dropped_inside_async_context() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let import_dir = tempfile::tempdir().unwrap();
+            let importer =
+                SstImporter::new(&Config::default(), import_dir.path(), None, ApiVersion::V1)
+                    .unwrap();
+            drop(importer);
+        });
+    }
+
+    #[test]
+    fn test_download_ext_options_compose_without_resetting_redaction() {
+        let ext = DownloadExt::default()
+            .redact_log_details()
+            .cache_key("cache-key");
+        assert_eq!(ext.cache_key, Some("cache-key"));
+        assert!(ext.redact_log_details);
     }
 
     #[test]

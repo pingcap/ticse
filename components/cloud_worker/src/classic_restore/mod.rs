@@ -4,12 +4,17 @@
 mod cse_build;
 mod prepare_execution;
 mod prepared_result;
+mod runtime;
+mod service;
 mod source_download;
 mod task_spec;
 // Stage 5 lands the production target adapters before the Stage 6 service
 // factory wires their deliberately private constructors into the worker.
 #[allow(dead_code)]
 mod target_store;
+
+pub(crate) use runtime::ClassicRestoreRuntime;
+pub(crate) use service::{ClassicRestoreServiceError, ClassicRestoreShutdownOutcome};
 
 #[cfg(test)]
 mod fixture;
@@ -22,6 +27,7 @@ pub use prepared_result::{
     PreparedResultError, PreparedResultRelativePath, PreparedResultResult, PreparedResultV1,
     PreparedSstV1, decode_prepared_result, encode_prepared_result, prepared_result_relative_path,
 };
+pub use service::ClassicRestoreConfig;
 pub use source_download::{
     LegacySourceContext, LegacySstDownloadInput, LegacySstDownloadPlan,
     build_cse_ssts_from_external_legacy,

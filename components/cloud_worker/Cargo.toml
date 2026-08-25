@@ -35,6 +35,7 @@ kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
+libc = { workspace = true }
 load_data = { workspace = true }
 log_wrappers = { workspace = true }
 memory_profile = { workspace = true }

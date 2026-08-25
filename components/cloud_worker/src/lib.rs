@@ -81,6 +81,7 @@ use tokio::sync::oneshot;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
+    classic_restore::ClassicRestoreConfig,
     common::{Running, RunningController},
     load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
@@ -1058,6 +1059,7 @@ pub struct Config {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub native_br: NativeBrConfig,
+    pub classic_restore: ClassicRestoreConfig,
     pub worker_scaler: WorkerScalerConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
@@ -1097,6 +1099,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
+            classic_restore: ClassicRestoreConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
             cop_block_size: ReadableSize::kb(32),
@@ -1181,6 +1184,7 @@ impl Config {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
+        self.classic_restore.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
         Ok(())

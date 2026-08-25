@@ -2321,6 +2321,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "legacy_sst",
+ "libc",
  "load_data",
  "log_wrappers",
  "memory_profile",

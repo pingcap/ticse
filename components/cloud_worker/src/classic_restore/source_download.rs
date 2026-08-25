@@ -134,7 +134,7 @@ pub(super) async fn download_rewritten_legacy_ssts(
                 &input.rewrite_rule,
                 cipher.clone(),
                 speed_limiter.clone(),
-                DownloadExt::default(),
+                DownloadExt::default().redact_log_details(),
             )
             .await
             .map_err(rfstore::Error::from);
@@ -242,24 +242,21 @@ impl ImporterFilesCleanup {
 
     fn cleanup_tracked(&mut self) -> rfstore::Result<()> {
         let mut failed_metas = Vec::new();
-        let mut errors = Vec::new();
+        let mut failed_count = 0;
         for meta in std::mem::take(&mut self.metas) {
-            if let Err(error) = self.importer.delete(&meta) {
-                let identity = sst_meta_to_path(&meta)
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|_| "invalid importer path".to_owned());
-                errors.push(format!("{identity}: {error}"));
+            if self.importer.delete_redacted(&meta).is_err() {
+                failed_count += 1;
                 failed_metas.push(meta);
             }
         }
         self.metas = failed_metas;
 
-        if errors.is_empty() {
+        if failed_count == 0 {
             Ok(())
         } else {
             Err(rfstore::Error::Other(box_err!(
-                "failed to clean classic restore importer files: {}",
-                errors.join("; ")
+                "failed to clean {} classic restore importer files",
+                failed_count
             )))
         }
     }
@@ -267,14 +264,17 @@ impl ImporterFilesCleanup {
 
 impl Drop for ImporterFilesCleanup {
     fn drop(&mut self) {
+        let mut failed_count = 0;
         for meta in std::mem::take(&mut self.metas) {
-            if let Err(error) = self.importer.delete(&meta) {
-                warn!(
-                    "failed to clean classic restore importer file";
-                    "error" => %error,
-                    "meta" => ?meta,
-                );
+            if self.importer.delete_redacted(&meta).is_err() {
+                failed_count += 1;
             }
+        }
+        if failed_count > 0 {
+            warn!(
+                "failed to clean classic restore importer files";
+                "failed_count" => failed_count,
+            );
         }
     }
 }
@@ -288,11 +288,11 @@ pub(super) fn finish_with_cleanup<T>(
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) => Err(error),
         (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-        (Err(error), Err(cleanup_error)) => {
+        (Err(error), Err(_cleanup_error)) => {
             warn!(
                 "classic restore operation and importer cleanup both failed";
-                "operation_error" => %error,
-                "cleanup_error" => %cleanup_error,
+                "operation_error" => "redacted",
+                "cleanup_error" => "redacted",
             );
             Err(error)
         }
