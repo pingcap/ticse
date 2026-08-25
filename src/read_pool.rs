@@ -1698,13 +1698,8 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    if config.enable_yatp_keyspace_metrics && !config.keyspace_fairness.enabled {
-        warn!(
-            "ignoring readpool.unified.enable-yatp-keyspace-metrics because keyspace fairness is disabled"
-        );
-    }
-    let keyspace_metrics = (config.enable_yatp_keyspace_metrics
-        && config.keyspace_fairness.enabled)
+    let keyspace_metrics = config
+        .enable_yatp_keyspace_metrics
         .then(|| create_keyspace_metrics_from_tikv_prom(&unified_read_pool_name));
     builder
         .name_prefix(&unified_read_pool_name)
@@ -3836,26 +3831,21 @@ mod tests {
     }
 
     #[test]
-    fn test_yatp_keyspace_metrics_require_fairness() {
-        let mut config = keyspace_fairness_yatp_config();
-        config.enable_yatp_keyspace_metrics = true;
-        config.keyspace_fairness.enabled = false;
+    fn test_yatp_keyspace_metrics_follow_explicit_config() {
+        for fairness_enabled in [false, true] {
+            for metrics_enabled in [false, true] {
+                let mut config = keyspace_fairness_yatp_config();
+                config.enable_yatp_keyspace_metrics = metrics_enabled;
+                config.keyspace_fairness.enabled = fairness_enabled;
 
-        let engine = TestEngineBuilder::new().build().unwrap();
-        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
-            ReadPool::Yatp {
-                keyspace_metrics, ..
-            } => assert!(keyspace_metrics.is_none()),
-            _ => unreachable!(),
-        }
-
-        config.keyspace_fairness.enabled = true;
-        let engine = TestEngineBuilder::new().build().unwrap();
-        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
-            ReadPool::Yatp {
-                keyspace_metrics, ..
-            } => assert!(keyspace_metrics.is_some()),
-            _ => unreachable!(),
+                let engine = TestEngineBuilder::new().build().unwrap();
+                match build_yatp_read_pool(&config, DummyReporter, engine, None) {
+                    ReadPool::Yatp {
+                        keyspace_metrics, ..
+                    } => assert_eq!(keyspace_metrics.is_some(), metrics_enabled),
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 
