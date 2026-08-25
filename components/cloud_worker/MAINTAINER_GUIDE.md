@@ -716,35 +716,70 @@ Reasoning:
 - Checksum mismatch returns `400`.
 
 --------------------------------------------------------------------------
-## Classic Restore CSE Build Boundary
+## Classic Restore Prepare Service
 
-`classic_restore` exposes library-level data paths for downloading Classic
-backup SSTs and building CSE SSTs. The source path calls
-`SstImporter::download_ext` serially, strips the MVCC timestamp from each
-returned range as the BR adapter does, writes the logical inclusive range back
-to its cloned `SstMeta`, and classifies non-empty Write and Default files before
-calling the shared local build path. The local path composes
-`LegacyEntryConverter` with kvengine's legacy-ingest builder and emits one
-completed CSE SST at a time.
+The optional `classic_restore` subsystem owns the complete Worker-side Prepare
+pipeline. `POST /classic-restore/v1/prepare` accepts a bounded protobuf request;
+the adapter strictly validates its immutable TaskSpec and request-scoped access
+material before external IO. The endpoint is disabled by default. When disabled,
+startup creates no importer or service resources and the route returns `404`
+without consuming the request body. TiKV ingestion and `ChangeSet` construction
+remain outside this Worker boundary.
 
-One cleanup scope owns every importer meta from immediately before its download
-until conversion and build callbacks finish. Normal completion explicitly
-deletes save, temp, and clone files; scope drop is the cancellation and unwind
-fallback. Download and conversion must use the same injected `Arc<SstImporter>`.
-Importer files are transient execution state, not restore checkpoints, and an
-all-empty crop is a successful zero-output build.
+The wire contract separates immutable, exact TaskSpec bytes from refreshable
+runtime access. The TaskSpec hash binds the received bytes rather than a decoded
+and reserialized message; strict wire preflight rejects ambiguous or unsupported
+encodings. Runtime access holds source credentials and cipher material; its
+credential-free storage locator must match the TaskSpec binding, and secrets
+must never appear in errors, logs, or debug output. The external crop contract
+is logical `[start, end)`, with empty bounds
+meaning unbounded; only the effective first and last keys returned by
+`download_ext` become inclusive conversion metadata after stripping MVCC
+timestamps.
 
-Every execution must receive importer identities whose paths are unique across
-all in-flight work sharing that importer; a plan or its metas must not be
-concurrently replayed. Preflight duplicate/existing-file checks are diagnostics,
-not an atomic path claim. The production adapter owns fresh UUID generation and
-request single-flight enforcement.
+`ClassicRestoreRuntime` is the process-lifecycle boundary. It owns separate,
+long-lived V1 and V2 `SstImporter` instances, the trusted target dependencies,
+and `ClassicRestoreService`. Importer UUID paths must be unique across in-flight
+work. A cleanup guard owns each downloaded SST through conversion; normal
+completion removes importer save, temp, and clone files, while drop provides the
+cancellation and unwind fallback. Importer files are transient execution state,
+not restore checkpoints, and an all-empty crop is a successful zero-output
+execution.
 
-The caller owns file-ID allocation, output-level selection, and publication.
-This boundary does not contact PD or target DFS, construct a target CSE engine
-or `ChangeSet`, persist task state, or expose a network endpoint. Keeping those
-responsibilities outside the format-conversion path lets worker adapters add IO
-and retry semantics without duplicating conversion or CSE writer behavior.
+`ClassicRestoreService` provides process-local admission and singleflight. Its
+execution identity binds restore ID, task ID, and nonzero Prepare execution ID;
+the same identity with different exact TaskSpec bytes is a conflict. Exact
+duplicates join one detached physical owner, so dropping an HTTP connection does
+not cancel work. Failed and cancelled outcomes leave bounded terminal tombstones;
+successful retries are made idempotent by replaying the published manifest.
+Singleflight is not a distributed lease: while the manifest is absent, the
+external scheduler must prevent two Workers from writing the same execution.
+
+The transport-independent pipeline first checks for an existing canonical
+`PreparedResult`. A fresh execution downloads and rewrites legacy SSTs, converts
+their ordered entry stream, builds regular CSE SSTs serially, obtains fresh file
+IDs from PD, and publishes each SST to the target DFS. The canonical
+`PreparedResult` is published last and is the commit marker. Objects written
+before that marker may be orphaned, so production DFS GC must protect active and
+selected executions. Manifest replay validates canonical identity and referenced
+SST sizes; it does not rehash complete SST contents. Publication therefore also
+requires a target capability that guarantees atomic whole-object writes and
+strong read-after-write visibility.
+
+Shutdown closes admission and requests cooperative cancellation before waiting
+on an independent timer runtime. Importer staging may be swept only after a
+normal, non-forced shutdown reports that every detached owner drained. Timeout,
+force, or shutdown orchestration failure retains staging for the next startup;
+cleanup must never race a live owner.
+
+The service has no local durable checkpoint; the DFS manifest is its only
+persistent completion record. The current unauthenticated HTTP capability and
+Local source backend are limited to debug/test builds. Owner-only staging
+directories are containment, not application-level encryption: authenticated
+transport, staging at-rest encryption, and DFS GC protection remain prerequisites
+before production enablement. The implementation lives under
+`components/cloud_worker/src/classic_restore`; keep HTTP routing in `server.rs`
+thin and preserve this ownership boundary.
 
 --------------------------------------------------------------------------
 ## Native BR (Backup and Restore)
