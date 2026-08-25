@@ -1,0 +1,46 @@
+duration = "30s"
+warmup-duration = "5s"
+stats-print-interval = "1s"
+random-seed = 20260810
+drain-on-stop = true
+cooldown-duration = "2s"
+report-path = "target/yatp-sim/readpool-lab/e6.html"
+summary-path = "target/yatp-sim/readpool-lab/e6.json"
+
+[read-pool]
+workers = 4
+
+[read-pool.keyspace-fairness]
+enabled = true
+use-wall-time = false
+
+[read-pool.fair-global-cpu-admission]
+enabled = false
+
+[[keyspace-groups]]
+name = "victim"
+
+[[keyspace-groups.tasks]]
+name = "short"
+arrival-mode = "open-loop"
+qps = 2000
+concurrency = 16384
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 100
+cpu-quantum-us = 50
+
+[[keyspace-groups]]
+name = "offender"
+
+[[keyspace-groups.tasks]]
+name = "long"
+arrival-mode = "open-loop"
+qps = 170
+concurrency = 16384
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 20000
+cpu-quantum-us = 100

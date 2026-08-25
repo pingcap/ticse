@@ -13,9 +13,8 @@ use anyhow::{Context, Result, ensure};
 use prometheus::IntGauge;
 use resource_control::{CpuThrottleConfig, CpuThrottleManager, ReadLimiter};
 use tikv::read_pool::{FairGlobalCpuAdmissionController, ReadPool, ReadPoolHandle};
-use tikv_util::{
-    task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
-    yatp_pool::{DefaultTicker, FairQueueAdmissionController, KeyspaceMetrics, YatpPoolBuilder},
+use tikv_util::yatp_pool::{
+    DefaultTicker, FairQueueAdmissionController, KeyspaceMetrics, YatpPoolBuilder,
 };
 
 use crate::{
@@ -75,10 +74,9 @@ impl SimulatorReadPool {
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(
                 config.keyspace_fairness.slice_precharge_us,
             )),
-            // The simulated workload never reaches a wall-time checkpoint, so
-            // this slice is inert here until the workload calls
-            // `tikv_util::cooperative_checkpoint`.
-            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(
+                config.keyspace_fairness.max_time_slice_us,
+            )),
             keyspace_metrics: Some(keyspace_metrics),
             running_tasks,
             running_threads,

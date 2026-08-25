@@ -2,7 +2,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     fmt::Write as _,
+    fs,
+    path::Path,
+    process::Command,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,10 +17,14 @@ use prometheus::{
     exponential_buckets,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
 use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics};
 
-use crate::config::SimulatorConfig;
+use crate::{
+    config::{SimulatorConfig, TaskModelConfig},
+    slow_task::TaskRequestBreakdown,
+};
 
 pub(crate) trait WorkerCpuTimeSource: Send + Sync {
     /// Returns cumulative CPU time consumed by all YATP worker threads.
@@ -39,6 +47,15 @@ const TASK_LATENCY_BUCKETS_SECONDS: &[f64] = &[
     0.000_01, 0.000_04, 0.000_16, 0.000_64, 0.002_56, 0.005, 0.010, 0.015, 0.020, 0.025, 0.030,
     0.035, 0.040, 0.045, 0.050, 0.075, 0.100, 0.160, 0.250, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
     120.0, 300.0, 600.0,
+];
+const TASK_COMPONENT_BUCKETS_SECONDS: &[f64] = &[
+    0.0, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.000_75, 0.001, 0.001_25, 0.001_5,
+    0.002, 0.002_5, 0.003, 0.003_5, 0.004, 0.005, 0.007_5, 0.010, 0.015, 0.020, 0.030, 0.050,
+    0.075, 0.100, 0.160, 0.250, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+];
+const TASK_COUNT_BUCKETS: &[f64] = &[
+    0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 2_048.0, 4_096.0,
+    8_192.0, 16_384.0, 32_768.0, 65_536.0, 131_072.0,
 ];
 
 /// Owns the unregistered production metrics installed on the simulated read
@@ -206,6 +223,7 @@ pub struct DistributionReport {
     pub p80: Option<f64>,
     pub p95: Option<f64>,
     pub p99: Option<f64>,
+    pub p999: Option<f64>,
     pub overflow_count: u64,
     pub buckets: Vec<HistogramBucketReport>,
 }
@@ -224,8 +242,28 @@ pub struct TaskMetricsReport {
     pub completed: u64,
     pub cancelled: u64,
     pub outstanding_at_end: usize,
+    /// Maximum outstanding observed up to the end of this window.
+    pub outstanding_max: usize,
     pub throughput_qps: f64,
     pub task_latency_seconds: DistributionReport,
+    pub arrival_to_complete_latency_seconds: DistributionReport,
+    pub generator_lag_seconds: DistributionReport,
+    pub total_queue_wait_seconds: DistributionReport,
+    pub total_non_queue_interpoll_wait_seconds: DistributionReport,
+    pub total_poll_cpu_per_task_seconds: DistributionReport,
+    pub total_poll_wall_per_task_seconds: DistributionReport,
+    pub poll_wall_minus_cpu_per_task_seconds: DistributionReport,
+    pub max_poll_cpu_seconds: DistributionReport,
+    pub max_poll_wall_seconds: DistributionReport,
+    pub poll_count: DistributionReport,
+    pub dispatch_count: DistributionReport,
+    pub immediate_repoll_count: DistributionReport,
+    pub fair_queue_waited_slices_per_task: Option<DistributionReport>,
+    pub sampled_payload_cpu_target_seconds: DistributionReport,
+    pub injected_sync_wait_target_seconds: DistributionReport,
+    pub injected_sync_wait_count: DistributionReport,
+    pub injected_async_wait_target_seconds: DistributionReport,
+    pub injected_async_wait_count: DistributionReport,
     pub task_poll_cpu_seconds: f64,
     pub task_poll_wall_seconds: f64,
     pub task_poll_cpu_cores: f64,
@@ -269,6 +307,9 @@ pub struct MetricsWindow {
     pub total_cpu_seconds: f64,
     /// Average number of YATP worker CPU cores consumed during this window.
     pub total_cpu_cores: f64,
+    /// Worker CPU not accounted inside observed task polls.
+    pub scheduler_cpu_seconds: f64,
+    pub scheduler_cpu_cores: f64,
     pub keyspaces: Vec<KeyspaceMetricsReport>,
     pub tasks: Vec<TaskMetricsReport>,
 }
@@ -331,8 +372,14 @@ pub struct SlowTaskReport {
     pub offer_sequence: u64,
     /// Submission time relative to simulation start.
     pub submitted_at_seconds: f64,
+    /// Intended open-loop arrival relative to simulation start.
+    pub intended_at_seconds: Option<f64>,
+    /// Delay from intended open-loop arrival to successful submission.
+    pub generator_lag_seconds: Option<f64>,
     /// Final poll observation time relative to simulation start.
     pub completed_at_seconds: f64,
+    /// Open-loop latency from intended arrival through the final poll.
+    pub arrival_to_complete_latency_seconds: Option<f64>,
     /// Whole-task latency from submission through the final poll.
     pub latency_seconds: f64,
     /// Configured non-zero threshold exceeded by this task.
@@ -345,12 +392,242 @@ pub struct SlowTaskReport {
 pub struct ReportData {
     pub schema_version: u32,
     pub generated_at_unix_seconds: u64,
+    pub run_manifest: RunManifest,
+    pub warnings: Vec<String>,
     pub config: SimulatorConfig,
     pub keyspaces: Vec<KeyspaceDescriptor>,
     pub task_runtimes: Vec<TaskDescriptor>,
     pub windows: Vec<MetricsWindow>,
     pub summary: RunSummary,
     pub slow_tasks: Vec<SlowTaskReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RunManifest {
+    pub source_commit: Option<String>,
+    pub source_dirty: bool,
+    pub source_diff_sha256: Option<String>,
+    pub rustc_version: Option<String>,
+    pub cargo_version: Option<String>,
+    pub build_profile: String,
+    pub command: Vec<String>,
+    pub started_at_unix_seconds: u64,
+    pub finished_at_unix_seconds: u64,
+    pub hostname: Option<String>,
+    pub kernel: Option<String>,
+    pub cpu_model: Option<String>,
+    pub logical_cpu_count: usize,
+    pub physical_cpu_count: Option<usize>,
+    pub smt_active: Option<bool>,
+    pub effective_cpuset: Option<String>,
+    pub cgroup_cpu_max: Option<String>,
+    pub checkpoint_path: String,
+    pub effective_max_time_slice_seconds: Option<f64>,
+}
+
+impl RunManifest {
+    pub(crate) fn capture(config: &SimulatorConfig) -> Self {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source_commit = command_output(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(["rev-parse", "HEAD"]),
+        );
+        let status = command_output(Command::new("git").arg("-C").arg(&repository).args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ]))
+        .unwrap_or_default();
+        let diff = Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args(["diff", "--binary", "HEAD", "--"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+            .unwrap_or_default();
+        let source_dirty = !status.is_empty();
+        let source_diff_sha256 = source_dirty
+            .then(|| dirty_state_sha256(&repository, diff, status.as_bytes()))
+            .flatten();
+        let logical_cpu_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let physical_cpu_count = physical_cpu_count();
+        let now = unix_seconds_now();
+        Self {
+            source_commit,
+            source_dirty,
+            source_diff_sha256,
+            rustc_version: command_output(Command::new("rustc").arg("--version")),
+            cargo_version: command_output(Command::new("cargo").arg("--version")),
+            build_profile: if cfg!(debug_assertions) {
+                "debug".to_owned()
+            } else {
+                "release".to_owned()
+            },
+            command: env::args().collect(),
+            started_at_unix_seconds: now,
+            finished_at_unix_seconds: now,
+            hostname: fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            kernel: command_output(Command::new("uname").args(["-sr"])),
+            cpu_model: cpu_model(),
+            logical_cpu_count,
+            physical_cpu_count,
+            smt_active: physical_cpu_count.map(|physical| logical_cpu_count > physical),
+            effective_cpuset: proc_status_value("Cpus_allowed_list"),
+            cgroup_cpu_max: cgroup_cpu_max(),
+            checkpoint_path: "production-cooperative-checkpoint".to_owned(),
+            effective_max_time_slice_seconds: Some(
+                config.read_pool.keyspace_fairness.max_time_slice_us as f64 / 1_000_000.0,
+            ),
+        }
+    }
+}
+
+fn dirty_state_sha256(
+    repository: &Path,
+    mut tracked_diff: Vec<u8>,
+    status: &[u8],
+) -> Option<String> {
+    tracked_diff.extend_from_slice(b"\0git-status\0");
+    tracked_diff.extend_from_slice(status);
+    let untracked = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    for path in untracked
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        tracked_diff.extend_from_slice(b"\0untracked-path\0");
+        tracked_diff.extend_from_slice(path);
+        tracked_diff.extend_from_slice(b"\0untracked-content\0");
+        let path = String::from_utf8_lossy(path);
+        match fs::read(repository.join(path.as_ref())) {
+            Ok(content) => tracked_diff.extend_from_slice(&content),
+            Err(error) => tracked_diff.extend_from_slice(error.to_string().as_bytes()),
+        }
+    }
+    sha256(&tracked_diff)
+}
+
+fn command_output(command: &mut Command) -> Option<String> {
+    command
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn sha256(input: &[u8]) -> Option<String> {
+    let digest = Sha256::digest(input);
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut encoded, "{byte:02x}").ok()?;
+    }
+    Some(encoded)
+}
+
+fn unix_seconds_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn proc_status_value(name: &str) -> Option<String> {
+    fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix(name))
+        .and_then(|value| value.strip_prefix(':'))
+        .map(str::trim)
+        .map(str::to_owned)
+}
+
+fn cgroup_cpu_max() -> Option<String> {
+    let membership = fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in membership.lines() {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next()?;
+        let controllers = parts.next()?;
+        let member_path = parts.next()?;
+        let relative = member_path.trim_start_matches('/');
+        if hierarchy == "0" && controllers.is_empty() {
+            return read_trimmed(Path::new("/sys/fs/cgroup").join(relative).join("cpu.max"));
+        }
+        if controllers.split(',').any(|controller| controller == "cpu") {
+            let directory = Path::new("/sys/fs/cgroup/cpu").join(relative);
+            let quota = read_trimmed(directory.join("cpu.cfs_quota_us"))?;
+            let period = read_trimmed(directory.join("cpu.cfs_period_us"))?;
+            return Some(format!("{quota} {period}"));
+        }
+    }
+    read_trimmed(Path::new("/sys/fs/cgroup/cpu.max"))
+}
+
+fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn cpu_model() -> Option<String> {
+    fs::read_to_string("/proc/cpuinfo")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.trim() == "model name")
+        })
+        .map(|(_, value)| value.trim().to_owned())
+}
+
+fn physical_cpu_count() -> Option<usize> {
+    let output = command_output(Command::new("lscpu").arg("-p=CORE,SOCKET"))?;
+    let count = output
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<BTreeSet<_>>()
+        .len();
+    (count > 0).then_some(count)
+}
+
+fn experiment_warnings(config: &SimulatorConfig) -> Vec<String> {
+    let has_cooperative = config.keyspace_groups.iter().any(|group| {
+        group
+            .tasks
+            .iter()
+            .any(|task| task.enabled && matches!(task.model(), TaskModelConfig::Cooperative(_)))
+    });
+    let mut warnings = Vec::new();
+    if has_cooperative && !config.read_pool.keyspace_fairness.enabled {
+        warnings.push(
+            "cooperative tasks are running with keyspace fairness disabled; poll-scoped wall-time rescheduling is inert"
+                .to_owned(),
+        );
+    }
+    if config.read_pool.fair_global_cpu_admission.enabled {
+        warnings.push(
+            "fair global CPU admission is enabled; results combine token admission with queue scheduling"
+                .to_owned(),
+        );
+    }
+    warnings
 }
 
 #[derive(Clone, Debug)]
@@ -445,6 +722,7 @@ impl HistogramSnapshot {
             p80: self.quantile_upper_bound(0.80),
             p95: self.quantile_upper_bound(0.95),
             p99: self.quantile_upper_bound(0.99),
+            p999: self.quantile_upper_bound(0.999),
             overflow_count,
             buckets: self
                 .buckets
@@ -470,6 +748,194 @@ impl HistogramSnapshot {
 }
 
 #[derive(Clone, Debug)]
+struct TaskRequestMetricSet<T> {
+    generator_lag: T,
+    arrival_to_complete_latency: T,
+    total_queue_wait: T,
+    total_non_queue_interpoll_wait: T,
+    total_poll_cpu: T,
+    total_poll_wall: T,
+    poll_wall_minus_cpu: T,
+    max_poll_cpu: T,
+    max_poll_wall: T,
+    poll_count: T,
+    dispatch_count: T,
+    immediate_repoll_count: T,
+    fair_queue_waited_slices: T,
+    sampled_payload_cpu_target: T,
+    injected_sync_wait_target: T,
+    injected_sync_wait_count: T,
+    injected_async_wait_target: T,
+    injected_async_wait_count: T,
+}
+
+impl TaskRequestMetricSet<Histogram> {
+    fn new(runtime_id: usize) -> Result<Self> {
+        let duration = |suffix: &str, help: &str| {
+            Histogram::with_opts(
+                HistogramOpts::new(format!("yatp_sim_{suffix}_{runtime_id}"), help)
+                    .buckets(TASK_COMPONENT_BUCKETS_SECONDS.to_vec()),
+            )
+        };
+        let count = |suffix: &str, help: &str| {
+            Histogram::with_opts(
+                HistogramOpts::new(format!("yatp_sim_{suffix}_{runtime_id}"), help)
+                    .buckets(TASK_COUNT_BUCKETS.to_vec()),
+            )
+        };
+        Ok(Self {
+            generator_lag: duration("generator_lag_seconds", "Open-loop submission lag")?,
+            arrival_to_complete_latency: duration(
+                "arrival_to_complete_latency_seconds",
+                "Open-loop intended-arrival to completion latency",
+            )?,
+            total_queue_wait: duration(
+                "request_total_queue_wait_seconds",
+                "Request-aligned total YATP queue wait",
+            )?,
+            total_non_queue_interpoll_wait: duration(
+                "request_total_non_queue_interpoll_wait_seconds",
+                "Request-aligned non-queue time between polls",
+            )?,
+            total_poll_cpu: duration(
+                "request_total_poll_cpu_seconds",
+                "Request-aligned total poll CPU",
+            )?,
+            total_poll_wall: duration(
+                "request_total_poll_wall_seconds",
+                "Request-aligned total poll wall time",
+            )?,
+            poll_wall_minus_cpu: duration(
+                "request_poll_wall_minus_cpu_seconds",
+                "Request-aligned saturating poll wall minus CPU",
+            )?,
+            max_poll_cpu: duration("request_max_poll_cpu_seconds", "Maximum poll CPU per task")?,
+            max_poll_wall: duration(
+                "request_max_poll_wall_seconds",
+                "Maximum poll wall time per task",
+            )?,
+            poll_count: count("request_poll_count", "Poll count per completed task")?,
+            dispatch_count: count(
+                "request_dispatch_count",
+                "Dispatch count per completed task",
+            )?,
+            immediate_repoll_count: count(
+                "request_immediate_repoll_count",
+                "Immediate repoll count per completed task",
+            )?,
+            fair_queue_waited_slices: count(
+                "request_fair_queue_waited_slices",
+                "Total fair-queue slices dispatched ahead per completed task",
+            )?,
+            sampled_payload_cpu_target: duration(
+                "request_sampled_payload_cpu_target_seconds",
+                "Sampled simulated payload CPU target per completed task",
+            )?,
+            injected_sync_wait_target: duration(
+                "request_injected_sync_wait_target_seconds",
+                "Injected synchronous wait target per completed task",
+            )?,
+            injected_sync_wait_count: count(
+                "request_injected_sync_wait_count",
+                "Injected synchronous wait count per completed task",
+            )?,
+            injected_async_wait_target: duration(
+                "request_injected_async_wait_target_seconds",
+                "Injected asynchronous wait target per completed task",
+            )?,
+            injected_async_wait_count: count(
+                "request_injected_async_wait_count",
+                "Injected asynchronous wait count per completed task",
+            )?,
+        })
+    }
+
+    fn snapshot(&self) -> TaskRequestMetricSet<HistogramSnapshot> {
+        TaskRequestMetricSet {
+            generator_lag: HistogramSnapshot::from_prometheus(&self.generator_lag),
+            arrival_to_complete_latency: HistogramSnapshot::from_prometheus(
+                &self.arrival_to_complete_latency,
+            ),
+            total_queue_wait: HistogramSnapshot::from_prometheus(&self.total_queue_wait),
+            total_non_queue_interpoll_wait: HistogramSnapshot::from_prometheus(
+                &self.total_non_queue_interpoll_wait,
+            ),
+            total_poll_cpu: HistogramSnapshot::from_prometheus(&self.total_poll_cpu),
+            total_poll_wall: HistogramSnapshot::from_prometheus(&self.total_poll_wall),
+            poll_wall_minus_cpu: HistogramSnapshot::from_prometheus(&self.poll_wall_minus_cpu),
+            max_poll_cpu: HistogramSnapshot::from_prometheus(&self.max_poll_cpu),
+            max_poll_wall: HistogramSnapshot::from_prometheus(&self.max_poll_wall),
+            poll_count: HistogramSnapshot::from_prometheus(&self.poll_count),
+            dispatch_count: HistogramSnapshot::from_prometheus(&self.dispatch_count),
+            immediate_repoll_count: HistogramSnapshot::from_prometheus(
+                &self.immediate_repoll_count,
+            ),
+            fair_queue_waited_slices: HistogramSnapshot::from_prometheus(
+                &self.fair_queue_waited_slices,
+            ),
+            sampled_payload_cpu_target: HistogramSnapshot::from_prometheus(
+                &self.sampled_payload_cpu_target,
+            ),
+            injected_sync_wait_target: HistogramSnapshot::from_prometheus(
+                &self.injected_sync_wait_target,
+            ),
+            injected_sync_wait_count: HistogramSnapshot::from_prometheus(
+                &self.injected_sync_wait_count,
+            ),
+            injected_async_wait_target: HistogramSnapshot::from_prometheus(
+                &self.injected_async_wait_target,
+            ),
+            injected_async_wait_count: HistogramSnapshot::from_prometheus(
+                &self.injected_async_wait_count,
+            ),
+        }
+    }
+}
+
+impl TaskRequestMetricSet<HistogramSnapshot> {
+    fn delta(&self, before: &Self) -> Self {
+        Self {
+            generator_lag: self.generator_lag.delta(&before.generator_lag),
+            arrival_to_complete_latency: self
+                .arrival_to_complete_latency
+                .delta(&before.arrival_to_complete_latency),
+            total_queue_wait: self.total_queue_wait.delta(&before.total_queue_wait),
+            total_non_queue_interpoll_wait: self
+                .total_non_queue_interpoll_wait
+                .delta(&before.total_non_queue_interpoll_wait),
+            total_poll_cpu: self.total_poll_cpu.delta(&before.total_poll_cpu),
+            total_poll_wall: self.total_poll_wall.delta(&before.total_poll_wall),
+            poll_wall_minus_cpu: self.poll_wall_minus_cpu.delta(&before.poll_wall_minus_cpu),
+            max_poll_cpu: self.max_poll_cpu.delta(&before.max_poll_cpu),
+            max_poll_wall: self.max_poll_wall.delta(&before.max_poll_wall),
+            poll_count: self.poll_count.delta(&before.poll_count),
+            dispatch_count: self.dispatch_count.delta(&before.dispatch_count),
+            immediate_repoll_count: self
+                .immediate_repoll_count
+                .delta(&before.immediate_repoll_count),
+            fair_queue_waited_slices: self
+                .fair_queue_waited_slices
+                .delta(&before.fair_queue_waited_slices),
+            sampled_payload_cpu_target: self
+                .sampled_payload_cpu_target
+                .delta(&before.sampled_payload_cpu_target),
+            injected_sync_wait_target: self
+                .injected_sync_wait_target
+                .delta(&before.injected_sync_wait_target),
+            injected_sync_wait_count: self
+                .injected_sync_wait_count
+                .delta(&before.injected_sync_wait_count),
+            injected_async_wait_target: self
+                .injected_async_wait_target
+                .delta(&before.injected_async_wait_target),
+            injected_async_wait_count: self
+                .injected_async_wait_count
+                .delta(&before.injected_async_wait_count),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct TaskMetricSnapshot {
     offered: u64,
     submitted: u64,
@@ -477,11 +943,13 @@ struct TaskMetricSnapshot {
     completed: u64,
     cancelled: u64,
     outstanding: usize,
+    outstanding_max: usize,
     latency: HistogramSnapshot,
     task_poll_cpu_seconds: f64,
     task_poll_wall_seconds: f64,
     task_slice_wait_seconds: HistogramSnapshot,
     task_slice_waits: HistogramSnapshot,
+    request: TaskRequestMetricSet<HistogramSnapshot>,
 }
 
 /// Concurrent simulator-owned collectors for one `(keyspace, task class)`
@@ -542,11 +1010,13 @@ struct TaskMetricState {
     completed: u64,
     cancelled: u64,
     outstanding: usize,
+    outstanding_max: usize,
     latency: Histogram,
     task_poll_cpu_seconds: Counter,
     task_poll_wall_seconds: Counter,
     task_slice_wait_seconds: Histogram,
     task_slice_waits: Histogram,
+    request: TaskRequestMetricSet<Histogram>,
 }
 
 impl TaskMetricState {
@@ -559,6 +1029,7 @@ impl TaskMetricState {
             .buckets(TASK_LATENCY_BUCKETS_SECONDS.to_vec()),
         )?;
         let poll_metrics = TaskPollMetrics::new(runtime_id)?;
+        let request = TaskRequestMetricSet::new(runtime_id)?;
         Ok(Self {
             offered: 0,
             submitted: 0,
@@ -566,11 +1037,13 @@ impl TaskMetricState {
             completed: 0,
             cancelled: 0,
             outstanding: 0,
+            outstanding_max: 0,
             latency,
             task_poll_cpu_seconds: poll_metrics.cpu_seconds,
             task_poll_wall_seconds: poll_metrics.wall_seconds,
             task_slice_wait_seconds: poll_metrics.slice_wait_seconds,
             task_slice_waits: poll_metrics.slice_waits,
+            request,
         })
     }
 
@@ -582,6 +1055,7 @@ impl TaskMetricState {
             completed: self.completed,
             cancelled: self.cancelled,
             outstanding: self.outstanding,
+            outstanding_max: self.outstanding_max,
             latency: HistogramSnapshot::from_prometheus(&self.latency),
             task_poll_cpu_seconds: self.task_poll_cpu_seconds.get(),
             task_poll_wall_seconds: self.task_poll_wall_seconds.get(),
@@ -589,6 +1063,7 @@ impl TaskMetricState {
                 &self.task_slice_wait_seconds,
             ),
             task_slice_waits: HistogramSnapshot::from_prometheus(&self.task_slice_waits),
+            request: self.request.snapshot(),
         }
     }
 }
@@ -661,6 +1136,8 @@ fn build_workload_phase_definitions(
 
 pub struct MetricsRecorder {
     config: SimulatorConfig,
+    run_manifest: RunManifest,
+    warnings: Vec<String>,
     keyspaces: Vec<KeyspaceDescriptor>,
     tasks: Vec<TaskDescriptor>,
     keyspace_ids: Vec<u32>,
@@ -713,6 +1190,8 @@ impl MetricsRecorder {
         let workload_phase_definitions = build_workload_phase_definitions(config)?;
         Ok(Self {
             config: config.clone(),
+            run_manifest: RunManifest::capture(config),
+            warnings: experiment_warnings(config),
             keyspaces,
             tasks,
             keyspace_ids,
@@ -743,19 +1222,107 @@ impl MetricsRecorder {
             .saturating_add(count);
     }
 
-    pub fn record_submitted(&mut self, runtime_id: usize) {
+    pub fn record_submitted(&mut self, runtime_id: usize, generator_lag: Option<Duration>) {
         let state = &mut self.task_states[runtime_id];
         state.submitted = state.submitted.saturating_add(1);
         state.outstanding = state.outstanding.saturating_add(1);
+        state.outstanding_max = state.outstanding_max.max(state.outstanding);
+        if let Some(generator_lag) = generator_lag {
+            state
+                .request
+                .generator_lag
+                .observe(generator_lag.as_secs_f64());
+        }
     }
 
-    pub fn record_completion(&mut self, runtime_id: usize, completed: bool, latency: Duration) {
+    pub fn record_completion(
+        &mut self,
+        runtime_id: usize,
+        completed: bool,
+        submit_to_complete_latency: Duration,
+        arrival_to_complete_latency: Option<Duration>,
+        breakdown: TaskRequestBreakdown,
+    ) {
         let state = &mut self.task_states[runtime_id];
         debug_assert!(state.outstanding > 0);
         state.outstanding = state.outstanding.saturating_sub(1);
         if completed {
             state.completed = state.completed.saturating_add(1);
-            state.latency.observe(latency.as_secs_f64());
+            state
+                .latency
+                .observe(submit_to_complete_latency.as_secs_f64());
+            if let Some(latency) = arrival_to_complete_latency {
+                state
+                    .request
+                    .arrival_to_complete_latency
+                    .observe(latency.as_secs_f64());
+            }
+            state
+                .request
+                .total_queue_wait
+                .observe(breakdown.total_queue_wait.as_secs_f64());
+            state
+                .request
+                .total_non_queue_interpoll_wait
+                .observe(breakdown.total_non_queue_interpoll_wait.as_secs_f64());
+            state
+                .request
+                .total_poll_cpu
+                .observe(breakdown.total_poll_cpu.as_secs_f64());
+            state
+                .request
+                .total_poll_wall
+                .observe(breakdown.total_poll_wall.as_secs_f64());
+            state.request.poll_wall_minus_cpu.observe(
+                breakdown
+                    .total_poll_wall
+                    .saturating_sub(breakdown.total_poll_cpu)
+                    .as_secs_f64(),
+            );
+            state
+                .request
+                .max_poll_cpu
+                .observe(breakdown.max_poll_cpu.as_secs_f64());
+            state
+                .request
+                .max_poll_wall
+                .observe(breakdown.max_poll_wall.as_secs_f64());
+            state
+                .request
+                .poll_count
+                .observe(breakdown.poll_count as f64);
+            state
+                .request
+                .dispatch_count
+                .observe(breakdown.dispatch_count as f64);
+            state
+                .request
+                .immediate_repoll_count
+                .observe(breakdown.immediate_repoll_count as f64);
+            if let Some(waits) = breakdown.fair_queue_waited_slices_total {
+                state.request.fair_queue_waited_slices.observe(waits as f64);
+            }
+            let execution = breakdown.execution;
+            state
+                .request
+                .sampled_payload_cpu_target
+                .observe(execution.sampled_payload_cpu_us as f64 / 1_000_000.0);
+            state
+                .request
+                .injected_sync_wait_target
+                .observe(execution.injected_sync_wait_target_us as f64 / 1_000_000.0);
+            state
+                .request
+                .injected_sync_wait_count
+                .observe(execution.injected_sync_wait_count as f64);
+            state
+                .request
+                .injected_async_wait_target
+                .observe(execution.injected_async_wait_target_us as f64 / 1_000_000.0);
+            state
+                .request
+                .injected_async_wait_count
+                .observe(execution.injected_async_wait_count as f64);
         } else {
             state.cancelled = state.cancelled.saturating_add(1);
         }
@@ -893,12 +1460,12 @@ impl MetricsRecorder {
                 .then_with(|| left.task_id.cmp(&right.task_id))
         });
 
+        self.run_manifest.finished_at_unix_seconds = unix_seconds_now();
         Ok(ReportData {
-            schema_version: 1,
-            generated_at_unix_seconds: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            schema_version: 2,
+            generated_at_unix_seconds: unix_seconds_now(),
+            run_manifest: self.run_manifest,
+            warnings: self.warnings,
             config: self.config,
             keyspaces: self.keyspaces,
             task_runtimes: self.tasks,
@@ -1023,6 +1590,7 @@ impl MetricsRecorder {
                 .task_slice_wait_seconds
                 .delta(&before.task_slice_wait_seconds);
             let task_slice_waits = after.task_slice_waits.delta(&before.task_slice_waits);
+            let request = after.request.delta(&before.request);
             let aggregate = keyspace_aggregates
                 .get_mut(&descriptor.keyspace_id)
                 .context("task references an unknown keyspace")?;
@@ -1059,8 +1627,34 @@ impl MetricsRecorder {
                 completed,
                 cancelled,
                 outstanding_at_end: after.outstanding,
+                outstanding_max: after.outstanding_max,
                 throughput_qps: completed as f64 / duration_seconds,
                 task_latency_seconds: latency.report(),
+                arrival_to_complete_latency_seconds: request.arrival_to_complete_latency.report(),
+                generator_lag_seconds: request.generator_lag.report(),
+                total_queue_wait_seconds: request.total_queue_wait.report(),
+                total_non_queue_interpoll_wait_seconds: request
+                    .total_non_queue_interpoll_wait
+                    .report(),
+                total_poll_cpu_per_task_seconds: request.total_poll_cpu.report(),
+                total_poll_wall_per_task_seconds: request.total_poll_wall.report(),
+                poll_wall_minus_cpu_per_task_seconds: request.poll_wall_minus_cpu.report(),
+                max_poll_cpu_seconds: request.max_poll_cpu.report(),
+                max_poll_wall_seconds: request.max_poll_wall.report(),
+                poll_count: request.poll_count.report(),
+                dispatch_count: request.dispatch_count.report(),
+                immediate_repoll_count: request.immediate_repoll_count.report(),
+                fair_queue_waited_slices_per_task: self
+                    .config
+                    .read_pool
+                    .keyspace_fairness
+                    .enabled
+                    .then(|| request.fair_queue_waited_slices.report()),
+                sampled_payload_cpu_target_seconds: request.sampled_payload_cpu_target.report(),
+                injected_sync_wait_target_seconds: request.injected_sync_wait_target.report(),
+                injected_sync_wait_count: request.injected_sync_wait_count.report(),
+                injected_async_wait_target_seconds: request.injected_async_wait_target.report(),
+                injected_async_wait_count: request.injected_async_wait_count.report(),
                 task_poll_cpu_seconds,
                 task_poll_wall_seconds,
                 task_poll_cpu_cores: task_poll_cpu_seconds / duration_seconds,
@@ -1147,6 +1741,11 @@ impl MetricsRecorder {
             }
         }
 
+        let task_poll_cpu_seconds = tasks
+            .iter()
+            .map(|task| task.task_poll_cpu_seconds)
+            .sum::<f64>();
+        let scheduler_cpu_seconds = (total_cpu_seconds - task_poll_cpu_seconds).max(0.0);
         Ok(MetricsWindow {
             phase,
             start_seconds: before.elapsed.as_secs_f64(),
@@ -1154,6 +1753,8 @@ impl MetricsRecorder {
             duration_seconds,
             total_cpu_seconds,
             total_cpu_cores: total_cpu_seconds / duration_seconds,
+            scheduler_cpu_seconds,
+            scheduler_cpu_cores: scheduler_cpu_seconds / duration_seconds,
             keyspaces,
             tasks,
         })
@@ -1370,12 +1971,13 @@ fn write_workload_phase_summary(output: &mut String, phase: &WorkloadPhaseReport
         .expect("writing a terminal summary to a String cannot fail");
         write!(
             output,
-            "\n          Latency: avg={}, p50={}, p80={}, p95={}, p99={}",
+            "\n          Submit latency: avg={}, p50={}, p80={}, p95={}, p99={}, p99.9={}",
             format_latency(task.task_latency_seconds.average),
             format_latency(task.task_latency_seconds.p50),
             format_latency(task.task_latency_seconds.p80),
             format_latency(task.task_latency_seconds.p95),
             format_latency(task.task_latency_seconds.p99),
+            format_latency(task.task_latency_seconds.p999),
         )
         .expect("writing a terminal summary to a String cannot fail");
     }
@@ -1405,7 +2007,7 @@ mod tests {
     }
 
     fn test_config() -> SimulatorConfig {
-        toml::from_str(
+        SimulatorConfig::parse(
             r#"
 duration = "1s"
 stats-print-interval = "100ms"
@@ -1515,10 +2117,22 @@ slice-cpu-us = 5
         let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
 
         recorder.record_offered(0, 2);
-        recorder.record_submitted(0);
-        recorder.record_submitted(0);
-        recorder.record_completion(0, true, Duration::from_millis(10));
-        recorder.record_completion(0, false, Duration::from_millis(1));
+        recorder.record_submitted(0, None);
+        recorder.record_submitted(0, None);
+        recorder.record_completion(
+            0,
+            true,
+            Duration::from_millis(10),
+            None,
+            TaskRequestBreakdown::default(),
+        );
+        recorder.record_completion(
+            0,
+            false,
+            Duration::from_millis(1),
+            None,
+            TaskRequestBreakdown::default(),
+        );
         recorder
             .capture_generation_end(ReadableDuration::secs(1).0)
             .unwrap();
@@ -1649,8 +2263,14 @@ slice-cpu-us = 5
         let config = test_config();
         let (keyspaces, tasks) = descriptors();
         let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
-        recorder.record_submitted(0);
-        recorder.record_completion(0, true, Duration::from_millis(20));
+        recorder.record_submitted(0, None);
+        recorder.record_completion(
+            0,
+            true,
+            Duration::from_millis(20),
+            None,
+            TaskRequestBreakdown::default(),
+        );
         recorder
             .capture_generation_end(ReadableDuration::secs(1).0)
             .unwrap();
@@ -1746,14 +2366,23 @@ slice-cpu-us = 5
         let (keyspaces, tasks) = descriptors();
         let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
         recorder.record_offered(0, 1);
-        recorder.record_submitted(0);
-        recorder.record_completion(0, true, Duration::from_millis(12));
+        recorder.record_submitted(0, Some(Duration::ZERO));
+        recorder.record_completion(
+            0,
+            true,
+            Duration::from_millis(12),
+            Some(Duration::from_millis(12)),
+            TaskRequestBreakdown::default(),
+        );
         recorder.record_slow_task(SlowTaskReport {
             task_id: 1,
             runtime_id: 0,
             offer_sequence: 0,
             submitted_at_seconds: 0.0,
+            intended_at_seconds: Some(0.0),
+            generator_lag_seconds: Some(0.0),
             completed_at_seconds: 0.012,
+            arrival_to_complete_latency_seconds: Some(0.012),
             latency_seconds: 0.012,
             slow_threshold_seconds: 0.01,
             polls: Vec::new(),
@@ -1768,7 +2397,7 @@ slice-cpu-us = 5
             "SUMMARY\n  Phase1: [test/read], interval=[0.000s, 1.000s) duration=1.000s"
         ));
         assert!(output.contains("[test/read] QPS: 1, CPU: 0 cores, utilization: 0%"));
-        assert!(output.contains("          Latency: avg=12ms, p50=15ms, p80=15ms"));
+        assert!(output.contains("          Submit latency: avg=12ms, p50=15ms, p80=15ms"));
         assert!(output.contains("Total CPU: 0 cores, utilization: 0%"));
         assert!(output.ends_with("  Slow tasks: 1"));
         assert!(

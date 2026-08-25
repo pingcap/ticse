@@ -77,13 +77,13 @@ mod tests {
         config::SimulatorConfig,
         metrics::{
             DistributionReport, HistogramBucketReport, KeyspaceDescriptor, KeyspaceMetricsReport,
-            MetricsWindow, ReportPhase, RunSummary, SlowPollReport, SlowTaskReport, TaskDescriptor,
-            TaskMetricsReport, WorkloadPhaseReport,
+            MetricsWindow, ReportPhase, RunManifest, RunSummary, SlowPollReport, SlowTaskReport,
+            TaskDescriptor, TaskMetricsReport, WorkloadPhaseReport,
         },
     };
 
     fn test_config() -> SimulatorConfig {
-        toml::from_str(
+        SimulatorConfig::parse(
             r#"
 duration = "1s"
 stats-print-interval = "100ms"
@@ -120,6 +120,7 @@ slow-threshold = "1ms"
             p80: Some(0.02),
             p95: Some(0.02),
             p99: Some(0.02),
+            p999: Some(0.02),
             overflow_count: 0,
             buckets: vec![HistogramBucketReport {
                 upper_bound: 0.02,
@@ -146,8 +147,27 @@ slow-threshold = "1ms"
             completed: 2,
             cancelled: 0,
             outstanding_at_end: 0,
+            outstanding_max: 2,
             throughput_qps: 2.0,
             task_latency_seconds: distribution(),
+            arrival_to_complete_latency_seconds: distribution(),
+            generator_lag_seconds: distribution(),
+            total_queue_wait_seconds: distribution(),
+            total_non_queue_interpoll_wait_seconds: distribution(),
+            total_poll_cpu_per_task_seconds: distribution(),
+            total_poll_wall_per_task_seconds: distribution(),
+            poll_wall_minus_cpu_per_task_seconds: distribution(),
+            max_poll_cpu_seconds: distribution(),
+            max_poll_wall_seconds: distribution(),
+            poll_count: distribution(),
+            dispatch_count: distribution(),
+            immediate_repoll_count: distribution(),
+            fair_queue_waited_slices_per_task: Some(distribution()),
+            sampled_payload_cpu_target_seconds: distribution(),
+            injected_sync_wait_target_seconds: distribution(),
+            injected_sync_wait_count: distribution(),
+            injected_async_wait_target_seconds: distribution(),
+            injected_async_wait_count: distribution(),
             task_poll_cpu_seconds: 0.5,
             task_poll_wall_seconds: 0.6,
             task_poll_cpu_cores: 0.5,
@@ -185,12 +205,16 @@ slow-threshold = "1ms"
             duration_seconds: 1.0,
             total_cpu_seconds: 0.75,
             total_cpu_cores: 0.75,
+            scheduler_cpu_seconds: 0.25,
+            scheduler_cpu_cores: 0.25,
             keyspaces: vec![keyspace],
             tasks: vec![task],
         };
         ReportData {
-            schema_version: 1,
+            schema_version: 2,
             generated_at_unix_seconds: 1,
+            run_manifest: RunManifest::capture(&config),
+            warnings: Vec::new(),
             config,
             keyspaces: vec![KeyspaceDescriptor {
                 keyspace_id: 1,
@@ -212,7 +236,10 @@ slow-threshold = "1ms"
                 runtime_id: 0,
                 offer_sequence: 3,
                 submitted_at_seconds: 0.1,
+                intended_at_seconds: Some(0.09),
+                generator_lag_seconds: Some(0.01),
                 completed_at_seconds: 0.135,
+                arrival_to_complete_latency_seconds: Some(0.045),
                 latency_seconds: 0.035,
                 slow_threshold_seconds: 0.001,
                 polls: vec![
@@ -270,6 +297,8 @@ slow-threshold = "1ms"
                     duration_seconds: 0.1,
                     total_cpu_seconds: 0.05,
                     total_cpu_cores: 0.5,
+                    scheduler_cpu_seconds: 0.01,
+                    scheduler_cpu_cores: 0.1,
                     keyspaces: measurement.keyspaces.clone(),
                     tasks: measurement.tasks.clone(),
                 }),
@@ -315,7 +344,7 @@ slow-threshold = "1ms"
 
         let embedded: Value = serde_json::from_str(embedded_report_json(&html)).unwrap();
         assert_eq!(embedded, serde_json::to_value(report).unwrap());
-        assert_eq!(embedded["schema_version"], 1);
+        assert_eq!(embedded["schema_version"], 2);
         assert_eq!(
             embedded["slow_tasks"][0]["polls"].as_array().unwrap().len(),
             3

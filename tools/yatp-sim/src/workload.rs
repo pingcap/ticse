@@ -8,16 +8,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
-    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use cpu_time::ThreadTime;
 use kvproto::kvrpcpb::CommandPri;
-use rand::{Rng, SeedableRng, rngs::StdRng};
 use tikv::read_pool::{FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, YatpPollEventTracker};
-use tikv_util::yatp_pool::{FairCpuBudgetAction, fair_cpu_checkpoint};
 
 use crate::{
     config::{ArrivalMode, Priority, SimulatorConfig, TaskConfig},
@@ -26,10 +22,10 @@ use crate::{
         WorkerCpuTimeSource,
     },
     slow_task::{TaskCompletion, TaskObservers},
+    task_model::{TaskIdentity as ModelTaskIdentity, run_task as run_task_model},
 };
 
 const MAX_READY_COMPLETIONS_PER_TICK: usize = 1_024;
-const CPU_TIME_CHECK_BATCH_SIZE: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct GeneratorEvent {
@@ -279,7 +275,9 @@ impl<'a> WorkloadRunner<'a> {
         self.metrics.record_completion(
             completion.runtime_id,
             completion.completed,
-            completion.latency,
+            completion.submit_to_complete_latency,
+            completion.arrival_to_complete_latency,
+            completion.breakdown,
         );
         if let Some(slow_task) = completion.slow_task {
             self.metrics.record_slow_task(slow_task);
@@ -401,9 +399,9 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     fn submit_next(&mut self, runtime_id: usize) -> Result<()> {
-        let (identity, keyspace_id, priority, task_config) = {
+        let (identity, keyspace_id, priority, task_config, intended_elapsed) = {
             let runtime = &mut self.runtimes[runtime_id];
-            let identity = TaskIdentity {
+            let identity = ModelTaskIdentity {
                 seed: self.config.random_seed,
                 runtime_id: runtime.sample_identity_id,
                 offer_sequence: runtime.next_offer_sequence,
@@ -417,6 +415,8 @@ impl<'a> WorkloadRunner<'a> {
                 runtime.keyspace_id,
                 command_priority(runtime.config.priority),
                 runtime.config.clone(),
+                (runtime.config.arrival_mode == ArrivalMode::OpenLoop)
+                    .then(|| runtime.arrival_deadline(identity.offer_sequence)),
             )
         };
 
@@ -425,6 +425,13 @@ impl<'a> WorkloadRunner<'a> {
             .context("workload simulation start time is not initialized")?;
         let completion_tx = self.completion_tx.clone();
         let cancelled = self.cancelled.clone();
+        let intended_at = intended_elapsed
+            .map(|elapsed| {
+                simulation_started_at
+                    .checked_add(elapsed)
+                    .context("open-loop intended arrival overflows monotonic time")
+            })
+            .transpose()?;
         let submitted_at = Instant::now();
         let admission = &self.config.read_pool.fair_global_cpu_admission;
         let fair_global_cpu_request_deadline = admission
@@ -450,6 +457,7 @@ impl<'a> WorkloadRunner<'a> {
             runtime_id,
             identity.offer_sequence,
             simulation_started_at,
+            intended_at,
             submitted_at,
             task_config.slow_threshold.0,
             completion_tx,
@@ -464,8 +472,18 @@ impl<'a> WorkloadRunner<'a> {
         }
         let spawn_result = self.handle.spawn_with_options(
             async move {
-                let completed = run_task(task_config, identity, cancelled, admit_interval_us).await;
-                result_handle.record(completed);
+                let result = run_task_model(
+                    task_config,
+                    ModelTaskIdentity {
+                        seed: identity.seed,
+                        runtime_id: identity.runtime_id,
+                        offer_sequence: identity.offer_sequence,
+                    },
+                    cancelled,
+                    admit_interval_us,
+                )
+                .await;
+                result_handle.record(result);
             },
             priority,
             keyspace_id,
@@ -476,7 +494,9 @@ impl<'a> WorkloadRunner<'a> {
             return Err(error).context("failed to submit task to YATP");
         }
         self.runtimes[runtime_id].outstanding += 1;
-        self.metrics.record_submitted(runtime_id);
+        let generator_lag =
+            intended_at.map(|intended_at| submitted_at.saturating_duration_since(intended_at));
+        self.metrics.record_submitted(runtime_id, generator_lag);
         Ok(())
     }
 
@@ -624,256 +644,6 @@ fn build_workload_plan(config: &SimulatorConfig) -> Result<WorkloadPlan> {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TaskIdentity {
-    seed: u64,
-    runtime_id: u64,
-    offer_sequence: u64,
-}
-
-#[derive(Clone, Copy)]
-#[repr(u64)]
-enum SampleKind {
-    TaskCpu = 0x7a52_b14d_9f6c_03e1,
-    SliceCpu = 0x3df1_05a9_c627_84be,
-    BlockingWall = 0xc4e8_6913_2dab_705f,
-}
-
-async fn run_task(
-    config: Arc<TaskConfig>,
-    identity: TaskIdentity,
-    cancelled: Arc<AtomicBool>,
-    admit_interval_us: Option<u64>,
-) -> bool {
-    let admit_interval = admit_interval_us.map(Duration::from_micros);
-    let mut sampled_task_cpu_target = None;
-    let mut consumed_task_cpu = Duration::ZERO;
-    let mut current_slice = None;
-    let mut logical_slice_index = 0u64;
-
-    loop {
-        let (action, poll_cpu, task_cpu_target) = {
-            // This timer is intentionally created before task and slice setup
-            // so their CPU is part of the configured task and slice targets.
-            // The scope ends before any await, so it always measures one worker
-            // thread and the future remains Send.
-            let poll_started_at = ThreadTime::now();
-            let task_cpu_target = *sampled_task_cpu_target.get_or_insert_with(|| {
-                Duration::from_micros(sample_duration_us(
-                    config.task_cpu_us,
-                    config.task_cpu_jitter_us,
-                    1,
-                    identity,
-                    0,
-                    SampleKind::TaskCpu,
-                ))
-            });
-            let remaining_task_cpu = task_cpu_target.saturating_sub(consumed_task_cpu);
-            debug_assert!(remaining_task_cpu > Duration::ZERO);
-            let slice = current_slice.get_or_insert_with(|| {
-                LogicalSlice::new(
-                    Duration::from_micros(sample_duration_us(
-                        config.slice_cpu_us,
-                        config.slice_cpu_jitter_us,
-                        1,
-                        identity,
-                        logical_slice_index,
-                        SampleKind::SliceCpu,
-                    )),
-                    Duration::from_micros(sample_duration_us(
-                        config.blocking_wall_us,
-                        config.blocking_wall_jitter_us,
-                        0,
-                        identity,
-                        logical_slice_index,
-                        SampleKind::BlockingWall,
-                    )),
-                )
-            });
-            slice.cpu_target = slice.cpu_target.min(remaining_task_cpu);
-
-            let action = run_slice(&poll_started_at, slice, &cancelled, admit_interval, || {
-                let mut now = tikv_util::time::LazyInstant::default();
-                fair_cpu_checkpoint(&mut now)
-            });
-            (action, poll_started_at.elapsed(), task_cpu_target)
-        };
-        if action == SliceRunAction::Cancelled {
-            return false;
-        }
-        consumed_task_cpu = consumed_task_cpu.saturating_add(poll_cpu);
-        if consumed_task_cpu >= task_cpu_target {
-            return true;
-        }
-        if cancelled.load(Ordering::Acquire) {
-            return false;
-        }
-
-        match action {
-            SliceRunAction::YieldToScheduler => {
-                yatp::task::future::yield_to_scheduler().await;
-            }
-            SliceRunAction::Reschedule => {
-                current_slice = None;
-                logical_slice_index = logical_slice_index.wrapping_add(1);
-                yatp::task::future::reschedule().await;
-            }
-            SliceRunAction::Cancelled => {
-                unreachable!("cancelled slices return before task CPU completion is evaluated")
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct LogicalSlice {
-    cpu_target: Duration,
-    blocking_wall: Option<Duration>,
-}
-
-impl LogicalSlice {
-    fn new(cpu_target: Duration, blocking_wall: Duration) -> Self {
-        debug_assert!(cpu_target > Duration::ZERO);
-        Self {
-            cpu_target,
-            blocking_wall: (blocking_wall > Duration::ZERO).then_some(blocking_wall),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SliceRunAction {
-    YieldToScheduler,
-    Reschedule,
-    Cancelled,
-}
-
-/// Runs the synchronous part of one task poll without yielding.
-///
-/// CPU is measured from `poll_started_at`, which the caller creates before any
-/// per-poll task setup. Returning [`SliceRunAction::YieldToScheduler`] retains
-/// the logical slice so the next poll restarts its complete sampled CPU target.
-/// Returning [`SliceRunAction::Reschedule`] finishes the logical slice.
-/// Returning [`SliceRunAction::Cancelled`] means cancellation was observed
-/// before the slice completed its simulated CPU work.
-fn run_slice(
-    poll_started_at: &ThreadTime,
-    slice: &mut LogicalSlice,
-    cancelled: &AtomicBool,
-    admit_interval: Option<Duration>,
-    mut checkpoint: impl FnMut() -> FairCpuBudgetAction,
-) -> SliceRunAction {
-    debug_assert!(slice.cpu_target > Duration::ZERO);
-
-    if cancelled.load(Ordering::Acquire) {
-        return SliceRunAction::Cancelled;
-    }
-
-    if let Some(blocking_wall) = slice.blocking_wall.take() {
-        thread::sleep(blocking_wall);
-    }
-
-    if cancelled.load(Ordering::Acquire) {
-        return SliceRunAction::Cancelled;
-    }
-
-    let Some(interval) = admit_interval else {
-        consume_cpu_until(poll_started_at, slice.cpu_target);
-        return SliceRunAction::Reschedule;
-    };
-
-    let mut schedule = CpuCheckpointSchedule::new(slice.cpu_target, interval);
-    loop {
-        consume_cpu_until(poll_started_at, schedule.deadline());
-        if checkpoint() == FairCpuBudgetAction::YieldToScheduler {
-            return SliceRunAction::YieldToScheduler;
-        }
-        if cancelled.load(Ordering::Acquire) {
-            return SliceRunAction::Cancelled;
-        }
-        if poll_started_at.elapsed() >= slice.cpu_target {
-            return SliceRunAction::Reschedule;
-        }
-        schedule.advance(poll_started_at.elapsed());
-    }
-}
-
-#[derive(Debug)]
-struct CpuCheckpointSchedule {
-    cpu_limit: Duration,
-    interval: Duration,
-    next_deadline: Duration,
-}
-
-impl CpuCheckpointSchedule {
-    fn new(cpu_limit: Duration, interval: Duration) -> Self {
-        debug_assert!(cpu_limit > Duration::ZERO);
-        debug_assert!(interval > Duration::ZERO);
-        Self {
-            cpu_limit,
-            interval,
-            next_deadline: interval.min(cpu_limit),
-        }
-    }
-
-    fn deadline(&self) -> Duration {
-        self.next_deadline
-    }
-
-    fn advance(&mut self, elapsed: Duration) {
-        debug_assert!(self.next_deadline < self.cpu_limit);
-        let nominal_deadline = self.next_deadline.saturating_add(self.interval);
-        self.next_deadline = if nominal_deadline <= elapsed {
-            elapsed.saturating_add(self.interval)
-        } else {
-            nominal_deadline
-        }
-        .min(self.cpu_limit);
-    }
-}
-
-fn consume_cpu_until(started_at: &ThreadTime, target_elapsed: Duration) {
-    while started_at.elapsed() < target_elapsed {
-        for _ in 0..CPU_TIME_CHECK_BATCH_SIZE {
-            std::hint::black_box(());
-        }
-    }
-}
-
-fn sample_duration_us(
-    base: u64,
-    jitter: u64,
-    minimum: u64,
-    identity: TaskIdentity,
-    slice_index: u64,
-    kind: SampleKind,
-) -> u64 {
-    if jitter == 0 {
-        return base.max(minimum);
-    }
-    let lower = base.saturating_sub(jitter).max(minimum);
-    let upper = base
-        .checked_add(jitter)
-        .expect("jitter upper bound should be validated");
-    let mut rng = StdRng::seed_from_u64(sample_seed(identity, slice_index, kind));
-    rng.gen_range(lower..=upper)
-}
-
-fn sample_seed(identity: TaskIdentity, slice_index: u64, kind: SampleKind) -> u64 {
-    let mut state = identity.seed;
-    state = splitmix64(state ^ identity.runtime_id);
-    state = splitmix64(state ^ identity.offer_sequence);
-    state = splitmix64(state ^ slice_index);
-    splitmix64(state ^ kind as u64)
-}
-
-fn splitmix64(mut value: u64) -> u64 {
-    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
-}
-
 fn command_priority(priority: Priority) -> CommandPri {
     match priority {
         Priority::High => CommandPri::High,
@@ -884,124 +654,12 @@ fn command_priority(priority: Priority) -> CommandPri {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        future::Future,
-        task::{Context, Poll, Waker},
-    };
-
     use super::*;
     use crate::{config::SimulatorConfig, metrics::KeyspaceMetricStore, pool::SimulatorReadPool};
 
     #[test]
-    fn test_cpu_checkpoint_schedule_includes_final_remainder() {
-        let mut schedule =
-            CpuCheckpointSchedule::new(Duration::from_micros(120), Duration::from_micros(50));
-        assert_eq!(schedule.deadline(), Duration::from_micros(50));
-        schedule.advance(Duration::from_micros(50));
-        assert_eq!(schedule.deadline(), Duration::from_micros(100));
-        schedule.advance(Duration::from_micros(100));
-        assert_eq!(schedule.deadline(), Duration::from_micros(120));
-    }
-
-    #[test]
-    fn test_cpu_checkpoint_schedule_catches_up_after_overshoot() {
-        let mut schedule =
-            CpuCheckpointSchedule::new(Duration::from_micros(200), Duration::from_micros(50));
-        schedule.advance(Duration::from_micros(80));
-        assert_eq!(schedule.deadline(), Duration::from_micros(100));
-        schedule.advance(Duration::from_micros(130));
-        assert_eq!(schedule.deadline(), Duration::from_micros(150));
-        schedule.advance(Duration::from_micros(180));
-        assert_eq!(schedule.deadline(), Duration::from_micros(200));
-    }
-
-    #[test]
-    fn test_run_slice_returns_reschedule_after_actual_cpu_target() {
-        let cancelled = AtomicBool::new(false);
-        let mut slice = LogicalSlice::new(Duration::from_millis(2), Duration::ZERO);
-        let poll_started_at = ThreadTime::now();
-        let action = run_slice(&poll_started_at, &mut slice, &cancelled, None, || {
-            unreachable!("admission is disabled")
-        });
-        let poll_cpu = poll_started_at.elapsed();
-        assert_eq!(action, SliceRunAction::Reschedule);
-        assert!(poll_cpu >= Duration::from_millis(2));
-    }
-
-    #[test]
-    fn test_run_slice_admission_yield_consumes_wall_once() {
-        let cancelled = AtomicBool::new(false);
-        let mut slice = LogicalSlice::new(Duration::from_millis(100), Duration::from_millis(1));
-        let poll_started_at = ThreadTime::now();
-        let action = run_slice(
-            &poll_started_at,
-            &mut slice,
-            &cancelled,
-            Some(Duration::from_millis(1)),
-            || FairCpuBudgetAction::YieldToScheduler,
-        );
-        assert_eq!(action, SliceRunAction::YieldToScheduler);
-        assert!(poll_started_at.elapsed() >= Duration::from_millis(1));
-        assert_eq!(slice.cpu_target, Duration::from_millis(100));
-        assert_eq!(slice.blocking_wall, None);
-
-        cancelled.store(true, Ordering::Release);
-        let resumed_at = ThreadTime::now();
-        let resumed = run_slice(
-            &resumed_at,
-            &mut slice,
-            &cancelled,
-            Some(Duration::from_millis(1)),
-            || unreachable!("cancelled slices do not checkpoint"),
-        );
-        assert_eq!(resumed, SliceRunAction::Cancelled);
-    }
-
-    #[test]
-    fn test_run_task_reports_cancelled_before_poll_cpu_can_complete_target() {
-        let mut config: SimulatorConfig = toml::from_str(
-            r#"
-duration = "1s"
-stats-print-interval = "1s"
-cooldown-duration = "0s"
-report-path = "unused.html"
-summary-path = "unused.json"
-
-[read-pool]
-workers = 1
-
-[[keyspace-groups]]
-name = "test"
-
-[[keyspace-groups.tasks]]
-name = "cancelled"
-arrival-mode = "closed-loop"
-concurrency = 1
-task-cpu-us = 1
-slice-cpu-us = 1
-"#,
-        )
-        .unwrap();
-        let task = Arc::new(config.keyspace_groups[0].tasks.remove(0));
-        let cancelled = Arc::new(AtomicBool::new(true));
-        let mut future = std::pin::pin!(run_task(
-            task,
-            TaskIdentity {
-                seed: config.random_seed,
-                runtime_id: 0,
-                offer_sequence: 0,
-            },
-            cancelled,
-            None,
-        ));
-        let mut context = Context::from_waker(Waker::noop());
-
-        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(false));
-    }
-
-    #[test]
     fn test_workload_collects_slow_tasks_and_keyspace_queue_metrics() {
-        let config: SimulatorConfig = toml::from_str(
+        let config = SimulatorConfig::parse(
             r#"
 duration = "20ms"
 stats-print-interval = "100ms"
@@ -1068,34 +726,6 @@ slice-cpu-us = 50
     }
 
     #[test]
-    fn test_jitter_is_deterministic_and_bounded() {
-        let identity = TaskIdentity {
-            seed: 7,
-            runtime_id: 2,
-            offer_sequence: 5,
-        };
-        let first = sample_duration_us(1_000, 200, 1, identity, 3, SampleKind::SliceCpu);
-        let second = sample_duration_us(1_000, 200, 1, identity, 3, SampleKind::SliceCpu);
-        assert_eq!(first, second);
-        assert!((800..=1_200).contains(&first));
-        assert_eq!(
-            sample_duration_us(1_000, 0, 1, identity, 3, SampleKind::SliceCpu),
-            1_000
-        );
-    }
-
-    #[test]
-    fn test_blocking_jitter_can_reach_zero() {
-        let identity = TaskIdentity {
-            seed: 11,
-            runtime_id: 0,
-            offer_sequence: 0,
-        };
-        let sampled = sample_duration_us(10, 20, 0, identity, 0, SampleKind::BlockingWall);
-        assert!(sampled <= 30);
-    }
-
-    #[test]
     fn test_open_loop_deadlines_are_half_open() {
         let task = Arc::new(TaskConfig {
             name: "read".to_owned(),
@@ -1103,12 +733,22 @@ slice-cpu-us = 50
             arrival_mode: ArrivalMode::OpenLoop,
             qps: Some(2.0),
             concurrency: 1,
-            task_cpu_us: 1,
-            task_cpu_jitter_us: 0,
-            slice_cpu_us: 1,
-            slice_cpu_jitter_us: 0,
-            blocking_wall_us: 0,
-            blocking_wall_jitter_us: 0,
+            task_cpu_us: None,
+            task_cpu_jitter_us: None,
+            slice_cpu_us: None,
+            slice_cpu_jitter_us: None,
+            blocking_wall_us: None,
+            blocking_wall_jitter_us: None,
+            model: Some(crate::config::TaskModelConfig::ExplicitSlice(
+                crate::config::ExplicitSliceConfig {
+                    task_cpu_us: 1,
+                    task_cpu_jitter_us: 0,
+                    slice_cpu_us: 1,
+                    slice_cpu_jitter_us: 0,
+                    blocking_wall_us: 0,
+                    blocking_wall_jitter_us: 0,
+                },
+            )),
             priority: Priority::Normal,
             start_time: tikv_util::config::ReadableDuration::ZERO,
             duration: tikv_util::config::ReadableDuration::secs(1),
@@ -1133,7 +773,7 @@ slice-cpu-us = 50
 
     #[test]
     fn test_runtime_expansion_uses_one_id_per_keyspace() {
-        let config: SimulatorConfig = toml::from_str(
+        let config = SimulatorConfig::parse(
             r#"
 duration = "1s"
 
@@ -1192,7 +832,7 @@ slice-cpu-us = 5
 
     #[test]
     fn test_workload_plan_keeps_idle_keyspaces() {
-        let config: SimulatorConfig = toml::from_str(
+        let config = SimulatorConfig::parse(
             r#"
 duration = "1s"
 

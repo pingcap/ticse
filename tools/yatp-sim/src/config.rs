@@ -9,15 +9,18 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use tikv_util::config::ReadableDuration;
+use tikv_util::{config::ReadableDuration, task_reschedule::DEFAULT_MAX_TIME_SLICE_US};
 
 const MAX_SLICE_PRECHARGE_US: u64 = 1_000_000;
+const MIN_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_MAX_TIME_SLICE_US: u64 = 100_000;
 const YATP_SIM_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const GLOBAL_OVERRIDE_FIELDS: &str = concat!(
     "duration, warmup-duration, stats-print-interval, random-seed, drain-on-stop, ",
     "cooldown-duration, report-path, summary-path, read-pool.workers, ",
     "read-pool.keyspace-fairness.enabled, read-pool.keyspace-fairness.use-wall-time, ",
     "read-pool.keyspace-fairness.slice-precharge-us, ",
+    "read-pool.keyspace-fairness.max-time-slice-us, ",
     "read-pool.fair-global-cpu-admission.enabled, ",
     "read-pool.fair-global-cpu-admission.max-cpu-cores, ",
     "read-pool.fair-global-cpu-admission.refill-interval, ",
@@ -28,7 +31,13 @@ const KEYSPACE_OVERRIDE_FIELDS: &str = "count";
 const TASK_OVERRIDE_FIELDS: &str = concat!(
     "enabled, arrival-mode, qps, concurrency, task-cpu-us, task-cpu-jitter-us, slice-cpu-us, ",
     "slice-cpu-jitter-us, blocking-wall-us, blocking-wall-jitter-us, priority, ",
-    "start-time, duration, slow-threshold"
+    "start-time, duration, slow-threshold, model.task-cpu-us, model.task-cpu-jitter-us, ",
+    "model.slice-cpu-us, model.slice-cpu-jitter-us, model.blocking-wall-us, ",
+    "model.blocking-wall-jitter-us, model.payload-cpu-us, model.payload-cpu-jitter-us, ",
+    "model.cpu-quantum-us, model.cpu-quantum-jitter-us, model.prefix-async-wait-us, ",
+    "model.prefix-async-wait-jitter-us, model.sync-wait-us, model.sync-wait-jitter-us, ",
+    "model.sync-wait-every-quanta, model.async-wait-us, model.async-wait-jitter-us, ",
+    "model.async-wait-every-quanta"
 );
 
 /// A command-line assignment applied after the TOML file is deserialized.
@@ -100,6 +109,8 @@ pub struct KeyspaceFairnessConfig {
     pub use_wall_time: bool,
     #[serde(default)]
     pub slice_precharge_us: u64,
+    #[serde(default = "default_max_time_slice_us")]
+    pub max_time_slice_us: u64,
 }
 
 impl Default for KeyspaceFairnessConfig {
@@ -108,6 +119,7 @@ impl Default for KeyspaceFairnessConfig {
             enabled: false,
             use_wall_time: true,
             slice_precharge_us: 0,
+            max_time_slice_us: default_max_time_slice_us(),
         }
     }
 }
@@ -177,6 +189,40 @@ pub struct TaskConfig {
     #[serde(default)]
     pub qps: Option<f64>,
     pub concurrency: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_cpu_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_cpu_jitter_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_cpu_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_cpu_jitter_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_wall_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_wall_jitter_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<TaskModelConfig>,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default = "zero_duration")]
+    pub start_time: ReadableDuration,
+    #[serde(default = "zero_duration")]
+    pub duration: ReadableDuration,
+    #[serde(default = "zero_duration")]
+    pub slow_threshold: ReadableDuration,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum TaskModelConfig {
+    ExplicitSlice(ExplicitSliceConfig),
+    Cooperative(CooperativeTaskConfig),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ExplicitSliceConfig {
     pub task_cpu_us: u64,
     #[serde(default)]
     pub task_cpu_jitter_us: u64,
@@ -187,14 +233,41 @@ pub struct TaskConfig {
     pub blocking_wall_us: u64,
     #[serde(default)]
     pub blocking_wall_jitter_us: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CooperativeTaskConfig {
+    pub payload_cpu_us: u64,
     #[serde(default)]
-    pub priority: Priority,
-    #[serde(default = "zero_duration")]
-    pub start_time: ReadableDuration,
-    #[serde(default = "zero_duration")]
-    pub duration: ReadableDuration,
-    #[serde(default = "zero_duration")]
-    pub slow_threshold: ReadableDuration,
+    pub payload_cpu_jitter_us: u64,
+    pub cpu_quantum_us: u64,
+    #[serde(default)]
+    pub cpu_quantum_jitter_us: u64,
+    #[serde(default)]
+    pub prefix_async_wait_us: u64,
+    #[serde(default)]
+    pub prefix_async_wait_jitter_us: u64,
+    #[serde(default)]
+    pub sync_wait_us: u64,
+    #[serde(default)]
+    pub sync_wait_jitter_us: u64,
+    #[serde(default)]
+    pub sync_wait_every_quanta: u64,
+    #[serde(default)]
+    pub async_wait_us: u64,
+    #[serde(default)]
+    pub async_wait_jitter_us: u64,
+    #[serde(default)]
+    pub async_wait_every_quanta: u64,
+}
+
+impl TaskConfig {
+    pub fn model(&self) -> &TaskModelConfig {
+        self.model
+            .as_ref()
+            .expect("validated simulator config must have a normalized task model")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -226,7 +299,7 @@ impl SimulatorConfig {
     }
 
     #[cfg(test)]
-    fn parse(source: &str) -> Result<Self> {
+    pub(crate) fn parse(source: &str) -> Result<Self> {
         Self::parse_with_overrides(source, &[])
     }
 
@@ -240,8 +313,53 @@ impl SimulatorConfig {
         for config_override in overrides {
             self.apply_override(config_override)?;
         }
+        self.normalize_task_models()?;
         self.validate()?;
         Ok(self)
+    }
+
+    fn normalize_task_models(&mut self) -> Result<()> {
+        for group in &mut self.keyspace_groups {
+            for task in &mut group.tasks {
+                let legacy_configured = task.task_cpu_us.is_some()
+                    || task.task_cpu_jitter_us.is_some()
+                    || task.slice_cpu_us.is_some()
+                    || task.slice_cpu_jitter_us.is_some()
+                    || task.blocking_wall_us.is_some()
+                    || task.blocking_wall_jitter_us.is_some();
+                ensure!(
+                    !(legacy_configured && task.model.is_some()),
+                    "task {:?}/{:?} mixes legacy explicit-slice fields with a nested model",
+                    group.name,
+                    task.name
+                );
+                if task.model.is_none() {
+                    let task_cpu_us = task.task_cpu_us.context(format!(
+                        "task {:?}/{:?} requires task-cpu-us for the legacy explicit-slice model",
+                        group.name, task.name
+                    ))?;
+                    let slice_cpu_us = task.slice_cpu_us.context(format!(
+                        "task {:?}/{:?} requires slice-cpu-us for the legacy explicit-slice model",
+                        group.name, task.name
+                    ))?;
+                    task.model = Some(TaskModelConfig::ExplicitSlice(ExplicitSliceConfig {
+                        task_cpu_us,
+                        task_cpu_jitter_us: task.task_cpu_jitter_us.unwrap_or_default(),
+                        slice_cpu_us,
+                        slice_cpu_jitter_us: task.slice_cpu_jitter_us.unwrap_or_default(),
+                        blocking_wall_us: task.blocking_wall_us.unwrap_or_default(),
+                        blocking_wall_jitter_us: task.blocking_wall_jitter_us.unwrap_or_default(),
+                    }));
+                    task.task_cpu_us = None;
+                    task.task_cpu_jitter_us = None;
+                    task.slice_cpu_us = None;
+                    task.slice_cpu_jitter_us = None;
+                    task.blocking_wall_us = None;
+                    task.blocking_wall_jitter_us = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_override(&mut self, config_override: &ConfigOverride) -> Result<()> {
@@ -280,6 +398,10 @@ impl SimulatorConfig {
             }
             "read-pool.keyspace-fairness.slice-precharge-us" => {
                 self.read_pool.keyspace_fairness.slice_precharge_us =
+                    parse_override_value(value, field)?
+            }
+            "read-pool.keyspace-fairness.max-time-slice-us" => {
+                self.read_pool.keyspace_fairness.max_time_slice_us =
                     parse_override_value(value, field)?
             }
             "read-pool.fair-global-cpu-admission.enabled" => {
@@ -363,6 +485,11 @@ impl SimulatorConfig {
         ensure!(
             self.read_pool.keyspace_fairness.slice_precharge_us <= MAX_SLICE_PRECHARGE_US,
             "read-pool.keyspace-fairness.slice-precharge-us must not exceed {MAX_SLICE_PRECHARGE_US}"
+        );
+        ensure!(
+            (MIN_MAX_TIME_SLICE_US..=MAX_MAX_TIME_SLICE_US)
+                .contains(&self.read_pool.keyspace_fairness.max_time_slice_us),
+            "read-pool.keyspace-fairness.max-time-slice-us must be between {MIN_MAX_TIME_SLICE_US} and {MAX_MAX_TIME_SLICE_US}"
         );
         let admission = &self.read_pool.fair_global_cpu_admission;
         ensure!(
@@ -456,31 +583,75 @@ impl SimulatorConfig {
             "{} must be greater than zero",
             field("concurrency")
         );
-        ensure!(
-            task.task_cpu_us > 0,
-            "{} must be greater than zero",
-            field("task-cpu-us")
-        );
-        ensure!(
-            task.slice_cpu_us > 0,
-            "{} must be greater than zero",
-            field("slice-cpu-us")
-        );
-        checked_jitter_upper(
-            task.task_cpu_us,
-            task.task_cpu_jitter_us,
-            &field("task-cpu-jitter-us"),
-        )?;
-        checked_jitter_upper(
-            task.slice_cpu_us,
-            task.slice_cpu_jitter_us,
-            &field("slice-cpu-jitter-us"),
-        )?;
-        checked_jitter_upper(
-            task.blocking_wall_us,
-            task.blocking_wall_jitter_us,
-            &field("blocking-wall-jitter-us"),
-        )?;
+        match task.model() {
+            TaskModelConfig::ExplicitSlice(model) => {
+                ensure!(
+                    model.task_cpu_us > 0,
+                    "{} must be greater than zero",
+                    field("model.task-cpu-us")
+                );
+                ensure!(
+                    model.slice_cpu_us > 0,
+                    "{} must be greater than zero",
+                    field("model.slice-cpu-us")
+                );
+                checked_jitter_upper(
+                    model.task_cpu_us,
+                    model.task_cpu_jitter_us,
+                    &field("model.task-cpu-jitter-us"),
+                )?;
+                checked_jitter_upper(
+                    model.slice_cpu_us,
+                    model.slice_cpu_jitter_us,
+                    &field("model.slice-cpu-jitter-us"),
+                )?;
+                checked_jitter_upper(
+                    model.blocking_wall_us,
+                    model.blocking_wall_jitter_us,
+                    &field("model.blocking-wall-jitter-us"),
+                )?;
+            }
+            TaskModelConfig::Cooperative(model) => {
+                ensure!(
+                    model.payload_cpu_us > 0,
+                    "{} must be greater than zero",
+                    field("model.payload-cpu-us")
+                );
+                ensure!(
+                    model.cpu_quantum_us > 0,
+                    "{} must be greater than zero",
+                    field("model.cpu-quantum-us")
+                );
+                checked_jitter_upper(
+                    model.payload_cpu_us,
+                    model.payload_cpu_jitter_us,
+                    &field("model.payload-cpu-jitter-us"),
+                )?;
+                checked_jitter_upper(
+                    model.cpu_quantum_us,
+                    model.cpu_quantum_jitter_us,
+                    &field("model.cpu-quantum-jitter-us"),
+                )?;
+                validate_optional_wait(
+                    model.prefix_async_wait_us,
+                    model.prefix_async_wait_jitter_us,
+                    &field("model.prefix-async-wait-us"),
+                    &field("model.prefix-async-wait-jitter-us"),
+                )?;
+                validate_periodic_wait(
+                    model.sync_wait_us,
+                    model.sync_wait_jitter_us,
+                    model.sync_wait_every_quanta,
+                    &field("model.sync-wait"),
+                )?;
+                validate_periodic_wait(
+                    model.async_wait_us,
+                    model.async_wait_jitter_us,
+                    model.async_wait_every_quanta,
+                    &field("model.async-wait"),
+                )?;
+            }
+        }
 
         ensure!(
             task.start_time.0 < self.duration.0,
@@ -563,19 +734,89 @@ fn apply_task_field(task: &mut TaskConfig, field: &str, value: &str) -> Result<(
             }
         }
         "concurrency" => task.concurrency = parse_override_value(value, field)?,
-        "task-cpu-us" => task.task_cpu_us = parse_override_value(value, field)?,
-        "task-cpu-jitter-us" => task.task_cpu_jitter_us = parse_override_value(value, field)?,
-        "slice-cpu-us" => task.slice_cpu_us = parse_override_value(value, field)?,
-        "slice-cpu-jitter-us" => task.slice_cpu_jitter_us = parse_override_value(value, field)?,
-        "blocking-wall-us" => task.blocking_wall_us = parse_override_value(value, field)?,
-        "blocking-wall-jitter-us" => {
-            task.blocking_wall_jitter_us = parse_override_value(value, field)?
+        "task-cpu-us" => task.task_cpu_us = Some(parse_override_value(value, field)?),
+        "task-cpu-jitter-us" => task.task_cpu_jitter_us = Some(parse_override_value(value, field)?),
+        "slice-cpu-us" => task.slice_cpu_us = Some(parse_override_value(value, field)?),
+        "slice-cpu-jitter-us" => {
+            task.slice_cpu_jitter_us = Some(parse_override_value(value, field)?)
         }
+        "blocking-wall-us" => task.blocking_wall_us = Some(parse_override_value(value, field)?),
+        "blocking-wall-jitter-us" => {
+            task.blocking_wall_jitter_us = Some(parse_override_value(value, field)?)
+        }
+        field if field.starts_with("model.") => apply_task_model_field(task, field, value)?,
         "priority" => task.priority = parse_priority(value, field)?,
         "start-time" => task.start_time = parse_override_value(value, field)?,
         "duration" => task.duration = parse_override_value(value, field)?,
         "slow-threshold" => task.slow_threshold = parse_override_value(value, field)?,
         _ => bail!("unknown --set-task field {field:?}; supported fields: {TASK_OVERRIDE_FIELDS}"),
+    }
+    Ok(())
+}
+
+fn apply_task_model_field(task: &mut TaskConfig, field: &str, value: &str) -> Result<()> {
+    let model = task
+        .model
+        .as_mut()
+        .with_context(|| format!("override field {field:?} requires a configured nested model"))?;
+    match (model, field) {
+        (TaskModelConfig::ExplicitSlice(model), "model.task-cpu-us") => {
+            model.task_cpu_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::ExplicitSlice(model), "model.task-cpu-jitter-us") => {
+            model.task_cpu_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::ExplicitSlice(model), "model.slice-cpu-us") => {
+            model.slice_cpu_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::ExplicitSlice(model), "model.slice-cpu-jitter-us") => {
+            model.slice_cpu_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::ExplicitSlice(model), "model.blocking-wall-us") => {
+            model.blocking_wall_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::ExplicitSlice(model), "model.blocking-wall-jitter-us") => {
+            model.blocking_wall_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.payload-cpu-us") => {
+            model.payload_cpu_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.payload-cpu-jitter-us") => {
+            model.payload_cpu_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.cpu-quantum-us") => {
+            model.cpu_quantum_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.cpu-quantum-jitter-us") => {
+            model.cpu_quantum_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.prefix-async-wait-us") => {
+            model.prefix_async_wait_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.prefix-async-wait-jitter-us") => {
+            model.prefix_async_wait_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.sync-wait-us") => {
+            model.sync_wait_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.sync-wait-jitter-us") => {
+            model.sync_wait_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.sync-wait-every-quanta") => {
+            model.sync_wait_every_quanta = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.async-wait-us") => {
+            model.async_wait_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.async-wait-jitter-us") => {
+            model.async_wait_jitter_us = parse_override_value(value, field)?
+        }
+        (TaskModelConfig::Cooperative(model), "model.async-wait-every-quanta") => {
+            model.async_wait_every_quanta = parse_override_value(value, field)?
+        }
+        _ => bail!(
+            "override field {field:?} is not valid for the configured task model; supported fields: {TASK_OVERRIDE_FIELDS}"
+        ),
     }
     Ok(())
 }
@@ -698,6 +939,29 @@ fn checked_jitter_upper(base: u64, jitter: u64, field: &str) -> Result<u64> {
         .with_context(|| format!("{field} makes the sampled value overflow u64"))
 }
 
+fn validate_optional_wait(
+    base: u64,
+    jitter: u64,
+    base_field: &str,
+    jitter_field: &str,
+) -> Result<()> {
+    checked_jitter_upper(base, jitter, jitter_field)?;
+    ensure!(
+        base > 0 || jitter == 0,
+        "{jitter_field} must be zero when {base_field} is zero"
+    );
+    Ok(())
+}
+
+fn validate_periodic_wait(base: u64, jitter: u64, every: u64, field: &str) -> Result<()> {
+    validate_optional_wait(base, jitter, field, &format!("{field}-jitter-us"))?;
+    ensure!(
+        (base == 0 && every == 0) || (base > 0 && every > 0),
+        "{field}-us and {field}-every-quanta must either both be zero or both be greater than zero"
+    );
+    Ok(())
+}
+
 fn default_simulation_duration() -> ReadableDuration {
     ReadableDuration::minutes(1)
 }
@@ -724,6 +988,10 @@ fn default_summary_path() -> PathBuf {
 
 fn default_workers() -> usize {
     4
+}
+
+fn default_max_time_slice_us() -> u64 {
+    DEFAULT_MAX_TIME_SLICE_US
 }
 
 fn default_max_cpu_cores() -> f64 {
@@ -863,12 +1131,15 @@ slice-cpu-us = 10
         assert_eq!(task.arrival_mode, ArrivalMode::OpenLoop);
         assert_eq!(task.qps, Some(12.5));
         assert_eq!(task.concurrency, 4);
-        assert_eq!(task.task_cpu_us, 200);
-        assert_eq!(task.task_cpu_jitter_us, 10);
-        assert_eq!(task.slice_cpu_us, 20);
-        assert_eq!(task.slice_cpu_jitter_us, 2);
-        assert_eq!(task.blocking_wall_us, 30);
-        assert_eq!(task.blocking_wall_jitter_us, 3);
+        let TaskModelConfig::ExplicitSlice(model) = task.model() else {
+            panic!("legacy task should normalize to explicit-slice")
+        };
+        assert_eq!(model.task_cpu_us, 200);
+        assert_eq!(model.task_cpu_jitter_us, 10);
+        assert_eq!(model.slice_cpu_us, 20);
+        assert_eq!(model.slice_cpu_jitter_us, 2);
+        assert_eq!(model.blocking_wall_us, 30);
+        assert_eq!(model.blocking_wall_jitter_us, 3);
         assert_eq!(task.priority, Priority::High);
         assert_eq!(task.start_time, ReadableDuration::secs(5));
         assert_eq!(task.duration, ReadableDuration::secs(30));
@@ -1056,6 +1327,10 @@ slice-cpu-us = 10
         assert_eq!(config.read_pool.workers, 4);
         assert!(!config.read_pool.keyspace_fairness.enabled);
         assert!(config.read_pool.keyspace_fairness.use_wall_time);
+        assert_eq!(
+            config.read_pool.keyspace_fairness.max_time_slice_us,
+            DEFAULT_MAX_TIME_SLICE_US
+        );
         let admission = &config.read_pool.fair_global_cpu_admission;
         assert!(!admission.enabled);
         assert_eq!(admission.max_cpu_cores, 4.0);
@@ -1066,14 +1341,102 @@ slice-cpu-us = 10
 
         let task = &config.keyspace_groups[0].tasks[0];
         assert!(task.enabled);
-        assert_eq!(task.task_cpu_jitter_us, 0);
-        assert_eq!(task.slice_cpu_jitter_us, 0);
-        assert_eq!(task.blocking_wall_us, 0);
-        assert_eq!(task.blocking_wall_jitter_us, 0);
+        let TaskModelConfig::ExplicitSlice(model) = task.model() else {
+            panic!("legacy task should normalize to explicit-slice")
+        };
+        assert_eq!(model.task_cpu_jitter_us, 0);
+        assert_eq!(model.slice_cpu_jitter_us, 0);
+        assert_eq!(model.blocking_wall_us, 0);
+        assert_eq!(model.blocking_wall_jitter_us, 0);
         assert_eq!(task.priority, Priority::Normal);
         assert_eq!(task.start_time, ReadableDuration::ZERO);
         assert_eq!(task.duration, ReadableDuration::ZERO);
         assert_eq!(task.slow_threshold, ReadableDuration::ZERO);
+    }
+
+    #[test]
+    fn test_legacy_task_normalizes_to_serializable_explicit_model() {
+        let config = SimulatorConfig::parse(MINIMAL_CLOSED_LOOP).unwrap();
+        let task = &config.keyspace_groups[0].tasks[0];
+        assert!(task.task_cpu_us.is_none());
+        assert!(task.slice_cpu_us.is_none());
+        let value = serde_json::to_value(task).unwrap();
+        assert_eq!(value["model"]["kind"], "explicit-slice");
+        assert_eq!(value["model"]["task-cpu-us"], 100);
+        assert_eq!(value["model"]["slice-cpu-us"], 10);
+    }
+
+    #[test]
+    fn test_cooperative_model_and_dotted_overrides() {
+        let source = MINIMAL_CLOSED_LOOP.replace(
+            "task-cpu-us = 100\nslice-cpu-us = 10",
+            r#"[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 20000
+cpu-quantum-us = 100
+async-wait-us = 500
+async-wait-every-quanta = 4"#,
+        );
+        let config = SimulatorConfig::parse_with_overrides(
+            &source,
+            &[
+                global_override("read-pool.keyspace-fairness.max-time-slice-us=1000"),
+                task_override("test", "read", "model.payload-cpu-us=50000"),
+                task_override("test", "read", "model.cpu-quantum-us=250"),
+                task_override("test", "read", "model.async-wait-us=750"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.read_pool.keyspace_fairness.max_time_slice_us, 1_000);
+        let TaskModelConfig::Cooperative(model) = config.keyspace_groups[0].tasks[0].model() else {
+            panic!("expected cooperative model")
+        };
+        assert_eq!(model.payload_cpu_us, 50_000);
+        assert_eq!(model.cpu_quantum_us, 250);
+        assert_eq!(model.async_wait_us, 750);
+        assert_eq!(model.async_wait_every_quanta, 4);
+    }
+
+    #[test]
+    fn test_task_model_rejects_mixed_and_incomplete_wait_fields() {
+        let cooperative = MINIMAL_CLOSED_LOOP.replace(
+            "task-cpu-us = 100\nslice-cpu-us = 10",
+            r#"[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 1000
+cpu-quantum-us = 100"#,
+        );
+        let mixed = cooperative.replace(
+            "cpu-quantum-us = 100",
+            "cpu-quantum-us = 100\ntask-cpu-us = 10",
+        );
+        SimulatorConfig::parse(&mixed).unwrap_err();
+
+        let incomplete_wait = cooperative.replace(
+            "cpu-quantum-us = 100",
+            "cpu-quantum-us = 100\nasync-wait-us = 1000",
+        );
+        let error = SimulatorConfig::parse(&incomplete_wait)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("async-wait-every-quanta"), "{error}");
+    }
+
+    #[test]
+    fn test_readpool_lab_configs_parse() {
+        for source in [
+            include_str!("../configs/readpool-lab/smoke.toml"),
+            include_str!("../configs/readpool-lab/e0-low-load.toml"),
+            include_str!("../configs/readpool-lab/e1-utilization.toml"),
+            include_str!("../configs/readpool-lab/e2-time-slice.toml"),
+            include_str!("../configs/readpool-lab/e3-heaviness.toml"),
+            include_str!("../configs/readpool-lab/e4-wait.toml"),
+            include_str!("../configs/readpool-lab/e5-worker-scaling.toml"),
+            include_str!("../configs/readpool-lab/e6-fairness.toml"),
+            include_str!("../configs/readpool-lab/io-delay-isolation.toml"),
+        ] {
+            SimulatorConfig::parse(source).unwrap();
+        }
     }
 
     #[test]
@@ -1157,6 +1520,28 @@ slice-cpu-us = 10
             let source =
                 format!("[read-pool.fair-global-cpu-admission]\n{field}\n\n{MINIMAL_CLOSED_LOOP}");
             assert!(SimulatorConfig::parse(&source).is_err(), "accepted {field}");
+        }
+    }
+
+    #[test]
+    fn test_max_time_slice_matches_production_bounds() {
+        for value in [MIN_MAX_TIME_SLICE_US, MAX_MAX_TIME_SLICE_US] {
+            SimulatorConfig::parse_with_overrides(
+                MINIMAL_CLOSED_LOOP,
+                &[global_override(&format!(
+                    "read-pool.keyspace-fairness.max-time-slice-us={value}"
+                ))],
+            )
+            .unwrap();
+        }
+        for value in [0, MIN_MAX_TIME_SLICE_US - 1, MAX_MAX_TIME_SLICE_US + 1] {
+            SimulatorConfig::parse_with_overrides(
+                MINIMAL_CLOSED_LOOP,
+                &[global_override(&format!(
+                    "read-pool.keyspace-fairness.max-time-slice-us={value}"
+                ))],
+            )
+            .unwrap_err();
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
         mpsc::Sender,
     },
@@ -11,7 +11,10 @@ use std::{
 
 use tikv::read_pool::{TaskDispatchProfile, TaskPollProfile, YatpPollEventTracker};
 
-use crate::metrics::{SlowPollReport, SlowTaskReport, TaskPollMetrics};
+use crate::{
+    metrics::{SlowPollReport, SlowTaskReport, TaskPollMetrics},
+    task_model::{TaskExecutionReport, TaskRunResult},
+};
 
 const TASK_RESULT_UNKNOWN: u8 = 0;
 const TASK_RESULT_CANCELLED: u8 = 1;
@@ -20,23 +23,46 @@ const TASK_RESULT_COMPLETED: u8 = 2;
 /// Completion delivered to the workload controller after the task's final poll
 /// has been observed.
 #[derive(Debug)]
-pub struct TaskCompletion {
+pub(crate) struct TaskCompletion {
     pub runtime_id: usize,
     pub completed: bool,
-    pub latency: Duration,
+    pub submit_to_complete_latency: Duration,
+    pub arrival_to_complete_latency: Option<Duration>,
+    pub breakdown: TaskRequestBreakdown,
     pub slow_task: Option<SlowTaskReport>,
+}
+
+/// Fixed-size request-aligned timing and dispatch accounting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TaskRequestBreakdown {
+    pub total_queue_wait: Duration,
+    pub total_non_queue_interpoll_wait: Duration,
+    pub total_poll_cpu: Duration,
+    pub total_poll_wall: Duration,
+    pub max_poll_cpu: Duration,
+    pub max_poll_wall: Duration,
+    pub poll_count: u64,
+    pub dispatch_count: u64,
+    pub immediate_repoll_count: u64,
+    pub fair_queue_waited_slices_total: Option<u64>,
+    pub execution: TaskExecutionReport,
 }
 
 /// Handle used by the task body to publish whether its simulated work
 /// completed or was cancelled.
 #[derive(Clone, Debug)]
-pub struct TaskResultHandle {
+pub(crate) struct TaskResultHandle {
     result: Arc<AtomicU8>,
+    execution: Arc<Mutex<TaskExecutionReport>>,
 }
 
 impl TaskResultHandle {
-    pub fn record(&self, completed: bool) {
-        let result = if completed {
+    pub(crate) fn record(&self, task_result: TaskRunResult) {
+        *self
+            .execution
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = task_result.execution;
+        let result = if task_result.completed {
             TASK_RESULT_COMPLETED
         } else {
             TASK_RESULT_CANCELLED
@@ -46,7 +72,7 @@ impl TaskResultHandle {
 }
 
 /// The independent observers installed on one simulated task.
-pub struct TaskObservers {
+pub(crate) struct TaskObservers {
     pub poll_tracker: Box<TaskPollObserver>,
     pub result_handle: TaskResultHandle,
 }
@@ -58,32 +84,41 @@ impl TaskObservers {
         runtime_id: usize,
         offer_sequence: u64,
         simulation_started_at: Instant,
+        intended_at: Option<Instant>,
         submitted_at: Instant,
         slow_threshold: Duration,
         completion_tx: Sender<TaskCompletion>,
         task_poll_metrics: TaskPollMetrics,
     ) -> Self {
         let task_result = Arc::new(AtomicU8::new(TASK_RESULT_UNKNOWN));
+        let execution = Arc::new(Mutex::new(TaskExecutionReport::default()));
         let poll_tracker = Box::new(TaskPollObserver {
             task_id,
             runtime_id,
             offer_sequence,
             simulation_started_at,
+            intended_at,
             submitted_at,
             slow_threshold,
             completion_tx: Some(completion_tx),
             task_result: task_result.clone(),
+            execution: execution.clone(),
             task_poll_metrics,
             pending_poll: None,
             last_poll_end: None,
             last_dispatch_id: None,
             dispatch_index: 0,
+            breakdown: TaskRequestBreakdown {
+                fair_queue_waited_slices_total: Some(0),
+                ..TaskRequestBreakdown::default()
+            },
             slow_trace: (slow_threshold > Duration::ZERO).then(SlowTraceState::new),
         });
         Self {
             poll_tracker,
             result_handle: TaskResultHandle {
                 result: task_result,
+                execution,
             },
         }
     }
@@ -115,20 +150,23 @@ impl SlowTraceState {
 /// Observes every poll for task-runtime CPU and completion. When a non-zero
 /// slow threshold is configured, it additionally retains the per-poll trace
 /// until the task completes.
-pub struct TaskPollObserver {
+pub(crate) struct TaskPollObserver {
     task_id: u64,
     runtime_id: usize,
     offer_sequence: u64,
     simulation_started_at: Instant,
+    intended_at: Option<Instant>,
     submitted_at: Instant,
     slow_threshold: Duration,
     completion_tx: Option<Sender<TaskCompletion>>,
     task_result: Arc<AtomicU8>,
+    execution: Arc<Mutex<TaskExecutionReport>>,
     task_poll_metrics: TaskPollMetrics,
     pending_poll: Option<PendingPoll>,
     last_poll_end: Option<Instant>,
     last_dispatch_id: Option<Instant>,
     dispatch_index: usize,
+    breakdown: TaskRequestBreakdown,
     slow_trace: Option<SlowTraceState>,
 }
 
@@ -140,7 +178,11 @@ impl TaskPollObserver {
         let immediate_repoll = self.last_dispatch_id == Some(dispatch_id);
         if !immediate_repoll {
             self.dispatch_index += 1;
+            self.breakdown.dispatch_count = self.breakdown.dispatch_count.saturating_add(1);
             self.last_dispatch_id = Some(dispatch_id);
+        } else {
+            self.breakdown.immediate_repoll_count =
+                self.breakdown.immediate_repoll_count.saturating_add(1);
         }
 
         let poll_start = profile.poll_start_time;
@@ -150,6 +192,13 @@ impl TaskPollObserver {
         } else {
             profile.queue_wait.unwrap_or_default().min(wait)
         };
+        let other_wait = wait.saturating_sub(queue_wait);
+        self.breakdown.total_queue_wait =
+            self.breakdown.total_queue_wait.saturating_add(queue_wait);
+        self.breakdown.total_non_queue_interpoll_wait = self
+            .breakdown
+            .total_non_queue_interpoll_wait
+            .saturating_add(other_wait);
         if !immediate_repoll {
             if profile.queue_wait.is_some() {
                 self.task_poll_metrics
@@ -159,13 +208,18 @@ impl TaskPollObserver {
             if let Some(waits) = profile.fair_queue_waited_task_slices {
                 self.task_poll_metrics.slice_waits.observe(waits as f64);
             }
+            self.breakdown.fair_queue_waited_slices_total = self
+                .breakdown
+                .fair_queue_waited_slices_total
+                .zip(profile.fair_queue_waited_task_slices)
+                .map(|(total, waits)| total.saturating_add(waits));
         }
         self.pending_poll = Some(PendingPoll {
             poll_start,
             interval_start,
             wait,
             queue_wait,
-            other_wait: wait.saturating_sub(queue_wait),
+            other_wait,
             dispatch_index: self.dispatch_index,
             immediate_repoll,
             fair_queue_waited_task_slices: if immediate_repoll {
@@ -188,6 +242,17 @@ impl TaskPollObserver {
         self.task_poll_metrics
             .wall_seconds
             .inc_by(profile.wall_time.as_secs_f64());
+        self.breakdown.poll_count = self.breakdown.poll_count.saturating_add(1);
+        self.breakdown.total_poll_cpu = self
+            .breakdown
+            .total_poll_cpu
+            .saturating_add(profile.cpu_time);
+        self.breakdown.total_poll_wall = self
+            .breakdown
+            .total_poll_wall
+            .saturating_add(profile.wall_time);
+        self.breakdown.max_poll_cpu = self.breakdown.max_poll_cpu.max(profile.cpu_time);
+        self.breakdown.max_poll_wall = self.breakdown.max_poll_wall.max(profile.wall_time);
 
         let pending = self.pending_poll.take().unwrap_or_else(|| {
             let poll_start = observed_at
@@ -242,17 +307,33 @@ impl TaskPollObserver {
             return;
         };
         let completed = self.task_result.load(Ordering::Acquire) == TASK_RESULT_COMPLETED;
-        let latency = observed_at.saturating_duration_since(self.submitted_at);
+        let submit_to_complete_latency = observed_at.saturating_duration_since(self.submitted_at);
+        let arrival_to_complete_latency = self
+            .intended_at
+            .map(|intended_at| observed_at.saturating_duration_since(intended_at));
+        let generator_lag = self
+            .intended_at
+            .map(|intended_at| self.submitted_at.saturating_duration_since(intended_at));
+        self.breakdown.execution = *self
+            .execution
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let slow_task = (completed
             && self.slow_threshold > Duration::ZERO
-            && latency > self.slow_threshold)
+            && submit_to_complete_latency > self.slow_threshold)
             .then(|| SlowTaskReport {
                 task_id: self.task_id,
                 runtime_id: self.runtime_id,
                 offer_sequence: self.offer_sequence,
                 submitted_at_seconds: seconds_since(self.submitted_at, self.simulation_started_at),
                 completed_at_seconds: seconds_since(observed_at, self.simulation_started_at),
-                latency_seconds: latency.as_secs_f64(),
+                intended_at_seconds: self
+                    .intended_at
+                    .map(|instant| seconds_since(instant, self.simulation_started_at)),
+                generator_lag_seconds: generator_lag.map(|duration| duration.as_secs_f64()),
+                arrival_to_complete_latency_seconds: arrival_to_complete_latency
+                    .map(|duration| duration.as_secs_f64()),
+                latency_seconds: submit_to_complete_latency.as_secs_f64(),
                 slow_threshold_seconds: self.slow_threshold.as_secs_f64(),
                 polls: self
                     .slow_trace
@@ -263,7 +344,9 @@ impl TaskPollObserver {
         let _ = completion_tx.send(TaskCompletion {
             runtime_id: self.runtime_id,
             completed,
-            latency,
+            submit_to_complete_latency,
+            arrival_to_complete_latency,
+            breakdown: self.breakdown,
             slow_task,
         });
     }
@@ -306,6 +389,13 @@ mod tests {
         TaskPollMetrics::new(runtime_id).unwrap()
     }
 
+    fn task_result(completed: bool) -> TaskRunResult {
+        TaskRunResult {
+            completed,
+            execution: TaskExecutionReport::default(),
+        }
+    }
+
     #[test]
     fn test_poll_observer_reports_completion_with_slow_poll_breakdown() {
         let simulation_start = Instant::now();
@@ -317,6 +407,7 @@ mod tests {
             2,
             17,
             simulation_start,
+            None,
             submitted_at,
             Duration::from_millis(5),
             completion_tx,
@@ -352,7 +443,7 @@ mod tests {
             queue_wait: Some(Duration::from_millis(2)),
             fair_queue_waited_task_slices: Some(3),
         });
-        observers.result_handle.record(true);
+        observers.result_handle.record(task_result(true));
         tracker.record_poll_end(
             true,
             &TaskPollProfile {
@@ -366,7 +457,10 @@ mod tests {
         let completion = completion_rx.recv().unwrap();
         assert!(completion.completed);
         assert_eq!(completion.runtime_id, 2);
-        assert_eq!(completion.latency, Duration::from_millis(9));
+        assert_eq!(
+            completion.submit_to_complete_latency,
+            Duration::from_millis(9)
+        );
         assert!((poll_metrics.cpu_seconds.get() - 0.002).abs() < 1e-12);
         assert!((poll_metrics.wall_seconds.get() - 0.004).abs() < 1e-12);
         assert_eq!(poll_metrics.slice_wait_seconds.get_sample_count(), 1);
@@ -411,8 +505,17 @@ mod tests {
             let now = Instant::now();
             let (completion_tx, completion_rx) = mpsc::channel();
             let poll_metrics = test_poll_metrics(101 + completed as usize);
-            let observers =
-                TaskObservers::new(1, 0, 0, now, now, threshold, completion_tx, poll_metrics);
+            let observers = TaskObservers::new(
+                1,
+                0,
+                0,
+                now,
+                None,
+                now,
+                threshold,
+                completion_tx,
+                poll_metrics,
+            );
             let mut tracker = observers.poll_tracker;
             tracker.record_poll_start(&TaskDispatchProfile {
                 schedule_time: Some(now),
@@ -422,7 +525,7 @@ mod tests {
                 queue_wait: Some(Duration::ZERO),
                 fair_queue_waited_task_slices: None,
             });
-            observers.result_handle.record(completed);
+            observers.result_handle.record(task_result(completed));
             tracker.record_poll_end(
                 true,
                 &TaskPollProfile {
@@ -445,6 +548,7 @@ mod tests {
             4,
             0,
             now,
+            None,
             now,
             Duration::ZERO,
             completion_tx,
@@ -459,7 +563,7 @@ mod tests {
             queue_wait: None,
             fair_queue_waited_task_slices: None,
         });
-        observers.result_handle.record(true);
+        observers.result_handle.record(task_result(true));
         tracker.record_poll_end(
             true,
             &TaskPollProfile {
@@ -484,6 +588,7 @@ mod tests {
             4,
             0,
             now,
+            None,
             now,
             Duration::ZERO,
             completion_tx,
