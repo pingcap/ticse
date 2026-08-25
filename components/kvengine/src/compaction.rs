@@ -754,7 +754,7 @@ impl CompactionRequest {
         }
         let mut non_ia_input_size = self.input_size;
         let mut buffers = 0u64;
-        let mut subtract_level = |ids: &[u64], out: &mut u64, buffers: &mut u64| {
+        let subtract_level = |ids: &[u64], out: &mut u64, buffers: &mut u64| {
             let mut any = false;
             for id in ids {
                 let Some(fm) = self.input_files.get(id) else {
@@ -4639,7 +4639,7 @@ async fn load_table_files(
     let (mut files_loaded, files_failed) =
         load_table_files_from_local(tbl_ids, local_dirs, for_restore, opts);
     if !files_failed.is_empty() {
-        files_loaded.extend(load_table_files_from_dfs(&files_failed, fs, opts).await?);
+        files_loaded.extend(load_table_files_from_dfs(&files_failed, fs, opts, None).await?);
     }
     Ok(files_loaded)
 }
@@ -9349,9 +9349,12 @@ mod tests {
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
-    use crate::table::fts::{
-        IntPk, new_tracked_index_meta,
-        test_util::{SchemaBuilder, new_schema_file},
+    use crate::table::{
+        Value,
+        fts::{
+            IntPk, new_tracked_index_meta,
+            test_util::{SchemaBuilder, new_schema_file},
+        },
     };
 
     fn add_fulltext_index_field(index_def: &mut FullTextIndexDef, col_id: i64) {

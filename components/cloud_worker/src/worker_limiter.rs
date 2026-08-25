@@ -90,6 +90,11 @@ pub struct CompactionLimiterConfig {
     /// at zero, or if `kv_engine_compaction_prefetch_wait_seconds` is more than
     /// a few percent of compaction wall-clock.
     pub prefetch_segments: usize,
+
+    /// Compaction inputs below this never stream. Default 128 MiB, which is the
+    /// smallest size that clears both the prefetch window and the fixed cost of
+    /// downloading every input's meta tail before the merge starts.
+    pub streaming_min_input_size: ReadableSize,
 }
 
 impl Default for CompactionLimiterConfig {
@@ -99,6 +104,7 @@ impl Default for CompactionLimiterConfig {
             max_queue_size: 32,
             wait_timeout: ReadableDuration::secs(5),
             prefetch_segments: 2,
+            streaming_min_input_size: ReadableSize::mb(128),
         }
     }
 }

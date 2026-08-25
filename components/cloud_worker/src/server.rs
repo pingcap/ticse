@@ -52,7 +52,6 @@ use tikv::{
     server::status_server::StatusServer,
 };
 use tikv_util::{
-    config::ReadableSize,
     deadline::Deadline,
     defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
@@ -321,18 +320,14 @@ async fn handle_compaction_internal(
     resp
 }
 
-/// Inputs below this never stream. The threshold has to clear both the prefetch
-/// window and the ~150 ms fixed startup cost of downloading every meta tail;
-/// 64 MiB fails both, at an 84 MB window and only 128 ms of download saved.
-const STREAMING_MIN_INPUT: u64 = ReadableSize::mb(128).0;
-
 /// The one predicate that decides whether a compaction streams its inputs.
 /// Both the memory reservation and `CompactionCtx::segment_source` come from
 /// this, so admission and routing can never disagree.
 fn streaming_source_for(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
-    if ctx.config.compaction_limiter.prefetch_segments == 0
+    let limiter = &ctx.config.compaction_limiter;
+    if limiter.prefetch_segments == 0
         || comp_req.input_files.is_empty()
-        || comp_req.input_size < STREAMING_MIN_INPUT
+        || comp_req.input_size < limiter.streaming_min_input_size.0
     {
         return None;
     }
