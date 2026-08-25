@@ -1230,8 +1230,8 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
-    /// Enables per-keyspace YATP metrics when keyspace fairness is active.
-    /// Ignored when fairness is disabled to avoid unbounded metric cardinality.
+    /// Enables per-keyspace YATP metrics independently of keyspace fairness.
+    /// Disabled by default to avoid unbounded metric cardinality.
     #[online_config(skip)]
     pub enable_yatp_keyspace_metrics: bool,
     #[online_config(submodule)]
@@ -2649,7 +2649,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub raftdb: RaftDbConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub rfengine: RfEngineConfig,
 
     #[online_config(submodule)]
@@ -3759,6 +3759,7 @@ pub enum Module {
     Rocksdb,
     Raftdb,
     RaftEngine,
+    Rfengine,
     Storage,
     Security,
     Encryption,
@@ -3793,6 +3794,7 @@ impl From<&str> for Module {
             "rocksdb" => Module::Rocksdb,
             "raftdb" => Module::Raftdb,
             "raft_engine" => Module::RaftEngine,
+            "rfengine" => Module::Rfengine,
             "storage" => Module::Storage,
             "security" => Module::Security,
             "import" => Module::Import,
