@@ -699,7 +699,8 @@ mod tests {
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
                 format!("{err}").contains("backward read"),
-                "unexpected error: {err}"
+                "unexpected error: {}",
+                err
             );
         });
     }
