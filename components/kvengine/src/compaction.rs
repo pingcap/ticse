@@ -9445,9 +9445,10 @@ fn is_compaction_blocked(keyspace_id: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{ops::Deref, sync::Arc};
 
     use async_trait::async_trait;
+    use cloud_encryption::EncryptionState;
     use kvenginepb::fts::{
         FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
     };
@@ -9456,11 +9457,14 @@ mod tests {
     use tikv_util::config::ReadableSize;
 
     use super::*;
-    use crate::table::{
-        Value,
-        fts::{
-            IntPk, new_tracked_index_meta,
-            test_util::{SchemaBuilder, new_schema_file},
+    use crate::{
+        metrics::COMPACTION_PREFETCH_META_SECONDS,
+        table::{
+            Value,
+            fts::{
+                IntPk, new_tracked_index_meta,
+                test_util::{SchemaBuilder, new_schema_file},
+            },
         },
     };
 
@@ -9830,53 +9834,6 @@ mod tests {
         }
     }
 
-    /// The bar for this whole change: the same compaction must produce the same
-    /// bytes whether its inputs are loaded whole or streamed by segment.
-    #[test]
-    fn test_streamed_compaction_output_is_byte_identical_to_whole_file() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let whole_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
-            let streamed_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
-            let whole_req = l1_plus_request_over(&whole_fs).await;
-            let streamed_req = l1_plus_request_over(&streamed_fs).await;
-
-            let whole_cs = local_compact(&compaction_ctx(whole_req, whole_fs.clone(), None, 0))
-                .await
-                .unwrap();
-            let source = no_cache_source(streamed_fs.clone(), &rt);
-            let streamed_cs = local_compact(&compaction_ctx(
-                streamed_req,
-                streamed_fs.clone(),
-                Some(source),
-                2,
-            ))
-            .await
-            .unwrap();
-
-            let whole_creates = whole_cs.get_compaction().get_table_creates();
-            let streamed_creates = streamed_cs.get_compaction().get_table_creates();
-            assert!(!whole_creates.is_empty(), "compaction produced no output");
-            assert_eq!(whole_creates.len(), streamed_creates.len());
-            for (a, b) in whole_creates.iter().zip(streamed_creates) {
-                assert_eq!(a.get_id(), b.get_id());
-                let a_data = whole_fs
-                    .read_file(a.get_id(), dfs::Options::default())
-                    .await
-                    .unwrap();
-                let b_data = streamed_fs
-                    .read_file(b.get_id(), dfs::Options::default())
-                    .await
-                    .unwrap();
-                assert_eq!(a_data, b_data, "output sst {} differs", a.get_id());
-            }
-        });
-    }
-
     /// One streamable lower-level input, so the per-level walk in `memory_size`
     /// has a level to find. A `Default` payload has no levels at all and could
     /// never stream, which would make the comparison vacuous.
@@ -9924,11 +9881,113 @@ mod tests {
             whole,
             "an old server sending no input_files must reserve the whole-file amount"
         );
-        // Streaming replaces the input's share with a bounded prefetch window.
+        // Streaming replaces the input's share with a bounded prefetch window:
+        // two buffers of `depth + 1` segments, plus the unchanged output share.
         assert_eq!(
             streaming.memory_size(2, segment_size),
             2 * 3 * segment_size + input
         );
+    }
+
+    /// Reads every entry of an output SST, so two compactions can be compared
+    /// on what they produced rather than on their bytes.
+    async fn dump_sst(fs: &Arc<dyn dfs::Dfs>, id: u64) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+        let data = fs.read_file(id, dfs::Options::default()).await.unwrap();
+        let file = Arc::new(InMemFile::new(id, data)) as Arc<dyn File>;
+        let t = sstable::SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+        let mut it = t.new_iterator(false, false);
+        let mut out = vec![];
+        it.rewind();
+        while it.valid() {
+            let v = it.value();
+            out.push((it.key().deref().to_vec(), v.version, v.get_value().to_vec()));
+            it.next_all_version();
+        }
+        out
+    }
+
+    /// The bar for this whole change: streaming an input by segment must not
+    /// change what the compaction produces.
+    ///
+    /// Compares entries rather than bytes. An SST's meta region is not
+    /// byte-reproducible — two runs of the *same* whole-file path disagree
+    /// inside the filter — so a byte comparison would fail without streaming
+    /// being involved at all.
+    #[test]
+    fn test_streamed_compaction_produces_the_same_entries_as_whole_file() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Owned by the test fn, not the async block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
+        let whole_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        let streamed_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        rt.block_on(async {
+            let whole_req = l1_plus_request_over(&whole_fs).await;
+            let streamed_req = l1_plus_request_over(&streamed_fs).await;
+
+            let whole_cs = local_compact(&compaction_ctx(whole_req, whole_fs.clone(), None, 0))
+                .await
+                .unwrap();
+            let meta_downloads_before = COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
+            let source = no_cache_source(streamed_fs.clone(), &rt);
+            let streamed_cs = local_compact(&compaction_ctx(
+                streamed_req,
+                streamed_fs.clone(),
+                Some(source),
+                2,
+            ))
+            .await
+            .unwrap();
+
+            // Without this the test could pass because both arms read whole
+            // files: a `FileMeta` that fails `can_use_ia` routes silently to
+            // `InMemFile`, and the entries would of course match.
+            assert!(
+                COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
+                "the streamed arm never downloaded a meta tail, so nothing streamed"
+            );
+
+            let whole_creates = whole_cs.get_compaction().get_table_creates();
+            let streamed_creates = streamed_cs.get_compaction().get_table_creates();
+            assert!(!whole_creates.is_empty(), "compaction produced no output");
+            assert_eq!(
+                whole_creates.len(),
+                streamed_creates.len(),
+                "different number of output ssts"
+            );
+
+            let mut total_entries = 0;
+            for (a, b) in whole_creates.iter().zip(streamed_creates) {
+                assert_eq!(a.get_id(), b.get_id());
+                assert_eq!(a.get_level(), b.get_level());
+                assert_eq!(a.get_smallest(), b.get_smallest());
+                assert_eq!(a.get_biggest(), b.get_biggest());
+                let whole_entries = dump_sst(&whole_fs, a.get_id()).await;
+                let streamed_entries = dump_sst(&streamed_fs, b.get_id()).await;
+                assert_eq!(
+                    whole_entries.len(),
+                    streamed_entries.len(),
+                    "sst {} entry count differs",
+                    a.get_id()
+                );
+                assert_eq!(
+                    whole_entries,
+                    streamed_entries,
+                    "sst {} differs",
+                    a.get_id()
+                );
+                total_entries += whole_entries.len();
+            }
+            // Guard against the comparison passing because both sides read
+            // nothing at all.
+            assert_eq!(
+                total_entries, 4000,
+                "expected every input entry in the output"
+            );
+        });
     }
 
     #[test]

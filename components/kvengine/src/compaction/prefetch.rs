@@ -744,13 +744,14 @@ mod tests {
             let abort_handle = handle.abort_handle();
             drop(buffer);
             // Switching the fetch to `spawn_blocking` would silently break this
-            // and nothing else would notice, so it gets its own test. The
-            // cancellation needs the runtime to poll the task once.
-            for _ in 0..100 {
+            // and nothing else would notice, so it gets its own test. Sleep
+            // rather than yield: the cancellation is delivered by a worker
+            // thread, which yielding inside this task does not let run.
+            for _ in 0..50 {
                 if abort_handle.is_finished() {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             assert!(
                 abort_handle.is_finished(),
