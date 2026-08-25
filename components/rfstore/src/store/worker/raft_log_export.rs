@@ -15,7 +15,6 @@ use kvengine::{
     dfs::{Dfs, FileType},
     encryption_state_from_shard_properties,
 };
-use kvenginepb::ChangeSet;
 use kvproto::raft_serverpb::PeerState;
 use pd_client::PdClient;
 use protobuf::{Message, ProtobufEnum};
@@ -23,9 +22,11 @@ use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
     FileDependency, RaftEntryRecord, RaftEntrySegment, RaftLogBaseline, RegionExportState,
 };
+use slog_global::warn;
 use tikv_util::{
     box_err,
     callback::Callback,
+    codec::bytes::{encode_bytes, encode_bytes_maybe_empty},
     error, info,
     worker::{Runnable, RunnableWithTimer, Scheduler},
 };
@@ -196,92 +197,26 @@ fn dependency(file_type: FileType, file_id: u64) -> (u32, u64) {
     (file_type as u32, file_id)
 }
 
-fn dependencies_from_snapshot(change_set: &ChangeSet) -> BTreeSet<(u32, u64)> {
-    let snapshot = change_set.get_snapshot();
+fn dependencies_from_ingest_files(ingest_files: &kvenginepb::IngestFiles) -> BTreeSet<(u32, u64)> {
     let mut dependencies = BTreeSet::new();
     dependencies.extend(
-        snapshot
+        ingest_files
             .get_l0_creates()
             .iter()
             .map(|file| dependency(FileType::Sst, file.id)),
     );
     dependencies.extend(
-        snapshot
+        ingest_files
             .get_table_creates()
             .iter()
             .map(|file| dependency(FileType::Sst, file.id)),
     );
     dependencies.extend(
-        snapshot
+        ingest_files
             .get_blob_creates()
             .iter()
             .map(|file| dependency(FileType::Blob, file.id)),
     );
-    dependencies.extend(
-        snapshot
-            .get_columnar_creates()
-            .iter()
-            .map(|file| dependency(FileType::Columnar, file.id)),
-    );
-    if snapshot.has_schema_meta() && snapshot.get_schema_meta().file_id > 0 {
-        dependencies.insert(dependency(
-            FileType::Schema,
-            snapshot.get_schema_meta().file_id,
-        ));
-    }
-    for index in snapshot.get_vector_indexes() {
-        dependencies.extend(
-            index
-                .get_files()
-                .iter()
-                .map(|file| dependency(FileType::VectorIndex, file.id)),
-        );
-    }
-    dependencies.extend(
-        snapshot
-            .get_fts_l0_files()
-            .iter()
-            .chain(snapshot.get_fts_l1_files())
-            .map(|file| dependency(FileType::FtsPackedFile, file.id)),
-    );
-    dependencies.extend(
-        snapshot
-            .get_fts_l2_files()
-            .iter()
-            .map(|file| dependency(FileType::FtsDedicatedFile, file.id)),
-    );
-    dependencies.extend(
-        ShardMeta::new(0, change_set)
-            .all_txn_chunk_ids()
-            .into_iter()
-            .map(|id| dependency(FileType::TxnChunk, id)),
-    );
-    dependencies
-}
-
-fn dependencies_from_change_set(change_set: &ChangeSet) -> BTreeSet<(u32, u64)> {
-    let mut dependencies = BTreeSet::new();
-    if change_set.has_ingest_files() {
-        let ingest = change_set.get_ingest_files();
-        dependencies.extend(
-            ingest
-                .get_l0_creates()
-                .iter()
-                .map(|file| dependency(FileType::Sst, file.id)),
-        );
-        dependencies.extend(
-            ingest
-                .get_table_creates()
-                .iter()
-                .map(|file| dependency(FileType::Sst, file.id)),
-        );
-        dependencies.extend(
-            ingest
-                .get_blob_creates()
-                .iter()
-                .map(|file| dependency(FileType::Blob, file.id)),
-        );
-    }
     dependencies
 }
 
@@ -297,11 +232,10 @@ fn to_dependencies(dependencies: BTreeSet<(u32, u64)>) -> Vec<FileDependency> {
         .collect()
 }
 
-fn baseline_dependencies(snapshot_data: &[u8]) -> Result<Vec<FileDependency>> {
-    let (_, change_set) = decode_snap_data(snapshot_data)?;
-    Ok(to_dependencies(dependencies_from_snapshot(&change_set)))
-}
-
+// Ingest is encoded as an engine-meta ChangeSet. Replaying its ingest_files
+// opens the referenced SST/blob objects, while replaying a txn-file command
+// opens its chunks. Flush and compaction also use engine-meta ChangeSets, but
+// their files are physical outputs rather than entry dependencies.
 fn entry_dependencies(
     tag: PeerTag,
     entry: &Entry,
@@ -334,7 +268,12 @@ fn entry_dependencies(
             .map(|id| dependency(FileType::TxnChunk, id))
             .collect()
     } else if rlog::is_engine_meta_log(custom.get_raw()) {
-        dependencies_from_change_set(&custom.get_change_set()?)
+        let change_set = custom.get_change_set()?;
+        if change_set.has_ingest_files() {
+            dependencies_from_ingest_files(change_set.get_ingest_files())
+        } else {
+            BTreeSet::new()
+        }
     } else {
         BTreeSet::new()
     };
@@ -368,33 +307,94 @@ pub(crate) fn load_valid_export_state(
 pub(crate) type RaftLogExportScheduler = Scheduler<RaftLogExportTask>;
 
 #[derive(Clone)]
-struct StagedRegionExportState {
+pub(crate) struct RegionExportProgress {
     peer_id: u64,
     state: RegionExportState,
     baseline_staged: bool,
     estimated_size: usize,
 }
 
-#[derive(Clone)]
-pub(crate) struct RegionExportProgress {
-    peer_id: u64,
-    state: RegionExportState,
+impl RegionExportProgress {
+    fn load(
+        raft: &rfengine::RfEngine,
+        peer_id: u64,
+        region: &kvproto::metapb::Region,
+        truncated_index: u64,
+    ) -> Result<Self> {
+        let loaded = load_export_state(raft, peer_id)?;
+        let state = match loaded {
+            Some(state) if export_state_is_valid(&state, region, truncated_index) => state,
+            state => {
+                let invalid = invalid_state(region, truncated_index);
+                if state.is_some_and(|state| state.base_segment_id != 0) {
+                    // Hide an obsolete published range until its replacement baseline is ready.
+                    apply_export_state(raft, peer_id, invalid.clone())?;
+                }
+                invalid
+            }
+        };
+        Ok(Self {
+            peer_id,
+            state,
+            baseline_staged: false,
+            estimated_size: 0,
+        })
+    }
+
+    fn matches(
+        &self,
+        peer_id: u64,
+        region: &kvproto::metapb::Region,
+        truncated_index: u64,
+    ) -> bool {
+        self.peer_id == peer_id
+            && self.state.exported_index >= truncated_index
+            && export_state_matches_region(&self.state, region)
+    }
+
+    fn has_baseline(&self) -> bool {
+        self.state.base_segment_id != 0 || self.baseline_staged
+    }
+
+    fn stage_baseline(&mut self, region: &kvproto::metapb::Region, exported_index: u64) {
+        self.state = invalid_state(region, exported_index);
+        self.baseline_staged = true;
+    }
+
+    fn stage_entries(&mut self, exported_index: u64, dependencies: Vec<FileDependency>) {
+        self.state.exported_index = exported_index;
+        self.state.dependency_objects = dependencies.into();
+    }
+
+    fn save(raft: &rfengine::RfEngine, progress: &[Self]) -> Result<Vec<bool>> {
+        let mut wb = rfengine::WriteBatch::new();
+        for progress in progress {
+            write_export_state(&mut wb, progress.peer_id, &progress.state)?;
+        }
+        raft.apply(&wb);
+        progress
+            .iter()
+            .map(|progress| {
+                Ok(load_export_state(raft, progress.peer_id)?.as_ref() == Some(&progress.state))
+            })
+            .collect()
+    }
 }
 
-pub(crate) struct StagedSegmentState {
+struct ProgressBuffer {
     segment: RaftEntrySegment,
-    states: HashMap<u64, StagedRegionExportState>,
+    progress: HashMap<u64, RegionExportProgress>,
     estimated_size: usize,
 }
 
-impl StagedSegmentState {
+impl ProgressBuffer {
     fn new(cluster_id: u64) -> Self {
         let mut segment = RaftEntrySegment::new();
         segment.version = RAFT_ENTRY_SEGMENT_VERSION;
         segment.cluster_id = cluster_id;
         Self {
             segment,
-            states: HashMap::new(),
+            progress: HashMap::new(),
             estimated_size: 0,
         }
     }
@@ -407,83 +407,165 @@ impl StagedSegmentState {
         self.estimated_size >= target_size
     }
 
-    fn stage_baseline(
+    fn load(
         &mut self,
-        peer_id: u64,
-        baseline: RaftLogBaseline,
-        state: RegionExportState,
-    ) {
+        raft: &rfengine::RfEngine,
+        advance: ExportAdvance,
+        region: &kvproto::metapb::Region,
+        truncated_index: u64,
+    ) -> Result<()> {
+        if let Some(progress) = self.progress.get(&advance.region_id) {
+            if progress.matches(advance.peer_id, region, truncated_index) {
+                if progress.has_baseline() {
+                    return Ok(());
+                }
+            } else {
+                warn!("discard stale raft log export progress";
+                    "region_id" => advance.region_id,
+                    "peer_id" => advance.peer_id,
+                    "progress_peer_id" => progress.peer_id,
+                    "target_index" => advance.durable_commit_index,
+                    "exported_index" => progress.state.exported_index,
+                    "truncated_index" => truncated_index,
+                    "matches_region" => export_state_matches_region(&progress.state, region));
+                let stale_peer_id = progress.peer_id;
+                self.cancel(advance.region_id, stale_peer_id);
+            }
+        }
+        let progress = RegionExportProgress::load(raft, advance.peer_id, region, truncated_index)?;
+        self.progress.insert(advance.region_id, progress);
+        Ok(())
+    }
+
+    fn stage_baseline(&mut self, region: &kvproto::metapb::Region, baseline: RaftLogBaseline) {
         let estimated_size = baseline.compute_size() as usize;
+        let progress = self.progress.get_mut(&region.id).unwrap();
+        progress.stage_baseline(region, baseline.index);
+        progress.estimated_size += estimated_size;
         self.estimated_size += estimated_size;
         self.segment.baselines.push(baseline);
-        self.states.insert(
-            state.region_id,
-            StagedRegionExportState {
-                peer_id,
-                state,
-                baseline_staged: true,
-                estimated_size,
-            },
-        );
     }
 
     fn stage_entries(
         &mut self,
-        peer_id: u64,
+        region_id: u64,
         records: Vec<RaftEntryRecord>,
-        state: RegionExportState,
+        exported_index: u64,
+        dependencies: Vec<FileDependency>,
     ) {
         let estimated_size = records
             .iter()
             .map(|record| record.compute_size() as usize)
             .sum::<usize>();
+        let progress = self.progress.get_mut(&region_id).unwrap();
+        progress.stage_entries(exported_index, dependencies);
+        progress.estimated_size += estimated_size;
         self.estimated_size += estimated_size;
         for record in records {
             self.segment.entries.push(record);
         }
-        self.states
-            .entry(state.region_id)
-            .and_modify(|staged| {
-                staged.peer_id = peer_id;
-                staged.state = state.clone();
-                staged.estimated_size += estimated_size;
-            })
-            .or_insert(StagedRegionExportState {
-                peer_id,
-                state,
-                baseline_staged: false,
-                estimated_size,
-            });
     }
 
-    fn discard_regions(&mut self, should_discard: impl Fn(u64) -> bool) {
-        let mut discarded_size = 0;
-        self.states.retain(|&region_id, staged| {
-            if should_discard(region_id) {
-                discarded_size += staged.estimated_size;
-                false
-            } else {
-                true
+    fn advance(
+        &mut self,
+        advance: ExportAdvance,
+        fetch: impl FnOnce(u64, u64) -> Result<(Vec<RaftEntryRecord>, Vec<FileDependency>)>,
+    ) -> Result<()> {
+        let progress = self.progress.get(&advance.region_id).unwrap();
+        let mut dependencies = progress
+            .state
+            .dependency_objects
+            .iter()
+            .map(|dependency| (dependency.file_type, dependency.file_id))
+            .collect::<BTreeSet<_>>();
+        let mut exported_index = progress.state.exported_index;
+
+        if exported_index < advance.durable_commit_index {
+            let (records, new_dependencies) =
+                fetch(exported_index + 1, advance.durable_commit_index + 1)?;
+            let mut expected_index = exported_index + 1;
+            for record in &records {
+                if record.index != expected_index {
+                    return Err(box_err!(
+                        "raft log export entry {} is not available",
+                        expected_index
+                    ));
+                }
+                expected_index += 1;
             }
-        });
-        if discarded_size == 0 {
+            for dependency in new_dependencies {
+                dependencies.insert((dependency.file_type, dependency.file_id));
+            }
+            if !records.is_empty() {
+                exported_index = expected_index - 1;
+                self.stage_entries(
+                    advance.region_id,
+                    records,
+                    exported_index,
+                    to_dependencies(dependencies),
+                );
+            }
+        }
+        if exported_index < advance.durable_commit_index {
+            return Err(box_err!(
+                "raft log export entry {} is not available",
+                exported_index + 1
+            ));
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, region_id: u64, peer_id: u64) {
+        if self
+            .progress
+            .get(&region_id)
+            .is_none_or(|progress| progress.peer_id != peer_id)
+        {
             return;
         }
+        let discarded_size = self.progress.remove(&region_id).unwrap().estimated_size;
         self.segment.baselines = std::mem::take(&mut self.segment.baselines)
             .into_vec()
             .into_iter()
-            .filter(|baseline| !should_discard(baseline.region_id))
+            .filter(|baseline| baseline.region_id != region_id)
             .collect::<Vec<_>>()
             .into();
         self.segment.entries = std::mem::take(&mut self.segment.entries)
             .into_vec()
             .into_iter()
-            .filter(|entry| !should_discard(entry.region_id))
+            .filter(|entry| entry.region_id != region_id)
             .collect::<Vec<_>>()
             .into();
         self.estimated_size -= discarded_size;
     }
 
+    fn freeze(&mut self) -> StagedSegmentState {
+        let cluster_id = self.segment.cluster_id;
+        let states = self
+            .progress
+            .iter()
+            .filter(|(_, progress)| progress.estimated_size > 0)
+            .map(|(&region_id, progress)| (region_id, progress.clone()))
+            .collect();
+        let mut segment = RaftEntrySegment::new();
+        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
+        segment.cluster_id = cluster_id;
+        std::mem::swap(&mut segment, &mut self.segment);
+        self.estimated_size = 0;
+        for progress in self.progress.values_mut() {
+            progress.baseline_staged = false;
+            progress.estimated_size = 0;
+        }
+        StagedSegmentState { segment, states }
+    }
+}
+
+pub(crate) struct StagedSegmentState {
+    segment: RaftEntrySegment,
+    states: HashMap<u64, RegionExportProgress>,
+}
+
+impl StagedSegmentState {
     fn complete_states(&self, segment_id: u64) -> Vec<RegionExportProgress> {
         let mut completed = Vec::with_capacity(self.states.len());
         for staged in self.states.values() {
@@ -495,6 +577,8 @@ impl StagedSegmentState {
             completed.push(RegionExportProgress {
                 peer_id: staged.peer_id,
                 state,
+                baseline_staged: false,
+                estimated_size: staged.estimated_size,
             });
         }
         completed
@@ -509,18 +593,6 @@ fn export_state_matches_region(
         && state.epoch_version == region.get_region_epoch().version
         && state.start_key == region.start_key
         && state.end_key == region.end_key
-}
-
-fn inherit_published_segment_ids(current: &mut RegionExportState, published: &RegionExportState) {
-    if current.region_id == published.region_id
-        && current.epoch_version == published.epoch_version
-        && current.start_key == published.start_key
-        && current.end_key == published.end_key
-        && current.exported_index >= published.exported_index
-    {
-        current.base_segment_id = published.base_segment_id;
-        current.end_segment_id = published.end_segment_id;
-    }
 }
 
 pub(crate) fn export_state_is_valid(
@@ -584,6 +656,43 @@ struct RaftLogExportResources {
     master_key: cloud_encryption::MasterKey,
 }
 
+impl RaftLogExportResources {
+    fn fetch_entries(
+        &self,
+        peer_id: u64,
+        region: &kvproto::metapb::Region,
+        shard_meta: &ShardMeta,
+        low: u64,
+        high: u64,
+    ) -> Result<(Vec<RaftEntryRecord>, Vec<FileDependency>)> {
+        let mut entries = Vec::new();
+        self.raft
+            .fetch_raft_entries_to(peer_id, low, high, None, &mut entries, None)?;
+        let tag = PeerTag::new(
+            self.raft.get_engine_id(),
+            RegionIdVer::new(region.id, region.get_region_epoch().version),
+        );
+        let mut encryption_state = encryption_state_from_shard_properties(
+            &shard_meta.get_properties_pb(),
+            self.encryption_key_manager.clone(),
+            &self.master_key,
+            Some(shard_meta.range.keyspace_id),
+        );
+        let mut dependencies = BTreeSet::new();
+        let mut decryption_buf = Vec::new();
+        let mut records = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            for dependency in
+                entry_dependencies(tag, entry, &mut encryption_state, &mut decryption_buf)?
+            {
+                dependencies.insert((dependency.file_type, dependency.file_id));
+            }
+            records.push(record_entry(region.id, entry));
+        }
+        Ok((records, to_dependencies(dependencies)))
+    }
+}
+
 pub(crate) enum PublishOutcome {
     Published(Vec<RegionExportProgress>),
     Failed {
@@ -601,8 +710,7 @@ pub(crate) struct RaftLogExportRunner {
     resources: RaftLogExportResources,
     scheduler: RaftLogExportScheduler,
     segment_target_size: usize,
-    region_progress: HashMap<u64, RegionExportProgress>,
-    staged_segment: StagedSegmentState,
+    progress_buffer: ProgressBuffer,
     publish: Option<PublishLifecycle>,
     router: RaftRouter,
 }
@@ -632,220 +740,68 @@ impl RaftLogExportRunner {
             },
             scheduler,
             segment_target_size,
-            region_progress: HashMap::new(),
-            staged_segment: StagedSegmentState::new(cluster_id),
+            progress_buffer: ProgressBuffer::new(cluster_id),
             publish: None,
             router,
         }
     }
 
+    fn create_baseline(
+        &mut self,
+        region: &kvproto::metapb::Region,
+        shard_meta: &ShardMeta,
+    ) -> Result<()> {
+        let mut term = shard_meta
+            .get_property(TERM_KEY)
+            .ok_or_else(|| -> crate::Error { box_err!("missing snapshot term") })?;
+        let snapshot_data = encode_snap_data(region, &shard_meta.to_change_set());
+        let baseline = baseline_from_snapshot(
+            region.id,
+            shard_meta.data_sequence,
+            term.get_u64_le(),
+            snapshot_data,
+        )?;
+        self.progress_buffer.stage_baseline(region, baseline);
+        Ok(())
+    }
+
     fn cancel(&mut self, region_id: u64, peer_id: u64) {
-        if self
-            .region_progress
-            .get(&region_id)
-            .is_some_and(|progress| progress.peer_id == peer_id)
-        {
-            self.region_progress.remove(&region_id);
-        }
-        if self
-            .staged_segment
-            .states
-            .get(&region_id)
-            .is_some_and(|staged| staged.peer_id == peer_id)
-        {
-            self.staged_segment.discard_regions(|id| id == region_id);
-        }
+        self.progress_buffer.cancel(region_id, peer_id);
     }
 
     fn prepare_export(&mut self, advance: ExportAdvance) {
-        let resources = self.resources.clone();
         #[allow(clippy::result_large_err)]
         let result: Result<()> = (|| {
-            let Some(region_state) = load_last_peer_state(&resources.raft, advance.peer_id) else {
-                self.cancel(advance.region_id, advance.peer_id);
-                return Ok(());
-            };
-            if region_state.state == PeerState::Tombstone
-                || region_state.get_region().id != advance.region_id
-            {
-                self.cancel(advance.region_id, advance.peer_id);
-                return Ok(());
-            }
-            if region_state.state != PeerState::Normal {
-                self.cancel(advance.region_id, advance.peer_id);
-                return Err(box_err!("raft log export peer is not ready"));
-            }
-            let region = region_state.get_region();
-            let truncated_index = resources
+            let truncated_index = self
+                .resources
                 .raft
                 .get_truncated_index(advance.peer_id)
                 .unwrap_or_default();
-            let cached = self.region_progress.get(&advance.region_id).cloned();
-            let progress = match cached {
-                Some(progress)
-                    if progress.peer_id == advance.peer_id
-                        && progress.state.exported_index >= truncated_index
-                        && export_state_matches_region(&progress.state, region) =>
-                {
-                    Some(progress)
-                }
-                Some(progress) => {
-                    self.cancel(advance.region_id, progress.peer_id);
-                    None
-                }
-                None => None,
-            };
-            let has_cached_progress = progress.is_some();
-            let mut state = match progress {
-                Some(progress) => progress.state,
-                None => load_export_state(&resources.raft, advance.peer_id)?.unwrap_or_default(),
-            };
-            if state.base_segment_id != 0
-                && (state.end_segment_id < state.base_segment_id
-                    || state.exported_index < truncated_index
-                    || !export_state_matches_region(&state, region))
-            {
-                // Invalidate an old epoch before waiting for its replacement. Backup readers
-                // must never observe a stale range while the new epoch is waiting for its
-                // initial-flush baseline.
-                state = invalid_state(region, truncated_index);
-                apply_export_state(&resources.raft, advance.peer_id, state.clone())?;
-            } else if state.base_segment_id == 0
-                && (state.exported_index < truncated_index
-                    || !export_state_matches_region(&state, region))
-            {
-                state = invalid_state(region, truncated_index);
-            }
-
-            let has_baseline = has_cached_progress || state.base_segment_id != 0;
-            if has_baseline && state.exported_index >= advance.durable_commit_index {
-                if state.base_segment_id != 0 {
-                    self.router.send_casual_msg(
-                        state.region_id,
-                        CasualMessage::RaftLogExportState(state.clone()),
-                    );
-                }
-                self.region_progress.insert(
-                    advance.region_id,
-                    RegionExportProgress {
-                        peer_id: advance.peer_id,
-                        state,
-                    },
-                );
-                return Ok(());
-            }
-
             let Some(shard_meta) =
-                load_export_shard_meta(&resources.raft, advance, region, truncated_index)
+                load_export_shard_meta(&self.resources.raft, advance, truncated_index)
             else {
                 return Err(box_err!("raft log export shard metadata is not ready"));
             };
+            let region = region_from_shard_meta(&shard_meta);
+            self.progress_buffer
+                .load(&self.resources.raft, advance, &region, truncated_index)?;
+            let progress = self
+                .progress_buffer
+                .progress
+                .get(&advance.region_id)
+                .unwrap();
+            let has_baseline = progress.has_baseline();
+            if has_baseline && progress.state.exported_index >= advance.durable_commit_index {
+                return Ok(());
+            }
 
-            let mut baseline = None;
             if !has_baseline {
-                let mut term = shard_meta
-                    .get_property(TERM_KEY)
-                    .ok_or_else(|| -> crate::Error { box_err!("missing snapshot term") })?;
-                let snapshot_data = encode_snap_data(region, &shard_meta.to_change_set());
-                let new_baseline = baseline_from_snapshot(
-                    region.id,
-                    shard_meta.data_sequence,
-                    term.get_u64_le(),
-                    snapshot_data,
-                )?;
-                let dependencies = baseline_dependencies(&new_baseline.snapshot_data)?
-                    .iter()
-                    .map(|dependency| (dependency.file_type, dependency.file_id))
-                    .collect::<BTreeSet<_>>();
-
-                state.region_id = region.id;
-                state.exported_index = shard_meta.data_sequence;
-                state.epoch_version = region.get_region_epoch().version;
-                state.start_key = region.start_key.clone();
-                state.end_key = region.end_key.clone();
-                state.dependency_objects = to_dependencies(dependencies).into();
-                baseline = Some(new_baseline);
+                self.create_baseline(&region, &shard_meta)?;
             }
-
-            let mut records = Vec::new();
-            if state.exported_index < advance.durable_commit_index {
-                let mut entries = Vec::new();
-                resources.raft.fetch_raft_entries_to(
-                    advance.peer_id,
-                    state.exported_index + 1,
-                    advance.durable_commit_index + 1,
-                    None,
-                    &mut entries,
-                    None,
-                )?;
-                if entries.is_empty() || entries[0].index != state.exported_index + 1 {
-                    if baseline.is_none() {
-                        return Err(box_err!(
-                            "raft log export entry {} is not available",
-                            state.exported_index + 1
-                        ));
-                    }
-                } else {
-                    let tag = PeerTag::new(
-                        resources.raft.get_engine_id(),
-                        RegionIdVer::new(region.id, region.get_region_epoch().version),
-                    );
-                    let mut encryption_state = encryption_state_from_shard_properties(
-                        &shard_meta.get_properties_pb(),
-                        resources.encryption_key_manager.clone(),
-                        &resources.master_key,
-                        Some(shard_meta.range.keyspace_id),
-                    );
-                    let mut dependencies = state
-                        .dependency_objects
-                        .iter()
-                        .map(|dependency| (dependency.file_type, dependency.file_id))
-                        .collect::<BTreeSet<_>>();
-                    let mut decryption_buf = Vec::new();
-                    records.reserve(entries.len());
-                    for entry in &entries {
-                        for dependency in entry_dependencies(
-                            tag,
-                            entry,
-                            &mut encryption_state,
-                            &mut decryption_buf,
-                        )? {
-                            dependencies.insert((dependency.file_type, dependency.file_id));
-                        }
-                        records.push(record_entry(state.region_id, entry));
-                    }
-                    state.exported_index = entries.last().unwrap().index;
-                    state.dependency_objects = to_dependencies(dependencies).into();
-                }
-            }
-
-            let records_empty = records.is_empty();
-            let baseline_staged = baseline.is_some();
-            let exported_index = state.exported_index;
-            if let Some(baseline) = baseline {
-                self.staged_segment
-                    .stage_baseline(advance.peer_id, baseline, state.clone());
-            }
-            if !records_empty {
-                self.staged_segment
-                    .stage_entries(advance.peer_id, records, state.clone());
-            }
-            if baseline_staged || !records_empty {
-                self.region_progress.insert(
-                    advance.region_id,
-                    RegionExportProgress {
-                        peer_id: advance.peer_id,
-                        state,
-                    },
-                );
-            }
-            if exported_index < advance.durable_commit_index {
-                return Err(box_err!(
-                    "raft log export entry {} is not available",
-                    exported_index + 1
-                ));
-            }
-            Ok(())
+            let resources = &self.resources;
+            self.progress_buffer.advance(advance, |low, high| {
+                resources.fetch_entries(advance.peer_id, &region, &shard_meta, low, high)
+            })
         })();
 
         if let Err(err) = result {
@@ -859,11 +815,8 @@ impl RaftLogExportRunner {
 
     fn start_publish(&mut self, callbacks: Vec<Callback<Result<()>>>) {
         debug_assert!(self.publish.is_none());
-        debug_assert!(!self.staged_segment.is_empty());
-        let staged_segment = std::mem::replace(
-            &mut self.staged_segment,
-            StagedSegmentState::new(self.resources.cluster_id),
-        );
+        debug_assert!(!self.progress_buffer.is_empty());
+        let staged_segment = self.progress_buffer.freeze();
         self.publish = Some(PublishLifecycle {
             callbacks,
             retry: None,
@@ -891,45 +844,13 @@ impl RaftLogExportRunner {
             .expect("raft log export publish lifecycle is missing");
         match outcome {
             PublishOutcome::Published(completed) => {
-                let result: Result<Vec<bool>> = (|| {
-                    let mut wb = rfengine::WriteBatch::new();
-                    for completed in &completed {
-                        write_export_state(&mut wb, completed.peer_id, &completed.state)?;
-                    }
-                    self.resources.raft.apply(&wb);
-                    let mut applied = Vec::with_capacity(completed.len());
-                    for completed in &completed {
-                        applied.push(
-                            load_export_state(&self.resources.raft, completed.peer_id)?.as_ref()
-                                == Some(&completed.state),
-                        );
-                    }
-                    Ok(applied)
-                })();
+                let result = RegionExportProgress::save(&self.resources.raft, &completed);
                 let callback_error = match result {
                     Ok(applied) => {
                         for (completed, applied) in completed.iter().zip(applied) {
                             if !applied {
                                 self.cancel(completed.state.region_id, completed.peer_id);
                                 continue;
-                            }
-                            if let Some(progress) = self
-                                .region_progress
-                                .get_mut(&completed.state.region_id)
-                                .filter(|progress| progress.peer_id == completed.peer_id)
-                            {
-                                inherit_published_segment_ids(
-                                    &mut progress.state,
-                                    &completed.state,
-                                );
-                            }
-                            if let Some(staged) = self
-                                .staged_segment
-                                .states
-                                .get_mut(&completed.state.region_id)
-                                .filter(|staged| staged.peer_id == completed.peer_id)
-                            {
-                                inherit_published_segment_ids(&mut staged.state, &completed.state);
                             }
                             self.router.send_casual_msg(
                                 completed.state.region_id,
@@ -955,7 +876,7 @@ impl RaftLogExportRunner {
                         callback(Ok(()));
                     }
                 }
-                if self.staged_segment.is_full(self.segment_target_size) {
+                if self.progress_buffer.is_full(self.segment_target_size) {
                     self.start_publish(Vec::new());
                 }
             }
@@ -985,14 +906,15 @@ impl Runnable for RaftLogExportRunner {
             RaftLogExportTask::Cancel { region_id, peer_id } => self.cancel(region_id, peer_id),
             RaftLogExportTask::Advance(advance) => {
                 self.prepare_export(advance);
-                if self.publish.is_none() && self.staged_segment.is_full(self.segment_target_size) {
+                if self.publish.is_none() && self.progress_buffer.is_full(self.segment_target_size)
+                {
                     self.start_publish(Vec::new());
                 }
             }
             RaftLogExportTask::Flush(callback) => {
                 if let Some(publish) = &mut self.publish {
                     publish.callbacks.push(callback);
-                } else if self.staged_segment.is_empty() {
+                } else if self.progress_buffer.is_empty() {
                     callback(Ok(()));
                 } else {
                     self.start_publish(vec![callback]);
@@ -1008,7 +930,7 @@ impl Runnable for RaftLogExportRunner {
             }
         }
         info!("raft log export worker stopped";
-            "staged_regions" => self.staged_segment.states.len());
+            "staged_regions" => self.progress_buffer.progress.len());
     }
 }
 
@@ -1028,6 +950,17 @@ impl RunnableWithTimer for RaftLogExportRunner {
     }
 }
 
+fn region_from_shard_meta(shard_meta: &ShardMeta) -> kvproto::metapb::Region {
+    let mut region = kvproto::metapb::Region::default();
+    region.id = shard_meta.id;
+    region.mut_region_epoch().version = shard_meta.ver;
+    region.start_key = encode_bytes_maybe_empty(&shard_meta.range.outer_start);
+    if shard_meta.range.outer_end.as_ref() != kvengine::GLOBAL_SHARD_END_KEY {
+        region.end_key = encode_bytes(&shard_meta.range.outer_end);
+    }
+    region
+}
+
 fn invalid_state(region: &kvproto::metapb::Region, truncated_index: u64) -> RegionExportState {
     let mut state = RegionExportState::new();
     state.region_id = region.id;
@@ -1041,17 +974,11 @@ fn invalid_state(region: &kvproto::metapb::Region, truncated_index: u64) -> Regi
 fn load_export_shard_meta(
     raft: &rfengine::RfEngine,
     advance: ExportAdvance,
-    region: &kvproto::metapb::Region,
     truncated_index: u64,
 ) -> Option<ShardMeta> {
     let shard_meta = load_engine_meta(raft, raft.get_engine_id(), advance.peer_id)?;
-    let raw_start_key = util::raw_start_key(region);
-    let raw_end_key = util::raw_end_key(region);
     if !shard_meta.initial_flushed()
-        || shard_meta.id != region.id
-        || shard_meta.ver != region.get_region_epoch().version
-        || shard_meta.range.outer_start.as_ref() != raw_start_key.as_slice()
-        || shard_meta.range.outer_end.as_ref() != raw_end_key.as_slice()
+        || shard_meta.id != advance.region_id
         || shard_meta.data_sequence < truncated_index
     {
         return None;
@@ -1106,6 +1033,7 @@ mod tests {
     use std::sync::Arc;
 
     use kvengine::dfs::InMemFs;
+    use kvenginepb::ChangeSet;
     use kvproto::metapb::{Region, RegionEpoch};
     use test_pd_client::TestPdClient;
 
@@ -1171,24 +1099,35 @@ mod tests {
     }
 
     #[test]
-    fn test_staged_segment_state_merges_regions() {
-        let mut staged_segment = StagedSegmentState::new(7);
+    fn test_progress_buffer_merges_regions() {
+        let mut progress_buffer = ProgressBuffer::new(7);
 
         let mut baseline = RaftLogBaseline::new();
         baseline.region_id = 1;
         baseline.index = 10;
+        let mut first_region = Region::default();
+        first_region.id = 1;
         let mut first_state = RegionExportState::new();
         first_state.region_id = 1;
         first_state.exported_index = 10;
-        staged_segment.stage_baseline(11, baseline, first_state.clone());
+        progress_buffer.progress.insert(
+            first_state.region_id,
+            RegionExportProgress {
+                peer_id: 11,
+                state: first_state,
+                baseline_staged: false,
+                estimated_size: 0,
+            },
+        );
+        progress_buffer.stage_baseline(&first_region, baseline);
 
         let mut first_entry = Entry::default();
         first_entry.index = 11;
-        first_state.exported_index = first_entry.index;
-        staged_segment.stage_entries(
-            11,
-            vec![record_entry(first_state.region_id, &first_entry)],
-            first_state,
+        progress_buffer.stage_entries(
+            first_region.id,
+            vec![record_entry(first_region.id, &first_entry)],
+            first_entry.index,
+            Vec::new(),
         );
 
         let mut second_state = RegionExportState::new();
@@ -1197,17 +1136,32 @@ mod tests {
         let mut second_entry = Entry::default();
         second_entry.index = 20;
         second_state.exported_index = second_entry.index;
-        staged_segment.stage_entries(
-            22,
-            vec![record_entry(second_state.region_id, &second_entry)],
-            second_state,
+        progress_buffer.progress.insert(
+            second_state.region_id,
+            RegionExportProgress {
+                peer_id: 22,
+                state: second_state,
+                baseline_staged: false,
+                estimated_size: 0,
+            },
+        );
+        progress_buffer.stage_entries(
+            2,
+            vec![record_entry(2, &second_entry)],
+            second_entry.index,
+            Vec::new(),
         );
 
-        assert_eq!(staged_segment.segment.baselines.len(), 1);
-        assert_eq!(staged_segment.segment.entries.len(), 2);
-        assert_eq!(staged_segment.states.len(), 2);
+        assert_eq!(progress_buffer.segment.baselines.len(), 1);
+        assert_eq!(progress_buffer.segment.entries.len(), 2);
+        assert_eq!(progress_buffer.progress.len(), 2);
 
-        let mut completed = staged_segment
+        let frozen = progress_buffer.freeze();
+        assert!(progress_buffer.segment.baselines.is_empty());
+        assert!(progress_buffer.segment.entries.is_empty());
+        assert_eq!(progress_buffer.progress.len(), 2);
+        assert_eq!(progress_buffer.progress[&1].state.exported_index, 11);
+        let mut completed = frozen
             .complete_states(42)
             .into_iter()
             .map(|completed| {
@@ -1223,11 +1177,9 @@ mod tests {
         completed.sort_unstable();
         assert_eq!(completed, vec![(1, 11, 42, 42, 11), (2, 22, 8, 42, 20)]);
 
-        staged_segment.discard_regions(|region_id| region_id == 1);
-        assert_eq!(staged_segment.segment.baselines.len(), 0);
-        assert_eq!(staged_segment.segment.entries.len(), 1);
-        assert_eq!(staged_segment.segment.entries[0].region_id, 2);
-        assert!(!staged_segment.states.contains_key(&1));
+        progress_buffer.cancel(1, 11);
+        assert_eq!(progress_buffer.segment.baselines.len(), 0);
+        assert!(!progress_buffer.progress.contains_key(&1));
     }
 
     #[test]
