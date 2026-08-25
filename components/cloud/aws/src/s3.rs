@@ -303,7 +303,10 @@ impl S3Storage {
     fn get_range(&self, name: &str, range: Option<String>) -> cloud::blob::BlobStream<'_> {
         let key = self.maybe_prefix_key(name);
         let bucket = self.config.bucket.bucket.clone();
-        debug!("read file from s3 storage"; "key" => %key);
+        // Callers can carry request-time credentials and user object names.
+        // Keep the shared storage layer from bypassing their redacted logging
+        // boundary.
+        debug!("read file from s3 storage"; "key_bytes" => key.len());
 
         let async_read = self
             .client

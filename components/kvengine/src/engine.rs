@@ -17,7 +17,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::BufMut;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
@@ -46,12 +45,12 @@ use crate::{
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
-        BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
+        BoundedDataSet, SnapVersion,
         columnar::ColumnarMetaCache,
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
-        sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
+        sstable::{BlockCache, parse_file_id},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
@@ -1056,16 +1055,11 @@ impl EngineCore {
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut tbl_cnt = 0;
-        let block_size = self.opts.table_builder_options.block_size;
-        let max_table_size = self.opts.table_builder_options.max_table_size;
-        let zstd_compression_lvl = self.opts.table_builder_options.compression_lvl;
-        let checksum_type = self.comp_client.checksum_type;
-        let mut builder = table::sstable::Builder::new(
-            0,
-            block_size,
-            ZSTD_COMPRESSION,
-            zstd_compression_lvl,
-            checksum_type,
+        let build_options = LegacyIngestFileBuildOptions::new(
+            self.opts.table_builder_options.block_size,
+            self.opts.table_builder_options.max_table_size,
+            self.opts.table_builder_options.compression_lvl,
+            self.comp_client.checksum_type,
             shard.try_get_encryption_key()?,
         );
         let mut fids = vec![];
@@ -1077,76 +1071,56 @@ impl EngineCore {
             ingest_files.mut_blob_creates().push(blob_create);
         }
 
-        // Tracks the previous output SST's biggest user key, to assert the cut
-        // never splits a key's versions across two files (see fn doc).
-        #[cfg(debug_assertions)]
-        let mut prev_file_biggest: Option<Vec<u8>> = None;
-        iter.rewind();
-        while iter.valid() {
-            if fids.is_empty() {
-                fids = self.id_allocator.alloc_id(10)?;
-            }
-            let id = fids.pop().unwrap();
-            builder.reset(id);
-            while iter.valid() {
-                builder.add(iter.key(), &iter.value(), None)?;
-                iter.next();
-                // Cut by size only — safe because the source is single-version
-                // per key (see fn doc); a cut never splits a key's versions.
-                if builder.estimated_size() > max_table_size || !iter.valid() {
-                    info!("builder estimated_size {}", builder.estimated_size());
-                    let mut buf = Vec::with_capacity(builder.estimated_size());
-                    let res = builder.finish(0, &mut buf)?;
-                    #[cfg(debug_assertions)]
-                    {
-                        debug_assert!(
-                            prev_file_biggest.as_deref() != Some(res.smallest.as_slice()),
-                            "a user key's versions must not span two output SSTs"
-                        );
-                        prev_file_biggest = Some(res.biggest.clone());
-                    }
-                    let level = level_snapshot.get_ingest_level(DataBound::new(
-                        InnerKey::from_inner_buf(&res.smallest),
-                        InnerKey::from_inner_buf(&res.biggest),
-                        true,
-                    ));
-                    if level == 0 {
-                        let mut offsets = vec![buf.len() as u32; NUM_CFS];
-                        offsets[0] = 0;
-                        for offset in offsets {
-                            buf.put_u32_le(offset);
-                        }
-                        buf.put_u64_le(snap_version.into_inner());
-                        buf.put_u32_le(NUM_CFS as u32);
-                        buf.put_u32_le(MAGIC_NUMBER);
-                        let l0_create =
-                            new_l0_create_pb(id, res.smallest, res.biggest, buf.len() as u32);
-                        ingest_files.mut_l0_creates().push(l0_create);
-                    } else {
-                        let tbl_create = new_table_create_pb(
-                            id,
-                            level,
-                            0,
-                            res.smallest,
-                            res.biggest,
-                            res.meta_offset,
-                        );
-                        ingest_files.mut_table_creates().push(tbl_create);
-                    }
-                    tbl_cnt += 1;
-                    let fs = self.fs.clone();
-                    let atx = tx.clone();
-                    self.fs.get_runtime().spawn(async move {
-                        if let Err(err) = fs.create(id, buf.into(), opts).await {
-                            atx.send(Err(err)).unwrap();
-                        } else {
-                            atx.send(Ok(())).unwrap();
-                        }
-                    });
-                    break;
+        build_legacy_ingest_files(
+            iter,
+            &build_options,
+            || {
+                if fids.is_empty() {
+                    fids = self.id_allocator.alloc_id(10)?;
                 }
-            }
-        }
+                Ok(fids.pop().unwrap())
+            },
+            |bound| {
+                let level = level_snapshot.get_ingest_level(bound);
+                if level == 0 {
+                    CseSstKind::L0 { snap_version }
+                } else {
+                    CseSstKind::Table { level }
+                }
+            },
+            |file| {
+                let BuiltCseSst {
+                    id,
+                    data,
+                    smallest,
+                    biggest,
+                    meta_offset,
+                    kind,
+                } = file;
+                match kind {
+                    CseSstKind::L0 { .. } => {
+                        let l0_create = new_l0_create_pb(id, smallest, biggest, data.len() as u32);
+                        ingest_files.mut_l0_creates().push(l0_create);
+                    }
+                    CseSstKind::Table { level } => {
+                        let table_create =
+                            new_table_create_pb(id, level, 0, smallest, biggest, meta_offset);
+                        ingest_files.mut_table_creates().push(table_create);
+                    }
+                }
+                tbl_cnt += 1;
+                let fs = self.fs.clone();
+                let atx = tx.clone();
+                self.fs.get_runtime().spawn(async move {
+                    if let Err(err) = fs.create(id, data, opts).await {
+                        atx.send(Err(err)).unwrap();
+                    } else {
+                        atx.send(Ok(())).unwrap();
+                    }
+                });
+                Ok(())
+            },
+        )?;
         let mut errs = vec![];
         for _ in 0..tbl_cnt {
             if let Err(err) = rx.recv().unwrap() {
@@ -1887,6 +1861,191 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::{DataBound, InnerKey, table::Iterator as _};
+
+    struct LegacyIngestTestIterator {
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        index: usize,
+    }
+
+    impl LegacyIngestTestIterator {
+        fn new(entries: &[(&[u8], &[u8])]) -> Self {
+            Self {
+                entries: entries
+                    .iter()
+                    .map(|(key, value)| (key.to_vec(), value.to_vec()))
+                    .collect(),
+                index: 0,
+            }
+        }
+    }
+
+    impl table::Iterator for LegacyIngestTestIterator {
+        fn next(&mut self) {
+            self.index += 1;
+        }
+
+        fn next_version(&mut self) -> bool {
+            unreachable!()
+        }
+
+        fn rewind(&mut self) {
+            self.index = 0;
+        }
+
+        fn seek(&mut self, _: InnerKey<'_>) {
+            unreachable!()
+        }
+
+        fn key(&self) -> InnerKey<'_> {
+            InnerKey::from_inner_buf(&self.entries[self.index].0)
+        }
+
+        fn value(&self) -> table::Value {
+            table::Value::new_with_version(&self.entries[self.index].1, 42)
+        }
+
+        fn valid(&self) -> bool {
+            self.index < self.entries.len()
+        }
+    }
+
+    fn read_legacy_ingest_test_file(engine: &Engine, id: u64, shard_ver: u64) -> bytes::Bytes {
+        engine
+            .fs
+            .get_runtime()
+            .block_on(
+                engine
+                    .fs
+                    .read_file(id, dfs::Options::default().with_shard(1, shard_ver)),
+            )
+            .unwrap()
+    }
+
+    fn assert_legacy_ingest_table(
+        id: u64,
+        data: bytes::Bytes,
+        expected_key: &[u8],
+        expected_value: &[u8],
+    ) {
+        let table = table::sstable::SsTable::new(
+            Arc::new(table::file::InMemFile::new(id, data)),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let mut iter = table.new_iterator(false, false);
+        iter.rewind();
+        assert!(iter.valid());
+        assert_eq!(expected_key, &*iter.key());
+        assert_eq!(iter.value().version, 42);
+        assert_eq!(iter.value().get_value(), expected_value);
+        iter.next();
+        assert!(!iter.valid());
+    }
+
+    #[test]
+    fn test_build_ingest_files_builds_bottom_level_tables() {
+        let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+            false,
+            crate::test_engine::DEF_BLOCK_SIZE,
+            "",
+            |options| options.table_builder_options.max_table_size = 0,
+        );
+        let shard = engine.get_shard(1).unwrap();
+        let mut iter =
+            LegacyIngestTestIterator::new(&[(b"1000", b"value-1"), (b"2000", b"value-2")]);
+        let ingest_id = b"legacy-ingest-id".to_vec();
+
+        let change_set = engine
+            .build_ingest_files(
+                shard.id,
+                shard.ver,
+                &mut iter,
+                ingest_id.clone(),
+                ShardMeta::default(),
+            )
+            .unwrap();
+
+        assert_eq!(change_set.get_shard_id(), shard.id);
+        assert_eq!(change_set.get_shard_ver(), shard.ver);
+        let ingest_files = change_set.get_ingest_files();
+        assert_eq!(
+            ingest_files.get_properties().get_keys(),
+            &[INGEST_ID_KEY.to_owned()]
+        );
+        assert_eq!(ingest_files.get_properties().get_values(), &[ingest_id]);
+        assert!(ingest_files.get_l0_creates().is_empty());
+        assert!(ingest_files.get_blob_creates().is_empty());
+
+        let tables = ingest_files.get_table_creates();
+        assert_eq!(tables.len(), 2);
+        for (table, (id, key, value)) in tables.iter().zip([
+            (10, b"1000".as_slice(), b"value-1".as_slice()),
+            (9, b"2000".as_slice(), b"value-2".as_slice()),
+        ]) {
+            assert_eq!(table.get_id(), id);
+            assert_eq!(table.get_level(), WRITE_CF_BOTTOM_LEVEL);
+            assert_eq!(table.get_cf(), WRITE_CF as i32);
+            assert_eq!(table.get_smallest(), key);
+            assert_eq!(table.get_biggest(), key);
+            assert!(table.get_meta_offset() > 0);
+
+            let data = read_legacy_ingest_test_file(&engine, id, shard.ver);
+            assert_legacy_ingest_table(id, data, key, value);
+        }
+    }
+
+    #[test]
+    fn test_build_ingest_files_wraps_overlapping_output_as_l0() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let mut data_builder = ShardDataBuilder::new(shard.get_data());
+        data_builder.set_l0_tbls(vec![legacy_ingest_test_l0(100)]);
+        shard.set_data(data_builder.build());
+        let snap_version = shard.load_mem_table_snap_version();
+        let mut iter = LegacyIngestTestIterator::new(&[(b"1500", b"overlapping-value")]);
+
+        let change_set = engine
+            .build_ingest_files(
+                shard.id,
+                shard.ver,
+                &mut iter,
+                b"legacy-ingest-id".to_vec(),
+                ShardMeta::default(),
+            )
+            .unwrap();
+
+        let ingest_files = change_set.get_ingest_files();
+        assert!(ingest_files.get_table_creates().is_empty());
+        let l0_creates = ingest_files.get_l0_creates();
+        assert_eq!(l0_creates.len(), 1);
+        let l0_create = &l0_creates[0];
+        assert_eq!(l0_create.get_id(), 10);
+        assert_eq!(l0_create.get_smallest(), b"1500");
+        assert_eq!(l0_create.get_biggest(), b"1500");
+
+        let data = read_legacy_ingest_test_file(&engine, l0_create.get_id(), shard.ver);
+        assert_eq!(l0_create.get_size() as usize, data.len());
+        let l0 = table::sstable::L0Table::new(
+            Arc::new(table::file::InMemFile::new(l0_create.get_id(), data)),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(l0.snap_version(), snap_version);
+        let table = l0.get_cf(WRITE_CF).as_ref().unwrap();
+        let mut output_iter = table.new_iterator(false, false);
+        output_iter.rewind();
+        assert!(output_iter.valid());
+        assert_eq!(b"1500", &*output_iter.key());
+        assert_eq!(output_iter.value().version, 42);
+        assert_eq!(output_iter.value().get_value(), b"overlapping-value");
+        output_iter.next();
+        assert!(!output_iter.valid());
+    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {

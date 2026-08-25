@@ -1,6 +1,6 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::{error::Error as StdError, future::Future, sync::Arc, time::Duration};
+use std::{convert::TryFrom, error::Error as StdError, future::Future, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
@@ -9,11 +9,12 @@ use dashmap::DashMap;
 use flate2::{Compression, write::GzEncoder};
 use http::{
     HeaderValue, Method, Request, Response, StatusCode,
-    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+    header::{ACCEPT_ENCODING, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
     request::Parts,
 };
 use hyper::{
     Body,
+    body::HttpBody,
     server::accept::Accept,
     service::{make_service_fn, service_fn},
 };
@@ -35,6 +36,7 @@ use kvengine::{
     },
     txn_chunk_manager::TxnChunkManager,
 };
+use kvproto::classic_restorepb::{PrepareTaskErrorCode, PrepareTaskErrorV1, PrepareTaskResponseV1};
 use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
@@ -68,6 +70,12 @@ use tracker::{
 
 use crate::{
     Config,
+    classic_restore::{
+        ClassicRestoreRuntime, ClassicRestoreServiceError, MAX_PREPARE_REQUEST_BYTES,
+        PrepareExecutionError, PrepareRequestError, PrepareRequestErrorKind,
+        PublishedPrepareExecution, SourceBackendCapability, ValidatedPrepareTask,
+        decode_prepare_task_request,
+    },
     encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
     metrics::*,
@@ -112,6 +120,7 @@ pub(crate) struct Context {
     pub rsmeter_pubsub_service: resource_metering::PubSubService,
     pub strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
     pub strict_file_memory_quota_wait_timeout: Duration,
+    pub classic_restore: Option<Arc<ClassicRestoreRuntime>>,
 }
 
 impl Context {
@@ -190,6 +199,9 @@ where
                     match path.as_ref() {
                         "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
                         "/compact" => handle_compaction(ctx, req).await,
+                        CLASSIC_RESTORE_PREPARE_PATH => {
+                            handle_classic_restore_prepare(ctx.classic_restore.clone(), req).await
+                        }
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
                                 .await
@@ -234,6 +246,423 @@ where
         }
     }));
     Box::new(server)
+}
+
+const CLASSIC_RESTORE_PREPARE_PATH: &str = "/classic-restore/v1/prepare";
+
+struct PrepareHttpSuccess {
+    prepare_execution_id: u64,
+    prepared_result_hash: [u8; 32],
+}
+
+impl From<PublishedPrepareExecution> for PrepareHttpSuccess {
+    fn from(published: PublishedPrepareExecution) -> Self {
+        Self {
+            prepare_execution_id: published.prepare_execution_id(),
+            prepared_result_hash: published.prepared_result_hash(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum BoundedBodyError {
+    TooLarge,
+    Transport(hyper::Error),
+}
+
+async fn handle_classic_restore_prepare(
+    runtime: Option<Arc<ClassicRestoreRuntime>>,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    let _request_timer = CLASSIC_RESTORE_PREPARE_REQUEST_DURATION.start_timer();
+    let mut request_metric = PrepareRequestMetricGuard::default();
+    let result = if let Some(runtime) = runtime {
+        let source_capability = runtime.source_capability();
+        handle_classic_restore_prepare_with(req, source_capability, move |task| {
+            let runtime = runtime.clone();
+            async move { runtime.prepare(task).await.map(PrepareHttpSuccess::from) }
+        })
+        .await
+    } else {
+        // Disabled means the endpoint has no process resources. In particular,
+        // return before polling a potentially streaming request body.
+        Ok(prepare_error_response(
+            StatusCode::NOT_FOUND,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported,
+            "classic restore prepare endpoint is unavailable",
+        ))
+    };
+    request_metric.finish_from_response(&result);
+    result
+}
+
+async fn handle_classic_restore_prepare_with<F, Fut>(
+    req: Request<Body>,
+    source_capability: SourceBackendCapability,
+    prepare: F,
+) -> hyper::Result<Response<Body>>
+where
+    F: FnOnce(ValidatedPrepareTask) -> Fut,
+    Fut: Future<Output = Result<PrepareHttpSuccess, ClassicRestoreServiceError>>,
+{
+    if req.method() != Method::POST {
+        let mut response = prepare_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+            "classic restore prepare endpoint only accepts POST",
+        );
+        response
+            .headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("POST"));
+        return Ok(response);
+    }
+    if !req.headers().is_content_type_protobuf() {
+        return Ok(prepare_error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+            "classic restore prepare request must use application/protobuf",
+        ));
+    }
+
+    match content_length(req.headers()) {
+        Ok(Some(length)) if length > MAX_PREPARE_REQUEST_BYTES => {
+            return Ok(prepare_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+                "classic restore prepare request body is too large",
+            ));
+        }
+        Ok(_) => {}
+        Err(()) => {
+            return Ok(prepare_error_response(
+                StatusCode::BAD_REQUEST,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+                "invalid classic restore prepare content length",
+            ));
+        }
+    }
+
+    let raw_request = match read_bounded_body(req.into_body(), MAX_PREPARE_REQUEST_BYTES).await {
+        Ok(body) => body,
+        Err(BoundedBodyError::TooLarge) => {
+            return Ok(prepare_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+                "classic restore prepare request body is too large",
+            ));
+        }
+        // A broken HTTP body is a transport failure, not an invalid immutable
+        // TaskSpec. No admission occurred, so BR may retry the same E.
+        Err(BoundedBodyError::Transport(error)) => return Err(error),
+    };
+    let decoded = decode_prepare_task_request(&raw_request, source_capability);
+    // Runtime credentials and cipher material are request-scoped. Do not retain
+    // a second copy of their serialized representation while the long-running
+    // execution is queued or running.
+    drop(raw_request);
+    let task = match decoded {
+        Ok(task) => task,
+        Err(error) => return Ok(prepare_request_error_response(&error)),
+    };
+    let expected_execution_id = task.identity().prepare_execution_id();
+
+    match prepare(task).await {
+        Ok(success) if success.prepare_execution_id == expected_execution_id => {
+            Ok(prepare_success_response(success))
+        }
+        Ok(_) => Ok(prepare_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInternal,
+            "classic restore prepare service returned an invalid execution identity",
+        )),
+        Err(error) => Ok(prepare_service_error_response(&error)),
+    }
+}
+
+fn content_length(headers: &http::HeaderMap) -> Result<Option<usize>, ()> {
+    let mut values = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    // Multiple values are rejected instead of selecting one interpretation at
+    // this security-sensitive body boundary.
+    if values.next().is_some() {
+        return Err(());
+    }
+    let length = value
+        .to_str()
+        .map_err(|_| ())?
+        .parse::<u64>()
+        .map_err(|_| ())?;
+    usize::try_from(length).map(Some).map_err(|_| ())
+}
+
+async fn read_bounded_body(mut body: Body, limit: usize) -> Result<Vec<u8>, BoundedBodyError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(BoundedBodyError::Transport)?;
+        let next_len = bytes
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(BoundedBodyError::TooLarge)?;
+        if next_len > limit {
+            return Err(BoundedBodyError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn prepare_success_response(success: PrepareHttpSuccess) -> Response<Body> {
+    let mut response = PrepareTaskResponseV1::new();
+    response.set_prepare_execution_id(success.prepare_execution_id);
+    response.set_prepared_result_hash(success.prepared_result_hash.to_vec());
+    let mut response = protobuf_response(StatusCode::OK, &response);
+    response
+        .extensions_mut()
+        .insert(PrepareRequestMetricResult::Success);
+    response
+}
+
+fn prepare_request_error_response(error: &PrepareRequestError) -> Response<Body> {
+    let (status, code) = prepare_request_error_mapping(error.kind());
+    prepare_error_response(status, code, error.safe_message())
+}
+
+fn prepare_request_error_mapping(
+    kind: PrepareRequestErrorKind,
+) -> (StatusCode, PrepareTaskErrorCode) {
+    match kind {
+        PrepareRequestErrorKind::InvalidArgument => (
+            StatusCode::BAD_REQUEST,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+        ),
+        PrepareRequestErrorKind::Unsupported => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported,
+        ),
+        PrepareRequestErrorKind::SourceBackendMismatch => (
+            StatusCode::CONFLICT,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeSourceBackendMismatch,
+        ),
+        PrepareRequestErrorKind::Internal => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInternal,
+        ),
+    }
+}
+
+fn prepare_service_error_response(error: &ClassicRestoreServiceError) -> Response<Body> {
+    let (status, code, safe_message) = match error {
+        ClassicRestoreServiceError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeBusy,
+            "classic restore prepare service is busy",
+        ),
+        ClassicRestoreServiceError::Conflict => (
+            StatusCode::CONFLICT,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeConflict,
+            "classic restore prepare execution conflicts with an existing request",
+        ),
+        ClassicRestoreServiceError::Internal => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInternal,
+            "classic restore prepare service failed internally",
+        ),
+        ClassicRestoreServiceError::Pipeline(pipeline) => {
+            return prepare_pipeline_error_response(pipeline);
+        }
+    };
+    prepare_error_response(status, code, safe_message)
+}
+
+fn prepare_pipeline_error_response(error: &PrepareExecutionError) -> Response<Body> {
+    let (status, code, safe_message) = match error {
+        PrepareExecutionError::InvalidInput { .. } => (
+            StatusCode::BAD_REQUEST,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+            "invalid classic restore prepare execution input",
+        ),
+        PrepareExecutionError::TargetMismatch { .. } => (
+            StatusCode::CONFLICT,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeTargetMismatch,
+            "classic restore prepare target does not match this worker",
+        ),
+        PrepareExecutionError::Unsupported { .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported,
+            "unsupported classic restore prepare execution",
+        ),
+        PrepareExecutionError::Conflict { .. } => (
+            StatusCode::CONFLICT,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeConflict,
+            "classic restore prepare output conflicts with an existing object",
+        ),
+        PrepareExecutionError::Corruption { .. } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeCorruption,
+            "classic restore prepare found corrupt durable output",
+        ),
+        PrepareExecutionError::Cancelled => (
+            StatusCode::CONFLICT,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeCancelled,
+            "classic restore prepare execution was cancelled",
+        ),
+        PrepareExecutionError::Dependency { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeExecutionFailed,
+            "classic restore prepare dependency failed",
+        ),
+        PrepareExecutionError::SourceOrBuild { .. } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            PrepareTaskErrorCode::PrepareTaskErrorCodeExecutionFailed,
+            "classic restore prepare source or build failed",
+        ),
+    };
+    prepare_error_response(status, code, safe_message)
+}
+
+fn prepare_error_response(
+    status: StatusCode,
+    code: PrepareTaskErrorCode,
+    safe_message: &'static str,
+) -> Response<Body> {
+    let mut error = PrepareTaskErrorV1::new();
+    error.set_code(code);
+    error.set_safe_message(safe_message.to_owned());
+    let mut response = protobuf_response(status, &error);
+    response
+        .extensions_mut()
+        .insert(prepare_request_metric_result(code));
+    response
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareRequestMetricResult {
+    Success,
+    Unspecified,
+    InvalidArgument,
+    Unsupported,
+    Busy,
+    ExecutionFailed,
+    Cancelled,
+    Conflict,
+    Corruption,
+    Internal,
+    TargetMismatch,
+    SourceBackendMismatch,
+}
+
+struct PrepareRequestMetricGuard {
+    result: PrepareRequestMetricResult,
+}
+
+impl Default for PrepareRequestMetricGuard {
+    fn default() -> Self {
+        Self {
+            result: PrepareRequestMetricResult::Unspecified,
+        }
+    }
+}
+
+impl PrepareRequestMetricGuard {
+    fn finish_from_response(&mut self, result: &hyper::Result<Response<Body>>) {
+        if let Ok(response) = result {
+            self.result = response
+                .extensions()
+                .get::<PrepareRequestMetricResult>()
+                .copied()
+                .unwrap_or(PrepareRequestMetricResult::Unspecified);
+        }
+    }
+}
+
+impl Drop for PrepareRequestMetricGuard {
+    fn drop(&mut self) {
+        record_prepare_request_result(self.result);
+    }
+}
+
+fn prepare_request_metric_result(code: PrepareTaskErrorCode) -> PrepareRequestMetricResult {
+    match code {
+        PrepareTaskErrorCode::PrepareTaskErrorCodeUnspecified => {
+            PrepareRequestMetricResult::Unspecified
+        }
+        PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument => {
+            PrepareRequestMetricResult::InvalidArgument
+        }
+        PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported => {
+            PrepareRequestMetricResult::Unsupported
+        }
+        PrepareTaskErrorCode::PrepareTaskErrorCodeBusy => PrepareRequestMetricResult::Busy,
+        PrepareTaskErrorCode::PrepareTaskErrorCodeExecutionFailed => {
+            PrepareRequestMetricResult::ExecutionFailed
+        }
+        PrepareTaskErrorCode::PrepareTaskErrorCodeCancelled => {
+            PrepareRequestMetricResult::Cancelled
+        }
+        PrepareTaskErrorCode::PrepareTaskErrorCodeConflict => PrepareRequestMetricResult::Conflict,
+        PrepareTaskErrorCode::PrepareTaskErrorCodeCorruption => {
+            PrepareRequestMetricResult::Corruption
+        }
+        PrepareTaskErrorCode::PrepareTaskErrorCodeInternal => PrepareRequestMetricResult::Internal,
+        PrepareTaskErrorCode::PrepareTaskErrorCodeTargetMismatch => {
+            PrepareRequestMetricResult::TargetMismatch
+        }
+        PrepareTaskErrorCode::PrepareTaskErrorCodeSourceBackendMismatch => {
+            PrepareRequestMetricResult::SourceBackendMismatch
+        }
+    }
+}
+
+fn record_prepare_request_result(result: PrepareRequestMetricResult) {
+    match result {
+        PrepareRequestMetricResult::Success => CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.success.inc(),
+        PrepareRequestMetricResult::Unspecified => {
+            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.unspecified.inc()
+        }
+        PrepareRequestMetricResult::InvalidArgument => CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL
+            .invalid_argument
+            .inc(),
+        PrepareRequestMetricResult::Unsupported => {
+            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.unsupported.inc()
+        }
+        PrepareRequestMetricResult::Busy => CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.busy.inc(),
+        PrepareRequestMetricResult::ExecutionFailed => CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL
+            .execution_failed
+            .inc(),
+        PrepareRequestMetricResult::Cancelled => {
+            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.cancelled.inc()
+        }
+        PrepareRequestMetricResult::Conflict => {
+            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.conflict.inc()
+        }
+        PrepareRequestMetricResult::Corruption => {
+            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.corruption.inc()
+        }
+        PrepareRequestMetricResult::Internal => {
+            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.internal.inc()
+        }
+        PrepareRequestMetricResult::TargetMismatch => {
+            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.target_mismatch.inc()
+        }
+        PrepareRequestMetricResult::SourceBackendMismatch => CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL
+            .source_backend_mismatch
+            .inc(),
+    }
+}
+
+fn protobuf_response<M: Message>(status: StatusCode, message: &M) -> Response<Body> {
+    // These response messages contain only scalar fields and in-memory bytes;
+    // generated protobuf serialization cannot encounter external IO failures.
+    let body = message
+        .write_to_bytes()
+        .expect("serialize classic restore HTTP protobuf response");
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+        .body(Body::from(body))
+        .expect("build classic restore HTTP protobuf response")
 }
 
 // Helper function to spawn a task on the thread pool and await its result
@@ -957,13 +1386,30 @@ fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
 }
 
 #[cfg(test)]
+mod classic_restore_integration_tests;
+
+#[cfg(test)]
 mod tests {
-    use kvproto::coprocessor::Request;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use engine_traits::CF_WRITE;
+    use kvproto::{
+        brpb::{CipherInfo, S3, StorageBackend},
+        classic_restorepb as classic_wire,
+        coprocessor::Request as CopRequest,
+        encryptionpb::EncryptionMethod,
+        import_sstpb::{Range, RewriteRule},
+        kvrpcpb::ApiVersion,
+        metapb::RegionEpoch,
+    };
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
 
-    fn topn_request(limit: u64, partitioned: bool) -> Request {
+    fn topn_request(limit: u64, partitioned: bool) -> CopRequest {
         let mut topn = TopN::default();
         topn.set_limit(limit);
         if partitioned {
@@ -977,7 +1423,7 @@ mod tests {
         let mut dag = DagRequest::default();
         dag.mut_executors().push(executor);
 
-        let mut req = Request::default();
+        let mut req = CopRequest::default();
         req.set_tp(REQ_TYPE_DAG);
         req.set_data(dag.write_to_bytes().unwrap());
         req.set_paging_size(u32::MAX as u64);
@@ -1024,7 +1470,7 @@ mod tests {
 
     #[test]
     fn test_zero_threshold_keeps_malformed_dag_untouched() {
-        let mut req = Request::default();
+        let mut req = CopRequest::default();
         req.set_tp(REQ_TYPE_DAG);
         req.set_paging_size(u32::MAX as u64);
         req.set_data(vec![0xff]);
@@ -1036,7 +1482,7 @@ mod tests {
 
     #[test]
     fn test_finite_page_keeps_malformed_dag_untouched() {
-        let mut req = Request::default();
+        let mut req = CopRequest::default();
         req.set_tp(REQ_TYPE_DAG);
         req.set_paging_size(50_000);
         req.set_data(vec![0xff]);
@@ -1044,5 +1490,510 @@ mod tests {
         assert!(!set_topn_paging_size(&mut req, 50_000));
         assert_eq!(req.get_paging_size(), 50_000);
         assert_eq!(req.get_data(), &[0xff]);
+    }
+
+    fn prepare_s3_backend(with_credentials: bool) -> StorageBackend {
+        let mut s3 = S3::new();
+        s3.set_endpoint("https://s3.example.test".to_owned());
+        s3.set_region("test-1".to_owned());
+        s3.set_bucket("backup-bucket".to_owned());
+        s3.set_prefix("restore/source".to_owned());
+        s3.set_force_path_style(true);
+        s3.set_provider("aws".to_owned());
+        if with_credentials {
+            s3.set_access_key("prepare-access-marker".to_owned());
+            s3.set_secret_access_key("prepare-secret-marker".to_owned());
+            s3.set_session_token("prepare-session-marker".to_owned());
+        }
+        let mut backend = StorageBackend::new();
+        backend.set_s3(s3);
+        backend
+    }
+
+    fn valid_prepare_request_body() -> Vec<u8> {
+        let mut epoch = RegionEpoch::new();
+        epoch.set_conf_ver(7);
+        epoch.set_version(9);
+
+        let mut range = Range::new();
+        range.set_start(b"new/a".to_vec());
+        range.set_end(b"new/z".to_vec());
+        let mut rewrite = RewriteRule::new();
+        rewrite.set_old_key_prefix(b"old/".to_vec());
+        rewrite.set_new_key_prefix(b"new/".to_vec());
+        rewrite.set_new_timestamp(99);
+
+        let mut source = classic_wire::SourceSstV1::new();
+        source.set_name("prepare-object-marker/write.sst".to_owned());
+        source.set_length(128);
+        source.set_cf_name(CF_WRITE.to_owned());
+        source.set_range(range);
+        source.set_rewrite_rule(rewrite);
+        source.set_cipher_iv(b"prepare-iv-12345".to_vec());
+
+        let mut spec = classic_wire::ClassicRestoreTaskSpecV1::new();
+        spec.set_restore_id(b"restore-marker".to_vec());
+        spec.set_task_id(b"task-marker".to_vec());
+        spec.set_target_cluster_id(42);
+        spec.set_region_id(81);
+        spec.set_region_epoch(epoch);
+        spec.set_api_version(ApiVersion::V1);
+        spec.set_source_backend_binding(prepare_s3_backend(false));
+        spec.mut_source_ssts().push(source);
+
+        let mut runtime_access = classic_wire::RuntimeAccessV1::new();
+        runtime_access.set_storage_backend(prepare_s3_backend(true));
+        let mut cipher = CipherInfo::new();
+        cipher.set_cipher_type(EncryptionMethod::Aes256Ctr);
+        cipher.set_cipher_key(b"prepare-cipher-key-marker-123456".to_vec());
+        runtime_access.set_cipher_info(cipher);
+        let mut request = classic_wire::PrepareTaskRequestV1::new();
+        request.set_prepare_execution_id(17);
+        request.set_task_spec(spec.write_to_bytes().unwrap());
+        request.set_runtime_access(runtime_access);
+        request.write_to_bytes().unwrap()
+    }
+
+    fn prepare_http_request(method: Method, body: Body) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(CLASSIC_RESTORE_PREPARE_PATH)
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(body)
+            .unwrap()
+    }
+
+    async fn decode_prepare_error(response: Response<Body>) -> PrepareTaskErrorV1 {
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE).unwrap(),
+            CONTENT_TYPE_PROTOBUF
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        protobuf::parse_from_bytes(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_disabled_prepare_endpoint_does_not_read_body() {
+        let (_sender, body) = Body::channel();
+        let request = prepare_http_request(Method::POST, body);
+        let response = tokio::time::timeout(
+            Duration::from_millis(100),
+            handle_classic_restore_prepare(None, request),
+        )
+        .await
+        .expect("disabled endpoint must return without polling the body")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let error = decode_prepare_error(response).await;
+        assert_eq!(
+            error.get_code(),
+            PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_method_and_content_type_checks_do_not_call_service() {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_prepare = called.clone();
+        let request = prepare_http_request(Method::GET, Body::empty());
+        let response = handle_classic_restore_prepare_with(
+            request,
+            SourceBackendCapability::production(),
+            move |_| {
+                called_by_prepare.store(true, Ordering::SeqCst);
+                async { Err(ClassicRestoreServiceError::Internal) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers().get(ALLOW).unwrap(), "POST");
+        assert!(!called.load(Ordering::SeqCst));
+        let error = decode_prepare_error(response).await;
+        assert_eq!(
+            error.get_code(),
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument
+        );
+
+        let called_by_prepare = called.clone();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(CLASSIC_RESTORE_PREPARE_PATH)
+            .header(CONTENT_TYPE, "application/protobuf; charset=binary")
+            .body(Body::empty())
+            .unwrap();
+        let response = handle_classic_restore_prepare_with(
+            request,
+            SourceBackendCapability::production(),
+            move |_| {
+                called_by_prepare.store(true, Ordering::SeqCst);
+                async { Err(ClassicRestoreServiceError::Internal) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!called.load(Ordering::SeqCst));
+        let error = decode_prepare_error(response).await;
+        assert_eq!(
+            error.get_code(),
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_content_length_rejects_early_without_reading_body() {
+        let (_sender, body) = Body::channel();
+        let mut request = prepare_http_request(Method::POST, body);
+        request.headers_mut().insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&(MAX_PREPARE_REQUEST_BYTES + 1).to_string()).unwrap(),
+        );
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_prepare = called.clone();
+        let response = tokio::time::timeout(
+            Duration::from_millis(100),
+            handle_classic_restore_prepare_with(
+                request,
+                SourceBackendCapability::production(),
+                move |_| {
+                    called_by_prepare.store(true, Ordering::SeqCst);
+                    async { Err(ClassicRestoreServiceError::Internal) }
+                },
+            ),
+        )
+        .await
+        .expect("content length must reject before polling the body")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!called.load(Ordering::SeqCst));
+        let error = decode_prepare_error(response).await;
+        assert_eq!(
+            error.get_code(),
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bounded_body_rejects_stream_crossing_limit() {
+        let (mut sender, body) = Body::channel();
+        let sending = tokio::spawn(async move {
+            sender.send_data(Bytes::from_static(b"abc")).await.unwrap();
+            sender.send_data(Bytes::from_static(b"de")).await.unwrap();
+        });
+        assert!(matches!(
+            read_bounded_body(body, 4).await,
+            Err(BoundedBodyError::TooLarge)
+        ));
+        sending.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_prepare_body_transport_error_is_not_a_request_error() {
+        let (sender, body) = Body::channel();
+        sender.abort();
+        let request = prepare_http_request(Method::POST, body);
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_prepare = called.clone();
+
+        let result = handle_classic_restore_prepare_with(
+            request,
+            SourceBackendCapability::production(),
+            move |_| {
+                called_by_prepare.store(true, Ordering::SeqCst);
+                async { Err(ClassicRestoreServiceError::Internal) }
+            },
+        )
+        .await;
+
+        result.unwrap_err();
+        assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_chunked_body_crossing_limit_returns_413_before_admission() {
+        let (mut sender, body) = Body::channel();
+        let chunk = Bytes::from(vec![0; MAX_PREPARE_REQUEST_BYTES / 2 + 1]);
+        let second_chunk = chunk.clone();
+        let sending = tokio::spawn(async move {
+            sender.send_data(chunk).await.unwrap();
+            sender.send_data(second_chunk).await.unwrap();
+        });
+        let request = prepare_http_request(Method::POST, body);
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_prepare = called.clone();
+
+        let response = handle_classic_restore_prepare_with(
+            request,
+            SourceBackendCapability::production(),
+            move |_| {
+                called_by_prepare.store(true, Ordering::SeqCst);
+                async { Err(ClassicRestoreServiceError::Internal) }
+            },
+        )
+        .await
+        .unwrap();
+        sending.await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!called.load(Ordering::SeqCst));
+        let error = decode_prepare_error(response).await;
+        assert_eq!(
+            error.get_code(),
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_malformed_protobuf_is_invalid_argument() {
+        let request = prepare_http_request(Method::POST, Body::from(vec![0xff]));
+        let response = handle_classic_restore_prepare_with(
+            request,
+            SourceBackendCapability::production(),
+            |_| async { Err(ClassicRestoreServiceError::Internal) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = decode_prepare_error(response).await;
+        assert_eq!(
+            error.get_code(),
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument
+        );
+        assert_eq!(
+            error.get_safe_message(),
+            "invalid classic restore prepare request"
+        );
+    }
+
+    #[test]
+    fn test_prepare_request_error_mapping() {
+        let cases = [
+            (
+                PrepareRequestErrorKind::InvalidArgument,
+                StatusCode::BAD_REQUEST,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+            ),
+            (
+                PrepareRequestErrorKind::Unsupported,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported,
+            ),
+            (
+                PrepareRequestErrorKind::SourceBackendMismatch,
+                StatusCode::CONFLICT,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeSourceBackendMismatch,
+            ),
+            (
+                PrepareRequestErrorKind::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInternal,
+            ),
+        ];
+        for (kind, expected_status, expected_code) in cases {
+            let (status, code) = prepare_request_error_mapping(kind);
+            assert_eq!(status, expected_status);
+            assert_eq!(code, expected_code);
+        }
+    }
+
+    #[test]
+    fn test_prepare_request_metric_result_mapping_is_bounded() {
+        let cases = [
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeUnspecified,
+                PrepareRequestMetricResult::Unspecified,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+                PrepareRequestMetricResult::InvalidArgument,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported,
+                PrepareRequestMetricResult::Unsupported,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeBusy,
+                PrepareRequestMetricResult::Busy,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeExecutionFailed,
+                PrepareRequestMetricResult::ExecutionFailed,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeCancelled,
+                PrepareRequestMetricResult::Cancelled,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeConflict,
+                PrepareRequestMetricResult::Conflict,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeCorruption,
+                PrepareRequestMetricResult::Corruption,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInternal,
+                PrepareRequestMetricResult::Internal,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeTargetMismatch,
+                PrepareRequestMetricResult::TargetMismatch,
+            ),
+            (
+                PrepareTaskErrorCode::PrepareTaskErrorCodeSourceBackendMismatch,
+                PrepareRequestMetricResult::SourceBackendMismatch,
+            ),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(prepare_request_metric_result(code), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prepare_success_response_contains_only_execution_reference() {
+        let request_body = valid_prepare_request_body();
+        let request = prepare_http_request(Method::POST, Body::from(request_body));
+        let response = handle_classic_restore_prepare_with(
+            request,
+            SourceBackendCapability::production(),
+            |task| async move {
+                assert_eq!(task.identity().prepare_execution_id(), 17);
+                Ok(PrepareHttpSuccess {
+                    prepare_execution_id: 17,
+                    prepared_result_hash: [0x5a; 32],
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE).unwrap(),
+            CONTENT_TYPE_PROTOBUF
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        for secret in [
+            b"prepare-access-marker".as_slice(),
+            b"prepare-secret-marker".as_slice(),
+            b"prepare-session-marker".as_slice(),
+            b"prepare-cipher-key-marker-123456".as_slice(),
+            b"prepare-iv-12345".as_slice(),
+            b"prepare-object-marker".as_slice(),
+            b"restore-marker".as_slice(),
+            b"task-marker".as_slice(),
+        ] {
+            assert!(!body.windows(secret.len()).any(|window| window == secret));
+        }
+        let response: PrepareTaskResponseV1 = protobuf::parse_from_bytes(&body).unwrap();
+        assert_eq!(response.get_prepare_execution_id(), 17);
+        assert_eq!(response.get_prepared_result_hash(), &[0x5a; 32]);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_rejects_mismatched_success_execution_id() {
+        let request = prepare_http_request(Method::POST, Body::from(valid_prepare_request_body()));
+        let response = handle_classic_restore_prepare_with(
+            request,
+            SourceBackendCapability::production(),
+            |_| async move {
+                Ok(PrepareHttpSuccess {
+                    prepare_execution_id: 18,
+                    prepared_result_hash: [0x5a; 32],
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let error = decode_prepare_error(response).await;
+        assert_eq!(
+            error.get_code(),
+            PrepareTaskErrorCode::PrepareTaskErrorCodeInternal
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_service_error_mapping() {
+        let cases = vec![
+            (
+                ClassicRestoreServiceError::Busy,
+                StatusCode::SERVICE_UNAVAILABLE,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeBusy,
+            ),
+            (
+                ClassicRestoreServiceError::Conflict,
+                StatusCode::CONFLICT,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeConflict,
+            ),
+            (
+                ClassicRestoreServiceError::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInternal,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::InvalidInput {
+                    reason: "test marker must not be returned",
+                }),
+                StatusCode::BAD_REQUEST,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeInvalidArgument,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::TargetMismatch {
+                    target: "test marker must not be returned",
+                }),
+                StatusCode::CONFLICT,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeTargetMismatch,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Unsupported {
+                    feature: "test marker must not be returned",
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeUnsupported,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Conflict {
+                    object: "test marker must not be returned",
+                }),
+                StatusCode::CONFLICT,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeConflict,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Corruption {
+                    object: "test marker must not be returned",
+                    reason: "test marker must not be returned",
+                }),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeCorruption,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Cancelled),
+                StatusCode::CONFLICT,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeCancelled,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Dependency {
+                    operation: "test marker must not be returned",
+                }),
+                StatusCode::SERVICE_UNAVAILABLE,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeExecutionFailed,
+            ),
+            (
+                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::SourceOrBuild {
+                    operation: "test marker must not be returned",
+                }),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PrepareTaskErrorCode::PrepareTaskErrorCodeExecutionFailed,
+            ),
+        ];
+
+        for (error, expected_status, expected_code) in cases {
+            let response = prepare_service_error_response(&error);
+            assert_eq!(response.status(), expected_status);
+            let error = decode_prepare_error(response).await;
+            assert_eq!(error.get_code(), expected_code);
+            assert!(!error.get_safe_message().contains("test marker"));
+        }
     }
 }

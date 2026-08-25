@@ -9,6 +9,7 @@ pub mod config_manager;
 pub mod engine;
 pub mod ingest;
 pub mod io_limiter;
+pub mod legacy_sst_converter;
 pub mod memory;
 pub mod metrics;
 pub mod msg;

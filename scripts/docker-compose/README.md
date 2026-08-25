@@ -54,6 +54,93 @@ TIKV_COMPOSE_IMAGE=my-tikv:test make build-compose-tikv-image
 TIKV_COMPOSE_BASE_IMAGE=hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603 make build-compose-tikv-image
 ```
 
+## Classic Restore Prepare Smoke
+
+The Classic Restore Prepare endpoint is disabled in the default worker config.
+Its current HTTP transport is intentionally available only in debug and test
+builds, so the repository keeps a separate Compose override instead of making
+the unauthenticated endpoint part of the normal local cluster.
+
+Build and verify an explicitly named debug image from the repository root:
+
+```bash
+export TIKV_COMPOSE_IMAGE="tikv:classic-restore-$(git rev-parse --short HEAD)"
+make build-compose-tikv-image
+docker image inspect "$TIKV_COMPOSE_IMAGE" --format '{{.Id}} {{.Created}}'
+docker run --rm --entrypoint /bin/sh "$TIKV_COMPOSE_IMAGE" -ec \
+  '/tikv-server --version; /tikv-worker --help >/dev/null'
+```
+
+Start or refresh the cluster with both Compose files. `down` preserves the
+named PD, TiKV, worker, and MinIO volumes; do not add `-v` for this workflow.
+
+```bash
+cd scripts/docker-compose
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.classic-restore.yml \
+  down
+TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.classic-restore.yml \
+  up -d
+```
+
+The override exposes only `127.0.0.1:${CLASSIC_RESTORE_WORKER_PORT:-19000}` and
+mounts `configs/tikv-worker-classic-restore.toml`. A release binary rejects
+that config; always set `TIKV_COMPOSE_IMAGE` to the locally built debug image.
+
+Once the cluster is healthy, run the real MinIO source-to-target smoke test
+from the repository root:
+
+```bash
+export TIKV_COMPOSE_IMAGE=tikv:classic-restore-$(git rev-parse --short HEAD)
+./scripts/docker-compose/run-classic-restore-prepare-smoke.sh
+```
+
+The script does not build an image, recreate containers, or delete volumes. It
+first confirms that all TiKV-side containers use `TIKV_COMPOSE_IMAGE`, obtains
+the exact uint64 cluster ID from PD, and runs only the ignored integration test
+`classic_restore_prepare::test_classic_restore_prepare_compose_smoke`. The test
+uploads a unique Legacy SST fixture through the host MinIO endpoint, while the
+Worker downloads it through the internal MinIO service name.
+
+The source and target share the existing `tidbcloud-local-dfs` bucket but are
+isolated by key prefix:
+
+```text
+source: classic-restore-smoke/<unique-run>/...
+target: cse/...
+```
+
+The script waits for the one-shot MinIO bucket initializer, verifies that the
+Worker leaves no non-directory entries under either importer staging
+directory, and scans only the log lines appended during the request. It fails
+without printing matching content if a credential, cipher, or source-object
+marker appears.
+Worker application logs are stored in
+`/var/log/tikv-worker/tikv-worker.log`, not primarily in Compose stdout.
+
+The following environment variables override transport or per-run values when
+needed:
+
+```text
+CLASSIC_RESTORE_WORKER_PORT
+CLASSIC_RESTORE_COMPOSE_MINIO_ENDPOINT
+CLASSIC_RESTORE_COMPOSE_SOURCE_ENDPOINT
+CLASSIC_RESTORE_COMPOSE_PREFIX
+CLASSIC_RESTORE_COMPOSE_CIPHER_MARKER
+```
+
+The bucket, region, and MinIO access tuple are fixed by
+`configs/tikv-worker-classic-restore.toml`. The smoke script rejects different
+values rather than testing a source request against a mismatched target DFS.
+
+This smoke path uses toy data and local static MinIO credentials. It verifies
+the production S3 request shape and target DFS APIs, but it is not evidence of
+production HTTP authentication, temporary-credential rotation, or encrypted
+importer staging.
+
 ## Stop And Clean
 
 ```bash

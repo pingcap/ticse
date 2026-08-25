@@ -716,6 +716,12 @@ Why:
   ranges because L0 metadata does not retain CF ranges. Before apply,
   rfstore revalidates same-level WRITE_CF overlap so a compaction that raced
   with conversion cannot violate L1+ ordering.
+- Legacy BR file construction has two layers. `legacy_ingest` consumes a sorted,
+  single-version entry stream and explicit format inputs, then emits one complete
+  CSE file at a time without reading a live Engine or owning DFS/ChangeSet state.
+  `Engine::build_ingest_files` remains the TiKV adapter that supplies file IDs,
+  live level selection and SnapVersion, publishes to DFS, and builds the legacy
+  `IngestFiles` ChangeSet. Keep Worker-specific publication outside this adapter.
 - Load-data omits the ingest id property. Its WRITE_CF level selector ignores
   L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
   when the committed ChangeSet is preprocessed.
