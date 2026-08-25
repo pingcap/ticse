@@ -12,7 +12,7 @@ SEPARATOR = "-" * 57
 def load_manifest(repo):
     path = repo / "third_party/sources.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("format_version") != 1:
+    if data.get("format_version") != 2:
         raise RuntimeError("unsupported third_party/sources.json format_version")
     if not data.get("entries"):
         raise RuntimeError("third_party/sources.json has no entries")
@@ -35,12 +35,27 @@ def read_verified_file(repo, file_entry):
 
 
 def render_entry(repo, entry):
-    required = ("name", "license", "url", "sources", "license_files")
+    required = (
+        "name",
+        "license",
+        "url",
+        "sources",
+        "license_files",
+    )
     missing = [field for field in required if not entry.get(field)]
     if missing:
         raise RuntimeError(
             "{} is missing fields: {}".format(entry.get("name", "entry"), ", ".join(missing))
         )
+    if not entry.get("version") and not entry.get("revisions"):
+        raise RuntimeError(
+            "{} must have a version or revision".format(entry.get("name", "entry"))
+        )
+
+    license_texts = [read_verified_file(repo, item) for item in entry["license_files"]]
+    notice_files = entry.get("notice_files", [])
+    notice_texts = [read_verified_file(repo, item) for item in notice_files]
+    included_text = "\n".join(license_texts + notice_texts)
 
     title_parts = [entry["name"]]
     if entry.get("version"):
@@ -48,9 +63,30 @@ def render_entry(repo, entry):
     title = " ".join(title_parts) + " - " + entry["license"]
     lines = [SEPARATOR, "", title, entry["url"]]
 
-    texts = [read_verified_file(repo, item) for item in entry["license_files"]]
-    texts.extend(read_verified_file(repo, item) for item in entry.get("notice_files", []))
-    lines.extend(("", "\n\n---\n\n".join(texts), SEPARATOR))
+    revisions = entry.get("revisions", [])
+    if len(revisions) == 1:
+        lines.append("Revision: " + revisions[0])
+    elif revisions:
+        lines.append("Revisions:")
+        lines.extend("- " + revision for revision in revisions)
+
+    attributions = [
+        attribution
+        for attribution in entry.get("attributions", [])
+        if attribution not in included_text
+    ]
+    lines.extend(attributions)
+
+    adaptation_notice = entry.get("adaptation_notice")
+    if adaptation_notice:
+        lines.append(adaptation_notice)
+
+    lines.extend(("", "\n\n---\n\n".join(license_texts)))
+
+    if notice_files:
+        lines.extend(("", "Upstream NOTICE:", "\n\n---\n\n".join(notice_texts)))
+
+    lines.append(SEPARATOR)
     return "\n".join(lines)
 
 
