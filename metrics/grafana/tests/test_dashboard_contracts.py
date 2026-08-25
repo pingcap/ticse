@@ -95,10 +95,10 @@ class DashboardContractsTest(unittest.TestCase):
         self.assertEqual(
             jq(
                 """.[0] | ([.panels[] | select(.title == "IA") |
-                .panels[].targets[]?.expr] | all(contains("container=\\\"tikv\\\"")))
+                .panels[].targets[]?.expr] | length > 0 and all(contains("container=\\\"tikv\\\"")))
                 and ([.panels[] | select(.title == "Cluster") | .panels[] |
                 select(.title == "CPU" or .title == "Memory" or
-                .title == "Uptime") | .targets[].expr] |
+                .title == "Uptime") | .targets[].expr] | length > 0 and
                 all(contains("container=\\\"tikv\\\"") and
                 (contains("job=") | not)))""",
                 SERVERLESS_DETAILS_JSON,
