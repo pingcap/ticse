@@ -207,7 +207,7 @@ fn test_schema_file() {
         keyspace_id,
         schema_file_id,
     ));
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(1));
     must_wait(
         || {
             for &id_ver in &all_ids_vers {

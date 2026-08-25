@@ -323,7 +323,7 @@ impl Scheduler {
             if region.start_key.eq(&left.start_key) && region.end_key.eq(&right.end_key) {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         false
     }

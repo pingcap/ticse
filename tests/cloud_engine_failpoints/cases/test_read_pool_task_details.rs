@@ -643,6 +643,12 @@ fn test_read_pool_task_details_match_their_requests() {
     cluster.wait_keys_split(ranges[0].get_start(), ranges[1].get_start());
     client.split(ranges[2].get_start());
     cluster.wait_keys_split(ranges[1].get_start(), ranges[2].get_start());
+    // Fence the post-split stale-command window before sending raw child tasks.
+    for range in &ranges {
+        client
+            .get_key_version(range.get_start(), read_ts.into_inner())
+            .unwrap();
+    }
 
     // Analyze has its own coprocessor handler but is scheduled by the same read
     // pool as DAG requests.
