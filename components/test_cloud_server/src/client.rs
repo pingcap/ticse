@@ -67,6 +67,7 @@ use crate::{
 
 const MAX_WAIT_LOCK_DURATION: Duration = Duration::from_millis(500);
 const SCAN_REGIONS_MAX_BATCH_SIZE: usize = 1024;
+const TEST_PESSIMISTIC_LOCK_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
 pub struct PrewriteOptions {
@@ -275,6 +276,7 @@ pub type GenIndexFn = Box<dyn Fn(u64 /* start_ts */, &[Mutation]) -> Vec<(Bytes,
 
 pub struct MutateOptions {
     pub start_ts: Option<TimeStamp>,
+    pub lock_ttl: Duration,
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
     pub gen_index: Option<GenIndexFn>,
@@ -285,6 +287,7 @@ impl Default for MutateOptions {
     fn default() -> Self {
         Self {
             start_ts: None,
+            lock_ttl: TEST_PESSIMISTIC_LOCK_TTL,
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
             gen_index: None,
@@ -436,12 +439,14 @@ impl ClusterClient {
         ))?;
         let mut txn = self.begin_transaction(options.start_ts);
         let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
+        let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = options.lock_ttl;
         self.kv_prewrite_ext(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
             &mut txn,
-            PrewriteExt::default(),
+            prewrite_ext,
         )?;
 
         let commit_ts = match options.commit_action {
@@ -537,7 +542,9 @@ impl ClusterClient {
         let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
         let no_verify = options.no_verify;
         let put_time = Instant::now();
-        let commit_ts = self.prewrite_and_commit(mutations, options, PrewriteExt::default())?;
+        let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = options.lock_ttl;
+        let commit_ts = self.prewrite_and_commit(mutations, options, prewrite_ext)?;
 
         if !no_commit && !no_verify {
             self.verify_key_value(
@@ -3187,7 +3194,7 @@ impl KvMutateOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnWriteMethod {
     Normal,
     FileBased,

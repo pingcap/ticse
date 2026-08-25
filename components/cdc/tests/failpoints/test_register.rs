@@ -1,5 +1,6 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -104,7 +105,7 @@ fn assert_epoch_not_match_with_retry(
 #[test]
 fn test_failed_pending_batch() {
     // For test that a pending cmd batch contains a error like epoch not match.
-    let mut suite = TestSuite::new(3, ApiVersion::V2);
+    let mut suite = TestSuite::new(1, ApiVersion::V2);
 
     let fp = "cdc_incremental_scan_start";
     fail::cfg(fp, "pause").unwrap();
@@ -351,12 +352,24 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
     let build_resolver_fp = "before_schedule_resolver_ready";
     fail::cfg(build_resolver_fp, "pause").unwrap();
     let region = get_ready_region(&mut suite, b"");
+    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
     let mut req = suite.new_changedata_request(region.id);
     let (mut req_tx1, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
     block_on(req_tx1.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Sleep for a while to make sure the region has been subscribed
-    sleep_ms(200);
+    suite.must_wait_delegate_condition(
+        node_id,
+        region.id,
+        Arc::new(|d| {
+            d.is_some_and(|d| {
+                d.downstreams().len() == 1
+                    && d.downstreams()[0]
+                        .get_state()
+                        .load()
+                        .ready_for_change_events()
+            })
+        }),
+    );
 
     let raft_capture_fp = "raft_on_capture_change";
     fail::cfg(raft_capture_fp, "pause").unwrap();
@@ -366,8 +379,11 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
     req.set_region_epoch(RegionEpoch::default());
     block_on(req_tx2.send((req.clone(), WriteFlags::default()))).unwrap();
     let _resp_rx1 = event_feed_wrap.replace(Some(resp_rx2));
-    // Sleep for a while to make sure the region has been subscribed
-    sleep_ms(200);
+    suite.must_wait_delegate_condition(
+        node_id,
+        region.id,
+        Arc::new(|d| d.is_some_and(|d| d.downstreams().len() == 2)),
+    );
     fail::remove(build_resolver_fp);
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1, "{:?}", events);

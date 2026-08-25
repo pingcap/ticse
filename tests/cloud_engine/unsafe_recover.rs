@@ -94,7 +94,6 @@ fn test_unsafe_recover(#[case] encryption_mode: TestEncryptionMode) {
         }
         cluster.remove_region_panic_mark(target_node_id, right_region.id);
         cluster.restart_node(target_node_id, Duration::from_secs(0), false, |_, _| {});
-        thread::sleep(Duration::from_secs(3));
 
         let target_store_id = cluster.get_store_id(target_node_id);
         must_wait(
