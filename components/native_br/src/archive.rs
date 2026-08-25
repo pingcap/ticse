@@ -2041,12 +2041,14 @@ mod tests {
 
     use bytes::Bytes;
     use chrono::{DateTime, NaiveTime, Utc};
+    use kvproto::raft_serverpb::PeerState;
     use protobuf::Message;
     use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
     use security::GetSecurityManager;
     use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
+    use crate::restore_keyspace::reconstruct_full_range_with_peer_states;
 
     struct MockPdClient {
         cluster_id: u64,
@@ -2249,6 +2251,52 @@ mod tests {
                 })
                 .unwrap()
         );
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_c);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_c))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_all_tombstone_reconstruction_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_all_tombstone_reconstruction_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+        let mut file_inventory_attempts = 0;
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_b);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    reconstruct_full_range_with_peer_states(&[
+                        PeerState::Tombstone,
+                        PeerState::Tombstone,
+                    ])?;
+                    file_inventory_attempts += 1;
+                    Ok(state_backup(date, "B"))
+                })
+                .unwrap()
+        );
+        assert_eq!(file_inventory_attempts, 0);
         assert_eq!(state.current_date, date_c);
         assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
 

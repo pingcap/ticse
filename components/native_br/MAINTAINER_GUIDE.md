@@ -405,6 +405,9 @@ Important invariants:
 - Full-range reconstruction excludes only peers whose persisted
   `RegionLocalState` is `Tombstone`; transitional states remain eligible so
   split and merge preprocessing can recover a continuous view.
+- If persisted full-range peers are observed but tombstone filtering removes
+  every eligible peer across all stores, reconstruction fails with an integrity
+  error rather than treating the backup as a genuinely empty cluster.
 - Full-range coverage verification returns a structured integrity error.
   Endpoint mismatches, gaps, or overlaps must abort reconstruction rather than
   publishing a partial view.
