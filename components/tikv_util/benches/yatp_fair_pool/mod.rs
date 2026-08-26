@@ -485,6 +485,7 @@ struct MetricCounters {
     queue_task_slice_waits: HistogramVec,
     queue_task_slice_wait_duration: HistogramVec,
     task_slice_schedule_interval: HistogramVec,
+    task_slice_schedule_interval_slices: HistogramVec,
     task_slice_cpu_duration: HistogramVec,
     task_wall_time: CounterVec,
     group_count: IntGauge,
@@ -526,6 +527,14 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
+            task_slice_schedule_interval_slices: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_slice_schedule_interval_slices",
+                    "bench best-effort yatp fair pool task slices scheduled after queue entry or the previous same-keyspace pop, whichever is later; stale concurrent pops record zero",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
             task_slice_cpu_duration: HistogramVec::new(
                 prometheus::HistogramOpts::new(
                     "bench_yatp_fair_pool_keyspace_task_slice_cpu_duration_seconds",
@@ -556,6 +565,7 @@ impl MetricCounters {
         let queue_task_slice_waits = self.queue_task_slice_waits.clone();
         let queue_task_slice_wait_duration = self.queue_task_slice_wait_duration.clone();
         let task_slice_schedule_interval = self.task_slice_schedule_interval.clone();
+        let task_slice_schedule_interval_slices = self.task_slice_schedule_interval_slices.clone();
         let task_slice_cpu_duration = self.task_slice_cpu_duration.clone();
         let task_wall_time = self.task_wall_time.clone();
         KeyspaceMetrics::new(
@@ -568,6 +578,7 @@ impl MetricCounters {
                     queue_task_slice_waits.with_label_values(&labels),
                     queue_task_slice_wait_duration.with_label_values(&labels),
                     task_slice_schedule_interval.with_label_values(&labels),
+                    task_slice_schedule_interval_slices.with_label_values(&labels),
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                 )

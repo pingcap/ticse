@@ -3269,6 +3269,18 @@ def UnifiedReadPool() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            heatmap_panel(
+                title="Keyspace Task Slice Schedule Interval Slices",
+                description="Best-effort number of globally scheduled task slices after the current slice entered the fair queue or the previous same-keyspace pop, whichever is later, and before the current pop. Stale concurrent pops record zero. Multiple selected keyspaces are aggregated in this heatmap.",
+                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_slices_bucket",
+                label_selectors=yatp_keyspace_label_selectors,
+                yaxis=yaxis(format=UNITS.SHORT),
+                decimals=0,
+            ),
+        ]
+    )
 
     return layout.row_panel
 
