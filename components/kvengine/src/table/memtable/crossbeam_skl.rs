@@ -354,6 +354,21 @@ impl SkipListCore {
     }
 
     pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+        self.put_batch_impl(batch, snap, cf, false);
+    }
+
+    /// Inserts a remotely reconstructed batch without eliding tombstones.
+    pub fn put_batch_preserve_tombstones(&self, batch: &mut WriteBatch, cf: usize) {
+        self.put_batch_impl(batch, None, cf, true);
+    }
+
+    fn put_batch_impl(
+        &self,
+        batch: &mut WriteBatch,
+        snap: Option<&SnapAccess>,
+        cf: usize,
+        preserve_tombstones: bool,
+    ) {
         let _write_guard = self.write_lock.lock().unwrap();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
@@ -364,13 +379,15 @@ impl SkipListCore {
                 // otherwise remove it because there is nothing left to mask.
                 // Async tables conservatively retain it because checking older
                 // tables here would require expensive asynchronous execution.
-                if snap
-                    .map(|snap| {
-                        !snap.is_cf_sync(cf)
-                            || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
-                    })
-                    .unwrap_or_default()
+                if preserve_tombstones
+                    || snap
+                        .map(|snap| {
+                            !snap.is_cf_sync(cf)
+                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                        })
+                        .unwrap_or_default()
                 {
+                    batch_max_ts = batch_max_ts.max(entry.version);
                     self.put_entry(batch, entry);
                 } else {
                     self.delete(key);

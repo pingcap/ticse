@@ -62,7 +62,7 @@ fn test_delete_range_recover() {
         .find(|&&node_id| cluster.get_store_id(node_id) != leader_store_id)
         .unwrap();
     oss.set_delay(Duration::from_millis(10));
-    for _ in 0..3 {
+    for _ in 0..2 {
         let mut client = cluster.new_client();
         for i in 0..10 {
             client.put_kv(i * 100..i * 100 + 10, i_to_key_with_prefix, i_to_val);
@@ -71,7 +71,7 @@ fn test_delete_range_recover() {
         client.put_kv(0..10, i_to_key, i_to_val);
         cluster.stop_node(stop_node_id);
         cluster.start_node(stop_node_id, |_, _| {});
-        thread::sleep(Duration::from_secs(1));
+        client.verify_data_with_ref_store();
     }
     cluster.stop();
 }
@@ -112,10 +112,11 @@ fn test_delete_range_lost_table_delete() {
 fn test_delete_range_delay() {
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        // 10 seconds max delay.
-        conf.raft_store.local_file_gc_timeout = ReadableDuration(Duration::from_secs(5));
-        conf.raft_store.local_file_gc_tick_interval = ReadableDuration(Duration::from_secs(1));
-        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(10));
+        // One second is enough to sample the beginning, middle, and end of the
+        // randomized delay distribution.
+        conf.raft_store.local_file_gc_timeout = ReadableDuration(Duration::from_secs(2));
+        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(250);
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
     });
     let mut client = cluster.new_client();
     for i in 1..=30 {
@@ -132,7 +133,7 @@ fn test_delete_range_delay() {
     assert!(has_del_prefix_count > 25);
 
     // After half of the max delay duration, some of the del_prefixes are destroyed.
-    thread::sleep(Duration::from_secs(5));
+    thread::sleep(Duration::from_millis(500));
     let has_del_prefix_count = get_del_prefix_shard_count(&kvengine);
     assert!(
         has_del_prefix_count > 2 && has_del_prefix_count < 28,
@@ -142,7 +143,7 @@ fn test_delete_range_delay() {
 
     // After more than the max delay duration, all of the del_prefixes are
     // destroyed.
-    thread::sleep(Duration::from_secs(7));
+    thread::sleep(Duration::from_millis(1500));
     let has_del_prefix_count = get_del_prefix_shard_count(&kvengine);
     assert_eq!(has_del_prefix_count, 0);
 }

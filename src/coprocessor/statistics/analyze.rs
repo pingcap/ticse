@@ -35,7 +35,11 @@ use tidb_query_datatype::{
 use tidb_query_executors::{BatchTableScanExecutor, interface::BatchExecutor};
 use tidb_query_expr::BATCH_MAX_SIZE;
 use tikv_alloc::trace::{MemoryTraceGuard, TraceEvent};
-use tikv_util::time::Instant;
+use tikv_util::{
+    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
+    quota_limiter::QuotaLimiter,
+    time::Instant,
+};
 use tipb::{
     self, AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType, ColumnInfo, TableScan,
 };
@@ -62,20 +66,48 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     storage: Option<TikvStorage<CloudStore<S>>>,
     ranges: Vec<KeyRange>,
     storage_stats: Statistics,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
     _phantom: PhantomData<F>,
     remote_ctx: Option<RemoteContext>,
     remote_req: RemoteRequest,
     remote_exec_details: Option<ExecDetailsV2>,
+    is_auto_analyze: bool,
     reschedule: ScanRescheduleOptions,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
+    // Keep the pre-quota constructor available for downstream callers.
+    #[allow(dead_code)]
     pub fn new(
         req: AnalyzeReq,
         ranges: Vec<KeyRange>,
         start_ts: u64,
         snap: S,
         req_ctx: &ReqContext,
+        remote_ctx: Option<RemoteContext>,
+        remote_req: RemoteRequest,
+        read_reschedule_options: ReadRescheduleOptions,
+    ) -> Result<Self> {
+        Self::new_with_quota(
+            req,
+            ranges,
+            start_ts,
+            snap,
+            req_ctx,
+            None,
+            remote_ctx,
+            remote_req,
+            read_reschedule_options,
+        )
+    }
+
+    pub fn new_with_quota(
+        req: AnalyzeReq,
+        ranges: Vec<KeyRange>,
+        start_ts: u64,
+        snap: S,
+        req_ctx: &ReqContext,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
         read_reschedule_options: ReadRescheduleOptions,
@@ -108,17 +140,21 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             start_ts,
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
+            false,
         )
         .with_read_reschedule_options(read_reschedule_options);
+        let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
         Ok(Self {
             req,
             storage: Some(TikvStorage::new(store, false)),
             ranges,
             storage_stats: Statistics::default(),
+            quota_limiter,
             _phantom: PhantomData,
             remote_ctx,
             remote_req,
             remote_exec_details: None,
+            is_auto_analyze,
             reschedule: read_reschedule_options.range_scan(),
         })
     }
@@ -309,8 +345,14 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 let col_req = self.req.take_col_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder =
-                    RowSampleBuilder::<_, F>::new(col_req, storage, ranges, self.reschedule)?;
+                let mut builder = RowSampleBuilder::<_, F>::new(
+                    col_req,
+                    storage,
+                    ranges,
+                    self.quota_limiter.clone(),
+                    self.is_auto_analyze,
+                    self.reschedule,
+                )?;
 
                 let res = AnalyzeContext::handle_full_sampling(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
@@ -401,6 +443,8 @@ struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
     sample_rate: f64,
     columns_info: Vec<tipb::ColumnInfo>,
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
+    is_auto_analyze: bool,
 }
 
 impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
@@ -408,6 +452,8 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         mut req: AnalyzeColumnsReq,
         storage: TikvStorage<CloudStore<S>>,
         ranges: Vec<KeyRange>,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
+        is_auto_analyze: bool,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
@@ -427,6 +473,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             table_scan,
             ranges,
             snap,
+            None,
             true,
             reschedule,
         )?;
@@ -437,6 +484,8 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             sample_rate: req.get_sample_rate(),
             columns_info,
             column_groups: req.take_column_groups().into(),
+            quota_limiter,
+            is_auto_analyze,
         })
     }
 
@@ -462,8 +511,23 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         let mut collector = self.new_collector();
         let mut ctx = EvalContext::default();
         while !is_drained {
+            let quota_limiter = self.quota_limiter.clone();
+            let mut quota_sample = quota_limiter
+                .as_ref()
+                .map(|limiter| limiter.new_sample(!self.is_auto_analyze));
+            let quota_active = quota_sample.is_some();
+            let mut read_size: usize = 0;
             {
-                let result = self.data.next_batch(BATCH_MAX_SIZE).await;
+                let result = if let Some(sample) = quota_sample.as_mut() {
+                    let (duration, result) = sample
+                        .observe_cpu_async(self.data.next_batch(BATCH_MAX_SIZE))
+                        .await;
+                    sample.add_cpu_time(duration);
+                    result
+                } else {
+                    self.data.next_batch(BATCH_MAX_SIZE).await
+                };
+                let _guard = quota_sample.as_mut().map(|sample| sample.observe_cpu());
                 is_drained = result.is_drained?.stop();
 
                 let columns_slice = result.physical_columns.as_slice();
@@ -496,6 +560,9 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                                 }
                             };
                         }
+                        if quota_active {
+                            read_size += column_vals[i].len();
+                        }
                     }
                     collector.mut_base().count += 1;
                     collector.collect_column_group(
@@ -505,6 +572,19 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                         &self.column_groups,
                     );
                     collector.collect_column(&column_vals, &collation_key_vals, &self.columns_info);
+                }
+            }
+
+            if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
+                sample.add_read_bytes(read_size);
+                // Preserve the legacy foreground/background quota classification.
+                let quota_delay = quota_limiter
+                    .consume_sample(sample, !self.is_auto_analyze)
+                    .await;
+                if !quota_delay.is_zero() {
+                    NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                        .get(ThrottleType::analyze_full_sampling)
+                        .inc_by(quota_delay.as_micros() as u64);
                 }
             }
         }
@@ -906,6 +986,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
             table_scan,
             ranges,
             snap,
+            None,
             true,
             reschedule,
         )?;

@@ -17,24 +17,17 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use engine_rocks::{
-    RaftDbLogger, RocksCfOptions, RocksDbOptions, RocksTitanDbOptions, RocksdbLogger,
-    config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
-    raw::{
-        BlockBasedOptions, Cache, ChecksumType, CompactionPriority, DBCompactionStyle,
-        DBCompressionType, DBRateLimiterMode, DBRecoveryMode, LRUCacheOptions,
-        PrepopulateBlockCache,
-    },
-};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
 use kvengine::{KvEngineConfig, dfs::DFSConfig};
+#[cfg(test)]
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
 use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
+use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
 use raftstore::{
-    coprocessor::{Config as CopConfig, RegionInfoAccessor},
+    coprocessor::Config as CopConfig,
     store::{Config as RaftstoreConfig, SplitConfig},
 };
 use resource_control::Config as ResourceControlConfig;
@@ -63,6 +56,14 @@ use crate::{
         lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
+};
+
+mod rocksdb_config;
+use rocksdb_config as rocks_config;
+pub use rocksdb_config::{
+    BlobRunMode, ChecksumType, CompactionPriority, CompressionType, DBCompactionStyle,
+    DBCompressionType, DBRateLimiterMode, DBRecoveryMode, LogLevel as RocksLogLevel,
+    PrepopulateBlockCache,
 };
 
 pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
@@ -475,88 +476,6 @@ macro_rules! write_into_metrics {
     }};
 }
 
-macro_rules! build_cf_opt {
-    ($opt:ident, $cf_name:ident, $cache:ident) => {{
-        let mut block_base_opts = BlockBasedOptions::new();
-        block_base_opts.set_block_size($opt.block_size.0 as usize);
-        block_base_opts.set_no_block_cache($opt.disable_block_cache);
-        if let Some(cache) = $cache {
-            block_base_opts.set_block_cache(cache);
-        } else {
-            let mut cache_opts = LRUCacheOptions::new();
-            cache_opts.set_capacity($opt.block_cache_size.0 as usize);
-            block_base_opts.set_block_cache(&Cache::new_lru_cache(cache_opts));
-        }
-        block_base_opts.set_cache_index_and_filter_blocks($opt.cache_index_and_filter_blocks);
-        block_base_opts
-            .set_pin_l0_filter_and_index_blocks_in_cache($opt.pin_l0_filter_and_index_blocks);
-        if $opt.use_bloom_filter {
-            block_base_opts.set_bloom_filter(
-                $opt.bloom_filter_bits_per_key as f64,
-                $opt.block_based_bloom_filter,
-            );
-            block_base_opts.set_whole_key_filtering($opt.whole_key_filtering);
-        }
-        block_base_opts.set_read_amp_bytes_per_bit($opt.read_amp_bytes_per_bit);
-        block_base_opts.set_prepopulate_block_cache($opt.prepopulate_block_cache);
-        block_base_opts.set_format_version($opt.format_version);
-        block_base_opts.set_checksum($opt.checksum);
-        let mut cf_opts = RocksCfOptions::default();
-        cf_opts.set_block_based_table_factory(&block_base_opts);
-        cf_opts.set_num_levels($opt.num_levels);
-        assert!($opt.compression_per_level.len() >= $opt.num_levels as usize);
-        let compression_per_level = $opt.compression_per_level[..$opt.num_levels as usize].to_vec();
-        cf_opts.compression_per_level(compression_per_level.as_slice());
-        cf_opts.bottommost_compression($opt.bottommost_level_compression);
-        // To set for bottommost level sst compression. The first 3 parameters refer to
-        // the default value in `CompressionOptions` in
-        // `rocksdb/include/rocksdb/advanced_options.h`.
-        cf_opts.set_bottommost_level_compression_options(
-            -14,   // window_bits
-            32767, // level
-            0,     // strategy
-            $opt.bottommost_zstd_compression_dict_size,
-            $opt.bottommost_zstd_compression_sample_size,
-            1, // parallel_threads
-        );
-        cf_opts.set_write_buffer_size($opt.write_buffer_size.0);
-        cf_opts.set_max_write_buffer_number($opt.max_write_buffer_number);
-        cf_opts.set_min_write_buffer_number_to_merge($opt.min_write_buffer_number_to_merge);
-        cf_opts.set_max_bytes_for_level_base($opt.max_bytes_for_level_base.0);
-        cf_opts.set_target_file_size_base($opt.target_file_size_base.0);
-        cf_opts.set_level_zero_file_num_compaction_trigger($opt.level0_file_num_compaction_trigger);
-        cf_opts.set_level_zero_slowdown_writes_trigger(
-            $opt.level0_slowdown_writes_trigger.unwrap_or_default(),
-        );
-        cf_opts.set_level_zero_stop_writes_trigger(
-            $opt.level0_stop_writes_trigger.unwrap_or_default(),
-        );
-        cf_opts.set_max_compaction_bytes($opt.max_compaction_bytes.0);
-        cf_opts.compaction_priority($opt.compaction_pri);
-        cf_opts.set_level_compaction_dynamic_level_bytes($opt.dynamic_level_bytes);
-        cf_opts.set_max_bytes_for_level_multiplier($opt.max_bytes_for_level_multiplier);
-        cf_opts.set_compaction_style($opt.compaction_style);
-        cf_opts.set_disable_auto_compactions($opt.disable_auto_compactions);
-        cf_opts.set_disable_write_stall($opt.disable_write_stall);
-        cf_opts.set_soft_pending_compaction_bytes_limit(
-            $opt.soft_pending_compaction_bytes_limit
-                .unwrap_or_default()
-                .0,
-        );
-        cf_opts.set_hard_pending_compaction_bytes_limit(
-            $opt.hard_pending_compaction_bytes_limit
-                .unwrap_or_default()
-                .0,
-        );
-        cf_opts.set_optimize_filters_for_hits($opt.optimize_filters_for_hits);
-        cf_opts.set_force_consistency_checks($opt.force_consistency_checks);
-        if $opt.enable_doubly_skiplist {
-            cf_opts.set_doubly_skiplist();
-        }
-        cf_opts
-    }};
-}
-
 cf_config!(DefaultCfConfig);
 
 impl Default for DefaultCfConfig {
@@ -615,17 +534,6 @@ impl Default for DefaultCfConfig {
             checksum: ChecksumType::CRC32c,
             titan: TitanCfConfig::default(),
         }
-    }
-}
-
-impl DefaultCfConfig {
-    pub fn build_opt(
-        &self,
-        cache: &Option<Cache>,
-        _region_info_accessor: Option<&RegionInfoAccessor>,
-        _api_version: ApiVersion,
-    ) -> RocksCfOptions {
-        build_cf_opt!(self, CF_DEFAULT, cache)
     }
 }
 
@@ -696,16 +604,6 @@ impl Default for WriteCfConfig {
     }
 }
 
-impl WriteCfConfig {
-    pub fn build_opt(
-        &self,
-        cache: &Option<Cache>,
-        _region_info_accessor: Option<&RegionInfoAccessor>,
-    ) -> RocksCfOptions {
-        build_cf_opt!(self, CF_WRITE, cache)
-    }
-}
-
 cf_config!(LockCfConfig);
 
 impl Default for LockCfConfig {
@@ -765,12 +663,6 @@ impl Default for LockCfConfig {
     }
 }
 
-impl LockCfConfig {
-    pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        build_cf_opt!(self, CF_LOCK, cache)
-    }
-}
-
 cf_config!(RaftCfConfig);
 
 impl Default for RaftCfConfig {
@@ -827,12 +719,6 @@ impl Default for RaftCfConfig {
     }
 }
 
-impl RaftCfConfig {
-    pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        build_cf_opt!(self, CF_RAFT, cache)
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -860,15 +746,6 @@ impl Default for TitanDbConfig {
 }
 
 impl TitanDbConfig {
-    fn build_opts(&self) -> RocksTitanDbOptions {
-        let mut opts = RocksTitanDbOptions::default();
-        opts.set_dirname(&self.dirname);
-        opts.set_disable_background_gc(self.disable_gc);
-        opts.set_max_background_gc(self.max_background_gc);
-        opts.set_purge_obsolete_files_period(self.purge_obsolete_files_period.as_secs() as usize);
-        opts
-    }
-
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
@@ -1000,87 +877,6 @@ impl Default for DbConfig {
 }
 
 impl DbConfig {
-    pub fn build_opt(&self) -> RocksDbOptions {
-        let mut opts = RocksDbOptions::default();
-        opts.set_wal_recovery_mode(self.wal_recovery_mode);
-        if !self.wal_dir.is_empty() {
-            opts.set_wal_dir(&self.wal_dir);
-        }
-        opts.set_wal_ttl_seconds(self.wal_ttl_seconds);
-        opts.set_wal_size_limit_mb(self.wal_size_limit.as_mb());
-        opts.set_max_total_wal_size(self.max_total_wal_size.0);
-        opts.set_max_background_jobs(self.max_background_jobs);
-        // RocksDB will cap flush and compaction threads to at least one
-        opts.set_max_background_flushes(self.max_background_flushes);
-        opts.set_max_background_compactions(self.max_background_jobs - self.max_background_flushes);
-        opts.set_max_manifest_file_size(self.max_manifest_file_size.0);
-        opts.create_if_missing(self.create_if_missing);
-        opts.set_max_open_files(self.max_open_files);
-        // opts.enable_statistics(self.enable_statistics);
-        opts.set_stats_dump_period_sec(self.stats_dump_period.as_secs() as usize);
-        opts.set_compaction_readahead_size(self.compaction_readahead_size.0);
-        opts.set_max_log_file_size(self.info_log_max_size.0);
-        opts.set_log_file_time_to_roll(self.info_log_roll_time.as_secs());
-        opts.set_keep_log_file_num(self.info_log_keep_log_file_num);
-        // if self.rate_bytes_per_sec.0 > 0 {
-        //     if self.rate_limiter_auto_tuned {
-        //         opts.set_writeampbasedratelimiter_with_auto_tuned(
-        //             self.rate_bytes_per_sec.0 as i64,
-        //             (self.rate_limiter_refill_period.as_millis() * 1000) as i64,
-        //             self.rate_limiter_mode,
-        //             self.rate_limiter_auto_tuned,
-        //         );
-        //     } else {
-        //         opts.set_ratelimiter_with_auto_tuned(
-        //             self.rate_bytes_per_sec.0 as i64,
-        //             (self.rate_limiter_refill_period.as_millis() * 1000) as i64,
-        //             self.rate_limiter_mode,
-        //             self.rate_limiter_auto_tuned,
-        //         );
-        //     }
-        // }
-
-        opts.set_bytes_per_sync(self.bytes_per_sync.0);
-        opts.set_wal_bytes_per_sync(self.wal_bytes_per_sync.0);
-        opts.set_max_subcompactions(self.max_sub_compactions);
-        opts.set_writable_file_max_buffer_size(self.writable_file_max_buffer_size.0 as i32);
-        opts.set_use_direct_io_for_flush_and_compaction(
-            self.use_direct_io_for_flush_and_compaction,
-        );
-        opts.enable_pipelined_write(self.enable_pipelined_write);
-        let enable_multi_batch_write = !self.enable_pipelined_write && !self.enable_unordered_write;
-        opts.enable_multi_batch_write(enable_multi_batch_write);
-        opts.enable_unordered_write(self.enable_unordered_write);
-        opts.set_info_log(RocksdbLogger);
-        opts.set_info_log_level(self.info_log_level.into());
-        if self.titan.enabled {
-            opts.set_titandb_options(&self.titan.build_opts());
-        }
-        opts
-    }
-
-    pub fn build_cf_opts(
-        &self,
-        cache: &Option<Cache>,
-        region_info_accessor: Option<&RegionInfoAccessor>,
-        api_version: ApiVersion,
-    ) -> Vec<(&'static str, RocksCfOptions)> {
-        vec![
-            (
-                CF_DEFAULT,
-                self.defaultcf
-                    .build_opt(cache, region_info_accessor, api_version),
-            ),
-            (CF_LOCK, self.lockcf.build_opt(cache)),
-            (
-                CF_WRITE,
-                self.writecf.build_opt(cache, region_info_accessor),
-            ),
-            // TODO: remove CF_RAFT.
-            (CF_RAFT, self.raftcf.build_opt(cache)),
-        ]
-    }
-
     fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.defaultcf.validate()?;
         self.lockcf.validate()?;
@@ -1194,12 +990,6 @@ impl Default for RaftDefaultCfConfig {
     }
 }
 
-impl RaftDefaultCfConfig {
-    pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        build_cf_opt!(self, CF_DEFAULT, cache)
-    }
-}
-
 // RocksDB Env associate thread pools of multiple instances from the same
 // process. When construct Options, options.env is set to same singleton
 // Env::Default() object. So total max_background_jobs =
@@ -1301,51 +1091,6 @@ impl Default for RaftDbConfig {
 }
 
 impl RaftDbConfig {
-    pub fn build_opt(&self) -> RocksDbOptions {
-        let mut opts = RocksDbOptions::default();
-        opts.set_wal_recovery_mode(self.wal_recovery_mode);
-        if !self.wal_dir.is_empty() {
-            opts.set_wal_dir(&self.wal_dir);
-        }
-        opts.set_wal_ttl_seconds(self.wal_ttl_seconds);
-        opts.set_wal_size_limit_mb(self.wal_size_limit.as_mb());
-        opts.set_max_background_jobs(self.max_background_jobs);
-        opts.set_max_background_flushes(self.max_background_flushes);
-        opts.set_max_background_compactions(self.max_background_jobs - self.max_background_flushes);
-        opts.set_max_total_wal_size(self.max_total_wal_size.0);
-        opts.set_max_manifest_file_size(self.max_manifest_file_size.0);
-        opts.create_if_missing(self.create_if_missing);
-        opts.set_max_open_files(self.max_open_files);
-        // opts.enable_statistics(self.enable_statistics);
-        opts.set_stats_dump_period_sec(self.stats_dump_period.as_secs() as usize);
-        opts.set_compaction_readahead_size(self.compaction_readahead_size.0);
-        opts.set_max_log_file_size(self.info_log_max_size.0);
-        opts.set_log_file_time_to_roll(self.info_log_roll_time.as_secs());
-        opts.set_keep_log_file_num(self.info_log_keep_log_file_num);
-        opts.set_info_log(RaftDbLogger);
-        opts.set_info_log_level(self.info_log_level.into());
-        opts.set_max_subcompactions(self.max_sub_compactions);
-        opts.set_writable_file_max_buffer_size(self.writable_file_max_buffer_size.0 as i32);
-        opts.set_use_direct_io_for_flush_and_compaction(
-            self.use_direct_io_for_flush_and_compaction,
-        );
-        opts.enable_pipelined_write(self.enable_pipelined_write);
-        opts.enable_unordered_write(self.enable_unordered_write);
-        opts.allow_concurrent_memtable_write(self.allow_concurrent_memtable_write);
-        opts.set_bytes_per_sync(self.bytes_per_sync.0);
-        opts.set_wal_bytes_per_sync(self.wal_bytes_per_sync.0);
-        // TODO maybe create a new env for raft engine
-        if self.titan.enabled {
-            opts.set_titandb_options(&self.titan.build_opts());
-        }
-
-        opts
-    }
-
-    pub fn build_cf_opts(&self, cache: &Option<Cache>) -> Vec<(&'static str, RocksCfOptions)> {
-        vec![(CF_DEFAULT, self.defaultcf.build_opt(cache))]
-    }
-
     fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.defaultcf.validate()?;
         if self.enable_unordered_write {
@@ -1485,6 +1230,8 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    /// Enables per-keyspace YATP metrics independently of keyspace fairness.
+    /// Disabled by default to avoid unbounded metric cardinality.
     #[online_config(skip)]
     pub enable_yatp_keyspace_metrics: bool,
     #[online_config(submodule)]
@@ -2765,51 +2512,44 @@ impl ConfigManager for MemoryConfigManager {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[doc(hidden)]
-pub struct DeprecatedQuotaConfig {
-    pub foreground_cpu_time: Option<usize>,
-    pub foreground_write_bandwidth: Option<ReadableSize>,
-    pub foreground_read_bandwidth: Option<ReadableSize>,
-    pub max_delay_duration: Option<ReadableDuration>,
-    pub background_cpu_time: Option<usize>,
-    pub background_write_bandwidth: Option<ReadableSize>,
-    pub background_read_bandwidth: Option<ReadableSize>,
-    pub enable_auto_tune: Option<bool>,
+pub struct QuotaConfig {
+    pub foreground_cpu_time: usize,
+    pub foreground_write_bandwidth: ReadableSize,
+    pub foreground_read_bandwidth: ReadableSize,
+    pub max_delay_duration: ReadableDuration,
+    pub background_cpu_time: usize,
+    pub background_write_bandwidth: ReadableSize,
+    pub background_read_bandwidth: ReadableSize,
+    pub enable_auto_tune: bool,
 }
 
-impl DeprecatedQuotaConfig {
-    fn has_effective_setting(&self) -> bool {
-        self.foreground_cpu_time.is_some_and(|v| v > 0)
-            || self.foreground_write_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.foreground_read_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.background_cpu_time.is_some_and(|v| v > 0)
-            || self.background_write_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.background_read_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.enable_auto_tune.unwrap_or(false)
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            foreground_cpu_time: 0,
+            foreground_write_bandwidth: ReadableSize(0),
+            foreground_read_bandwidth: ReadableSize(0),
+            max_delay_duration: ReadableDuration::millis(500),
+            background_cpu_time: 0,
+            background_write_bandwidth: ReadableSize(0),
+            background_read_bandwidth: ReadableSize(0),
+            enable_auto_tune: false,
+        }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-#[doc(hidden)]
-pub struct DeprecatedOverloadConfig {
-    pub enable: Option<bool>,
-    pub max_keys: Option<u64>,
-    pub max_data_size: Option<ReadableSize>,
-    pub discard_keys: Option<u64>,
-    pub process_interval: Option<ReadableDuration>,
-    pub task_expire: Option<ReadableDuration>,
-}
+impl QuotaConfig {
+    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        const MAX_DELAY_DURATION: ReadableDuration = ReadableDuration::micros(u64::MAX / 1000);
 
-impl DeprecatedOverloadConfig {
-    fn has_effective_setting(&self) -> bool {
-        // The protector only ever acted when explicitly enabled; threshold
-        // values without `enable = true` never had any effect.
-        self.enable.unwrap_or(false)
+        if self.max_delay_duration > MAX_DELAY_DURATION {
+            return Err(format!("quota.max-delay-duration must <= {}", MAX_DELAY_DURATION).into());
+        }
+
+        Ok(())
     }
 }
 
@@ -2877,12 +2617,8 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub memory: MemoryConfig,
 
-    // Deprecated. Kept only so old config files containing [quota] can still be
-    // accepted during upgrade. The old quota limiter runtime has been removed.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub quota: Option<DeprecatedQuotaConfig>,
+    #[online_config(submodule)]
+    pub quota: QuotaConfig,
 
     #[online_config(submodule)]
     pub readpool: ReadPoolConfig,
@@ -2913,7 +2649,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub raftdb: RaftDbConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub rfengine: RfEngineConfig,
 
     #[online_config(submodule)]
@@ -2961,13 +2697,8 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub dfs: DFSConfig,
 
-    // Deprecated. Kept only so old config files containing [overload] can
-    // still be accepted during upgrade. The overload protector runtime has
-    // been removed.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub overload: Option<DeprecatedOverloadConfig>,
+    #[online_config(submodule)]
+    pub overload: OverloadConfig,
 
     #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
@@ -2996,7 +2727,7 @@ impl Default for TikvConfig {
             recovery_mode: false,
             log: LogConfig::default(),
             memory: MemoryConfig::default(),
-            quota: None,
+            quota: QuotaConfig::default(),
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
             metric: MetricConfig::default(),
@@ -3019,7 +2750,7 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
-            overload: None,
+            overload: OverloadConfig::default(),
             resource_control: ResourceControlConfig::default(),
             memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
@@ -3180,6 +2911,7 @@ impl TikvConfig {
         self.gc.validate()?;
         self.resolved_ts.validate()?;
         self.resource_metering.validate()?;
+        self.quota.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
         if !self.kvengine.enable_crossbeam_memtable
@@ -3455,29 +3187,6 @@ impl TikvConfig {
             // Our `end_point_max_tasks` is mostly mistakenly configured, so we don't
             // override new configuration using old values.
             self.server.end_point_max_tasks = None;
-        }
-        if self.server.end_point_max_concurrency.is_some() {
-            warn!(
-                "deprecated configuration, {} is no longer used and ignored.",
-                "server.end-point-max-concurrency",
-            );
-            self.server.end_point_max_concurrency = None;
-        }
-        if let Some(quota) = self.quota.take() {
-            if quota.has_effective_setting() {
-                warn!(
-                    "deprecated configuration, {} is no longer used and ignored.",
-                    "quota",
-                );
-            }
-        }
-        if let Some(overload) = self.overload.take() {
-            if overload.has_effective_setting() {
-                warn!(
-                    "deprecated configuration, {} is no longer used and ignored.",
-                    "overload",
-                );
-            }
         }
         if self.raft_store.clean_stale_peer_delay.as_secs() > 0 {
             warn!(
@@ -4050,6 +3759,7 @@ pub enum Module {
     Rocksdb,
     Raftdb,
     RaftEngine,
+    Rfengine,
     Storage,
     Security,
     Encryption,
@@ -4061,8 +3771,10 @@ pub enum Module {
     Cdc,
     ResolvedTs,
     ResourceMetering,
+    Overload,
     ResourceControl,
     BackupStream,
+    Quota,
     Kvengine,
     Log,
     Memory,
@@ -4082,6 +3794,7 @@ impl From<&str> for Module {
             "rocksdb" => Module::Rocksdb,
             "raftdb" => Module::Raftdb,
             "raft_engine" => Module::RaftEngine,
+            "rfengine" => Module::Rfengine,
             "storage" => Module::Storage,
             "security" => Module::Security,
             "import" => Module::Import,
@@ -4092,7 +3805,9 @@ impl From<&str> for Module {
             "cdc" => Module::Cdc,
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
+            "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
+            "quota" => Module::Quota,
             "kvengine" => Module::Kvengine,
             "log" => Module::Log,
             "memory" => Module::Memory,
@@ -4218,10 +3933,10 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::TryInto, sync::Arc};
+    use std::{convert::TryInto, sync::Arc, time::Duration};
 
-    use api_version::KvFormat;
     use case_macros::*;
+    use futures::executor::block_on;
     use grpcio::ResourceQuota;
     use itertools::Itertools;
     use slog::Level;
@@ -4229,17 +3944,12 @@ mod tests {
     use tikv_util::{
         config::VersionTrack,
         logger::{get_log_level, txn_info_logging_enabled},
+        quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
     };
 
     use super::*;
-    use crate::{
-        server::config::ServerConfigManager,
-        storage::{
-            BTreeEngine, Storage, TestEngineBuilder, TestStorageBuilder,
-            lock_manager::MockLockManager, txn::flow_controller::FlowController,
-        },
-    };
+    use crate::server::config::ServerConfigManager;
 
     #[test]
     fn test_case_macro() {
@@ -4592,9 +4302,13 @@ mod tests {
             "resource-control.max-read-cpu-ratio".to_owned(),
             "0.9".to_owned(),
         );
+        let change = to_config_change(change).unwrap();
+        let ConfigValue::Module(resource_control) = &change["resource_control"] else {
+            panic!("resource-control change should be a module");
+        };
         assert_eq!(
-            to_config_change(change).unwrap_err().to_string(),
-            "config max_read_cpu_ratio can not be changed"
+            resource_control.get("max_read_cpu_ratio"),
+            Some(&ConfigValue::F64(0.9))
         );
 
         let mut change = HashMap::new();
@@ -4644,27 +4358,6 @@ mod tests {
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
         assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
-    }
-
-    #[allow(clippy::type_complexity, dead_code)]
-    fn new_engines<F: KvFormat>(
-        cfg: TikvConfig,
-    ) -> (
-        Storage<BTreeEngine, MockLockManager, F>,
-        Arc<FlowController>,
-    ) {
-        assert_eq!(F::TAG, cfg.storage.api_version());
-        let engine = TestEngineBuilder::new()
-            .api_version(F::TAG)
-            .build()
-            .unwrap();
-        let storage =
-            TestStorageBuilder::<_, _, F>::from_engine_and_lock_mgr(engine, MockLockManager::new())
-                .config(cfg.storage.clone())
-                .build()
-                .unwrap();
-        let flow_controller = Arc::new(FlowController::NoLimit);
-        (storage, flow_controller)
     }
 
     #[test]
@@ -4887,6 +4580,147 @@ mod tests {
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].0.as_str(), "blob_run_mode");
         assert_eq!(diff[0].1.as_str(), "fallback");
+    }
+
+    #[test]
+    fn test_change_quota_config() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.quota.foreground_cpu_time = 1000;
+        cfg.quota.foreground_write_bandwidth = ReadableSize::mb(128);
+        cfg.quota.foreground_read_bandwidth = ReadableSize::mb(256);
+        cfg.quota.background_cpu_time = 1000;
+        cfg.quota.background_write_bandwidth = ReadableSize::mb(128);
+        cfg.quota.background_read_bandwidth = ReadableSize::mb(256);
+        cfg.quota.max_delay_duration = ReadableDuration::secs(1);
+        cfg.validate().unwrap();
+
+        let quota_limiter = Arc::new(QuotaLimiter::new(
+            cfg.quota.foreground_cpu_time,
+            cfg.quota.foreground_write_bandwidth,
+            cfg.quota.foreground_read_bandwidth,
+            cfg.quota.background_cpu_time,
+            cfg.quota.background_write_bandwidth,
+            cfg.quota.background_read_bandwidth,
+            cfg.quota.max_delay_duration,
+            false,
+        ));
+        let cfg_controller = ConfigController::new(cfg.clone());
+        cfg_controller.register(
+            Module::Quota,
+            Box::new(QuotaLimitConfigManager::new(quota_limiter.clone())),
+        );
+
+        cfg_controller
+            .update_config("quota.max-delay-duration", "213504d")
+            .unwrap_err();
+        assert_eq!(cfg_controller.get_current(), cfg);
+
+        cfg_controller
+            .update_config("quota.foreground-cpu-time", "2000")
+            .unwrap();
+        cfg.quota.foreground_cpu_time = 2000;
+        assert_eq!(cfg_controller.get_current(), cfg);
+        assert_eq!(quota_limiter.cputime_limiter(true), 2_000_000.0);
+
+        cfg_controller
+            .update_config("quota.foreground-write-bandwidth", "256MB")
+            .unwrap();
+        cfg.quota.foreground_write_bandwidth = ReadableSize::mb(256);
+        assert_eq!(cfg_controller.get_current(), cfg);
+
+        let mut sample = quota_limiter.new_sample(true);
+        sample.add_read_bytes(ReadableSize::mb(32).0 as usize);
+        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
+        assert_eq!(should_delay, Duration::from_millis(125));
+
+        cfg_controller
+            .update_config("quota.foreground-read-bandwidth", "512MB")
+            .unwrap();
+        cfg.quota.foreground_read_bandwidth = ReadableSize::mb(512);
+        assert_eq!(cfg_controller.get_current(), cfg);
+        let mut sample = quota_limiter.new_sample(true);
+        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
+        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
+        assert_eq!(should_delay, Duration::from_millis(500));
+
+        cfg_controller
+            .update_config("quota.background-cpu-time", "2000")
+            .unwrap();
+        cfg.quota.background_cpu_time = 2000;
+        assert_eq!(cfg_controller.get_current(), cfg);
+        assert_eq!(quota_limiter.cputime_limiter(false), 2_000_000.0);
+
+        cfg_controller
+            .update_config("quota.background-write-bandwidth", "256MB")
+            .unwrap();
+        cfg.quota.background_write_bandwidth = ReadableSize::mb(256);
+        assert_eq!(cfg_controller.get_current(), cfg);
+
+        let mut sample = quota_limiter.new_sample(false);
+        sample.add_read_bytes(ReadableSize::mb(32).0 as usize);
+        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
+        assert_eq!(should_delay, Duration::from_millis(125));
+
+        cfg_controller
+            .update_config("quota.background-read-bandwidth", "512MB")
+            .unwrap();
+        cfg.quota.background_read_bandwidth = ReadableSize::mb(512);
+        assert_eq!(cfg_controller.get_current(), cfg);
+        let mut sample = quota_limiter.new_sample(false);
+        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
+        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
+        assert_eq!(should_delay, Duration::from_millis(500));
+
+        cfg_controller
+            .update_config("quota.max-delay-duration", "50ms")
+            .unwrap();
+        cfg.quota.max_delay_duration = ReadableDuration::millis(50);
+        assert_eq!(cfg_controller.get_current(), cfg);
+        let mut sample = quota_limiter.new_sample(true);
+        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
+        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
+        assert_eq!(should_delay, Duration::from_millis(50));
+
+        let mut sample = quota_limiter.new_sample(false);
+        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
+        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
+        assert_eq!(should_delay, Duration::from_millis(50));
+
+        cfg_controller
+            .update_config("quota.enable-auto-tune", "true")
+            .unwrap();
+        cfg.quota.enable_auto_tune = true;
+        assert_eq!(cfg_controller.get_current(), cfg);
+        assert!(quota_limiter.auto_tune_enabled());
+    }
+
+    #[test]
+    fn test_legacy_admission_config_round_trip() {
+        let cfg: TikvConfig = toml::from_str(
+            r#"
+                [quota]
+                foreground-cpu-time = 1000
+                foreground-read-bandwidth = "256MB"
+                max-delay-duration = "250ms"
+
+                [overload]
+                enable = true
+                max-keys = 100000000
+                max-data-size = "8GB"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.quota.foreground_cpu_time, 1000);
+        assert_eq!(cfg.quota.foreground_read_bandwidth, ReadableSize::mb(256));
+        assert_eq!(cfg.quota.max_delay_duration, ReadableDuration::millis(250));
+        assert!(cfg.overload.enable);
+        assert_eq!(cfg.overload.max_keys, 100_000_000);
+        assert_eq!(cfg.overload.max_data_size, ReadableSize::gb(8));
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        assert!(encoded.contains("[quota]"));
+        assert!(encoded.contains("[overload]"));
     }
 
     struct DummyCfgMgr;
@@ -5157,22 +4991,6 @@ mod tests {
     }
 
     #[test]
-    fn test_deprecated_end_point_max_concurrency() {
-        // Old configs may still set `server.end-point-max-concurrency`. The
-        // coprocessor concurrency limiter has been removed, so the knob must be
-        // accepted (not rejected) and then ignored/cleared with a warning,
-        // rather than silently kept.
-        let content = r#"
-        [server]
-        end-point-max-concurrency = 32
-        "#;
-        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
-        assert_eq!(cfg.server.end_point_max_concurrency, Some(32));
-        cfg.compatible_adjust();
-        assert_eq!(cfg.server.end_point_max_concurrency, None);
-    }
-
-    #[test]
     fn test_deprecated_ia_kv_size_discount_is_accepted_but_not_serialized() {
         let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
         let temp_config_writer = temp_config_file.as_file_mut();
@@ -5236,124 +5054,6 @@ mod tests {
                 "security.encryption.master-keys".to_owned(),
             ],
         );
-    }
-
-    #[test]
-    fn test_deprecated_quota_config_is_accepted_but_not_serialized() {
-        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
-        let temp_config_writer = temp_config_file.as_file_mut();
-        temp_config_writer
-            .write_all(
-                br#"
-                    [quota]
-                    foreground-cpu-time = 1000
-                    foreground-write-bandwidth = "128MB"
-                    foreground-read-bandwidth = "256MB"
-                    background-cpu-time = 500
-                    background-write-bandwidth = "64MB"
-                    background-read-bandwidth = "32MB"
-                    max-delay-duration = "500ms"
-                    enable-auto-tune = true
-                "#,
-            )
-            .unwrap();
-        temp_config_writer.sync_data().unwrap();
-
-        let mut unrecognized_keys = Vec::new();
-        let mut cfg =
-            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
-        cfg.validate().unwrap();
-
-        assert_eq!(unrecognized_keys, Vec::<String>::new());
-        assert_eq!(cfg.quota.as_ref().unwrap().foreground_cpu_time, Some(1000));
-
-        let serialized = toml::to_string_pretty(&cfg).unwrap();
-        assert!(!serialized.contains("[quota]"));
-        assert!(!serialized.contains("foreground-cpu-time"));
-
-        cfg.compatible_adjust();
-        assert!(cfg.quota.is_none());
-    }
-
-    #[test]
-    fn test_deprecated_quota_effective_setting_ignores_delay_cap() {
-        let mut quota = DeprecatedQuotaConfig {
-            foreground_cpu_time: Some(0),
-            foreground_write_bandwidth: Some(ReadableSize(0)),
-            foreground_read_bandwidth: Some(ReadableSize(0)),
-            max_delay_duration: Some(ReadableDuration::millis(500)),
-            background_cpu_time: Some(0),
-            background_write_bandwidth: Some(ReadableSize(0)),
-            background_read_bandwidth: Some(ReadableSize(0)),
-            enable_auto_tune: Some(false),
-        };
-        assert!(!quota.has_effective_setting());
-
-        quota.foreground_cpu_time = Some(1);
-        assert!(quota.has_effective_setting());
-
-        quota.foreground_cpu_time = Some(0);
-        quota.foreground_write_bandwidth = Some(ReadableSize::kb(1));
-        assert!(quota.has_effective_setting());
-
-        quota.foreground_write_bandwidth = Some(ReadableSize(0));
-        quota.enable_auto_tune = Some(true);
-        assert!(quota.has_effective_setting());
-    }
-
-    #[test]
-    fn test_deprecated_overload_config_is_accepted_but_not_serialized() {
-        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
-        let temp_config_writer = temp_config_file.as_file_mut();
-        temp_config_writer
-            .write_all(
-                br#"
-                    [overload]
-                    enable = true
-                    max-keys = 100000000
-                    max-data-size = "8GB"
-                    discard-keys = 5000
-                    process-interval = "15s"
-                    task-expire = "5m"
-                "#,
-            )
-            .unwrap();
-        temp_config_writer.sync_data().unwrap();
-
-        let mut unrecognized_keys = Vec::new();
-        let mut cfg =
-            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
-        cfg.validate().unwrap();
-
-        assert_eq!(unrecognized_keys, Vec::<String>::new());
-        assert_eq!(cfg.overload.as_ref().unwrap().enable, Some(true));
-        assert_eq!(cfg.overload.as_ref().unwrap().max_keys, Some(100_000_000));
-
-        let serialized = toml::to_string_pretty(&cfg).unwrap();
-        let serialized: toml::Value = toml::from_str(&serialized).unwrap();
-        assert!(serialized.get("overload").is_none());
-
-        cfg.compatible_adjust();
-        assert!(cfg.overload.is_none());
-    }
-
-    #[test]
-    fn test_deprecated_overload_effective_setting_requires_enable() {
-        let mut overload = DeprecatedOverloadConfig {
-            enable: Some(false),
-            max_keys: Some(100_000_000),
-            max_data_size: Some(ReadableSize::gb(8)),
-            discard_keys: Some(5000),
-            process_interval: Some(ReadableDuration::secs(15)),
-            task_expire: Some(ReadableDuration::minutes(5)),
-        };
-        assert!(!overload.has_effective_setting());
-
-        overload.enable = Some(true);
-        assert!(overload.has_effective_setting());
-
-        overload.enable = None;
-        assert!(!overload.has_effective_setting());
     }
 
     #[test]
@@ -5690,6 +5390,7 @@ mod tests {
         cfg.server.grpc_concurrency = default_cfg.server.grpc_concurrency;
         cfg.server.grpc_raft_conn_num = default_cfg.server.grpc_raft_conn_num;
         cfg.server.background_thread_count = default_cfg.server.background_thread_count;
+        cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;
         cfg.raft_store.apply_batch_system.pool_size =
             default_cfg.raft_store.apply_batch_system.pool_size;

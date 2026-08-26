@@ -366,7 +366,7 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 
     let old_stats = engine.collect_store_usage_stats();
     assert!(
-        old_stats.total_data_size > 0,
+        old_stats.row_size > 0,
         "expected persisted data before cloning shard version: {:?}",
         old_stats
     );
@@ -381,7 +381,14 @@ fn test_new_shard_version_keeps_store_usage_stats() {
         new_stats.mem_tables_memory_usage,
         old_stats.mem_tables_memory_usage
     );
-    assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
+    assert_eq!(new_stats.row_size, old_stats.row_size);
+    assert_eq!(new_stats.leader_row_size, old_stats.leader_row_size);
+    assert_eq!(
+        new_stats.leader_columnar_size,
+        old_stats.leader_columnar_size
+    );
+    assert_eq!(new_stats.leader_fts_size, old_stats.leader_fts_size);
+    assert_eq!(new_stats.leader_vector_size, old_stats.leader_vector_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
 }
@@ -393,6 +400,15 @@ fn test_shard_registry_reclaims_single_replaced_shard() {
     let old_shard = engine.get_shard(1).unwrap();
     let old_shard_ref = Arc::downgrade(&old_shard);
     let new_shard = engine.new_shard_version(&old_shard, old_shard.get_write_sequence() + 1);
+
+    // The load worker sends its completion token before dropping the loaded shard.
+    for _ in 0..100_000 {
+        if Arc::strong_count(&old_shard) == 2 {
+            break;
+        }
+        thread::yield_now();
+    }
+    assert_eq!(Arc::strong_count(&old_shard), 2);
 
     let replaced_shard = engine.insert_shard(Arc::new(new_shard));
     drop(old_shard);
@@ -429,9 +445,47 @@ fn test_collect_store_usage_stats_matches_full_stats() {
         || {
             let store_usage_stats = engine.collect_store_usage_stats();
             let all_shard_stats = engine.get_all_shard_stats();
+            let mut leader_row = 0u64;
+            let mut leader_columnar = 0u64;
+            let mut leader_fts = 0u64;
+            let mut leader_vector = 0u64;
+            for shard in &all_shard_stats {
+                if !shard.active {
+                    continue;
+                }
+                leader_row += shard.l0_table_size;
+                for cf in &shard.cfs {
+                    for level in &cf.levels {
+                        leader_row += level.data_size;
+                    }
+                }
+                leader_columnar += shard
+                    .columnar_levels
+                    .iter()
+                    .map(|l| l.data_size)
+                    .sum::<u64>();
+                leader_fts += shard.fts_levels.iter().map(|l| l.data_size).sum::<u64>();
+                leader_vector += shard.vector_indexes.data_size;
+            }
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
-                && store_usage_stats.total_data_size == engine_stats.total_data_size
+                && store_usage_stats.row_size
+                    + engine_stats
+                        .columnar_levels
+                        .iter()
+                        .map(|l| l.data_size)
+                        .sum::<u64>()
+                    + engine_stats
+                        .fts_levels
+                        .iter()
+                        .map(|l| l.data_size)
+                        .sum::<u64>()
+                    + engine_stats.vector_indexes.data_size
+                    == engine_stats.total_data_size
+                && store_usage_stats.leader_row_size == leader_row
+                && store_usage_stats.leader_columnar_size == leader_columnar
+                && store_usage_stats.leader_fts_size == leader_fts
+                && store_usage_stats.leader_vector_size == leader_vector
                 && store_usage_stats.ia == engine_stats.ia
                 && (0..NUM_CFS).all(|cf| {
                     store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]

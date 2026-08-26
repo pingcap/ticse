@@ -56,8 +56,10 @@ pub struct EngineStats {
     pub old_entries: usize,
     pub tombs: usize,
     pub kv_size: u64,
-    /// Total size of all data, including SST files, blobs, columnar files,
-    /// vector indexes, and FTS files.
+    /// Total physical size across row SST (L0 + CF), columnar, FTS,
+    /// and vector index files. This is a diagnostic aggregate and is not the
+    /// store `used_size` / PD used input; that path uses
+    /// `StoreUsageStats.row_size` (row-only) plus raft.
     pub total_data_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
@@ -144,7 +146,14 @@ pub struct ObsoleteFileBuckets {
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
-    pub total_data_size: u64,
+    /// Row-format physical size only (L0 + CF SST).
+    pub row_size: u64,
+    /// Physical size of columnar files.
+    pub columnar_size: u64,
+    /// Physical size of FTS files.
+    pub fts_size: u64,
+    /// Physical size of vector index files.
+    pub vector_size: u64,
     pub ia: StorageClassStats,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     pub obsolete_file_buckets: ObsoleteFileBuckets,
@@ -155,7 +164,22 @@ pub struct StoreUsageStats {
     pub mem_tables_size: u64,
     /// Estimated bytes charged to memtable memory limiters.
     pub mem_tables_memory_usage: u64,
-    pub total_data_size: u64,
+    /// Row-format physical size (L0 + CF SST), summed over all peers on this
+    /// store. Store `used_size` / PD used is this value plus raft disk
+    /// size.
+    pub row_size: u64,
+    /// Row physical size summed over active (region leader) shards only.
+    /// Unique when summed across stores.
+    pub leader_row_size: u64,
+    /// Columnar physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_columnar_size: u64,
+    /// FTS physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_fts_size: u64,
+    /// Vector physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_vector_size: u64,
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
@@ -188,6 +212,17 @@ pub struct ColumnarStatusResp {
     // FTS index ready region count (tracked index).
     pub fts_index_ready: u64,
     // Total region count.
+    pub total: u64,
+}
+
+/// Storage class status for the local replicas of a physical table.
+#[derive(Default, Debug, Deserialize, Serialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct StorageClassStatusResp {
+    /// Local replicas whose applied storage class matches the requested target.
+    pub ready: u64,
+    /// Local replicas that overlap the physical table range.
     pub total: u64,
 }
 
@@ -347,7 +382,13 @@ impl super::Engine {
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
             store_stats.mem_tables_size += mem_table_size;
             store_stats.mem_tables_memory_usage += mem_table_memory_usage;
-            store_stats.total_data_size += cached_stats.total_data_size;
+            store_stats.row_size += cached_stats.row_size;
+            if shard.is_active() {
+                store_stats.leader_row_size += cached_stats.row_size;
+                store_stats.leader_columnar_size += cached_stats.columnar_size;
+                store_stats.leader_fts_size += cached_stats.fts_size;
+                store_stats.leader_vector_size += cached_stats.vector_size;
+            }
             store_stats.ia.merge(&cached_stats.ia);
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
@@ -436,9 +477,13 @@ impl super::Engine {
         region_huge_l0_table_bytes.flush();
     }
 
-    fn append_table_record_prefix(prefix: &mut Vec<u8>, table_id: i64) {
+    fn append_table_prefix(prefix: &mut Vec<u8>, table_id: i64) {
         prefix.write_bytes(b"t").unwrap();
         prefix.write_i64(table_id).unwrap();
+    }
+
+    fn append_table_record_prefix(prefix: &mut Vec<u8>, table_id: i64) {
+        Self::append_table_prefix(prefix, table_id);
         prefix.write_bytes(b"_r").unwrap();
     }
 
@@ -487,6 +532,41 @@ impl super::Engine {
             fts_index_ready,
             total,
         }
+    }
+
+    /// Collects the storage class status of the given local replicas.
+    pub fn collect_storage_class_status(
+        &self,
+        keyspace_id: u32,
+        table_id: i64,
+        target: StorageClassSpec,
+        shard_ids: Vec<u64>,
+    ) -> StorageClassStatusResp {
+        let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut table_lower_key = prefix.clone();
+        Self::append_table_prefix(&mut table_lower_key, table_id);
+        let table_upper_key = keys::next_key(&table_lower_key);
+        let table_bound = DataBound::new(
+            InnerKey::from_outer_key(&table_lower_key),
+            InnerKey::from_outer_end_key(&table_upper_key),
+            false,
+        );
+        let mut resp = StorageClassStatusResp::default();
+        for shard_id in shard_ids {
+            if let Some(shard) = self.get_shard(shard_id) {
+                if !shard.is_active()
+                    || shard.keyspace_id != keyspace_id
+                    || !shard.overlap_bound(table_bound)
+                {
+                    continue;
+                }
+                resp.total += 1;
+                if shard.get_storage_class_spec() == target {
+                    resp.ready += 1;
+                }
+            }
+        }
+        resp
     }
 
     /// Returns the aggregated stats about columnar indexes for all shards.
@@ -1323,7 +1403,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LOCK_CF;
+    use crate::{
+        LOCK_CF, STORAGE_CLASS_KEY,
+        test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
+    };
 
     #[test]
     fn test_max_ts_by_cf() {
@@ -1466,5 +1549,62 @@ mod tests {
                 columnar_size: 70000,
             }
         );
+    }
+
+    #[test]
+    fn test_collect_storage_class_status() {
+        let (engine, _) = new_test_engine_api_v2();
+        let table_id = 42;
+        let ia_target = StorageClassSpec::from(StorageClass::Ia);
+
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        let shard = engine.get_shard(1).unwrap();
+        shard.set_property(STORAGE_CLASS_KEY, &ia_target.marshal());
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        shard.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID + 1,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 0);
+
+        shard.set_active(false);
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 0);
     }
 }

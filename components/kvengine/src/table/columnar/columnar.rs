@@ -1177,16 +1177,6 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn has_null_in_range(&self, row_offset: usize, row_end_offset: usize) -> bool {
-        if !self.nullable || row_offset >= row_end_offset {
-            return false;
-        }
-        match self.kind {
-            ColumnBufferKind::Materialized => self.nulls[row_offset..row_end_offset].contains(&1),
-            ColumnBufferKind::Const { is_null, .. } => is_null,
-        }
-    }
-
     pub(crate) fn set_null(&mut self, idx: usize, is_null: bool) {
         debug_assert!(!is_null || self.nullable);
         self.ensure_materialized();

@@ -55,7 +55,10 @@ impl Iterator for ResultIter {
 
 impl IndexReader {
     /// Create an IndexReader from any Tantivy Directory.
-    /// Tokenizers are wired automatically to match the writer side.
+    ///
+    /// Static full-text query tokenizers are wired here. Configurable
+    /// index-only tokenizers such as path hierarchy are intentionally absent:
+    /// filter queries address their already-expanded terms directly.
     pub fn new(directory: impl tantivy::Directory + Clone) -> Result<Self> {
         let mut index = tantivy::Index::open(directory)?;
         index.set_tokenizers(crate::tokenizer::TOKENIZERS.clone());
@@ -101,27 +104,32 @@ impl IndexReader {
     /// The document count follows Tantivy's BM25 convention: `max_doc`
     /// (including empty-placeholder documents), not `num_docs`.
     ///
-    /// `stats.doc_freqs_by_token_idx` must be aligned to
-    /// `Query::query_tokens()`'s `token_index`.
+    /// Document frequencies in `stats` must be aligned to
+    /// [`crate::Query::bm25_terms`].
     pub fn accumulate_bm25_stats(
         &self,
         query: &crate::Query,
         stats: &mut crate::Bm25Stats,
     ) -> Result<()> {
-        if stats.doc_freqs_by_token_idx.len() != query.query_tokens().len() {
+        if stats.doc_freqs_by_term_idx.len() != query.bm25_terms().len() {
             bail!(
-                "bm25 stats buffer length {} does not match query_tokens length {}",
-                stats.doc_freqs_by_token_idx.len(),
-                query.query_tokens().len()
+                "BM25 document frequency count {} does not match query term count {}",
+                stats.doc_freqs_by_term_idx.len(),
+                query.bm25_terms().len()
             );
         }
         let searcher = self.index_reader.searcher();
         stats.total_docs += Bm25StatisticsProvider::total_num_docs(&searcher)?;
-        stats.total_tokens += Bm25StatisticsProvider::total_num_tokens(&searcher, query.field())?;
+        for &field in query.bm25_fields() {
+            let total_tokens = stats
+                .total_tokens_by_field
+                .get_mut(&field)
+                .ok_or_else(|| anyhow::anyhow!("missing BM25 token total for field {field:?}"))?;
+            *total_tokens += Bm25StatisticsProvider::total_num_tokens(&searcher, field)?;
+        }
 
-        let doc_freqs_by_token_idx = &mut stats.doc_freqs_by_token_idx;
-        for (idx, term) in query.query_terms_by_token_idx().iter().enumerate() {
-            doc_freqs_by_token_idx[idx] += searcher.doc_freq(term)?;
+        for (term_idx, term) in query.bm25_terms().iter().enumerate() {
+            stats.doc_freqs_by_term_idx[term_idx] += searcher.doc_freq(term)?;
         }
         Ok(())
     }
@@ -245,6 +253,12 @@ mod tests {
 
     use super::*;
     use crate::query::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
+
+    fn standard_index_field(column_id: i64) -> Result<kvenginepb::fts::FullTextIndexFieldDef> {
+        let mut index_field = crate::physical_index_analysis::legacy_index_field("STANDARD_V1")?;
+        index_field.set_col_id(column_id);
+        Ok(index_field)
+    }
 
     fn assert_doc_ids_eq(results: &[ScoredResult], expected_doc_ids: &[u32]) {
         let doc_ids: Vec<u32> = results.iter().map(|r| r.doc_id).collect();
@@ -447,10 +461,13 @@ mod tests {
 
     #[test]
     fn test_non_body_single_field_layout_reads_and_searches() -> Result<()> {
+        let column_id = 42;
         let layout = crate::SingleFieldLayout::new("42");
-        let mut writer = crate::TantivyIndexWriter::new_in_memory_with_layout(
-            "STANDARD_V1",
-            &crate::IndexLayout::new(vec![layout.clone()]),
+        let index_layout = crate::IndexLayout::new(vec![layout.clone()]);
+        let index_fields = vec![standard_index_field(column_id)?];
+        let mut writer = crate::TantivyIndexWriter::new_in_memory_with_index_fields(
+            &index_fields,
+            &index_layout,
         )?;
         writer.add_document("alpha beta")?;
         writer.add_document("gamma")?;
@@ -465,11 +482,12 @@ mod tests {
 
         let mut query_info = PlainFtsQueryInfo {
             query: "alpha".to_string(),
+            column_id,
             ..Default::default()
         }
         .as_query_info();
         query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        let query = crate::Query::new_with_single_field_layout(query_info, &layout)?;
+        let query = crate::Query::new_with_index_layout(query_info, &index_fields, &index_layout)?;
 
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;
@@ -480,10 +498,11 @@ mod tests {
     #[test]
     fn test_multi_field_layout_reads_and_searches_selected_field() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["101", "202"]);
+        let index_fields = vec![standard_index_field(101)?, standard_index_field(202)?];
         let field_101 = layout.field_by_name("101").unwrap();
         let field_202 = layout.field_by_name("202").unwrap();
         let mut writer =
-            crate::TantivyIndexWriter::new_in_memory_with_layout("STANDARD_V1", &layout)?;
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
         writer.add_document_fields([(field_101.field(), "alpha"), (field_202.field(), "bravo")])?;
         writer
             .add_document_fields([(field_101.field(), "charlie"), (field_202.field(), "delta")])?;
@@ -494,11 +513,12 @@ mod tests {
 
         let mut query_info = PlainFtsQueryInfo {
             query: "delta".to_string(),
+            column_id: 202,
             ..Default::default()
         }
         .as_query_info();
         query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        let query = crate::Query::new_with_single_field_layout(query_info, &field_202)?;
+        let query = crate::Query::new_with_index_layout(query_info, &index_fields, &layout)?;
 
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;

@@ -612,6 +612,8 @@ impl RestorePackEnv<'_> {
             self.dfs.get_runtime(),
             self.reporter.clone(),
             None,
+            None,
+            None,
         )?;
         Ok(restored)
     }

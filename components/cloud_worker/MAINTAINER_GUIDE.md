@@ -377,6 +377,7 @@ Key metrics:
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)
+- query digest on successful remote-coprocessor send/finish logs
 - snapshot duration
 - prefetch duration
 - processing duration
@@ -724,6 +725,11 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
+Cluster backup ownership is an exception to the general multi-worker deployment
+model: cluster backup requests are routed to one designated cloud worker. Its
+`BackupWorker` owns periodic and instant backups, including instant requests
+made while a client temporarily enables DFS workers.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.
@@ -731,6 +737,14 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
+- `POST /api/v1/x/cluster/lightweight_backup`: enqueue an ordinary instant
+  backup and flush every store's WAL before returning its backup name.
+- `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
+
+There is no cluster DFS-worker proxy or dedicated on-demand-backup task API. A
+caller that needs temporary remote durability updates each TiKV through
+`POST /config`, polls each TiKV's `GET /rfengine/dfs_worker`, calls the ordinary
+instant-backup API, and restores the initial configuration afterwards.
 
 `GET /api/v1/x/backups?load_details=true` derives keyspace details from
 backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
@@ -744,15 +758,29 @@ The key correctness points are in the restore state machine.
 
 - **Normal**: restore from a specific backup file.
 - **PiTR**: restore to a point-in-time.
+- **OnlineSnapshot**: create a near-current branch from a live source
+  keyspace. It is selected only by the explicit
+  `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
+  parameters.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.
 - An instant backup if no later backup exists.
 
-Why instant backup is always taken:
-- PiTR needs a consistent boundary for WAL replay.
-- Even normal restore uses instant backup to protect new data.
-- This avoids data loss between last backup and restore start.
+When instant backup is taken:
+- PiTR needs a consistent boundary for WAL replay, so restore normally takes an
+  instant backup to protect data written after the selected backup.
+- Restore skips this backup only when every non-tombstone TiKV store reports
+  that its DFS worker is disabled. PiTR is already unavailable in this state,
+  so the extra backup provides no recovery guarantee.
+- Mixed or unknown DFS-worker state does not qualify for skipping; restore
+  keeps the conservative instant-backup behavior.
+- A PiTR request with no later incremental backup still needs an instant backup
+  as its restore source and fails if all DFS workers are disabled.
+
+OnlineSnapshot is the exception: it skips instant backup and rfengine/WAL
+reconstruction, then enters the shared native BR pipeline with captured leader
+snapshots.
 
 ### Restore task state machine
 
@@ -773,6 +801,12 @@ Transitions (simplified):
 State is stored in memory and persisted on disk.
 On restart, tasks are reloaded and marked `Error` with `interrupted`.
 This prevents silent partial restores.
+
+OnlineSnapshot deliberately has the same non-resumable semantics. Only task
+inputs and start metadata are persisted. A retry removes its attempt
+subdirectory, chooses a new `branch_ts`, and reruns every source and target
+range from the beginning; runtime phase state and `restore_ts` are not
+persisted.
 
 ### Task conflict and keyspace locking
 
@@ -802,8 +836,11 @@ Why persistence is needed:
 ### Restore execution
 
 Main steps (simplified):
-1. Register rfengine cache if enabled.
-2. Run instant backup.
+1. Resolve source and target keyspace names through the injected `PdClient`,
+   which rejects mismatched returned names, and register rfengine cache if
+   enabled.
+2. Query each TiKV's DFS-worker status and run instant backup unless every
+   worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
    - `BrContext` injects the startup-resolved master key into the restore
@@ -968,6 +1005,9 @@ Steps:
 Key rationale:
 - Schema files are incremental but must remain self-contained.
 - Removing obsolete tables prevents stale metadata use.
+- CSE preserves TiDB's full-text `index_fields` order because each array
+  position is the Tantivy field ID. The `column_id` values do not need to be
+  sorted, and multiple fields may reference the same column.
 
 ### Upload and broadcast
 
@@ -1326,6 +1366,11 @@ Use targeted tests during iteration:
   - Unit tests in `worker_scaler.rs`.
 - Native BR and restore keyspace:
   - Integration tests under `tests/cloud_engine/`.
+  - The random-test harness starts one dedicated `tikv_api_worker` for instant
+    backup and DFS-worker runtime control. The random backup workload
+    temporarily enables DFS workers through the client helper and owns, stops,
+    and rebuilds its regular `BackupWorker` around those requests. Ordinary
+    `tikv_workers` continue serving non-BR worker workloads.
 - Txn chunk:
   - Unit tests in `txn_chunk.rs`.
 

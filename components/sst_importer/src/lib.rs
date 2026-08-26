@@ -13,6 +13,7 @@ extern crate tikv_alloc;
 mod config;
 mod errors;
 mod import_file;
+mod legacy_sst_reader;
 mod sst_writer;
 mod util;
 #[macro_use]

@@ -75,6 +75,18 @@ fn test_merge_with_concurrent_pessimistic_locking() {
             .unwrap(),
     );
 
+    // Wait for requests to reach both new leaders before installing blocking
+    // failpoints. Under suite load, PD can observe the transfer before the
+    // corresponding gRPC channel is ready.
+    assert_eq!(
+        client.get_key_version(&left_key, u64::MAX).unwrap(),
+        Some(i_to_val(10))
+    );
+    assert_eq!(
+        client.get_key_version(&right_key, u64::MAX).unwrap(),
+        Some(i_to_val(30))
+    );
+
     info!("left region: {:?}, right region: {:?}", left.id, right.id);
 
     // Inject a pessimistic lock into the left region so merge will propose locks.
@@ -99,7 +111,7 @@ fn test_merge_with_concurrent_pessimistic_locking() {
         .unwrap();
 
     let before_propose_locks_fp = "before_propose_locks_before_prepare_merge";
-    fail::cfg(before_propose_locks_fp, "pause").unwrap();
+    let (merge_reached, merge_guard) = cfg_notify_once(before_propose_locks_fp);
 
     // 1. Locking before proposing pessimistic locks in the source region can
     // succeed.
@@ -115,15 +127,21 @@ fn test_merge_with_concurrent_pessimistic_locking() {
     req.set_start_version(10);
     req.set_for_update_ts(10);
     req.set_primary_lock(left_key.clone());
-    fail::cfg("txn_before_process_write", "pause").unwrap();
+    let (write_reached, write_guard) = cfg_notify_once("txn_before_process_write");
     let res = thread::spawn(move || raw_client.kv_pessimistic_lock(&req).unwrap());
-    thread::sleep(Duration::from_millis(150));
+    let resume_write = write_reached
+        .blocking_recv()
+        .expect("pessimistic lock should reach write processing");
     client.pd_client().merge_region(left.id, right.id);
-    thread::sleep(Duration::from_millis(150));
-    fail::remove("txn_before_process_write");
+    let resume_merge = merge_reached
+        .blocking_recv()
+        .expect("merge should reach pessimistic lock proposal");
+    resume_write.send(()).unwrap();
+    drop(write_guard);
     let resp = res.join().unwrap();
     assert!(!resp.has_region_error(), "{:?}", resp);
-    fail::remove(before_propose_locks_fp);
+    resume_merge.send(()).unwrap();
+    drop(merge_guard);
 
     // 2. After locks are proposed, later pessimistic lock request should fail.
     let ctx = client.new_rpc_ctx(left.id, &i_to_key(11)).unwrap();
@@ -301,8 +319,10 @@ fn test_merge_pessimistic_locks_with_concurrent_prewrite() {
     );
 }
 
+/// A failed merge proposal must restore the source lock table to writable
+/// state without persisting its in-memory pessimistic locks.
 #[test]
-fn test_merge_pessimistic_locks_propose_fail() {
+fn test_merge_pessimistic_locks_proposal_failure() {
     test_util::init_log_for_test();
 
     let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
@@ -316,7 +336,6 @@ fn test_merge_pessimistic_locks_propose_fail() {
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
-    // Create two adjacent regions.
     let left_key = i_to_key(10);
     let right_key = i_to_key(30);
     client.put_kv([10, 30], i_to_key, i_to_val);
@@ -324,80 +343,76 @@ fn test_merge_pessimistic_locks_propose_fail() {
     cluster.wait_keys_split(&left_key, &right_key);
 
     client.clear_region_cache();
-    let node_ids = cluster.get_nodes();
-    let store_ids = node_ids
-        .iter()
-        .map(|&n| cluster.get_store_id(n))
-        .collect::<Vec<_>>();
     let left = client.get_region_by_key(&left_key);
     let right = client.get_region_by_key(&right_key);
-
-    cluster.transfer_leader(
-        left.id,
-        left.peers
-            .iter()
-            .find(|p| p.store_id == store_ids[0])
-            .cloned()
-            .unwrap(),
-    );
-
-    // Sending a TransferLeaeder message to make left region fail to propose.
-
-    let lock = PessimisticLock {
-        primary: i_to_key(0).into_boxed_slice(),
-        start_ts: 10.into(),
-        ttl: 3000,
-        for_update_ts: 20.into(),
-        min_commit_ts: 30.into(),
-        last_change_ts: 15.into(),
-        versions_to_last_change: 3,
-    };
     let txn_ext = cluster.get_txn_ext(left.id).unwrap();
     txn_ext
         .pessimistic_locks
         .write()
-        .insert(vec![(Key::from_raw(&i_to_key(0)), lock)])
+        .insert(vec![(
+            Key::from_raw(&left_key),
+            PessimisticLock {
+                primary: left_key.clone().into_boxed_slice(),
+                start_ts: 10.into(),
+                ttl: 3000,
+                for_update_ts: 20.into(),
+                min_commit_ts: 30.into(),
+                last_change_ts: 15.into(),
+                versions_to_last_change: 3,
+            },
+        )])
         .unwrap();
 
-    fail::cfg("raft_propose_pause", "pause").unwrap();
+    // Wait for both regions' initial flushes before pausing proposal. Otherwise
+    // prepare-merge may legitimately wait for an unrelated flush.
+    let initial_flush_finished = (0..20).any(|_| {
+        let finished = [left.id, right.id].iter().all(|&region_id| {
+            cluster.get_nodes().iter().all(|&node_id| {
+                cluster
+                    .get_kvengine(node_id)
+                    .get_shard(region_id)
+                    .unwrap()
+                    .get_initial_flushed()
+            })
+        });
+        if !finished {
+            thread::sleep(Duration::from_millis(100));
+        }
+        finished
+    });
+    assert!(initial_flush_finished, "initial flush should finish");
+
+    // Pause exactly when raft proposal is reached so the MergingRegion
+    // transition is observed deterministically.
+    let (proposal_reached, proposal_guard) = cfg_notify_once("raft_propose_pause");
 
     client.pd_client().merge_region(left.id, right.id);
-    for _ in 0..5 {
-        thread::sleep(Duration::from_millis(100));
-        if txn_ext.pessimistic_locks.read().status == LocksStatus::MergingRegion {
-            break;
-        }
-    }
-    if txn_ext.pessimistic_locks.read().status != LocksStatus::MergingRegion {
-        fail::remove("raft_propose_pause");
-        panic!(
-            "pessimistic locks status should become MergingRegion, but got {:?}",
-            txn_ext.pessimistic_locks.read().status
-        );
-    }
-
-    // With the fail point set, we will fail to propose the locks or the
-    // PrepareMerge request.
-    fail::cfg("raft_propose", "return()").unwrap();
-    fail::remove("raft_propose_pause");
-
-    // But after that, the pessimistic locks status should remain unchanged.
-    for _ in 0..5 {
-        thread::sleep(Duration::from_millis(500));
-        if txn_ext.pessimistic_locks.read().status == LocksStatus::Normal {
-            let (storage_locks, has_remain) =
-                scan_locks_from_storage(&cluster, &left, None, None, 10);
-            assert!(!has_remain);
-            assert!(storage_locks.is_empty(), "{:?}", storage_locks);
-            fail::remove("raft_propose");
-            return;
-        }
-    }
-    fail::remove("raft_propose");
-    panic!(
-        "pessimistic locks status should return to Normal, but got {:?}",
-        txn_ext.pessimistic_locks.read().status
+    let resume_proposal = proposal_reached
+        .blocking_recv()
+        .expect("merge should reach raft proposal");
+    assert_eq!(
+        txn_ext.pessimistic_locks.read().status,
+        LocksStatus::MergingRegion
     );
+
+    // Make the paused proposal fail, then verify rollback of both lock-table
+    // status and storage state.
+    fail::cfg("raft_propose", "return()").unwrap();
+    defer!(fail::remove("raft_propose"));
+    resume_proposal.send(()).unwrap();
+    drop(proposal_guard);
+    let status_restored = (0..50).any(|_| {
+        let restored = txn_ext.pessimistic_locks.read().status == LocksStatus::Normal;
+        if !restored {
+            thread::sleep(Duration::from_millis(100));
+        }
+        restored
+    });
+    assert!(status_restored, "lock table should return to Normal");
+
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &left, None, None, 10);
+    assert!(!has_remain);
+    assert!(storage_locks.is_empty(), "{:?}", storage_locks);
 }
 
 /// Concurrent pessimistic locking during region split.
@@ -575,30 +590,12 @@ fn test_split_pessimistic_locks_with_concurrent_prewrite() {
     let key_c = i_to_key(3);
     let split_key = i_to_key(2);
 
-    // Step 1: Create a committed record to derive a 1PC commit_ts.
+    // Create a committed record and obtain a fresh timestamp for the lock
+    // metadata below. A hard-coded 1PC start_ts can legitimately fall back to
+    // 2PC under concurrent suite load, making one_pc_commit_ts zero.
     let region_id = client.get_region_id(&key_a);
-    let leader = cluster
-        .leader_of_region(region_id)
-        .expect("leader not found");
-    let kv_client = client.get_kv_client(leader.get_store_id());
-    let ctx = client
-        .new_rpc_ctx(region_id, &key_a)
-        .expect("failed to create context");
-
-    let mut mutation = kvrpcpb::Mutation::default();
-    mutation.set_op(Op::Put);
-    mutation.set_key(key_a.clone());
-    mutation.set_value(i_to_val(1));
-    let mut req = kvrpcpb::PrewriteRequest::default();
-    req.set_context(ctx);
-    req.set_mutations(vec![mutation].into());
-    req.set_try_one_pc(true);
-    req.set_start_version(20);
-    req.set_primary_lock(key_a.clone());
-
-    let resp = kv_client.kv_prewrite(&req).unwrap();
-    let commit_ts = resp.one_pc_commit_ts;
-    assert!(commit_ts > 0, "unexpected one_pc_commit_ts: {}", commit_ts);
+    client.put_kv([1], i_to_key, i_to_val);
+    let commit_ts = client.get_ts().into_inner();
 
     // Step 2: Insert two in-memory pessimistic locks into the original region.
     let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");

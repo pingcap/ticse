@@ -452,13 +452,16 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
-Transactional point gets normally execute synchronous value reads on the
-request executor after snapshot acquisition. Operators whose point gets can
-block on disk or object-store IO can set `storage.enable-get-in-read-pool` to
-route that value-read stage through the storage read pool, matching the
-isolation used by batched gets. Snapshot acquisition remains on the request
-executor, and asynchronous snapshots continue to use the read pool regardless
-of this option.
+Transactional point gets normally execute API checks, snapshot acquisition, and
+synchronous value reads in the gRPC request future. Setting
+`storage.enable-get-in-read-pool` to true online moves the entire storage-side
+task to the unified read pool. Each request loads the setting once before
+choosing its executor. Keyspace fairness takes precedence: when the keyspace
+fair queue is enabled, point gets always use that queue regardless of this
+setting. Once submitted, one read-pool task and its admission state span
+snapshot acquisition and value reading until the future completes, including
+asynchronous waits. The gRPC service still decodes requests and encodes
+responses.
 
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
@@ -485,8 +488,10 @@ Keyspace fairness and admission:
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace
-  queue length observed when tasks enter the queue, plus a periodically
-  refreshed gauge for the current number of keyspace groups.
+  queue length observed when tasks enter the queue, the task-slice scheduling
+  interval since the later of the previous pop and current enqueue, task-slice
+  CPU duration after every poll, plus a periodically refreshed gauge for the
+  current number of keyspace groups.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
@@ -553,19 +558,29 @@ Keyspace fairness and admission:
   `CloudStoreScanner` also checkpoints while its initialization scans lock
   entries and while `next_inner` skips bottom-level MVCC entries, so neither
   loop can hide arbitrarily long physical scans inside one upper `next` call.
+  KV ScanLock applies the same cadence to its persisted `LOCK_CF` scan,
+  including entries skipped by the initial seek or rejected by its filter.
   Physical lock/write entry deltas are accounted exactly once. A single engine
   iterator operation or lock-value parse remains non-interruptible and is
   charged at the next safe boundary.
 - Storage exposes online cadences for the range loop (32 operations), BatchGet
-  loop (32 keys), and bottom CloudStore cooperative checks (512 iterator
-  entries). A request snapshots all three values at its start. All three
-  cadences invoke both independent helpers. Zero disables only the checkpoint
-  owned by that setting.
+  loop (32 keys), and physical-entry checks shared by bottom CloudStore scans
+  and storage-backed KV ScanLock (512 iterator entries). A request snapshots
+  all three values at its start. All three cadences invoke both independent
+  helpers. Zero disables only the checkpoints owned by that setting.
 
 ### 8.3 Remote coprocessor execution
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
+
+For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
+while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
+serialization observed data absent from that snapshot. The origin
+`RemoteDagDispatcher` also sets `cache_last_version` from the captured
+`SnapAccess.write_sequence`. Remote-read ChangeSets intentionally omit both
+`Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
+sequence by overloading either persisted snapshot metadata field.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
@@ -828,6 +843,13 @@ Why it is designed this way:
 - Persisting keyspace metadata as raw KV preserves source fidelity across PD
   versions. Consumers may parse known records for policy decisions, but the
   retained bytes remain the source of truth.
+
+Temporary backup is client-orchestrated. The caller temporarily enables the
+normal DFS workers through `/config`, polls until every store reports healthy,
+and invokes the ordinary cloud-worker instant-backup API. That API uses the
+normal `/rfengine/backup` fan-out and cluster WAL Flush before returning the
+backup name; the caller then restores the initial disabled state. There is no
+dedicated on-demand task or native_br backup path.
 
 ### 13.2 WAL and snapshot artifacts
 
