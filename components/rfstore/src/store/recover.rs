@@ -1,7 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::HashMap, iter::FromIterator, sync::Arc};
+use std::{
+    collections::HashMap,
+    iter::FromIterator,
+    sync::{Arc, Mutex},
+};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
@@ -48,6 +52,7 @@ pub struct RecoverHandler {
     files_in_blacklist: Vec<u64>,
     merged_engine: bool,
     logical_replay_only: bool,
+    replayed_change_sets: Arc<Mutex<Vec<ChangeSet>>>,
 
     meta_pack_scheduler: Option<MetaPackScheduler>,
     meta_pack_reader: Option<MetaPackReader>,
@@ -169,6 +174,7 @@ impl RecoverHandler {
             files_in_blacklist: vec![],
             merged_engine: false,
             logical_replay_only: false,
+            replayed_change_sets: Default::default(),
             meta_pack_scheduler: None,
             meta_pack_reader: None,
         }
@@ -190,6 +196,15 @@ impl RecoverHandler {
     /// the restored engine regenerates those structures when it flushes.
     pub fn set_logical_replay_only(&mut self, logical_replay_only: bool) {
         self.logical_replay_only = logical_replay_only;
+    }
+
+    /// Takes engine metadata change sets applied by logical committed-log
+    /// replay.
+    ///
+    /// The committed-log restore caller owns a separate snapshot metadata view
+    /// and must merge these changes before generating restore snapshots.
+    pub fn take_replayed_change_sets(&self) -> Vec<ChangeSet> {
+        std::mem::take(&mut *self.replayed_change_sets.lock().unwrap())
     }
 
     pub fn set_meta_pack(
@@ -439,6 +454,7 @@ impl RecoverHandler {
                     } else {
                         None
                     };
+                    let replayed_change_set = cs.clone();
                     if cs.as_ref().is_none_or(is_change_set_affect_mem_table) {
                         match applier.exec_custom_log_may_pause(
                             ctx,
@@ -468,6 +484,12 @@ impl RecoverHandler {
                             Err(ApplyLogError::Error(err)) => {
                                 warn!("{} failed to execute custom log {:?}", tag, err);
                             }
+                        }
+                    }
+                    if self.logical_replay_only {
+                        if let Some(mut cs) = replayed_change_set {
+                            cs.set_sequence(ctx.exec_log_index);
+                            self.replayed_change_sets.lock().unwrap().push(cs);
                         }
                     }
                 }

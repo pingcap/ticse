@@ -5958,11 +5958,10 @@ impl ::protobuf::reflect::ProtobufValue for RegionBackupMeta {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RaftLogBackupMeta {
+pub struct CommittedLogBackupMeta {
     // message fields
-    pub cluster_id: u64,
+    pub cluster_meta: ::protobuf::SingularPtrField<ClusterBackupMeta>,
     pub keyspace_id: u32,
-    pub backup_ts: u64,
     pub regions: ::protobuf::RepeatedField<RegionBackupMeta>,
     pub dependency_objects: ::protobuf::RepeatedField<FileDependency>,
     // special fields
@@ -5970,30 +5969,48 @@ pub struct RaftLogBackupMeta {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RaftLogBackupMeta {
-    fn default() -> &'a RaftLogBackupMeta {
-        <RaftLogBackupMeta as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a CommittedLogBackupMeta {
+    fn default() -> &'a CommittedLogBackupMeta {
+        <CommittedLogBackupMeta as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RaftLogBackupMeta {
-    pub fn new() -> RaftLogBackupMeta {
+impl CommittedLogBackupMeta {
+    pub fn new() -> CommittedLogBackupMeta {
         ::std::default::Default::default()
     }
 
-    // uint64 cluster_id = 1;
+    // .rfpb.ClusterBackupMeta cluster_meta = 1;
 
 
-    pub fn get_cluster_id(&self) -> u64 {
-        self.cluster_id
+    pub fn get_cluster_meta(&self) -> &ClusterBackupMeta {
+        self.cluster_meta.as_ref().unwrap_or_else(|| ClusterBackupMeta::default_instance())
     }
-    pub fn clear_cluster_id(&mut self) {
-        self.cluster_id = 0;
+    pub fn clear_cluster_meta(&mut self) {
+        self.cluster_meta.clear();
+    }
+
+    pub fn has_cluster_meta(&self) -> bool {
+        self.cluster_meta.is_some()
     }
 
     // Param is passed by value, moved
-    pub fn set_cluster_id(&mut self, v: u64) {
-        self.cluster_id = v;
+    pub fn set_cluster_meta(&mut self, v: ClusterBackupMeta) {
+        self.cluster_meta = ::protobuf::SingularPtrField::some(v);
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_cluster_meta(&mut self) -> &mut ClusterBackupMeta {
+        if self.cluster_meta.is_none() {
+            self.cluster_meta.set_default();
+        }
+        self.cluster_meta.as_mut().unwrap()
+    }
+
+    // Take field
+    pub fn take_cluster_meta(&mut self) -> ClusterBackupMeta {
+        self.cluster_meta.take().unwrap_or_else(|| ClusterBackupMeta::new())
     }
 
     // uint32 keyspace_id = 2;
@@ -6011,22 +6028,7 @@ impl RaftLogBackupMeta {
         self.keyspace_id = v;
     }
 
-    // uint64 backup_ts = 3;
-
-
-    pub fn get_backup_ts(&self) -> u64 {
-        self.backup_ts
-    }
-    pub fn clear_backup_ts(&mut self) {
-        self.backup_ts = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_backup_ts(&mut self, v: u64) {
-        self.backup_ts = v;
-    }
-
-    // repeated .rfpb.RegionBackupMeta regions = 4;
+    // repeated .rfpb.RegionBackupMeta regions = 3;
 
 
     pub fn get_regions(&self) -> &[RegionBackupMeta] {
@@ -6051,7 +6053,7 @@ impl RaftLogBackupMeta {
         ::std::mem::replace(&mut self.regions, ::protobuf::RepeatedField::new())
     }
 
-    // repeated .rfpb.FileDependency dependency_objects = 5;
+    // repeated .rfpb.FileDependency dependency_objects = 4;
 
 
     pub fn get_dependency_objects(&self) -> &[FileDependency] {
@@ -6077,8 +6079,13 @@ impl RaftLogBackupMeta {
     }
 }
 
-impl ::protobuf::Message for RaftLogBackupMeta {
+impl ::protobuf::Message for CommittedLogBackupMeta {
     fn is_initialized(&self) -> bool {
+        for v in &self.cluster_meta {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         for v in &self.regions {
             if !v.is_initialized() {
                 return false;
@@ -6097,11 +6104,7 @@ impl ::protobuf::Message for RaftLogBackupMeta {
             let (field_number, wire_type) = is.read_tag_unpack()?;
             match field_number {
                 1 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint64()?;
-                    self.cluster_id = tmp;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.cluster_meta)?;
                 },
                 2 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
@@ -6111,16 +6114,9 @@ impl ::protobuf::Message for RaftLogBackupMeta {
                     self.keyspace_id = tmp;
                 },
                 3 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint64()?;
-                    self.backup_ts = tmp;
-                },
-                4 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.regions)?;
                 },
-                5 => {
+                4 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.dependency_objects)?;
                 },
                 _ => {
@@ -6135,14 +6131,12 @@ impl ::protobuf::Message for RaftLogBackupMeta {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
-        if self.cluster_id != 0 {
-            my_size += ::protobuf::rt::value_size(1, self.cluster_id, ::protobuf::wire_format::WireTypeVarint);
+        if let Some(ref v) = self.cluster_meta.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
         if self.keyspace_id != 0 {
             my_size += ::protobuf::rt::value_size(2, self.keyspace_id, ::protobuf::wire_format::WireTypeVarint);
-        }
-        if self.backup_ts != 0 {
-            my_size += ::protobuf::rt::value_size(3, self.backup_ts, ::protobuf::wire_format::WireTypeVarint);
         }
         for value in &self.regions {
             let len = value.compute_size();
@@ -6158,22 +6152,21 @@ impl ::protobuf::Message for RaftLogBackupMeta {
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        if self.cluster_id != 0 {
-            os.write_uint64(1, self.cluster_id)?;
+        if let Some(ref v) = self.cluster_meta.as_ref() {
+            os.write_tag(1, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
         }
         if self.keyspace_id != 0 {
             os.write_uint32(2, self.keyspace_id)?;
         }
-        if self.backup_ts != 0 {
-            os.write_uint64(3, self.backup_ts)?;
-        }
         for v in &self.regions {
-            os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
         for v in &self.dependency_objects {
-            os.write_tag(5, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
@@ -6207,8 +6200,8 @@ impl ::protobuf::Message for RaftLogBackupMeta {
         Self::descriptor_static()
     }
 
-    fn new() -> RaftLogBackupMeta {
-        RaftLogBackupMeta::new()
+    fn new() -> CommittedLogBackupMeta {
+        CommittedLogBackupMeta::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -6219,33 +6212,28 @@ impl ::protobuf::Message for RaftLogBackupMeta {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "cluster_id",
-                    |m: &RaftLogBackupMeta| { &m.cluster_id },
-                    |m: &mut RaftLogBackupMeta| { &mut m.cluster_id },
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<ClusterBackupMeta>>(
+                    "cluster_meta",
+                    |m: &CommittedLogBackupMeta| { &m.cluster_meta },
+                    |m: &mut CommittedLogBackupMeta| { &mut m.cluster_meta },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "keyspace_id",
-                    |m: &RaftLogBackupMeta| { &m.keyspace_id },
-                    |m: &mut RaftLogBackupMeta| { &mut m.keyspace_id },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "backup_ts",
-                    |m: &RaftLogBackupMeta| { &m.backup_ts },
-                    |m: &mut RaftLogBackupMeta| { &mut m.backup_ts },
+                    |m: &CommittedLogBackupMeta| { &m.keyspace_id },
+                    |m: &mut CommittedLogBackupMeta| { &mut m.keyspace_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionBackupMeta>>(
                     "regions",
-                    |m: &RaftLogBackupMeta| { &m.regions },
-                    |m: &mut RaftLogBackupMeta| { &mut m.regions },
+                    |m: &CommittedLogBackupMeta| { &m.regions },
+                    |m: &mut CommittedLogBackupMeta| { &mut m.regions },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileDependency>>(
                     "dependency_objects",
-                    |m: &RaftLogBackupMeta| { &m.dependency_objects },
-                    |m: &mut RaftLogBackupMeta| { &mut m.dependency_objects },
+                    |m: &CommittedLogBackupMeta| { &m.dependency_objects },
+                    |m: &mut CommittedLogBackupMeta| { &mut m.dependency_objects },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RaftLogBackupMeta>(
-                    "RaftLogBackupMeta",
+                ::protobuf::reflect::MessageDescriptor::new::<CommittedLogBackupMeta>(
+                    "CommittedLogBackupMeta",
                     fields,
                     file_descriptor_proto()
                 )
@@ -6253,36 +6241,34 @@ impl ::protobuf::Message for RaftLogBackupMeta {
         }
     }
 
-    fn default_instance() -> &'static RaftLogBackupMeta {
-        static mut instance: ::protobuf::lazy::Lazy<RaftLogBackupMeta> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static CommittedLogBackupMeta {
+        static mut instance: ::protobuf::lazy::Lazy<CommittedLogBackupMeta> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RaftLogBackupMeta,
+            ptr: 0 as *const CommittedLogBackupMeta,
         };
         unsafe {
-            instance.get(RaftLogBackupMeta::new)
+            instance.get(CommittedLogBackupMeta::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RaftLogBackupMeta {
+impl ::protobuf::Clear for CommittedLogBackupMeta {
     fn clear(&mut self) {
-        self.cluster_id = 0;
+        self.cluster_meta.clear();
         self.keyspace_id = 0;
-        self.backup_ts = 0;
         self.regions.clear();
         self.dependency_objects.clear();
         self.unknown_fields.clear();
     }
 }
 
-impl ::protobuf::PbPrint for RaftLogBackupMeta {
+impl ::protobuf::PbPrint for CommittedLogBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", buf);
+        ::protobuf::PbPrint::fmt(&self.cluster_meta, "cluster_meta", buf);
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", buf);
-        ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", buf);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", buf);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", buf);
         if old_len < buf.len() {
@@ -6291,20 +6277,19 @@ impl ::protobuf::PbPrint for RaftLogBackupMeta {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RaftLogBackupMeta {
+impl ::std::fmt::Debug for CommittedLogBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
-        ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.cluster_meta, "cluster_meta", &mut s);
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", &mut s);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", &mut s);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", &mut s);
         write!(f, "{}", s)
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RaftLogBackupMeta {
+impl ::protobuf::reflect::ProtobufValue for CommittedLogBackupMeta {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -6384,12 +6369,12 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     ion\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
     \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0fbase_segment_\
     id\x18\x05\x20\x01(\x04B\0\x12\x18\n\x0eexported_index\x18\x06\x20\x01(\
-    \x04B\0\x12\x18\n\x0eend_segment_id\x18\x07\x20\x01(\x04B\0:\0\"\xb6\x01\
-    \n\x11RaftLogBackupMeta\x12\x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\
-    \x12\x15\n\x0bkeyspace_id\x18\x02\x20\x01(\rB\0\x12\x13\n\tbackup_ts\x18\
-    \x03\x20\x01(\x04B\0\x12)\n\x07regions\x18\x04\x20\x03(\x0b2\x16.rfpb.Re\
-    gionBackupMetaB\0\x122\n\x12dependency_objects\x18\x05\x20\x03(\x0b2\x14\
-    .rfpb.FileDependencyB\0:\0B\0b\x06proto3\
+    \x04B\0\x12\x18\n\x0eend_segment_id\x18\x07\x20\x01(\x04B\0:\0\"\xc1\x01\
+    \n\x16CommittedLogBackupMeta\x12/\n\x0ccluster_meta\x18\x01\x20\x01(\x0b\
+    2\x17.rfpb.ClusterBackupMetaB\0\x12\x15\n\x0bkeyspace_id\x18\x02\x20\x01\
+    (\rB\0\x12)\n\x07regions\x18\x03\x20\x03(\x0b2\x16.rfpb.RegionBackupMeta\
+    B\0\x122\n\x12dependency_objects\x18\x04\x20\x03(\x0b2\x14.rfpb.FileDepe\
+    ndencyB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

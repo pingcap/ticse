@@ -495,7 +495,7 @@ Optional committed-log export.
 - The worker-owned Region progress stages each `Advance` directly into a
   multi-Region segment. A publish freezes only that segment while later
   `Advance` tasks stage the next one. A full segment publishes automatically;
-  backup explicitly flushes the current partial segment.
+  committed-log backup explicitly flushes the current partial segment.
 - Region preparation runs serially on the export worker. Segment PUT runs as
   an async DFS job, so neither path blocks the Raft loop.
 - `raft_log_export_segment_size` is restart-only and defaults to 256 MiB.
@@ -512,6 +512,7 @@ Optional committed-log export.
 - Dependency metadata retains the original cluster file IDs. Raft-log GC is
   fenced at the exported index and writes the current export state in the same
   raft write batch as truncation, so persisted truncation never outruns it.
+  Export-state delivery retries truncation that was waiting on this fence.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
@@ -1016,6 +1017,9 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- Logical committed-log replay exposes the engine metadata change sets it
+  applied so native BR can keep its independently owned snapshot metadata in
+  sync with the recovered KVEngine.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region

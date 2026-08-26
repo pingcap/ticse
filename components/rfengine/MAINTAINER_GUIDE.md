@@ -742,6 +742,11 @@ The backup endpoint returns a minimal `StoreBackupMeta` with:
 - `store_id`
 - current WAL epoch and offset
 
+The wire config has an explicit backup type. `Normal` is the default and is
+omitted during serialization, preserving the existing request payload.
+`CommittedLog` lets the enclosing server layer flush committed-log export and
+attach validated Region export positions; ordinary backup does neither.
+
 Other fields (e.g., keyspace sizing) are filled by higher-level components
 outside rfengine.
 

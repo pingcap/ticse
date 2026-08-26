@@ -11,7 +11,7 @@ use fail::fail_point;
 use futures::{StreamExt, compat::Stream01CompatExt, executor::block_on};
 use http::Request;
 use hyper::Body;
-use kvengine::dfs::{DFSConfig, new_dfs_from_config};
+use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvproto::metapb::Store;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash};
 use protobuf::Message;
@@ -23,6 +23,7 @@ use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{backoff, config::ReadableDuration, time::Instant, timer::GLOBAL_TIMER_HANDLE};
 
 use crate::{
+    committed_log,
     common::{
         INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT, create_pd_client,
         get_latest_backup_meta, send_request_to_store,
@@ -53,6 +54,24 @@ pub enum BackupType {
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
 pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64>) -> String {
+    backup_file_full_path_in(prefix, "backup", name, backup_ts)
+}
+
+/// Generate the full path for a committed-log backup meta.
+pub(crate) fn committed_log_backup_file_full_path(
+    prefix: String,
+    name: String,
+    backup_ts: Option<u64>,
+) -> String {
+    backup_file_full_path_in(prefix, "committed_log_backup", name, backup_ts)
+}
+
+fn backup_file_full_path_in(
+    prefix: String,
+    directory: &str,
+    name: String,
+    backup_ts: Option<u64>,
+) -> String {
     let name = if name.is_empty() {
         IncrementalBackupFile::from_backup_ts(backup_ts.unwrap()).into_name()
     } else {
@@ -63,7 +82,7 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
     let name = name.trim_matches('/');
     // Use `Path` to handle path separators.
     Path::new(&prefix)
-        .join("backup")
+        .join(directory)
         .join(name)
         .to_str()
         .unwrap()
@@ -271,9 +290,6 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     pd_meta_provider: Option<&dyn PdMetaProvider>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
-    let mut stores = get_all_stores_except_tiflash(pd_client)?;
-    let cluster_id = pd_client.get_cluster_id()?;
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("backup-cluster")
         .worker_threads(2)
@@ -283,13 +299,110 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
 
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
+    let cluster_backup_meta = collect_cluster_backup_meta(
+        &runtime,
+        dfs.as_ref(),
+        &config,
+        backup_type,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+        pd_meta_provider,
+        rfengine::BackupType::Normal,
+    )?;
+
+    let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
+    let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
+    runtime
+        .block_on(dfs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
+        .unwrap();
+
+    record_missing_commit_records(&cluster_backup_meta, &backup_key);
+    info!(
+        "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, tolerance_errors:{}, path:{}",
+        cluster_backup_meta.cluster_id,
+        cluster_backup_meta.backup_ts,
+        cluster_backup_meta.alloc_id,
+        cluster_backup_meta.safe_ts,
+        cluster_backup_meta.get_stores().len(),
+        cluster_backup_meta.get_tolerated_err(),
+        backup_key,
+    );
+    info!("backup done"; "takes" => ?begin.saturating_elapsed(), "backup_type" => ?backup_type);
+    Ok((backup_key, cluster_backup_meta))
+}
+
+pub(crate) fn backup_committed_log_cluster_with_ts_and_pd_meta_provider(
+    config: BackupConfig,
+    keyspace_id: u32,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+    pd_meta_provider: Option<&dyn PdMetaProvider>,
+) -> Result<(String, ClusterBackupMeta)> {
+    let begin = Instant::now();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("committed-log-backup")
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dfs = new_dfs_from_config(config.dfs.clone());
+    let cluster_backup_meta = collect_cluster_backup_meta(
+        &runtime,
+        dfs.as_ref(),
+        &config,
+        BackupType::Lightweight,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+        pd_meta_provider,
+        rfengine::BackupType::CommittedLog,
+    )?;
+    let (backup_key, mut committed_log_meta) =
+        runtime.block_on(committed_log::publish_committed_log_backup_meta(
+            dfs.as_ref(),
+            cluster_backup_meta,
+            keyspace_id,
+            name,
+        ))?;
+    let cluster_backup_meta = committed_log_meta.take_cluster_meta();
+
+    record_missing_commit_records(&cluster_backup_meta, &backup_key);
+    info!(
+        "committed-log backup cluster_id:{}, keyspace_id:{}, backup_ts:{}, num_stores:{}, path:{}",
+        cluster_backup_meta.cluster_id,
+        keyspace_id,
+        cluster_backup_meta.backup_ts,
+        cluster_backup_meta.get_stores().len(),
+        backup_key,
+    );
+    info!("committed-log backup done"; "takes" => ?begin.saturating_elapsed());
+    Ok((backup_key, cluster_backup_meta))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_cluster_backup_meta(
+    runtime: &tokio::runtime::Runtime,
+    dfs: &dyn Dfs,
+    config: &BackupConfig,
+    backup_type: BackupType,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+    pd_meta_provider: Option<&dyn PdMetaProvider>,
+    store_backup_type: rfengine::BackupType,
+) -> Result<ClusterBackupMeta> {
+    let mut stores = get_all_stores_except_tiflash(pd_client)?;
+    let cluster_id = pd_client.get_cluster_id()?;
     let mut cluster_backup_meta = ClusterBackupMeta::new();
     let last_backup_meta = if matches!(
         backup_type,
         BackupType::Incremental | BackupType::Lightweight
     ) {
         last_backup_meta.or_else(|| {
-            match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
+            match runtime.block_on(get_latest_backup_meta(dfs, cluster_id)) {
                 Ok(latest) => Some(latest),
                 Err(err) => {
                     warn!("get latest backup meta failed"; "err" => ?err);
@@ -310,7 +423,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     cluster_backup_meta.set_is_lightweight(true);
 
     runtime.block_on(backup_pd_keyspace_meta(
-        &config,
+        config,
         &mut cluster_backup_meta,
         pd_meta_provider,
     ))?;
@@ -323,12 +436,13 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     );
     let tolerated_err_stores = loop {
         match runtime.block_on(backup_stores(
-            &config,
+            config,
             backup_ts,
             pd_client,
             stores.clone(),
             config.timeout.0 / 2,
             &mut cluster_backup_meta,
+            store_backup_type,
         )) {
             Ok(tolerated_err_stores) => {
                 break tolerated_err_stores;
@@ -359,13 +473,10 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     cluster_backup_meta.set_tolerated_err(tolerated_err_stores.len() as u32);
     cluster_backup_meta
         .set_tolerated_err_stores(tolerated_err_stores.into_iter().map(|s| s.id).collect());
+    Ok(cluster_backup_meta)
+}
 
-    let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
-    let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
-    runtime
-        .block_on(dfs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
-        .unwrap();
-
+fn record_missing_commit_records(cluster_backup_meta: &ClusterBackupMeta, backup_key: &str) {
     let stores_has_missing_commit_record = cluster_backup_meta
         .get_stores()
         .iter()
@@ -374,21 +485,8 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     if !stores_has_missing_commit_record.is_empty() {
         NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
         warn!("backup cluster: has missing commit record";
-            "backup" => &backup_key, "stores" => ?stores_has_missing_commit_record);
+            "backup" => backup_key, "stores" => ?stores_has_missing_commit_record);
     }
-
-    info!(
-        "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, tolerance_errors:{}, path:{}",
-        cluster_backup_meta.cluster_id,
-        cluster_backup_meta.backup_ts,
-        cluster_backup_meta.alloc_id,
-        cluster_backup_meta.safe_ts,
-        cluster_backup_meta.get_stores().len(),
-        cluster_backup_meta.get_tolerated_err(),
-        backup_key,
-    );
-    info!("backup done"; "takes" => ?begin.saturating_elapsed(), "backup_type" => ?backup_type);
-    Ok((backup_key, cluster_backup_meta))
 }
 
 async fn backup_stores(
@@ -398,12 +496,13 @@ async fn backup_stores(
     stores: Vec<Store>,
     timeout: Duration,
     cluster_backup_meta: &mut ClusterBackupMeta,
+    backup_type: rfengine::BackupType,
 ) -> Result<Vec<Store> /* tolerated_err_stores */> {
     let mut tasks = tokio::task::JoinSet::new();
     let cluster_id = cluster_backup_meta.cluster_id;
     debug_assert!(cluster_id > 0);
     for store in stores {
-        let rf_config = get_rf_backup_config(cluster_id, store.id, backup_ts, config);
+        let rf_config = get_rf_backup_config(cluster_id, store.id, backup_ts, config, backup_type);
         let security_mgr = pd_client.get_security_mgr();
         let task = async move {
             let res = backup_store(rf_config, &store, &security_mgr, timeout).await;
@@ -508,6 +607,7 @@ fn get_rf_backup_config(
     store_id: u64,
     backup_ts: u64,
     cfg: &BackupConfig,
+    backup_type: rfengine::BackupType,
 ) -> rfengine::BackupConfig {
     let backup_ts_opt = (!cfg.backup_delay.is_zero()).then_some(backup_ts);
     rfengine::BackupConfig {
@@ -519,6 +619,7 @@ fn get_rf_backup_config(
         backup_ts: backup_ts_opt,
         backup_ts_wait_secs: Some(cfg.backup_ts_wait_timeout.0.as_secs()),
         backup_ts_ttl_secs: Some(cfg.backup_ts_ttl.0.as_secs()),
+        backup_type,
     }
 }
 

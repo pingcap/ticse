@@ -2116,7 +2116,12 @@ impl BackupCluster {
         let mut recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         recoverer.set_logical_replay_only(self.logical_replay_only);
         let table_filter = self.lock_resolving_restore_table_filter();
-        self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)
+        self.setup_kv_engine_with(store_id, &conf, recoverer.clone(), table_filter)?;
+        self.meta_applier
+            .as_ref()
+            .unwrap()
+            .apply_replayed_change_sets(recoverer.take_replayed_change_sets())?;
+        Ok(())
     }
 
     fn packed_restore_table_filter(&self) -> Option<LoadTableFilterFn> {
@@ -4469,6 +4474,32 @@ impl MetaApplier {
     pub fn take_errors(&self) -> Vec<Error> {
         let mut errors = self.errors.lock().unwrap();
         mem::take(&mut *errors)
+    }
+
+    fn apply_replayed_change_sets(&self, change_sets: Vec<pb::ChangeSet>) -> Result<()> {
+        let mut shards = self.shards.wl();
+        let shards = shards.as_mut().ok_or_else(|| -> Error {
+            box_err!("replayed change sets arrived after shards were taken")
+        })?;
+        for mut change_set in change_sets {
+            let shard = shards
+                .get_mut(&change_set.shard_id)
+                .ok_or_else(|| -> Error {
+                    box_err!(
+                        "replayed change set references unknown shard {}",
+                        change_set.shard_id
+                    )
+                })?;
+            if shard.meta.is_duplicated_change_set(&mut change_set) {
+                continue;
+            }
+            debug!(
+                "Keyspace {} shard {} merge replayed change set into restore metadata: {:?}",
+                self.keyspace_id, change_set.shard_id, change_set
+            );
+            shard.meta.apply_change_set(&change_set);
+        }
+        Ok(())
     }
 
     fn run(&self) {

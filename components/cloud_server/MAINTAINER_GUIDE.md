@@ -1138,8 +1138,10 @@ Storage engine operations.
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
-- After the rfengine backup finishes, committed-log export is flushed best-effort;
-  only Region positions validated from rfengine state are attached to store meta.
+- Ordinary backup does not flush committed-log export or attach export positions.
+- An explicit committed-log backup flushes export before collecting positions;
+  flush or collection failure fails the request, and only positions validated
+  from current rfengine and Region state are attached to store meta.
 - WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.

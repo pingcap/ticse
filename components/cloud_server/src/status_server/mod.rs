@@ -3265,6 +3265,7 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body"));
         }
         let backup_config = backup_config.unwrap();
+        let backup_type = backup_config.backup_type;
 
         // Check if lightweight backup enabled.
         if backup_config.lightweight && !ctx.rfengine.is_lightweight_backup_enabled() {
@@ -3325,88 +3326,99 @@ impl StatusServer {
                     info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     estimate_backup_size_by(&ctx.kvengine, meta.mut_keyspace_size());
                     meta.set_has_missing_commit_record(!wait_backup_ts_ok);
-                    let (callback, future) = paired_future_callback();
-                    ctx.router
-                        .send_store_msg(StoreMsg::FlushRaftLogExport { callback });
-                    match future.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            warn!("{}: flush raft log export failed {:?}", meta.store_id, err);
+                    if backup_type == rfengine::BackupType::CommittedLog {
+                        let (callback, future) = paired_future_callback();
+                        ctx.router
+                            .send_store_msg(StoreMsg::FlushRaftLogExport { callback });
+                        match future.await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                error!("{}: flush raft log export failed {:?}", meta.store_id, err);
+                                return Ok(make_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("Internal Server Error {err}"),
+                                ));
+                            }
+                            Err(err) => {
+                                error!(
+                                    "{}: wait raft log export flush failed {:?}",
+                                    meta.store_id, err
+                                );
+                                return Ok(make_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("Internal Server Error {err}"),
+                                ));
+                            }
                         }
-                        Err(err) => {
-                            warn!(
-                                "{}: wait raft log export flush failed {:?}",
-                                meta.store_id, err
-                            );
-                        }
-                    }
-                    match ctx.rfengine.get_region_export_states() {
-                        Ok(mut states) => {
-                            // Publish only positions that cover the peer's current durable
-                            // commit boundary. Callers can retry an incomplete region tree
-                            // while the exporter catches up, without freezing a manifest
-                            // that omits writes already acknowledged before this backup.
-                            states.retain(|state| {
-                                let Some(region_info) =
-                                    ctx.region_info_accessor.find_region_by_id(state.region_id)
-                                else {
-                                    return false;
-                                };
-                                let Some(peer_id) = region_info.leader_peer().map(|peer| peer.id)
-                                else {
-                                    return false;
-                                };
-                                if !region_info.is_leader() {
-                                    return false;
-                                }
-                                let Some(region_state) =
-                                    load_last_peer_state(&ctx.rfengine, peer_id)
-                                else {
-                                    return false;
-                                };
-                                if region_state.state != PeerState::Normal {
-                                    return false;
-                                }
-                                let region = region_state.get_region();
-                                if region.id != state.region_id
-                                    || !region.peers.iter().any(|peer| peer.id == peer_id)
-                                {
-                                    return false;
-                                }
-                                let version = region.get_region_epoch().get_version();
-                                if state.epoch_version != version
-                                    || state.start_key != region.start_key
-                                    || state.end_key != region.end_key
-                                    || state.base_segment_id == 0
-                                    || state.end_segment_id < state.base_segment_id
-                                    || state.exported_index
-                                        < ctx
-                                            .rfengine
-                                            .get_truncated_index(peer_id)
-                                            .unwrap_or_default()
-                                {
-                                    return false;
-                                }
-                                let Some(data) =
-                                    ctx.rfengine.get_state(peer_id, &raft_state_key(version))
-                                else {
-                                    return false;
-                                };
-                                let mut raft_state = RaftState::default();
-                                raft_state.unmarshal(&data);
-                                state.exported_index >= raft_state.get_commit()
-                            });
-                            meta.set_region_exports(states.into());
-                        }
-                        Err(err) => {
-                            error!(
-                                "{}: collect raft log export states failed {:?}",
-                                meta.store_id, err
-                            );
-                            return Ok(make_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("Internal Server Error {err}"),
-                            ));
+                        match ctx.rfengine.get_region_export_states() {
+                            Ok(mut states) => {
+                                // Publish only positions that cover the peer's current durable
+                                // commit boundary. Callers can retry an incomplete region tree
+                                // while the exporter catches up, without freezing a manifest
+                                // that omits writes already acknowledged before this backup.
+                                states.retain(|state| {
+                                    let Some(region_info) =
+                                        ctx.region_info_accessor.find_region_by_id(state.region_id)
+                                    else {
+                                        return false;
+                                    };
+                                    let Some(peer_id) =
+                                        region_info.leader_peer().map(|peer| peer.id)
+                                    else {
+                                        return false;
+                                    };
+                                    if !region_info.is_leader() {
+                                        return false;
+                                    }
+                                    let Some(region_state) =
+                                        load_last_peer_state(&ctx.rfengine, peer_id)
+                                    else {
+                                        return false;
+                                    };
+                                    if region_state.state != PeerState::Normal {
+                                        return false;
+                                    }
+                                    let region = region_state.get_region();
+                                    if region.id != state.region_id
+                                        || !region.peers.iter().any(|peer| peer.id == peer_id)
+                                    {
+                                        return false;
+                                    }
+                                    let version = region.get_region_epoch().get_version();
+                                    if state.epoch_version != version
+                                        || state.start_key != region.start_key
+                                        || state.end_key != region.end_key
+                                        || state.base_segment_id == 0
+                                        || state.end_segment_id < state.base_segment_id
+                                        || state.exported_index
+                                            < ctx
+                                                .rfengine
+                                                .get_truncated_index(peer_id)
+                                                .unwrap_or_default()
+                                    {
+                                        return false;
+                                    }
+                                    let Some(data) =
+                                        ctx.rfengine.get_state(peer_id, &raft_state_key(version))
+                                    else {
+                                        return false;
+                                    };
+                                    let mut raft_state = RaftState::default();
+                                    raft_state.unmarshal(&data);
+                                    state.exported_index >= raft_state.get_commit()
+                                });
+                                meta.set_region_exports(states.into());
+                            }
+                            Err(err) => {
+                                error!(
+                                    "{}: collect raft log export states failed {:?}",
+                                    meta.store_id, err
+                                );
+                                return Ok(make_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("Internal Server Error {err}"),
+                                ));
+                            }
                         }
                     }
                     Response::builder()

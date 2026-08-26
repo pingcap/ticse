@@ -21,7 +21,7 @@ use pd_client::{PdClient, pd_control::PdControl};
 use protobuf::Message;
 use raft::eraftpb;
 use rfenginepb::{
-    ClusterBackupMeta, FileDependency, RaftEntryRecord, RaftEntrySegment, RaftLogBackupMeta,
+    ClusterBackupMeta, CommittedLogBackupMeta, FileDependency, RaftEntryRecord, RaftEntrySegment,
     RaftLogBaseline, RegionBackupMeta, RegionExportState,
 };
 use rfstore::store::{
@@ -35,13 +35,13 @@ use tokio::runtime::Runtime;
 use txn_types::Key;
 
 use crate::{
-    backup::backup_file_full_path,
+    backup::committed_log_backup_file_full_path,
     error::{Error, Result},
     limiter::ThroughputLimiter,
     restore::RestoreConfig,
     restore_keyspace::{
         BackupCluster, BackupClusterOptions, ObjectCache, ReportRestoreStepTrait, RestoreStep,
-        RestoredKeyspace, load_norm_backup_meta, resolve_flush_and_restore_cluster,
+        RestoredKeyspace, resolve_flush_and_restore_cluster,
     },
 };
 
@@ -91,61 +91,38 @@ fn select_region_tree(
             && candidate.meta.start_key < candidate.meta.end_key
     });
     candidates.sort_by(|left, right| {
-        right
-            .meta
-            .exported_index
-            .cmp(&left.meta.exported_index)
+        left.meta
+            .start_key
+            .cmp(&right.meta.start_key)
+            .then_with(|| right.meta.epoch_version.cmp(&left.meta.epoch_version))
+            .then_with(|| right.meta.exported_index.cmp(&left.meta.exported_index))
             .then_with(|| right.meta.base_segment_id.cmp(&left.meta.base_segment_id))
             .then_with(|| left.meta.region_id.cmp(&right.meta.region_id))
     });
 
-    let mut by_start = BTreeMap::<Vec<u8>, Vec<RegionCandidate>>::new();
-    for candidate in candidates {
-        by_start
-            .entry(candidate.meta.start_key.clone())
-            .or_default()
-            .push(candidate);
-    }
-
-    fn visit(
-        current: &[u8],
-        end: &[u8],
-        by_start: &BTreeMap<Vec<u8>, Vec<RegionCandidate>>,
-        used_regions: &mut HashSet<u64>,
-        path: &mut Vec<RegionCandidate>,
-    ) -> bool {
-        if current == end {
-            return true;
-        }
-        let Some(edges) = by_start.get(current) else {
-            return false;
-        };
-        for candidate in edges {
-            if candidate.meta.end_key.as_slice() > end
-                || !used_regions.insert(candidate.meta.region_id)
-            {
-                continue;
-            }
-            path.push(candidate.clone());
-            if visit(&candidate.meta.end_key, end, by_start, used_regions, path) {
-                return true;
-            }
-            path.pop();
-            used_regions.remove(&candidate.meta.region_id);
-        }
-        false
-    }
-
-    let mut path = Vec::new();
+    let mut path = Vec::<RegionCandidate>::new();
     let mut used_regions = HashSet::new();
-    visit(
-        keyspace_start,
-        keyspace_end,
-        &by_start,
-        &mut used_regions,
-        &mut path,
-    )
-    .then_some(path)
+    for candidate in candidates {
+        // The first candidate at an uncovered start key has the newest epoch.
+        // Do not fall back to an older topology if that choice leaves a gap.
+        let expected_start = path
+            .last()
+            .map_or(keyspace_start, |selected| selected.meta.end_key.as_slice());
+        match candidate.meta.start_key.as_slice().cmp(expected_start) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Equal => {}
+        }
+        if !used_regions.insert(candidate.meta.region_id) {
+            return None;
+        }
+        let complete = candidate.meta.end_key.as_slice() == keyspace_end;
+        path.push(candidate);
+        if complete {
+            return Some(path);
+        }
+    }
+    None
 }
 
 async fn read_segment(dfs: &dyn Dfs, cluster_id: u64, segment_id: u64) -> Result<RaftEntrySegment> {
@@ -183,7 +160,7 @@ fn decode_region_bound(key: &[u8]) -> Result<Vec<u8>> {
         .map_err(|err| committed_log_error(format!("invalid encoded region boundary: {err}")))
 }
 
-fn validate_region_tree(meta: &RaftLogBackupMeta, keyspace_id: u32) -> Result<()> {
+fn validate_region_tree(meta: &CommittedLogBackupMeta, keyspace_id: u32) -> Result<()> {
     if meta.keyspace_id != keyspace_id {
         return Err(committed_log_error(format!(
             "manifest keyspace {} does not match requested keyspace {keyspace_id}",
@@ -239,24 +216,15 @@ fn validate_region_tree(meta: &RaftLogBackupMeta, keyspace_id: u32) -> Result<()
     Ok(())
 }
 
-/// Validates that a committed-log manifest belongs to the normal backup and
-/// contains one exact, gap-free region tree for `keyspace_id`.
-pub fn validate_raft_log_backup_meta(
-    meta: &RaftLogBackupMeta,
-    cluster_meta: &ClusterBackupMeta,
+/// Validates a self-contained committed-log backup meta for `keyspace_id`.
+pub fn validate_committed_log_backup_meta(
+    meta: &CommittedLogBackupMeta,
     keyspace_id: u32,
 ) -> Result<()> {
-    if meta.cluster_id == 0 || meta.cluster_id != cluster_meta.cluster_id {
-        return Err(committed_log_error(format!(
-            "manifest cluster {} does not match backup cluster {}",
-            meta.cluster_id, cluster_meta.cluster_id
-        )));
-    }
-    if meta.backup_ts != cluster_meta.backup_ts {
-        return Err(committed_log_error(format!(
-            "manifest backup timestamp {} does not match normal backup timestamp {}",
-            meta.backup_ts, cluster_meta.backup_ts
-        )));
+    if !meta.has_cluster_meta() || meta.get_cluster_meta().cluster_id == 0 {
+        return Err(committed_log_error(
+            "manifest has no valid cluster metadata",
+        ));
     }
     validate_region_tree(meta, keyspace_id)
 }
@@ -408,7 +376,7 @@ struct SegmentReplay {
 }
 
 impl SegmentReplay {
-    fn new(meta: &RaftLogBackupMeta) -> Self {
+    fn new(meta: &CommittedLogBackupMeta) -> Self {
         let regions = meta
             .regions
             .iter()
@@ -577,8 +545,9 @@ fn segment_id_from_object_key(key: &str) -> Result<u64> {
 fn replay_listed_segments(
     dfs: &dyn Dfs,
     engine: &rfengine::RfEngine,
-    meta: &RaftLogBackupMeta,
+    meta: &CommittedLogBackupMeta,
 ) -> Result<()> {
+    let cluster_id = meta.get_cluster_meta().cluster_id;
     let minimum_segment_id = meta
         .regions
         .iter()
@@ -597,7 +566,7 @@ fn replay_listed_segments(
         .map(|region| region.end_segment_id)
         .collect::<HashSet<_>>();
     let mut replay = SegmentReplay::new(meta);
-    let segment_prefix = segment_object_prefix(meta.cluster_id);
+    let segment_prefix = segment_object_prefix(cluster_id);
     let mut start_after = format!(
         "{:016x}.{}",
         minimum_segment_id - 1,
@@ -637,10 +606,10 @@ fn replay_listed_segments(
                     segment_id, segment.segment_id
                 )));
             }
-            if segment.cluster_id != meta.cluster_id {
+            if segment.cluster_id != cluster_id {
                 return Err(committed_log_error(format!(
                     "segment {} belongs to cluster {}, expected {}",
-                    segment_id, segment.cluster_id, meta.cluster_id
+                    segment_id, segment.cluster_id, cluster_id
                 )));
             }
             replay.replay_segment(engine, &segment)?;
@@ -673,7 +642,7 @@ fn replay_listed_segments(
 /// rfengine. At most one segment and its write batch are retained in memory.
 pub fn materialize_raft_log_engine(
     dfs: &dyn Dfs,
-    meta: &RaftLogBackupMeta,
+    meta: &CommittedLogBackupMeta,
     engine_path: &Path,
 ) -> Result<rfengine::RfEngine> {
     validate_region_tree(meta, meta.keyspace_id)?;
@@ -689,17 +658,17 @@ pub fn materialize_raft_log_engine(
     Ok(engine)
 }
 
-/// Builds a keyspace archive manifest from the durable candidates returned by
-/// store backup RPCs.
+/// Builds a self-contained committed-log backup meta from the durable
+/// candidates returned by store backup RPCs.
 ///
 /// The selected regions form one exact, gap-free path across the keyspace. A
 /// transiently incomplete split or merge therefore fails the build and can be
 /// retried without publishing partial metadata.
-pub async fn build_raft_log_backup_meta(
+pub(crate) async fn build_committed_log_backup_meta(
     dfs: &dyn Dfs,
-    cluster_meta: &ClusterBackupMeta,
+    mut cluster_meta: ClusterBackupMeta,
     keyspace_id: u32,
-) -> Result<RaftLogBackupMeta> {
+) -> Result<CommittedLogBackupMeta> {
     let exports = cluster_meta
         .stores
         .iter()
@@ -740,10 +709,8 @@ pub async fn build_raft_log_backup_meta(
         })?;
 
     let mut dependencies = BTreeSet::new();
-    let mut meta = RaftLogBackupMeta::new();
-    meta.cluster_id = cluster_meta.cluster_id;
+    let mut meta = CommittedLogBackupMeta::new();
     meta.keyspace_id = keyspace_id;
-    meta.backup_ts = cluster_meta.backup_ts;
     for mut candidate in selected {
         dependencies.extend(
             candidate
@@ -763,31 +730,23 @@ pub async fn build_raft_log_backup_meta(
         })
         .collect::<Vec<_>>()
         .into();
+    for store in cluster_meta.mut_stores().iter_mut() {
+        store.clear_region_exports();
+    }
+    meta.set_cluster_meta(cluster_meta);
     Ok(meta)
 }
 
-/// Returns the object key used for a committed-log manifest associated with a
-/// normal cluster backup.
-pub fn raft_log_backup_file_full_path(
-    prefix: String,
-    name: String,
-    backup_ts: Option<u64>,
-) -> String {
-    format!(
-        "{}.raft-log",
-        backup_file_full_path(prefix, name, backup_ts)
-    )
-}
-
-/// Builds and publishes the immutable committed-log manifest for one keyspace.
-pub async fn publish_raft_log_backup_meta(
+/// Builds and publishes one self-contained committed-log backup meta.
+pub(crate) async fn publish_committed_log_backup_meta(
     dfs: &dyn Dfs,
-    cluster_meta: &ClusterBackupMeta,
+    cluster_meta: ClusterBackupMeta,
     keyspace_id: u32,
     name: String,
-) -> Result<(String, RaftLogBackupMeta)> {
-    let meta = build_raft_log_backup_meta(dfs, cluster_meta, keyspace_id).await?;
-    let key = raft_log_backup_file_full_path(dfs.get_prefix(), name, Some(cluster_meta.backup_ts));
+) -> Result<(String, CommittedLogBackupMeta)> {
+    let backup_ts = cluster_meta.backup_ts;
+    let meta = build_committed_log_backup_meta(dfs, cluster_meta, keyspace_id).await?;
+    let key = committed_log_backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
     dfs.put_object(
         key.clone(),
         Bytes::from(meta.write_to_bytes().unwrap()),
@@ -797,25 +756,27 @@ pub async fn publish_raft_log_backup_meta(
     Ok((key, meta))
 }
 
-/// Loads the committed-log manifest published beside `backup_name`.
-pub fn load_raft_log_backup_meta(dfs: &dyn Dfs, backup_name: &str) -> Result<RaftLogBackupMeta> {
+/// Loads one self-contained committed-log backup meta.
+pub fn load_committed_log_backup_meta(
+    dfs: &dyn Dfs,
+    backup_name: &str,
+) -> Result<CommittedLogBackupMeta> {
     if backup_name.is_empty() {
         return Err(committed_log_error("backup name must not be empty"));
     }
-    let key = raft_log_backup_file_full_path(dfs.get_prefix(), backup_name.to_owned(), None);
+    let key = committed_log_backup_file_full_path(dfs.get_prefix(), backup_name.to_owned(), None);
     let data = dfs.get_runtime().block_on(dfs.get_object(
         key.clone(),
         key,
         GetObjectOptions::default(),
     ))?;
-    let mut meta = RaftLogBackupMeta::new();
+    let mut meta = CommittedLogBackupMeta::new();
     meta.merge_from_bytes(&data)
         .map_err(|err| committed_log_error(format!("invalid manifest: {err}")))?;
     Ok(meta)
 }
 
-/// Restores one keyspace from the committed Raft log manifest published beside
-/// a normal backup.
+/// Restores one keyspace from a self-contained committed-log backup meta.
 ///
 /// Segment replay first creates a bounded temporary rfengine. The remaining
 /// lock resolution, flush, region alignment, snapshot delivery, and file
@@ -858,18 +819,18 @@ pub fn restore_keyspace_from_committed_log(
     };
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    let (cluster_meta, _) = load_norm_backup_meta(dfs.clone(), backup_name)?;
-    let raft_log_meta = load_raft_log_backup_meta(dfs.as_ref(), backup_name)?;
-    validate_raft_log_backup_meta(&raft_log_meta, &cluster_meta, keyspace_id)?;
+    let mut backup_meta = load_committed_log_backup_meta(dfs.as_ref(), backup_name)?;
+    validate_committed_log_backup_meta(&backup_meta, keyspace_id)?;
+    let backup_ts = backup_meta.get_cluster_meta().backup_ts;
 
     let engine_dir = TempDirBuilder::new()
         .prefix("committed-log-rfengine")
         .tempdir_in(&working_path)
         .map_err(|err| Error::Other(Box::new(err)))?;
-    let raft_engine = materialize_raft_log_engine(dfs.as_ref(), &raft_log_meta, engine_dir.path())?;
+    let raft_engine = materialize_raft_log_engine(dfs.as_ref(), &backup_meta, engine_dir.path())?;
     let mut raft_engines = TiKvHashMap::default();
     raft_engines.insert(COMMITTED_LOG_RESTORE_STORE_ID, raft_engine);
-    let prebuilt_txn_chunk_ids = raft_log_meta
+    let prebuilt_txn_chunk_ids = backup_meta
         .dependency_objects
         .iter()
         .filter(|dependency| dependency.file_type == FileType::TxnChunk as u32)
@@ -877,6 +838,7 @@ pub fn restore_keyspace_from_committed_log(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let cluster_meta = backup_meta.take_cluster_meta();
 
     reporter.report_step(RestoreStep::ExtractBackupShards);
     let mut cluster = BackupCluster::new_opt(BackupClusterOptions {
@@ -890,7 +852,7 @@ pub fn restore_keyspace_from_committed_log(
         rfengine_cache: None,
         keyspace_id,
         target_keyspace_id,
-        truncate_ts: raft_log_meta.backup_ts,
+        truncate_ts: backup_ts,
         archiving: false,
         archive_reader: None,
         load_all_tables: false,
@@ -918,10 +880,12 @@ mod tests {
         region_id: u64,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
+        epoch_version: u64,
         exported_index: u64,
     ) -> RegionCandidate {
         let mut meta = RegionBackupMeta::new();
         meta.region_id = region_id;
+        meta.epoch_version = epoch_version;
         meta.start_key = start_key;
         meta.end_key = end_key;
         meta.base_segment_id = region_id;
@@ -934,15 +898,15 @@ mod tests {
     }
 
     #[test]
-    fn test_select_complete_region_tree_with_overlaps() {
+    fn test_select_newest_complete_region_tree_with_overlaps() {
         let start = b"a".to_vec();
         let end = b"z".to_vec();
         let selected = select_region_tree(
             vec![
-                candidate(1, start.clone(), b"m".to_vec(), 10),
-                candidate(2, b"m".to_vec(), end.clone(), 10),
-                candidate(3, start.clone(), b"f".to_vec(), 20),
-                candidate(4, b"g".to_vec(), end.clone(), 20),
+                candidate(1, start.clone(), b"m".to_vec(), 10, 100),
+                candidate(2, b"m".to_vec(), end.clone(), 10, 100),
+                candidate(3, start.clone(), b"f".to_vec(), 20, 20),
+                candidate(4, b"f".to_vec(), end.clone(), 20, 20),
             ],
             &start,
             &end,
@@ -953,7 +917,26 @@ mod tests {
                 .iter()
                 .map(|candidate| candidate.meta.region_id)
                 .collect::<Vec<_>>(),
-            vec![1, 2]
+            vec![3, 4]
+        );
+    }
+
+    #[test]
+    fn test_reject_incomplete_newer_region_tree_without_fallback() {
+        let start = b"a".to_vec();
+        let end = b"z".to_vec();
+        assert!(
+            select_region_tree(
+                vec![
+                    candidate(1, start.clone(), b"m".to_vec(), 10, 100),
+                    candidate(2, b"m".to_vec(), end.clone(), 10, 100),
+                    candidate(3, start.clone(), b"f".to_vec(), 20, 20),
+                    candidate(4, b"g".to_vec(), end.clone(), 20, 20),
+                ],
+                &start,
+                &end,
+            )
+            .is_none()
         );
     }
 
@@ -962,8 +945,8 @@ mod tests {
         assert!(
             select_region_tree(
                 vec![
-                    candidate(1, b"a".to_vec(), b"m".to_vec(), 10),
-                    candidate(2, b"n".to_vec(), b"z".to_vec(), 10),
+                    candidate(1, b"a".to_vec(), b"m".to_vec(), 10, 10),
+                    candidate(2, b"n".to_vec(), b"z".to_vec(), 10, 10),
                 ],
                 b"a",
                 b"z",
@@ -972,7 +955,7 @@ mod tests {
         );
     }
 
-    fn replay_fixture(exported_index: u64) -> (RaftLogBackupMeta, RaftLogBaseline) {
+    fn replay_fixture(exported_index: u64) -> (CommittedLogBackupMeta, RaftLogBaseline) {
         let keyspace_id = 42;
         let (raw_start_key, raw_end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
         let (start_key, end_key) = keyspace_region_range(keyspace_id);
@@ -1019,8 +1002,10 @@ mod tests {
         region_meta.base_segment_id = 10;
         region_meta.end_segment_id = 12;
         region_meta.exported_index = exported_index;
-        let mut backup_meta = RaftLogBackupMeta::new();
-        backup_meta.cluster_id = 1;
+        let mut cluster_meta = ClusterBackupMeta::new();
+        cluster_meta.cluster_id = 1;
+        let mut backup_meta = CommittedLogBackupMeta::new();
+        backup_meta.set_cluster_meta(cluster_meta);
         backup_meta.keyspace_id = keyspace_id;
         backup_meta.regions.push(region_meta);
         (backup_meta, baseline)

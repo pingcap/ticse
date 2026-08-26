@@ -35,6 +35,7 @@ object storage via HTTP and gRPC entrypoints.
             +----+-------------------------------+
             | S3-compatible object storage       |
             | - backup/*.meta                    |
+            | - committed_log_backup/*.meta      |
             | - store_backup/... (rlog/WAL data) |
             | - archive/* (packaged cold data)   |
             +----+-------------------------------+
@@ -384,18 +385,26 @@ Important invariants:
 
 Committed-log PITR reuses the keyspace restore pipeline through a prebuilt
 temporary rfengine:
-- Ordinary store backup metadata carries only export positions that cover each
-  peer's durable commit. `publish_raft_log_backup_meta` selects one gap-free
-  region tree and freezes an exact baseline and end segment for every region.
-- Restore validates cluster identity, the backup timestamp, segment checksums,
-  entry continuity and duplicates, and selected end segments while streaming
-  segments into the temporary rfengine.
+- Committed-log backup is an explicit backup type. Ordinary backup requests do
+  not flush committed-log export or return export positions.
+- A committed-log backup flushes partial export segments, selects one gap-free
+  region tree, and writes one self-contained `CommittedLogBackupMeta` only after
+  its embedded cluster metadata and committed-log manifest are both complete.
+- Restore reads only that committed-log meta. Its embedded `ClusterBackupMeta`
+  drives the shared native BR pipeline; the region manifest supplies the exact
+  baseline and end segment for each Region.
+- Restore validates the embedded cluster identity, segment checksums, entry
+  continuity and duplicates, and selected end segments while streaming segments
+  into the temporary rfengine.
 - Manifest construction also reads baseline segments one at a time because a
   configured export segment can be hundreds of MiB.
 - Recovery applies user writes, transaction-file references, ingest, and
   property changes. It skips Raft admin and physical layout records and fails
   closed on unexpected topology or encryption state.
-- The normal backup timestamp remains the MVCC cutoff; each region's exported
+- Logically replayed engine metadata changes are merged into `MetaApplier`'s
+  shard metadata before flush, so the temporary KVEngine and the restore
+  snapshots are generated from the same file inventory.
+- The committed-log backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.
 
@@ -968,6 +977,7 @@ Do not treat it as a contract for external tools.
 
 ```
 <dfs-prefix>/backup/<YYYYmmdd>/<HHMMSS>.meta
+<dfs-prefix>/committed_log_backup/<YYYYmmdd>/<HHMMSS>.meta
 <dfs-prefix>/store_backup/<store_id>/...   (rfengine data)
 <dfs-prefix>/archive/index/<YYYYmmdd>.idx
 <dfs-prefix>/archive/package/<YYYYmmdd>/<pkg>.pack

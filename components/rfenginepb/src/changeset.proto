@@ -161,10 +161,9 @@ message RegionBackupMeta {
     uint64 end_segment_id = 7;
 }
 
-message RaftLogBackupMeta {
-    uint64 cluster_id = 1;
+message CommittedLogBackupMeta {
+    ClusterBackupMeta cluster_meta = 1;
     uint32 keyspace_id = 2;
-    uint64 backup_ts = 3;
-    repeated RegionBackupMeta regions = 4;
-    repeated FileDependency dependency_objects = 5;
+    repeated RegionBackupMeta regions = 3;
+    repeated FileDependency dependency_objects = 4;
 }

@@ -2333,7 +2333,7 @@ impl Peer {
     }
 
     pub(crate) fn broadcast_raft_log_export_state(
-        &self,
+        &mut self,
         ctx: &mut RaftContext,
         state: RegionExportState,
     ) {
@@ -2342,6 +2342,10 @@ impl Peer {
         {
             return;
         }
+        // Export can finish after apply stopped at a GC fence. Retry here so
+        // pending truncation does not require an unrelated subsequent entry.
+        let applied_index = self.get_store().applied_index();
+        self.truncate_pending_raft_log(ctx, applied_index);
         let data = match Self::encode_raft_log_export_state(&state) {
             Ok(data) => data,
             Err(err) => {
@@ -2383,7 +2387,7 @@ impl Peer {
         Ok(data)
     }
 
-    pub(crate) fn on_raft_log_export_state(&self, ctx: &mut RaftContext, msg: &RaftMessage) {
+    pub(crate) fn on_raft_log_export_state(&mut self, ctx: &mut RaftContext, msg: &RaftMessage) {
         if msg.get_from_peer().id != self.leader_id() {
             return;
         }
@@ -2397,7 +2401,10 @@ impl Peer {
         if let Err(err) = apply_export_state(&ctx.global.engines.raft, self.peer_id(), state) {
             error!("failed to apply propagated raft log export state";
                 "tag" => self.tag(), "err" => ?err);
+            return;
         }
+        let applied_index = self.get_store().applied_index();
+        self.truncate_pending_raft_log(ctx, applied_index);
     }
 
     pub(crate) fn handle_raft_ready(

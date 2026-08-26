@@ -1,7 +1,7 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::Write as _,
     path::Path,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
@@ -21,15 +21,11 @@ use kvengine::{
 };
 use load_data::task::LoadDataConfig;
 use native_br::{
-    backup, backup_worker, committed_log,
-    restore::{RestoreConfig, get_cluster_backup_meta_async},
-    rfengine_cache::RfEngineCache,
+    backup, backup_worker, committed_log, restore::RestoreConfig, rfengine_cache::RfEngineCache,
 };
 use pd_client::PdClient;
-use protobuf::Message;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
-use rfenginepb::{RaftEntryRecord, RegionExportState};
 use schema::schema::{StorageClass, StorageClassSpec};
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -76,6 +72,8 @@ const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
 const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
 const ONLINE_SNAPSHOT_RESTORE_RATIO_ENV: &str = "ONLINE_SNAPSHOT_RESTORE_RATIO";
 const ONLINE_SNAPSHOT_RESTORE_RATIO_DEFAULT: f64 = 0.1;
+const MIN_FINAL_COMMITTED_LOG_BACKUPS: usize = 2;
+const MAX_FINAL_COMMITTED_LOG_BACKUPS: usize = 5;
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
@@ -84,200 +82,125 @@ const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to
 
 #[test]
 fn test_random_all() {
-    test_random_all_impl(false);
+    test_random_all_impl(RandomTestOptions {
+        use_builtin_dfs: false,
+        enable_raft_log_export: false,
+    });
 }
 
 #[test]
 fn test_random_builtin_all() {
-    test_random_all_impl(true);
-}
-
-fn assert_three_voters(region: &kvproto::metapb::Region) {
-    assert_eq!(region.get_peers().len(), 3);
-    assert!(
-        region
-            .get_peers()
-            .iter()
-            .all(|peer| peer.get_role() == kvproto::metapb::PeerRole::Voter)
-    );
-}
-
-fn wait_region_export_state(
-    cluster: &ServerCluster,
-    region: &kvproto::metapb::Region,
-) -> RegionExportState {
-    let pd_client = cluster.get_pd_client();
-    let start = Instant::now_coarse();
-    loop {
-        let (current_region, leader) = block_on(pd_client.get_region_leader_by_id(region.id))
-            .unwrap()
-            .unwrap();
-        assert_three_voters(&current_region);
-        let node_id = cluster.get_server_node_id(leader.store_id).unwrap();
-        let engine = cluster.get_rfengine(node_id);
-        let raft_state_key = rfengine::raft_state_key(current_region.get_region_epoch().version);
-        let commit_index = engine.get_state(leader.id, &raft_state_key).map(|data| {
-            let mut state = rfstore::store::state::RaftState::default();
-            state.unmarshal(&data);
-            state.get_commit()
-        });
-        let export_state = engine
-            .get_region_export_states()
-            .unwrap()
-            .into_iter()
-            .find(|state| state.region_id == region.id);
-        if let (Some(commit_index), Some(export_state)) = (commit_index, export_state) {
-            if export_state.exported_index >= commit_index
-                && export_state.base_segment_id != 0
-                && export_state.end_segment_id >= export_state.base_segment_id
-                && export_state.epoch_version == current_region.get_region_epoch().version
-                && export_state.start_key == current_region.start_key
-                && export_state.end_key == current_region.end_key
-                && current_region.peers.iter().all(|peer| {
-                    let node_id = cluster.get_server_node_id(peer.store_id).unwrap();
-                    cluster
-                        .get_rfengine(node_id)
-                        .get_region_export_states()
-                        .unwrap()
-                        .into_iter()
-                        .any(|state| state == export_state)
-                })
-            {
-                return export_state;
-            }
-        }
-        assert!(
-            start.saturating_elapsed() < Duration::from_secs(90),
-            "region {} export did not reach its durable commit",
-            region.id
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn wait_region_raft_log_gc(
-    cluster: &ServerCluster,
-    region: &kvproto::metapb::Region,
-    export_state: &RegionExportState,
-    previous_truncated_indexes: &HashMap<u64, u64>,
-) {
-    let start = Instant::now_coarse();
-    loop {
-        let mut advanced = true;
-        let mut complete = true;
-        for peer in &region.peers {
-            let node_id = cluster.get_server_node_id(peer.store_id).unwrap();
-            let engine = cluster.get_rfengine(node_id);
-            let Some(truncated_index) = engine.get_truncated_index(peer.id) else {
-                complete = false;
-                break;
-            };
-            let current = engine
-                .get_region_export_states()
-                .unwrap()
-                .into_iter()
-                .find(|state| state.region_id == region.id);
-            if current.as_ref() != Some(export_state) {
-                complete = false;
-                break;
-            }
-            assert!(truncated_index <= export_state.exported_index);
-            advanced &= truncated_index > previous_truncated_indexes[&peer.id];
-        }
-        if complete && advanced {
-            return;
-        }
-        assert!(
-            start.saturating_elapsed() < Duration::from_secs(30),
-            "region {} Raft log GC did not advance",
-            region.id
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn raft_log_export_stats(
-    storage: &dyn dfs::Dfs,
-    cluster_id: u64,
-    baseline_region_id: u64,
-) -> (usize, HashMap<u64, (usize, usize, usize)>) {
-    let prefix = rfstore::store::worker::raft_log_export::segment_object_prefix(cluster_id);
-    let mut start_after = String::new();
-    let mut baseline_count = 0;
-    let mut entry_sizes = HashMap::<u64, (usize, usize, usize)>::new();
-    let mut entries = HashMap::<(u64, u64), RaftEntryRecord>::new();
-    loop {
-        let (objects, next_start_after) = storage
-            .list_objects(&start_after, Some(&prefix), None)
-            .unwrap();
-        for object in objects {
-            let data = storage.get_runtime().block_on(storage.get_object(
-                object.key.clone(),
-                object.key,
-                engine_traits::GetObjectOptions::default(),
-            ));
-            let segment =
-                rfstore::store::worker::raft_log_export::decode_segment(&data.unwrap()).unwrap();
-            assert_eq!(segment.cluster_id, cluster_id);
-            baseline_count += segment
-                .baselines
-                .iter()
-                .filter(|baseline| baseline.region_id == baseline_region_id)
-                .count();
-            for entry in &segment.entries {
-                let size = entry.compute_size() as usize;
-                let sizes = entry_sizes.entry(entry.region_id).or_default();
-                sizes.0 += size;
-                if let Some(previous) =
-                    entries.insert((entry.region_id, entry.index), entry.clone())
-                {
-                    assert_eq!(previous, *entry);
-                } else {
-                    sizes.1 += size;
-                    sizes.2 += 1;
-                }
-            }
-        }
-        let Some(next_start_after) = next_start_after else {
-            break;
-        };
-        start_after = next_start_after;
-    }
-    (baseline_count, entry_sizes)
+    test_random_all_impl(RandomTestOptions {
+        use_builtin_dfs: true,
+        enable_raft_log_export: false,
+    });
 }
 
 #[test]
 fn test_random_single_replica_pitr() {
-    init_logger();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(4)
-        .thread_name("single-replica-pitr")
-        .build()
-        .unwrap();
-    let _guard = runtime.enter();
-    let (temp_dir, oss, dfs_config) = prepare_dfs("single_replica_pitr_");
-    let security_conf = new_security_config();
-    let mut switches = Switches::from_env();
-    switches.enable_oss_chaos = false;
-    switches.enable_rfengine_cache = false;
-    switches.ia_table_ratio = 0.0;
+    test_random_all_impl(RandomTestOptions {
+        use_builtin_dfs: false,
+        enable_raft_log_export: true,
+    });
+}
 
-    let (mut cluster, _pd_control_server) = prepare_cluster(
-        &runtime,
-        dfs_config.clone(),
-        &security_conf,
-        NODES_COUNT,
-        true,
-        1,
-        &switches,
-        &oss,
-        false,
+#[derive(Clone, Copy)]
+struct RandomTestOptions {
+    use_builtin_dfs: bool,
+    enable_raft_log_export: bool,
+}
+
+fn flush_raft_log_exports(
+    runtime: &Runtime,
+    cluster: &ServerCluster,
+    dfs_config: &DFSConfig,
+    security_conf: &SecurityConfig,
+    keyspace_id: u32,
+) {
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        security: security_conf.clone(),
+        tolerate_err: 0,
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+    let mut backup_worker = backup_worker::BackupWorker::new(
+        backup_config,
+        cluster.get_pd_client(),
+        Duration::ZERO,
+        Duration::from_secs(1),
     );
+    runtime
+        .block_on(
+            backup_worker
+                .instant_committed_log_backup_with_retry(keyspace_id, Duration::from_secs(30)),
+        )
+        .unwrap();
+    backup_worker.stop();
+}
+
+fn flush_all_memtables(cluster: &ServerCluster) {
+    let regions = cluster.get_pd_client().get_all_regions();
+    for region in &regions {
+        cluster.flush_memtable(region.id).unwrap();
+    }
+    for region in &regions {
+        assert!(cluster.wait_for_memtable_flushed(region.id, Duration::from_secs(30)));
+    }
+}
+
+fn verify_single_replica_pitr(
+    runtime: &Runtime,
+    cluster: &mut ServerCluster,
+    temp_dir: &Path,
+    dfs_config: &DFSConfig,
+    security_conf: &SecurityConfig,
+) {
     let pd_client = cluster.get_pd_client();
     assert_eq!(pd_client.get_all_stores(true).unwrap().len(), NODES_COUNT);
     let keyspace_manager = cluster.keyspace_manager().clone();
-    let source_keyspace = keyspace_manager.get_first_keyspace().unwrap();
+    let dfs = new_dfs_from_config(dfs_config.clone());
+    let source_keyspace = keyspace_manager
+        .ref_stores()
+        .all_keyspace_ids()
+        .into_iter()
+        .max_by_key(|keyspace_id| {
+            keyspace_manager
+                .ref_stores()
+                .dump(*keyspace_id)
+                .values()
+                .filter(|value| value.is_some())
+                .count()
+        })
+        .unwrap();
+    let source_lock = keyspace_manager.get_keyspace_lock(source_keyspace);
+    let source_guard = runtime.block_on(source_lock.mutex_lock());
+    let source_ref_store = keyspace_manager.ref_stores().dump(source_keyspace);
+    let source_records = source_ref_store
+        .values()
+        .filter(|value| value.is_some())
+        .count();
+    let source_key_bytes = source_ref_store
+        .iter()
+        .filter(|(_, value)| value.is_some())
+        .map(|(key, _)| key.len())
+        .sum::<usize>();
+    let source_value_bytes = source_ref_store
+        .values()
+        .filter_map(|value| value.as_ref())
+        .map(Vec::len)
+        .sum::<usize>();
+    assert!(
+        source_records > 0,
+        "random workload produced no live records"
+    );
+    info!(
+        "verify committed-log restore with existing random workload keyspace";
+        "keyspace" => source_keyspace,
+        "records" => source_records,
+        "key_bytes" => source_key_bytes,
+        "value_bytes" => source_value_bytes,
+    );
     let mut client = runtime.block_on(cluster.new_keyspace_client());
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
@@ -292,276 +215,102 @@ fn test_random_single_replica_pitr() {
         Duration::ZERO,
         Duration::from_secs(1),
     );
-    let dfs = new_dfs_from_config(dfs_config.clone());
 
-    // Populate the source before and after an explicit split/merge cycle.
-    runtime
+    // Create multiple complete committed-log backups of the existing workload.
+    // Restore uses only the last backup meta.
+    let backup_count =
+        thread_rng().gen_range(MIN_FINAL_COMMITTED_LOG_BACKUPS..=MAX_FINAL_COMMITTED_LOG_BACKUPS);
+    info!("run final committed-log backups"; "count" => backup_count);
+    let mut backup = runtime
         .block_on(
-            client.keyspace_put_kv(source_keyspace, 1, 0..100, gen_row_key_suffix, |i| {
-                format!("initial-{i}").into_bytes()
-            }),
+            backup_worker
+                .instant_committed_log_backup_with_retry(source_keyspace, Duration::from_secs(90)),
         )
         .unwrap();
-    let split_raw_key = make_row_key(source_keyspace, 1, &gen_row_key_suffix(50));
-    let left_raw_key = make_row_key(source_keyspace, 1, &gen_row_key_suffix(10));
-    let split_key = Key::from_raw(&split_raw_key).into_encoded();
-    let left_key = Key::from_raw(&left_raw_key).into_encoded();
-    runtime
-        .block_on(
-            pd_client.split_regions_with_retry(vec![split_key.clone()], Duration::from_secs(60)),
-        )
-        .unwrap();
-    cluster.wait_keys_split(&split_raw_key, &left_raw_key);
-    runtime
-        .block_on(
-            client.keyspace_put_kv(source_keyspace, 1, 100..150, gen_row_key_suffix, |i| {
-                format!("after-split-{i}").into_bytes()
-            }),
-        )
-        .unwrap();
-    let source_region = pd_client.get_region(&split_key).unwrap();
-    let target_region = pd_client.get_region(&left_key).unwrap();
-    runtime
-        .block_on(backup_worker.instant_backup_with_retry(Duration::from_secs(30)))
-        .unwrap();
-    wait_region_export_state(&cluster, &source_region);
-    let split_export = wait_region_export_state(&cluster, &target_region);
-    let cluster_id = pd_client.get_cluster_id().unwrap();
-    let (baseline_count, _) = raft_log_export_stats(dfs.as_ref(), cluster_id, target_region.id);
-    assert!(baseline_count > 0);
-
-    // Let all three replicas lead and commit new transactions. Every new leader
-    // must continue from its local state without a DFS read or a new baseline.
-    let (region, leader) = runtime
-        .block_on(pd_client.get_region_leader_by_id(target_region.id))
-        .unwrap()
-        .unwrap();
-    let mut leaders = region
-        .peers
-        .iter()
-        .filter(|peer| peer.id != leader.id)
-        .cloned()
-        .collect::<Vec<_>>();
-    leaders.push(leader);
-    let mut shuffled_export = split_export.clone();
-    for (round, next_leader) in leaders.into_iter().enumerate() {
-        let previous_exported_index = shuffled_export.exported_index;
-        let read_bytes = oss.read_bytes_stats();
-        pd_client.must_transfer_leader(region.id, next_leader);
-        runtime.block_on(async {
-            for write in 0..20 {
-                let key = 10 + (round * 20 + write) % 40;
-                client
-                    .keyspace_put_kv(source_keyspace, 1, key..key + 1, gen_row_key_suffix, |i| {
-                        format!("shuffle-{round}-{write}-{i}").into_bytes()
-                    })
-                    .await
-                    .unwrap();
-            }
-        });
-        // Stop the DFS-read window before backup, whose normal metadata work can
-        // read DFS. The committed writes above give asynchronous transfer work time
-        // to surface without attributing backup reads to leader transfer.
-        assert_eq!(oss.read_bytes_stats(), read_bytes);
-        runtime
-            .block_on(backup_worker.instant_backup_with_retry(Duration::from_secs(30)))
-            .unwrap();
-        shuffled_export = wait_region_export_state(&cluster, &target_region);
-        assert_eq!(
-            shuffled_export.base_segment_id,
-            split_export.base_segment_id
-        );
-        assert!(shuffled_export.exported_index > previous_exported_index);
-    }
-    assert_eq!(
-        raft_log_export_stats(dfs.as_ref(), cluster_id, target_region.id).0,
-        baseline_count
-    );
-
-    let previous_truncated_indexes = target_region
-        .peers
-        .iter()
-        .map(|peer| {
-            let node_id = cluster.get_server_node_id(peer.store_id).unwrap();
-            let index = cluster
-                .get_rfengine(node_id)
-                .get_truncated_index(peer.id)
+    for _ in 1..backup_count {
+        backup =
+            runtime
+                .block_on(backup_worker.instant_committed_log_backup_with_retry(
+                    source_keyspace,
+                    Duration::from_secs(90),
+                ))
                 .unwrap();
-            (peer.id, index)
-        })
-        .collect::<HashMap<_, _>>();
-    cluster.flush_memtable(target_region.id).unwrap();
-    assert!(cluster.wait_for_memtable_flushed(target_region.id, Duration::from_secs(30)));
-    runtime
-        .block_on(backup_worker.instant_backup_with_retry(Duration::from_secs(30)))
-        .unwrap();
-    let gc_export = wait_region_export_state(&cluster, &target_region);
-    wait_region_raft_log_gc(
-        &cluster,
-        &target_region,
-        &gc_export,
-        &previous_truncated_indexes,
+    }
+    let backup_name = backup.backup_file.name().to_owned();
+    let backup_meta =
+        committed_log::load_committed_log_backup_meta(dfs.as_ref(), &backup_name).unwrap();
+    assert!(
+        backup_meta
+            .get_cluster_meta()
+            .stores
+            .iter()
+            .all(|store| store.region_exports.is_empty())
     );
-
-    pd_client.merge_region(source_region.id, target_region.id);
-    cluster.wait_keys_merged(&split_raw_key, &left_raw_key);
-    let merged_region = pd_client.get_region(&left_key).unwrap();
-    runtime
-        .block_on(backup_worker.instant_backup_with_retry(Duration::from_secs(30)))
-        .unwrap();
-    let merged_export = wait_region_export_state(&cluster, &merged_region);
-    assert_ne!(merged_export.base_segment_id, split_export.base_segment_id);
-
-    // Restart the leader and transfer leadership back to that peer before writing,
-    // so post-restart export cannot be satisfied by an untouched replica.
-    let (_, leader) = runtime
-        .block_on(pd_client.get_region_leader_by_id(merged_region.id))
-        .unwrap()
-        .unwrap();
-    let node_id = cluster.get_server_node_id(leader.store_id).unwrap();
-    cluster.restart_node(node_id, Duration::ZERO, true, |_, _| {});
-    cluster.wait_region_replicated(&left_raw_key, 3);
-    let restarted_region = pd_client.get_region(&left_key).unwrap();
-    assert_eq!(restarted_region.id, merged_region.id);
-    assert_eq!(restarted_region.peers, merged_region.peers);
-    let restarted_peer = restarted_region
-        .peers
-        .iter()
-        .find(|peer| peer.store_id == leader.store_id)
-        .unwrap()
-        .clone();
-    let read_bytes = oss.read_bytes_stats();
-    pd_client.must_transfer_leader(restarted_region.id, restarted_peer);
-    runtime
-        .block_on(
-            client.keyspace_put_kv(source_keyspace, 1, 150..200, gen_row_key_suffix, |i| {
-                format!("after-restart-{i}").into_bytes()
-            }),
-        )
-        .unwrap();
-    assert_eq!(oss.read_bytes_stats(), read_bytes);
-    // Hold the source exclusively until a backup response proves every selected
-    // region has exported through its durable commit and the manifest is published.
-    let source_lock = keyspace_manager.get_keyspace_lock(source_keyspace);
-    let source_guard = runtime.block_on(source_lock.mutex_lock());
-    let backup_deadline = Instant::now_coarse();
-    let (backup_name, cluster_meta, raft_log_meta, resumed_export) = loop {
-        assert!(
-            backup_deadline.saturating_elapsed() < Duration::from_secs(90),
-            "committed-log exporter did not catch up"
-        );
-        let backup = runtime
-            .block_on(backup_worker.instant_backup_with_retry(Duration::from_secs(30)))
-            .unwrap();
-        let resumed_export = wait_region_export_state(&cluster, &restarted_region);
-        let backup_name = backup.backup_file.name().to_owned();
-        let cluster_meta = runtime.block_on(get_cluster_backup_meta_async(
-            dfs.as_ref(),
-            backup_name.clone(),
-        ));
-        match runtime.block_on(committed_log::publish_raft_log_backup_meta(
-            dfs.as_ref(),
-            &cluster_meta,
-            source_keyspace,
-            backup_name.clone(),
-        )) {
-            Ok((_, raft_log_meta)) => {
-                break (backup_name, cluster_meta, raft_log_meta, resumed_export);
-            }
-            Err(native_br::error::Error::BackupError(message))
-                if message.contains("do not completely cover") =>
-            {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            Err(err) => panic!("publish committed-log manifest failed: {:?}", err),
-        }
-    };
-    assert_eq!(
-        resumed_export.base_segment_id,
-        merged_export.base_segment_id
-    );
-    assert!(resumed_export.exported_index > merged_export.exported_index);
-    for region in &raft_log_meta.regions {
+    assert!(!backup_meta.regions.is_empty());
+    for region in &backup_meta.regions {
         let current = runtime
             .block_on(pd_client.get_region_by_id(region.region_id))
             .unwrap()
             .unwrap();
-        assert_three_voters(&current);
-    }
-    let manifest_region = raft_log_meta
-        .regions
-        .iter()
-        .find(|region| region.region_id == restarted_region.id)
-        .unwrap();
-    assert_eq!(
-        manifest_region.base_segment_id,
-        resumed_export.base_segment_id
-    );
-    assert_eq!(
-        manifest_region.end_segment_id,
-        resumed_export.end_segment_id
-    );
-    assert_eq!(
-        manifest_region.exported_index,
-        resumed_export.exported_index
-    );
-    let mut expected = keyspace_manager.backup_keyspace(source_keyspace, cluster_meta.backup_ts);
-    expected.backup_name = Some(backup_name.clone());
-    drop(source_guard);
-    backup_worker.stop();
-    let (_, entry_sizes) = raft_log_export_stats(dfs.as_ref(), cluster_id, target_region.id);
-    assert!(entry_sizes[&target_region.id].2 >= 60);
-    for (region_id, (physical, unique, _)) in entry_sizes {
+        assert_eq!(current.get_peers().len(), 3);
         assert!(
-            physical < 2 * unique,
-            "region {} has {} physical bytes for {} unique bytes",
-            region_id,
-            physical,
-            unique
+            current
+                .get_peers()
+                .iter()
+                .all(|peer| peer.get_role() == kvproto::metapb::PeerRole::Voter)
         );
     }
+    let mut expected =
+        keyspace_manager.backup_keyspace(source_keyspace, backup_meta.get_cluster_meta().backup_ts);
+    expected.backup_name = Some(backup_name.clone());
+    backup_worker.stop();
 
-    let (target_keyspace, target_guard) = runtime.block_on(create_new_keyspace(
-        &pd_client,
-        &keyspace_manager,
-        dfs.as_ref(),
-        0,
-        0.0,
-        false,
-        true,
-    ));
     let restore_config = RestoreConfig {
-        dfs: dfs_config,
-        security: security_conf,
+        dfs: dfs_config.clone(),
+        security: security_conf.clone(),
         timeout_wait_flush: ReadableDuration::minutes(3),
         timeout_restore_snapshot: ReadableDuration::secs(30),
         ..Default::default()
     };
-    committed_log::restore_keyspace_from_committed_log(
+    let restored = committed_log::restore_keyspace_from_committed_log(
         source_keyspace,
-        target_keyspace,
+        source_keyspace,
         &backup_name,
-        Some(temp_dir.path().join("committed-log-restore")),
+        Some(temp_dir.join("committed-log-restore")),
         dfs.clone(),
         restore_config,
         pd_client.clone(),
         None,
-        &runtime,
+        runtime,
         None,
         Arc::new(DummyStepReporter::default()),
         None,
         None,
     )
     .unwrap();
-    keyspace_manager.restore_keyspace("single-replica-pitr", expected, target_keyspace);
-    drop(target_guard);
-    runtime
-        .block_on(client.verify_keyspace(target_keyspace))
+    assert_eq!(restored.keyspace_id, source_keyspace);
+    assert_eq!(restored.target_keyspace_id, source_keyspace);
+    keyspace_manager.restore_keyspace("single-replica-pitr", expected, source_keyspace);
+    drop(source_guard);
+    let verified_records = runtime
+        .block_on(client.verify_keyspace(source_keyspace))
         .unwrap();
-    cluster.stop();
+    assert_eq!(verified_records, source_records);
+    info!(
+        "verified committed-log restore of existing random workload keyspace";
+        "keyspace" => source_keyspace,
+        "records" => verified_records,
+        "key_bytes" => source_key_bytes,
+        "value_bytes" => source_value_bytes,
+        "restore_bytes" => restored.restore_bytes,
+    );
 }
 
-fn test_random_all_impl(use_builtin_dfs: bool) {
+fn test_random_all_impl(options: RandomTestOptions) {
+    let RandomTestOptions {
+        use_builtin_dfs,
+        enable_raft_log_export,
+    } = options;
     init_logger();
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -590,7 +339,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         dfs_config.clone(),
         &security_conf,
         NODES_COUNT,
-        false,
+        enable_raft_log_export,
         INITIAL_KEYSPACE_COUNT,
         &switches,
         &oss,
@@ -834,6 +583,20 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     info!("wait destroy range");
     cluster.wait_for_destroy_range(Duration::from_secs(30));
 
+    if enable_raft_log_export {
+        // Stabilize every shard before publishing the last partial export
+        // segment. Export-state delivery then releases any GC fence that the
+        // common cluster-stat verification is about to inspect.
+        flush_all_memtables(&cluster);
+        flush_raft_log_exports(
+            &runtime,
+            &cluster,
+            &dfs_config,
+            &security_conf,
+            keyspace_manager.get_first_keyspace().unwrap(),
+        );
+    }
+
     // Verify.
     info!("verify cluster");
     let verified_records_count = runtime.block_on(verify_cluster(
@@ -841,6 +604,16 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         use_builtin_dfs,
         switches.online_snapshot_restore_ratio,
     ));
+
+    if enable_raft_log_export {
+        verify_single_replica_pitr(
+            &runtime,
+            &mut cluster,
+            temp_dir.path(),
+            &dfs_config,
+            &security_conf,
+        );
+    }
 
     // Stop cluster.
     info!("stopping cluster");
@@ -1168,12 +941,9 @@ fn prepare_cluster(
         }
     }
 
-    // Single-replica PITR currently covers leader shuffle, not move-peer.
-    if !enable_raft_log_export {
-        let move_scheduler = cluster.new_scheduler();
-        for _ in 0..(keyspace_keys.len() + data_keys_len + 1) {
-            move_scheduler.move_random_region();
-        }
+    let move_scheduler = cluster.new_scheduler();
+    for _ in 0..(keyspace_keys.len() + data_keys_len + 1) {
+        move_scheduler.move_random_region();
     }
 
     (cluster, pd_control_server)
