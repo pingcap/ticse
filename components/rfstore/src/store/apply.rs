@@ -22,8 +22,8 @@ use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
-    PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
+    PendingFileType, PrepareOpts, PrepareWaitTracker, STORAGE_CLASS_KEY, SnapAccess,
+    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
@@ -328,6 +328,7 @@ pub struct Applier {
     pub(crate) scheduled_change_sets: VecDeque<ScheduledChangeSet>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
+    prepared_snapshot_timings: HashMap<u64, SnapshotApplyTiming>,
     prepared_txn_files: PreparedTxnFileQueue,
 
     pub(crate) role: raft::StateRole,
@@ -518,6 +519,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_snapshot_timings: HashMap::new(),
             prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
@@ -656,6 +658,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_snapshot_timings: HashMap::new(),
             prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
@@ -2129,7 +2132,12 @@ impl Applier {
         }
     }
 
-    fn handle_apply_change_set(&mut self, ctx: &mut ApplyContext, cs: ChangeSet) {
+    fn handle_apply_change_set(
+        &mut self,
+        ctx: &mut ApplyContext,
+        cs: ChangeSet,
+        snapshot_timing: Option<SnapshotApplyTiming>,
+    ) {
         let change_set_tp = ChangeSetType::from_change_set(&cs.change_set);
         if !self.scheduled_change_sets.iter().any(|scheduled| {
             scheduled.sequence == cs.sequence && scheduled.change_set_type == change_set_tp
@@ -2141,18 +2149,25 @@ impl Applier {
             );
             return;
         }
-        self.prepared_change_sets.insert(cs.sequence, cs);
+        let sequence = cs.sequence;
+        self.prepared_change_sets.insert(sequence, cs);
+        if let Some(snapshot_timing) = snapshot_timing {
+            self.prepared_snapshot_timings
+                .insert(sequence, snapshot_timing);
+        }
         self.apply_prepared_change_set(ctx);
     }
 
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
         let mut exec_results = VecDeque::<ExecResult>::new();
-        while let Some(cs) = self.take_prepared_change_set() {
+        while let Some((cs, snapshot_timing)) = self.take_prepared_change_set() {
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
             let region_id = cs.shard_id;
             let cs_pb = cs.change_set.clone();
             let notify_storage_class_transition = is_storage_class_change_set(&cs_pb);
+            let target_wait_duration =
+                snapshot_timing.map(|timing| timing.finish_waiting(Instant::now_coarse()));
             let result = if cs.has_snapshot() {
                 PEER_WRITE_CMD_COUNTER.ingest_shard.inc();
                 // The lock may already committed in the snapshot.
@@ -2168,7 +2183,12 @@ impl Applier {
 
             match result {
                 Ok(()) => {
-                    self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results);
+                    self.handle_apply_change_set_result(
+                        ctx,
+                        cs_pb,
+                        &mut exec_results,
+                        target_wait_duration,
+                    );
                     if notify_storage_class_transition {
                         self.notify_storage_class_transition_applied(ctx, region_id);
                     }
@@ -2201,6 +2221,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
         exec_results: &mut VecDeque<ExecResult>,
+        target_wait_duration: Option<Duration>,
     ) {
         if cs.has_snapshot() {
             if !exec_results.is_empty() {
@@ -2208,7 +2229,12 @@ impl Applier {
             }
 
             let router = ctx.router.as_ref().unwrap();
-            router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
+            let snapshot_wait =
+                target_wait_duration.map(|wait_duration| (wait_duration, Instant::now_coarse()));
+            router.send(
+                self.region_id(),
+                PeerMsg::ApplySnapshotResult(cs, snapshot_wait),
+            );
         } else if cs.has_restore_shard() {
             debug_assert_eq!(self.region.get_region_epoch().get_version(), cs.shard_ver);
             // Applier encryption_key may be updated after branching with encryption
@@ -2241,7 +2267,7 @@ impl Applier {
         }
     }
 
-    fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
+    fn take_prepared_change_set(&mut self) -> Option<(ChangeSet, Option<SnapshotApplyTiming>)> {
         if let Some(scheduled) = self.scheduled_change_sets.front().copied() {
             let sequence = scheduled.sequence;
             if let Some(paused_seq) = self
@@ -2259,7 +2285,8 @@ impl Applier {
 
             if let Some(cs) = self.prepared_change_sets.remove(&sequence) {
                 self.scheduled_change_sets.pop_front();
-                return Some(cs);
+                let snapshot_timing = self.prepared_snapshot_timings.remove(&sequence);
+                return Some((cs, snapshot_timing));
             }
         }
         None
@@ -2346,7 +2373,10 @@ impl Applier {
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
+        snapshot_enqueued_at: Option<Instant>,
     ) {
+        let snapshot_queue_wait = snapshot_enqueued_at
+            .map(|enqueued_at| Instant::now_coarse().saturating_duration_since(enqueued_at));
         if cs.has_ingest_files() {
             self.paused_apply_queue
                 .pause(cs.sequence, &format!("{} ingest", self.tag()));
@@ -2362,9 +2392,15 @@ impl Applier {
         let router = ctx.router.clone().unwrap();
         let is_leader = self.is_leader();
         let peer_id = self.id();
+        let snapshot_prepare_timing =
+            snapshot_queue_wait.map(|queue_wait| (queue_wait, Instant::now_coarse()));
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
+            let prepare_started_at = Instant::now_coarse();
+            let admission_wait_tracker = snapshot_prepare_timing
+                .as_ref()
+                .map(|_| Arc::new(PrepareWaitTracker::default()));
             let res = engine.prepare_change_set(
                 cs,
                 PrepareOpts {
@@ -2372,10 +2408,25 @@ impl Applier {
                     prepare_type,
                     reload_snap,
                     encryption_state,
+                    admission_wait_tracker: admission_wait_tracker.clone(),
                     ..Default::default()
                 },
             );
-            router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
+            let finished_at = Instant::now_coarse();
+            let prepare_timing = snapshot_prepare_timing.map(|(queue_wait, spawn_enqueued_at)| {
+                let spawn_wait = prepare_started_at.saturating_duration_since(spawn_enqueued_at);
+                let admission_wait = admission_wait_tracker.unwrap().wait_duration();
+                (
+                    queue_wait
+                        .saturating_add(spawn_wait)
+                        .saturating_add(admission_wait),
+                    finished_at,
+                )
+            });
+            router.send(
+                id,
+                PeerMsg::PrepareChangeSetResult(res, peer_id, prepare_timing),
+            );
         });
     }
 
@@ -2801,6 +2852,7 @@ impl Applier {
                 encryption_state,
                 reload_snap,
                 prepare_type,
+                snapshot_enqueued_at,
             } => {
                 self.handle_prepare_change_set(
                     ctx,
@@ -2808,10 +2860,11 @@ impl Applier {
                     encryption_state,
                     reload_snap,
                     prepare_type,
+                    snapshot_enqueued_at,
                 );
             }
-            ApplyMsg::ApplyChangeSet(cs) => {
-                self.handle_apply_change_set(ctx, cs);
+            ApplyMsg::ApplyChangeSet(cs, snapshot_timing) => {
+                self.handle_apply_change_set(ctx, cs, snapshot_timing);
             }
             ApplyMsg::Maintenance { region_id } => {
                 self.handle_maintenance(ctx, region_id);

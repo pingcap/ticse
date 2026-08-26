@@ -7,7 +7,7 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::Ordering},
-    time::Instant as StdInstant,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::api_v2::is_whole_keyspace_range;
@@ -52,6 +52,7 @@ use tikv_util::{
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
+    time::Instant,
     trace, txn_debug, warn,
     worker::{ScheduleError, Scheduler},
 };
@@ -62,7 +63,8 @@ use uuid::Uuid;
 
 use super::{
     CustomRaftLog, RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome,
-    ResolveTxnFileLocksTask, SchemaTask, StartupPeerState, WorkerType,
+    ResolveTxnFileLocksTask, SchemaTask, SnapshotApplyTiming, StartupPeerState, WorkerType,
+    encode_target_wait_duration,
 };
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
@@ -80,8 +82,9 @@ use crate::{
         load_last_peer_state,
         metrics::{
             COLD_CAMPAIGN_EVENT_COUNTER_VEC, INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER,
-            INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
-            TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
+            INGEST_TRIGGER_COMPACTION_COUNTER, SNAPSHOT_STAT_COUNTER_VEC,
+            STORE_INGEST_CONVERT_TASK_STATUS, TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL,
+            record_txn_file_split_denied,
         },
         msg::Callback,
         notify_req_region_removed,
@@ -744,14 +747,14 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::GenerateEngineChangeSet(cs, cb) => {
                     self.on_generate_engine_change_set(cs, cb)
                 }
-                PeerMsg::ApplySnapshotResult(cs) => {
-                    self.on_apply_snapshot_result(cs);
+                PeerMsg::ApplySnapshotResult(cs, snapshot_wait) => {
+                    self.on_apply_snapshot_result(cs, snapshot_wait);
                 }
                 PeerMsg::Persisted(ready) => {
                     self.on_persisted(ready);
                 }
-                PeerMsg::PrepareChangeSetResult(res, peer_id) => {
-                    self.on_prepared_change_set(res, peer_id);
+                PeerMsg::PrepareChangeSetResult(res, peer_id, prepare_timing) => {
+                    self.on_prepared_change_set(res, peer_id, prepare_timing);
                 }
                 PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
                     self.on_prepared_commit_merge(res, commit_index);
@@ -3319,7 +3322,15 @@ impl<'a> PeerMsgHandler<'a> {
         req
     }
 
-    fn on_apply_snapshot_result(&mut self, change: kvenginepb::ChangeSet) {
+    fn on_apply_snapshot_result(
+        &mut self,
+        change: kvenginepb::ChangeSet,
+        snapshot_wait: Option<(Duration, Instant)>,
+    ) {
+        let target_wait_duration = snapshot_wait.map(|(wait_duration, enqueued_at)| {
+            wait_duration
+                .saturating_add(Instant::now_coarse().saturating_duration_since(enqueued_at))
+        });
         let tag = self.peer.tag();
         debug_assert!(change.has_snapshot(), "{}", tag);
         assert_eq!(
@@ -3355,7 +3366,14 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.post_apply(self.ctx, &apply_result);
             let on_apply_snapshot_msgs =
                 std::mem::take(&mut self.peer.mut_store().on_apply_snapshot_msgs);
-            for msg in on_apply_snapshot_msgs {
+            for mut msg in on_apply_snapshot_msgs {
+                if msg.get_message().get_msg_type() == MessageType::MsgAppendResponse {
+                    if let Some(wait_duration) = target_wait_duration {
+                        msg.mut_message()
+                            .set_context(Bytes::from(encode_target_wait_duration(wait_duration)));
+                        SNAPSHOT_STAT_COUNTER_VEC.target_timing_attached.inc();
+                    }
+                }
                 if let Err(err) = self.ctx.global.trans.send(msg) {
                     error!("failed to send on apply snapshot msg {:?}", err);
                 }
@@ -3381,7 +3399,12 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         res: kvengine::Result<kvengine::ChangeSet>,
         peer_id: u64,
+        prepare_timing: Option<(Duration, Instant)>,
     ) {
+        let prepare_wait_duration = prepare_timing.map(|(wait_duration, finished_at)| {
+            wait_duration
+                .saturating_add(Instant::now_coarse().saturating_duration_since(finished_at))
+        });
         let change_set = match res {
             Ok(change_set) => change_set,
             Err(err) => {
@@ -3400,10 +3423,19 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        let snapshot_timing = prepare_wait_duration.and_then(|wait_duration| {
+            if !change_set.has_snapshot() {
+                return None;
+            }
+            Some(SnapshotApplyTiming::from_wait_duration(
+                wait_duration,
+                Instant::now_coarse(),
+            ))
+        });
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::ApplyChangeSet(change_set));
+            .push(ApplyMsg::ApplyChangeSet(change_set, snapshot_timing));
     }
 
     pub(crate) fn on_prepared_commit_merge(

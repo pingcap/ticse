@@ -10,9 +10,10 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -63,6 +64,117 @@ pub struct PrepareOpts<'a> {
     // encryption_state will be ignored if cs is snapshot or restore_shard.
     pub encryption_state: EncryptionState,
     pub meta_pack_reader: Option<&'a MetaPackReader>,
+    /// Tracks time when admission controls stall preparation of this ChangeSet.
+    /// Callers that do not need phase timing leave this unset.
+    pub admission_wait_tracker: Option<Arc<PrepareWaitTracker>>,
+}
+
+/// Tracks wall-clock time when preparation is stalled on admission.
+///
+/// A snapshot can load many files concurrently. It is waiting only when at
+/// least one file is blocked on admission and no admitted file is doing active
+/// work. This avoids both summing overlapping waits and calling a fully
+/// utilized prepare phase idle merely because another file is queued.
+#[derive(Default)]
+pub struct PrepareWaitTracker {
+    state: Mutex<PrepareWaitState>,
+}
+
+#[derive(Default)]
+struct PrepareWaitState {
+    waiting_files: usize,
+    active_files: usize,
+    stalled_at: Option<Instant>,
+    wait_duration: Duration,
+}
+
+impl PrepareWaitTracker {
+    fn begin_wait(self: &Arc<Self>) -> PrepareWaitGuard {
+        let mut state = self.state.lock().unwrap();
+        state.update_counts(1, 0);
+        PrepareWaitGuard {
+            tracker: self.clone(),
+            active: true,
+        }
+    }
+
+    fn begin_active(self: &Arc<Self>) -> PrepareActiveGuard {
+        let mut state = self.state.lock().unwrap();
+        state.update_counts(0, 1);
+        PrepareActiveGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    /// Returns the accumulated wall-clock duration covered by at least one
+    /// active admission wait.
+    pub fn wait_duration(&self) -> Duration {
+        let state = self.state.lock().unwrap();
+        let active_wait = state
+            .stalled_at
+            .map(|started_at| started_at.saturating_elapsed())
+            .unwrap_or_default();
+        state.wait_duration.saturating_add(active_wait)
+    }
+}
+
+impl PrepareWaitState {
+    fn update_counts(&mut self, waiting_delta: isize, active_delta: isize) {
+        let was_stalled = self.waiting_files > 0 && self.active_files == 0;
+        self.waiting_files = self
+            .waiting_files
+            .checked_add_signed(waiting_delta)
+            .unwrap();
+        self.active_files = self.active_files.checked_add_signed(active_delta).unwrap();
+        let is_stalled = self.waiting_files > 0 && self.active_files == 0;
+        match (was_stalled, is_stalled) {
+            (false, true) => self.stalled_at = Some(Instant::now_coarse()),
+            (true, false) => {
+                let started_at = self
+                    .stalled_at
+                    .take()
+                    .expect("stalled admission must record its start time");
+                self.wait_duration = self
+                    .wait_duration
+                    .saturating_add(started_at.saturating_elapsed());
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PrepareWaitGuard {
+    tracker: Arc<PrepareWaitTracker>,
+    active: bool,
+}
+
+impl PrepareWaitGuard {
+    fn admit(mut self) -> PrepareActiveGuard {
+        let mut state = self.tracker.state.lock().unwrap();
+        state.update_counts(-1, 1);
+        self.active = false;
+        PrepareActiveGuard {
+            tracker: self.tracker.clone(),
+        }
+    }
+}
+
+impl Drop for PrepareWaitGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.tracker.state.lock().unwrap().update_counts(-1, 0);
+        }
+    }
+}
+
+struct PrepareActiveGuard {
+    tracker: Arc<PrepareWaitTracker>,
+}
+
+impl Drop for PrepareActiveGuard {
+    fn drop(&mut self) {
+        self.tracker.state.lock().unwrap().update_counts(0, -1);
+    }
 }
 
 impl EngineCore {
@@ -208,6 +320,7 @@ impl EngineCore {
             table_filter,
             mut encryption_state,
             meta_pack_reader,
+            admission_wait_tracker,
         } = opts;
 
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
@@ -403,6 +516,7 @@ impl EngineCore {
             prepare_type,
             encryption_state.clone(),
             meta_pack_reader,
+            admission_wait_tracker,
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -469,6 +583,7 @@ impl EngineCore {
         shard_prepare_type: FilePrepareType,
         encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
+        admission_wait_tracker: Option<Arc<PrepareWaitTracker>>,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -499,6 +614,9 @@ impl EngineCore {
                 .unwrap_or_default();
 
             // Try open local file first.
+            let local_prepare_active = admission_wait_tracker
+                .as_ref()
+                .map(PrepareWaitTracker::begin_active);
             let mut table_meta_file = None;
             let file: Option<Arc<dyn File>> = match &prepare_type {
                 FilePrepareType::Local { .. } => {
@@ -564,6 +682,7 @@ impl EngineCore {
                     }
                 }
             }
+            drop(local_prepare_active);
 
             // Load from remote.
             let tx = result_tx.clone();
@@ -580,6 +699,7 @@ impl EngineCore {
                     table_meta_file,
                     current_ts,
                     self.transition_limiter(),
+                    admission_wait_tracker.clone(),
                     tx,
                 ),
                 runtime,
@@ -610,11 +730,17 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
         transition_limiter: crate::ia::transition::TransitionLimiter,
+        admission_wait_tracker: Option<Arc<PrepareWaitTracker>>,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
         let res = async {
             let transition_file_size = if prepare_type.transit_from_ia() {
-                match fs.size(id, opts.with_type(fm.file_type)).await {
+                let active_guard = admission_wait_tracker
+                    .as_ref()
+                    .map(PrepareWaitTracker::begin_active);
+                let size_result = fs.size(id, opts.with_type(fm.file_type)).await;
+                drop(active_guard);
+                match size_result {
                     Ok(total) => Some(total),
                     Err(err) => {
                         warn!(
@@ -628,12 +754,16 @@ impl EngineCore {
             } else {
                 None
             };
+            let admission_wait = admission_wait_tracker
+                .as_ref()
+                .map(PrepareWaitTracker::begin_wait);
             let transition_remote_read_charge = match transition_file_size {
                 Some(total) => Some(transition_limiter.throttle_remote_read(total).await),
                 None => None,
             };
             let permit = dfs_load_limiter.acquire_permit().await;
-            let memory_guard = if prepare_type.is_local() {
+            let (memory_guard, active_guard) = if prepare_type.is_local() {
+                let size_active = admission_wait.map(PrepareWaitGuard::admit);
                 let total = match transition_file_size {
                     Some(total) => Some(total),
                     None => match fs.size(id, opts.with_type(fm.file_type)).await {
@@ -648,12 +778,25 @@ impl EngineCore {
                         }
                     },
                 };
+                drop(size_active);
                 match total {
-                    Some(total) => Some(dfs_load_limiter.acquire_memory_blocking(total).await),
-                    None => None,
+                    Some(total) => {
+                        let wait_guard = admission_wait_tracker
+                            .as_ref()
+                            .map(PrepareWaitTracker::begin_wait);
+                        let guard = dfs_load_limiter.acquire_memory_blocking(total).await;
+                        let active_guard = wait_guard.map(PrepareWaitGuard::admit);
+                        (Some(guard), active_guard)
+                    }
+                    None => (
+                        None,
+                        admission_wait_tracker
+                            .as_ref()
+                            .map(PrepareWaitTracker::begin_active),
+                    ),
                 }
             } else {
-                None
+                (None, admission_wait.map(PrepareWaitGuard::admit))
             };
             let res = match prepare_type {
                 FilePrepareType::Local { .. } => {
@@ -689,6 +832,7 @@ impl EngineCore {
                 prepared,
                 permit,
                 memory_guard,
+                active_guard,
             })
         }
         .await;
@@ -710,6 +854,7 @@ impl EngineCore {
             prepared,
             permit,
             memory_guard: _memory_guard,
+            active_guard: _active_guard,
         } = result_rx.recv().unwrap()?;
         fail_point!("doing_recv_file_data");
         fail_point!("return_recv_file_data", |_| { Ok(()) });
@@ -786,6 +931,7 @@ impl EngineCore {
                 transit_from_ia: false,
             },
             shard.get_encryption_state(),
+            None,
             None,
         )?;
 
@@ -1549,13 +1695,12 @@ struct LoadRemoteResult {
     prepared: PreparedFileResult,
     permit: DfsLoadLimiterPermit,
     memory_guard: Option<MemoryLimiterGuard>,
+    active_guard: Option<PrepareActiveGuard>,
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "failpoints")]
-    use std::time::Duration;
-    use std::{str::FromStr, sync::Arc};
+    use std::{str::FromStr, sync::Arc, thread, time::Duration};
 
     use bytes::Bytes;
     use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, FieldTypeTp};
@@ -1567,6 +1712,42 @@ mod tests {
         columnar::{new_common_handle_column_info, new_version_column_info},
         schema_file::{Schema, SchemaBuf, build_schema_file},
     };
+
+    #[test]
+    fn test_prepare_wait_tracker_unions_overlapping_stalls() {
+        let tracker = Arc::new(PrepareWaitTracker::default());
+        let started_at = Instant::now_coarse();
+        let first_wait = tracker.begin_wait();
+        thread::sleep(Duration::from_millis(20));
+        let second_wait = tracker.begin_wait();
+        thread::sleep(Duration::from_millis(20));
+        drop(first_wait);
+        thread::sleep(Duration::from_millis(20));
+        drop(second_wait);
+
+        let elapsed = started_at.saturating_elapsed();
+        let waiting = tracker.wait_duration();
+        assert!(waiting >= Duration::from_millis(40));
+        assert!(waiting <= elapsed);
+    }
+
+    #[test]
+    fn test_prepare_wait_tracker_excludes_wait_overlapping_active_work() {
+        let tracker = Arc::new(PrepareWaitTracker::default());
+        let started_at = Instant::now_coarse();
+        let waiting_file = tracker.begin_wait();
+        thread::sleep(Duration::from_millis(20));
+        let active_file = tracker.begin_active();
+        thread::sleep(Duration::from_millis(40));
+        drop(active_file);
+        thread::sleep(Duration::from_millis(20));
+        drop(waiting_file);
+
+        let elapsed = started_at.saturating_elapsed();
+        let waiting = tracker.wait_duration();
+        assert!(waiting >= Duration::from_millis(30));
+        assert!(waiting < elapsed.saturating_sub(Duration::from_millis(20)));
+    }
 
     #[test]
     fn test_tmp_file_path() {
@@ -1650,10 +1831,11 @@ mod tests {
                 std::thread::spawn(move || {
                     let rt = tokio::runtime::Runtime::new().unwrap();
                     rt.block_on(async {
+                        let wait_tracker = Arc::new(PrepareWaitTracker::default());
                         let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
                         let tag =
                             ShardTag::new(engine_core.get_engine_id(), IdVer::new(shard_id, 1));
-                        engine_core.load_tables_by_ids(
+                        let result = engine_core.load_tables_by_ids(
                             tag,
                             shard_id,
                             1, // shard_ver
@@ -1665,7 +1847,9 @@ mod tests {
                             },
                             EncryptionState::Disabled,
                             None, // meta_pack_reader
-                        )
+                            Some(wait_tracker.clone()),
+                        );
+                        (result, wait_tracker.wait_duration())
                     })
                 })
             };
@@ -1675,10 +1859,14 @@ mod tests {
         let handle2 = spawn_loading_thread(engine_core.clone(), 2, file_ids_2);
 
         // Wait for both threads to complete
-        let result1 = handle1.join().unwrap();
-        let result2 = handle2.join().unwrap();
+        let (result1, wait1) = handle1.join().unwrap();
+        let (result2, wait2) = handle2.join().unwrap();
         assert!(result1.is_ok(), "result1 is not ok. result1: {:?}", result1);
         assert!(result2.is_ok(), "result2 is not ok. result2: {:?}", result2);
+        assert!(
+            wait1.saturating_add(wait2) > Duration::ZERO,
+            "at least one request should record DFS memory admission waiting"
+        );
 
         let elapsed = start_time.elapsed();
 

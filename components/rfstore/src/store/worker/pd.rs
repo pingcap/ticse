@@ -103,7 +103,9 @@ use crate::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
         Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
         SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
+        encode_split_flag_encryption_metas,
+        metrics::SNAPSHOT_STAT_COUNTER_VEC,
+        raw_end_key, raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -2045,6 +2047,7 @@ impl PdRunner {
         store_info: Option<StoreInfo>,
         _send_detailed_report: bool,
     ) {
+        let snapshot_stat_count = stats.get_snapshot_stats().len() as u64;
         let now = UnixSecs::now();
         // If `store_info` is None, the given store heartbeat is fake. Keep
         // peer deltas and CPU records untouched so the next real heartbeat
@@ -2106,7 +2109,12 @@ impl PdRunner {
         let (capacity, used_size, available) = if store_info.is_some() {
             match collect_engine_size(store_info.as_ref()) {
                 Some((capacity, used_size, available)) => (capacity, used_size, available),
-                None => return,
+                None => {
+                    SNAPSHOT_STAT_COUNTER_VEC
+                        .dropped_before_rpc
+                        .inc_by(snapshot_stat_count);
+                    return;
+                }
             }
         } else {
             // Use last recorded statistics to report.
@@ -2117,6 +2125,9 @@ impl PdRunner {
             )
         };
         if capacity == 0 {
+            SNAPSHOT_STAT_COUNTER_VEC
+                .dropped_before_rpc
+                .inc_by(snapshot_stat_count);
             warn!(
                 "skip store heartbeat because disk capacity is unavailable";
                 "store_id" => stats.get_store_id(),
@@ -2204,6 +2215,9 @@ impl PdRunner {
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
+        SNAPSHOT_STAT_COUNTER_VEC
+            .rpc_attempted
+            .inc_by(snapshot_stat_count);
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
         let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
             (
@@ -2219,6 +2233,9 @@ impl PdRunner {
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
+                    SNAPSHOT_STAT_COUNTER_VEC
+                        .rpc_acknowledged
+                        .inc_by(snapshot_stat_count);
                     if let Some(dfs_measure) = dfs_measure {
                         dfs_measure.acknowledge();
                     }
@@ -2245,6 +2262,9 @@ impl PdRunner {
                     }
                 }
                 Err(e) => {
+                    SNAPSHOT_STAT_COUNTER_VEC
+                        .rpc_failed
+                        .inc_by(snapshot_stat_count);
                     error!("store heartbeat failed"; "err" => ?e);
                 }
             }

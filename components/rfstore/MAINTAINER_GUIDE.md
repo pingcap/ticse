@@ -889,6 +889,28 @@ After persistence.
 - It schedules `ApplyMsg::Registration` and `ApplyMsg::PrepareChangeSet`.
 - Apply then ingests the snapshot change set into kvengine.
 
+Snapshot feedback to PD.
+- A successful source-side snapshot acknowledgement produces one
+  `pdpb::SnapshotStat`; failed, rejected, timed-out, and cancelled attempts do
+  not produce samples.
+- Source waiting covers time outside ChangeSet serialization before transport.
+  Target waiting covers explicit task queues and intervals where DFS semaphore,
+  memory, or rate-limiter admission stalls the whole snapshot. A queued file is
+  not waiting while another admitted file is active. Active raft persistence,
+  DFS loading, ChangeSet preparation, and ingest are execution time.
+- The target returns its waiting duration in a versioned `MsgAppendResponse`
+  context. Missing context is accepted during rolling upgrades but does not
+  produce a potentially biased sample.
+- Completed samples enter a bounded store-level collector. A store heartbeat
+  drains all pending samples at most once; heartbeat or RPC failure does not
+  retry them because `SnapshotStat` has no deduplication identifier. Separate
+  counters distinguish drain, RPC attempt, PD acknowledgement, and loss.
+- `rfstore_snapshot_stat_duration_seconds` records completed-sample
+  `execution`, `waiting`, and `total` phases with fixed labels. It observes
+  precise durations before protobuf whole-second truncation and PD's minimum
+  execution-duration adjustment; `execution` is generation plus send, and
+  `waiting` is total minus execution.
+
 Why snapshots are separated.
 - Raft snapshot application must be durable before kvengine ingest.
 - Applying the change set can be expensive and must run off the raft loop.

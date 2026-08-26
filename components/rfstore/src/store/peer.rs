@@ -83,8 +83,8 @@ use crate::{
     errors::*,
     store::metrics::{
         COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
-        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
-        record_txn_file_split_denied,
+        RAFT_ENTRY_CRYPT_DURATION, SNAPSHOT_STAT_COUNTER_VEC,
+        STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
     },
 };
 
@@ -534,8 +534,8 @@ pub(crate) struct Peer {
     /// The index of last sent snapshot
     last_sent_snapshot_idx: u64,
     /// Track snapshots we have sent but not yet acknowledged by the follower.
-    /// peer_id -> (snapshot_index, sent_at).
-    pending_snapshot_acks: HashMap<u64, (u64, Instant)>,
+    /// peer_id -> timing of the in-flight snapshot attempt.
+    pending_snapshot_acks: HashMap<u64, PendingSnapshotTiming>,
     /// Timeout duration to wait for snapshot ack from follower.
     wait_snapshot_ack_timeout: Duration,
 
@@ -1371,8 +1371,19 @@ impl Peer {
                     self.last_sent_snapshot_idx = snap_index;
                 }
                 let to_peer_id = msg.get_to_peer().get_id();
-                self.pending_snapshot_acks
-                    .insert(to_peer_id, (snap_index, Instant::now_coarse()));
+                let sent_at = Instant::now_coarse();
+                let generated = self
+                    .get_store()
+                    .take_generated_snapshot_timing(to_peer_id, snap_index)
+                    .unwrap_or(GeneratedSnapshotTiming {
+                        started_at: sent_at,
+                        generate_duration: Duration::ZERO,
+                        transport_size: msg.get_message().get_snapshot().get_data().len() as u64,
+                    });
+                self.pending_snapshot_acks.insert(
+                    to_peer_id,
+                    PendingSnapshotTiming::new(snap_index, generated, sent_at),
+                );
                 let pr = self.raft_group.raft.prs().get(to_peer_id).unwrap();
                 let store = self.get_store();
                 let truncated_idx = store.truncated_index();
@@ -1412,6 +1423,12 @@ impl Peer {
                     "msg_index" => msg.get_message().get_index(),
                 );
                 continue;
+            }
+
+            if msg_type == MessageType::MsgAppend {
+                // Raft has resumed log replication for this target, so any
+                // pre-send snapshot attempt was abandoned.
+                self.get_store().clear_outgoing_snapshot_timing(to_peer_id);
             }
 
             debug!(
@@ -1538,7 +1555,7 @@ impl Peer {
             self.peer.get_store_id() == 3 && self.region_id == 1,
             |_| Ok(())
         );
-        self.maybe_report_snapshot(&m);
+        self.maybe_report_snapshot(ctx, &m);
         if self.is_leader() && m.get_from() != raft::INVALID_ID {
             self.peer_heartbeats.insert(m.get_from(), Instant::now());
             // As the leader we know we are not missing.
@@ -1650,7 +1667,7 @@ impl Peer {
         }
     }
 
-    fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
+    fn maybe_report_snapshot(&mut self, ctx: &mut RaftContext, m: &eraftpb::Message) {
         if self.pending_snapshot_acks.is_empty()
             || !self.is_leader()
             || m.get_msg_type() != MessageType::MsgAppendResponse
@@ -1658,10 +1675,10 @@ impl Peer {
             return;
         }
         let from = m.get_from();
-        let Some(&(snap_index, _)) = self.pending_snapshot_acks.get(&from) else {
+        let Some(pending) = self.pending_snapshot_acks.get(&from) else {
             return;
         };
-        if (m.get_term(), m.get_index()) < (self.term(), snap_index) {
+        if (m.get_term(), m.get_index()) < (self.term(), pending.snapshot_index) {
             // stale message
             return;
         }
@@ -1670,8 +1687,22 @@ impl Peer {
         } else {
             SnapshotStatus::Finish
         };
-        self.pending_snapshot_acks.remove(&from);
+        let pending = self.pending_snapshot_acks.remove(&from).unwrap();
         self.raft_group.report_snapshot(from, status);
+        if status == SnapshotStatus::Finish {
+            if let Some(target_wait_duration) = decode_target_wait_duration(m.get_context()) {
+                if let Some(stat) = build_snapshot_stat(
+                    self.region_id,
+                    pending,
+                    target_wait_duration,
+                    Instant::now_coarse(),
+                ) {
+                    ctx.global.snapshot_stats.collect(stat);
+                }
+            } else {
+                SNAPSHOT_STAT_COUNTER_VEC.target_timing_missing.inc();
+            }
+        }
         info!("{} snapshot {:?} from peer {}", self.tag(), status, from);
     }
 
@@ -1684,8 +1715,8 @@ impl Peer {
         let expired_peers: Vec<u64> = self
             .pending_snapshot_acks
             .iter()
-            .filter_map(|(&peer_id, &(_, sent_at))| {
-                (now.saturating_duration_since(sent_at) > self.wait_snapshot_ack_timeout)
+            .filter_map(|(&peer_id, pending)| {
+                (now.saturating_duration_since(pending.sent_at) > self.wait_snapshot_ack_timeout)
                     .then_some(peer_id)
             })
             .collect();
@@ -2018,6 +2049,7 @@ impl Peer {
             }
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
+                self.get_store().clear_outgoing_snapshot_timings();
                 self.pending_encryption_meta_change = None;
             }
 
@@ -2077,6 +2109,8 @@ impl Peer {
 
     pub fn remove_peer_from_cache(&mut self, peer_id: u64) {
         self.peer_cache.borrow_mut().remove(&peer_id);
+        self.pending_snapshot_acks.remove(&peer_id);
+        self.get_store().clear_outgoing_snapshot_timing(peer_id);
     }
 
     pub fn get_peer_from_cache(&self, peer_id: u64) -> Option<metapb::Peer> {
@@ -2484,6 +2518,7 @@ impl Peer {
                 prepare_type: FilePrepareType::Local {
                     transit_from_ia: false,
                 }, // reset by snapshot
+                snapshot_enqueued_at: Some(Instant::now_coarse()),
             });
         }
     }
@@ -2990,11 +3025,13 @@ impl PreprocessRef<'_> {
             }
         }
 
+        let snapshot_enqueued_at = cs.has_snapshot().then(Instant::now_coarse);
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
             encryption_state: self.encryption_state.clone(),
             reload_snap,
             prepare_type,
+            snapshot_enqueued_at,
         });
         PreprocessResult::Ok
     }
@@ -5818,10 +5855,10 @@ impl<'a> PreprocessContext<'a> {
 
     pub fn build_prepared_msg_for_replication(&mut self, peer_msg: Box<PeerMsg>) {
         match *peer_msg {
-            PeerMsg::PrepareChangeSetResult(res, _) => self
+            PeerMsg::PrepareChangeSetResult(res, ..) => self
                 .apply_msgs
                 .msgs
-                .push(ApplyMsg::ApplyChangeSet(res.unwrap())),
+                .push(ApplyMsg::ApplyChangeSet(res.unwrap(), None)),
             PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
                 self.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
                     source: res.unwrap(),

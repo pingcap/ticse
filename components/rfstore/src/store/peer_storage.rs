@@ -31,13 +31,13 @@ use rfengine::{
     RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX, raft_state_key,
     region_state_key,
 };
-use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
+use tikv_util::{box_err, debug, info, time::Instant as CoarseInstant, warn, worker::Scheduler};
 
 use crate::{
     errors::*,
     store::{
-        Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
+        Engines, GeneratedSnapshotTiming, PeerTag, RaftApplyState, RaftContext, RaftState,
+        RaftTruncatedState, RegionIdVer, SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
     },
 };
 
@@ -166,6 +166,18 @@ impl AsyncFetchStats {
     }
 }
 
+#[derive(Default)]
+struct OutgoingSnapshotTimingState {
+    request_started_at: HashMap<u64, CoarseInstant>,
+    generated: HashMap<(u64 /* to peer */, u64 /* snapshot index */), GeneratedSnapshotTiming>,
+}
+
+impl OutgoingSnapshotTimingState {
+    fn is_empty(&self) -> bool {
+        self.request_started_at.is_empty() && self.generated.is_empty()
+    }
+}
+
 pub(crate) struct PeerStorage {
     pub(crate) engines: Engines,
 
@@ -197,6 +209,8 @@ pub(crate) struct PeerStorage {
     /// requesting snapshot peers to set their progress to probe manually
     /// due to raft-rs's implementation.
     pub(crate) snapshot_not_ready_peers: RefCell<HashSet<u64>>,
+    /// Allocated only while this peer has a pre-send snapshot attempt.
+    outgoing_snapshot_timings: RefCell<Option<Box<OutgoingSnapshotTimingState>>>,
 
     /// Read scheduler for async raft log fetching
     read_scheduler: Scheduler<ReadTask>,
@@ -486,6 +500,14 @@ impl raft::Storage for PeerStorage {
     }
 
     fn snapshot(&self, request_index: u64, to: u64) -> raft::Result<eraftpb::Snapshot> {
+        let request_started_at = {
+            let mut timings = self.outgoing_snapshot_timings.borrow_mut();
+            let state = timings.get_or_insert_with(Default::default);
+            *state
+                .request_started_at
+                .entry(to)
+                .or_insert_with(CoarseInstant::now_coarse)
+        };
         if !self.initial_flushed() {
             info!("shard has not flushed for generating snapshot"; "region" => self.tag(), "to" => to);
             self.snapshot_not_ready_peers.borrow_mut().insert(to);
@@ -513,9 +535,11 @@ impl raft::Storage for PeerStorage {
             debug_assert_eq!(snap_term, self.truncated_term());
         }
 
+        let generate_started_at = CoarseInstant::now_coarse();
         let mut snap = eraftpb::Snapshot::default();
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
         let snap_data = encode_snap_data(self.region(), &change_set);
+        let transport_size = snap_data.len() as u64;
         snap.set_data(snap_data);
         let mut snap_meta = eraftpb::SnapshotMetadata::default();
         snap_meta.set_index(snap_index);
@@ -523,6 +547,18 @@ impl raft::Storage for PeerStorage {
         let conf_state = conf_state_from_region(self.region());
         snap_meta.set_conf_state(conf_state);
         snap.set_metadata(snap_meta);
+        let generate_duration = generate_started_at.saturating_elapsed();
+        let mut timings = self.outgoing_snapshot_timings.borrow_mut();
+        let state = timings.get_or_insert_with(Default::default);
+        state.request_started_at.remove(&to);
+        state.generated.insert(
+            (to, snap_index),
+            GeneratedSnapshotTiming {
+                started_at: request_started_at,
+                generate_duration,
+                transport_size,
+            },
+        );
         self.snapshot_not_ready_peers.borrow_mut().remove(&to);
         Ok(snap)
     }
@@ -569,6 +605,7 @@ impl PeerStorage {
             restored_snapshot: None,
             on_apply_snapshot_msgs: vec![],
             snapshot_not_ready_peers: RefCell::default(),
+            outgoing_snapshot_timings: RefCell::default(),
             read_scheduler,
             async_fetch_results: RefCell::new(HashMap::default()),
             async_fetch_stats: AsyncFetchStats::default(),
@@ -699,6 +736,45 @@ impl PeerStorage {
     #[inline]
     pub fn is_applying_snapshot(&self) -> bool {
         self.snap_state == SnapState::Applying
+    }
+
+    pub(crate) fn take_generated_snapshot_timing(
+        &self,
+        to_peer_id: u64,
+        snapshot_index: u64,
+    ) -> Option<GeneratedSnapshotTiming> {
+        let mut timings = self.outgoing_snapshot_timings.borrow_mut();
+        let (timing, is_empty) = {
+            let state = timings.as_mut()?;
+            state.request_started_at.remove(&to_peer_id);
+            let timing = state.generated.remove(&(to_peer_id, snapshot_index));
+            state
+                .generated
+                .retain(|(peer_id, _), _| *peer_id != to_peer_id);
+            (timing, state.is_empty())
+        };
+        if is_empty {
+            *timings = None;
+        }
+        timing
+    }
+
+    pub(crate) fn clear_outgoing_snapshot_timings(&self) {
+        *self.outgoing_snapshot_timings.borrow_mut() = None;
+    }
+
+    pub(crate) fn clear_outgoing_snapshot_timing(&self, to_peer_id: u64) {
+        let mut timings = self.outgoing_snapshot_timings.borrow_mut();
+        let Some(state) = timings.as_mut() else {
+            return;
+        };
+        state.request_started_at.remove(&to_peer_id);
+        state
+            .generated
+            .retain(|(peer_id, _), _| *peer_id != to_peer_id);
+        if state.is_empty() {
+            *timings = None;
+        }
     }
 
     pub fn check_range(&self, low: u64, high: u64) -> raft::Result<()> {

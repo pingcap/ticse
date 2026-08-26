@@ -278,6 +278,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            snapshot_stats: Arc::new(SnapshotStatsCollector::default()),
             busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
@@ -1140,6 +1141,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) snapshot_stats: Arc<SnapshotStatsCollector>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
 }
 
@@ -2221,6 +2223,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         stats.set_bytes_written(self.ctx.global.engine_total_bytes_written.swap(0, SeqCst));
         stats.set_keys_written(self.ctx.global.engine_total_keys_written.swap(0, SeqCst));
+        stats.set_snapshot_stats(self.ctx.global.snapshot_stats.drain_for_heartbeat().into());
 
         // TODO: set is_busy in stats.
         let completed_apply_peers_count: Option<u64>;
@@ -2267,12 +2270,16 @@ impl<'a> StoreMsgHandler<'a> {
             capacity: self.ctx.cfg.capacity.0,
         };
 
+        let snapshot_stat_count = stats.get_snapshot_stats().len() as u64;
         let task = PdTask::StoreHeartbeat {
             stats,
             store_info,
             send_detailed_report: false,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            SNAPSHOT_STAT_COUNTER_VEC
+                .dropped_before_rpc
+                .inc_by(snapshot_stat_count);
             error!("notify pd failed";
                 "store_id" => self.ctx.store_id(),
                 "err" => ?e
