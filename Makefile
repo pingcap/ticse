@@ -131,21 +131,24 @@ export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/
 # Get cargo package version.
 PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
 # Set TIKV_BUILD_GIT_TAG to git tag.
-HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
-ifeq ($(HAS_GIT_TAG),0)
-# When a git tag exists:
-# - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
-# - If the branch does NOT start with 'release', fall back to output the branch name.
+GIT_TAG := $(shell git describe --tags --abbrev=0 2> /dev/null)
+EXACT_GIT_TAG := $(shell git describe --tags --exact-match 2> /dev/null)
+# Use a tag ref directly because source archives and container builds may not include Git metadata.
+# Otherwise, use the exact tag or the nearest tag on a release branch.
 export TIKV_BUILD_GIT_TAG ?= $(shell \
-if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
-	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
+if echo "${TIKV_BUILD_GIT_BRANCH}" | grep -q '^refs/tags/v'; then \
+	echo "${TIKV_BUILD_GIT_BRANCH}" | sed 's|^refs/tags/v||'; \
+elif echo "${TIKV_BUILD_GIT_BRANCH}" | grep -q '^refs/tags/'; then \
+	echo "${TIKV_BUILD_GIT_BRANCH}" | sed 's|^refs/tags/||'; \
+elif [ -n "${GIT_TAG}" ]; then \
+	if [ -n "${EXACT_GIT_TAG}" ] || echo "${TIKV_BUILD_GIT_BRANCH}" | grep -q '^release'; then \
+		echo "${GIT_TAG}" | sed 's/^v//'; \
+	else \
+		echo "${PKG_VERSION}"\+branch-"${TIKV_BUILD_GIT_BRANCH}"; \
+	fi; \
 else \
-	echo ${PKG_VERSION}\+branch-${TIKV_BUILD_GIT_BRANCH}; \
+	echo "${PKG_VERSION}"; \
 fi)
-else
-# If not in a git repository, fall back to the version in Cargo.toml.
-export TIKV_BUILD_GIT_TAG ?= ${PKG_VERSION}
-endif
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
 export DOCKER_IMAGE_TAG ?= "latest"
@@ -179,7 +182,7 @@ endif
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
-.PHONY: pre-test test-cloud-engine test-cloud-engine-integration
+.PHONY: pre-test test-build-version test-cloud-engine test-cloud-engine-integration
 .PHONY: pre-coverage-report test-with-coverage post-coverage-report coverage-report
 
 
@@ -334,8 +337,25 @@ run:
 
 # Run tests under a variety of conditions. This should pass before
 # submitting pull requests.
-test:
+test: test-build-version
 	./scripts/test-all -- --nocapture
+
+test-build-version:
+	@assert_version() { \
+		expected="$$1"; \
+		shift; \
+		actual=$$(env -u TIKV_BUILD_GIT_TAG $(MAKE) --no-print-directory print-build-info \
+			PKG_VERSION=8.5.4 "$$@" | sed -n 's/^TIKV_BUILD_GIT_TAG: //p'); \
+		if [ "$$actual" != "$$expected" ]; then \
+			echo "expected build version '$$expected', got '$$actual'"; \
+			exit 1; \
+		fi; \
+	}; \
+	assert_version 26.3.11 TIKV_BUILD_GIT_BRANCH=refs/tags/v26.3.11 GIT_TAG= EXACT_GIT_TAG=; \
+	assert_version 26.3.11 TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG=v26.3.11 EXACT_GIT_TAG=v26.3.11; \
+	assert_version 26.3.11 TIKV_BUILD_GIT_BRANCH=release-26.3 GIT_TAG=v26.3.11 EXACT_GIT_TAG=; \
+	assert_version 8.5.4+branch-feature TIKV_BUILD_GIT_BRANCH=feature GIT_TAG=v26.3.11 EXACT_GIT_TAG=; \
+	assert_version 8.5.4 TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG= EXACT_GIT_TAG=
 
 # Run tests with nextest.
 ifndef CUSTOM_TEST_COMMAND
