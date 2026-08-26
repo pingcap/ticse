@@ -136,17 +136,30 @@ override TIKV_BUILD_GIT_BRANCH := $(value TIKV_BUILD_GIT_BRANCH)
 endif
 export TIKV_BUILD_GIT_BRANCH
 
-# Get cargo package version. Use it unless the exact git tag is a release version.
+# Get cargo package version and Git tags used to derive the build version.
 PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
+GIT_TAG := $(shell git describe --tags --abbrev=0 2> /dev/null)
+ifeq ($(origin RELEASE_GIT_TAG), undefined)
 ifeq ($(origin TIKV_BUILD_GIT_TAG), undefined)
 RELEASE_GIT_TAG := $(shell git describe --tags --exact-match 2> /dev/null)
 else
 RELEASE_GIT_TAG := $(value TIKV_BUILD_GIT_TAG)
 endif
+endif
+export RELEASE_GIT_TAG
 RELEASE_VERSION := $(shell tag=$(call shell_quote,RELEASE_GIT_TAG); \
-	printf '%s\n' "$$tag" | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
+	printf '%s\n' "$$tag" | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+.*)$$/\1/p')
 ifeq ($(RELEASE_VERSION),)
+ifeq ($(GIT_TAG),)
 override TIKV_BUILD_GIT_TAG := $(PKG_VERSION)
+else
+ifneq ($(filter release%,$(TIKV_BUILD_GIT_BRANCH)),)
+override TIKV_BUILD_GIT_TAG := $(shell tag=$(call shell_quote,GIT_TAG); \
+	printf '%s\n' "$$tag" | sed 's/^v//')
+else
+override TIKV_BUILD_GIT_TAG := $(PKG_VERSION)+branch-$(TIKV_BUILD_GIT_BRANCH)
+endif
+endif
 else
 override TIKV_BUILD_GIT_TAG := $(RELEASE_VERSION)
 endif
@@ -346,19 +359,39 @@ test-build-version:
 	@assert_version() { \
 		expected="$$1"; \
 		tag="$$2"; \
-		actual=$$(env -u TIKV_BUILD_GIT_TAG $(MAKE) --no-print-directory print-build-info \
-			PKG_VERSION=26.3.99 "TIKV_BUILD_GIT_TAG=$$tag" | \
+		branch="$$3"; \
+		nearest_tag="$$4"; \
+		actual=$$(env -u RELEASE_GIT_TAG -u TIKV_BUILD_GIT_TAG \
+			$(MAKE) --no-print-directory print-build-info PKG_VERSION=26.3.99 \
+			"GIT_TAG=$$nearest_tag" "TIKV_BUILD_GIT_BRANCH=$$branch" \
+			"TIKV_BUILD_GIT_TAG=$$tag" | \
 			sed -n 's/^TIKV_BUILD_GIT_TAG: //p'); \
 		if [ "$$actual" != "$$expected" ]; then \
 			echo "expected build version '$$expected', got '$$actual'"; \
 			exit 1; \
 		fi; \
 	}; \
-	assert_version 26.3.11 v26.3.11; \
-	assert_version 26.3.11 v26.3.11-cse; \
-	assert_version 26.3.99 26.3.11; \
-	assert_version 26.3.99 ''; \
-	assert_version 26.3.11 v26.3.11.1
+	assert_recursive_version() { \
+		expected="$$1"; \
+		tag="$$2"; \
+		actual=$$(env -u RELEASE_GIT_TAG -u TIKV_BUILD_GIT_TAG \
+			TIKV_BUILD_GIT_TAG="$$tag" $(MAKE) --no-print-directory \
+			PKG_VERSION=26.3.99 \
+			--eval='test-recursive-build-version: ; @$$(MAKE) --no-print-directory print-build-info PKG_VERSION=26.3.99' \
+			test-recursive-build-version | sed -n 's/^TIKV_BUILD_GIT_TAG: //p'); \
+		if [ "$$actual" != "$$expected" ]; then \
+			echo "expected recursive build version '$$expected', got '$$actual'"; \
+			exit 1; \
+		fi; \
+	}; \
+	assert_version 26.3.11 v26.3.11 feature ''; \
+	assert_version 26.3.11-cse v26.3.11-cse feature ''; \
+	assert_version 26.3.99+branch-feature 26.3.11 feature v26.3.10; \
+	assert_version 26.3.99+branch-feature '' feature v26.3.10; \
+	assert_version 26.3.10-cse '' release-26.3 v26.3.10-cse; \
+	assert_version 26.3.99 '' HEAD ''; \
+	assert_version 26.3.11.1 v26.3.11.1 feature ''; \
+	assert_recursive_version 26.3.11 v26.3.11
 
 # Run tests with nextest.
 ifndef CUSTOM_TEST_COMMAND
