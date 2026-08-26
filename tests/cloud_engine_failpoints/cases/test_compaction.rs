@@ -90,6 +90,7 @@ fn test_resume_failed_file_gc_compaction() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
+        cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(500);
         cfg.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
     // Use a registered keyspace so the GC safe point can be set through PD

@@ -120,6 +120,8 @@ pub enum Error {
     NoSnapshotAvailableError(String),
     #[error("WAL chunk integrity error {0}")]
     WalChunkIntegrityError(String),
+    #[error("Shard range integrity error {0}")]
+    ShardRangeIntegrityError(String),
     #[error("Fetch RfEngine WAL chunk HTTP request error {0}")]
     RfengineHttpRequestError(HttpRequestError),
     #[error("Fetch RfEngine WAL chunk service error {0}")]
