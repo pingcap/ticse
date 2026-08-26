@@ -162,10 +162,11 @@ missing bounds are retained conservatively. Finally, each shard snapshot stays
 in a local scope and is dropped before the next shard is loaded; this bounds
 live packed file memory for scans spanning many shards.
 
-Each scan returns packed-reader statistics for SST selection, object reads,
-emitted KV and the major scan phases. `cse-ctl dumper` writes three compact
-`CSE packed perf` lines to stderr for setup, scan and stdout timing. These
-observations stay inside the packed reader and dumper command; generic
+Packed-reader Prometheus counters report scanned shards, emitted KV, SST
+selection and object reads. Histograms report snapshot, object-read and
+iteration latency per operation. `cse-ctl dumper` also writes three compact
+`CSE packed perf` lines to stderr for coarse setup, scan and stdout timing.
+These observations stay inside the packed reader and dumper command; generic
 kvengine metadata and writer paths have no packed-export hooks.
 
 ## Lightweight backup: correctness and operational behavior
@@ -771,6 +772,14 @@ Restore:
 WAL and caching:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.
 - `native_br_rfengine_cache_hit`, `native_br_rfengine_cache_miss`.
+
+Packed reader:
+- `native_br_packed_reader_scanned_shards_total` and
+  `native_br_packed_reader_emitted_kv_total` report completed scan work.
+- `native_br_packed_reader_ssts_total{state=...}` reports candidate, retained,
+  and missing-bound SST observations.
+- `native_br_packed_reader_phase_duration_seconds{phase=...}` reports
+  per-operation snapshot, object-read, and iteration latency.
 
 Interpretation hints:
 - A rising WAL epoch overwritten count usually means DFS is lagging.

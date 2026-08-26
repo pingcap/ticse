@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use native_br::packed_reader::PackedScanStats;
-
 pub(super) const CSE_PACKED_PERF_PREFIX: &str = "CSE packed perf";
 
 #[derive(Clone, Copy)]
@@ -25,7 +23,6 @@ pub(super) struct DumperPerfContext {
     reader_duration: Duration,
     scan_duration: Duration,
     manifest_bytes: usize,
-    scan: PackedScanStats,
     output: DumperOutputStats,
 }
 
@@ -38,7 +35,6 @@ impl DumperPerfContext {
             reader_duration: Duration::ZERO,
             scan_duration: Duration::ZERO,
             manifest_bytes: 0,
-            scan: PackedScanStats::default(),
             output: DumperOutputStats::default(),
         }
     }
@@ -64,40 +60,21 @@ impl DumperPerfContext {
         self.manifest_bytes = bytes;
     }
 
-    pub(super) fn record_scan(&mut self, stats: PackedScanStats) {
-        self.scan = stats;
-    }
-
     pub(super) fn record_output<W>(&mut self, writer: &DumperObservedWriter<W>) {
         self.output = writer.stats();
     }
 
     pub(super) fn emit(&self, success: bool) {
         eprintln!(
-            "{CSE_PACKED_PERF_PREFIX} part=setup manifest={:?} manifest_bytes={} key={:?} reader={:?} filter={:?} sst={}/{} sst_bytes={}/{} missing={}",
+            "{CSE_PACKED_PERF_PREFIX} part=setup manifest={:?} manifest_bytes={} key={:?} reader={:?}",
             self.manifest_duration,
             self.manifest_bytes,
             self.legacy_key_duration,
             self.reader_duration,
-            self.scan.filter_duration,
-            self.scan.sst_retained,
-            self.scan.sst_candidates,
-            self.scan.sst_retained_bytes,
-            self.scan.sst_candidate_bytes,
-            self.scan.missing_sst_bounds,
         );
         eprintln!(
-            "{CSE_PACKED_PERF_PREFIX} part=scan total={:?} snapshot={:?} iter_init={:?} read_sum={:?} objects={} read_bytes={} iterate={:?} shards={} kv={} kv_bytes={}",
+            "{CSE_PACKED_PERF_PREFIX} part=scan total={:?}",
             self.scan_duration,
-            self.scan.snapshot_duration,
-            self.scan.iterator_init_duration,
-            self.scan.object_read_duration,
-            self.scan.object_reads,
-            self.scan.object_bytes,
-            self.scan.iterate_duration,
-            self.scan.shards,
-            self.scan.kv,
-            self.scan.kv_bytes(),
         );
         eprintln!(
             "{CSE_PACKED_PERF_PREFIX} part=output stdout={:?} flush={:?} first={} out_bytes={} total={:?} ok={}",

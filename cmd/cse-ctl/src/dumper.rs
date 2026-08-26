@@ -97,8 +97,7 @@ fn execute_dumper_inner(args: &DumperArgs, perf: &mut DumperPerfContext) -> Resu
         ))
     });
     perf.record_output(output.get_ref());
-    let scan_stats = scan_result?;
-    perf.record_scan(scan_stats);
+    scan_result?;
 
     let flush_result = output.flush();
     perf.record_output(output.get_ref());

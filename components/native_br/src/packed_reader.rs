@@ -49,10 +49,7 @@ pub struct PackedBackupReader {
 #[path = "packed_reader_observability.rs"]
 mod observability;
 
-pub use observability::PackedScanStats;
-use observability::{
-    PackedContentReadObservation, PackedContentReadStats, PackedReaderObservation,
-};
+use observability::{PackedReaderObservation, record_content_read};
 
 impl PackedBackupReader {
     /// Construct a reader from an already decoded manifest and the object
@@ -140,14 +137,14 @@ impl PackedBackupReader {
     }
 
     /// Stream visible raw key-value pairs in `[start_inner, end_inner)`. Range
-    /// keys and keys passed to `emit` omit the API V2 keyspace prefix. The
-    /// returned statistics describe successful work for this serial scan.
+    /// keys and keys passed to `emit` omit the API V2 keyspace prefix.
+    /// Prometheus metrics record successful work for this serial scan.
     pub async fn scan_range<F>(
         &self,
         start_inner: &[u8],
         end_inner: &[u8],
         mut emit: F,
-    ) -> Result<PackedScanStats>
+    ) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> io::Result<()>,
     {
@@ -163,43 +160,25 @@ impl PackedBackupReader {
         start.extend_from_slice(start_inner);
         let mut end = self.keyspace_prefix.clone();
         end.extend_from_slice(end_inner);
-        let content_reads_before = self.io.content_read_stats();
-        let mut stats = PackedScanStats::default();
-        let result = self
-            .for_each_visible_kv(
-                &start,
-                &end,
-                |key, value| {
-                    let inner_key = key
-                        .strip_prefix(self.keyspace_prefix.as_slice())
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "packed row key {} is outside keyspace {}",
-                                    LogValue::key(key),
-                                    self.keyspace_id
-                                ),
-                            )
-                        })?;
-                    emit(inner_key, value)
-                },
-                &mut stats,
-            )
-            .await;
-        let content_reads_after = self.io.content_read_stats();
-        stats.record_object_reads(content_reads_before, content_reads_after);
-        result?;
-        Ok(stats)
+        self.for_each_visible_kv(&start, &end, |key, value| {
+            let inner_key = key
+                .strip_prefix(self.keyspace_prefix.as_slice())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "packed row key {} is outside keyspace {}",
+                            LogValue::key(key),
+                            self.keyspace_id
+                        ),
+                    )
+                })?;
+            emit(inner_key, value)
+        })
+        .await
     }
 
-    async fn for_each_visible_kv<F>(
-        &self,
-        start: &[u8],
-        end: &[u8],
-        mut emit: F,
-        stats: &mut PackedScanStats,
-    ) -> Result<()>
+    async fn for_each_visible_kv<F>(&self, start: &[u8], end: &[u8], mut emit: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> io::Result<()>,
     {
@@ -227,9 +206,8 @@ impl PackedBackupReader {
             {
                 let mut shard_observation = self.observation.start_shard(meta);
 
-                shard_observation.start_phase();
                 let change_set = meta.to_change_set_with_sst_range_hint(&covered_until, range_end);
-                shard_observation.finish_filter(&change_set);
+                shard_observation.record_retained_ssts(&change_set);
 
                 let tag = format!("packed_dumper_{}", meta.tag());
                 shard_observation.start_phase();
@@ -245,7 +223,6 @@ impl PackedBackupReader {
                 })?;
                 shard_observation.finish_snapshot();
 
-                shard_observation.start_phase();
                 let mut iter = snap
                     .new_iterator_async(
                         WRITE_CF,
@@ -255,7 +232,6 @@ impl PackedBackupReader {
                         false,
                     )
                     .await;
-                shard_observation.finish_iterator_init();
 
                 let mut key_buffer = Vec::new();
                 shard_observation.start_phase();
@@ -275,7 +251,7 @@ impl PackedBackupReader {
                     iter.next_async().await;
                 }
                 shard_observation.finish_iterate();
-                shard_observation.record(stats);
+                shard_observation.record();
                 covered_until.clear();
                 covered_until.extend_from_slice(range_end);
             }
@@ -297,7 +273,6 @@ struct PackedContentDfs {
     txn_chunk_manager: OnceLock<TxnChunkManager>,
     legacy_master_key: MasterKey,
     encryption_key_manager: Arc<EncryptionKeyManager>,
-    observation: PackedContentReadObservation,
 }
 
 impl PackedContentDfs {
@@ -312,12 +287,7 @@ impl PackedContentDfs {
             txn_chunk_manager: OnceLock::new(),
             legacy_master_key,
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
-            observation: PackedContentReadObservation::new(),
         }
-    }
-
-    fn content_read_stats(&self) -> PackedContentReadStats {
-        self.observation.snapshot()
     }
 
     fn object_key(&self, file_id: u64, file_type: FileType) -> dfs::Result<&str> {
@@ -387,7 +357,7 @@ impl Dfs for PackedContentDfs {
         let read = self
             .object_dfs
             .get_object(key.clone(), key, GetObjectOptions::default());
-        self.observation.read(read).await
+        record_content_read(read).await
     }
 
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> dfs::Result<()> {
@@ -435,6 +405,11 @@ mod tests {
     use kvenginepb::{ChangeSet, FileRef, L0Create};
 
     use super::*;
+    use crate::metrics::{
+        NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL, NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL,
+        NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS,
+        NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL, NATIVE_BR_PACKED_READER_SSTS_TOTAL,
+    };
 
     #[derive(Default)]
     struct FileLoadTracker {
@@ -618,6 +593,15 @@ mod tests {
 
     #[test]
     fn scan_range_loads_only_overlapping_files_and_releases_each_shard() {
+        let scanned_shards_before = NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL.get();
+        let emitted_kv_before = NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL.get();
+        let emitted_kv_bytes_before = NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL.get();
+        let candidate_ssts_before = NATIVE_BR_PACKED_READER_SSTS_TOTAL
+            .with_label_values(&["candidate"])
+            .get();
+        let snapshot_observations_before = NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS
+            .with_label_values(&["snapshot"])
+            .get_sample_count();
         let keyspace_id = 2;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let master_key = MasterKey::new(&[7; 32]);
@@ -652,7 +636,7 @@ mod tests {
         });
         let reader = PackedBackupReader::new(&packed, object_dfs.clone(), master_key).unwrap();
         let mut rows = Vec::new();
-        let stats = object_dfs
+        object_dfs
             .get_runtime()
             .block_on(reader.scan_range(b"a", b"d", |key, value| {
                 rows.push((key.to_vec(), value.to_vec()));
@@ -671,16 +655,6 @@ mod tests {
         assert_eq!(tracker.reads.load(Ordering::SeqCst), 2);
         assert_eq!(tracker.max_live.load(Ordering::SeqCst), 1);
         assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
-        assert_eq!(stats.shards, 2);
-        assert_eq!(stats.kv, 3);
-        assert_eq!(stats.kv_bytes(), 17);
-        assert_eq!(stats.sst_candidates, 2);
-        assert_eq!(stats.sst_retained, 2);
-        assert_eq!(stats.sst_candidate_bytes, stats.sst_retained_bytes);
-        assert!(stats.sst_retained_bytes > 0);
-        assert_eq!(stats.object_reads, 2);
-        assert!(stats.object_bytes > 0);
-
         let (mut shard, target_ref, target_key, target_data) = packed_shard(
             3,
             201,
@@ -734,7 +708,7 @@ mod tests {
         let reader =
             PackedBackupReader::new(&packed, object_dfs.clone(), MasterKey::new(&[])).unwrap();
         let mut rows = Vec::new();
-        let stats = object_dfs
+        object_dfs
             .get_runtime()
             .block_on(reader.scan_range(b"b", b"c", |key, value| {
                 rows.push((key.to_vec(), value.to_vec()));
@@ -745,20 +719,36 @@ mod tests {
         assert_eq!(tracker.reads.load(Ordering::SeqCst), 1);
         assert_eq!(tracker.max_live.load(Ordering::SeqCst), 1);
         assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
-        assert_eq!(stats.shards, 1);
-        assert_eq!(stats.kv, 2);
-        assert_eq!(stats.kv_bytes(), 10);
-        assert_eq!(stats.sst_candidates, 3);
-        assert_eq!(stats.sst_retained, 1);
-        assert!(stats.sst_candidate_bytes > stats.sst_retained_bytes);
-        assert_eq!(stats.object_reads, 1);
-        assert!(stats.object_bytes > 0);
         assert_eq!(
             rows,
             vec![
                 (b"b1".to_vec(), b"one".to_vec()),
                 (b"b2".to_vec(), b"two".to_vec()),
             ]
+        );
+        assert_eq!(
+            NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL.get(),
+            scanned_shards_before + 3
+        );
+        assert_eq!(
+            NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL.get(),
+            emitted_kv_before + 5
+        );
+        assert_eq!(
+            NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL.get(),
+            emitted_kv_bytes_before + 27
+        );
+        assert_eq!(
+            NATIVE_BR_PACKED_READER_SSTS_TOTAL
+                .with_label_values(&["candidate"])
+                .get(),
+            candidate_ssts_before + 5
+        );
+        assert_eq!(
+            NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS
+                .with_label_values(&["snapshot"])
+                .get_sample_count(),
+            snapshot_observations_before + 3
         );
     }
 
