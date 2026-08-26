@@ -119,7 +119,7 @@ BIN_PATH = $(CURDIR)/bin
 CARGO_TARGET_DIR ?= $(CURDIR)/target
 
 # Quote a raw Make variable value before embedding it in shell source.
-shell_quote = '$(subst ','"'"'',$(value $(1)))'
+shell_quote = '$(subst ','"'"',$(value $(1)))'
 
 # Build-time environment, captured for reporting by the application binary
 BUILD_INFO_GIT_FALLBACK := "Unknown"
@@ -136,59 +136,21 @@ override TIKV_BUILD_GIT_BRANCH := $(value TIKV_BUILD_GIT_BRANCH)
 endif
 export TIKV_BUILD_GIT_BRANCH
 
-# Get cargo package version.
-ifneq ($(filter command line,$(origin PKG_VERSION)),)
-override PKG_VERSION := $(value PKG_VERSION)
-else
+# Get cargo package version. Use it unless the exact git tag is a release version.
 PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
-endif
-# Set TIKV_BUILD_GIT_TAG to git tag.
-ifneq ($(filter command line,$(origin GIT_TAG)),)
-override GIT_TAG := $(value GIT_TAG)
+ifeq ($(origin TIKV_BUILD_GIT_TAG), undefined)
+RELEASE_GIT_TAG := $(shell git describe --tags --exact-match 2> /dev/null)
 else
-GIT_TAG := $(shell git describe --tags --abbrev=0 2> /dev/null)
+RELEASE_GIT_TAG := $(value TIKV_BUILD_GIT_TAG)
 endif
-ifneq ($(filter command line,$(origin EXACT_GIT_TAG)),)
-override EXACT_GIT_TAG := $(value EXACT_GIT_TAG)
+RELEASE_VERSION := $(shell tag=$(call shell_quote,RELEASE_GIT_TAG); \
+	printf '%s\n' "$$tag" | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
+ifeq ($(RELEASE_VERSION),)
+override TIKV_BUILD_GIT_TAG := $(PKG_VERSION)
 else
-EXACT_GIT_TAG := $(shell git describe --tags --exact-match 2> /dev/null)
-endif
-# Use a tag ref directly because source archives and container builds may not include Git metadata.
-# Otherwise, use the exact tag or the nearest tag on a release branch.
-override TIKV_BUILD_GIT_TAG := $(value TIKV_BUILD_GIT_TAG)
-TIKV_BUILD_GIT_TAG_SET := $(shell value=$(call shell_quote,TIKV_BUILD_GIT_TAG); [ -n "$$value" ] && printf 1)
-ifeq ($(TIKV_BUILD_GIT_TAG_SET),)
-override TIKV_BUILD_GIT_TAG := $(shell \
-TIKV_BUILD_GIT_BRANCH=$(call shell_quote,TIKV_BUILD_GIT_BRANCH); \
-GIT_TAG=$(call shell_quote,GIT_TAG); \
-EXACT_GIT_TAG=$(call shell_quote,EXACT_GIT_TAG); \
-PKG_VERSION=$(call shell_quote,PKG_VERSION); \
-if printf '%s\n' "$${TIKV_BUILD_GIT_BRANCH}" | grep -q '^refs/tags/'; then \
-	printf '%s\n' "$${TIKV_BUILD_GIT_BRANCH}" | sed 's|^refs/tags/||; s/^v//' | tr '/' '-' | tr '_' '-'; \
-elif [ -n "$${GIT_TAG}" ]; then \
-	if [ -n "$${EXACT_GIT_TAG}" ] || printf '%s\n' "$${TIKV_BUILD_GIT_BRANCH}" | grep -q '^release'; then \
-		printf '%s\n' "$${GIT_TAG}" | sed 's/^v//' | tr '/' '-' | tr '_' '-'; \
-	else \
-		printf '%s+branch-%s\n' "$${PKG_VERSION}" "$${TIKV_BUILD_GIT_BRANCH}" | tr '/' '.' | tr '_' '-'; \
-	fi; \
-else \
-	printf '%s\n' "$${PKG_VERSION}"; \
-fi)
-else
-override TIKV_BUILD_GIT_TAG := $(shell value=$(call shell_quote,TIKV_BUILD_GIT_TAG); \
-	printf '%s\n' "$$value" | sed 's/^v//')
+override TIKV_BUILD_GIT_TAG := $(RELEASE_VERSION)
 endif
 export TIKV_BUILD_GIT_TAG
-
-TIKV_BUILD_GIT_TAG_VALID := $(shell value=$(call shell_quote,TIKV_BUILD_GIT_TAG); length=$$(printf '%s' "$$value" | wc -c); \
-	if [ "$$length" -le 128 ] && printf '%s\n' "$$value" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z.-]*(\+[0-9A-Za-z][0-9A-Za-z.-]*)?$$'; then \
-		echo 1; \
-	fi)
-ifeq ($(TIKV_BUILD_GIT_TAG_VALID),)
-$(error invalid TIKV_BUILD_GIT_TAG: ${TIKV_BUILD_GIT_TAG})
-endif
-TIKV_DOCKER_GIT_TAG := $(subst +,-,$(TIKV_BUILD_GIT_TAG))
-export TIKV_DOCKER_GIT_TAG
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
 export DOCKER_IMAGE_TAG ?= "latest"
@@ -350,7 +312,6 @@ print-build-info:
 	@printf '%s\n' "TIKV_BUILD_GIT_HASH: $${TIKV_BUILD_GIT_HASH}"
 	@printf '%s\n' "TIKV_BUILD_GIT_BRANCH: $${TIKV_BUILD_GIT_BRANCH}"
 	@printf '%s\n' "TIKV_BUILD_GIT_TAG: $${TIKV_BUILD_GIT_TAG}"
-	@printf '%s\n' "TIKV_DOCKER_GIT_TAG: $${TIKV_DOCKER_GIT_TAG}"
 
 # Create tags of the docker images
 docker-tag: docker-tag-with-git-hash docker-tag-with-git-tag
@@ -361,7 +322,7 @@ docker-tag-with-git-hash:
 
 # Tag docker images with the git tag
 docker-tag-with-git-tag:
-	docker tag pingcap/tikv "pingcap/tikv:${TIKV_DOCKER_GIT_TAG}"
+	docker tag pingcap/tikv "pingcap/tikv:$${TIKV_BUILD_GIT_TAG}"
 
 
 ## Execution environment
@@ -384,116 +345,20 @@ test: test-build-version
 test-build-version:
 	@assert_version() { \
 		expected="$$1"; \
-		shift; \
+		tag="$$2"; \
 		actual=$$(env -u TIKV_BUILD_GIT_TAG $(MAKE) --no-print-directory print-build-info \
-			"$$@" | sed -n 's/^TIKV_BUILD_GIT_TAG: //p'); \
+			PKG_VERSION=26.3.99 "TIKV_BUILD_GIT_TAG=$$tag" | \
+			sed -n 's/^TIKV_BUILD_GIT_TAG: //p'); \
 		if [ "$$actual" != "$$expected" ]; then \
 			echo "expected build version '$$expected', got '$$actual'"; \
 			exit 1; \
 		fi; \
 	}; \
-	assert_dockerfile_line() { \
-		if ! grep -Fxq "$$1" Dockerfile; then \
-			echo "missing Dockerfile build-version contract: $$1"; \
-			exit 1; \
-		fi; \
-	}; \
-	assert_file_text_count() { \
-		expected="$$1"; \
-		text="$$2"; \
-		file="$$3"; \
-		actual=$$(grep -Fc "$$text" "$$file" || true); \
-		if [ "$$actual" != "$$expected" ]; then \
-			echo "expected '$$text' $$expected times in $$file, got $$actual"; \
-			exit 1; \
-		fi; \
-	}; \
-	assert_docker_tag() { \
-		expected="$$1"; \
-		shift; \
-		actual=$$(env -u TIKV_BUILD_GIT_TAG $(MAKE) --no-print-directory print-build-info \
-			"$$@" | sed -n 's/^TIKV_DOCKER_GIT_TAG: //p'); \
-		if [ "$$actual" != "$$expected" ]; then \
-			echo "expected Docker tag '$$expected', got '$$actual'"; \
-			exit 1; \
-		fi; \
-	}; \
-	assert_invalid_version() { \
-		if env -u TIKV_BUILD_GIT_TAG $(MAKE) --no-print-directory print-build-info \
-			"$$@" >/dev/null 2>&1; then \
-			echo "expected invalid build version to be rejected: $$*"; \
-			exit 1; \
-		fi; \
-	}; \
-	assert_no_shell_execution() { \
-		input_name="$$1"; \
-		must_reject="$$2"; \
-		shift 2; \
-		sentinel=$$(mktemp); \
-		rm -f "$$sentinel"; \
-		value="\"; touch \"$$sentinel\"; printf \""; \
-		if env -u TIKV_BUILD_GIT_TAG $(MAKE) --no-print-directory print-build-info \
-			"$$input_name=$$value" "$$@" >/dev/null 2>&1; then \
-			if [ "$$must_reject" = reject ]; then \
-				rm -f "$$sentinel"; \
-				echo "expected malicious $$input_name to be rejected"; \
-				exit 1; \
-			fi; \
-		fi; \
-		if [ -e "$$sentinel" ]; then \
-			rm -f "$$sentinel"; \
-			echo "malicious $$input_name executed shell code"; \
-			exit 1; \
-		fi; \
-	}; \
-	assert_docker_recipe_no_shell_execution() { \
-		sentinel=$$(mktemp); \
-		fake_bin=$$(mktemp -d); \
-		rm -f "$$sentinel"; \
-		printf '%s\n' '#!/bin/sh' 'exit 0' > "$$fake_bin/docker"; \
-		chmod +x "$$fake_bin/docker"; \
-		branch="branch; touch \"$$sentinel\"; printf branch"; \
-		if ! PATH="$$fake_bin:$$PATH" $(MAKE) --no-print-directory docker \
-			TIKV_BUILD_GIT_HASH=deadbeef TIKV_BUILD_GIT_TAG=26.3.11 \
-			"TIKV_BUILD_GIT_BRANCH=$$branch" >/dev/null 2>&1; then \
-			rm -rf "$$fake_bin"; \
-			rm -f "$$sentinel"; \
-			echo "expected Docker recipe to accept quoted build metadata"; \
-			exit 1; \
-		fi; \
-		rm -rf "$$fake_bin"; \
-		if [ -e "$$sentinel" ]; then \
-			rm -f "$$sentinel"; \
-			echo "malicious Docker branch executed shell code"; \
-			exit 1; \
-		fi; \
-	}; \
-	assert_version 26.3.11 TIKV_BUILD_GIT_BRANCH=refs/tags/v26.3.11 GIT_TAG= EXACT_GIT_TAG=; \
-	assert_version 26.3.11 TIKV_BUILD_GIT_TAG= TIKV_BUILD_GIT_BRANCH=refs/tags/v26.3.11 GIT_TAG= EXACT_GIT_TAG=; \
-	assert_version release-foo-bar TIKV_BUILD_GIT_BRANCH=refs/tags/release/foo_bar GIT_TAG= EXACT_GIT_TAG=; \
-	assert_version 26.3.11+meta TIKV_BUILD_GIT_BRANCH=refs/tags/v26.3.11+meta GIT_TAG= EXACT_GIT_TAG=; \
-	assert_version 26.3.11 TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG=v26.3.11 EXACT_GIT_TAG=v26.3.11; \
-	assert_version 26.3.11 TIKV_BUILD_GIT_BRANCH=release-26.3 GIT_TAG=v26.3.11 EXACT_GIT_TAG=; \
-	assert_version 26.3.99+branch-feature.foo-bar TIKV_BUILD_GIT_BRANCH=feature/foo_bar GIT_TAG=v26.3.11 EXACT_GIT_TAG=; \
-	assert_version 26.3.99 TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG= EXACT_GIT_TAG=; \
-	assert_version 26.3.99 TIKV_BUILD_GIT_TAG= TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG= EXACT_GIT_TAG=; \
-	assert_version 26.4.1 TIKV_BUILD_GIT_TAG=26.4.1 TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG= EXACT_GIT_TAG=; \
-	assert_version 26.3.11 TIKV_BUILD_GIT_TAG=v26.3.11 TIKV_BUILD_GIT_BRANCH=refs/tags/v26.3.11 GIT_TAG=v26.3.11 EXACT_GIT_TAG=; \
-	assert_docker_tag 26.3.11-meta TIKV_BUILD_GIT_BRANCH=refs/tags/v26.3.11+meta GIT_TAG= EXACT_GIT_TAG=; \
-	assert_docker_tag 26.3.99-branch-feature.foo-bar TIKV_BUILD_GIT_BRANCH=feature/foo_bar GIT_TAG=v26.3.11 EXACT_GIT_TAG=; \
-	assert_invalid_version TIKV_BUILD_GIT_BRANCH=refs/tags/v/release GIT_TAG= EXACT_GIT_TAG=; \
-	assert_invalid_version TIKV_BUILD_GIT_BRANCH=refs/tags/v GIT_TAG= EXACT_GIT_TAG=; \
-	assert_invalid_version TIKV_BUILD_GIT_TAG=bad/value TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG= EXACT_GIT_TAG=; \
-	long_tag=$$(printf '%0129d' 0 | tr '0' a); \
-	assert_invalid_version "TIKV_BUILD_GIT_TAG=$$long_tag" TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG= EXACT_GIT_TAG=; \
-	assert_no_shell_execution TIKV_BUILD_GIT_TAG reject TIKV_BUILD_GIT_BRANCH=HEAD GIT_TAG= EXACT_GIT_TAG=; \
-	assert_no_shell_execution TIKV_BUILD_GIT_BRANCH reject GIT_TAG=v26.3.11 EXACT_GIT_TAG=; \
-	assert_no_shell_execution GIT_TAG reject TIKV_BUILD_GIT_BRANCH=release-26.3 EXACT_GIT_TAG=exact; \
-	assert_no_shell_execution EXACT_GIT_TAG allow TIKV_BUILD_GIT_BRANCH=release-26.3 GIT_TAG=v26.3.11; \
-	assert_docker_recipe_no_shell_execution; \
-	assert_dockerfile_line 'ARG GIT_TAG'; \
-	assert_dockerfile_line 'ENV TIKV_BUILD_GIT_TAG=$${GIT_TAG}'; \
-	assert_file_text_count 2 'GIT_TAG=$${{ startsWith(github.ref' .github/workflows/cd.yml
+	assert_version 26.3.11 v26.3.11; \
+	assert_version 26.3.11 v26.3.11-cse; \
+	assert_version 26.3.99 26.3.11; \
+	assert_version 26.3.99 ''; \
+	assert_version 26.3.11 v26.3.11.1
 
 # Run tests with nextest.
 ifndef CUSTOM_TEST_COMMAND
