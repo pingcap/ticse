@@ -46,7 +46,7 @@ use crate::utils::retry;
 
 const GOOGLE_APIS: &str = "https://www.googleapis.com";
 const HARDCODED_ENDPOINTS_SUFFIX: &[&str] = &["upload/storage/v1/", "storage/v1/"];
-const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+pub(crate) const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 const IAM_CREDENTIALS_ENDPOINT: &str = "https://iamcredentials.googleapis.com";
 const GCS_JSON_ENDPOINT: &str = "https://storage.googleapis.com";
 const CREDENTIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -193,6 +193,29 @@ impl Drop for CredentialTaskGuard {
             )));
         }
     }
+}
+
+/// Sends one request and reads the whole body, under a timeout.
+///
+/// Shared with `crate::oauth` so both credential paths time out the same way.
+pub(crate) async fn send_request(
+    client: &Client<HttpsConnector<HttpConnector>, Body>,
+    request: Request<Body>,
+    timeout: Duration,
+) -> Result<(http::response::Parts, hyper::body::Bytes), String> {
+    tokio::time::timeout(timeout, async {
+        let response = client
+            .request(request)
+            .await
+            .map_err(|e| format!("send GCP request: {e}"))?;
+        let (parts, body) = response.into_parts();
+        let body = hyper::body::to_bytes(body)
+            .await
+            .map_err(|e| format!("read GCP response: {e}"))?;
+        Ok((parts, body))
+    })
+    .await
+    .map_err(|_| "GCP request timed out".to_string())?
 }
 
 impl GcsS3CredentialsProvider {
@@ -475,7 +498,7 @@ impl<T, E: Display> ResultExt for Result<T, E> {
 }
 
 #[derive(Debug)]
-enum RequestError {
+pub enum RequestError {
     Hyper(hyper::Error, String),
     Http(http::Error, String),
     OAuth(tame_oauth::Error, String),
@@ -520,7 +543,9 @@ fn to_oauth_version(version: Version) -> http1::Version {
     }
 }
 
-fn to_hyper_request(request: http1::Request<Vec<u8>>) -> Result<Request<Body>, RequestError> {
+pub(crate) fn to_hyper_request(
+    request: http1::Request<Vec<u8>>,
+) -> Result<Request<Body>, RequestError> {
     let (parts, body) = request.into_parts();
     let mut builder = Request::builder()
         .method(parts.method.as_str())
@@ -536,7 +561,7 @@ fn to_hyper_request(request: http1::Request<Vec<u8>>) -> Result<Request<Body>, R
         .map_err(|e| RequestError::Http(e, "build OAuth token request".to_string()))
 }
 
-fn to_oauth_response(
+pub(crate) fn to_oauth_response(
     parts: http::response::Parts,
     body: hyper::body::Bytes,
 ) -> Result<http1::Response<hyper::body::Bytes>, RequestError> {
@@ -1033,8 +1058,9 @@ mod tests {
             create.headers()[http::header::AUTHORIZATION],
             "Bearer impersonated-token"
         );
-        // Without this the request is answered with 411 Length Required and never reaches the
-        // API, which surfaces as a credentials error rather than a malformed request.
+        // Without this the request is answered with 411 Length Required and never
+        // reaches the API, which surfaces as a credentials error rather than a
+        // malformed request.
         assert_eq!(create.headers()[http::header::CONTENT_LENGTH], "0");
 
         let credentials = parse_hmac_key_response(
