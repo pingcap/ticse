@@ -31,11 +31,36 @@ pub fn is_short_value(value: &[u8]) -> bool {
 /// Value type which is essentially raw bytes.
 pub type Value = Vec<u8>;
 
+/// A value together with optional MVCC metadata loaded by the read path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValueEntry {
+    pub value: Value,
+    /// The commit timestamp of `value`, or `None` when it was not requested.
+    pub commit_ts: Option<TimeStamp>,
+}
+
+impl ValueEntry {
+    /// Creates a value entry with the supplied commit timestamp.
+    #[inline]
+    pub fn new(value: Value, commit_ts: Option<TimeStamp>) -> Self {
+        Self { value, commit_ts }
+    }
+
+    /// Creates a value entry without loading its commit timestamp.
+    #[inline]
+    pub fn from_value(value: Value) -> Self {
+        Self::new(value, None)
+    }
+}
+
 /// Key-value pair type.
 ///
 /// The value is simply raw bytes; the key is a little bit tricky, which is
 /// encoded bytes.
 pub type KvPair = (Vec<u8>, Value);
+
+/// Key-value pair with optional MVCC metadata.
+pub type KvPairEntry = (Vec<u8>, ValueEntry);
 
 /// Key type.
 ///
