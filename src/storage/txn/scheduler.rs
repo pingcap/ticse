@@ -54,6 +54,7 @@ use raftstore::{
     coprocessor::RegionInfoProvider,
     store::{FlowStatsReporter, TxnExt},
 };
+use resource_control::{ResourceEvent, ResourceSubscriber};
 use resource_metering::{
     FutureExt, ResourceTagFactory, record_logical_read_bytes, record_logical_write_bytes,
     record_network_in_bytes,
@@ -108,6 +109,10 @@ use crate::{
             region_latch::{GlobalLatches, WakeupTask},
             sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
             txn_status_cache::TxnStatusCache,
+            write_admission::{
+                QueuedWriteAdmission, SubmitResult, WriteAdmissionAction, WriteAdmissionController,
+                WriteAdmissionOutcome, WriteAdmissionPermit, WriteCost, WriteHardCapReason,
+            },
         },
         types::StorageCallback,
     },
@@ -203,6 +208,28 @@ struct CmdTimer {
     begin: Instant,
 }
 
+struct QueuedWrite {
+    cmd: Command,
+    callback: SchedulerTaskCallback,
+    prepared_latches: Option<Lock>,
+    tracker: TrackerToken,
+    trace_ctx: TraceContext,
+}
+
+enum RegisteredWriteAdmission {
+    Admit {
+        queued: QueuedWrite,
+        permit: Option<WriteAdmissionPermit>,
+    },
+    Queued {
+        wake_at: Option<Instant>,
+    },
+    Reject {
+        queued: QueuedWrite,
+        reason: WriteHardCapReason,
+    },
+}
+
 fn can_move_to_in_memory_pessimistic_lock_table(to_be_write: &WriteData) -> bool {
     // The in-memory lock table stores `PessimisticLock` structs only. Shared
     // pessimistic lock acquisition goes through `MvccTxn::put_shared_locks`,
@@ -237,6 +264,7 @@ struct TaskContext {
     write_bytes: usize,
     keyspace_id: u32,
     tag: CommandKind,
+    write_admission_permit: Option<WriteAdmissionPermit>,
     // How long it waits on latches.
     // latch_timer: Option<Instant>,
     latch_timer: Instant,
@@ -249,6 +277,7 @@ impl TaskContext {
         mut task: Task,
         cb: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
+        write_admission_permit: Option<WriteAdmissionPermit>,
     ) -> TaskContext {
         let tag = task.cmd.tag();
         let keyspace_id = task.cmd.ctx().get_keyspace_id();
@@ -277,6 +306,7 @@ impl TaskContext {
             write_bytes,
             keyspace_id,
             tag,
+            write_admission_permit,
             latch_timer: Instant::now(),
             _cmd_timer: CmdTimer {
                 tag,
@@ -363,6 +393,8 @@ struct SchedulerInner<L: LockManager> {
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
+    write_admission: Arc<WriteAdmissionController>,
+    queued_write_admission: CachePadded<Mutex<HashMap<u64, QueuedWrite>>>,
 
     flow_controller: Arc<FlowController>,
 
@@ -470,8 +502,9 @@ impl<L: LockManager> SchedulerInner<L> {
         task: Task,
         callback: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
+        write_admission_permit: Option<WriteAdmissionPermit>,
     ) -> TaskContext {
-        let tctx = TaskContext::new(task, callback, prepared_latches);
+        let tctx = TaskContext::new(task, callback, prepared_latches, write_admission_permit);
         let (running_write_bytes, _) =
             self.inc_running_write_bytes(tctx.keyspace_id, tctx.write_bytes);
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes as i64);
@@ -607,6 +640,23 @@ pub struct Scheduler<E: Engine, L: LockManager> {
 }
 
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
+unsafe impl<E: Engine, L: LockManager> Sync for Scheduler<E, L> {}
+
+struct WriteAdmissionConfigSubscriber<E: Engine, L: LockManager> {
+    scheduler: Scheduler<E, L>,
+}
+
+impl<E, L> ResourceSubscriber for WriteAdmissionConfigSubscriber<E, L>
+where
+    E: Engine + 'static,
+    L: LockManager + 'static,
+{
+    fn on_event(&mut self, event: &ResourceEvent) {
+        if let ResourceEvent::UpdateConfig(config) = event {
+            self.scheduler.update_write_admission_config(config);
+        }
+    }
+}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Creates a scheduler.
@@ -662,6 +712,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
+            write_admission: Arc::new(WriteAdmissionController::default()),
+            queued_write_admission: Mutex::new(HashMap::default()).into(),
             sched_pending_write_threshold,
             sched_pending_write_threshold_per_keyspace,
             worker_pool: scheduler_pool,
@@ -731,6 +783,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         self.inner
             .max_txn_file_locks_per_region
             .store(limit, Ordering::Relaxed);
+    }
+
+    pub fn update_write_admission_config(&self, config: &resource_control::Config) {
+        let outcome = self.inner.write_admission.update_config(config);
+        self.apply_write_admission_outcome(outcome);
+    }
+
+    pub fn write_admission_subscriber(&self) -> Box<dyn ResourceSubscriber>
+    where
+        E: 'static,
+        L: 'static,
+    {
+        Box::new(WriteAdmissionConfigSubscriber {
+            scheduler: self.clone(),
+        })
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
@@ -865,14 +932,86 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             self.build_and_schedule_txn_file_cmd(tag, cid, cmd, callback, prepared_latches);
             return;
         }
+        let trace_id = get_tls_trace_ctx();
+        if prepared_latches.is_none() && cmd.need_flow_control() {
+            let (keyspace_id, cost) = self.estimate_write_admission_cost(&cmd);
+            let deadline = cmd.deadline();
+            let admission = QueuedWriteAdmission {
+                id: cid,
+                keyspace_id,
+                cost,
+                deadline,
+            };
+            let queued = QueuedWrite {
+                cmd,
+                callback,
+                prepared_latches,
+                tracker,
+                trace_ctx: trace_id,
+            };
+            match self.register_and_submit_write_admission(admission, queued) {
+                RegisteredWriteAdmission::Admit { queued, permit } => {
+                    self.schedule_admitted_command(
+                        cid,
+                        queued.cmd,
+                        queued.callback,
+                        queued.prepared_latches,
+                        queued.tracker,
+                        queued.trace_ctx,
+                        permit,
+                    );
+                }
+                RegisteredWriteAdmission::Queued { wake_at } => {
+                    self.schedule_write_admission_wake(wake_at);
+                    self.drain_write_admission_queue();
+                }
+                RegisteredWriteAdmission::Reject { queued, reason } => {
+                    info!(
+                        "write hard cap rejected command";
+                        "cid" => cid,
+                        "keyspace_id" => keyspace_id,
+                        "reason" => reason.as_str(),
+                        "estimated_write_bytes" => cost.bytes,
+                        "estimated_write_keys" => cost.keys,
+                    );
+                    queued.callback.execute(ProcessResult::Failed {
+                        err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                    });
+                }
+            }
+            return;
+        }
+        self.schedule_admitted_command(
+            cid,
+            cmd,
+            callback,
+            prepared_latches,
+            tracker,
+            trace_id,
+            None,
+        );
+    }
+
+    fn schedule_admitted_command(
+        &self,
+        cid: u64,
+        cmd: Command,
+        callback: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+        tracker: TrackerToken,
+        trace_id: TraceContext,
+        write_admission_permit: Option<WriteAdmissionPermit>,
+    ) {
+        let tag = cmd.tag();
+        let region_id = cmd.ctx().get_region_id();
         let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
-        let trace_id = get_tls_trace_ctx();
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner.new_task_context(
                 Task::new(cid, tracker, trace_id, cmd),
                 callback,
                 prepared_latches,
+                write_admission_permit,
             )
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
@@ -890,6 +1029,130 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let cmd_ctx = task.cmd.ctx().clone();
         self.fail_fast_or_check_deadline(cid, tag, cmd_ctx, deadline);
         fail_point!("txn_scheduler_acquire_fail");
+    }
+
+    fn estimate_write_admission_cost(&self, cmd: &Command) -> (u32, WriteCost) {
+        let lock = cmd.gen_lock();
+        let mut keys = lock.required_hashes.len() as u64;
+        if keys == 0 && lock.is_write_lock() {
+            keys = 1;
+        }
+        (
+            lock.keyspace_id,
+            WriteCost {
+                bytes: cmd.write_bytes() as u64,
+                keys,
+            },
+        )
+    }
+
+    fn register_and_submit_write_admission(
+        &self,
+        admission: QueuedWriteAdmission,
+        queued: QueuedWrite,
+    ) -> RegisteredWriteAdmission {
+        let cid = admission.id;
+        // Publish scheduler-owned command state before the controller can make
+        // the request visible to concurrent finish, timer, or config-update
+        // dispatch. No scheduler-map lock is held while acquiring the
+        // controller lifecycle lock.
+        let previous = self.inner.queued_write_admission.lock().insert(cid, queued);
+        assert!(
+            previous.is_none(),
+            "duplicate write admission command id {}",
+            cid
+        );
+
+        match self.inner.write_admission.submit(admission) {
+            SubmitResult::Admit(permit) => {
+                let queued = self
+                    .take_registered_write_admission(cid)
+                    .expect("registered write must exist for immediate admit");
+                RegisteredWriteAdmission::Admit { queued, permit }
+            }
+            SubmitResult::Queued { wake_at } => RegisteredWriteAdmission::Queued { wake_at },
+            SubmitResult::Reject(reason) => {
+                let queued = self
+                    .take_registered_write_admission(cid)
+                    .expect("registered write must exist for immediate reject");
+                RegisteredWriteAdmission::Reject { queued, reason }
+            }
+        }
+    }
+
+    fn take_registered_write_admission(&self, cid: u64) -> Option<QueuedWrite> {
+        self.inner.queued_write_admission.lock().remove(&cid)
+    }
+
+    fn schedule_write_admission_wake(&self, wake_at: Option<Instant>) {
+        let Some(wake_at) = wake_at else {
+            return;
+        };
+        let sched = self.clone();
+        self.inner.spawn_background(async move {
+            let delay = wake_at.saturating_duration_since(Instant::now_coarse());
+            GLOBAL_TIMER_HANDLE
+                .delay(std::time::Instant::now() + delay)
+                .compat()
+                .await
+                .unwrap();
+            sched.drain_write_admission_queue();
+        });
+    }
+
+    fn drain_write_admission_queue(&self) {
+        let outcome = self.inner.write_admission.dispatch();
+        self.apply_write_admission_outcome(outcome);
+    }
+
+    fn finish_write_admission(&self, permit: Option<WriteAdmissionPermit>) {
+        if let Some(permit) = permit {
+            let outcome = self.inner.write_admission.finish(permit);
+            self.apply_write_admission_outcome(outcome);
+        }
+    }
+
+    fn apply_write_admission_outcome(&self, outcome: WriteAdmissionOutcome) {
+        for action in outcome.actions {
+            match action {
+                WriteAdmissionAction::Admit { id, permit } => {
+                    let Some(queued) = self.take_registered_write_admission(id) else {
+                        error!("write admission action missing scheduler owner";
+                            "cid" => id,
+                            "action" => "admit",
+                        );
+                        continue;
+                    };
+                    self.schedule_admitted_command(
+                        id,
+                        queued.cmd,
+                        queued.callback,
+                        queued.prepared_latches,
+                        queued.tracker,
+                        queued.trace_ctx,
+                        permit,
+                    );
+                }
+                WriteAdmissionAction::Reject { id, reason } => {
+                    let Some(queued) = self.take_registered_write_admission(id) else {
+                        error!("write admission action missing scheduler owner";
+                            "cid" => id,
+                            "action" => "reject",
+                        );
+                        continue;
+                    };
+                    info!(
+                        "write hard cap rejected queued command";
+                        "cid" => id,
+                        "reason" => reason.as_str(),
+                    );
+                    queued.callback.execute(ProcessResult::Failed {
+                        err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                    });
+                }
+            }
+        }
+        self.schedule_write_admission_wake(outcome.wake_at);
     }
 
     fn fail_fast_or_check_deadline(
@@ -1159,7 +1422,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task_error(cid, &err);
 
-        let tctx = self.inner.dequeue_task_context(cid);
+        let mut tctx = self.inner.dequeue_task_context(cid);
+        let write_admission_permit = tctx.write_admission_permit.take();
         let tracker = tctx.task.as_ref().map(|t| t.tracker);
         txn_debug!(
             trace_event::types::Category::ReqResp,
@@ -1180,6 +1444,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if release_latch {
             self.release_latches(tctx.lock, cid, None);
         }
+        self.finish_write_admission(write_admission_permit);
     }
 
     /// Event handler for the success of read.
@@ -1194,7 +1459,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             "Scheduler::on_read_finished";
             "cid" => cid, "tag" => ?tag, "result" => ?pr
         );
-        let tctx = self.inner.dequeue_task_context(cid);
+        let mut tctx = self.inner.dequeue_task_context(cid);
+        let write_admission_permit = tctx.write_admission_permit.take();
         if let ProcessResult::NextCommand { cmd } = pr {
             SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
             self.schedule_command(None, cmd, tctx.cb.unwrap(), None);
@@ -1203,6 +1469,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         self.release_latches(tctx.lock, cid, None);
+        self.finish_write_admission(write_admission_permit);
     }
 
     /// Event handler for the success of write.
@@ -1251,7 +1518,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
         }
 
-        let tctx = self.inner.dequeue_task_context(cid);
+        let mut tctx = self.inner.dequeue_task_context(cid);
+        let write_admission_permit = tctx.write_admission_permit.take();
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
@@ -1309,6 +1577,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
             self.release_latches(tctx.lock, cid, None);
         }
+        self.finish_write_admission(write_admission_permit);
     }
 
     fn gen_latches_for_lock_wait_entries<'a>(
@@ -2452,7 +2721,10 @@ mod tests {
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
-    use tikv_util::{config::ReadableSize, future::paired_future_callback};
+    use tikv_util::{
+        config::{ReadableDuration, ReadableSize},
+        future::paired_future_callback,
+    };
     use txn_types::{Key, PessimisticLock, TimeStamp};
 
     use super::*;
@@ -2564,6 +2836,240 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    fn enforce_write_admission_config() -> resource_control::Config {
+        let mut config = resource_control::Config::default();
+        config.write_admission.hard_cap.enabled = true;
+        config.write_admission.hard_cap.mode = "enforce".to_owned();
+        config.write_admission.hard_cap.max_bytes_per_sec = ReadableSize(100);
+        config.write_admission.hard_cap.max_keys_per_sec = 100;
+        config.write_admission.hard_cap.byte_burst_seconds = 1.0;
+        config.write_admission.hard_cap.key_burst_seconds = 1.0;
+        config.write_admission.hard_cap.max_admission_wait = ReadableDuration::secs(10);
+        config
+    }
+
+    #[test]
+    fn test_write_admission_owner_exists_before_queued_action_dispatch() {
+        let (scheduler, _engine) = new_test_scheduler();
+        let mut config = enforce_write_admission_config();
+        config.write_admission.hard_cap.max_admission_wait = ReadableDuration::millis(5);
+        scheduler.update_write_admission_config(&config);
+        let keyspace_id = 42;
+
+        // Create token debt so the command under test must enter the controller
+        // queue instead of taking the fast path.
+        assert!(matches!(
+            scheduler
+                .inner
+                .write_admission
+                .submit(QueuedWriteAdmission {
+                    id: u64::MAX,
+                    keyspace_id,
+                    cost: WriteCost {
+                        bytes: 200,
+                        keys: 1,
+                    },
+                    deadline: Deadline::from_now(Duration::from_secs(10)),
+                }),
+            SubmitResult::Admit(Some(_))
+        ));
+
+        let cid = scheduler.inner.gen_id();
+        let cmd: Command = commands::Pause::new(
+            vec![keyspace_key(keyspace_id, 8, b'q')],
+            0,
+            context_with_keyspace_id(keyspace_id),
+        )
+        .into();
+        let (cb, result) = paired_future_callback();
+        let registered = scheduler.register_and_submit_write_admission(
+            QueuedWriteAdmission {
+                id: cid,
+                keyspace_id,
+                cost: WriteCost { bytes: 1, keys: 1 },
+                deadline: cmd.deadline(),
+            },
+            QueuedWrite {
+                cmd,
+                callback: SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
+                    cb,
+                )),
+                prepared_latches: None,
+                tracker: get_tls_tracker_token(),
+                trace_ctx: get_tls_trace_ctx(),
+            },
+        );
+        let wake_at = match registered {
+            RegisteredWriteAdmission::Queued { wake_at } => wake_at,
+            _ => panic!("write should be queued behind token debt"),
+        };
+        assert!(
+            scheduler
+                .inner
+                .queued_write_admission
+                .lock()
+                .contains_key(&cid)
+        );
+
+        // Simulate a config update dispatching an expired controller item before
+        // schedule_command handles its Queued result. The pre-registered owner
+        // lets apply_write_admission_outcome find and reject the command instead
+        // of dropping the action and leaving the callback hung forever.
+        thread::sleep(Duration::from_millis(20));
+        config.write_admission.hard_cap.max_bytes_per_sec = ReadableSize(101);
+        let outcome = scheduler.inner.write_admission.update_config(&config);
+        assert_eq!(outcome.actions.len(), 1);
+        let action_id = match &outcome.actions[0] {
+            WriteAdmissionAction::Reject { id, .. } => *id,
+            action => panic!("expired queued write should be rejected: {:?}", action),
+        };
+        assert_eq!(action_id, cid);
+        scheduler.apply_write_admission_outcome(outcome);
+
+        // This is the delayed Queued branch. Its extra wake/drain is harmless
+        // even though the concurrent action already consumed the map entry.
+        scheduler.schedule_write_admission_wake(wake_at);
+        scheduler.drain_write_admission_queue();
+        assert!(
+            !scheduler
+                .inner
+                .queued_write_admission
+                .lock()
+                .contains_key(&cid)
+        );
+        assert!(matches!(
+            block_on(result).unwrap(),
+            Err(StorageError(box StorageErrorInner::SchedTooBusy))
+        ));
+    }
+
+    #[test]
+    fn test_write_admission_registration_returns_ownership_on_immediate_admit_and_reject() {
+        let (scheduler, _engine) = new_test_scheduler();
+        let config = enforce_write_admission_config();
+        scheduler.update_write_admission_config(&config);
+        let keyspace_id = 7;
+
+        let cid = scheduler.inner.gen_id();
+        let cmd: Command = commands::Pause::new(
+            vec![keyspace_key(keyspace_id, 8, b'a')],
+            0,
+            context_with_keyspace_id(keyspace_id),
+        )
+        .into();
+        let (cb, admitted_result) = paired_future_callback();
+        let registered = scheduler.register_and_submit_write_admission(
+            QueuedWriteAdmission {
+                id: cid,
+                keyspace_id,
+                cost: WriteCost { bytes: 1, keys: 1 },
+                deadline: cmd.deadline(),
+            },
+            QueuedWrite {
+                cmd,
+                callback: SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
+                    cb,
+                )),
+                prepared_latches: None,
+                tracker: get_tls_tracker_token(),
+                trace_ctx: get_tls_trace_ctx(),
+            },
+        );
+        let RegisteredWriteAdmission::Admit { queued, permit } = registered else {
+            panic!("first write should be admitted immediately");
+        };
+        assert!(
+            !scheduler
+                .inner
+                .queued_write_admission
+                .lock()
+                .contains_key(&cid)
+        );
+        let QueuedWrite {
+            cmd: _,
+            callback,
+            prepared_latches: _,
+            tracker: _,
+            trace_ctx: _,
+        } = queued;
+        callback.execute(ProcessResult::Res);
+        if let Some(permit) = permit {
+            assert!(
+                scheduler
+                    .inner
+                    .write_admission
+                    .finish(permit)
+                    .actions
+                    .is_empty()
+            );
+        }
+        block_on(admitted_result).unwrap().unwrap();
+
+        let mut reject_config = config;
+        reject_config.write_admission.max_queued_requests = 0;
+        scheduler.update_write_admission_config(&reject_config);
+        let rejected_keyspace_id = keyspace_id + 1;
+        assert!(matches!(
+            scheduler
+                .inner
+                .write_admission
+                .submit(QueuedWriteAdmission {
+                    id: u64::MAX - 1,
+                    keyspace_id: rejected_keyspace_id,
+                    cost: WriteCost {
+                        bytes: 200,
+                        keys: 1,
+                    },
+                    deadline: Deadline::from_now(Duration::from_secs(10)),
+                }),
+            SubmitResult::Admit(Some(_))
+        ));
+
+        let rejected_cid = scheduler.inner.gen_id();
+        let rejected_cmd: Command = commands::Pause::new(
+            vec![keyspace_key(rejected_keyspace_id, 8, b'r')],
+            0,
+            context_with_keyspace_id(rejected_keyspace_id),
+        )
+        .into();
+        let (rejected_cb, rejected_result) = paired_future_callback();
+        let registered = scheduler.register_and_submit_write_admission(
+            QueuedWriteAdmission {
+                id: rejected_cid,
+                keyspace_id: rejected_keyspace_id,
+                cost: WriteCost { bytes: 1, keys: 1 },
+                deadline: rejected_cmd.deadline(),
+            },
+            QueuedWrite {
+                cmd: rejected_cmd,
+                callback: SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
+                    rejected_cb,
+                )),
+                prepared_latches: None,
+                tracker: get_tls_tracker_token(),
+                trace_ctx: get_tls_trace_ctx(),
+            },
+        );
+        let RegisteredWriteAdmission::Reject { queued, reason } = registered else {
+            panic!("queue limit should reject the registered write");
+        };
+        assert_eq!(reason, WriteHardCapReason::QueueFull);
+        assert!(
+            !scheduler
+                .inner
+                .queued_write_admission
+                .lock()
+                .contains_key(&rejected_cid)
+        );
+        queued.callback.execute(ProcessResult::Failed {
+            err: StorageError::from(StorageErrorInner::SchedTooBusy),
+        });
+        assert!(matches!(
+            block_on(rejected_result).unwrap(),
+            Err(StorageError(box StorageErrorInner::SchedTooBusy))
+        ));
     }
 
     #[test]

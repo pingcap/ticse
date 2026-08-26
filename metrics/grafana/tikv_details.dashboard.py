@@ -253,7 +253,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|tikv_write_hard_cap_admitted_total", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -3831,6 +3831,227 @@ def Scheduler() -> RowPanel:
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
                         legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def WriteHardCapAdmission() -> RowPanel:
+    layout = Layout(title="Write Hard Cap Admission")
+    keyspace_label_selectors = ['keyspace_id=~"$keyspace_id"']
+    keyspace_by_labels = ["instance", "keyspace_id"]
+    layout.row(
+        [
+            graph_panel(
+                title="Admission Decision Rate",
+                description="Rate of write hard-cap admission decisions by action and reason.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_admission_total",
+                            by_labels=["instance", "action", "reason"],
+                        ),
+                        legend_format="{{instance}}-{{action}}-{{reason}}",
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Admission Wait Duration",
+                description="Write hard-cap queue wait duration by admission result.",
+                yaxes=yaxes(left_format=UNITS.SECONDS, right_format=UNITS.OPS_PER_SEC),
+                metric="tikv_write_hard_cap_wait_duration_seconds",
+                label_selectors=keyspace_label_selectors,
+                by_labels=keyspace_by_labels + ["result"],
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Admitted Requests and Keys Rate by Keyspace",
+                description="Rate of write hard-cap admitted requests and keys for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_admitted_total",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension=~"requests|keys"'],
+                            by_labels=keyspace_by_labels + ["dimension"],
+                        ),
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Admitted Bytes Rate by Keyspace",
+                description="Rate of write hard-cap admitted bytes for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_admitted_total",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension="bytes"'],
+                            by_labels=keyspace_by_labels,
+                        ),
+                        legend_format="KSID-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Queued Requests and Keys",
+                description="Current write hard-cap queued request and key counts.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_queued",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension=~"requests|keys"'],
+                            by_labels=keyspace_by_labels + ["dimension"],
+                        ),
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Queued Bytes",
+                description="Current write hard-cap queued bytes.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_queued",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension="bytes"'],
+                            by_labels=keyspace_by_labels,
+                        ),
+                        legend_format="KSID-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Inflight Requests and Keys",
+                description="Current write hard-cap inflight request and key counts.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_inflight",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension=~"requests|keys"'],
+                            by_labels=keyspace_by_labels + ["dimension"],
+                        ),
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Inflight Bytes",
+                description="Current write hard-cap inflight bytes.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_inflight",
+                            label_selectors=keyspace_label_selectors
+                            + ['dimension="bytes"'],
+                            by_labels=keyspace_by_labels,
+                        ),
+                        legend_format="KSID-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Large Request Rate",
+                description="Rate of write requests larger than the configured refill budget or bucket capacity.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_hard_cap_large_request_total",
+                            label_selectors=keyspace_label_selectors,
+                            by_labels=keyspace_by_labels + ["dimension"],
+                        ),
+                        legend_format="KSID-{{keyspace_id}}-{{dimension}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Active Keyspaces",
+                description="Current number of keyspaces retained in write hard-cap admission state.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_active_keyspaces",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Byte Overdraw Amount",
+                description="Byte token debt created in enforce mode, or hypothetical debt previewed in observe mode, when a request exceeds byte bucket capacity.",
+                yaxes=yaxes(
+                    left_format=UNITS.BYTES_IEC,
+                    right_format=UNITS.OPS_PER_SEC,
+                ),
+                metric="tikv_write_hard_cap_overdraw_bytes",
+                label_selectors=keyspace_label_selectors + ['dimension="bytes"'],
+                by_labels=keyspace_by_labels,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+            graph_panel_histogram_quantiles(
+                title="Key Overdraw Amount",
+                description="Key token debt created in enforce mode, or hypothetical debt previewed in observe mode, when a request exceeds key bucket capacity.",
+                yaxes=yaxes(left_format=UNITS.SHORT, right_format=UNITS.OPS_PER_SEC),
+                metric="tikv_write_hard_cap_overdraw_bytes",
+                label_selectors=keyspace_label_selectors + ['dimension="keys"'],
+                by_labels=keyspace_by_labels,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+        ]
+    )
+    layout.half_row(
+        [
+            graph_panel(
+                title="Config Generation",
+                description="Current write hard-cap configuration generation on each TiKV instance.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_write_hard_cap_config_generation",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
                     ),
                 ],
             ),
@@ -9818,6 +10039,7 @@ dashboard = Dashboard(
         # Scheduler and Read Pools
         FlowControl(),
         Scheduler(),
+        WriteHardCapAdmission(),
         SchedulerWorkerPool(),
         SchedulerCommands(),
         CoprocessorOverview(),
