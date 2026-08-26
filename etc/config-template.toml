@@ -149,8 +149,8 @@
 # use-tokio = false
 
 ## Whether to enable keyspace-level metrics for the YATP read pool.
-## Only effective with keyspace-fairness.enabled = true; otherwise ignored to
-## avoid creating one persistent metric series per keyspace.
+## This is independent of keyspace fairness and disabled by default to avoid
+## creating one persistent metric series per keyspace.
 # enable-yatp-keyspace-metrics = false
 
 [readpool.unified.keyspace-fairness]
@@ -335,8 +335,8 @@
 ## the BatchGet loop.
 # batch-get-fairness-checkpoint-keys = 32
 
-## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
-## checkpoints owned by CloudStore.
+## Number of physical iterator entries between cooperative checkpoints in bottom-level CloudStore
+## scans and the storage-backed KV ScanLock path. Set to 0 to disable checkpoints in both paths.
 # cloud-store-fair-cpu-checkpoint-entries = 512
 
 ## The number of slots in Scheduler latches, which controls write concurrency.

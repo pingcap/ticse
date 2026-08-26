@@ -47,6 +47,7 @@ pub use tidb_query_expr::types::BATCH_MAX_SIZE;
 use crate::{
     index_lookup_executor::{BuildIndexLookUpExecutorOptions, build_index_lookup_executor},
     interface::BatchExecuteResult,
+    util::columnar_scanner::table_scan_uses_cse_columnar_features,
 };
 
 // TODO: Maybe there can be some better strategy. Needs benchmarks and tunes.
@@ -373,14 +374,6 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
             ExecType::TypeSelection | ExecType::TypeProjection
         )
     })
-}
-
-fn table_scan_uses_cse_columnar_features(table_scan: &tipb::TableScan) -> bool {
-    // CSE reuses TiFlash TableScan fields for columnar-only execution. These
-    // paths cannot be resumed from only a row-store scanned range.
-    table_scan.has_deprecated_ann_query()
-        || !table_scan.get_used_columnar_indexes().is_empty()
-        || !table_scan.get_pushed_down_filter_conditions().is_empty()
 }
 
 #[allow(clippy::explicit_counter_loop)]

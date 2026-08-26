@@ -56,7 +56,7 @@ use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    error, info,
+    debug, error, info,
     store::find_peer,
     sys::{SysQuota, thread::GRPC_SERVER_THREAD},
     thd_name,
@@ -113,6 +113,7 @@ pub struct ServerCluster {
     nodes_count: usize,
     tikv_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
+    tikv_api_worker: Option<CloudWorker>,
     schema_manager: Option<CloudWorker>,
     stopped: bool,
 
@@ -169,6 +170,7 @@ impl ServerCluster {
             nodes_count,
             tikv_worker_configs: Default::default(),
             tikv_workers: Default::default(),
+            tikv_api_worker: None,
             schema_manager: None,
             stopped: false,
             memory_capacity_ratio,
@@ -358,6 +360,9 @@ impl ServerCluster {
         for (_, worker) in self.tikv_workers.drain() {
             worker.shutdown();
         }
+        if let Some(worker) = self.tikv_api_worker.take() {
+            worker.shutdown();
+        }
         if let Some(schema_manager) = self.schema_manager.take() {
             schema_manager.shutdown()
         }
@@ -525,17 +530,22 @@ impl ServerCluster {
 
     pub fn wait_region_replicated_ext(&self, key: &[u8], replica_cnt: usize, accept_learner: bool) {
         let encoded_key = encode_bytes(key);
-        for _ in 0..30 {
+        let timeout = Duration::from_secs(30);
+        let max_retry_interval = Duration::from_millis(100);
+        let start = Instant::now_coarse();
+        let mut retry_interval = Duration::from_millis(10);
+        while start.saturating_elapsed() < timeout {
             let region_info = match self.pd_client.get_region_info(&encoded_key) {
                 Ok(region_info) => region_info,
                 Err(err) => {
                     // The region may not exist during split. Retry.
                     warn!("get_region_info failed"; "encoded_key" => Value::key(&encoded_key), "err" => ?err);
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(retry_interval);
+                    retry_interval = retry_interval.saturating_mul(2).min(max_retry_interval);
                     continue;
                 }
             };
-            info!("wait region replicated"; "region" => ?region_info);
+            debug!("wait region replicated"; "region" => ?region_info);
             let region_id = region_info.id;
             let region_ver = region_info.get_region_epoch().version;
             let peer_count = region_info
@@ -564,7 +574,8 @@ impl ServerCluster {
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_millis(1000));
+            std::thread::sleep(retry_interval);
+            retry_interval = retry_interval.saturating_mul(2).min(max_retry_interval);
         }
         panic!("region is not replicated");
     }
@@ -579,7 +590,7 @@ impl ServerCluster {
             if self.pd_client.get_regions_number() == count {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "pd region count not match, {} != {}",
@@ -597,7 +608,7 @@ impl ServerCluster {
             if region_count >= min_count {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "pd region count {} < min_count({})",
@@ -606,13 +617,13 @@ impl ServerCluster {
     }
 
     pub fn wait_keys_split(&self, key1: &[u8], key2: &[u8]) {
-        for _ in 0..10 {
+        for _ in 0..100 {
             let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
             let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
             if r1.id != r2.id {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "key {} and {} expected to be split into different regions but didn't. all regions: {:?}",
@@ -623,13 +634,13 @@ impl ServerCluster {
     }
 
     pub fn wait_keys_merged(&self, key1: &[u8], key2: &[u8]) {
-        for _ in 0..100 {
+        for _ in 0..1000 {
             let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
             let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
             if r1.id == r2.id {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "key {} and {} expected to be merged into the same region but didn't. all regions: {:?}",
@@ -697,11 +708,11 @@ impl ServerCluster {
             }
         }
         let server = self.servers.get(&node_id).unwrap();
-        for _ in 0..30 {
+        for _ in 0..300 {
             if server.get_kv_engine().get_all_shard_id_vers().is_empty() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!("kvengine is not empty");
     }
@@ -984,6 +995,10 @@ impl ServerCluster {
         let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
             panic!("no tikv config found");
         });
+        let pd_endpoints = opts
+            .pd_control_endpoints
+            .clone()
+            .unwrap_or_else(|| self.pd_endpoints().to_vec());
         let worker_count = worker_ids.len();
         let first_worker_idx = worker_ids[0];
         let last_worker_idx = worker_ids[worker_count - 1];
@@ -1014,7 +1029,7 @@ impl ServerCluster {
             let mut tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
-                pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+                pd: pd_client::Config::new(pd_endpoints.clone()),
                 update_interval: TIKV_WORKER_UPDATE_INTERVAL,
                 security: tikv_config.security.clone(),
                 dfs,
@@ -1091,6 +1106,45 @@ impl ServerCluster {
         for (_, child) in self.tikv_workers.drain() {
             child.shutdown();
         }
+    }
+
+    /// Starts a CloudWorker dedicated to native backup and restore APIs.
+    pub fn start_tikv_api_worker(&mut self, worker_id: u16, native_br: NativeBrConfig) {
+        assert!(self.tikv_api_worker.is_none());
+        let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
+            panic!("no tikv config found");
+        });
+        let data_dir = self.tmp_dir.path().join(format!("tikv-api-{worker_id}"));
+        std::fs::create_dir_all(&data_dir)
+            .unwrap_or_else(|err| panic!("create dir {data_dir:?} failed: {err:?}"));
+
+        // Store-side tests use aggressive DFS timeouts to exercise failures. The API
+        // worker itself should use the normal client defaults, like other CloudWorkers.
+        let mut dfs = tikv_config.dfs.clone();
+        dfs.conn_options = DFSConnOptions::default();
+        let config = cloud_worker::Config {
+            addr: tikv_worker_addr(worker_id),
+            cop_addr: String::new(),
+            pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+            security: tikv_config.security.clone(),
+            dfs,
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            native_br,
+            memory_upper_threshold: TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF,
+            ..Default::default()
+        };
+
+        let mut worker = CloudWorker::new(config, None, 2, self.get_pure_pd_client());
+        worker.start();
+        self.tikv_api_worker = Some(worker);
+    }
+
+    /// Returns the fixed endpoint of the dedicated native-BR API worker.
+    pub fn tikv_api_endpoint(&self) -> &str {
+        self.tikv_api_worker
+            .as_ref()
+            .expect("tikv-api worker is not started")
+            .addr()
     }
 
     pub async fn tikv_workers_must_healthy(&self, timeout: Duration) {
@@ -1738,6 +1792,11 @@ pub struct TikvWorkerOptions {
     pub backup_skip_keyspace_meta: bool,
 
     pub restore_timeout_pd_control: Duration,
+
+    /// Overrides `cloud_worker::Config::pd` for tests that provide a separate
+    /// PD HTTP control shim. The worker still receives its gRPC `PdClient`
+    /// directly from `ServerCluster`.
+    pub pd_control_endpoints: Option<Vec<String>>,
 }
 
 impl Default for TikvWorkerOptions {
@@ -1755,6 +1814,7 @@ impl Default for TikvWorkerOptions {
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
+            pd_control_endpoints: None,
         }
     }
 }
@@ -1802,7 +1862,7 @@ impl Default for TryWaiter {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(5),
-            interval: Duration::from_millis(100),
+            interval: Duration::from_millis(10),
         }
     }
 }
@@ -1920,7 +1980,7 @@ where
         if f(&t, retry_idx) {
             return Some(true);
         }
-        sleep(Duration::from_millis(100));
+        sleep(Duration::from_millis(10));
         retry_idx += 1;
     }
     Some(false)
@@ -1958,7 +2018,7 @@ where
         if f().await {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     false
 }
@@ -1975,7 +2035,7 @@ where
             Ok(t) => return Ok(t),
             Err(err) => {
                 last_err = Some(err);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
     }

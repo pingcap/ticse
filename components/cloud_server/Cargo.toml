@@ -91,6 +91,7 @@ rev_lines = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+schema = { workspace = true }
 seahash = { workspace = true }
 security = { workspace = true }
 serde = { workspace = true }
