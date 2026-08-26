@@ -142,10 +142,10 @@ class GitHubClient:
                 print("GitHub request completed in %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
                 return process.stdout
             elapsed = time.monotonic() - started
-            stderr_lines = process.stderr.decode("utf-8", "replace").strip().splitlines()
+            stderr_lines = (stderr := process.stderr.decode("utf-8", "replace")).strip().splitlines()
             detail = ": %s" % stderr_lines[0][:200] if stderr_lines else ""
             print("GitHub request failed after %.1fs: %s%s" % (elapsed, endpoint, detail), file=sys.stderr, flush=True)
-            transient = re.search(r"\bHTTP 5\d{2}\b", process.stderr.decode("utf-8", "replace"), re.IGNORECASE) is not None
+            transient = re.search(r"\bHTTP 5\d{2}\b|^Get \"https://", stderr, re.IGNORECASE | re.MULTILINE) is not None
             if is_get and transient and attempt + 1 < MAX_ATTEMPTS:
                 delay = min(float(1 << attempt), MAX_RETRY_DELAY_SECONDS)
                 print("retrying GitHub request in %.1fs: %s" % (delay, endpoint), file=sys.stderr, flush=True)

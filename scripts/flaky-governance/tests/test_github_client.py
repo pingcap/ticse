@@ -13,6 +13,23 @@ from github_client import GitHubClient, GitHubError
 
 
 class GitHubClientTest(unittest.TestCase):
+    def test_artifact_download_retries_transient_redirect_transport_error(self):
+        command = ["gh", "api", "--hostname", "github.com", "repos/example/repo/actions/artifacts/42/zip"]
+        failure = subprocess.CompletedProcess(
+            command,
+            1,
+            b"",
+            b'Get "https://productionresultssa4.blob.core.windows.net/actions-results/artifact": unexpected EOF\n',
+        )
+        success = subprocess.CompletedProcess(command, 0, b"artifact", b"")
+
+        with patch("github_client.subprocess.run", side_effect=[failure, success]) as run, patch("github_client.time.sleep") as sleep:
+            result = GitHubClient("example/repo").download_artifact(42)
+
+        self.assertEqual(b"artifact", result)
+        self.assertEqual(2, run.call_count)
+        sleep.assert_called_once_with(1.0)
+
     def test_workflow_retries_transient_gh_error_with_exponential_backoff(self):
         command = ["gh", "api", "--hostname", "github.com", "repos/example/repo/actions/workflows/unit-test.yml"]
         failure = subprocess.CompletedProcess(command, 1, b"", b"gh: Server Error (HTTP 502)\n")
