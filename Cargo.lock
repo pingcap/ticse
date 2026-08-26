@@ -5450,6 +5450,7 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "bytes",
+ "chrono",
  "clara_fts",
  "cloud_encryption",
  "codec",

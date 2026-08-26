@@ -41,6 +41,7 @@ use tikv_util::{
 };
 use tokio::runtime::Runtime;
 
+use super::gcs_oauth::GcsOAuthDispatcher;
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
@@ -208,6 +209,52 @@ impl CloudProvider {
     }
 }
 
+const GCS_AUTH_MODE_OAUTH: &str = "oauth";
+const GCS_CUSTOM_TIME_HEADER: &str = "x-goog-custom-time";
+/// How far ahead to push custom-time when a file is retained.
+///
+/// Far enough that `daysSinceCustomTime` never fires, near enough that GCS
+/// accepts it: year 9999 is rejected outright (as a 503, not a 400).
+const GCS_RETAINED_CUSTOM_TIME_YEARS: i64 = 100;
+
+/// Formats an instant the way GCS wants `x-goog-custom-time`: RFC 3339, UTC,
+/// second precision.
+fn gcs_custom_time(at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    // Out of range only for timestamps far outside anything this code produces;
+    // falling back to the epoch keeps the header well formed, and an epoch stamp
+    // means "expire immediately", which is the safe direction for a delete
+    // marker and is never reached by the retained path.
+    chrono::NaiveDateTime::from_timestamp_opt(secs, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn gcs_custom_time_now() -> String {
+    gcs_custom_time(std::time::SystemTime::now())
+}
+
+fn gcs_custom_time_retained() -> String {
+    let ahead = std::time::Duration::from_secs(
+        (GCS_RETAINED_CUSTOM_TIME_YEARS * 365 * 24 * 60 * 60) as u64,
+    );
+    gcs_custom_time(std::time::SystemTime::now() + ahead)
+}
+
+/// Whether to authenticate to GCS with a bearer token instead of SigV4.
+///
+/// Opt-in rather than inferred: a static key still wins, so a deployment that
+/// sets one keeps working, and turning this on or off is a single environment
+/// variable rather than a redeploy with different credentials.
+fn use_gcs_oauth(endpoint: &str, key_id: &str, auth_mode: &str) -> bool {
+    key_id.is_empty()
+        && CloudProvider::from_endpoint(endpoint) == CloudProvider::Gcs
+        && auth_mode.eq_ignore_ascii_case(GCS_AUTH_MODE_OAUTH)
+}
+
 fn use_gcs_impersonation(
     endpoint: &str,
     key_id: &str,
@@ -241,6 +288,7 @@ impl S3Fs {
             secret_key,
             String::new(),
             String::new(),
+            String::new(),
             region,
             bucket,
             prefix,
@@ -258,6 +306,7 @@ impl S3Fs {
             conf.s3_secret_key,
             conf.gcs_project_id,
             conf.gcs_service_account_email,
+            conf.gcs_auth_mode,
             conf.s3_region,
             conf.s3_bucket,
             conf.prefix,
@@ -348,6 +397,7 @@ impl S3FsCore {
         secret_key: String,
         gcs_project_id: String,
         gcs_service_account_email: String,
+        gcs_auth_mode: String,
         region: String,
         bucket: String,
         prefix: String,
@@ -370,7 +420,12 @@ impl S3FsCore {
             &gcs_project_id,
             &gcs_service_account_email,
         );
-        let gcs_provider = use_gcs_impersonation.then(|| {
+        // Bearer-token auth is opt-in: an existing deployment keeps minting HMAC
+        // keys until it is asked not to, so the switch can be made and reverted
+        // with one environment variable.
+        let use_gcs_oauth = use_gcs_oauth(&endpoint, &key_id, &gcs_auth_mode);
+        let gcs_token_provider = use_gcs_oauth.then(gcp::DefaultAccessTokenProvider::shared);
+        let gcs_provider = (!use_gcs_oauth && use_gcs_impersonation).then(|| {
             gcp::GcsS3CredentialsProvider::shared(gcs_project_id, gcs_service_account_email)
         });
         let default_provider = aws::new_credentials_provider_rusoto_wrapper();
@@ -393,6 +448,14 @@ impl S3FsCore {
                 } else if endpoint.contains(volcengine::DOMAIN_STRING) {
                     let volc_provider = volcengine::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(volc_provider, http_client)
+                } else if let Some(token_provider) = gcs_token_provider.clone() {
+                    // Not-signing: rusoto still completes the request (Host,
+                    // Content-Length) but computes no SigV4 signature, and the
+                    // dispatcher puts the bearer token on the way out.
+                    rusoto_core::Client::new_not_signing(GcsOAuthDispatcher::new(
+                        http_client,
+                        token_provider,
+                    ))
                 } else if let Some(provider) = gcs_provider.clone() {
                     rusoto_core::Client::new_with(provider, http_client)
                 } else {
@@ -404,6 +467,13 @@ impl S3FsCore {
         } else {
             let http_client = HttpClient::from_connector_with_config(http_connector, config);
             if key_id.is_empty() {
+                // A bearer token is a credential in plain text; refuse rather
+                // than put one on an unencrypted connection.
+                assert!(
+                    !use_gcs_oauth,
+                    "GCS OAuth requires an https endpoint, got {}",
+                    endpoint
+                );
                 if endpoint.contains(aliyun::DOMAIN_STRING) {
                     let ali_provider = aliyun::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(ali_provider, http_client)
@@ -1405,6 +1475,7 @@ impl S3FsCore {
         target_key: &str,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
+        gcs_custom_time: Option<&str>,
     ) -> Result<(), dfs::Error> {
         let full_source_key = format!("/{}/{}", self.bucket, source_key);
         self.raw_copy_object(
@@ -1412,6 +1483,7 @@ impl S3FsCore {
             target_key,
             target_tagging,
             target_storage_class,
+            gcs_custom_time,
         )
         .await
     }
@@ -1429,17 +1501,31 @@ impl S3FsCore {
         target_key: &str,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
+        gcs_custom_time: Option<&str>,
     ) -> Result<(), dfs::Error> {
-        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
-            .await
+        self.raw_copy_object_impl(
+            source_key,
+            target_key,
+            target_tagging,
+            target_storage_class,
+            gcs_custom_time,
+        )
+        .await
     }
 
+    /// `gcs_custom_time` stamps `x-goog-custom-time` on the target. It is the
+    /// only thing GCS lifecycle can select on - it cannot match tags or custom
+    /// metadata - so the logical-delete marker has to carry it. It is an
+    /// explicit argument rather than something inferred from `target_tagging`
+    /// because an unrelated copy that happens to carry tags must not have its
+    /// lifecycle clock rewritten.
     async fn raw_copy_object_impl(
         &self,
         source_key: &str,
         target_key: &str,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
+        gcs_custom_time: Option<&str>,
     ) -> Result<(), dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -1462,6 +1548,11 @@ impl S3FsCore {
                 self.add_tagging_headers(&mut req, target_tagging);
                 if !self.is_on_gcs() {
                     req.add_header("x-amz-tagging-directive", "REPLACE");
+                }
+            }
+            if let Some(custom_time) = gcs_custom_time {
+                if self.is_on_gcs() {
+                    req.add_header(GCS_CUSTOM_TIME_HEADER, custom_time);
                 }
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
@@ -1581,11 +1672,22 @@ impl S3FsCore {
     pub async fn retain_file(&self, file_key: &str) -> Result<(), dfs::Error> {
         if self.is_removed(file_key).await? {
             let empty_tagging = Tagging::default();
+            // Clearing the marker is not enough on GCS: custom-time survives a
+            // metadata REPLACE and cannot be cleared or moved back, so the only
+            // way to stop lifecycle from deleting a file we just un-deleted is
+            // to push the stamp far enough out that the condition never fires.
+            //
+            // The cost is that this object can never be lifecycle-deleted
+            // again; if it is removed later it leaks rather than expiring.
+            // Retain is a restore-path operation, so that trade is a leak
+            // instead of data loss.
+            let custom_time = self.is_on_gcs().then(gcs_custom_time_retained);
             self.copy_object(
                 file_key,
                 file_key,
                 Some(&empty_tagging),
                 Some(self.storage_class_str(StorageClass::Default)),
+                custom_time.as_deref(),
             )
             .await?;
         }
@@ -2178,12 +2280,16 @@ impl Dfs for S3Fs {
         };
         let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
+        // On GCS this stamp is what actually gets the object deleted later: the
+        // `deleted` marker is custom metadata, which lifecycle cannot match on.
+        let custom_time = self.is_on_gcs().then(gcs_custom_time_now);
         let _ = self
             .copy_object(
                 &file_key,
                 &file_key,
                 Some(&target_tagging),
                 target_storage_class,
+                custom_time.as_deref(),
             )
             .await;
     }
@@ -2383,8 +2489,14 @@ impl Dfs for S3Fs {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> crate::dfs::Result<()> {
-        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
-            .await
+        self.raw_copy_object_impl(
+            source_key,
+            target_key,
+            target_tagging,
+            target_storage_class,
+            None,
+        )
+        .await
     }
 
     fn get_runtime(&self) -> &Runtime {
@@ -3577,6 +3689,35 @@ mod tests {
     }
 
     #[test]
+    fn test_gcs_custom_time_format() {
+        // GCS rejects anything that is not RFC 3339 in UTC.
+        assert_eq!(
+            gcs_custom_time(std::time::UNIX_EPOCH),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            gcs_custom_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            "2023-11-14T22:13:20Z"
+        );
+    }
+
+    #[test]
+    fn test_gcs_retained_custom_time_is_far_future() {
+        // Retaining has to push the stamp beyond any lifecycle window, because
+        // custom-time cannot be cleared or moved back. Year 9999 is rejected by
+        // GCS, so the value has to stay within a sane range as well.
+        let retained = gcs_custom_time_retained();
+        let year: i32 = retained[..4].parse().unwrap();
+        assert!(year > 2100, "retained custom time too near: {}", retained);
+        assert!(
+            year < 9999,
+            "retained custom time out of range: {}",
+            retained
+        );
+        assert!(retained.ends_with('Z'));
+    }
+
+    #[test]
     fn test_gcs_s3_copy_uses_gcs_headers() {
         let copy = MockRequestDispatcher::with_status(200)
             .with_body("<CopyObjectResult></CopyObjectResult>")
@@ -3620,6 +3761,7 @@ mod tests {
                 "prefix/key",
                 "prefix/key",
                 Some(&Tagging::new_single_deleted()),
+                None,
                 None,
             ))
             .unwrap();
