@@ -79,6 +79,63 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES: Histogram =
+        register_histogram!(
+            "native_br_raft_log_export_segment_physical_bytes",
+            "Physical bytes of one successfully uploaded Raft log export segment",
+            exponential_buckets(1024.0 * 1024.0, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER: IntCounter =
+        register_int_counter!(
+            "native_br_raft_log_export_baselines_total",
+            "Total number of Raft log export baselines created"
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER: IntCounter =
+        register_int_counter!(
+            "native_br_raft_log_export_raft_messages_total",
+            "Total number of Raft log export state messages sent"
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS: Histogram =
+        register_histogram!(
+            "native_br_raft_log_export_rfengine_write_duration_seconds",
+            "Duration of writing Raft log export state to rfengine in seconds",
+            exponential_buckets(0.00005, 1.8, 26).unwrap()
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS: Histogram =
+        register_histogram!(
+            "native_br_restore_committed_log_region_replay_duration_seconds",
+            "Duration of replaying committed Raft logs for one Region in seconds",
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_ENTRY_COUNT: Histogram = register_histogram!(
+        "native_br_restore_committed_log_region_entry_count",
+        "Number of committed Raft log entries loaded for one Region replay",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_KV_BYTES: Histogram = register_histogram!(
+        "native_br_restore_committed_log_region_kv_bytes",
+        "KV bytes produced by committed Raft log replay for one Region",
+        exponential_buckets(1024.0, 2.0, 30).unwrap()
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT: Histogram = register_histogram!(
+        "native_br_restore_committed_log_region_kv_count",
+        "Number of KVs produced by committed Raft log replay for one Region",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES: Histogram = register_histogram!(
+        "native_br_restore_committed_log_region_raft_bytes",
+        "Serialized bytes of committed Raft log entries loaded for one Region replay",
+        exponential_buckets(1024.0, 2.0, 30).unwrap()
+    )
+    .unwrap();
     pub static ref STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER: IntCounter = register_int_counter!(
         "rfstore_propose_switch_mem_table_counter",
         "Counter of rfstore propose switch mem table",

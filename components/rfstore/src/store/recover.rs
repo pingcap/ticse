@@ -32,13 +32,18 @@ use rfengine::{
     region_state_key,
 };
 use slog_global::info;
-use tikv_util::{debug, warn};
+use tikv_util::{debug, time::Instant, warn};
 use trace_event::types::TraceContext;
 
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
     RaftTruncatedState, RegionIdVer, TERM_KEY, is_change_set_affect_mem_table,
     is_property_change_set, load_raft_engine_meta, load_raft_truncated_state, load_region_state,
+    metrics::{
+        NATIVE_BR_COMMITTED_LOG_REGION_ENTRY_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_KV_BYTES,
+        NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES,
+        NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS,
+    },
     rlog, write_engine_meta, write_peer_state,
 };
 
@@ -60,6 +65,39 @@ pub struct RecoverHandler {
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
 const RECOVERY_ENTRY_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+struct CommittedLogReplayStats {
+    start: Instant,
+    entry_count: usize,
+    raft_bytes: usize,
+}
+
+impl CommittedLogReplayStats {
+    fn new() -> Self {
+        Self {
+            start: Instant::now_coarse(),
+            entry_count: 0,
+            raft_bytes: 0,
+        }
+    }
+
+    fn record_entries(&mut self, entries: &[eraftpb::Entry]) {
+        self.entry_count += entries.len();
+        self.raft_bytes += entries
+            .iter()
+            .map(|entry| entry.compute_size() as usize)
+            .sum::<usize>();
+    }
+
+    fn observe(self, kv_bytes: u64, kv_count: u64) {
+        NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS
+            .observe(self.start.saturating_elapsed_secs());
+        NATIVE_BR_COMMITTED_LOG_REGION_ENTRY_COUNT.observe(self.entry_count as f64);
+        NATIVE_BR_COMMITTED_LOG_REGION_KV_BYTES.observe(kv_bytes as f64);
+        NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT.observe(kv_count as f64);
+        NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES.observe(self.raft_bytes as f64);
+    }
+}
 
 #[derive(Clone)]
 pub struct BlackList {
@@ -295,6 +333,7 @@ impl RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
     ) -> kvengine::Result<()> {
+        let mut replay_stats = self.logical_replay_only.then(CommittedLogReplayStats::new);
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -304,6 +343,9 @@ impl RecoverHandler {
         let high_idx = preprocessed_index + 1;
         info!("{} recover: [{}, {})", tag, low_idx, high_idx,);
         if low_idx >= high_idx {
+            if let Some(stats) = replay_stats {
+                stats.observe(0, 0);
+            }
             return Ok(());
         }
         let peer_id = self.get_peer_id(shard.id);
@@ -355,6 +397,9 @@ impl RecoverHandler {
                     "{} recovered Raft entries are not continuous at {}",
                     tag, next_idx
                 )));
+            }
+            if let Some(stats) = replay_stats.as_mut() {
+                stats.record_entries(&entries);
             }
 
             for e in &entries {
@@ -510,6 +555,9 @@ impl RecoverHandler {
         ctx.engine.write_checked(&mut wb, &[])?;
         drop(wb);
         shard.update_write_sequence_on_recover(final_index);
+        if let Some(stats) = replay_stats {
+            stats.observe(applier.metrics.written_bytes, applier.metrics.written_keys);
+        }
         Ok(())
     }
 }

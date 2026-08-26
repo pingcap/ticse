@@ -17,7 +17,7 @@ use engine_traits::ObjectCache;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
     backup::BackupConfig,
-    backup_worker,
+    backup_worker, committed_log,
     error::Error,
     limiter::ThroughputLimiter,
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
@@ -25,7 +25,7 @@ use native_br::{
     rfengine_cache::RfEngineCache,
 };
 use pd_client::{PdClient, pd_control::PdControl};
-use rand::Rng;
+use rand::{Rng, seq::IteratorRandom};
 use security::SecurityManager;
 use test_cloud_server::{
     client::ClusterClient,
@@ -38,8 +38,8 @@ use tokio::runtime::Runtime;
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER,
-    ONLINE_SNAPSHOT_RESTORE_COUNTER, RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER,
-    create_new_keyspace, remaining_timeout,
+    COMMITTED_LOG_BACKUP_COUNTER, COMMITTED_LOG_RESTORE_COUNTER, ONLINE_SNAPSHOT_RESTORE_COUNTER,
+    RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
@@ -48,7 +48,171 @@ const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(
 const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
 const ONLINE_SNAPSHOT_CAPTURE_STEP: &str = "capture online snapshot";
 const ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MIN_COMMITTED_LOG_BACKUPS: usize = 2;
+const MAX_COMMITTED_LOG_BACKUPS: usize = 5;
+const COMMITTED_LOG_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
 static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn spawn_committed_log_restore(
+    pd_client: Arc<TestPdClient>,
+    mut client: ClusterKeyspaceClient,
+    restore_config: RestoreConfig,
+    keyspace_manager: KeyspaceManager,
+    dfs: Arc<dyn Dfs>,
+    timeout: Duration,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .thread_name("committed-log-restore")
+            .build()
+            .unwrap();
+        let backup_config = BackupConfig {
+            dfs: restore_config.dfs.clone(),
+            security: restore_config.security.clone(),
+            tolerate_err: 0,
+            skip_keyspace_meta: true,
+            ..Default::default()
+        };
+        let mut backup_worker = backup_worker::BackupWorker::new(
+            backup_config,
+            pd_client.clone(),
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        let reporter = Arc::new(DummyStepReporter::default());
+        let mut restored_keyspaces = HashSet::new();
+        let mut rng = rand::thread_rng();
+        let start_time = Instant::now();
+
+        while let Some(remaining) = remaining_timeout(start_time, timeout) {
+            sleep(Duration::from_secs(rng.gen_range(0..5)).min(remaining));
+            if remaining_timeout(start_time, timeout).is_none() {
+                break;
+            }
+
+            let keyspace_id = keyspace_manager
+                .ref_stores()
+                .all_keyspace_ids()
+                .into_iter()
+                .filter(|keyspace_id| !restored_keyspaces.contains(keyspace_id))
+                .filter(|keyspace_id| {
+                    keyspace_manager
+                        .ref_stores()
+                        .dump(*keyspace_id)
+                        .values()
+                        .any(Option::is_some)
+                })
+                .choose(&mut rng);
+            let Some(keyspace_id) = keyspace_id else {
+                sleep(Duration::from_millis(500).min(remaining));
+                continue;
+            };
+
+            let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
+            let _guard = runtime.block_on(lock.mutex_lock());
+            let source_ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
+            let source_records = source_ref_store
+                .values()
+                .filter(|value| value.is_some())
+                .count();
+            if source_records == 0 {
+                continue;
+            }
+            let source_key_bytes = source_ref_store
+                .iter()
+                .filter(|(_, value)| value.is_some())
+                .map(|(key, _)| key.len())
+                .sum::<usize>();
+            let source_value_bytes = source_ref_store
+                .values()
+                .filter_map(|value| value.as_ref())
+                .map(Vec::len)
+                .sum::<usize>();
+
+            let backup_count = rng.gen_range(MIN_COMMITTED_LOG_BACKUPS..=MAX_COMMITTED_LOG_BACKUPS);
+            let mut last_backup = None;
+            for _ in 0..backup_count {
+                let backup = runtime
+                    .block_on(backup_worker.instant_committed_log_backup_with_retry(
+                        keyspace_id,
+                        COMMITTED_LOG_BACKUP_TIMEOUT,
+                    ))
+                    .unwrap();
+                COMMITTED_LOG_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                last_backup = Some(backup);
+            }
+            let last_backup = last_backup.unwrap();
+            let backup_name = last_backup.backup_file.name().to_owned();
+            let mut expected = keyspace_manager.backup_keyspace(keyspace_id, last_backup.backup_ts);
+            expected.backup_name = Some(backup_name.clone());
+
+            let restored = committed_log::restore_keyspace_from_committed_log(
+                keyspace_id,
+                keyspace_id,
+                &backup_name,
+                None,
+                dfs.clone(),
+                restore_config.clone(),
+                pd_client.clone(),
+                None,
+                &runtime,
+                None,
+                reporter.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(restored.keyspace_id, keyspace_id);
+            assert_eq!(restored.target_keyspace_id, keyspace_id);
+
+            let tag = format!("committed-log[{keyspace_id}][{backup_name}]");
+            keyspace_manager.restore_keyspace(&tag, expected, keyspace_id);
+            // TiDB skips dropped ranges; scanning them causes false positives.
+            let verify_res = try_wait_result(
+                || {
+                    let verify_res = runtime
+                        .block_on(client.verify_keyspace_and_skip_destroyed_ranges(keyspace_id));
+                    if verify_res.is_err() {
+                        warn!(
+                            "{} verify_keyspace_with_ref_store failed (after restore): {:?}",
+                            tag, verify_res
+                        );
+                    }
+                    verify_res
+                },
+                10,
+            );
+            if verify_res.is_err() {
+                panic!(
+                    "{} verify_keyspace_with_ref_store (after restore): {:?}",
+                    tag, verify_res
+                );
+            }
+            let verified_records = verify_res.unwrap();
+            assert_eq!(verified_records, source_records);
+            restored_keyspaces.insert(keyspace_id);
+            COMMITTED_LOG_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            info!(
+                "committed-log restore success";
+                "keyspace" => keyspace_id,
+                "backup_count" => backup_count,
+                "records" => verified_records,
+                "key_bytes" => source_key_bytes,
+                "value_bytes" => source_value_bytes,
+                "restore_bytes" => restored.restore_bytes,
+                "elapsed" => ?start_time.saturating_elapsed(),
+            );
+        }
+
+        backup_worker.stop();
+        info!(
+            "committed-log restore thread exit";
+            "restored_keyspaces" => ?restored_keyspaces,
+        );
+    })
+}
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -278,6 +442,22 @@ pub(crate) fn check_br(online_snapshot_restore_ratio: f64) {
             "online snapshot restore was not exercised when its ratio is 1"
         );
     }
+}
+
+pub(crate) fn check_committed_log_restore() {
+    let backup_count = COMMITTED_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
+    let restore_count = COMMITTED_LOG_RESTORE_COUNTER.load(Ordering::SeqCst);
+    assert!(
+        restore_count > 1,
+        "committed-log restore count too small: {}",
+        restore_count
+    );
+    assert!(
+        backup_count >= restore_count * MIN_COMMITTED_LOG_BACKUPS,
+        "committed-log backup count {} is too small for {} restores",
+        backup_count,
+        restore_count
+    );
 }
 
 struct OnlineSnapshotSourceGuard {

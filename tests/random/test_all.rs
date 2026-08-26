@@ -20,9 +20,7 @@ use kvengine::{
     },
 };
 use load_data::task::LoadDataConfig;
-use native_br::{
-    backup, backup_worker, committed_log, restore::RestoreConfig, rfengine_cache::RfEngineCache,
-};
+use native_br::{backup, backup_worker, restore::RestoreConfig, rfengine_cache::RfEngineCache};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
@@ -72,9 +70,6 @@ const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
 const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
 const ONLINE_SNAPSHOT_RESTORE_RATIO_ENV: &str = "ONLINE_SNAPSHOT_RESTORE_RATIO";
 const ONLINE_SNAPSHOT_RESTORE_RATIO_DEFAULT: f64 = 0.1;
-const MIN_FINAL_COMMITTED_LOG_BACKUPS: usize = 2;
-const MAX_FINAL_COMMITTED_LOG_BACKUPS: usize = 5;
-
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
@@ -84,7 +79,7 @@ const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to
 fn test_random_all() {
     test_random_all_impl(RandomTestOptions {
         use_builtin_dfs: false,
-        enable_raft_log_export: false,
+        enable_raft_log_export: true,
     });
 }
 
@@ -93,14 +88,6 @@ fn test_random_builtin_all() {
     test_random_all_impl(RandomTestOptions {
         use_builtin_dfs: true,
         enable_raft_log_export: false,
-    });
-}
-
-#[test]
-fn test_random_single_replica_pitr() {
-    test_random_all_impl(RandomTestOptions {
-        use_builtin_dfs: false,
-        enable_raft_log_export: true,
     });
 }
 
@@ -147,163 +134,6 @@ fn flush_all_memtables(cluster: &ServerCluster) {
     for region in &regions {
         assert!(cluster.wait_for_memtable_flushed(region.id, Duration::from_secs(30)));
     }
-}
-
-fn verify_single_replica_pitr(
-    runtime: &Runtime,
-    cluster: &mut ServerCluster,
-    temp_dir: &Path,
-    dfs_config: &DFSConfig,
-    security_conf: &SecurityConfig,
-) {
-    let pd_client = cluster.get_pd_client();
-    assert_eq!(pd_client.get_all_stores(true).unwrap().len(), NODES_COUNT);
-    let keyspace_manager = cluster.keyspace_manager().clone();
-    let dfs = new_dfs_from_config(dfs_config.clone());
-    let source_keyspace = keyspace_manager
-        .ref_stores()
-        .all_keyspace_ids()
-        .into_iter()
-        .max_by_key(|keyspace_id| {
-            keyspace_manager
-                .ref_stores()
-                .dump(*keyspace_id)
-                .values()
-                .filter(|value| value.is_some())
-                .count()
-        })
-        .unwrap();
-    let source_lock = keyspace_manager.get_keyspace_lock(source_keyspace);
-    let source_guard = runtime.block_on(source_lock.mutex_lock());
-    let source_ref_store = keyspace_manager.ref_stores().dump(source_keyspace);
-    let source_records = source_ref_store
-        .values()
-        .filter(|value| value.is_some())
-        .count();
-    let source_key_bytes = source_ref_store
-        .iter()
-        .filter(|(_, value)| value.is_some())
-        .map(|(key, _)| key.len())
-        .sum::<usize>();
-    let source_value_bytes = source_ref_store
-        .values()
-        .filter_map(|value| value.as_ref())
-        .map(Vec::len)
-        .sum::<usize>();
-    assert!(
-        source_records > 0,
-        "random workload produced no live records"
-    );
-    info!(
-        "verify committed-log restore with existing random workload keyspace";
-        "keyspace" => source_keyspace,
-        "records" => source_records,
-        "key_bytes" => source_key_bytes,
-        "value_bytes" => source_value_bytes,
-    );
-    let mut client = runtime.block_on(cluster.new_keyspace_client());
-    let backup_config = backup::BackupConfig {
-        dfs: dfs_config.clone(),
-        security: security_conf.clone(),
-        tolerate_err: 0,
-        skip_keyspace_meta: true,
-        ..Default::default()
-    };
-    let mut backup_worker = backup_worker::BackupWorker::new(
-        backup_config,
-        pd_client.clone(),
-        Duration::ZERO,
-        Duration::from_secs(1),
-    );
-
-    // Create multiple complete committed-log backups of the existing workload.
-    // Restore uses only the last backup meta.
-    let backup_count =
-        thread_rng().gen_range(MIN_FINAL_COMMITTED_LOG_BACKUPS..=MAX_FINAL_COMMITTED_LOG_BACKUPS);
-    info!("run final committed-log backups"; "count" => backup_count);
-    let mut backup = runtime
-        .block_on(
-            backup_worker
-                .instant_committed_log_backup_with_retry(source_keyspace, Duration::from_secs(90)),
-        )
-        .unwrap();
-    for _ in 1..backup_count {
-        backup =
-            runtime
-                .block_on(backup_worker.instant_committed_log_backup_with_retry(
-                    source_keyspace,
-                    Duration::from_secs(90),
-                ))
-                .unwrap();
-    }
-    let backup_name = backup.backup_file.name().to_owned();
-    let backup_meta =
-        committed_log::load_committed_log_backup_meta(dfs.as_ref(), &backup_name).unwrap();
-    assert!(
-        backup_meta
-            .get_cluster_meta()
-            .stores
-            .iter()
-            .all(|store| store.region_exports.is_empty())
-    );
-    assert!(!backup_meta.regions.is_empty());
-    for region in &backup_meta.regions {
-        let current = runtime
-            .block_on(pd_client.get_region_by_id(region.region_id))
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.get_peers().len(), 3);
-        assert!(
-            current
-                .get_peers()
-                .iter()
-                .all(|peer| peer.get_role() == kvproto::metapb::PeerRole::Voter)
-        );
-    }
-    let mut expected =
-        keyspace_manager.backup_keyspace(source_keyspace, backup_meta.get_cluster_meta().backup_ts);
-    expected.backup_name = Some(backup_name.clone());
-    backup_worker.stop();
-
-    let restore_config = RestoreConfig {
-        dfs: dfs_config.clone(),
-        security: security_conf.clone(),
-        timeout_wait_flush: ReadableDuration::minutes(3),
-        timeout_restore_snapshot: ReadableDuration::secs(30),
-        ..Default::default()
-    };
-    let restored = committed_log::restore_keyspace_from_committed_log(
-        source_keyspace,
-        source_keyspace,
-        &backup_name,
-        Some(temp_dir.join("committed-log-restore")),
-        dfs.clone(),
-        restore_config,
-        pd_client.clone(),
-        None,
-        runtime,
-        None,
-        Arc::new(DummyStepReporter::default()),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(restored.keyspace_id, source_keyspace);
-    assert_eq!(restored.target_keyspace_id, source_keyspace);
-    keyspace_manager.restore_keyspace("single-replica-pitr", expected, source_keyspace);
-    drop(source_guard);
-    let verified_records = runtime
-        .block_on(client.verify_keyspace(source_keyspace))
-        .unwrap();
-    assert_eq!(verified_records, source_records);
-    info!(
-        "verified committed-log restore of existing random workload keyspace";
-        "keyspace" => source_keyspace,
-        "records" => verified_records,
-        "key_bytes" => source_key_bytes,
-        "value_bytes" => source_value_bytes,
-        "restore_bytes" => restored.restore_bytes,
-    );
 }
 
 fn test_random_all_impl(options: RandomTestOptions) {
@@ -451,6 +281,16 @@ fn test_random_all_impl(options: RandomTestOptions) {
                 active_online_snapshot_sources.clone(),
             ));
         }
+        if enable_raft_log_export {
+            handles.push(spawn_committed_log_restore(
+                cluster.get_pd_client(),
+                runtime.block_on(cluster.new_keyspace_client()),
+                restore_config.clone(),
+                keyspace_manager.clone(),
+                s3fs.clone(),
+                TIMEOUT,
+            ));
+        }
         let load_data_task_timeout =
             Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 90));
         for _i in 0..LOAD_DATA_CONCURRENCY {
@@ -584,6 +424,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
     cluster.wait_for_destroy_range(Duration::from_secs(30));
 
     if enable_raft_log_export {
+        check_committed_log_restore();
         // Stabilize every shard before publishing the last partial export
         // segment. Export-state delivery then releases any GC fence that the
         // common cluster-stat verification is about to inspect.
@@ -604,16 +445,6 @@ fn test_random_all_impl(options: RandomTestOptions) {
         use_builtin_dfs,
         switches.online_snapshot_restore_ratio,
     ));
-
-    if enable_raft_log_export {
-        verify_single_replica_pitr(
-            &runtime,
-            &mut cluster,
-            temp_dir.path(),
-            &dfs_config,
-            &security_conf,
-        );
-    }
 
     // Stop cluster.
     info!("stopping cluster");
@@ -1067,6 +898,8 @@ struct WorkloadStats {
     node_restart: usize,
     backup_count: usize,
     backup_tolerated_err_count: usize,
+    committed_log_backup_count: usize,
+    committed_log_restore_count: usize,
     restore_count: usize,
     online_snapshot_restore_count: usize,
     restore_tolerated_err_count: usize,
@@ -1091,6 +924,8 @@ impl WorkloadStats {
         let node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
         let backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
+        let committed_log_backup_count = COMMITTED_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
+        let committed_log_restore_count = COMMITTED_LOG_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let online_snapshot_restore_count = ONLINE_SNAPSHOT_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
@@ -1114,6 +949,8 @@ impl WorkloadStats {
             node_restart,
             backup_count,
             backup_tolerated_err_count,
+            committed_log_backup_count,
+            committed_log_restore_count,
             restore_count,
             online_snapshot_restore_count,
             restore_tolerated_err_count,

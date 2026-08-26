@@ -85,8 +85,9 @@ use crate::{
     store::{
         metrics::{
             COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC,
-            ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
-            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
+            ENCRYPTION_APPLY_PAUSED_PEERS, NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
+            RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+            record_txn_file_split_denied,
         },
         worker::{
             RAFT_LOG_EXPORT_STATE_PREFIX, apply_export_state, export_state_is_valid,
@@ -2372,9 +2373,12 @@ impl Peer {
             extra_msg.set_type(ExtraMessageType::MsgPreLoadRegionResponse);
             msg.set_extra_msg(extra_msg);
             msg.set_extra_ctx(data.clone());
-            if let Err(err) = trans.send(msg) {
-                error!("failed to propagate raft log export state";
-                    "tag" => self.tag(), "target" => ?peer, "err" => ?err);
+            match trans.send(msg) {
+                Ok(()) => NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER.inc(),
+                Err(err) => {
+                    error!("failed to propagate raft log export state";
+                        "tag" => self.tag(), "target" => ?peer, "err" => ?err);
+                }
             }
         }
     }

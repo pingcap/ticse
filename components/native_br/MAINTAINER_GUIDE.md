@@ -882,6 +882,9 @@ Restore:
 - `native_br_restore_error{type=...}`: categorized restore failures.
 - `native_br_restore_pending_data_size`: throttler queue size.
 - `native_br_restored_data_size`, `native_br_restored_kv_size`.
+- Committed-log restore histograms record each loaded segment's physical bytes
+  and, per Region, replay duration, entry count, serialized Raft bytes, KV
+  bytes, and KV count.
 
 WAL and caching:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.

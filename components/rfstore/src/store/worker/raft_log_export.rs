@@ -35,6 +35,11 @@ use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
         CasualMessage, PeerTag, ProposalContext, RegionIdVer, TERM_KEY,
+        metrics::{
+            NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER,
+            NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
+            NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
+        },
         peer_storage::{
             decode_snap_data, encode_snap_data, load_engine_meta, load_last_peer_state,
         },
@@ -371,7 +376,7 @@ impl RegionExportProgress {
         for progress in progress {
             write_export_state(&mut wb, progress.peer_id, &progress.state)?;
         }
-        raft.apply(&wb);
+        apply_export_state_batch(raft, &wb);
         progress
             .iter()
             .map(|progress| {
@@ -622,6 +627,12 @@ pub(crate) fn write_export_state(
     Ok(())
 }
 
+fn apply_export_state_batch(raft: &rfengine::RfEngine, wb: &rfengine::WriteBatch) {
+    let timer = NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS.start_timer();
+    raft.apply(wb);
+    timer.observe_duration();
+}
+
 pub(crate) fn apply_export_state(
     raft: &rfengine::RfEngine,
     peer_id: u64,
@@ -642,7 +653,7 @@ pub(crate) fn apply_export_state(
 
     let mut wb = rfengine::WriteBatch::new();
     write_export_state(&mut wb, peer_id, &state)?;
-    raft.apply(&wb);
+    apply_export_state_batch(raft, &wb);
     Ok(())
 }
 
@@ -762,6 +773,7 @@ impl RaftLogExportRunner {
             snapshot_data,
         )?;
         self.progress_buffer.stage_baseline(region, baseline);
+        NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
         Ok(())
     }
 
@@ -1009,11 +1021,13 @@ async fn publish_staged_segment(
             segment_id,
         );
         let data = encode_segment(&mut staged_segment.segment)?;
+        let physical_size = data.len();
         resources
             .dfs
             .put_object(key.clone(), data, key)
             .await
             .map_err(|err| -> crate::Error { box_err!(err) })?;
+        NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.observe(physical_size as f64);
 
         Ok(staged_segment.complete_states(segment_id))
     }
@@ -1184,6 +1198,13 @@ mod tests {
 
     #[test]
     fn test_advance_stages_until_explicit_flush() {
+        let baseline_count = NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.get();
+        let uploaded_segment_count =
+            NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.get_sample_count();
+        let uploaded_segment_bytes =
+            NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.get_sample_sum();
+        let rfengine_write_count =
+            NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS.get_sample_count();
         let (engines, _dir) = new_test_engines();
         let pd = Arc::new(TestPdClient::new(1, false));
         let dfs = Arc::new(InMemFs::new());
@@ -1231,6 +1252,19 @@ mod tests {
         let segment = decode_segment(&data).unwrap();
         assert_eq!(segment.baselines.len(), 1);
         assert_eq!(segment.baselines[0].region_id, advance.region_id);
+        assert!(NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.get() > baseline_count);
+        assert!(
+            NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.get_sample_count()
+                > uploaded_segment_count
+        );
+        assert!(
+            NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.get_sample_sum()
+                >= uploaded_segment_bytes + data.len() as f64
+        );
+        assert!(
+            NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS.get_sample_count()
+                > rfengine_write_count
+        );
         worker.stop();
     }
 

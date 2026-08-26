@@ -61,6 +61,12 @@ lazy_static! {
         exponential_buckets(0.01, 2.0, 16).unwrap()
     )
     .unwrap();
+    pub static ref NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES: Histogram = register_histogram!(
+        "native_br_restore_committed_log_segment_physical_bytes",
+        "Physical bytes of one committed Raft log segment loaded during restore",
+        exponential_buckets(1024.0 * 1024.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref NATIVE_BR_RATE_LIMITER_WAIT_DURATION_SECS: HistogramVec =
         register_histogram_vec!(
             "native_br_rate_limiter_wait_duration_secs",

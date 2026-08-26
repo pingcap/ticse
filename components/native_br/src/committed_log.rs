@@ -38,6 +38,7 @@ use crate::{
     backup::committed_log_backup_file_full_path,
     error::{Error, Result},
     limiter::ThroughputLimiter,
+    metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
     restore::RestoreConfig,
     restore_keyspace::{
         BackupCluster, BackupClusterOptions, ObjectCache, ReportRestoreStepTrait, RestoreStep,
@@ -598,6 +599,7 @@ fn replay_listed_segments(
                 object.key.clone(),
                 GetObjectOptions::default(),
             ))?;
+            NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
             let segment = decode_segment(&data)
                 .map_err(|err| committed_log_error(format!("invalid segment: {err}")))?;
             if segment.segment_id != segment_id {
