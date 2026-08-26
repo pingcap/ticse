@@ -7,6 +7,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, TryRecvError},
     },
+    thread,
+    time::Duration,
 };
 
 use bytes::Bytes;
