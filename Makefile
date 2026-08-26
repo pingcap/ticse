@@ -153,12 +153,8 @@ ifeq ($(RELEASE_VERSION),)
 ifeq ($(GIT_TAG),)
 override TIKV_BUILD_GIT_TAG := $(PKG_VERSION)
 else
-ifneq ($(filter release%,$(TIKV_BUILD_GIT_BRANCH)),)
 override TIKV_BUILD_GIT_TAG := $(shell tag=$(call shell_quote,GIT_TAG); \
 	printf '%s\n' "$$tag" | sed 's/^v//')
-else
-override TIKV_BUILD_GIT_TAG := $(PKG_VERSION)+branch-$(TIKV_BUILD_GIT_BRANCH)
-endif
 endif
 else
 override TIKV_BUILD_GIT_TAG := $(RELEASE_VERSION)
@@ -386,8 +382,8 @@ test-build-version:
 	}; \
 	assert_version 26.3.11 v26.3.11 feature ''; \
 	assert_version 26.3.11-cse v26.3.11-cse feature ''; \
-	assert_version 26.3.99+branch-feature 26.3.11 feature v26.3.10; \
-	assert_version 26.3.99+branch-feature '' feature v26.3.10; \
+	assert_version 26.3.10 26.3.11 feature v26.3.10; \
+	assert_version 26.3.10 '' feature v26.3.10; \
 	assert_version 26.3.10-cse '' release-26.3 v26.3.10-cse; \
 	assert_version 26.3.99 '' HEAD ''; \
 	assert_version 26.3.11.1 v26.3.11.1 feature ''; \
