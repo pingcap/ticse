@@ -93,6 +93,39 @@ trap 'forward_signal HUP' HUP
 trap 'forward_signal TERM' INT
 trap 'forward_signal TERM' TERM
 
+send_payloads() {
+    local send_status
+
+    "${script_dir}/send_to_feishu.sh" "${payload_dir}" &
+    active_child_pid=$!
+    if wait "${active_child_pid}"; then
+        active_child_pid=""
+    else
+        send_status=$?
+        active_child_pid=""
+        return "${send_status}"
+    fi
+}
+
+send_failure_notification() {
+    local stage="$1"
+    local failure_status="$2"
+    local diagnostic="$3"
+
+    synthetic_report="${payload_dir}.failure.md"
+    {
+        printf '# Random Test Cron Failure\n\n'
+        printf -- '- Generated at: `%s`\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf -- '- Stage: `%s`\n' "${stage}"
+        printf -- '- Exit status: `%s`\n\n' "${failure_status}"
+        printf '### Test Case `Cron Report Failed`\n\n'
+        printf 'The scheduled random-test report failed before delivery completed.\n\n'
+        printf '```text\n%s\n```\n' "${diagnostic}"
+    } > "${synthetic_report}" || return 1
+    python3 "${script_dir}/build_feishu_payloads.py" --hostname "${local_hostname}" "${synthetic_report}" "${payload_dir}" || return 1
+    send_payloads
+}
+
 generate_stderr_file="$(mktemp "${TMPDIR:-/tmp}/random-test-generate-stderr.XXXXXX")"
 if report_path="$("${script_dir}/generate_report.sh" "$@" 2>"${generate_stderr_file}")"; then
     rm -f "${generate_stderr_file}"
@@ -120,16 +153,13 @@ else
         printf 'notice: no matching run directories found; sending notification\n' >&2
     else
         printf '%s\n' "${generate_stderr}" >&2
+        if send_failure_notification "Report generation" "${generate_status}" "${generate_stderr}"; then
+            printf 'notice: sent cron failure notification\n' >&2
+        else
+            printf 'error: failed to send cron failure notification\n' >&2
+        fi
         exit "${generate_status}"
     fi
 fi
 python3 "${script_dir}/build_feishu_payloads.py" --hostname "${local_hostname}" "${report_path}" "${payload_dir}"
-"${script_dir}/send_to_feishu.sh" "${payload_dir}" &
-active_child_pid=$!
-if wait "${active_child_pid}"; then
-    active_child_pid=""
-else
-    child_status=$?
-    active_child_pid=""
-    exit "${child_status}"
-fi
+send_payloads

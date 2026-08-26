@@ -86,7 +86,10 @@ scripts/random-test-report/cron-report.sh --since '2026-08-09'
   `<test-case>-logs-<YYYYMMDD>-<HHMMSS>-<git-hash>` by their start time.
 - A reversed window fails with
   `error: --since must be earlier than or equal to --until` and exits nonzero
-  before any card is sent. A window with no matching runs is treated as a
+  after sending a `Cron Report Failed` card when notification delivery is
+  available. Other report-generation failures follow the same best-effort
+  notification path and preserve the generator's original nonzero status. A
+  window with no matching runs is treated as a
   successful cron tick: the entrypoint synthesizes a `No Runs Found`
   notification card (Summary + one Test Case named `No Runs Found`) and
   delivers it like any other report, then exits 0. The original
@@ -180,6 +183,10 @@ printed on either stream; inspect it in `.env` if you need to check it.
   `No Runs Found` notification card and exits 0 on successful delivery; the
   stderr line is kept for log continuity. A nonzero exit at this point means
   the notification itself failed to deliver (see the request errors below).
+- Other report-generation errors are copied into a `Cron Report Failed` card
+  and sent through the same validated Feishu delivery path. The original
+  diagnostic remains on stderr, and the cron exits with the generator's
+  original status even if the failure card cannot be delivered.
 - `error: request i/N stream=... part=i/N transport=failed`: curl could not
   complete the request (DNS, connection, or the 10/30 second timeouts).
   Earlier requests were delivered; later ones were not attempted. Fix
