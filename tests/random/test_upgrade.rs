@@ -60,7 +60,14 @@ fn test_random_upgrade() {
         .unwrap();
     let _guard = runtime.enter();
 
-    let switches = normalized_switches();
+    let mut switches = normalized_switches();
+    if switches.enable_columnar_multi_column_fulltext_workload {
+        warn!(
+            "disable multi-column fulltext workload for upgrade test";
+            "reason" => "old binaries cannot read the ordinal FTS field layout",
+        );
+        switches.enable_columnar_multi_column_fulltext_workload = false;
+    }
     let upgrade_switches = UpgradeTestSwitches::from_env();
     info!("switches: {:?}, {:?}", switches, upgrade_switches);
 
@@ -90,7 +97,13 @@ fn test_random_upgrade() {
         &runtime,
         INITIAL_KEYSPACE_COUNT,
     );
-    prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
+    prepare_workloads(
+        &tc,
+        pd_client.clone(),
+        &keyspace_manager,
+        &switches,
+        &runtime,
+    );
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
     let async_handles = start_workloads(

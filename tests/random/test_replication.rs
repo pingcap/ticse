@@ -123,7 +123,13 @@ fn test_random_replication() {
 
     // Prepare workloads.
     info!("prepare workloads");
-    prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
+    prepare_workloads(
+        &tc,
+        pd_client.clone(),
+        &keyspace_manager,
+        &switches,
+        &runtime,
+    );
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let db_names = collect_db_names(&switches);
 

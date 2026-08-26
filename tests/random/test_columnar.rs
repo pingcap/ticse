@@ -8,8 +8,11 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use futures::future::join_all;
+use http::Request;
+use hyper::Body;
+use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rand::prelude::*;
 use sqlx::{
@@ -40,7 +43,11 @@ const DYNAMIC_TABLE_NAME: &str = "dynamic_columns_test";
 const PARTITION_TABLE_NAME: &str = "partition_test_table";
 const FULLTEXT_TABLE_NAME: &str = "fulltext_documents";
 const FULLTEXT_INSERT_BATCH_SIZE: usize = 5;
+const FULLTEXT_UPDATE_BATCH_SIZE: usize = 2;
 const FULLTEXT_DELETE_BATCH_SIZE: usize = 2;
+const FULLTEXT_SENTINEL_VERIFY_INTERVAL_ROUNDS: usize = 25;
+const FULLTEXT_SENTINEL_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+const FULLTEXT_SENTINEL_ROW_COUNT: u64 = 7;
 const WORKLOAD_CONCURRENCY: usize = 1;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FULLTEXT_SAMPLE_TITLES: &[&str] = &[
@@ -78,17 +85,53 @@ const FULLTEXT_TAGS: &[&str] = &[
 ];
 const FULLTEXT_LANG_CODES: &[&str] = &["ja", "zh", "en"];
 const FULLTEXT_EXTRA_WORDS: &[&str] = &["premium", "wireless", "降噪", "长续航", "audio", "smart"];
-const LEGACY_FULLTEXT_QUERY_COLUMNS: &[&str] = &["description"];
-const MULTI_COLUMN_FULLTEXT_QUERY_COLUMNS: &[&str] = &["title", "description"];
-const MULTI_COLUMN_FULLTEXT_TEXT_PARSERS: &[&str] = &[
-    "STANDARD",
-    "MULTILINGUAL",
-    "NGRAM(MIN_GRAM = 2, MAX_GRAM = 4)",
+const FULLTEXT_TITLE_QUERY_FIELDS: &[&str] = &["title"];
+const FULLTEXT_DESCRIPTION_QUERY_FIELDS: &[&str] = &["description"];
+const FULLTEXT_JOINT_QUERY_FIELDS: &[&str] = &["title", "description"];
+const LEGACY_FULLTEXT_QUERY_FIELDS: &[&[&str]] = &[FULLTEXT_DESCRIPTION_QUERY_FIELDS];
+const MULTI_COLUMN_FULLTEXT_QUERY_FIELDS: &[&[&str]] = &[
+    FULLTEXT_TITLE_QUERY_FIELDS,
+    FULLTEXT_DESCRIPTION_QUERY_FIELDS,
+    FULLTEXT_JOINT_QUERY_FIELDS,
+];
+const MULTI_COLUMN_FULLTEXT_TEXT_PARSERS: &[FulltextTextParser] = &[
+    FulltextTextParser::Standard,
+    FulltextTextParser::Multilingual,
+    FulltextTextParser::Ngram,
 ];
 
 // Generate a random vector dimension between 1 and 64.
 lazy_static::lazy_static! {
     static ref VECTOR_DIMENSION: u32 = rand::random::<u32>() % 64 + 1;
+    static ref MULTI_COLUMN_FULLTEXT_TEXT_PARSER: FulltextTextParser =
+        *MULTI_COLUMN_FULLTEXT_TEXT_PARSERS
+            .choose(&mut rand::thread_rng())
+            .unwrap();
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FulltextTextParser {
+    Standard,
+    Multilingual,
+    Ngram,
+}
+
+impl FulltextTextParser {
+    fn ddl(self) -> &'static str {
+        match self {
+            Self::Standard => "STANDARD",
+            Self::Multilingual => "MULTILINGUAL",
+            Self::Ngram => "NGRAM(MIN_GRAM = 2, MAX_GRAM = 4)",
+        }
+    }
+
+    fn sentinel_queries(self) -> &'static [FulltextExpectedQuery] {
+        match self {
+            Self::Standard => FULLTEXT_STANDARD_PARSER_SENTINEL_QUERIES,
+            Self::Multilingual => FULLTEXT_MULTILINGUAL_PARSER_SENTINEL_QUERIES,
+            Self::Ngram => FULLTEXT_NGRAM_PARSER_SENTINEL_QUERIES,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,23 +149,38 @@ impl FulltextIndexMode {
         }
     }
 
-    fn query_columns(self) -> &'static [&'static str] {
+    fn query_fields(self) -> &'static [&'static [&'static str]] {
         match self {
-            Self::LegacySingleColumn => LEGACY_FULLTEXT_QUERY_COLUMNS,
-            Self::MultiColumn => MULTI_COLUMN_FULLTEXT_QUERY_COLUMNS,
+            Self::LegacySingleColumn => LEGACY_FULLTEXT_QUERY_FIELDS,
+            Self::MultiColumn => MULTI_COLUMN_FULLTEXT_QUERY_FIELDS,
         }
     }
 }
 
-fn fulltext_table_ddl(index_mode: FulltextIndexMode) -> String {
-    let fulltext_index = match index_mode {
+#[derive(Clone, Copy, Debug)]
+struct FulltextIndexSpec {
+    mode: FulltextIndexMode,
+    text_parser: FulltextTextParser,
+}
+
+impl FulltextIndexSpec {
+    fn new(enable_multi_column: bool) -> Self {
+        let mode = FulltextIndexMode::new(enable_multi_column);
+        let text_parser = match mode {
+            FulltextIndexMode::LegacySingleColumn => FulltextTextParser::Multilingual,
+            FulltextIndexMode::MultiColumn => *MULTI_COLUMN_FULLTEXT_TEXT_PARSER,
+        };
+        Self { mode, text_parser }
+    }
+}
+
+fn fulltext_table_ddl(index_spec: FulltextIndexSpec) -> String {
+    let fulltext_index = match index_spec.mode {
         FulltextIndexMode::LegacySingleColumn => {
             "FULLTEXT INDEX idx_fulltext (description) WITH PARSER MULTILINGUAL".to_string()
         }
         FulltextIndexMode::MultiColumn => {
-            let text_parser = MULTI_COLUMN_FULLTEXT_TEXT_PARSERS
-                .choose(&mut rand::thread_rng())
-                .unwrap();
+            let text_parser = index_spec.text_parser.ddl();
             format!(
                 "FULLTEXT INDEX idx_fulltext (
                     title WITH ({text_parser}),
@@ -148,6 +206,7 @@ fn fulltext_table_ddl(index_mode: FulltextIndexMode) -> String {
 
 pub(crate) async fn prepare_columnar(
     tc: TidbCluster,
+    pd_client: Arc<dyn PdClient>,
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     vector_common_handle: bool,
@@ -167,7 +226,7 @@ pub(crate) async fn prepare_columnar(
     let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
     info!("{} prepare columnar table", tag);
-    let fulltext_index_mode = FulltextIndexMode::new(enable_multi_column_fulltext_workload);
+    let fulltext_index_spec = FulltextIndexSpec::new(enable_multi_column_fulltext_workload);
 
     let decimal_precision: u8 = rand::random::<u8>() % 50 + 10;
     let decimal_points: u8 = rand::random::<u8>() % decimal_precision.min(10);
@@ -241,10 +300,10 @@ pub(crate) async fn prepare_columnar(
 
     if enable_fulltext_workload {
         info!(
-            "{} prepare fulltext table with mode {:?}",
-            tag, fulltext_index_mode
+            "{} prepare fulltext table with spec {:?}",
+            tag, fulltext_index_spec
         );
-        sqls.push(fulltext_table_ddl(fulltext_index_mode));
+        sqls.push(fulltext_table_ddl(fulltext_index_spec));
         sqls.push(format!(
             "alter table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` set tiflash replica 1"
         ));
@@ -284,6 +343,28 @@ pub(crate) async fn prepare_columnar(
             COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
         )
         .await;
+
+        if fulltext_index_spec.mode == FulltextIndexMode::MultiColumn {
+            let sentinel_workload = FulltextSearchWorkload::new(
+                pool.clone(),
+                Running::new_start(),
+                keyspace_id,
+                fulltext_index_spec,
+            );
+            sentinel_workload
+                .initialize_and_verify_sentinels()
+                .await
+                .unwrap_or_else(|err| panic!("{} sentinel verification failed: {:?}", tag, err));
+            sentinel_workload
+                .compact_and_verify_physical_index(pd_client)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{} physical fulltext index verification failed: {:?}",
+                        tag, err
+                    )
+                });
+        }
     }
 }
 
@@ -389,14 +470,14 @@ pub(crate) async fn run_columnar_workload(
         info!("run_columnar_workload, run fulltext search workload");
         let pool_copy = pool.clone();
         let running_copy = running.clone();
-        let fulltext_index_mode =
-            FulltextIndexMode::new(switches.enable_columnar_multi_column_fulltext_workload);
+        let fulltext_index_spec =
+            FulltextIndexSpec::new(switches.enable_columnar_multi_column_fulltext_workload);
         handles.push(tokio::spawn(async move {
             let fulltext_workload = FulltextSearchWorkload::new(
                 pool_copy,
                 running_copy,
                 keyspace_id,
-                fulltext_index_mode,
+                fulltext_index_spec,
             );
             fulltext_workload.run_workload().await;
         }));
@@ -417,7 +498,9 @@ pub(crate) async fn run_columnar_workload(
         }));
     }
 
-    join_all(handles).await;
+    for result in join_all(handles).await {
+        result.unwrap();
+    }
 }
 
 fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
@@ -2126,12 +2209,170 @@ struct FulltextExactFilter {
     value: &'static str,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FulltextExpectedQuery {
+    keyword: &'static str,
+    fields: &'static [&'static str],
+    exact_filter: Option<FulltextExactFilter>,
+    expected_ids: &'static [i64],
+}
+
+const FULLTEXT_INITIAL_SENTINEL_QUERIES: &[FulltextExpectedQuery] = &[
+    FulltextExpectedQuery {
+        keyword: "jointfieldsentinel",
+        fields: FULLTEXT_JOINT_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[-7, -6],
+    },
+    FulltextExpectedQuery {
+        keyword: "titleonlybefore",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[-4],
+    },
+    FulltextExpectedQuery {
+        keyword: "descriptiononlybefore",
+        fields: FULLTEXT_DESCRIPTION_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[-3],
+    },
+    FulltextExpectedQuery {
+        keyword: "exactroutesentinel",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "tags",
+            value: "tagexactone",
+        }),
+        expected_ids: &[-2],
+    },
+    FulltextExpectedQuery {
+        keyword: "exactroutesentinel",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "lang",
+            value: "langtwo",
+        }),
+        expected_ids: &[-1],
+    },
+];
+
+const FULLTEXT_UPDATED_SENTINEL_QUERIES: &[FulltextExpectedQuery] = &[
+    FulltextExpectedQuery {
+        keyword: "jointfieldsentinel",
+        fields: FULLTEXT_JOINT_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[-7, -6],
+    },
+    FulltextExpectedQuery {
+        keyword: "titleonlybefore",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[],
+    },
+    FulltextExpectedQuery {
+        keyword: "titleonlyafter",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[-4],
+    },
+    FulltextExpectedQuery {
+        keyword: "descriptiononlybefore",
+        fields: FULLTEXT_DESCRIPTION_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[],
+    },
+    FulltextExpectedQuery {
+        keyword: "descriptiononlyafter",
+        fields: FULLTEXT_DESCRIPTION_QUERY_FIELDS,
+        exact_filter: None,
+        expected_ids: &[-3],
+    },
+    FulltextExpectedQuery {
+        keyword: "exactroutesentinel",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "tags",
+            value: "tagexactone",
+        }),
+        expected_ids: &[],
+    },
+    FulltextExpectedQuery {
+        keyword: "exactroutesentinel",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "tags",
+            value: "tagexactafter",
+        }),
+        expected_ids: &[-2],
+    },
+    FulltextExpectedQuery {
+        keyword: "exactroutesentinel",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "lang",
+            value: "langtwo",
+        }),
+        expected_ids: &[],
+    },
+    FulltextExpectedQuery {
+        keyword: "exactroutesentinel",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "lang",
+            value: "langnew",
+        }),
+        expected_ids: &[-1],
+    },
+];
+
+const FULLTEXT_STANDARD_PARSER_SENTINEL_QUERIES: &[FulltextExpectedQuery] = &[
+    FulltextExpectedQuery {
+        keyword: "加强文明对话",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "tags",
+            value: "parserchecktag",
+        }),
+        expected_ids: &[-5],
+    },
+    FulltextExpectedQuery {
+        keyword: "文明",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "tags",
+            value: "parserchecktag",
+        }),
+        expected_ids: &[],
+    },
+];
+
+const FULLTEXT_MULTILINGUAL_PARSER_SENTINEL_QUERIES: &[FulltextExpectedQuery] =
+    &[FulltextExpectedQuery {
+        keyword: "文明",
+        fields: FULLTEXT_TITLE_QUERY_FIELDS,
+        exact_filter: Some(FulltextExactFilter {
+            column: "tags",
+            value: "parserchecktag",
+        }),
+        expected_ids: &[-5],
+    }];
+
+const FULLTEXT_NGRAM_PARSER_SENTINEL_QUERIES: &[FulltextExpectedQuery] = &[FulltextExpectedQuery {
+    keyword: "ch",
+    fields: FULLTEXT_TITLE_QUERY_FIELDS,
+    exact_filter: Some(FulltextExactFilter {
+        column: "tags",
+        value: "parserchecktag",
+    }),
+    expected_ids: &[-5],
+}];
+
 struct FulltextSearchWorkload {
     pool: Pool<MySql>,
     running: Running,
     keyspace_id: u32,
     max_id: Arc<AtomicU64>,
-    index_mode: FulltextIndexMode,
+    index_spec: FulltextIndexSpec,
 }
 
 impl FulltextSearchWorkload {
@@ -2139,14 +2380,14 @@ impl FulltextSearchWorkload {
         pool: Pool<MySql>,
         running: Running,
         keyspace_id: u32,
-        index_mode: FulltextIndexMode,
+        index_spec: FulltextIndexSpec,
     ) -> Self {
         Self {
             pool,
             running,
             keyspace_id,
             max_id: Arc::new(AtomicU64::new(0)),
-            index_mode,
+            index_spec,
         }
     }
 
@@ -2156,15 +2397,15 @@ impl FulltextSearchWorkload {
             running: self.running.clone(),
             keyspace_id: self.keyspace_id,
             max_id: self.max_id.clone(),
-            index_mode: self.index_mode,
+            index_spec: self.index_spec,
         }
     }
 
     async fn run_workload(&self) {
         let tag = format!("fulltext-workload-{}", self.keyspace_id);
         info!(
-            "{} starting fulltext workload with mode {:?}",
-            tag, self.index_mode
+            "{} starting fulltext workload with spec {:?}",
+            tag, self.index_spec
         );
         let mut handles = Vec::new();
 
@@ -2178,7 +2419,9 @@ impl FulltextSearchWorkload {
             self_clone.run_search_loop().await;
         }));
 
-        join_all(handles).await;
+        for result in join_all(handles).await {
+            result.unwrap();
+        }
         info!("{} workload completed", tag);
     }
 
@@ -2189,6 +2432,7 @@ impl FulltextSearchWorkload {
             {
                 let mut rng = rand::thread_rng();
                 sqls.extend(self.generate_insert_sqls(&mut rng));
+                sqls.extend(self.generate_update_sqls(&mut rng));
             }
             sqls.extend(self.generate_delete_sqls());
             match insert_delete_random_records(&tag, &self.pool, &sqls).await {
@@ -2209,7 +2453,7 @@ impl FulltextSearchWorkload {
     fn generate_insert_sqls(&self, rng: &mut ThreadRng) -> Vec<String> {
         (0..FULLTEXT_INSERT_BATCH_SIZE)
             .map(|_| {
-                let document = FulltextDocument::random(rng, self.index_mode);
+                let document = FulltextDocument::random(rng, self.index_spec.mode);
                 let created_at = document.created_at.format("%Y-%m-%d %H:%M:%S");
                 format!(
                     "INSERT INTO `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
@@ -2220,6 +2464,36 @@ impl FulltextSearchWorkload {
                     escape_sql_string(&document.tags),
                     escape_sql_string(&document.lang),
                     created_at
+                )
+            })
+            .collect()
+    }
+
+    fn generate_update_sqls(&self, rng: &mut ThreadRng) -> Vec<String> {
+        let max_id = self.max_id.load(Relaxed);
+        if max_id == 0 {
+            return Vec::new();
+        }
+
+        (0..FULLTEXT_UPDATE_BATCH_SIZE)
+            .map(|_| {
+                let id = rng.gen_range(1..=max_id);
+                let document = FulltextDocument::random(rng, self.index_spec.mode);
+                let (column, value) = match self.index_spec.mode {
+                    FulltextIndexMode::LegacySingleColumn => {
+                        ("description", document.description.as_str())
+                    }
+                    FulltextIndexMode::MultiColumn => match rng.gen_range(0..4) {
+                        0 => ("title", document.title.as_str()),
+                        1 => ("description", document.description.as_str()),
+                        2 => ("tags", document.tags.as_str()),
+                        _ => ("lang", document.lang.as_str()),
+                    },
+                };
+                format!(
+                    "UPDATE `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                    SET {column} = '{}' WHERE id = {id};",
+                    escape_sql_string(value)
                 )
             })
             .collect()
@@ -2244,9 +2518,20 @@ impl FulltextSearchWorkload {
     #[allow(unused)]
     async fn run_search_loop(&self) {
         let tag = format!("fulltext-search-{}", self.keyspace_id);
+        let mut rounds = 0;
         while self.running.get() {
             if let Err(err) = self.run_single_search_round(&tag).await {
                 error!("{} search round error: {}", tag, err);
+            }
+            rounds += 1;
+            if self.index_spec.mode == FulltextIndexMode::MultiColumn
+                && rounds % FULLTEXT_SENTINEL_VERIFY_INTERVAL_ROUNDS == 0
+            {
+                self.wait_for_current_sentinels(FULLTEXT_UPDATED_SENTINEL_QUERIES)
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("{} periodic sentinel verification failed: {:?}", tag, err)
+                    });
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
@@ -2254,14 +2539,14 @@ impl FulltextSearchWorkload {
     }
 
     async fn run_single_search_round(&self, tag: &str) -> Result<()> {
-        let (keyword, query_column, exact_filter) = {
+        let (keyword, query_fields, exact_filter) = {
             let mut rng = rand::thread_rng();
             (
                 FULLTEXT_QUERY_KEYWORDS
                     .choose(&mut rng)
                     .unwrap()
                     .to_string(),
-                self.random_query_column(&mut rng),
+                self.random_query_fields(&mut rng),
                 self.random_exact_filter(&mut rng),
             )
         };
@@ -2272,31 +2557,31 @@ impl FulltextSearchWorkload {
             .await
             .context("fulltext search begin tx")?;
         info!(
-            "{} fulltext search round, keyword={}, column={}, exact_filter={:?}",
-            tag, keyword, query_column, exact_filter
+            "{} fulltext search round, keyword={}, fields={:?}, exact_filter={:?}",
+            tag, keyword, query_fields, exact_filter
         );
-        let fts_sql = self.build_search_sql(&keyword, query_column, exact_filter.as_ref());
+        let fts_sql = self.build_search_sql(&keyword, query_fields, exact_filter.as_ref());
 
         let fts_rows = crate::sql_util::query(&fts_sql)
             .fetch_all(&mut *tx)
             .await
-            .with_context(|| format!("column search keyword {} on {}", keyword, query_column))?;
+            .with_context(|| format!("column search keyword {} on {:?}", keyword, query_fields))?;
 
         let fts_count: i64 = crate::sql_util::query(self.build_count_sql(
             &keyword,
-            query_column,
+            query_fields,
             exact_filter.as_ref(),
         ))
         .fetch_one(&mut *tx)
         .await
-        .with_context(|| format!("column count keyword {} on {}", keyword, query_column))?
+        .with_context(|| format!("column count keyword {} on {:?}", keyword, query_fields))?
         .get("cnt");
         if fts_count != fts_rows.len() as i64 {
             error!(
-                "{} fts search keyword {} on {} result count mismatch, fts count: {}, fts rows count: {}",
+                "{} fts search keyword {} on {:?} result count mismatch, fts count: {}, fts rows count: {}",
                 tag,
                 keyword,
-                query_column,
+                query_fields,
                 fts_count,
                 fts_rows.len()
             );
@@ -2305,15 +2590,15 @@ impl FulltextSearchWorkload {
                 .fetch_all(&mut *tx)
                 .await
                 .with_context(|| {
-                    format!("column search keyword {} on {}", keyword, query_column)
+                    format!("column search keyword {} on {:?}", keyword, query_fields)
                 })?;
             // Dump the inconsistent rows.
             if fts_rows.len() != new_fts_rows.len() {
                 info!(
-                    "{} fts search keyword {} on {} result count mismatch, fts rows count: {}, new fts rows count: {}",
+                    "{} fts search keyword {} on {:?} result count mismatch, fts rows count: {}, new fts rows count: {}",
                     tag,
                     keyword,
-                    query_column,
+                    query_fields,
                     fts_rows.len(),
                     new_fts_rows.len()
                 );
@@ -2331,45 +2616,53 @@ impl FulltextSearchWorkload {
             assert_eq!(
                 new_fts_rows.len(),
                 fts_count as usize,
-                "fts search keyword {} on {} result count mismatch, fts count: {}, fts rows count: {}",
+                "fts search keyword {} on {:?} result count mismatch, fts count: {}, fts rows count: {}",
                 keyword,
-                query_column,
+                query_fields,
                 fts_count,
                 new_fts_rows.len()
             );
         }
 
         info!(
-            "{} fts search keyword {} on {} result count: {}",
-            tag, keyword, query_column, fts_count
+            "{} fts search keyword {} on {:?} result count: {}",
+            tag, keyword, query_fields, fts_count
         );
 
         // For keyword "bluetooth", we query use `like` to check the result.
         if keyword == "bluetooth" {
             let escaped_keyword = escape_sql_string(&keyword);
             let exact_filter_clause = Self::build_exact_filter_clause(exact_filter.as_ref());
+            let indexed_text_expr = Self::indexed_text_expr(query_fields);
+            let like_predicate = query_fields
+                .iter()
+                .map(|field| {
+                    format!("{field} LIKE '%{escaped_keyword}%' COLLATE utf8mb4_general_ci")
+                })
+                .collect::<Vec<_>>()
+                .join(" OR ");
             let like_sql = format!(
-                "SELECT id, {column} AS indexed_text FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
-                WHERE {column} LIKE '%{keyword}%' COLLATE utf8mb4_general_ci{exact_filter_clause} \
-                ORDER BY id ASC",
-                column = query_column,
-                keyword = escaped_keyword
+                "SELECT id, {indexed_text_expr} AS indexed_text \
+                FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                WHERE ({like_predicate}){exact_filter_clause} ORDER BY id ASC"
             );
             let like_rows: Vec<_> = crate::sql_util::query(&like_sql)
                 .fetch_all(&mut *tx)
                 .await
-                .with_context(|| format!("like search keyword {} on {}", keyword, query_column))?;
+                .with_context(|| {
+                    format!("like search keyword {} on {:?}", keyword, query_fields)
+                })?;
             let like_count = like_rows.len() as i64;
 
             info!(
-                "{} like search keyword {} on {} result count: {}, fts count: {}",
-                tag, keyword, query_column, like_count, fts_count
+                "{} like search keyword {} on {:?} result count: {}, fts count: {}",
+                tag, keyword, query_fields, like_count, fts_count
             );
 
             if like_count != fts_count {
                 info!(
-                    "{} like search results for '{}' on {}:",
-                    tag, keyword, query_column
+                    "{} like search results for '{}' on {:?}:",
+                    tag, keyword, query_fields
                 );
                 for row in &like_rows {
                     let id: i64 = row.get("id");
@@ -2377,8 +2670,8 @@ impl FulltextSearchWorkload {
                     info!("  [LIKE] id={}, indexed_text={}", id, indexed_text);
                 }
                 info!(
-                    "{} fts search results for '{}' on {}:",
-                    tag, keyword, query_column
+                    "{} fts search results for '{}' on {:?}:",
+                    tag, keyword, query_fields
                 );
                 for row in &fts_rows {
                     let id: i64 = row.get("id");
@@ -2389,8 +2682,8 @@ impl FulltextSearchWorkload {
 
             assert_eq!(
                 like_count, fts_count,
-                "like search keyword {} on {} result count mismatch, fts count: {}, like count: {}",
-                keyword, query_column, fts_count, like_count
+                "like search keyword {} on {:?} result count mismatch, fts count: {}, like count: {}",
+                keyword, query_fields, fts_count, like_count
             );
         }
 
@@ -2398,12 +2691,225 @@ impl FulltextSearchWorkload {
         Ok(())
     }
 
-    fn random_query_column(&self, rng: &mut ThreadRng) -> &'static str {
-        self.index_mode.query_columns().choose(rng).unwrap()
+    async fn initialize_and_verify_sentinels(&self) -> Result<()> {
+        let insert_sql = format!(
+            "INSERT INTO `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+            (id, title, description, tags, lang, created_at) VALUES \
+            (-7, 'jointfieldsentinel', 'neutraljointdescription', 'jointtagone', 'jointlangone', NOW()), \
+            (-6, 'neutraljointtitle', 'jointfieldsentinel', 'jointtagtwo', 'jointlangtwo', NOW()), \
+            (-5, '加强文明对话 parserchecktoken', 'neutralparserdescription', 'parserchecktag', 'parserlang', NOW()), \
+            (-4, 'titleonlybefore', 'neutraldescriptionone', 'tagone', 'langone', NOW()), \
+            (-3, 'neutraltitletwo', 'descriptiononlybefore', 'tagtwo', 'langtwo', NOW()), \
+            (-2, 'exactroutesentinel', 'neutraldescriptionthree', 'tagexactone', 'langone', NOW()), \
+            (-1, 'exactroutesentinel', 'neutraldescriptionfour', 'tagexacttwo', 'langtwo', NOW())"
+        );
+        crate::sql_util::query(&insert_sql)
+            .execute(&self.pool)
+            .await
+            .context("insert fulltext sentinel rows")?;
+        self.wait_for_current_sentinels(FULLTEXT_INITIAL_SENTINEL_QUERIES)
+            .await?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin fulltext sentinel update")?;
+        for sql in [
+            format!(
+                "UPDATE `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                SET title = 'titleonlyafter' WHERE id = -4"
+            ),
+            format!(
+                "UPDATE `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                SET description = 'descriptiononlyafter' WHERE id = -3"
+            ),
+            format!(
+                "UPDATE `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                SET tags = 'tagexactafter' WHERE id = -2"
+            ),
+            format!(
+                "UPDATE `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                SET lang = 'langnew' WHERE id = -1"
+            ),
+        ] {
+            crate::sql_util::query(&sql)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("update fulltext sentinel: {sql}"))?;
+        }
+        tx.commit()
+            .await
+            .context("commit fulltext sentinel updates")?;
+
+        self.wait_for_current_sentinels(FULLTEXT_UPDATED_SENTINEL_QUERIES)
+            .await?;
+        self.verify_exact_filter_pushdown().await
+    }
+
+    async fn compact_and_verify_physical_index(&self, pd_client: Arc<dyn PdClient>) -> Result<()> {
+        trigger_manual_columnar_major_compaction(pd_client.clone(), self.keyspace_id).await;
+        self.wait_for_physical_fts_index(pd_client).await?;
+        self.wait_for_current_sentinels(FULLTEXT_UPDATED_SENTINEL_QUERIES)
+            .await
+    }
+
+    async fn wait_for_physical_fts_index(&self, pd_client: Arc<dyn PdClient>) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let (num_files, pk_total) =
+                Self::physical_fts_index_stats(pd_client.as_ref(), self.keyspace_id).await?;
+            if num_files > 0 && pk_total >= FULLTEXT_SENTINEL_ROW_COUNT {
+                info!(
+                    "physical fulltext index is ready";
+                    "keyspace_id" => self.keyspace_id,
+                    "num_files" => num_files,
+                    "pk_total" => pk_total,
+                );
+                return Ok(());
+            }
+            ensure!(
+                start.saturating_elapsed() < FULLTEXT_SENTINEL_VERIFY_TIMEOUT,
+                "physical fulltext index is not ready: num_files={num_files}, pk_total={pk_total}"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn physical_fts_index_stats(
+        pd_client: &dyn PdClient,
+        keyspace_id: u32,
+    ) -> Result<(usize, u64)> {
+        let security_mgr = pd_client.get_security_mgr();
+        let stores = pd_client
+            .get_all_stores(true)
+            .context("get stores for physical fulltext index verification")?;
+        let mut num_files = 0;
+        let mut pk_total = 0;
+        for store in stores {
+            let uri = security_mgr
+                .build_uri(format!(
+                    "{}/kvengine/keyspace/{keyspace_id}",
+                    store.status_address
+                ))
+                .context("build kvengine keyspace stats URI")?;
+            let req = || Request::get(&uri).body(Body::empty()).unwrap();
+            let response = send_request_to_store_with_retry(
+                req,
+                &store,
+                security_mgr.as_ref(),
+                REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "fetch kvengine keyspace stats from store {}",
+                    store.get_id()
+                )
+            })?;
+            let shard_stats: Vec<kvengine::ShardStats> = serde_json::from_slice(&response)
+                .with_context(|| {
+                    format!(
+                        "decode kvengine keyspace stats from store {}",
+                        store.get_id()
+                    )
+                })?;
+            for level in shard_stats.iter().flat_map(|stats| &stats.fts_levels) {
+                num_files += level.num_files;
+                pk_total += level.pk_total;
+            }
+        }
+        Ok((num_files, pk_total))
+    }
+
+    async fn verify_exact_filter_pushdown(&self) -> Result<()> {
+        for filter in [
+            FulltextExactFilter {
+                column: "tags",
+                value: "tagexactafter",
+            },
+            FulltextExactFilter {
+                column: "lang",
+                value: "langnew",
+            },
+        ] {
+            let query_sql = self.build_search_sql(
+                "exactroutesentinel",
+                FULLTEXT_TITLE_QUERY_FIELDS,
+                Some(&filter),
+            );
+            let explain_sql = format!("EXPLAIN FORMAT='brief' {query_sql}");
+            let rows = crate::sql_util::query(&explain_sql)
+                .fetch_all(&self.pool)
+                .await
+                .with_context(|| format!("explain exact fulltext filter: {filter:?}"))?;
+            let plan = rows
+                .iter()
+                .map(|row| {
+                    (0..row.columns().len())
+                        .filter_map(|column_idx| row.try_get::<String, _>(column_idx).ok())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expected_filter = format!(
+                "{} IN {}.{}.{}",
+                filter.value, COLUMNAR_DB_NAME, FULLTEXT_TABLE_NAME, filter.column
+            );
+            ensure!(
+                plan.lines().any(|line| {
+                    line.contains("textSearch:(") && line.contains(&expected_filter)
+                }),
+                "exact filter was not pushed into the fulltext query: expected {expected_filter:?}, plan:\n{plan}"
+            );
+        }
+        Ok(())
+    }
+
+    async fn wait_for_current_sentinels(&self, queries: &[FulltextExpectedQuery]) -> Result<()> {
+        self.wait_for_sentinel_queries(queries).await?;
+        self.wait_for_sentinel_queries(self.index_spec.text_parser.sentinel_queries())
+            .await
+    }
+
+    async fn wait_for_sentinel_queries(&self, queries: &[FulltextExpectedQuery]) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            match self.verify_sentinel_queries(queries).await {
+                Ok(()) => return Ok(()),
+                Err(err) if start.saturating_elapsed() < FULLTEXT_SENTINEL_VERIFY_TIMEOUT => {
+                    info!("fulltext sentinel verification is not ready"; "err" => ?err);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(err) => return Err(err).context("fulltext sentinel verification timed out"),
+            }
+        }
+    }
+
+    async fn verify_sentinel_queries(&self, queries: &[FulltextExpectedQuery]) -> Result<()> {
+        for query in queries {
+            let sql =
+                self.build_search_sql(query.keyword, query.fields, query.exact_filter.as_ref());
+            let rows = crate::sql_util::query(&sql)
+                .fetch_all(&self.pool)
+                .await
+                .with_context(|| format!("execute fulltext sentinel query: {query:?}"))?;
+            let actual_ids: Vec<i64> = rows.iter().map(|row| row.get("id")).collect();
+            ensure!(
+                actual_ids == query.expected_ids,
+                "fulltext sentinel query {query:?} returned ids {actual_ids:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn random_query_fields(&self, rng: &mut ThreadRng) -> &'static [&'static str] {
+        self.index_spec.mode.query_fields().choose(rng).unwrap()
     }
 
     fn random_exact_filter(&self, rng: &mut ThreadRng) -> Option<FulltextExactFilter> {
-        if self.index_mode == FulltextIndexMode::LegacySingleColumn {
+        if self.index_spec.mode == FulltextIndexMode::LegacySingleColumn {
             return None;
         }
 
@@ -2433,36 +2939,46 @@ impl FulltextSearchWorkload {
     fn build_search_sql(
         &self,
         keyword: &str,
-        column: &str,
+        fields: &[&str],
         exact_filter: Option<&FulltextExactFilter>,
     ) -> String {
         let escaped_keyword = escape_sql_string(keyword);
         let exact_filter_clause = Self::build_exact_filter_clause(exact_filter);
+        let indexed_text_expr = Self::indexed_text_expr(fields);
+        let field_args = fields.join(", ");
         format!(
-            "SELECT id, {column} AS indexed_text, fts_match_word('{keyword}', {column}) AS score \
+            "SELECT id, {indexed_text_expr} AS indexed_text, \
+            fts_match_word('{keyword}', {field_args}) AS score \
             FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
-            WHERE fts_match_word('{keyword}', {column}){exact_filter_clause} \
+            WHERE fts_match_word('{keyword}', {field_args}){exact_filter_clause} \
             ORDER BY id ASC",
-            keyword = escaped_keyword,
-            column = column
+            keyword = escaped_keyword
         )
     }
 
     fn build_count_sql(
         &self,
         keyword: &str,
-        column: &str,
+        fields: &[&str],
         exact_filter: Option<&FulltextExactFilter>,
     ) -> String {
         let escaped_keyword = escape_sql_string(keyword);
         let exact_filter_clause = Self::build_exact_filter_clause(exact_filter);
+        let field_args = fields.join(", ");
         format!(
             "SELECT COUNT(*) as cnt \
             FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
-            WHERE fts_match_word('{keyword}', {column}){exact_filter_clause}",
-            keyword = escaped_keyword,
-            column = column
+            WHERE fts_match_word('{keyword}', {field_args}){exact_filter_clause}",
+            keyword = escaped_keyword
         )
+    }
+
+    fn indexed_text_expr(fields: &[&str]) -> String {
+        if fields.len() == 1 {
+            fields[0].to_string()
+        } else {
+            format!("CONCAT_WS(' ', {})", fields.join(", "))
+        }
     }
 }
 

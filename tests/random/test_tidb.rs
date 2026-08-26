@@ -180,7 +180,13 @@ fn test_random_with_tidb() {
         &runtime,
         INITIAL_KEYSPACE_COUNT,
     );
-    prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
+    prepare_workloads(
+        &tc,
+        pd_client.clone(),
+        &keyspace_manager,
+        &switches,
+        &runtime,
+    );
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
     let async_handles = start_workloads(
@@ -576,6 +582,7 @@ pub(crate) fn start_components(
 
 pub(crate) fn prepare_workloads(
     tc: &TidbCluster,
+    pd_client: Arc<dyn PdClient>,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
     runtime: &Runtime,
@@ -619,6 +626,7 @@ pub(crate) fn prepare_workloads(
         info!("prepare_columnar");
         prepare_tasks.push(runtime.spawn(prepare_columnar(
             tc.clone(),
+            pd_client,
             keyspace_manager.clone(),
             first_keyspace_id,
             switches.vector_common_handle,
@@ -1207,7 +1215,7 @@ impl Switches {
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_columnar_multi_column_fulltext_workload =
-            env_switch(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY);
+            env_switch_opt(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY, 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
 
