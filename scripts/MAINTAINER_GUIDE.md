@@ -244,14 +244,12 @@ cd scripts/docker-random
 When changing `metrics/grafana/*.dashboard.py`:
 ```bash
 ./scripts/gen-tikv-details-dashboard
-# Commit the resulting tracked .json and .json.sha256 files
-
-# Generate serverless JSON and checksums locally when needed
-./scripts/gen-tikv-details-dashboard --serverless
+# Commit the resulting tracked .json and .json.sha256 files only
 ```
 
-Serverless JSON and checksum files are manual local artifacts. They are ignored
-by Git and are not validated by `scripts/check-dashboards`.
+The command also generates serverless JSON and checksum files as ignored local
+artifacts. Their checksums are validated by `scripts/check-dashboards` when the
+files are present locally.
 
 ## 6. Change management guidance
 

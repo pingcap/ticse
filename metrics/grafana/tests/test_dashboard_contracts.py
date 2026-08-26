@@ -26,8 +26,10 @@ def jq(filter_expression: str, *paths: Path) -> str:
 
 
 def setUpModule() -> None:
+    for output in (SERVERLESS_DETAILS_JSON, SERVERLESS_WORKER_JSON):
+        output.unlink(missing_ok=True)
     _ = subprocess.run(
-        [str(GENERATOR), "--serverless"],
+        [str(GENERATOR)],
         check=True,
         cwd=REPO_ROOT,
     )
