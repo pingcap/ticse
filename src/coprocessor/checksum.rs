@@ -87,6 +87,7 @@ impl<S: Snapshot> ChecksumContext<S> {
                 .collect(),
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: read_reschedule_options.range_scan(),
         });
         Ok(Self {
