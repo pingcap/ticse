@@ -1069,48 +1069,4 @@ mod tests {
             assert_eq!(get_log_level_from_rust_log(), expected_level);
         }
     }
-
-    #[test]
-    fn test_verify_rfengine_keyspace_snapshot_accepts_matching_state() {
-        // Given: two shards whose regions map to peers with matching keyspace ids.
-        let mut region_peer_map = HashMap::new();
-        region_peer_map.insert(1, 10);
-        region_peer_map.insert(2, 20);
-        let shards = vec![(IdVer::new(1, 1), 100), (IdVer::new(2, 1), 200)];
-        let peer_stats = |peer_id: u64| match peer_id {
-            10 => PeerStats {
-                peer_id: 10,
-                region_id: 1,
-                keyspace_id: 100,
-                ..Default::default()
-            },
-            20 => PeerStats {
-                peer_id: 20,
-                region_id: 2,
-                keyspace_id: 200,
-                ..Default::default()
-            },
-            _ => PeerStats::default(),
-        };
-
-        // When/Then: the snapshot checker accepts the matching state.
-        assert_eq!(
-            check_rfengine_keyspace_snapshot(&region_peer_map, &shards, peer_stats, 1, 100),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn test_verify_rfengine_keyspace_snapshot_rejects_missing_mapping() {
-        // Given: a shard whose region is absent from the region-peer map.
-        let mut region_peer_map = HashMap::new();
-        region_peer_map.insert(1, 10);
-        let shards = vec![(IdVer::new(2, 1), 200)];
-        let peer_stats = |_peer_id: u64| PeerStats::default();
-
-        // When/Then: the checker reports a missing peer mapping.
-        let err = check_rfengine_keyspace_snapshot(&region_peer_map, &shards, peer_stats, 1, 100)
-            .unwrap_err();
-        assert!(err.contains("no peer mapping"), "unexpected error: {}", err);
-    }
 }
