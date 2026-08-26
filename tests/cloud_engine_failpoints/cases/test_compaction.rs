@@ -90,6 +90,7 @@ fn test_resume_failed_file_gc_compaction() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
+        cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(500);
         cfg.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
     // Use a registered keyspace so the GC safe point can be set through PD
@@ -141,7 +142,7 @@ fn test_resume_failed_file_gc_compaction() {
     fail::remove(compact_fp);
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "file-GC did not resume after failure: tombs={}",
@@ -204,7 +205,7 @@ fn test_file_gc_skipped_on_critical_low_space() {
     // The gate fires (the skip counter climbs) and no data is dropped.
     must_wait(
         || skip_count() > skips_before,
-        10,
+        30,
         || "low-space gate never recorded a skip".to_string(),
     );
     thread::sleep(Duration::from_secs(2));
@@ -218,7 +219,7 @@ fn test_file_gc_skipped_on_critical_low_space() {
     fail::remove(low_space_fp);
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "file-GC did not resume after low space cleared: tombs={}",

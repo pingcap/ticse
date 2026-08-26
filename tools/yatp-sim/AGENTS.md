@@ -8,9 +8,11 @@ scheduler-fidelity requirements.
   linked from the README before implementing or changing scheduler behavior.
 - Update the README together with any user-visible configuration or semantic
   change.
-- Prefer production `KeyspaceMetrics` for internal scheduler measurements. Only
-  collect simulator-owned metrics when that API does not provide the required
-  data, such as whole-task latency and workload lifecycle counters.
+- Keep production `KeyspaceMetrics` installed by default so simulations retain
+  its production-path overhead. Read its fair-queue length histogram for the
+  keyspace-level queue-length report. Collect all other report metrics
+  separately in the simulator at `(keyspace, task class)` runtime scope; do
+  not use the remaining `KeyspaceMetrics` collectors as report data sources.
 - Keep report markup, CSS, and JavaScript in `templates/report.html`; do not
   move the template into Rust source.
 - Keep YATP scheduling fairness distinct from resource-control token admission,

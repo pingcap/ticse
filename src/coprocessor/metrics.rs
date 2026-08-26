@@ -4,12 +4,12 @@
 use std::{cell::RefCell, mem, sync::Arc};
 
 use collections::HashMap;
-use kvproto::{metapb, pdpb::QueryKind};
+use kvproto::pdpb::QueryKind;
 use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, util::build_key_range};
+use raftstore::store::{ReadStats, is_load_based_split_enabled, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -96,6 +96,13 @@ make_auto_flush_static_metric! {
     }
 }
 
+pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
+    matches!(
+        req_tag,
+        ReqTag::select | ReqTag::index | ReqTag::db9_select | ReqTag::db9_index
+    )
+}
+
 lazy_static! {
     pub static ref COPR_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_duration_seconds",
@@ -167,6 +174,19 @@ lazy_static! {
         "Total bytes of response body"
     )
     .unwrap();
+    pub static ref COPR_ACQUIRE_SEMAPHORE_TYPE: CoprAcquireSemaphoreTypeCounterVec =
+        register_static_int_counter_vec!(
+            CoprAcquireSemaphoreTypeCounterVec,
+            "tikv_coprocessor_acquire_semaphore_type",
+            "The acquire type of the coprocessor semaphore",
+            &["type"],
+        )
+        .unwrap();
+    pub static ref COPR_WAITING_FOR_SEMAPHORE: IntGauge = register_int_gauge!(
+        "tikv_coprocessor_waiting_for_semaphore",
+        "The number of tasks waiting for the semaphore"
+    )
+    .unwrap();
     pub static ref COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM: Histogram = register_histogram!(
         "tikv_coprocessor_remote_dag_estimate_blocks",
         "Bucketed histogram of remote dag estimate blocks",
@@ -190,6 +210,11 @@ lazy_static! {
         "tikv_coprocessor_remote_fallback_total",
         "Total number of remote coprocessor requests that fall back to local execution",
         &["reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_topn_paging_rewrite_total",
+        "Total number of remote TopN requests whose paging size is rewritten before dispatch",
     )
     .unwrap();
     pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
@@ -220,9 +245,21 @@ lazy_static! {
         auto_flush_from!(MEM_LOCK_CHECK_HISTOGRAM_VEC, MemLockCheckHistogramVec);
 }
 
+make_static_metric! {
+    pub label_enum AcquireSemaphoreType {
+        unacquired,
+        acquired,
+    }
+
+    pub struct CoprAcquireSemaphoreTypeCounterVec: IntCounter {
+        "type" => AcquireSemaphoreType,
+    }
+}
+
 pub struct CopLocalMetrics {
     local_scan_details: HashMap<ReqTag, Statistics>,
     local_read_stats: ReadStats,
+    read_stats_window_start: tikv_util::time::Instant,
 }
 
 impl CopLocalMetrics {
@@ -237,6 +274,7 @@ thread_local! {
         CopLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats: ReadStats::default(),
+            read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
 }
@@ -274,6 +312,9 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     TLS_COP_METRICS.with(|m| {
         // Flush Prometheus metrics
         let mut m = m.borrow_mut();
+        let now = tikv_util::time::Instant::now_coarse();
+        let report_interval = now.saturating_duration_since(m.read_stats_window_start);
+        m.read_stats_window_start = now;
 
         for (req_tag, stat) in m.local_scan_details.drain() {
             for (cf, cf_details) in stat.details_enum().iter() {
@@ -289,8 +330,8 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
-            let mut read_stats = ReadStats::default();
-            mem::swap(&mut read_stats, &mut m.local_read_stats);
+            let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
     });
@@ -326,18 +367,17 @@ pub fn tls_collect_read_flow(
     });
 }
 
-pub fn tls_collect_query(
-    region_id: u64,
-    peer: &metapb::Peer,
-    start_key: &[u8],
-    end_key: &[u8],
-    reverse_scan: bool,
-) {
+pub fn tls_collect_query(region_id: u64, start_key: &[u8], end_key: &[u8], reverse_scan: bool) {
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        let key_range = build_key_range(start_key, end_key, reverse_scan);
-        m.local_read_stats
-            .add_query_num(region_id, peer, key_range, QueryKind::Coprocessor);
+        if is_load_based_split_enabled() {
+            let key_range = build_key_range(start_key, end_key, reverse_scan);
+            m.local_read_stats
+                .add_query_num(region_id, key_range, QueryKind::Coprocessor);
+        } else {
+            m.local_read_stats
+                .add_query_count(region_id, QueryKind::Coprocessor, 1);
+        }
     });
 }
 

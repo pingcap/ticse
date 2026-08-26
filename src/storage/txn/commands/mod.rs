@@ -619,6 +619,8 @@ pub struct WriteContext<'a, L: LockManager> {
     pub lock_mgr: &'a L,
     pub concurrency_manager: ConcurrencyManager,
     pub extra_op: ExtraOp,
+    /// EXTRA_CF scan mode captured when the scheduler starts this command.
+    pub extra_cf_scan_mode: crate::storage::config::ExtraCfScanMode,
     pub statistics: &'a mut Statistics,
     pub async_apply_prewrite: bool,
     pub txn_status_cache: &'a TxnStatusCache,
@@ -854,6 +856,25 @@ pub trait WriteCommand<S: Snapshot, L: LockManager>: CommandExt {
 
 #[macro_export]
 macro_rules! command_process_write {
+    ($cmd:expr, $snapshot:expr, $context:expr, $sample:expr) => {{
+        if $snapshot.is_sync() {
+            if let Some(sample) = $sample.as_mut() {
+                let _guard = sample.observe_cpu();
+                $cmd.process_write($snapshot, $context)
+            } else {
+                $cmd.process_write($snapshot, $context)
+            }
+        } else {
+            let task = async { $cmd.process_write_async($snapshot, $context).await };
+            if let Some(sample) = $sample.as_mut() {
+                let (cpu_time, res) = sample.observe_cpu_async(task).await;
+                sample.add_cpu_time(cpu_time);
+                res
+            } else {
+                task.await
+            }
+        }
+    }};
     ($cmd:expr, $snapshot:expr, $context:expr) => {{
         if $snapshot.is_sync() {
             $cmd.process_write($snapshot, $context)
@@ -888,6 +909,7 @@ pub mod test_util {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1028,6 +1050,7 @@ pub mod test_util {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1053,6 +1076,7 @@ pub mod test_util {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),

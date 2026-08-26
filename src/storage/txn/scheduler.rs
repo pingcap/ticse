@@ -37,8 +37,8 @@ use std::{
 use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
-use crossbeam::utils::CachePadded;
-use engine_traits::CF_LOCK;
+use crossbeam::{atomic::AtomicCell, utils::CachePadded};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
 use kvengine::ToEncryptionState;
 use kvproto::{
@@ -62,6 +62,7 @@ use smallvec::{SmallVec, smallvec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
     deadline::Deadline,
+    quota_limiter::QuotaLimiter,
     sys::thread::ThreadBuildWrapper,
     time::{Instant, duration_to_sec},
     timer::GLOBAL_TIMER_HANDLE,
@@ -82,7 +83,7 @@ use crate::{
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
         PessimisticLockKeyResult, PessimisticLockResults,
-        config::Config,
+        config::{Config, ExtraCfScanMode},
         errors::SharedError,
         get_priority_tag,
         kv::{
@@ -373,6 +374,8 @@ struct SchedulerInner<L: LockManager> {
 
     concurrency_manager: ConcurrencyManager,
 
+    extra_cf_scan_mode: AtomicCell<ExtraCfScanMode>,
+
     pipelined_pessimistic_lock: Arc<AtomicBool>,
 
     in_memory_pessimistic_lock: Arc<AtomicBool>,
@@ -387,6 +390,8 @@ struct SchedulerInner<L: LockManager> {
     resource_tag_factory: ResourceTagFactory,
 
     lock_wait_queues: LockWaitQueues<L>,
+
+    quota_limiter: Option<Arc<QuotaLimiter>>,
 
     feature_gate: FeatureGate,
 
@@ -635,6 +640,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         flow_controller: Arc<FlowController>,
         _reporter: R,
         resource_tag_factory: ResourceTagFactory,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
         feature_gate: FeatureGate,
         scheduler_pool: SchedulerPool,
         region_info_accessor: Option<RegionInfoAccessor>,
@@ -687,6 +693,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             background_pool: Arc::new(background_pool.into()),
             lock_mgr,
             concurrency_manager,
+            extra_cf_scan_mode: AtomicCell::new(config.extra_cf_scan_mode()),
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
             in_memory_pessimistic_lock: dynamic_configs.in_memory_pessimistic_lock,
             enable_async_apply_prewrite: config.enable_async_apply_prewrite,
@@ -699,6 +706,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             flow_controller,
             resource_tag_factory,
             lock_wait_queues,
+            quota_limiter,
             feature_gate,
             region_info_accessor,
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
@@ -728,6 +736,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     pub fn scale_pool_size(&self, pool_size: usize) {
         self.inner.scale_pool_size(pool_size);
+    }
+
+    /// Returns the EXTRA_CF scan mode used by new commands on this scheduler.
+    pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
+        self.inner.extra_cf_scan_mode.load()
+    }
+
+    /// Updates the EXTRA_CF scan mode for new commands on this scheduler.
+    /// Commands already being processed keep the mode captured in their
+    /// `WriteContext`.
+    pub fn set_extra_cf_scan_mode(&self, mode: ExtraCfScanMode) {
+        self.inner.extra_cf_scan_mode.store(mode);
     }
 
     pub fn get_max_txn_file_locks_per_region(&self) -> usize {
@@ -832,7 +852,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 })
                 .flatten()
                 .unwrap_or(region.is_leader());
-                if is_leader {
+                // Let Snap trigger a cold-follower probe or campaign.
+                if is_leader || region.is_cold_peer {
                     return Ok(());
                 }
                 let mut not_leader_err = kvproto::errorpb::Error::default();
@@ -1702,6 +1723,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
         tikv_util::set_current_region(region_id);
+        let quota_limiter = self.inner.quota_limiter.clone();
+        let mut quota_sample = quota_limiter
+            .as_ref()
+            .map(|limiter| limiter.new_sample(true));
+        let write_bytes = quota_limiter.as_ref().map_or(0, |_| task.cmd.write_bytes());
         let tag = task.cmd.tag();
         let cid = task.cid;
         let tracker = task.tracker;
@@ -1719,18 +1745,37 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_mgr: &self.inner.lock_mgr,
                 concurrency_manager,
                 extra_op: task.extra_op,
+                extra_cf_scan_mode: self.extra_cf_scan_mode(),
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
                 txn_status_cache: &self.inner.txn_status_cache,
             };
             let begin_instant = Instant::now();
-            let res =
-                command_process_write!(task.cmd, snapshot, context).map_err(StorageError::from);
+            let res = command_process_write!(task.cmd, snapshot, context, quota_sample)
+                .map_err(StorageError::from);
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
                 .observe(begin_instant.saturating_elapsed_secs());
             res
         };
+
+        if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
+            if write_result.is_ok() {
+                // This is intentionally approximate for error requests and
+                // in-memory pessimistic locks, matching the legacy limiter.
+                sample.add_write_bytes(write_bytes);
+            }
+            let read_bytes = statistics.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
+                + statistics.cf_statistics(CF_LOCK).flow_stats.read_bytes
+                + statistics.cf_statistics(CF_WRITE).flow_stats.read_bytes;
+            sample.add_read_bytes(read_bytes);
+            let quota_delay = quota_limiter.consume_sample(sample, true).await;
+            if !quota_delay.is_zero() {
+                TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                    .get(tag)
+                    .inc_by(quota_delay.as_micros() as u64);
+            }
+        }
 
         let WriteResult {
             ctx,
@@ -2567,7 +2612,7 @@ mod tests {
         config::UnifiedReadPoolConfig,
         read_pool::build_tokio_pool,
         storage::{
-            RocksEngine, TestEngineBuilder, TxnStatus,
+            BTreeEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
             lock_manager::{MockLockManager, WaitTimeout},
             mvcc::{self, Mutation},
@@ -2585,7 +2630,7 @@ mod tests {
     }
 
     // TODO(cosven): use this in the following test cases to reduce duplicate code.
-    fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+    fn new_test_scheduler() -> (Scheduler<BTreeEngine, MockLockManager>, BTreeEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
@@ -2610,6 +2655,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
@@ -2621,7 +2667,7 @@ mod tests {
     fn new_test_scheduler_with_pending_write_threshold(
         threshold: usize,
         worker_pool_size: usize,
-    ) -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+    ) -> (Scheduler<BTreeEngine, MockLockManager>, BTreeEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
@@ -2646,6 +2692,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
@@ -2730,6 +2777,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2800,6 +2848,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(read_pool),
                 None,
@@ -2982,6 +3031,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3091,6 +3141,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3159,6 +3210,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3230,6 +3282,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3429,6 +3482,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,

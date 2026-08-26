@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextvars
 import re
+from contextlib import contextmanager
 from typing import Optional, Union
 
 import attr
@@ -46,6 +48,45 @@ _INSTANCE_OR_WORKER_RE = re.compile(
 )
 # Used in use_shared_pool_selector,
 _TIDB_CLUSTER_SELECTOR_RE = re.compile(r"^\s*tidb_cluster(_id)?\s*(=~|=|!=|!~).*$")
+
+
+@attr.s(frozen=True)
+class PromQLPolicy:
+    """Implicit label selectors applied while constructing PromQL expressions."""
+
+    default_label_selectors: tuple[str, ...] = attr.ib(converter=tuple)
+    shared_pool_selector: Optional[str] = attr.ib(default=None)
+
+
+STANDARD_PROMQL_POLICY = PromQLPolicy(
+    default_label_selectors=(
+        r'k8s_cluster="$k8s_cluster"',
+        r'tidb_cluster="$tidb_cluster"',
+        r'instance=~"${instance:regex}"',
+        r'instance=~"${worker_instance:regex}"',
+    ),
+    shared_pool_selector=r'sharedpool_id="$tidb_cluster"',
+)
+SERVERLESS_PROMQL_POLICY = PromQLPolicy(
+    default_label_selectors=(
+        r'instance=~"${instance:regex}"',
+        r'instance=~"${worker_instance:regex}"',
+    ),
+)
+_active_promql_policy = contextvars.ContextVar(
+    "active_promql_policy", default=STANDARD_PROMQL_POLICY
+)
+
+
+@contextmanager
+def use_promql_policy(policy: PromQLPolicy):
+    """Use a PromQL policy for expressions created within this context."""
+
+    token = _active_promql_policy.set(policy)
+    try:
+        yield
+    finally:
+        _active_promql_policy.reset(token)
 
 
 @attr.s
@@ -96,13 +137,11 @@ class Expr(object):
     label_selectors: list[str] = attr.ib(default=[], validator=instance_of(list))
     by_labels: list[str] = attr.ib(default=[], validator=instance_of(list))
     default_label_selectors: list[str] = attr.ib(
-        default=[
-            r'k8s_cluster="$k8s_cluster"',
-            r'tidb_cluster="$tidb_cluster"',
-            r'instance=~"${instance:regex}"',
-            r'instance=~"${worker_instance:regex}"',
-        ],
+        factory=lambda: list(_active_promql_policy.get().default_label_selectors),
         validator=instance_of(list),
+    )
+    shared_pool_selector: Optional[str] = attr.ib(
+        factory=lambda: _active_promql_policy.get().shared_pool_selector,
     )
     skip_default_instance: bool = attr.ib(default=False, validator=instance_of(bool))
     use_shared_pool: bool = attr.ib(default=False, validator=instance_of(bool))
@@ -122,12 +161,11 @@ class Expr(object):
                 l for l in label_selectors if not _INSTANCE_OR_WORKER_RE.match(l)
             ]
         if self.use_shared_pool:
-            # Use sharedpool_id="$tidb_cluster" instead of tidb_cluster="$tidb_cluster"
-            # This is needed to show metrics across keyspaces in next gen deployment.
             label_selectors = [
                 l for l in label_selectors if not _TIDB_CLUSTER_SELECTOR_RE.match(l)
             ]
-            label_selectors.append(r'sharedpool_id="$tidb_cluster"')
+            if self.shared_pool_selector is not None:
+                label_selectors.append(self.shared_pool_selector)
         label_selectors = label_selectors + self.label_selectors
 
         assert all(
@@ -773,15 +811,17 @@ def template(
     multi=False,
     include_all=False,
     all_value=None,
+    label=None,
+    refresh=2,
 ) -> Template:
     return Template(
         dataSource=data_source,
         hide=hide,
-        label=name,
+        label=name if label is None else label,
         multi=multi,
         name=name,
         query=query,
-        refresh=2,
+        refresh=refresh,
         sort=1,
         type=type,
         useTags=False,
@@ -870,7 +910,7 @@ def timeseries_panel(
     )
 
 
-def yaxis(format: str, log_base=1) -> YAxis:
+def yaxis(format: str, log_base=1, decimals: Optional[int] = None) -> YAxis:
     assert format not in [
         UNITS.BYTES,
         UNITS.BITS,
@@ -886,7 +926,7 @@ def yaxis(format: str, log_base=1) -> YAxis:
         UNITS.TERA_BYTES_SEC,
         UNITS.PETA_BYTES_SEC,
     ], "Must not use SI bytes"
-    return YAxis(format=format, logBase=log_base)
+    return YAxis(format=format, logBase=log_base, decimals=decimals)
 
 
 def yaxes(left_format: str, right_format: Optional[str] = None, log_base=1) -> YAxes:
@@ -1061,16 +1101,19 @@ def heatmap_panel(
     metric: str,
     description=None,
     label_selectors: list[str] = [],
-    yaxis=yaxis(UNITS.NO_FORMAT),
+    y_axis=None,
     tooltip=Tooltip(shared=True, valueType="individual"),
     color=heatmap_color(),
-    decimals=1,
     data_source=DATASOURCE,
     skip_default_instance=False,
 ) -> Panel:
     assert metric.endswith(
         "_bucket"
     ), f"'{metric}' should be a histogram metric with '_bucket' suffix"
+    # Build a fresh YAxis per call. A shared default object would be mutated across
+    # panels (e.g. via decimals), so later heatmaps would inherit earlier settings.
+    if y_axis is None:
+        y_axis = yaxis(UNITS.NO_FORMAT, decimals=1)
     t = target(
         expr=expr_sum_increase(
             metric,
@@ -1083,14 +1126,12 @@ def heatmap_panel(
     t.format = "heatmap"
     # Heatmap target legendFormat should be "{{le}}"
     t.legendFormat = "{{le}}"
-    # Overrides yaxis decimal places.
-    yaxis.decimals = decimals
     return Heatmap(
         title=title,
         dataSource=data_source,
         description=description,
         targets=[t],
-        yAxis=yaxis,
+        yAxis=y_axis,
         color=color,
         dataFormat="tsbuckets",
         yBucketBound="upper",
@@ -1263,7 +1304,7 @@ def heatmap_panel_graph_panel_histogram_quantile_pairs(
         heatmap_panel(
             title=heatmap_title,
             description=heatmap_description,
-            yaxis=yaxis(format=yaxis_format),
+            y_axis=yaxis(format=yaxis_format, decimals=1),
             metric=f"{metric}_bucket",
             label_selectors=label_selectors,
             skip_default_instance=skip_default_instance,

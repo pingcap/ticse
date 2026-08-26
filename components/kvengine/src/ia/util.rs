@@ -603,9 +603,7 @@ impl IaManagerOptionsBuilder {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
-    #[online_config(skip)]
     pub mem_cap: AbsoluteOrPercentSize,
-    #[online_config(skip)]
     pub disk_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub segment_size: i64,

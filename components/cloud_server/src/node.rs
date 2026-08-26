@@ -21,8 +21,8 @@ use resource_metering::{CollectorRegHandle, ResourceTagFactory};
 use rfstore::{
     RaftRouter,
     store::{
-        self, Engines, PdTask, RaftBatchSystem, Transport, TxnFileLockResolveScheduler,
-        initial_region, store_fsm::StoreMeta,
+        self, AutoSplitController, Engines, PdTask, RaftBatchSystem, Transport,
+        TxnFileLockResolveScheduler, initial_region, store_fsm::StoreMeta,
     },
 };
 use tikv::{
@@ -34,7 +34,10 @@ use tikv::{
         txn::flow_controller::FlowController,
     },
 };
-use tikv_util::worker::{LazyWorker, Worker};
+use tikv_util::{
+    quota_limiter::QuotaLimiter,
+    worker::{LazyWorker, Worker},
+};
 
 use super::{RaftKv, server::Result};
 
@@ -54,10 +57,11 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     flow_controller: Arc<FlowController>,
     reporter: R,
     resource_tag_factory: ResourceTagFactory,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
     feature_gate: FeatureGate,
     region_info_accessor: Option<RegionInfoAccessor>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
-    let store = Storage::from_engine(
+    let store = Storage::from_engine_with_quota(
         engine,
         config,
         read_pool,
@@ -68,6 +72,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         flow_controller,
         reporter,
         resource_tag_factory,
+        quota_limiter,
         feature_gate,
         region_info_accessor,
     )?;
@@ -174,6 +179,7 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = self.id();
@@ -209,6 +215,7 @@ impl Node {
             concurrency_manager,
             resource_controller,
             health_controller,
+            auto_split_controller,
             collector_reg_handle,
         )?;
 
@@ -386,6 +393,7 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
@@ -413,6 +421,7 @@ impl Node {
             health_controller,
             concurrency_manager,
             resource_controller,
+            auto_split_controller,
             collector_reg_handle,
         )?;
         Ok(())

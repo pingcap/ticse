@@ -10,7 +10,6 @@ testexport = []
 [dependencies]
 api_version = { workspace = true }
 async-trait = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 enum_dispatch = { workspace = true }
 error_code = { workspace = true }

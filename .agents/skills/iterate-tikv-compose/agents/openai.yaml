@@ -1,0 +1,4 @@
+interface:
+  display_name: "TiKV Compose Iteration"
+  short_description: "Build and debug TiKV in compose"
+  default_prompt: "Use $iterate-tikv-compose to build a local TiKV image, refresh the compose cluster, and debug failures."

@@ -16,7 +16,7 @@ use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
 use rfstore::store::{
     RaftBatchSystem, StoreMeta, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
-    config_manager::RfstoreConfigManager,
+    config_manager::RfstoreConfigManager, worker::AutoSplitController,
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
@@ -108,6 +108,7 @@ fn test_rfstore_online_config() {
             HealthController::default(),
             cm,
             resource_controller,
+            AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
         )
         .unwrap();
@@ -141,6 +142,17 @@ fn test_rfstore_online_config() {
         update_config(&mut rfstore_cfg_mgr, cfg.0, cfg.1);
         recv_config_update(&raft_receiver, "raft worker");
         recv_config_update(&io_receiver, "io worker");
+    }
+
+    for policy in ["enable-follower", "enabled", "enable-follower"] {
+        let cold_region_change =
+            [("policy".to_owned(), ConfigValue::String(policy.to_owned()))].into();
+        update_config(
+            &mut rfstore_cfg_mgr,
+            "cold_region",
+            ConfigValue::Module(cold_region_change),
+        );
+        recv_config_update(&raft_receiver, "raft worker");
     }
 
     let apply_pool = rfstore_cfg_mgr.apply_pool();

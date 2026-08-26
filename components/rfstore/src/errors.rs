@@ -146,6 +146,9 @@ pub enum Error {
     #[error("SstImporter {0}")]
     SstImporter(#[from] sst_importer::Error),
 
+    #[error("Legacy SST {0}")]
+    LegacySst(#[from] legacy_sst::Error),
+
     #[error("txn types {0}")]
     TxnTypes(#[from] txn_types::Error),
 
@@ -177,6 +180,12 @@ pub enum Error {
 
     #[error("Key errors {0:?}")]
     KeyErrors(Vec<kvproto::kvrpcpb::KeyError>),
+
+    #[error("mismatch peer id {} != {}", .request_peer_id, .store_peer_id)]
+    MismatchPeerId {
+        request_peer_id: u64,
+        store_peer_id: u64,
+    },
 }
 
 impl From<Error> for errorpb::Error {
@@ -303,6 +312,15 @@ impl From<Error> for errorpb::Error {
             Error::DeadlineExceeded => {
                 set_deadline_exceeded_busy_error(&mut errorpb);
             }
+            Error::MismatchPeerId {
+                request_peer_id,
+                store_peer_id,
+            } => {
+                let mut e = errorpb::MismatchPeerId::default();
+                e.set_request_peer_id(request_peer_id);
+                e.set_store_peer_id(store_peer_id);
+                errorpb.set_mismatch_peer_id(e);
+            }
             _ => {}
         };
 
@@ -339,10 +357,12 @@ impl ErrorCodeExt for Error {
             Error::Encryption(e) => e.error_code(),
             Error::DataIsNotReady { .. } => error_code::raftstore::DATA_IS_NOT_READY,
             Error::DeadlineExceeded => error_code::raftstore::DEADLINE_EXCEEDED,
+            Error::MismatchPeerId { .. } => error_code::raftstore::MISMATCH_PEER_ID,
 
             Error::Other(_) => error_code::raftstore::UNKNOWN,
             Error::SendPeerMsgError(_) => error_code::raftstore::UNKNOWN,
             Error::SstImporter(e) => e.error_code(),
+            Error::LegacySst(_) => error_code::raftstore::UNKNOWN,
             Error::TxnTypes(e) => e.error_code(),
             Error::IngestOverlap { .. } => error_code::raftstore::UNKNOWN,
             Error::CompactionOverlap { .. } => error_code::raftstore::UNKNOWN,

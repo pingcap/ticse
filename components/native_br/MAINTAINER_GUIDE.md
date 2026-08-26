@@ -29,7 +29,8 @@ object storage via HTTP and gRPC entrypoints.
         | (cluster meta)  |         | (rfengine, kv)   |
         +--------+--------+         +--------+---------+
                  |                           |
-                 | lightweight backup RPC    | /rfengine/backup
+                 | lightweight backup RPC    | /rfengine/backup + flush
+                 |                            | runtime DFS worker control
                  | (meta, GC safepoint)      |
                  v                           v
             +----+-------------------------------+
@@ -102,7 +103,14 @@ The interfaces and failure modes shape many design choices.
   - Used for restoring PD state in a fresh cluster.
 
 - **Store status HTTP**
-  - `/rfengine/backup`: trigger store-side lightweight backup.
+  - `/config`: enable or disable lightweight backup with the
+    `rfengine.lightweight-backup` field.
+  - `GET /rfengine/dfs_worker`: poll the normal DFS worker.
+  - There is no cloud-worker cluster proxy for these two store APIs; external
+    control planes fan out and aggregate them directly.
+  - `/rfengine/backup`: capture a store-local lightweight-backup WAL boundary.
+  - `/rfengine/flush_wal`: make prior captured WAL boundaries durable before
+    cluster metadata publication.
   - `/rfengine/wal_chunk`: fetch online WAL chunk (tail of epoch).
   - `/restore-shard`: restore snapshot data to a region.
   - `/kvengine/files_with_type`: list file IDs by type for throttling.
@@ -136,6 +144,19 @@ This is the only "map" section; details are elsewhere.
 
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
+
+### Backup request ownership invariant
+
+The current deployment routes cluster backup requests to one designated cloud
+worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
+Temporary DFS-worker enablement still uses the ordinary instant-backup path and
+therefore enters the same `BackupRunner` queue; there is no separate on-demand
+backup entry point.
+
+The worker protects second-based backup names within that owner. If backup
+routing is changed to allow multiple owners, equivalent cluster-wide
+coordination is required first.
+
 ## Lightweight backup: correctness and operational behavior
 
 Lightweight backup is the "source of truth" for restore flows in this crate.
@@ -145,17 +166,21 @@ silent data loss.
 ### High-level sequence
 
 ```
-backup_worker -> backup_cluster -> backup_stores -> /rfengine/backup
+backup entry -> backup_stores -> /rfengine/backup
              \-> backup_pd_keyspace_meta (etcd)
              \-> write ClusterBackupMeta to S3
-             \-> update GC service safe point
 ```
 
 Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
-- **GC safe point update after success**: The safe point is only moved
-  after the backup completes, so failed backups do not block GC.
+- **GC protection follows the entry point**:
+  - `backup_cluster` advances the shared native-BR service safepoint only after
+    a successful backup.
+  - A periodic `BackupWorker` attempts to pin that shared service at
+    initialization and advances it after successful batches. When periodic
+    backup is disabled, instant requests do not manage the shared service
+    safepoint.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -163,9 +188,6 @@ Key design choices:
 
 `backup_cluster` drives the core flow and writes the meta file.
 Important logic that often surprises maintainers:
-- **Service safe point update** happens after a successful backup.
-  This means the first backup is not immediately usable for restore,
-  because the safe point was not set before it.
 - **Tolerated store errors** are allowed to a configured limit.
   The backup meta records tolerated stores to inform later restore logic.
 - **Missing stores are detected after fan-out** by comparing PD store
@@ -182,6 +204,11 @@ Why tolerate store errors at all?
 - A single store can be transiently unavailable.
 - It is better to succeed with metadata that declares partial coverage
   than to fail and block all backup progress.
+
+A caller that temporarily enables DFS workers uses the same ordinary instant
+backup and `/rfengine/backup` fan-out. The cloud-worker instant-backup endpoint
+issues the existing cluster WAL Flush before returning; native_br has no
+dedicated on-demand path or per-store flush mode.
 
 ### backup_pd_keyspace_meta and etcd behavior
 
@@ -225,19 +252,19 @@ Why use several explicit PD paths?
 ### Backup naming and conflict avoidance
 
 Incremental backup files are named by UTC second.
-Two subtle safeguards exist:
-- `backup_worker` enforces `MIN_BACKUP_INTERVAL` to avoid same-second names.
-- Batches are merged so requests within the same window share the same backup.
+`BackupWorker` serializes periodic and instant requests and retries a batch when
+its name matches the last successful backup. Client-composed temporary
+enablement uses this same queue.
 
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
 ### Backup worker batching and delay
 
-The worker exists because callers need a cheap "instant backup" API.
-Its behavior is more nuanced than it looks:
+The worker coordinates instant and periodic requests:
 - **batch_interval** controls when a batch is collected.
-- **backup_delay** defers execution to allow WAL flush to complete.
+- **backup_delay** defers instant and periodic batch execution to allow WAL
+  flush to complete.
 - **periodic_backup_interval** injects periodic requests into the queue.
 
 Why introduce a delay at all?
@@ -255,6 +282,23 @@ so that higher-level logic can decide to tolerate or retry.
 In the worker:
 - Errors are returned to all batched requests.
 - The worker itself keeps running; it is meant to be long-lived.
+
+## Offline packed backup
+
+`PackContext::create_from_config`, used by the CLI and worker, resolves the
+requested keyspace from `ClusterBackupMeta` without contacting live PD and
+accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
+`create_from_env` constructor relies on its caller to provide an offline client
+and a validated keyspace. New manifests retain the raw backed-up PD keyspace
+metadata while continuing to populate the legacy ID and name fields.
+Bulk metadata lookup for descriptive listing skips records that cannot be
+parsed and returns their count; exact-target lookup remains fail-closed.
+
+Offline file IDs come from a local TSO. New KVEngine files are written to the
+`new_tables` overlay, leaving source backup objects unchanged. For normal
+backups, packing disables online WAL fallback and aborts before publishing the
+manifest when DFS does not cover the backup offset. Archive-backed packing
+relies on the archive index's completeness invariant.
 
 ## Full restore: store and PD recovery
 
@@ -330,6 +374,23 @@ Cross-keyspace restore rewrites the keyspace prefix in range boundaries
 and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
+
+Source and target names are resolved with `PdClient::load_keyspace`, which
+rejects returned metadata with a different name before its ID is exposed. This
+keeps restore independent of the PD HTTP control endpoint; `PdControl` remains
+responsible for operations that only have a REST control-plane API, such as
+region and placement changes.
+
+For metadata-based CMEK, restore outside the same-cluster in-place path
+republishes the source encryption meta under a new file ID allocated by the
+target PD before sending snapshots.
+The keyspace lineage and key material are unchanged; only the current meta file
+ID advances. This keeps the restored file ID newer than metadata previously
+allocated by the target PD, which preserves TiFlash's monotonic file-ID
+expectation when an empty target was initialized with CMEK before restore.
+Target lifecycle and encryption-mode compatibility remain control-plane
+responsibilities. After snapshots are retained, the existing restore flow
+synchronizes the target CMEK config from the republished metadata.
 
 ### BackupCluster: shared state and invariants
 
@@ -471,6 +532,51 @@ Truncation is applied to shards where `max_ts >= truncate_ts`:
 Truncation happens after lock resolution to avoid dropping locks
 that are needed to resolve committed transactions.
 
+### Online snapshot source
+
+`online_snapshot.rs` supplies a live-source adapter for near-current branches.
+It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
+the selected `branch_ts`, prepares only current leader Stores with the existing
+backup-ts barrier, and captures every source Region from its leader. A leader
+transfer lazily prepares another initially fenced Store before retrying capture.
+Fence acquisition records all TiKV Store IDs known to PD, including tombstones.
+If a new Store ID appears before capture completes or before final retention
+completes, the attempt fails and retries from scratch. The fenced Store set is
+immutable for the attempt; a leader outside it has no local fence, so the
+Store-side capture or file-reference endpoint rejects it.
+Prepare and fence success is determined only by the HTTP status. Capture
+validation uses the Region/version/range, paired data sequence, and V3
+memtable format carried by the payload rather than echoed response headers.
+`online-snapshot-capture-concurrency` limits only concurrent Region payload
+capture; completed payloads are still retained until the temporary engine is
+materialized, so worker memory sizing remains an independent concern.
+
+Captured full-CF memtables and immutable-file metadata are loaded into one
+temporary KVEngine. Online restore constructs that engine directly rather than
+through the packed-backup constructor: packed inputs have already resolved
+locks, while online restore must load every L0/lock-CF file before running
+`LockResolver`. The captured snapshot's `TXN_FILE_REF` property reloads
+unresolved txn-file locks, while committed txn files attached to WRITE_CF
+memtables remain in the V3 memtable payload. Captured memtables are installed
+directly in KVEngine shards; their shard metadata remains owned by
+`MetaApplier` until the shared flush completes. From `LockResolver` onward, the
+normal flush, truncation, target alignment, `RestoreShard`, and retain pipeline
+is reused. One in-memory hard deadline covers capture through final retention;
+it is never persisted.
+The online adapter does not clear or rebuild schema, vector, or FTS metadata;
+timestamp correctness for those structures remains in the restore path shared
+with PITR.
+Every cross-keyspace restore synchronizes the target PD encryption config to
+the complete restored source mode, including legacy and plaintext, so future
+target files remain readable with the restored shard properties. In-place
+Normal/PITR restore keeps its established behavior of patching the target only
+for exported metadata encryption.
+
+After target restore, a second metadata-only source dump enumerates current
+typed file references, including txn chunks from `TXN_FILE_REF`. The retain
+filter processes only `R_target - S_source`; any dump or coverage validation
+error safely falls back to all of `R_target`.
+
 ### Region pre-splitting and scatter
 
 Before snapshot restore, target regions are split to match backup shards.
@@ -501,17 +607,37 @@ attempts (splits, merges, leadership changes).
 For each target region, a new `ShardMeta` is constructed:
 - File lists are filtered by overlap with the target range.
 - Properties are merged with a helper to keep metadata consistent.
-- Schema files are rewritten with `restore_version` and target keyspace ID.
+- The schema version effective at `truncate_ts` is read from the backup
+  keyspace's TiDB meta KV using MVCC snapshot reads.
+- If that version matches the backup schema file with the largest file ID, the
+  file is reused after rewriting `restore_version` and target keyspace ID.
+- If the versions differ, the schema is fully rebuilt from the backup meta KV
+  at `truncate_ts`.
+- One prepared schema file is shared by all target regions.
 
 Why rewrite schema files?
 - Schema versioning is used to guard columnar and indexing metadata.
-- A restore must produce a consistent schema view for the target keyspace.
+- A restore must produce the schema view at `truncate_ts`, not the newer view
+  represented by the backup-time schema file.
 
 Columnar and vector index metadata:
 - Columnar L0 lists are filtered to only include files in range.
 - Vector index files are grouped by table/column/index ID.
 - Missing columnar or vector files can trigger a reset to avoid
   restoring inconsistent metadata.
+- PiTR decides derived-metadata retention before truncate rewrites allocate new
+  file IDs. A Shard keeps columnar metadata only when its columnar table IDs
+  match schema-at-T and every source columnar file ID is at or before
+  `truncate_ts`; otherwise columnar, FTS, and vector metadata are reset
+  together.
+- With reusable columnar state, FTS is retained as a Shard-wide unit only when
+  its tracked definitions match schema-at-T and all source FTS files are at or
+  before `truncate_ts`. Vector retention is decided independently for each
+  logical `(table_id, index_id, column_id)` index.
+- A target Region may reuse a range-filtered subset of one backup Shard.
+  Derived metadata is conservatively reset when it spans multiple backup
+  Shards, because their coverage watermarks cannot be combined here without
+  reconstructing pending work.
 
 ### Snapshot restore requests
 
@@ -538,10 +664,13 @@ Calibration is designed to be conservative:
 
 ### Retaining restored files in object storage
 
-After a successful restore, all referenced SST/metadata files are
-explicitly "retained" in object storage.
+After a successful ordinary restore, all referenced SST/metadata files are
+explicitly "retained" in object storage. Online snapshot restore may first
+subtract files still referenced by the fenced source keyspace.
 This is a guard against external cleanup policies that might
 otherwise delete files still needed by CSE nodes.
+The newly written schema-at-T file is retained explicitly because it is not
+part of the source shard file inventory.
 
 ## WAL collection and replay
 
@@ -645,6 +774,11 @@ Empty archive input is a no-op, not an archive failure:
 - An archive candidate is considered to have cluster data only when its
   collected file map is non-empty. Empty candidates are kept as scan state
   but never write archive packages or indexes.
+- A full-range candidate that returns `RejectReplayRestore` is skipped at the
+  calendar-date level. The last usable backup remains the comparison base, no
+  archive package or index is written for the rejected candidate, and the
+  existing next-backup lookup selects a later date. All other candidate errors
+  remain fatal.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.
@@ -686,6 +820,9 @@ Rotation is **not** optional:
 Restoration uses the map as a lookup table:
 - If a file is missing from the normal backup path, restore from archive.
 - This is used in keyspace restore when older backups were archived.
+- Archive inventories exclude columnar, vector, and FTS files. Restore still
+  fetches all required row/schema/transaction files and resets the affected
+  Shard's complete derived state for rebuilding.
 
 Columnar files are special:
 - If columnar or vector index files are missing, restore resets
@@ -803,6 +940,8 @@ Use higher values for large keyspaces to avoid split storms.
 In-place keyspace restore removes TiFlash replicas first:
 - TiFlash may lag or keep stale data.
 - The restore waits for TiFlash to acknowledge removal before proceeding.
+- If PD reports no TiFlash stores, restore skips TiFlash placement-rule HTTP
+  calls entirely.
 
 If this step times out, investigate TiFlash availability and
 placement rule configurations.
@@ -872,6 +1011,7 @@ If you change any of these, re-evaluate correctness carefully:
 - A restore must not mix shards from different keyspace ranges.
 - Lock resolution must happen before truncate_ts is applied.
 - Shard ranges must cover the keyspace range without gaps.
-- Schema files must be rewritten when keyspace ID changes.
+- Restored schema files must represent the backup meta KV snapshot at
+  `truncate_ts` and use the target keyspace ID.
 
 Violating these invariants can lead to silent data loss.

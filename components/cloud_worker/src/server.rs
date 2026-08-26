@@ -19,7 +19,7 @@ use hyper::{
 };
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
+    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -44,8 +44,8 @@ use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
-        remote_dispatcher::decode_remote_cop_request,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, decode_query_digest,
+        remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
     },
     server::status_server::StatusServer,
 };
@@ -59,6 +59,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tipb::DagRequest;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
@@ -67,6 +68,7 @@ use tracker::{
 
 use crate::{
     Config,
+    encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
@@ -92,6 +94,7 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+    pub keyspace_encryption_info_cache: KeyspaceEncryptionInfoCache,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
@@ -449,8 +452,26 @@ async fn execute_remote_compaction(
                 .body(data.into())
                 .unwrap())
         }
-        err @ Err(_) | err @ Ok(Err(_)) => {
-            let err_str = format!("{:?}", err);
+        Ok(Err(e)) => {
+            let err_str = e.to_string();
+            error!("compaction failed {}", err_str);
+            let (status, body) = match &e {
+                kvengine::Error::TableError(kvengine::table::Error::SchemaOutOfDate(info)) => (
+                    SCHEMA_OUT_OF_DATE_ERROR_CODE,
+                    hyper::Body::from(serde_json::to_string(info).unwrap()),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    hyper::Body::from(err_str),
+                ),
+            };
+            Ok(hyper::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap())
+        }
+        Err(join_err) => {
+            let err_str = join_err.to_string();
             error!("compaction failed {}", err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder()
@@ -568,7 +589,7 @@ async fn handle_remote_coprocessor(
         return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
     }
     let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
+    let keyspace_id = cop_ctx.get_keyspace_id();
     let handle_start = Instant::now_coarse();
     let tag = get_cop_req_tag(&cop_req);
     if ctx.config.black_list.rejects_request(&cop_req) {
@@ -621,7 +642,7 @@ async fn handle_remote_coprocessor(
 
 async fn handle_remote_coprocessor_internal(
     ctx: Arc<Context>,
-    cop_req: kvproto::coprocessor::Request,
+    mut cop_req: kvproto::coprocessor::Request,
     req_len: usize,
     dfs_remote_cache_addr: Option<&str>,
     mem_data: &[u8],
@@ -637,7 +658,11 @@ async fn handle_remote_coprocessor_internal(
         REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
     }
 
+    if set_topn_paging_size(&mut cop_req, ctx.config.cop_topn_max_pushdown_rows) {
+        REMOTE_COPR_TOPN_PAGING_REWRITE_TOTAL.inc();
+    }
     let req_type = cop_req.get_tp();
+    let query_digest = decode_query_digest(cop_req.get_context().get_resource_group_tag());
     let snap_start = Instant::now_coarse();
     let snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr);
     let mem_limiter = ctx.memory_limiter.clone();
@@ -689,9 +714,20 @@ async fn handle_remote_coprocessor_internal(
                 }
                 Err(err) => {
                     error!("{} prefetch failed, error {:?}", tag, err);
+                    // Encode as a coprocessor pb error so DeadlineExceeded maps
+                    // to a server_is_busy region error and tidb-server retries.
+                    if accept_pb {
+                        let cop_resp = tikv::coprocessor::make_error_response(err);
+                        let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+                        return Ok(hyper::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                            .body(body)
+                            .unwrap());
+                    }
                     return http_response!(
                         http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "prefetch segments failed"
+                        format!("prefetch segments failed: {:?}", err)
                     );
                 }
             }
@@ -735,7 +771,10 @@ async fn handle_remote_coprocessor_internal(
             // maps it to RemoteServiceUnavailable and retries with backoff.
             // This is an expected fast-fail path, so log at warn level.
             if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit"; "tag" => &tag, "err" => ?err);
+                warn!("remote coprocessor hit strict file memory quota limit";
+                    "tag" => &tag,
+                    "err" => ?err,
+                );
                 let body = hyper::Body::from(format!("{}", err));
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -773,6 +812,7 @@ async fn handle_remote_coprocessor_internal(
         info!(
             "finished remote coprocessor";
             "tag" => &tag,
+            "query_digest" => &query_digest,
             "req_size" => req_len,
             "resp_size" => response.data.len(),
             "timeout" => ?timeout,
@@ -812,6 +852,33 @@ async fn handle_remote_coprocessor_internal(
     .await
 }
 
+/// Applies the compatibility TopN paging policy to remote requests from TiKV
+/// versions that still send the paging sentinel. A zero threshold or a finite
+/// page returns before decoding the nested DAG.
+fn set_topn_paging_size(
+    cop_req: &mut kvproto::coprocessor::Request,
+    max_pushdown_rows: u64,
+) -> bool {
+    if max_pushdown_rows == 0
+        || cop_req.get_tp() != REQ_TYPE_DAG
+        || cop_req.get_paging_size() != u32::MAX as u64
+    {
+        return false;
+    }
+
+    // Leave malformed DAG requests unchanged so the normal request parser
+    // produces the canonical coprocessor error response.
+    let mut dag = DagRequest::default();
+    if dag.merge_from_bytes(cop_req.get_data()).is_err() {
+        return false;
+    }
+    if let Some(paging_size) = large_topn_paging_size(&dag, max_pushdown_rows) {
+        cop_req.set_paging_size(paging_size);
+        return true;
+    }
+    false
+}
+
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
     parts
         .headers
@@ -822,7 +889,7 @@ fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
 
 pub fn get_cop_req_tag(cop_req: &kvproto::coprocessor::Request) -> String {
     let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
+    let keyspace_id = cop_ctx.get_keyspace_id();
     let start_ts = cop_req.get_start_ts();
     let req_type = cop_req.get_tp();
     let req_type_str = match req_type {
@@ -887,4 +954,95 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 // `coprocessor::Error`.
 fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     format!("{}", err).contains("strict file memory quota wait timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::coprocessor::Request;
+    use tipb::{ExecType, Executor, TopN};
+
+    use super::*;
+
+    fn topn_request(limit: u64, partitioned: bool) -> Request {
+        let mut topn = TopN::default();
+        topn.set_limit(limit);
+        if partitioned {
+            topn.mut_partition_by().push(Default::default());
+        }
+
+        let mut executor = Executor::default();
+        executor.set_tp(ExecType::TypeTopN);
+        executor.set_top_n(topn);
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(executor);
+
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req.set_paging_size(u32::MAX as u64);
+        req
+    }
+
+    #[test]
+    fn test_set_topn_paging_size_for_large_topn() {
+        let mut req = topn_request(50_001, false);
+        assert!(set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 50_000);
+    }
+
+    #[test]
+    fn test_keep_paging_size_for_topn_at_threshold() {
+        let mut req = topn_request(50_000, false);
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_keep_paging_size_for_partition_topn() {
+        let mut req = topn_request(50_001, true);
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_keep_caller_paging_size() {
+        let mut req = topn_request(50_001, false);
+        req.set_paging_size(128);
+
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 128);
+    }
+
+    #[test]
+    fn test_zero_threshold_disables_topn_bypass() {
+        let mut req = topn_request(50_001, false);
+
+        assert!(!set_topn_paging_size(&mut req, 0));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_zero_threshold_keeps_malformed_dag_untouched() {
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_paging_size(u32::MAX as u64);
+        req.set_data(vec![0xff]);
+
+        assert!(!set_topn_paging_size(&mut req, 0));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+        assert_eq!(req.get_data(), &[0xff]);
+    }
+
+    #[test]
+    fn test_finite_page_keeps_malformed_dag_untouched() {
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_paging_size(50_000);
+        req.set_data(vec![0xff]);
+
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 50_000);
+        assert_eq!(req.get_data(), &[0xff]);
+    }
 }
