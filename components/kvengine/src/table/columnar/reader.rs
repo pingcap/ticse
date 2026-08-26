@@ -771,10 +771,7 @@ impl HybridBatch {
 
         let selected_rows = selection.iter().filter(|&&selected| selected != 0).count();
         let mut eager_row_indexes = Vec::with_capacity(selected_rows);
-        let mut deferred = BTreeMap::<
-            (u32, u32),
-            (Vec<LateReadSlot>, Vec<LateReadSlot>),
-        >::new();
+        let mut deferred = BTreeMap::<(u32, u32), (Vec<LateReadSlot>, Vec<LateReadSlot>)>::new();
         let mut selected_output_idx = 0;
         for (row_idx, materialization_ref) in self.refs.iter().enumerate() {
             let selected = selection[row_idx] != 0;
@@ -925,9 +922,10 @@ impl HybridBatch {
             let Some(eager_row_idx) = eager_row_idx else {
                 continue;
             };
-            let eager_column = self.eager_late.get(late_column_idx).ok_or_else(|| {
-                table::Error::Other("missing eager late column".to_string())
-            })?;
+            let eager_column = self
+                .eager_late
+                .get(late_column_idx)
+                .ok_or_else(|| table::Error::Other("missing eager late column".to_string()))?;
             let eager_row_idx = *eager_row_idx as usize;
             if eager_row_idx >= eager_column.length() {
                 return Err(table::Error::Other(
@@ -958,7 +956,8 @@ impl HybridBatch {
                     .await?
                     .packs_loaded
             };
-            skipped_packs = skipped_packs.saturating_add(total_packs.saturating_sub(selected_packs));
+            skipped_packs =
+                skipped_packs.saturating_add(total_packs.saturating_sub(selected_packs));
         }
 
         let mut output = ColumnBuffer::new_from_col_info(col_info);
@@ -972,7 +971,6 @@ impl HybridBatch {
         }
         Ok((output, skipped_packs))
     }
-
 }
 
 /// Reads selected rows from one column without using the cursor-oriented
@@ -1014,10 +1012,7 @@ impl LateColumnAccessor {
         Ok(Self { reader })
     }
 
-    fn count_candidate_packs(
-        &self,
-        candidate_slots: &[LateReadSlot],
-    ) -> crate::table::Result<u64> {
+    fn count_candidate_packs(&self, candidate_slots: &[LateReadSlot]) -> crate::table::Result<u64> {
         if self.reader.is_default_val {
             return Ok(0);
         }
@@ -1148,10 +1143,7 @@ impl LateColumnAccessor {
             }
         }
 
-        stats.packs_loaded = self
-            .reader
-            .loaded_packs
-            .saturating_sub(loaded_packs_before);
+        stats.packs_loaded = self.reader.loaded_packs.saturating_sub(loaded_packs_before);
 
         Ok(stats)
     }

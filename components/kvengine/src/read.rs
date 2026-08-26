@@ -62,8 +62,8 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader,
-            VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
+            HybridSourceReader, RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle,
+            filter::TableScanCtx,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -2287,9 +2287,7 @@ impl SnapAccessCore {
                 if !columnar_level.has_strictly_non_overlapping_files_for_table(table_id) {
                     info!(
                         "{} late materialization unavailable: reason=l2_files_overlap table_id={} level={}",
-                        self.tag,
-                        table_id,
-                        columnar_level.level
+                        self.tag, table_id, columnar_level.level
                     );
                     return Ok(None);
                 }
@@ -2334,8 +2332,7 @@ impl SnapAccessCore {
         if l2_files.is_empty() {
             info!(
                 "{} late materialization unavailable: reason=no_l2_files table_id={}",
-                self.tag,
-                table_id
+                self.tag, table_id
             );
             return Ok(None);
         }
@@ -4496,8 +4493,7 @@ impl CloudColumnarReader {
         if self.hybrid_reader.is_none() {
             info!(
                 "{} late materialization unavailable: reason=hybrid_reader_unavailable table_id={}",
-                self.tag,
-                self.schema.table_id
+                self.tag, self.schema.table_id
             );
             return Ok(false);
         }
@@ -4527,8 +4523,7 @@ impl CloudColumnarReader {
         if self.hybrid_ranges.is_empty() {
             info!(
                 "{} late materialization unavailable: reason=no_hybrid_ranges table_id={}",
-                self.tag,
-                self.schema.table_id
+                self.tag, self.schema.table_id
             );
             return Ok(false);
         }
@@ -4762,8 +4757,7 @@ impl CloudColumnarReader {
         if !self.lm_eligible {
             info!(
                 "{} late materialization unavailable: reason=ann_or_fts_query table_id={}",
-                self.tag,
-                self.schema.table_id
+                self.tag, self.schema.table_id
             );
             return Ok(false);
         }
@@ -4882,15 +4876,24 @@ impl CloudColumnarReader {
     fn materialize_late_columns_concurrently(&mut self) -> Result<()> {
         let (plan, specs, files, hybrid) = {
             let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
-                crate::Error::Other("no late-materialization batch is pending".to_string().into())
+                crate::Error::Other(
+                    "no late-materialization batch is pending"
+                        .to_string()
+                        .into(),
+                )
             })?;
             let Some(hybrid) = pending.hybrid.as_ref() else {
                 return Ok(());
             };
+            if !pending.materialized_late_columns.is_empty() {
+                return Ok(());
+            }
             (
                 pending.materialization_plan.clone().ok_or_else(|| {
                     crate::Error::Other(
-                        "late-materialization materialization plan is missing".to_string().into(),
+                        "late-materialization materialization plan is missing"
+                            .to_string()
+                            .into(),
                     )
                 })?,
                 pending
@@ -4902,15 +4905,6 @@ impl CloudColumnarReader {
                 hybrid,
             )
         };
-        if !self
-            .pending_lm_batch
-            .as_ref()
-            .unwrap()
-            .materialized_late_columns
-            .is_empty()
-        {
-            return Ok(());
-        }
         let schema = self.schema.clone();
         let key = self.lm_snap_access.encryption_key.clone();
         let result = self.runtime.block_on(async {
@@ -4938,10 +4932,16 @@ impl CloudColumnarReader {
             skipped = skipped.saturating_add(count);
             output.insert(
                 id,
-                Self::serialize_column_for_tiflash(&column, self.schema.find_column_by_id(id).unwrap()),
+                Self::serialize_column_for_tiflash(
+                    &column,
+                    self.schema.find_column_by_id(id).unwrap(),
+                ),
             );
         }
-        self.pending_lm_batch.as_mut().unwrap().materialized_late_columns = output;
+        self.pending_lm_batch
+            .as_mut()
+            .unwrap()
+            .materialized_late_columns = output;
         self.runtime_stats.late_materialization_skipped_packs = self
             .runtime_stats
             .late_materialization_skipped_packs
