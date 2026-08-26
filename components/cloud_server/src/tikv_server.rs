@@ -625,9 +625,11 @@ impl TikvServer {
         let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
         self.init_raftkv(&store_meta);
 
-        let server_config = dispatch_api_version!(self.config.storage.api_version(), {
-            self.init_servers::<API>(store_meta)
-        });
+        let server_config = dispatch_api_version!(
+            self.config.storage.api_version(),
+            { self.init_servers::<API>(store_meta) },
+            unreachable!("API V3 is not supported on the cloud-engine branch")
+        );
 
         self.register_services();
         let fetcher = self.init_io_utility();
@@ -846,6 +848,12 @@ impl TikvServer {
         }
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
+        cfg_controller.register(
+            tikv::config::Module::Rfengine,
+            Box::new(rfengine::RfEngineConfigManager::new(
+                self.raw_engines.raft.clone(),
+            )),
+        );
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         cfg_controller.register(

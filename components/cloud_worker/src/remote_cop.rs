@@ -309,7 +309,7 @@ impl BlackListConfigWithReqTypes {
 
     /// Returns `true` when the blacklist rejects the supplied request.
     pub fn rejects_request(&self, req: &Request) -> bool {
-        self.contains_keyspace_id(req.get_tp(), req.get_context().keyspace_id)
+        self.contains_keyspace_id(req.get_tp(), req.get_context().get_keyspace_id())
     }
 }
 
@@ -353,14 +353,14 @@ mod tests {
         };
         let mut req = Request::default();
         req.set_tp(REQ_TYPE_DAG);
-        req.mut_context().keyspace_id = 7;
+        req.mut_context().set_keyspace_id(7);
 
         assert!(black_list.rejects_request(&req));
 
         req.set_tp(REQ_TYPE_DB9_DAG);
         assert!(black_list.rejects_request(&req));
 
-        req.mut_context().keyspace_id = 8;
+        req.mut_context().set_keyspace_id(8);
         assert!(!black_list.rejects_request(&req));
     }
 

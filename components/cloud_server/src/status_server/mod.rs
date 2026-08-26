@@ -74,6 +74,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
+use schema::schema::{StorageClass, StorageClassSpec};
 use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
@@ -973,6 +974,62 @@ impl StatusServer {
         let resp = ctx
             .kvengine
             .collect_columnar_status(keyspace_id, table_id, index_id, ids);
+        let resp_json = serde_json::to_string_pretty(&resp).unwrap();
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(resp_json))
+            .unwrap())
+    }
+
+    // URI: /kvengine/storage_class_status
+    // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD
+    // Collect the applied storage class status of the local table replicas.
+    fn collect_storage_class_status(
+        req: Request<Body>,
+        ctx: &StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if !query_pairs.contains_key("keyspace_id")
+            || !query_pairs.contains_key("table_id")
+            || !query_pairs.contains_key("target")
+        {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "keyspace_id, table_id and target are required".to_string(),
+            ));
+        }
+        let keyspace_id = match u32::from_str(query_pairs.get("keyspace_id").unwrap()) {
+            Ok(id) => id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let table_id = match i64::from_str(query_pairs.get("table_id").unwrap()) {
+            Ok(id) => id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let target = match query_pairs.get("target").unwrap().as_ref() {
+            "IA" => StorageClassSpec::from(StorageClass::Ia),
+            // CSE represents STANDARD by omitting the storage class property.
+            "STANDARD" => StorageClassSpec::default(),
+            target => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported target storage class: {target}"),
+                ));
+            }
+        };
+
+        let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        table_prefix_key.extend(kvengine::table_id::encode_table_prefix_key(table_id).to_vec());
+        let table_prefix_end_key = next_key(&table_prefix_key);
+        let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
+        let encoded_table_prefix_end_key = encode_bytes(&table_prefix_end_key);
+        let ids = ctx
+            .region_info_accessor
+            .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
+        let resp = ctx
+            .kvengine
+            .collect_storage_class_status(keyspace_id, table_id, target, ids);
         let resp_json = serde_json::to_string_pretty(&resp).unwrap();
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
@@ -2198,9 +2255,6 @@ impl StatusServer {
         engine: &RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
-        if !engine.is_lightweight_backup_enabled() {
-            return Ok(bad_request_resp("lightweight backup not enabled"));
-        }
 
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -2224,6 +2278,10 @@ impl StatusServer {
             Ok(end_off) => end_off,
             Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
         };
+        // Async WAL remains available when the DFS worker is disabled. Regular
+        // backups may legitimately need this local tail when it has not reached
+        // object storage, so WAL reads must not depend on the worker's runtime
+        // configuration. `dump_wal_chunk` reports unavailable or overwritten WAL.
         engine.dump_wal_chunk(epoch_id, start_off, end_off, callback);
 
         Ok(match future.await {
@@ -3406,6 +3464,18 @@ impl StatusServer {
         }
     }
 
+    async fn get_rfengine_dfs_worker_status(
+        engine: &rfengine::RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        Ok(match engine.get_dfs_worker_status().await {
+            Ok(status) => json_response(StatusCode::OK, &status),
+            Err(err) => {
+                error!("rfengine dfs worker status error: {:?}", err);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+            }
+        })
+    }
+
     fn get_covered_shards_by_range(
         range: Option<(Vec<u8>, Vec<u8>)>,
         engine: &kvengine::Engine,
@@ -4464,6 +4534,8 @@ impl StatusServer {
                                     Self::dump_kvengine_snapshot(req, ctx).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
                                     Self::collect_columnar_status(req, &ctx)
+                                } else if path.starts_with("/kvengine/storage_class_status") {
+                                    Self::collect_storage_class_status(req, &ctx)
                                 } else if path.starts_with("/kvengine/columnar_index_stats") {
                                     Self::collect_columnar_index_stats(req, ctx).await
                                 } else if path.starts_with("/kvengine/meta/") {
@@ -4476,7 +4548,9 @@ impl StatusServer {
                                 Self::prepare_online_snapshot(req, ctx).await
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
-                                if path.starts_with("/rfengine/wal_chunk") {
+                                if path == "/rfengine/dfs_worker" {
+                                    Self::get_rfengine_dfs_worker_status(&ctx.rfengine).await
+                                } else if path.starts_with("/rfengine/wal_chunk") {
                                     Self::rfengine_wal_chunk(req, &ctx.rfengine).await
                                 } else {
                                     Self::dump_rfengine_stats(req, &ctx.rfengine).await

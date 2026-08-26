@@ -83,14 +83,14 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let backup_worker = backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::ZERO,
+        Duration::from_secs(1),
     );
     rt.block_on(backup_worker.instant_backup())
         .expect("instant_backup");
