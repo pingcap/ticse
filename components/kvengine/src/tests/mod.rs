@@ -21,6 +21,7 @@ use std::{
     vec,
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
@@ -1634,6 +1635,31 @@ fn new_approx_split_test_shard(engine: &TestEngine) -> (Shard, ShardRange) {
     (shard, range)
 }
 
+fn new_table_with_inner_keys(engine: &TestEngine, id: u64, keys: &[&[u8]]) -> SsTable {
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        engine.opts.table_builder_options.block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    for (version, key) in keys.iter().enumerate() {
+        let value = table::Value::new_with_meta_version(0, version as u64 + 1, 0, b"value");
+        builder
+            .add(InnerKey::from_inner_buf(key), &value, None)
+            .unwrap();
+    }
+    let mut data = Vec::new();
+    builder.finish(0, &mut data).unwrap();
+    SsTable::new(
+        Arc::new(InMemFile::new(id, Bytes::from(data))),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap()
+}
+
 #[test]
 fn test_approx_split_rejects_inconsistent_keyspace_metadata() {
     ::test_util::init_log_for_test();
@@ -1652,6 +1678,54 @@ fn test_approx_split_rejects_inconsistent_keyspace_metadata() {
     );
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+}
+
+#[test]
+fn test_approx_split_rejects_multi_keyspace_range() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let base_shard = engine.get_shard(1).unwrap();
+    let keyspace_1_prefix = ApiV2::get_txn_keyspace_prefix(1);
+    let keyspace_2_prefix = ApiV2::get_txn_keyspace_prefix(2);
+
+    let mut outer_start = keyspace_1_prefix.clone();
+    outer_start.extend_from_slice(b"a");
+    let mut outer_end = keyspace_2_prefix.clone();
+    outer_end.extend_from_slice(b"z");
+    let range = ShardRange::new(&outer_start, &outer_end);
+    assert_eq!(range.keyspace_id, 1);
+    assert_eq!(range.get_end_keyspace_id(), 2);
+
+    // Across keyspaces, the outer prefixes determine the order while the
+    // stored inner keys retain only the suffix. Use the opposite suffix order
+    // to exercise the ambiguity that makes this range unsafe to split.
+    let keyspace_1_z = [keyspace_1_prefix.as_slice(), b"z"].concat();
+    let keyspace_2_a = [keyspace_2_prefix.as_slice(), b"a"].concat();
+    assert!(keyspace_1_z < keyspace_2_a);
+    assert!(InnerKey::from_outer_key(&keyspace_1_z) > InnerKey::from_outer_key(&keyspace_2_a));
+
+    let shard = Shard::new(
+        base_shard.engine_id,
+        &base_shard.properties.to_pb(base_shard.id),
+        base_shard.ver,
+        range,
+        base_shard.get_data().inner_key_off,
+        engine.opts.clone(),
+        &engine.master_key,
+        engine.encryption_key_manager.clone(),
+    );
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(new_table_with_inner_keys(&engine, 41, &[b"z"]), 1);
+    write_cf.add_table(new_table_with_inner_keys(&engine, 42, &[b"a"]), 1);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_cfs([
         write_cf.build(),
         ShardCf::new(LOCK_CF),

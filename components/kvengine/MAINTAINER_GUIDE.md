@@ -633,6 +633,10 @@ Approximate range half-split selection uses only current WRITE SST metadata.
 It first chooses the middle distinct SST start key strictly inside the requested
 range. If none exists, it reads the current index of the overlapping loaded SST
 with the largest `kv_size` and chooses the middle block start key in the range.
+The fallback revalidates the cached keyspace ID against both outer range bounds
+before converting an inner candidate back to an outer key; ranges spanning
+multiple keyspaces are skipped because inner keys do not retain their source
+keyspace.
 The index load is cache-neutral on a miss and validates the footer section order
 against the current SST segment before allocating. SST indexes also require
 strictly increasing block keys before binary search. Related unloaded SSTs,

@@ -1115,11 +1115,16 @@ impl Shard {
     /// effective range, this reads the current index of the largest overlapping
     /// loaded WRITE SST and returns its middle block start key. A related
     /// unloaded WRITE SST makes the result incomplete, so this returns no key.
-    /// A range whose cached keyspace ID disagrees with its outer start also
-    /// returns no key because an inner key cannot be converted safely.
+    /// A range whose cached keyspace ID disagrees with its outer start, or that
+    /// spans more than one keyspace, also returns no key because an inner key
+    /// cannot be converted back to an unambiguous outer key.
     pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
+        // `keyspace_id` is cached when the range is created, but range bounds
+        // can be replaced by merge/recovery code. Re-derive the ID before
+        // using `to_outer_key`, and reject ranges whose exclusive end belongs
+        // to another keyspace.
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default();
-        if keyspace_id != self.keyspace_id {
+        if keyspace_id != self.keyspace_id || keyspace_id != self.range.get_end_keyspace_id() {
             return Ok(None);
         }
 
