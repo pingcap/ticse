@@ -10,6 +10,7 @@ use tokio::sync::oneshot::{Receiver, Sender};
 mod gc;
 mod test_async_fetch;
 mod test_async_io;
+mod test_builtin_dfs;
 mod test_busy_apply_peers;
 mod test_cdc;
 mod test_cold_region;
