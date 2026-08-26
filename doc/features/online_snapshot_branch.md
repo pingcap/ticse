@@ -135,13 +135,11 @@ The new design uses these properties to obtain live shard state directly from so
                                 |
        snapshot operators, scan, drain relevant operators, and rescan
                                 |
+                 install target schedule=deny guard
+                                |
                 split target at source inner boundaries
                                 |
                   align target peers to source Stores
-                                |
-                 install target schedule=deny guard
-                                |
-             revalidate target topology and placement
                                 |
            prepare source Stores and wait for backup-ts barrier T
                                 |
