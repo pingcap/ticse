@@ -12,7 +12,10 @@ use std::{
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use kvproto::{errorpb, kvrpcpb, kvrpcpb::ApiVersion};
 use thiserror::Error;
-use tikv_util::deadline::{DeadlineError, set_deadline_exceeded_busy_error};
+use tikv_util::{
+    deadline::{DeadlineError, set_deadline_exceeded_busy_error},
+    metrics::{ServerIsBusyType, record_server_is_busy},
+};
 use txn_types::{KvPair, TimeStamp};
 
 use crate::storage::{
@@ -284,6 +287,7 @@ pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
             Some(err)
         }
         Error(box ErrorInner::SchedTooBusy) => {
+            record_server_is_busy(ServerIsBusyType::Scheduler);
             let mut err = errorpb::Error::default();
             let mut server_is_busy_err = errorpb::ServerIsBusy::default();
             server_is_busy_err.set_reason(SCHEDULER_IS_BUSY.to_owned());
@@ -291,6 +295,7 @@ pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
             Some(err)
         }
         Error(box ErrorInner::GcWorkerTooBusy) => {
+            record_server_is_busy(ServerIsBusyType::GcWorker);
             let mut err = errorpb::Error::default();
             let mut server_is_busy_err = errorpb::ServerIsBusy::default();
             server_is_busy_err.set_reason(GC_WORKER_IS_BUSY.to_owned());

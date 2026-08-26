@@ -43,6 +43,7 @@ use tikv::{
 use tikv_util::{
     debug, defer, error, impl_display_as_debug, info,
     memory::MemoryQuota,
+    metrics::{ServerIsBusyType, record_server_is_busy},
     mpsc::bounded,
     slow_log,
     sys::thread::ThreadBuildWrapper,
@@ -1029,6 +1030,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             );
             // To avoid OOM (e.g., https://github.com/tikv/tikv/issues/16035),
             // TiKV needs to reject and return error immediately.
+            record_server_is_busy(ServerIsBusyType::CdcIncrementalScan);
             let mut err_event = EventError::default();
             err_event.mut_server_is_busy().reason = "too many pending incremental scans".to_owned();
             let _ = downstream.sink_error_event(region_id, err_event);

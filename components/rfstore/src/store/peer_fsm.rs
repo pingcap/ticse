@@ -49,7 +49,9 @@ use raftstore::{
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
-    debug, error, info, spawn_anonymous_thread_with,
+    debug, error, info,
+    metrics::{ServerIsBusyType, record_server_is_busy},
+    spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
     trace, txn_debug, warn,
@@ -3211,6 +3213,7 @@ impl<'a> PeerMsgHandler<'a> {
             None,
         );
         INGEST_TRIGGER_COMPACTION_COUNTER.inc();
+        record_server_is_busy(ServerIsBusyType::RaftstoreIngest);
 
         let mut resp = RaftCmdResponse::default();
         resp.mut_header()

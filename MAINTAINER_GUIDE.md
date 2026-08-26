@@ -1065,6 +1065,13 @@ Key rfstore signals:
 - Raft ready batching and persistence timing indicate IO pressure.
 - `tikv_rfstore_router_raft_message_dropped_total{type=full}` indicates pressure in the
   main router -> raft worker queue when raft-message backlog is being bounded.
+- `tikv_channel_full_total{type=normal}` preserves the cross-engine channel-full
+  signal for that same bounded peer-sender rejection.
+
+Cross-component error signals:
+- Every `ServerIsBusy` response construction intended for a client records
+  `tikv_server_is_busy_total{type}` through `tikv_util::metrics`; subsystem
+  counters remain diagnostic detail rather than complete response totals.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.

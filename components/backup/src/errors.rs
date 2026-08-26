@@ -15,7 +15,10 @@ use tikv::storage::{
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
     txn::{Error as TxnError, ErrorInner as TxnErrorInner},
 };
-use tikv_util::codec::Error as CodecError;
+use tikv_util::{
+    codec::Error as CodecError,
+    metrics::{ServerIsBusyType, record_server_is_busy},
+};
 use tokio::sync::AcquireError;
 
 use crate::metrics::*;
@@ -83,6 +86,7 @@ impl From<Error> for ErrorPb {
             }
             timeout @ Error::Kv(KvError(box EngineErrorInner::Timeout(_))) => {
                 BACKUP_RANGE_ERROR_VEC.with_label_values(&["timeout"]).inc();
+                record_server_is_busy(ServerIsBusyType::Backup);
                 let mut busy = ServerIsBusy::default();
                 let reason = format!("{}", timeout);
                 busy.set_reason(reason.clone());

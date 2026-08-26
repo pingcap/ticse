@@ -21,7 +21,10 @@ use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
-use tikv_util::Either;
+use tikv_util::{
+    Either,
+    metrics::{ServerIsBusyType, record_server_is_busy},
+};
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -61,6 +64,7 @@ pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
     }
 
     crate::storage::metrics::TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER.inc();
+    record_server_is_busy(ServerIsBusyType::TxnFile);
     debug!("reject txn-file prewrite by lock limit";
         "region_id" => region_id,
         "start_ts" => start_ts,

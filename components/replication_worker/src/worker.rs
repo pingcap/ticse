@@ -54,6 +54,7 @@ use tikv_util::{
     AsyncSafeRuntime, box_err, box_try, codec, debug, error,
     future::paired_future_callback,
     info,
+    metrics::{ServerIsBusyType, record_server_is_busy},
     mpsc::{Receiver, SendError, Sender},
     thd_name,
     time::Instant,
@@ -1227,6 +1228,7 @@ impl ReplicationWorker {
     }
 
     fn send_server_is_busy(&self, conn_id: ConnId, request: &ChangeDataRequest, reason: String) {
+        record_server_is_busy(ServerIsBusyType::ReplicationWorker);
         let mut error = cdcpb::Error::new();
         error.mut_server_is_busy().set_reason(reason);
         self.send_error_event(conn_id, request, error);
@@ -1245,6 +1247,7 @@ impl ReplicationWorker {
                 err_event.mut_congested().set_region_id(region_id);
             }
             _ => {
+                record_server_is_busy(ServerIsBusyType::ReplicationWorker);
                 err_event.mut_server_is_busy().set_reason(err.to_string());
             }
         }
