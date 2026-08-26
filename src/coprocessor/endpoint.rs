@@ -606,7 +606,7 @@ impl<E: Engine> Endpoint<E> {
                 if resource_debug && !wait_time.is_zero() {
                     info!(
                         "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                        req_ctx.context.keyspace_id,
+                        req_ctx.context.get_keyspace_id(),
                         req_ctx.context.region_id,
                         req_ctx.context.task_id,
                         resource_dry_run,
@@ -620,7 +620,7 @@ impl<E: Engine> Endpoint<E> {
             return Ok((None, None));
         };
 
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
             cpu_throttle_manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
@@ -925,14 +925,20 @@ impl<E: Engine> Endpoint<E> {
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
-        dispatch_api_version!(api_version, {
-            self.parse_request_and_check_memory_locks_impl::<API>(
-                req,
-                peer,
-                is_streaming,
-                max_resp_size,
-            )
-        })
+        dispatch_api_version!(
+            api_version,
+            {
+                self.parse_request_and_check_memory_locks_impl::<API>(
+                    req,
+                    peer,
+                    is_streaming,
+                    max_resp_size,
+                )
+            },
+            Err(box_err!(
+                "API V3 is not supported on the cloud-engine branch"
+            ))
+        )
     }
 
     /// Parse the raw `Request` to create `RequestHandlerBuilder` and
@@ -1009,10 +1015,10 @@ impl<E: Engine> Endpoint<E> {
                     .as_ref()
                     .filter(|ctx| {
                         ctx.cop_worker_provider
-                            .get(context.keyspace_id, 0)
+                            .get(context.get_keyspace_id(), 0)
                             .is_some()
                     })
-                    .and_then(|ctx| ctx.extract(context.keyspace_id, &ranges, &dag));
+                    .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &ranges, &dag));
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
@@ -1350,7 +1356,7 @@ impl<E: Engine> Endpoint<E> {
             if !controller.get_enabled() {
                 return None;
             }
-            let keyspace_id = req_ctx.context.keyspace_id;
+            let keyspace_id = req_ctx.context.get_keyspace_id();
             let region_id = req_ctx.context.region_id;
             let task_id = req_ctx.context.task_id;
             let dry_run = controller.get_dry_run();
@@ -1419,7 +1425,7 @@ impl<E: Engine> Endpoint<E> {
 
         let keyspace_read_limiter = read_limiter
             .as_ref()
-            .and_then(|limiter| limiter.get_limiter(req_ctx.context.keyspace_id));
+            .and_then(|limiter| limiter.get_limiter(req_ctx.context.get_keyspace_id()));
         let req_ctx = req_ctx.clone();
         Some(Box::new(move || {
             Box::pin(async move {
@@ -1441,7 +1447,7 @@ impl<E: Engine> Endpoint<E> {
 
                 Ok(handle.map(|cpu_token_handle| FallbackLocalAdmission {
                     cpu_token_handle,
-                    keyspace_id: req_ctx.context.keyspace_id,
+                    keyspace_id: req_ctx.context.get_keyspace_id(),
                     region_id: req_ctx.context.region_id,
                     peer: req_ctx.context.peer.clone().into_option(),
                     estimated_cpu_us: estimated_cpu_us_opt,
@@ -1586,7 +1592,7 @@ impl<E: Engine> Endpoint<E> {
         if resource_debug {
             info!(
                 "Handling unary cop request";
-                "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                "keyspace_id" => tracker.req_ctx.context.get_keyspace_id(),
                 "region_id" => tracker.req_ctx.context.region_id,
                 "peer" => ?tracker.req_ctx.context.peer,
                 "priority" => ?priority,
@@ -1633,7 +1639,7 @@ impl<E: Engine> Endpoint<E> {
         // Step 2: Execute request with CPU token checking and CpuObserveFuture
         // Extract necessary values before passing tracker to track()
         let deadline = tracker.req_ctx.deadline;
-        let keyspace_id = tracker.req_ctx.context.keyspace_id;
+        let keyspace_id = tracker.req_ctx.context.get_keyspace_id();
         let region_id = tracker.req_ctx.context.region_id;
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
@@ -1727,7 +1733,7 @@ impl<E: Engine> Endpoint<E> {
             }
         }
         LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-            local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, processed_time);
+            local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), processed_time);
         });
 
         let mut resp = match result {
@@ -1760,7 +1766,7 @@ impl<E: Engine> Endpoint<E> {
                         bytes: total_size as u64,
                     },
                     scope: Scope::Region {
-                        keyspace_id: tracker.req_ctx.context.keyspace_id,
+                        keyspace_id: tracker.req_ctx.context.get_keyspace_id(),
                         region_id: tracker.req_ctx.context.region_id,
                     },
                     severity: Severity::Normal,
@@ -1782,7 +1788,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let req_tag = r.req_tag;
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let region_id = req_ctx.context.region_id;
         let task_id = req_ctx.build_task_id();
         #[cfg(feature = "testexport")]
@@ -2177,7 +2183,7 @@ impl<E: Engine> Endpoint<E> {
                 let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
 
                 LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-                    local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
+                    local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
                 });
 
                 match result {
@@ -2224,7 +2230,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let raw_key_ranges = if is_user_read_req(req_tag) {
             req_ctx
                 .ranges
@@ -2321,7 +2327,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
@@ -2477,16 +2483,22 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
     let api_version = req.get_context().get_api_version();
-    dispatch_api_version!(api_version, {
-        parse_request_and_handle_remote_cop_impl::<S, API>(
-            req,
-            peer,
-            max_handle_duration,
-            max_resp_size,
-            snap,
-        )
-        .await
-    })
+    dispatch_api_version!(
+        api_version,
+        {
+            parse_request_and_handle_remote_cop_impl::<S, API>(
+                req,
+                peer,
+                max_handle_duration,
+                max_resp_size,
+                snap,
+            )
+            .await
+        },
+        Err(box_err!(
+            "API V3 is not supported on the cloud-engine branch"
+        ))
+    )
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
@@ -3531,7 +3543,7 @@ mod tests {
         keyspace_read_limiter_override: Option<KeyspaceReadLimiter>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             &req_ctx.context,
             RequestType::CoprocessorDag,
@@ -3898,6 +3910,35 @@ mod tests {
 
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(!resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_api_v3_request_is_rejected() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut req = coppb::Request::default();
+        req.mut_context().set_api_version(ApiVersion::V3);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(
+            resp.get_other_error()
+                .contains("API V3 is not supported on the cloud-engine branch"),
+            "unexpected response: {:?}",
+            resp
+        );
     }
 
     #[test]

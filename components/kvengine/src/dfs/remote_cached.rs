@@ -4,7 +4,7 @@ use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::Uri;
+use http::{StatusCode, Uri};
 use security::HttpClient;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
@@ -87,11 +87,20 @@ impl RemoteCachedDfs {
         }
         let resp = resp_res.unwrap();
         if !resp.status().is_success() {
-            warn!("read cache failed";
-                "file_id" => file_id,
-                "addr" => &self.remote_cache_addr,
-                "status" => ?resp.status(),
-            );
+            let status = resp.status();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                debug!("remote cache admission rejected";
+                    "file_id" => file_id,
+                    "addr" => &self.remote_cache_addr,
+                    "status" => ?status,
+                );
+            } else {
+                warn!("read cache failed";
+                    "file_id" => file_id,
+                    "addr" => &self.remote_cache_addr,
+                    "status" => ?status,
+                );
+            }
             return None;
         }
         let res = tokio::time::timeout(
@@ -210,5 +219,68 @@ impl Dfs for RemoteCachedDfs {
         upload_id: &str,
     ) -> std::result::Result<(), String> {
         self.inner.abort_multipart_upload(key, upload_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, net::TcpListener};
+
+    use hyper::{
+        Body, Response, Server,
+        service::{make_service_fn, service_fn},
+    };
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::dfs::InMemFs;
+
+    #[test]
+    fn test_remote_cache_503_falls_back_to_inner_dfs() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let file_id = TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner();
+            let expected = Bytes::from_static(b"inner dfs data");
+            inner
+                .create(file_id, expected.clone(), Options::default())
+                .await
+                .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let make_service = make_service_fn(|_| async {
+                Ok::<_, Infallible>(service_fn(|_| async {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                }))
+            });
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server = Server::from_tcp(listener)
+                .unwrap()
+                .serve(make_service)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                });
+            let server_task = tokio::spawn(server);
+
+            let cached = RemoteCachedDfs::new(
+                inner.clone(),
+                addr.to_string(),
+                Arc::new(HttpClient::Http(hyper::Client::new())),
+                Duration::from_secs(60),
+            );
+            let actual = cached.read_file(file_id, Options::default()).await.unwrap();
+
+            assert_eq!(actual, expected);
+
+            drop(cached);
+            let _ = shutdown_tx.send(());
+            server_task.await.unwrap().unwrap();
+        });
     }
 }

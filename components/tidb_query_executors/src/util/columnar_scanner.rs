@@ -516,6 +516,14 @@ pub fn build_columnar_scanner(
     Ok(scanner)
 }
 
+/// Returns whether a table scan contains query semantics that are only
+/// interpreted by the CSE columnar execution path.
+pub(crate) fn table_scan_uses_cse_columnar_features(table_scan: &TableScan) -> bool {
+    table_scan.has_deprecated_ann_query()
+        || !table_scan.get_used_columnar_indexes().is_empty()
+        || !table_scan.get_pushed_down_filter_conditions().is_empty()
+}
+
 fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
     while lock_iter.valid() {
         let raw_key = lock_iter.key();

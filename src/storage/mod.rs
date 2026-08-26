@@ -399,9 +399,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let requested_keyspace = match self.api_version {
             ApiVersion::V2
                 if ctx.api_version == ApiVersion::V2
-                    && ctx.keyspace_id != txn_types::NULL_KEYSPACE_ID =>
+                    && ctx.get_keyspace_id() != txn_types::NULL_KEYSPACE_ID =>
             {
-                Some(ctx.keyspace_id)
+                Some(ctx.get_keyspace_id())
             }
             _ => None,
         };
@@ -410,6 +410,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 ApiV2::get_u32_keyspace_id_by_key(&entry.key) == requested_keyspace
             })),
             ApiVersion::V1 | ApiVersion::V1ttl => None,
+            ApiVersion::V3 => {
+                unreachable!("API V3 is not supported on the cloud-engine branch")
+            }
         };
         self.sched
             .dump_wait_for_entries(filter, Box::new(|res| cb(Ok(res))));
@@ -1603,12 +1606,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             reverse_scan,
                             key_only,
                             false,
+                            false,
                             start_key,
                             end_key,
                         )?
                     } else {
                         snap_store
-                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
+                            .scanner_async(reverse_scan, key_only, false, false, start_key, end_key)
                             .await?
                     };
                     let res = txn::scan_with_reschedule(
@@ -1939,7 +1943,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         };
 
         let mut cmd: Command = cmd.into();
-        if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
+        if recovery::check_request_rejected(cmd.ctx().get_keyspace_id()) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());
         }
@@ -4140,7 +4144,9 @@ mod tests {
                 })
                 .collect(),
         );
-        let scanner = snap_store.scanner(false, false, false, None, None).unwrap();
+        let scanner = snap_store
+            .scanner(false, false, false, false, None, None)
+            .unwrap();
         let (result_tx, result_rx) = channel();
 
         // The upper scan loop owns this one-next cadence, so it must yield
