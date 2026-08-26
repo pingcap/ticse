@@ -34,7 +34,7 @@ use tikv::import::{duplicate_detect::DuplicateDetector, make_rpc_error};
 use tikv_util::{
     config::ReadableSize,
     future::{create_stream_with_buffer, paired_future_callback},
-    metrics::{ServerIsBusyType, record_server_is_busy},
+    metrics::{ServerIsBusyType, new_server_is_busy},
     sys::thread::ThreadBuildWrapper,
     time::{Instant, Limiter},
 };
@@ -134,13 +134,10 @@ where
         let (cb, future) = paired_future_callback();
         router.send_command(cmd, trace_ctx, Callback::read(cb));
         let mut res = future.await.map_err(|_| {
-            record_server_is_busy(ServerIsBusyType::SstSnapshot);
             let mut err = errorpb::Error::default();
             let err_str = "too many sst files are ingesting";
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(err_str.to_string());
             err.set_message(err_str.to_string());
-            err.set_server_is_busy(server_is_busy_err);
+            err.set_server_is_busy(new_server_is_busy(ServerIsBusyType::SstSnapshot, err_str));
             err
         })?;
         let mut header = res.response.take_header();

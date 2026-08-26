@@ -12,7 +12,7 @@ use grpcio::Error as GrpcError;
 use kvproto::{errorpb, import_sstpb, kvrpcpb::ApiVersion};
 use tikv_util::{
     codec::Error as CodecError,
-    metrics::{ServerIsBusyType, record_server_is_busy},
+    metrics::{ServerIsBusyType, new_server_is_busy},
 };
 use uuid::Error as UuidError;
 
@@ -163,10 +163,12 @@ impl From<Error> for import_sstpb::Error {
         let mut err = import_sstpb::Error::default();
         match e {
             Error::ResourceNotEnough(ref msg) => {
-                record_server_is_busy(ServerIsBusyType::SstImporter);
                 let mut import_err = errorpb::Error::default();
                 import_err.set_message(msg.clone());
-                import_err.set_server_is_busy(errorpb::ServerIsBusy::default());
+                import_err.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::SstImporter,
+                    String::new(),
+                ));
                 err.set_store_error(import_err);
                 err.set_message(format!("{}", e));
             }

@@ -23,7 +23,7 @@ use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
 use tikv_util::{
     Either,
-    metrics::{ServerIsBusyType, record_server_is_busy},
+    metrics::{ServerIsBusyType, new_server_is_busy},
 };
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
 
@@ -64,7 +64,6 @@ pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
     }
 
     crate::storage::metrics::TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER.inc();
-    record_server_is_busy(ServerIsBusyType::TxnFile);
     debug!("reject txn-file prewrite by lock limit";
         "region_id" => region_id,
         "start_ts" => start_ts,
@@ -72,8 +71,10 @@ pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
         "threshold" => threshold,
     );
     let mut err = errorpb::Error::default();
-    err.mut_server_is_busy()
-        .set_reason(TXN_FILE_LOCK_LIMIT_REACHED_REASON.to_owned());
+    err.set_server_is_busy(new_server_is_busy(
+        ServerIsBusyType::TxnFile,
+        TXN_FILE_LOCK_LIMIT_REACHED_REASON,
+    ));
     Some(kv::ErrorInner::Request(err).into())
 }
 

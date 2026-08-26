@@ -50,7 +50,7 @@ use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info,
-    metrics::{ServerIsBusyType, record_server_is_busy},
+    metrics::{ServerIsBusyType, new_server_is_busy},
     spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
@@ -3213,13 +3213,14 @@ impl<'a> PeerMsgHandler<'a> {
             None,
         );
         INGEST_TRIGGER_COMPACTION_COUNTER.inc();
-        record_server_is_busy(ServerIsBusyType::RaftstoreIngest);
 
         let mut resp = RaftCmdResponse::default();
         resp.mut_header()
             .mut_error()
-            .mut_server_is_busy()
-            .set_reason("compaction in progress for L0 ingest overlap".to_string());
+            .set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::RaftstoreIngest,
+                "compaction in progress for L0 ingest overlap",
+            ));
         callback.invoke_with_response(resp);
     }
 

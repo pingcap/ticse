@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, io::Write};
 
-use kvproto::pdpb;
+use kvproto::{errorpb, pdpb};
 use lazy_static::lazy_static;
 use prometheus::{proto::MetricType, *};
 use prometheus_static_metric::*;
@@ -174,11 +174,18 @@ lazy_static! {
         register_int_gauge!("tikv_backend_cpu_quota", "cpu quota for backend request").unwrap();
 }
 
-/// Records a `ServerIsBusy` response constructed for a client.
-pub fn record_server_is_busy(type_: ServerIsBusyType) {
+/// Constructs a `ServerIsBusy` error and records it as a response intended for
+/// a client.
+pub fn new_server_is_busy(
+    type_: ServerIsBusyType,
+    reason: impl Into<String>,
+) -> errorpb::ServerIsBusy {
     SERVER_IS_BUSY_COUNTER_VEC
         .with_label_values(&[type_.as_str()])
         .inc();
+    let mut error = errorpb::ServerIsBusy::default();
+    error.set_reason(reason.into());
+    error
 }
 
 pub fn convert_record_pairs(m: HashMap<String, u64>) -> RecordPairVec {
@@ -306,12 +313,13 @@ mod tests {
     }
 
     #[test]
-    fn test_record_server_is_busy() {
+    fn test_new_server_is_busy() {
         let counter = SERVER_IS_BUSY_COUNTER_VEC.with_label_values(&["scheduler"]);
         let before = counter.get();
 
-        record_server_is_busy(ServerIsBusyType::Scheduler);
+        let error = new_server_is_busy(ServerIsBusyType::Scheduler, "scheduler is busy");
 
         assert_eq!(counter.get(), before + 1);
+        assert_eq!(error.reason, "scheduler is busy");
     }
 }

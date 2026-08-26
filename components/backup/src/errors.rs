@@ -4,11 +4,7 @@
 use std::{error, io::Error as IoError, result};
 
 use engine_traits::Error as EngineTraitError;
-use kvproto::{
-    brpb::Error as ErrorPb,
-    errorpb::{Error as RegionError, ServerIsBusy},
-    kvrpcpb::KeyError,
-};
+use kvproto::{brpb::Error as ErrorPb, errorpb::Error as RegionError, kvrpcpb::KeyError};
 use thiserror::Error;
 use tikv::storage::{
     kv::{Error as KvError, ErrorInner as EngineErrorInner},
@@ -17,7 +13,7 @@ use tikv::storage::{
 };
 use tikv_util::{
     codec::Error as CodecError,
-    metrics::{ServerIsBusyType, record_server_is_busy},
+    metrics::{ServerIsBusyType, new_server_is_busy},
 };
 use tokio::sync::AcquireError;
 
@@ -86,13 +82,10 @@ impl From<Error> for ErrorPb {
             }
             timeout @ Error::Kv(KvError(box EngineErrorInner::Timeout(_))) => {
                 BACKUP_RANGE_ERROR_VEC.with_label_values(&["timeout"]).inc();
-                record_server_is_busy(ServerIsBusyType::Backup);
-                let mut busy = ServerIsBusy::default();
                 let reason = format!("{}", timeout);
-                busy.set_reason(reason.clone());
                 let mut e = RegionError::default();
-                e.set_message(reason);
-                e.set_server_is_busy(busy);
+                e.set_message(reason.clone());
+                e.set_server_is_busy(new_server_is_busy(ServerIsBusyType::Backup, reason));
                 err.set_region_error(e);
             }
             other => {

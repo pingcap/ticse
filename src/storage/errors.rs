@@ -14,7 +14,7 @@ use kvproto::{errorpb, kvrpcpb, kvrpcpb::ApiVersion};
 use thiserror::Error;
 use tikv_util::{
     deadline::{DeadlineError, set_deadline_exceeded_busy_error},
-    metrics::{ServerIsBusyType, record_server_is_busy},
+    metrics::{ServerIsBusyType, new_server_is_busy},
 };
 use txn_types::{KvPair, TimeStamp};
 
@@ -217,11 +217,8 @@ const SCHEDULER_IS_BUSY: &str = "scheduler is busy";
 const GC_WORKER_IS_BUSY: &str = "gc worker is busy";
 
 fn new_server_is_busy_error(type_: ServerIsBusyType, reason: &str) -> errorpb::Error {
-    record_server_is_busy(type_);
-    let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-    server_is_busy_err.set_reason(reason.to_owned());
     let mut err = errorpb::Error::default();
-    err.set_server_is_busy(server_is_busy_err);
+    err.set_server_is_busy(new_server_is_busy(type_, reason));
     err
 }
 

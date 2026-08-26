@@ -1069,9 +1069,10 @@ Key rfstore signals:
   signal for that same bounded peer-sender rejection.
 
 Cross-component error signals:
-- Every `ServerIsBusy` response construction intended for a client records
-  `tikv_server_is_busy_total{type}` through `tikv_util::metrics`; subsystem
-  counters remain diagnostic detail rather than complete response totals.
+- Every `ServerIsBusy` response intended for a client is constructed with
+  `tikv_util::metrics::new_server_is_busy`, which records
+  `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
+  detail rather than complete response totals.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.

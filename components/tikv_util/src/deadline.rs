@@ -5,7 +5,7 @@ use fail::fail_point;
 use kvproto::errorpb;
 
 use super::{
-    metrics::{ServerIsBusyType, record_server_is_busy},
+    metrics::{ServerIsBusyType, new_server_is_busy},
     time::{Duration, Instant},
 };
 
@@ -72,8 +72,8 @@ impl Deadline {
 const DEADLINE_EXCEEDED: &str = "deadline is exceeded";
 
 pub fn set_deadline_exceeded_busy_error(e: &mut errorpb::Error) {
-    record_server_is_busy(ServerIsBusyType::Deadline);
-    let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-    server_is_busy_err.set_reason(DEADLINE_EXCEEDED.to_owned());
-    e.set_server_is_busy(server_is_busy_err);
+    e.set_server_is_busy(new_server_is_busy(
+        ServerIsBusyType::Deadline,
+        DEADLINE_EXCEEDED,
+    ));
 }
