@@ -216,6 +216,15 @@ impl Display for ErrorHeaderKind {
 const SCHEDULER_IS_BUSY: &str = "scheduler is busy";
 const GC_WORKER_IS_BUSY: &str = "gc worker is busy";
 
+fn new_server_is_busy_error(type_: ServerIsBusyType, reason: &str) -> errorpb::Error {
+    record_server_is_busy(type_);
+    let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+    server_is_busy_err.set_reason(reason.to_owned());
+    let mut err = errorpb::Error::default();
+    err.set_server_is_busy(server_is_busy_err);
+    err
+}
+
 /// Get the `ErrorHeaderKind` enum that corresponds to the error in the protobuf
 /// message. Returns `ErrorHeaderKind::Other` if no match found.
 pub fn get_error_kind_from_header(header: &errorpb::Error) -> ErrorHeaderKind {
@@ -286,22 +295,14 @@ pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
                 .set_message(message.clone());
             Some(err)
         }
-        Error(box ErrorInner::SchedTooBusy) => {
-            record_server_is_busy(ServerIsBusyType::Scheduler);
-            let mut err = errorpb::Error::default();
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(SCHEDULER_IS_BUSY.to_owned());
-            err.set_server_is_busy(server_is_busy_err);
-            Some(err)
-        }
-        Error(box ErrorInner::GcWorkerTooBusy) => {
-            record_server_is_busy(ServerIsBusyType::GcWorker);
-            let mut err = errorpb::Error::default();
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(GC_WORKER_IS_BUSY.to_owned());
-            err.set_server_is_busy(server_is_busy_err);
-            Some(err)
-        }
+        Error(box ErrorInner::SchedTooBusy) => Some(new_server_is_busy_error(
+            ServerIsBusyType::Scheduler,
+            SCHEDULER_IS_BUSY,
+        )),
+        Error(box ErrorInner::GcWorkerTooBusy) => Some(new_server_is_busy_error(
+            ServerIsBusyType::GcWorker,
+            GC_WORKER_IS_BUSY,
+        )),
         Error(box ErrorInner::Closed) => {
             // TiKV is closing, return an RegionError to tell the client that this region is
             // unavailable temporarily, the client should retry the request in other TiKVs.
@@ -544,6 +545,18 @@ mod test {
     use kvproto::kvrpcpb::WriteConflictReason;
 
     use super::*;
+
+    #[test]
+    fn test_extract_region_error_server_is_busy() {
+        for (error, reason) in [
+            (ErrorInner::SchedTooBusy, SCHEDULER_IS_BUSY),
+            (ErrorInner::GcWorkerTooBusy, GC_WORKER_IS_BUSY),
+        ] {
+            let region_error = extract_region_error_from_error(&error.into()).unwrap();
+
+            assert_eq!(region_error.get_server_is_busy().reason, reason);
+        }
+    }
 
     #[test]
     fn test_extract_key_error_write_conflict() {
