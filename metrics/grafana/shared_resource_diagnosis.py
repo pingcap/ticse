@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import dataclass
 
+from common import (
+    Layout,
+)
 from common import heatmap_panel as common_heatmap_panel
 from common import stat_panel as common_stat_panel
 from common import target as common_target
@@ -20,7 +24,7 @@ from common import (
     yaxis,
 )
 from grafanalib._gen import DashboardEncoder
-from grafanalib.core import GridPos, Target
+from grafanalib.core import GridPos, Panel, Target
 
 DS = "${DS_TEST-CLUSTER}"
 DATASOURCE = DS
@@ -47,17 +51,27 @@ def target(
 
 def panel_json(panel) -> dict:
     """Serialize a grafanalib panel while keeping this dashboard as plain JSON."""
-    return json.loads(json.dumps(panel, cls=DashboardEncoder))
+    result = json.loads(json.dumps(panel, cls=DashboardEncoder))
+    defaults = result.get("fieldConfig", {}).get("defaults", {})
+    thresholds = getattr(panel, "_shared_thresholds", None)
+    if thresholds:
+        defaults["thresholds"] = {"mode": "absolute", "steps": thresholds}
+    if getattr(panel, "_shared_bars", False):
+        defaults["custom"]["showPoints"] = "never"
+        defaults["custom"]["stacking"] = {"mode": "normal", "group": "A"}
+    if "fieldConfig" in result and hasattr(panel, "_shared_overrides"):
+        result["fieldConfig"]["overrides"] = panel._shared_overrides
+    return result
+
+
+def set_layout_width(panel: Panel, width: int) -> Panel:
+    panel._shared_layout_width = width
+    return panel
 
 
 def panel(
-    panel_id: int,
     title: str,
-    panel_type: str,
-    x: int,
-    y: int,
-    w: int,
-    h: int,
+    width: int,
     targets: list[Target],
     *,
     unit: str = "short",
@@ -66,83 +80,51 @@ def panel(
     legend_placement: str = "right",
     overrides: list[dict] | None = None,
     bars: bool = False,
-) -> dict:
-    if panel_type == "stat":
-        result_panel = common_stat_panel(
-            title=title,
-            targets=targets,
-            description=description,
-            format=unit,
-            graph_mode="none",
-            data_source=DATASOURCE,
-        )
-        result_panel.orientation = "horizontal"
-    else:
-        result_panel = timeseries_panel(
-            title=title,
-            targets=targets,
-            description=description,
-            unit=unit,
-            draw_style="bars" if bars else "line",
-            line_width=0 if bars else 1,
-            fill_opacity=80 if bars else 0,
-            gradient_mode="none",
-            legend_calcs=[],
-            legend_display_mode="list",
-            legend_placement=legend_placement,
-            data_source=DATASOURCE,
-        )
-
-    result_panel.id = panel_id
-    result_panel.gridPos = GridPos(x=x, y=y, w=w, h=h)
-    result = panel_json(result_panel)
-    defaults = result["fieldConfig"]["defaults"]
-    if thresholds:
-        defaults["thresholds"] = {"mode": "absolute", "steps": thresholds}
-    if bars:
-        defaults["custom"]["showPoints"] = "never"
-        defaults["custom"]["stacking"] = {"mode": "normal", "group": "A"}
-    result["fieldConfig"]["overrides"] = overrides or []
-    return result
+) -> Panel:
+    result = timeseries_panel(
+        title=title,
+        targets=targets,
+        description=description,
+        unit=unit,
+        draw_style="bars" if bars else "line",
+        line_width=0 if bars else 1,
+        fill_opacity=80 if bars else 0,
+        gradient_mode="none",
+        legend_calcs=[],
+        legend_display_mode="list",
+        legend_placement=legend_placement,
+        data_source=DATASOURCE,
+    )
+    result._shared_thresholds = thresholds
+    result._shared_overrides = overrides or []
+    result._shared_bars = bars
+    return set_layout_width(result, width)
 
 
 def stat(
-    panel_id: int,
     title: str,
-    x: int,
-    y: int,
     expr: str,
     unit: str = "short",
-    w: int = 6,
-) -> dict:
-    return panel(panel_id, title, "stat", x, y, w, 5, [target(expr)], unit=unit)
+    width: int = 6,
+) -> Panel:
+    result = common_stat_panel(
+        title=title,
+        targets=[target(expr)],
+        description="",
+        format=unit,
+        graph_mode="none",
+        data_source=DATASOURCE,
+    )
+    result.orientation = "horizontal"
+    return set_layout_width(result, width)
 
 
-def section(panel_id: int, title: str, y: int) -> dict:
-    return {
-        "id": panel_id,
-        "type": "row",
-        "title": title,
-        "collapsed": False,
-        "gridPos": {"x": 0, "y": y, "w": 24, "h": 1},
-        "panels": [],
-    }
+@dataclass(frozen=True)
+class Section:
+    title: str
 
 
-def text_panel(panel_id: int, title: str, y: int, markdown: str, h: int = 4) -> dict:
-    """A dashboard-native explanation when a diagnostic signal is not emitted yet."""
-    return {
-        "id": panel_id,
-        "type": "text",
-        "title": title,
-        "gridPos": {"x": 0, "y": y, "w": 24, "h": h},
-        "options": {"mode": "markdown", "content": markdown},
-    }
-
-
-def heatmap_panel(
-    panel_id: int, title: str, x: int, y: int, expr: str, description: str
-) -> dict:
+def heatmap_panel(title: str, width: int, expr: str, description: str) -> Panel:
     """Prometheus native-histogram bucket view used by the #5534 wait-count panel."""
     heatmap_target = target(expr, "{{le}}")
     heatmap_target.format = "heatmap"
@@ -154,10 +136,68 @@ def heatmap_panel(
         data_source=DATASOURCE,
         skip_default_instance=True,
     )
-    result_panel.id = panel_id
-    result_panel.gridPos = GridPos(x=x, y=y, w=12, h=9)
     result_panel.targets = [heatmap_target]
-    return panel_json(result_panel)
+    return set_layout_width(result_panel, width)
+
+
+def render_panels(items: list[Section | Panel]) -> list[dict]:
+    """Lay out dashboard rows from panel order and relative width hints."""
+    layouts: list[Layout] = []
+    current: Layout | None = None
+    row: list[Panel] = []
+    row_width = 0
+
+    def flush_row() -> None:
+        nonlocal row, row_width
+        if not row:
+            return
+        assert current is not None
+        assert row_width == Layout.ROW_WIDTH, f"incomplete dashboard row: {row_width}"
+        assert len({panel._shared_layout_width for panel in row}) == 1
+        current.row(row)
+        row = []
+        row_width = 0
+
+    for item in items:
+        if isinstance(item, Section):
+            flush_row()
+            current = Layout(title=item.title, collapsed=False)
+            layouts.append(current)
+            continue
+
+        assert current is not None, "a section must precede its panels"
+        width = item._shared_layout_width
+        if row_width + width > Layout.ROW_WIDTH:
+            flush_row()
+        row.append(item)
+        row_width += width
+        if row_width == Layout.ROW_WIDTH:
+            flush_row()
+    flush_row()
+
+    result: list[dict] = []
+    next_y = 0
+    next_id = 1
+    for layout in layouts:
+        row_panel = layout.row_panel
+        children = list(row_panel.panels)
+        row_panel.panels = []
+        row_panel.id = next_id
+        next_id += 1
+        row_panel.gridPos = GridPos(x=0, y=next_y, w=Layout.ROW_WIDTH, h=1)
+        result.append(panel_json(row_panel))
+        for child in children:
+            child.id = next_id
+            next_id += 1
+            child.gridPos = GridPos(
+                x=child.gridPos.x,
+                y=child.gridPos.y + next_y + 1,
+                w=child.gridPos.w,
+                h=child.gridPos.h,
+            )
+            result.append(panel_json(child))
+        next_y += layout.current_row_y_pos + 1
+    return result
 
 
 def dashboard() -> dict:
@@ -167,22 +207,16 @@ def dashboard() -> dict:
         {"color": "red", "value": 0.5},
     ]
     panels = [
-        section(100, "TiDB By ClusterID", 0),
+        Section("TiDB By ClusterID"),
         stat(
-            1,
             "Clusters",
-            0,
-            1,
             "count(count by (tidb_cluster_id) (tidb_server_query_total{"
             + LOGICAL
             + "}))",
-            w=4,
+            width=4,
         ),
         stat(
-            2,
             "QPS",
-            4,
-            1,
             "sum(rate(tidb_server_query_total{"
             + LOGICAL
             + ',result="OK"}['
@@ -192,10 +226,7 @@ def dashboard() -> dict:
             4,
         ),
         stat(
-            3,
             "P99 latency",
-            8,
-            1,
             "histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
             + LOGICAL
             + "}["
@@ -205,10 +236,7 @@ def dashboard() -> dict:
             4,
         ),
         stat(
-            4,
             "Error QPS",
-            12,
-            1,
             "sum(rate(tidb_server_query_total{"
             + LOGICAL
             + ',result="Error"}['
@@ -218,10 +246,7 @@ def dashboard() -> dict:
             4,
         ),
         stat(
-            13,
             "RU / s",
-            16,
-            1,
             "sum(rate(resource_manager_resource_unit_read_request_unit_sum{"
             + PD
             + ',type="tp"}['
@@ -235,241 +260,14 @@ def dashboard() -> dict:
             4,
         ),
         stat(
-            36,
             "Connections",
-            20,
-            1,
             "sum(tidb_server_connections{" + LOGICAL + "})",
             "short",
             4,
         ),
         panel(
-            5,
-            "QPS by cluster",
-            "timeseries",
-            0,
-            15,
-            12,
-            9,
-            [
-                target(
-                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{"
-                    + LOGICAL
-                    + ',result="OK"}['
-                    + RATE
-                    + "])))",
-                    "cluster-{{tidb_cluster_id}}",
-                )
-            ],
-            unit="ops",
-            description="Successful SQL throughput by logical cluster. All-cluster views are capped at Top 10; select a cluster for exact drill-down.",
-        ),
-        panel(
-            6,
-            "Latency by cluster",
-            "timeseries",
-            12,
-            15,
-            12,
-            9,
-            [
-                target(
-                    "topk(10, histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])) by (tidb_cluster_id, le)))",
-                    "P99 · cluster-{{tidb_cluster_id}}",
-                ),
-                target(
-                    "topk(10, histogram_quantile(0.90, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])) by (tidb_cluster_id, le)))",
-                    "P90 · cluster-{{tidb_cluster_id}}",
-                    ref_id="B",
-                ),
-            ],
-            unit="s",
-            description="Operational thresholds: green below 100 ms, yellow below 500 ms, red at or above 500 ms. Tune to the cluster SLA when one is defined.",
-            thresholds=latency_thresholds,
-        ),
-        panel(
-            37,
-            "Error QPS by cluster",
-            "timeseries",
-            0,
-            24,
-            12,
-            9,
-            [
-                target(
-                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{"
-                    + LOGICAL
-                    + ',result="Error"}['
-                    + RATE
-                    + "])))",
-                    "cluster-{{tidb_cluster_id}}",
-                )
-            ],
-            unit="ops",
-            description="Failed SQL throughput by logical cluster, capped at Top 10 for the all-cluster view.",
-            bars=True,
-        ),
-        panel(
-            38,
-            "Slow queries by cluster",
-            "timeseries",
-            12,
-            24,
-            12,
-            9,
-            [
-                target(
-                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_slow_query_process_duration_seconds_count{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "cluster-{{tidb_cluster_id}}",
-                )
-            ],
-            unit="ops",
-            description="New slow queries per second by logical cluster, capped at Top 10 for the all-cluster view.",
-            bars=True,
-        ),
-        panel(
-            39,
-            "Affected rows by cluster",
-            "timeseries",
-            0,
-            33,
-            12,
-            9,
-            [
-                target(
-                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_executor_affected_rows{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "cluster-{{tidb_cluster_id}}",
-                )
-            ],
-            unit="rows/s",
-            description="Rows changed by each logical cluster across SQL types, capped at Top 10.",
-        ),
-        panel(
-            40,
-            "Idle in transaction P99",
-            "timeseries",
-            12,
-            33,
-            12,
-            9,
-            [
-                target(
-                    "topk(10, histogram_quantile(0.99, sum by (tidb_cluster_id, le) (rate(tidb_server_conn_idle_duration_seconds_bucket{"
-                    + LOGICAL
-                    + ',in_txn="1"}['
-                    + RATE
-                    + "]))))",
-                    "cluster-{{tidb_cluster_id}}",
-                )
-            ],
-            unit="s",
-            description="P99 connection idle duration while a transaction remains open, by logical cluster.",
-            thresholds=latency_thresholds,
-        ),
-        panel(
-            7,
-            "RU read / write by cluster",
-            "timeseries",
-            0,
-            42,
-            8,
-            9,
-            [
-                target(
-                    "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{"
-                    + PD
-                    + ',type="tp"}['
-                    + RATE
-                    + "])))",
-                    "read · keyspace-{{keyspace_name}}",
-                ),
-                target(
-                    "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_write_request_unit_sum{"
-                    + PD
-                    + ',type="tp"}['
-                    + RATE
-                    + "])))",
-                    "write · keyspace-{{keyspace_name}}",
-                    ref_id="B",
-                ),
-            ],
-            unit="ops",
-            description="Read and write RU consumption rate by logical cluster in the shared PD resource manager.",
-        ),
-        panel(
-            9,
-            "RU / query by cluster",
-            "timeseries",
-            8,
-            42,
-            8,
-            9,
-            [
-                target(
-                    "topk(10, (sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{"
-                    + PD
-                    + ',type="tp"}['
-                    + RATE
-                    + "]) + rate(resource_manager_resource_unit_write_request_unit_sum{"
-                    + PD
-                    + ',type="tp"}['
-                    + RATE
-                    + "]))) / on (keyspace_name) sum by (keyspace_name) (rate(tidb_session_resource_group_query_total{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "keyspace-{{keyspace_name}}",
-                )
-            ],
-            unit="short",
-            description="RU efficiency by logical cluster. A rise while QPS is stable points to a more expensive query mix.",
-        ),
-        panel(
-            46,
-            "Cop response throughput by cluster",
-            "timeseries",
-            16,
-            42,
-            8,
-            9,
-            [
-                target(
-                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_ruv2_tikv_coprocessor_response_bytes{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "cluster-{{tidb_cluster_id}}",
-                )
-            ],
-            unit="Bps",
-            description="Logical coprocessor response bytes returned from TiKV to TiDB by cluster. This is request-level logical throughput, not physical disk IO.",
-        ),
-        panel(
-            41,
             "TiDB Server CPU utilization by cluster",
-            "timeseries",
-            0,
-            6,
             12,
-            9,
             [
                 target(
                     "topk(10, sum by (tidb_cluster_id) (rate(process_cpu_seconds_total{"
@@ -491,13 +289,8 @@ def dashboard() -> dict:
             ],
         ),
         panel(
-            42,
             "TiDB Server status by cluster",
-            "timeseries",
             12,
-            6,
-            12,
-            9,
             [
                 target(
                     "topk(10, sum by (tidb_cluster_id) (up{" + TIDB_PROCESS + "}))",
@@ -533,15 +326,184 @@ def dashboard() -> dict:
                 },
             ],
         ),
-        section(102, "TiKV Overview", 51),
         panel(
-            18,
-            "TiKV CPU",
-            "timeseries",
-            0,
-            52,
+            "QPS by cluster",
             12,
-            9,
+            [
+                target(
+                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{"
+                    + LOGICAL
+                    + ',result="OK"}['
+                    + RATE
+                    + "])))",
+                    "cluster-{{tidb_cluster_id}}",
+                )
+            ],
+            unit="ops",
+            description="Successful SQL throughput by logical cluster. All-cluster views are capped at Top 10; select a cluster for exact drill-down.",
+        ),
+        panel(
+            "Latency by cluster",
+            12,
+            [
+                target(
+                    "topk(10, histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
+                    + LOGICAL
+                    + "}["
+                    + RATE
+                    + "])) by (tidb_cluster_id, le)))",
+                    "P99 · cluster-{{tidb_cluster_id}}",
+                ),
+                target(
+                    "topk(10, histogram_quantile(0.90, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
+                    + LOGICAL
+                    + "}["
+                    + RATE
+                    + "])) by (tidb_cluster_id, le)))",
+                    "P90 · cluster-{{tidb_cluster_id}}",
+                    ref_id="B",
+                ),
+            ],
+            unit="s",
+            description="Operational thresholds: green below 100 ms, yellow below 500 ms, red at or above 500 ms. Tune to the cluster SLA when one is defined.",
+            thresholds=latency_thresholds,
+        ),
+        panel(
+            "Error QPS by cluster",
+            12,
+            [
+                target(
+                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{"
+                    + LOGICAL
+                    + ',result="Error"}['
+                    + RATE
+                    + "])))",
+                    "cluster-{{tidb_cluster_id}}",
+                )
+            ],
+            unit="ops",
+            description="Failed SQL throughput by logical cluster, capped at Top 10 for the all-cluster view.",
+            bars=True,
+        ),
+        panel(
+            "Slow queries by cluster",
+            12,
+            [
+                target(
+                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_slow_query_process_duration_seconds_count{"
+                    + LOGICAL
+                    + "}["
+                    + RATE
+                    + "])))",
+                    "cluster-{{tidb_cluster_id}}",
+                )
+            ],
+            unit="ops",
+            description="New slow queries per second by logical cluster, capped at Top 10 for the all-cluster view.",
+            bars=True,
+        ),
+        panel(
+            "Affected rows by cluster",
+            12,
+            [
+                target(
+                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_executor_affected_rows{"
+                    + LOGICAL
+                    + "}["
+                    + RATE
+                    + "])))",
+                    "cluster-{{tidb_cluster_id}}",
+                )
+            ],
+            unit="rows/s",
+            description="Rows changed by each logical cluster across SQL types, capped at Top 10.",
+        ),
+        panel(
+            "Idle in transaction P99",
+            12,
+            [
+                target(
+                    "topk(10, histogram_quantile(0.99, sum by (tidb_cluster_id, le) (rate(tidb_server_conn_idle_duration_seconds_bucket{"
+                    + LOGICAL
+                    + ',in_txn="1"}['
+                    + RATE
+                    + "]))))",
+                    "cluster-{{tidb_cluster_id}}",
+                )
+            ],
+            unit="s",
+            description="P99 connection idle duration while a transaction remains open, by logical cluster.",
+            thresholds=latency_thresholds,
+        ),
+        panel(
+            "RU read / write by cluster",
+            8,
+            [
+                target(
+                    "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{"
+                    + PD
+                    + ',type="tp"}['
+                    + RATE
+                    + "])))",
+                    "read · keyspace-{{keyspace_name}}",
+                ),
+                target(
+                    "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_write_request_unit_sum{"
+                    + PD
+                    + ',type="tp"}['
+                    + RATE
+                    + "])))",
+                    "write · keyspace-{{keyspace_name}}",
+                    ref_id="B",
+                ),
+            ],
+            unit="ops",
+            description="Read and write RU consumption rate by logical cluster in the shared PD resource manager.",
+        ),
+        panel(
+            "RU / query by cluster",
+            8,
+            [
+                target(
+                    "topk(10, (sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{"
+                    + PD
+                    + ',type="tp"}['
+                    + RATE
+                    + "]) + rate(resource_manager_resource_unit_write_request_unit_sum{"
+                    + PD
+                    + ',type="tp"}['
+                    + RATE
+                    + "]))) / on (keyspace_name) sum by (keyspace_name) (rate(tidb_session_resource_group_query_total{"
+                    + LOGICAL
+                    + "}["
+                    + RATE
+                    + "])))",
+                    "keyspace-{{keyspace_name}}",
+                )
+            ],
+            unit="short",
+            description="RU efficiency by logical cluster. A rise while QPS is stable points to a more expensive query mix.",
+        ),
+        panel(
+            "Cop response throughput by cluster",
+            8,
+            [
+                target(
+                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_ruv2_tikv_coprocessor_response_bytes{"
+                    + LOGICAL
+                    + "}["
+                    + RATE
+                    + "])))",
+                    "cluster-{{tidb_cluster_id}}",
+                )
+            ],
+            unit="Bps",
+            description="Logical coprocessor response bytes returned from TiKV to TiDB by cluster. This is request-level logical throughput, not physical disk IO.",
+        ),
+        Section("TiKV Overview"),
+        panel(
+            "TiKV CPU",
+            12,
             [
                 target(
                     'sum by (instance) (rate(process_cpu_seconds_total{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
@@ -559,13 +521,8 @@ def dashboard() -> dict:
             ],
         ),
         panel(
-            43,
             "TiKV gRPC latency P99",
-            "timeseries",
             12,
-            52,
-            12,
-            9,
             [
                 target(
                     'topk(12, histogram_quantile(0.99, sum by (type, le) (rate(tikv_grpc_msg_duration_seconds_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+",type!="kv_gc"}['
@@ -579,13 +536,8 @@ def dashboard() -> dict:
             thresholds=latency_thresholds,
         ),
         panel(
-            44,
             "IO throughput breakdown",
-            "timeseries",
-            0,
-            61,
             12,
-            9,
             [
                 target(
                     'topk(10, sum by (op, type) (rate(tikv_io_bytes{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
@@ -598,13 +550,8 @@ def dashboard() -> dict:
             description="TiKV engine IO throughput split by operation and workload source. Top 10 active contributors only.",
         ),
         panel(
-            45,
             "Storage & IO wait P99",
-            "timeseries",
             12,
-            61,
-            12,
-            9,
             [
                 target(
                     'histogram_quantile(0.99, sum by (type, le) (rate(tikv_storage_engine_async_request_duration_seconds_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+",type=~"snapshot_read_index_propose_wait|snapshot_read_index_confirm|write"}['
@@ -632,13 +579,8 @@ def dashboard() -> dict:
             thresholds=latency_thresholds,
         ),
         panel(
-            12,
             "Thread pool wait P99",
-            "timeseries",
-            0,
-            70,
             12,
-            9,
             [
                 target(
                     '(histogram_quantile(0.99, sum by (name, le) (rate(tikv_yatp_pool_schedule_wait_duration_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
@@ -652,13 +594,8 @@ def dashboard() -> dict:
             thresholds=latency_thresholds,
         ),
         panel(
-            14,
             "Rate-limit wait P99",
-            "timeseries",
             12,
-            70,
-            12,
-            9,
             [
                 target(
                     '(histogram_quantile(0.99, sum by (type, le) (rate(tikv_rate_limiter_request_wait_duration_seconds_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
@@ -671,15 +608,40 @@ def dashboard() -> dict:
             description="Wait introduced by TiKV rate limiting, grouped by priority class. This is a shared-pool throttling signal.",
             thresholds=latency_thresholds,
         ),
-        section(103, "TiKV · Unified Read Pool & Fairness", 79),
+        Section("TiKV · Unified Read Pool & Fairness"),
+        stat(
+            "Read CPU cores",
+            "sum(rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
+            + FAIR
+            + "}["
+            + RATE
+            + "]))",
+            "cores",
+        ),
+        stat(
+            "Active keyspaces",
+            "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
+            + FAIR
+            + "}["
+            + RATE
+            + "])) > 0)",
+        ),
+        stat(
+            "Slice wait P99",
+            "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{"
+            + FAIR
+            + "}["
+            + RATE
+            + "])))",
+            "s",
+        ),
+        stat(
+            "Max groups / TiKV",
+            'max(max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{job="tidb-tikv",tidb_cluster=~"[0-9]+",name=~"unified-read.*"}))',
+        ),
         panel(
-            17,
             "Running tasks",
-            "timeseries",
-            0,
-            85,
             24,
-            9,
             [
                 target(
                     'sum by (instance) (tikv_unified_read_pool_running_tasks{job="tidb-tikv",tidb_cluster=~"[0-9]+"})',
@@ -690,13 +652,8 @@ def dashboard() -> dict:
             description="Instantaneous tasks executing in each TiKV unified read pool. This identifies which physical store is busy; it cannot yet attribute CPU to a logical cluster or SQL pattern.",
         ),
         panel(
-            19,
             "Coprocessor queue P99",
-            "timeseries",
-            0,
-            94,
             12,
-            9,
             [
                 target(
                     'topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_wait_seconds_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
@@ -710,13 +667,8 @@ def dashboard() -> dict:
             thresholds=latency_thresholds,
         ),
         panel(
-            20,
             "Coprocessor exec P99",
-            "timeseries",
             12,
-            94,
-            12,
-            9,
             [
                 target(
                     'topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_duration_seconds_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
@@ -729,56 +681,9 @@ def dashboard() -> dict:
             description="Execution latency by bounded TiKV request class. Pair it with the queue-wait panel to distinguish CPU/pool contention from expensive execution.",
             thresholds=latency_thresholds,
         ),
-        stat(
-            26,
-            "Read CPU cores",
-            0,
-            80,
-            "sum(rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
-            + FAIR
-            + "}["
-            + RATE
-            + "]))",
-            "cores",
-        ),
-        stat(
-            27,
-            "Active keyspaces",
-            6,
-            80,
-            "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
-            + FAIR
-            + "}["
-            + RATE
-            + "])) > 0)",
-        ),
-        stat(
-            28,
-            "Slice wait P99",
-            12,
-            80,
-            "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{"
-            + FAIR
-            + "}["
-            + RATE
-            + "])))",
-            "s",
-        ),
-        stat(
-            29,
-            "Max groups / TiKV",
-            18,
-            80,
-            'max(max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{job="tidb-tikv",tidb_cluster=~"[0-9]+",name=~"unified-read.*"}))',
-        ),
         panel(
-            30,
             "CPU / wall · Top 10",
-            "timeseries",
-            0,
-            103,
             12,
-            9,
             [
                 target(
                     "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
@@ -803,13 +708,8 @@ def dashboard() -> dict:
             legend_placement="bottom",
         ),
         panel(
-            31,
             "Slice wait · P99 / avg",
-            "timeseries",
             12,
-            103,
-            12,
-            9,
             [
                 target(
                     "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{"
@@ -838,13 +738,8 @@ def dashboard() -> dict:
             thresholds=latency_thresholds,
         ),
         panel(
-            32,
             "Queue depth · P99 / avg",
-            "timeseries",
-            0,
-            112,
             12,
-            9,
             [
                 target(
                     "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{"
@@ -872,10 +767,8 @@ def dashboard() -> dict:
             description="#5534 P99 and average queue depth observed when a task slice enters the fair queue.",
         ),
         heatmap_panel(
-            34,
             "Task slice waits · distribution",
             12,
-            112,
             "sum(increase(tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket{"
             + FAIR
             + "}["
@@ -884,13 +777,8 @@ def dashboard() -> dict:
             "#5534 distribution of other successful task-slice pops seen while selected keyspace slices wait. Multiple selected keyspaces are aggregated.",
         ),
         panel(
-            35,
             "CPU / wall per slice",
-            "timeseries",
-            0,
-            121,
             12,
-            9,
             [
                 target(
                     "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
@@ -923,13 +811,8 @@ def dashboard() -> dict:
             legend_placement="bottom",
         ),
         panel(
-            33,
             "Active groups by TiKV",
-            "timeseries",
             12,
-            121,
-            12,
-            9,
             [
                 target(
                     'max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{job="tidb-tikv",tidb_cluster=~"[0-9]+",name=~"unified-read.*"})',
@@ -1033,7 +916,7 @@ def dashboard() -> dict:
                 },
             ]
         },
-        "panels": panels,
+        "panels": render_panels(panels),
         "__inputs": [
             {
                 "name": "DS_TEST-CLUSTER",
