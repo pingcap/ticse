@@ -700,7 +700,7 @@ serde_json = { version = "1.0.140", features = [
 ], default-features = true }
 sha1 = { version = "0.10.6", default-features = true }
 serde_repr = { version = "0.1", default-features = true }
-serde_with = { version = "1.4", default-features = true }
+serde_with = { version = "3.0", default-features = true }
 serial_test = { version = "3.0", default-features = true }
 simsimd = { version = "6.2.3", default-features = true }
 slab = { version = "0.4", default-features = true }
