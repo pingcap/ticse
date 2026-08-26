@@ -1583,6 +1583,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_characterize_existing_local_writer_replace_semantics() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![temp_dir.path().to_path_buf()];
+        let config = KvEngineConfig::default();
+        let dfs_load_limiter = crate::limiter::DfsLoadLimiter::new(&config, &opts);
+        let engine_core =
+            EngineCore::new_for_test(Arc::new(MockDfs::new(0)), dfs_load_limiter, Arc::new(opts));
+
+        let file_id = 42;
+        let file_path = engine_core.local_sst_file_path(file_id);
+        let old_data = b"existing canonical data";
+        fs::write(&file_path, old_data).unwrap();
+        let old_inode = fs::metadata(&file_path).unwrap().ino();
+        let mut old_file = fs::File::open(&file_path).unwrap();
+
+        // Cross one 256 KiB write batch and leave a tail. This exercises both
+        // the periodic sync in write_all_with_rate_limiter and the final sync
+        // in write_local_file_with_file_path before the rename.
+        let new_data = Bytes::from(vec![0x5a; 256 * 1024 + 17]);
+        engine_core
+            .write_local_file_with_file_path(file_id, new_data.clone(), false, &file_path)
+            .unwrap();
+
+        assert_eq!(fs::read(&file_path).unwrap(), new_data.as_ref());
+        assert_ne!(fs::metadata(&file_path).unwrap().ino(), old_inode);
+
+        let mut old_file_data = Vec::new();
+        old_file.read_to_end(&mut old_file_data).unwrap();
+        assert_eq!(old_file_data, old_data);
+
+        let tmp_files = fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+            .collect::<Vec<_>>();
+        assert!(
+            tmp_files.is_empty(),
+            "temporary files remain: {:?}",
+            tmp_files
+        );
+    }
+
     /// Test load_tables_by_ids with memory limiter using 2 concurrent threads
     /// This test verifies that memory limiter works correctly when multiple
     /// threads concurrently call load_tables_by_ids

@@ -2927,6 +2927,112 @@ fn test_on_ingest_files(
     mark_shutdown();
 }
 
+#[test]
+fn test_characterize_restore_ingest_placeholder_level() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let (region_id, shard_ver, meta_seq) = {
+        let shard_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        (shard_meta.id, shard_meta.ver, shard_meta.seq)
+    };
+
+    // Install an overlapping WRITE_CF L2 file in the peer's current metadata.
+    // An ingest file overlapping this range should be proposed at L1, while a
+    // disjoint file should retain the bottom-level placeholder.
+    let mut existing_table = TableCreate::new();
+    existing_table.set_id(100);
+    existing_table.set_level(2);
+    existing_table.set_cf(kvengine::WRITE_CF as i32);
+    existing_table.set_smallest(b"1000".to_vec());
+    existing_table.set_biggest(b"2000".to_vec());
+    let mut existing_change_set = kvengine::new_change_set(region_id, shard_ver);
+    existing_change_set.set_sequence(meta_seq + 1);
+    existing_change_set
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(existing_table);
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .apply_change_set(&existing_change_set);
+
+    let mut overlapping_table = TableCreate::new();
+    overlapping_table.set_id(101);
+    overlapping_table.set_level(kvengine::WRITE_CF_BOTTOM_LEVEL);
+    overlapping_table.set_cf(kvengine::WRITE_CF as i32);
+    overlapping_table.set_smallest(b"1500".to_vec());
+    overlapping_table.set_biggest(b"1600".to_vec());
+
+    let mut disjoint_table = TableCreate::new();
+    disjoint_table.set_id(102);
+    disjoint_table.set_level(kvengine::WRITE_CF_BOTTOM_LEVEL);
+    disjoint_table.set_cf(kvengine::WRITE_CF as i32);
+    disjoint_table.set_smallest(b"3000".to_vec());
+    disjoint_table.set_biggest(b"4000".to_vec());
+
+    let mut restore_change_set = kvengine::new_change_set(region_id, shard_ver);
+    let table_creates = restore_change_set.mut_ingest_files().mut_table_creates();
+    table_creates.push(overlapping_table);
+    table_creates.push(disjoint_table);
+    assert!(
+        restore_change_set
+            .get_ingest_files()
+            .get_table_creates()
+            .iter()
+            .all(|table| table.get_level() == kvengine::WRITE_CF_BOTTOM_LEVEL)
+    );
+
+    let previous_last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    {
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_ingest_files(restore_change_set, Callback::None);
+    }
+
+    let proposed_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    assert_eq!(proposed_index, previous_last_index + 1);
+    let proposed_entry = fsm
+        .peer
+        .raft_group
+        .raft
+        .raft_log
+        .unstable_entries()
+        .iter()
+        .find(|entry| entry.get_index() == proposed_index)
+        .expect("ingest proposal should remain in the unstable raft log");
+    let mut decryption_buf = Vec::new();
+    let proposed_request = crate::store::util::parse_raft_cmd(
+        fsm.peer.tag(),
+        proposed_entry,
+        None,
+        &mut decryption_buf,
+    );
+    let proposed_log = crate::store::rlog::CustomRaftLog::new_from_data(
+        proposed_request.get_custom_request().get_data(),
+    );
+    assert_eq!(
+        proposed_log.get_type(),
+        crate::store::rlog::CustomRaftLogType::EngineMeta
+    );
+    let proposed_change_set = proposed_log.get_change_set().unwrap();
+    let proposed_tables = proposed_change_set.get_ingest_files().get_table_creates();
+    assert_eq!(proposed_tables.len(), 2);
+    assert_eq!(proposed_tables[0].get_id(), 101);
+    assert_eq!(proposed_tables[0].get_level(), 1);
+    assert_eq!(proposed_tables[1].get_id(), 102);
+    assert_eq!(
+        proposed_tables[1].get_level(),
+        kvengine::WRITE_CF_BOTTOM_LEVEL
+    );
+
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
 #[rstest]
 #[case::invalid_cmd(
     Leader,
