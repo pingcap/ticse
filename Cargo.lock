@@ -8271,6 +8271,7 @@ dependencies = [
  "libc 0.2.174",
  "log_wrappers",
  "lz4",
+ "online_config",
  "papaya",
  "prometheus",
  "prometheus-static-metric",
@@ -8295,6 +8296,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tracker",
+ "uuid 0.8.2",
  "workspace-hack",
 ]
 

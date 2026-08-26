@@ -14,8 +14,10 @@ extern crate tikv_alloc;
 extern crate serde_derive;
 
 mod config;
+mod config_manager;
 
 pub use config::{Config as RfEngineConfig, WAL_BATCH_SIZE_LIMIT};
+pub use config_manager::RfEngineConfigManager;
 
 pub mod bg_service_worker;
 pub mod compact;
