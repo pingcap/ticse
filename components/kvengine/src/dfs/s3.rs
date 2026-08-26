@@ -3717,6 +3717,79 @@ mod tests {
         assert!(retained.ends_with('Z'));
     }
 
+    /// Multipart upload against a real GCS bucket, over the OAuth dispatcher.
+    ///
+    /// Ignored by default: it needs network and a Google credential, so it is a
+    /// thing you run deliberately, not something CI can do. Point it at a
+    /// bucket the caller may write to and run:
+    ///
+    ///   GCS_OAUTH_LIVE_BUCKET=<bucket> cargo test -p kvengine \
+    ///       test_gcs_oauth_multipart_upload_live -- --ignored --nocapture
+    ///
+    /// The credential comes from `TokenProviderWrapper`, so application-default
+    /// credentials work here exactly as the GKE metadata server does in a pod.
+    ///
+    /// This covers the one path the cluster cannot exercise on its own:
+    /// multipart upload is reached only by rfengine's snapshot rlog writer,
+    /// and only for objects at or above a 128MiB threshold, which a small
+    /// region never reaches. Every other verb - GET, PUT, HEAD, LIST, COPY
+    /// - is driven by ordinary traffic; this one has to be asked for.
+    #[test]
+    #[ignore]
+    fn test_gcs_oauth_multipart_upload_live() {
+        let Ok(bucket) = std::env::var("GCS_OAUTH_LIVE_BUCKET") else {
+            panic!("set GCS_OAUTH_LIVE_BUCKET to the bucket to write to");
+        };
+        ::test_util::init_log_for_test();
+
+        let mut conf = Config::default();
+        conf.s3_endpoint = "https://storage.googleapis.com".to_string();
+        conf.s3_bucket = bucket;
+        conf.s3_key_id = String::new();
+        conf.s3_secret_key = String::new();
+        conf.gcs_auth_mode = "oauth".to_string();
+        conf.prefix = "tmp-oauth-multipart-test".to_string();
+
+        let s3fs = S3Fs::new_from_config(conf);
+        let dfs: Arc<dyn Dfs> = Arc::new(s3fs.clone());
+
+        // 5MiB parts: the XML API rejects a non-final part below that, so a
+        // smaller part size would pass here and fail on anything real.
+        const PART_SIZE: usize = 5 << 20;
+        const TOTAL: usize = 12 << 20;
+        let key = "multipart-probe.bin".to_string();
+
+        let mut uploader =
+            crate::dfs::MultiPartUploader::new(dfs.clone(), key.clone(), PART_SIZE, 2)
+                .expect("begin multipart upload");
+        let chunk = vec![b'x'; 1 << 20];
+        let mut written = 0;
+        while written < TOTAL {
+            uploader.upload_part(&chunk).expect("upload part");
+            written += chunk.len();
+        }
+        assert_eq!(uploader.len(), TOTAL, "uploader length");
+        uploader.complete().expect("complete multipart upload");
+
+        // Read it back through the same client, so a completed-but-empty object
+        // cannot pass. head_object takes the full key, prefix included.
+        let full_key = format!("tmp-oauth-multipart-test/{}", key);
+        let headers = s3fs
+            .get_runtime()
+            .block_on(s3fs.head_object(full_key.clone(), full_key.clone()))
+            .expect("head uploaded object");
+        let len: usize = headers
+            .get("content-length")
+            .expect("content-length")
+            .parse()
+            .expect("numeric content-length");
+        assert_eq!(len, TOTAL, "uploaded object size");
+
+        s3fs.get_runtime()
+            .block_on(s3fs.delete_object(full_key.clone(), full_key))
+            .expect("clean up probe object");
+    }
+
     #[test]
     fn test_gcs_s3_copy_uses_gcs_headers() {
         let copy = MockRequestDispatcher::with_status(200)
