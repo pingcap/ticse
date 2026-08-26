@@ -1606,12 +1606,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             reverse_scan,
                             key_only,
                             false,
+                            false,
                             start_key,
                             end_key,
                         )?
                     } else {
                         snap_store
-                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
+                            .scanner_async(reverse_scan, key_only, false, false, start_key, end_key)
                             .await?
                     };
                     let res = txn::scan_with_reschedule(
@@ -4143,7 +4144,9 @@ mod tests {
                 })
                 .collect(),
         );
-        let scanner = snap_store.scanner(false, false, false, None, None).unwrap();
+        let scanner = snap_store
+            .scanner(false, false, false, false, None, None)
+            .unwrap();
         let (result_tx, result_rx) = channel();
 
         // The upper scan loop owns this one-next cadence, so it must yield
