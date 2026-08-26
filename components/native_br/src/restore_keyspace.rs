@@ -4577,21 +4577,47 @@ mod tests {
     fn new_full_range_test_cluster(prefix: &str) -> (tempfile::TempDir, BackupCluster) {
         let dir = TempDirBuilder::new().prefix(prefix).tempdir().unwrap();
         let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
-        let mut cluster = BackupCluster::new_snapshot_restore_cluster(
-            1,
-            0,
-            dir.path().to_path_buf(),
-            Arc::new(MockPdClient),
-            None,
+        let pd_client: Arc<dyn PdClient> = Arc::new(MockPdClient);
+        let security_conf = SecurityConfig::default();
+        let master_key = dfs
+            .get_runtime()
+            .block_on(security_conf.new_master_key())
+            .unwrap();
+        let cluster = BackupCluster {
+            tag: make_keyspace_tag(0, 0),
+            path: dir.path().to_path_buf(),
+            pd_client: pd_client.clone(),
+            pd_control: None,
             dfs,
-            RestoreConfig::default(),
-            0,
-            0,
-            None,
-        )
-        .unwrap();
-        cluster.keyspace_start.clear();
-        cluster.keyspace_end = GLOBAL_SHARD_END_KEY.to_vec();
+            security_conf,
+            master_key,
+            keyspace_id: 0,
+            target_keyspace_id: 0,
+            keyspace_start: Vec::new(),
+            keyspace_end: GLOBAL_SHARD_END_KEY.to_vec(),
+            truncate_ts: 0,
+            archive_reader: None,
+            raft_engines: HashMap::default(),
+            store_configs: HashMap::default(),
+            kv_engine: None,
+            shards: HashMap::default(),
+            raw_metas: HashMap::default(),
+            store_shards: HashMap::default(),
+            shards_store_map: None,
+            sorted_shards: Vec::new(),
+            shards_need_flush: HashSet::default(),
+            shards_need_truncate: HashSet::default(),
+            shards_need_reset_columnar: HashSet::default(),
+            restored_schema: None,
+            derived_metadata_retention: None,
+            meta_applier: None,
+            meta_sender: None,
+            tolerated_err: 0,
+            txn_chunk_ids_in_wal: Some(Vec::new()),
+            load_all_tables: false,
+            id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
+            override_dfs: None,
+        };
         (dir, cluster)
     }
 
@@ -4675,27 +4701,9 @@ mod tests {
 
     #[test]
     fn test_verify_full_shards_rejects_gaps_and_overlaps() {
-        let dir = TempDirBuilder::new()
-            .prefix("verify-full-shards-noncontiguous")
-            .tempdir()
-            .unwrap();
-        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
         for second_start in [&b"n"[..], &b"l"[..]] {
-            let mut cluster = BackupCluster::new_snapshot_restore_cluster(
-                1,
-                0,
-                dir.path().to_path_buf(),
-                Arc::new(MockPdClient),
-                None,
-                dfs.clone(),
-                RestoreConfig::default(),
-                0,
-                0,
-                None,
-            )
-            .unwrap();
-            cluster.keyspace_start.clear();
-            cluster.keyspace_end = GLOBAL_SHARD_END_KEY.to_vec();
+            let (_dir, mut cluster) =
+                new_full_range_test_cluster("verify-full-shards-noncontiguous");
             for (region_id, start, end) in [
                 (1, &[][..], &b"m"[..]),
                 (2, second_start, GLOBAL_SHARD_END_KEY),
