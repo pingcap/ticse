@@ -2,28 +2,42 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! Storage configuration.
 
-use std::{borrow::ToOwned, cmp::max, convert::TryFrom, error::Error};
+use std::{
+    borrow::ToOwned,
+    convert::TryFrom,
+    error::Error,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
 use kvengine::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
     DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use kvproto::kvrpcpb::ApiVersion;
-use libc::c_int;
 use online_config::OnlineConfig;
+use tidb_query_common::storage::scanner::{
+    DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US, ScanRescheduleOptions,
+};
 use tikv_util::{
     config::{self, AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     sys::SysQuota,
 };
 
-use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
+use crate::config::BLOCK_CACHE_RATE;
 
 pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
 const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
-const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 128;
+pub const DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS: usize = 32;
+pub const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 32;
+pub const DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
+const MIN_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100_000;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
@@ -58,6 +72,169 @@ const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "both";
 #[cfg(not(any(test, feature = "testexport")))]
 const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "pruned";
+
+/// A request-local snapshot of the online read reschedule intervals.
+///
+/// Callers should take one snapshot when a request starts so an online update
+/// does not change checkpoint intervals partway through that request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRescheduleOptions {
+    /// Number of range-scan keys between caller-owned reschedule checks.
+    pub range_scan_reschedule_check_keys: usize,
+    /// Wall time a range-scan coroutine may run between yields on the legacy
+    /// path, used when no cooperative safe-point context is active.
+    pub range_scan_max_time_slice_us: u64,
+    /// Number of BatchGet keys between fair-CPU checkpoints.
+    pub batch_get_fairness_checkpoint_keys: usize,
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
+    pub cloud_store_fair_cpu_checkpoint_entries: usize,
+}
+
+impl Default for ReadRescheduleOptions {
+    fn default() -> Self {
+        Self {
+            range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
+            range_scan_max_time_slice_us: DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US,
+            batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
+            cloud_store_fair_cpu_checkpoint_entries:
+                DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        }
+    }
+}
+
+impl ReadRescheduleOptions {
+    /// Returns the rescheduling policy a range scan should use.
+    pub fn range_scan(&self) -> ScanRescheduleOptions {
+        ScanRescheduleOptions {
+            check_keys: self.range_scan_reschedule_check_keys,
+            max_time_slice: Duration::from_micros(self.range_scan_max_time_slice_us),
+        }
+    }
+}
+
+/// Shared runtime state for the online read reschedule intervals.
+///
+/// The atomics are shared by Storage, the coprocessor endpoint, and the online
+/// config manager. Hot read loops use [`Self::snapshot`] instead of loading
+/// these atomics on every iteration.
+#[derive(Clone, Debug)]
+pub struct ReadRescheduleConfig {
+    range_scan_reschedule_check_keys: Arc<AtomicUsize>,
+    range_scan_max_time_slice_us: Arc<AtomicU64>,
+    batch_get_fairness_checkpoint_keys: Arc<AtomicUsize>,
+    cloud_store_fair_cpu_checkpoint_entries: Arc<AtomicUsize>,
+}
+
+impl ReadRescheduleConfig {
+    /// Creates runtime state initialized from the persisted storage config.
+    pub fn new(config: &Config) -> Self {
+        Self::from_options(ReadRescheduleOptions {
+            range_scan_reschedule_check_keys: config.range_scan_reschedule_check_keys,
+            range_scan_max_time_slice_us: config.range_scan_max_time_slice_us,
+            batch_get_fairness_checkpoint_keys: config.batch_get_fairness_checkpoint_keys,
+            cloud_store_fair_cpu_checkpoint_entries: config.cloud_store_fair_cpu_checkpoint_entries,
+        })
+    }
+
+    fn from_options(options: ReadRescheduleOptions) -> Self {
+        Self {
+            range_scan_reschedule_check_keys: Arc::new(AtomicUsize::new(
+                options.range_scan_reschedule_check_keys,
+            )),
+            range_scan_max_time_slice_us: Arc::new(AtomicU64::new(
+                options.range_scan_max_time_slice_us,
+            )),
+            batch_get_fairness_checkpoint_keys: Arc::new(AtomicUsize::new(
+                options.batch_get_fairness_checkpoint_keys,
+            )),
+            cloud_store_fair_cpu_checkpoint_entries: Arc::new(AtomicUsize::new(
+                options.cloud_store_fair_cpu_checkpoint_entries,
+            )),
+        }
+    }
+
+    /// Returns a stable copy of all intervals for one read request.
+    pub fn snapshot(&self) -> ReadRescheduleOptions {
+        ReadRescheduleOptions {
+            range_scan_reschedule_check_keys: self
+                .range_scan_reschedule_check_keys
+                .load(Ordering::Relaxed),
+            range_scan_max_time_slice_us: self.range_scan_max_time_slice_us.load(Ordering::Relaxed),
+            batch_get_fairness_checkpoint_keys: self
+                .batch_get_fairness_checkpoint_keys
+                .load(Ordering::Relaxed),
+            cloud_store_fair_cpu_checkpoint_entries: self
+                .cloud_store_fair_cpu_checkpoint_entries
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn set_range_scan_reschedule_check_keys(&self, value: usize) {
+        self.range_scan_reschedule_check_keys
+            .store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_range_scan_max_time_slice_us(&self, value: u64) {
+        self.range_scan_max_time_slice_us
+            .store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_batch_get_fairness_checkpoint_keys(&self, value: usize) {
+        self.batch_get_fairness_checkpoint_keys
+            .store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_cloud_store_fair_cpu_checkpoint_entries(&self, value: usize) {
+        self.cloud_store_fair_cpu_checkpoint_entries
+            .store(value, Ordering::Relaxed);
+    }
+}
+
+impl Default for ReadRescheduleConfig {
+    fn default() -> Self {
+        Self::from_options(ReadRescheduleOptions::default())
+    }
+}
+
+/// Shared state for storage settings that can change online.
+#[derive(Clone, Debug)]
+pub struct StorageRuntimeConfig {
+    read_reschedule: ReadRescheduleConfig,
+    enable_get_in_read_pool: Arc<AtomicBool>,
+}
+
+impl StorageRuntimeConfig {
+    /// Creates runtime state initialized from the persisted storage config.
+    pub fn new(config: &Config) -> Self {
+        Self {
+            read_reschedule: ReadRescheduleConfig::new(config),
+            enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
+        }
+    }
+
+    /// Returns the shared online read-reschedule configuration.
+    pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
+        &self.read_reschedule
+    }
+
+    /// Whether a transactional point get should run entirely on the read pool
+    /// when keyspace fairness is disabled.
+    pub fn enable_get_in_read_pool(&self) -> bool {
+        self.enable_get_in_read_pool.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
+        self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+}
+
+impl Default for StorageRuntimeConfig {
+    fn default() -> Self {
+        Self::new(&Config::default())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraCfScanMode {
@@ -145,9 +322,20 @@ pub struct Config {
     pub gc_ratio_threshold: f64,
     #[online_config(skip)]
     pub max_key_size: usize,
-    /// Maximum BatchGet keys processed between fair CPU checkpoints. Zero
-    /// disables checkpoints.
+    /// Number of range-scan keys between reschedule checks. Zero disables
+    /// checkpoints owned by the range-scan caller.
+    pub range_scan_reschedule_check_keys: usize,
+    /// Wall time a range-scan coroutine may run between yields on the legacy
+    /// path. It applies only when keyspace fairness is not installing a
+    /// poll-scoped slice for the request.
+    pub range_scan_max_time_slice_us: u64,
+    /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
+    /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
+    pub cloud_store_fair_cpu_checkpoint_entries: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
     pub scheduler_worker_pool_size: usize,
@@ -161,11 +349,8 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
-    /// Runs transactional point-get value reads on the storage read pool.
-    ///
-    /// Snapshot acquisition remains on the request executor. Enabling this
-    /// option isolates the potentially blocking value read from gRPC threads.
-    #[online_config(skip)]
+    /// Runs the entire storage-side transactional KvGet task on the read pool.
+    /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
@@ -217,7 +402,11 @@ impl Default for Config {
             data_dir: DEFAULT_DATA_DIR.to_owned(),
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
+            range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
+            range_scan_max_time_slice_us: DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
+            cloud_store_fair_cpu_checkpoint_entries:
+                DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,
@@ -281,6 +470,15 @@ impl Config {
                 self.scheduler_concurrency, MAX_SCHED_CONCURRENCY
             );
             self.scheduler_concurrency = MAX_SCHED_CONCURRENCY;
+        }
+        if !(MIN_RANGE_SCAN_MAX_TIME_SLICE_US..=MAX_RANGE_SCAN_MAX_TIME_SLICE_US)
+            .contains(&self.range_scan_max_time_slice_us)
+        {
+            return Err(format!(
+                "storage.range-scan-max-time-slice-us should be between {} and {}",
+                MIN_RANGE_SCAN_MAX_TIME_SLICE_US, MAX_RANGE_SCAN_MAX_TIME_SLICE_US
+            )
+            .into());
         }
         if !matches!(self.api_version, 1 | 2) {
             return Err("storage.api_version can only be set to 1 or 2.".into());
@@ -495,61 +693,6 @@ impl BlockCacheConfig {
         let total_mem = SysQuota::memory_limit_in_bytes();
         ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)
     }
-
-    fn adjust_shard_bits(&self, capacity: usize) -> i32 {
-        let max_shard_count = capacity / MIN_BLOCK_CACHE_SHARD_SIZE;
-        if max_shard_count < (2 << self.num_shard_bits) {
-            max((max_shard_count as f64).log2() as i32, 1)
-        } else {
-            self.num_shard_bits
-        }
-    }
-
-    pub fn build_shared_cache(&self) -> Option<Cache> {
-        if !self.shared {
-            return None;
-        }
-        let capacity = match self.capacity {
-            None => Self::default_capacity().0 as usize,
-            Some(c) => c.0 as usize,
-        };
-        let mut cache_opts = LRUCacheOptions::new();
-        cache_opts.set_capacity(capacity);
-        cache_opts.set_num_shard_bits(self.adjust_shard_bits(capacity) as c_int);
-        cache_opts.set_strict_capacity_limit(self.strict_capacity_limit);
-        cache_opts.set_high_pri_pool_ratio(self.high_pri_pool_ratio);
-        if let Some(allocator) = self.new_memory_allocator() {
-            cache_opts.set_memory_allocator(allocator);
-        }
-        Some(Cache::new_lru_cache(cache_opts))
-    }
-
-    fn new_memory_allocator(&self) -> Option<MemoryAllocator> {
-        if let Some(ref alloc) = self.memory_allocator {
-            match alloc.as_str() {
-                #[cfg(feature = "jemalloc")]
-                "nodump" => match MemoryAllocator::new_jemalloc_memory_allocator() {
-                    Ok(allocator) => {
-                        return Some(allocator);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Create jemalloc nodump allocator for block cache failed: {}, continue with default allocator",
-                            e
-                        );
-                    }
-                },
-                "" => {}
-                other => {
-                    warn!(
-                        "Memory allocator {} is not supported, continue with default allocator",
-                        other
-                    );
-                }
-            }
-        };
-        None
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -757,26 +900,48 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_range_scan_max_time_slice() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.range_scan_max_time_slice_us,
+            DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US
+        );
+
+        for value in [
+            MIN_RANGE_SCAN_MAX_TIME_SLICE_US,
+            MAX_RANGE_SCAN_MAX_TIME_SLICE_US,
+        ] {
+            cfg.range_scan_max_time_slice_us = value;
+            cfg.validate().unwrap();
+        }
+
+        for value in [
+            0,
+            MIN_RANGE_SCAN_MAX_TIME_SLICE_US - 1,
+            MAX_RANGE_SCAN_MAX_TIME_SLICE_US + 1,
+        ] {
+            cfg.range_scan_max_time_slice_us = value;
+            cfg.validate().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_read_reschedule_options_build_range_scan_policy() {
+        let options = ReadRescheduleOptions {
+            range_scan_reschedule_check_keys: 7,
+            range_scan_max_time_slice_us: 1_500,
+            ..Default::default()
+        };
+        let range_scan = options.range_scan();
+        assert_eq!(range_scan.check_keys, 7);
+        assert_eq!(range_scan.max_time_slice, Duration::from_micros(1_500));
+    }
+
+    #[test]
     fn test_reserved_cpu_does_not_lower_scheduler_pool_size() {
         assert_eq!(default_scheduler_worker_pool_size(7.0), 4);
         assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
-    }
-
-    #[test]
-    fn test_adjust_shard_bits() {
-        let config = BlockCacheConfig::default();
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(1).0 as usize);
-        assert_eq!(shard_bits, 3);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(4).0 as usize);
-        assert_eq!(shard_bits, 5);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(8).0 as usize);
-        assert_eq!(shard_bits, 6);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::mb(1).0 as usize);
-        assert_eq!(shard_bits, 1);
     }
 }

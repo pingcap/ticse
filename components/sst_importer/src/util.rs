@@ -75,13 +75,11 @@ pub fn url_for<E: ExternalStorage>(storage: &E) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, sync::Arc};
+    use std::{fs, path::Path, sync::Arc};
 
     use encryption::DataKeyManager;
-    use engine_rocks::{
-        RocksCfOptions, RocksDbOptions, RocksEngine, RocksSstWriterBuilder, util::new_engine_opt,
-    };
-    use engine_traits::{CF_DEFAULT, CfName, EncryptionKeyManager, Peekable};
+    use engine_traits::EncryptionKeyManager;
+    use legacy_sst::{Options, Reader, Writer};
     use tempfile::Builder;
     use test_util::encryption::new_test_key_manager;
 
@@ -98,53 +96,25 @@ mod tests {
         // Just do nothing
     }
 
-    fn check_db_with_kvs(db: &RocksEngine, cf: &str, kvs: &[(&str, &str)]) {
-        for &(k, v) in kvs {
-            assert_eq!(
-                db.get_value_cf(cf, k.as_bytes()).unwrap().unwrap(),
-                v.as_bytes()
-            );
-        }
-    }
-
-    fn gen_sst_with_kvs(db: &RocksEngine, cf: CfName, path: &str, kvs: &[(&str, &str)]) {
-        let mut writer = RocksSstWriterBuilder::new()
-            .set_db(db)
-            .set_cf(cf)
-            .build(path)
-            .unwrap();
+    fn gen_sst_with_kvs(path: &Path, kvs: &[(&str, &str)]) {
+        let mut writer = Writer::new(Options::default()).unwrap();
         for &(k, v) in kvs {
             writer.put(k.as_bytes(), v.as_bytes()).unwrap();
         }
-        writer.finish().unwrap();
+        fs::write(path, writer.finish().unwrap().bytes).unwrap();
     }
 
-    fn check_prepare_sst_for_ingestion(
-        db_opts: Option<RocksDbOptions>,
-        cf_opts: Option<Vec<(&str, RocksCfOptions)>>,
-        key_manager: Option<&DataKeyManager>,
-        was_encrypted: bool,
-    ) {
-        let path = Builder::new()
-            .prefix("_util_rocksdb_test_prepare_sst_for_ingestion")
-            .tempdir()
-            .unwrap();
-        let path_str = path.path().to_str().unwrap();
-
+    fn check_prepare_sst_for_ingestion(key_manager: Option<&DataKeyManager>, was_encrypted: bool) {
         let sst_dir = Builder::new()
-            .prefix("_util_rocksdb_test_prepare_sst_for_ingestion_sst")
+            .prefix("_util_test_prepare_sst_for_ingestion")
             .tempdir()
             .unwrap();
         let sst_path = sst_dir.path().join("abc.sst");
         let sst_clone = sst_dir.path().join("abc.sst.clone");
+        let ingested_path = sst_dir.path().join("ingested.sst");
 
         let kvs = [("k1", "v1"), ("k2", "v2"), ("k3", "v3")];
-
-        let db_opts = db_opts.unwrap_or_default();
-        let cf_opts = cf_opts.unwrap_or_else(|| vec![(CF_DEFAULT, RocksCfOptions::default())]);
-        let db = new_engine_opt(path_str, db_opts, cf_opts).unwrap();
-
-        gen_sst_with_kvs(&db, CF_DEFAULT, sst_path.to_str().unwrap(), &kvs);
+        gen_sst_with_kvs(&sst_path, &kvs);
 
         if was_encrypted {
             // Add the file to key_manager to simulate an encrypted file.
@@ -162,12 +132,9 @@ mod tests {
         prepare_sst_for_ingestion(&sst_path, &sst_clone, key_manager).unwrap();
         check_hard_link(&sst_path, 2);
         check_hard_link(&sst_clone, 2);
-        db.ingest_external_file_cf(CF_DEFAULT, &[sst_clone.to_str().unwrap()])
-            .unwrap();
-        check_db_with_kvs(&db, CF_DEFAULT, &kvs);
+        Reader::open(&sst_clone).unwrap().verify_checksum().unwrap();
+        file_system::rename(&sst_clone, &ingested_path).unwrap();
         assert!(!sst_clone.exists());
-        // Since we are not using key_manager in db, simulate the db deleting the file
-        // from key_manager.
         if let Some(manager) = key_manager {
             manager.delete_file(sst_clone.to_str().unwrap()).unwrap();
         }
@@ -177,18 +144,12 @@ mod tests {
         prepare_sst_for_ingestion(&sst_path, &sst_clone, key_manager).unwrap();
         check_hard_link(&sst_path, 2);
         check_hard_link(&sst_clone, 1);
-        db.ingest_external_file_cf(CF_DEFAULT, &[sst_clone.to_str().unwrap()])
-            .unwrap();
-        check_db_with_kvs(&db, CF_DEFAULT, &kvs);
-        assert!(!sst_clone.exists());
+        Reader::open(&sst_clone).unwrap().verify_checksum().unwrap();
     }
 
     #[test]
     fn test_prepare_sst_for_ingestion() {
-        check_prepare_sst_for_ingestion(
-            None, None, None,  // key_manager
-            false, // was encrypted
-        );
+        check_prepare_sst_for_ingestion(None, false);
     }
 
     #[test]
@@ -196,7 +157,7 @@ mod tests {
         let tmp_dir = tempfile::TempDir::new().unwrap();
         let key_manager = new_test_key_manager(&tmp_dir, None, None, None);
         let manager = Arc::new(key_manager.unwrap().unwrap());
-        check_prepare_sst_for_ingestion(None, None, Some(&manager), false /* was_encrypted */);
+        check_prepare_sst_for_ingestion(Some(&manager), false);
     }
 
     #[test]
@@ -204,6 +165,6 @@ mod tests {
         let tmp_dir = tempfile::TempDir::new().unwrap();
         let key_manager = new_test_key_manager(&tmp_dir, None, None, None);
         let manager = Arc::new(key_manager.unwrap().unwrap());
-        check_prepare_sst_for_ingestion(None, None, Some(&manager), true /* was_encrypted */);
+        check_prepare_sst_for_ingestion(Some(&manager), true);
     }
 }

@@ -241,18 +241,24 @@ impl BackupRunner {
     }
 
     fn init_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
-        let gc_safe_point = block_on(pd_client.get_gc_safe_point())?;
-        match update_service_safe_point(pd_client, gc_safe_point) {
-            Ok(()) => Ok(gc_safe_point),
-            Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
-                requested,
-                current_minimal,
-            })) => {
-                debug_assert_eq!(requested, gc_safe_point.into());
-                info!("backup worker: service safe point has been set"; "current" => ?current_minimal);
-                Ok(current_minimal.into_inner())
+        let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
+        loop {
+            match update_service_safe_point(pd_client, safe_point) {
+                Ok(()) => {
+                    info!("backup service safe point pinned"; "safepoint" => safe_point);
+                    return Ok(safe_point);
+                }
+                Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+                    requested,
+                    current_minimal,
+                })) => {
+                    debug_assert_eq!(requested, safe_point.into());
+                    safe_point = current_minimal.into_inner();
+                    info!("backup service safe point advanced before it was pinned";
+                        "current" => safe_point);
+                }
+                Err(err) => return Err(err),
             }
-            Err(e) => Err(e),
         }
     }
 

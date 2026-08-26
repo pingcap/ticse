@@ -76,6 +76,10 @@ pub struct Options {
 
     pub max_mem_table_size: u64,
 
+    /// Use Crossbeam-backed memtables for serving shards. Set to false to use
+    /// Arena for those memtables.
+    pub enable_crossbeam_memtable: bool,
+
     pub allow_fallback_local: bool,
 
     pub blob_table_gc_ratio: f64,
@@ -168,6 +172,7 @@ impl Default for Options {
             preparation_concurrency: Default::default(),
             dfs_load_concurrency_per_request: 16,
             max_mem_table_size: 96 << 20,
+            enable_crossbeam_memtable: true,
             allow_fallback_local: true,
             blob_table_gc_ratio: 0.5,
             blob_prefetch_size: 256 * 1024,

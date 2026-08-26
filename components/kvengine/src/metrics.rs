@@ -368,6 +368,11 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_CACHE_MISS: IntCounter =
         register_int_counter!("kv_engine_cache_miss", "kv engine cache miss",).unwrap();
+    pub static ref ENGINE_CACHE_LOOKUP: IntCounter = register_int_counter!(
+        "kv_engine_cache_lookup",
+        "Total number of block cache lookups",
+    )
+    .unwrap();
     pub static ref ENGINE_LEVEL_WRITE_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_level_write_bytes",
         "Write bytes of kvengine of each level",
@@ -714,6 +719,42 @@ lazy_static! {
         "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
         &["overlap_bucket"]
     ).unwrap();
+}
+
+// Keep columnar meta cache metrics in their own `lazy_static!` block.
+// A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_COLUMNAR_META_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_columnar_meta_cache_hit",
+        "Total number of columnar TableMeta cache hit",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_MISS: IntCounter = register_int_counter!(
+        "kv_engine_columnar_meta_cache_miss",
+        "Total number of columnar TableMeta cache miss",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_PARSE: IntCounter = register_int_counter!(
+        "kv_engine_columnar_meta_cache_parse",
+        "Successful TableMeta fills via columnar meta cache miss path",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_ENTRIES: IntGauge = register_int_gauge!(
+        "kv_engine_columnar_meta_cache_entries",
+        "Approximate number of live columnar TableMeta cache entries in this process",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_WEIGHTED_SIZE: IntGauge = register_int_gauge!(
+        "kv_engine_columnar_meta_cache_weighted_size",
+        "Approximate sum of weighter weights for live columnar TableMeta cache entries in this process",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_REPORTED_SIZE_BYTES: IntCounter =
+        register_int_counter!(
+            "kv_engine_columnar_meta_cache_reported_size_bytes",
+            "Sum of TableMeta.size on each successful meta cache fill",
+        )
+        .unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

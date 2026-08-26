@@ -358,6 +358,11 @@ message PackedBackup {
   // For unpacked backups only.
   bool unpacked = 12;
   string unpacked_from = 13;
+
+  // Raw value of the PD key
+  // /pd/{cluster_id}/keyspaces/meta/{keyspace_id:08}, containing a serialized
+  // keyspacepb.KeyspaceMeta. Empty when the source backup lacks this key.
+  bytes keyspace_meta = 14;
 }
 
 message FileRef {

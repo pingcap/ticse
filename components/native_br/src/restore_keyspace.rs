@@ -10,10 +10,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
@@ -29,14 +30,18 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
-    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
+    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag, WRITE_CF,
     dfs::{self, Dfs, FileType},
     encryption_key_from_shard_properties,
     limiter::StoreLimiter,
-    table::{BoundedDataSet, DataBound, InnerKey},
+    table::{
+        BoundedDataSet, DataBound, InnerKey,
+        file::InMemFile,
+        schema_file::{SchemaFile, build_schema_file, schema_from_table_info},
+    },
 };
 use kvenginepb as pb;
-use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
+use kvproto::{metapb, metapb::PeerRole, pdpb, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
 use pd_client::{
     PdClient,
@@ -71,8 +76,8 @@ use crate::{
     },
     common::{
         RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
-        collect_snapshot_meta_rlog_files, load_peer_raft_state, now, replay_wal_logs,
-        retain_sst_files, send_request_to_store,
+        collect_snapshot_meta_rlog_files, is_derived_file_type, load_peer_raft_state, now,
+        replay_wal_logs, retain_sst_files, send_request_to_store,
     },
     error::{
         Error,
@@ -101,12 +106,40 @@ const REPLICAS: usize = 3; // Number of replicas for each region.
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
+pub(crate) const SCAN_REGION_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
 
-const PACKED_STORE_ID: u64 = 0;
-const PACKED_PEER_ID: u64 = 0;
+const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
+const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
+
+#[derive(Clone)]
+struct SnapshotNoopRecovery;
+
+impl kvengine::RecoverHandler for SnapshotNoopRecovery {
+    fn recover(
+        &self,
+        _: &kvengine::Engine,
+        _: &Arc<kvengine::Shard>,
+        _: &ShardMeta,
+        _: bool,
+    ) -> kvengine::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_packed_restore_table_filter(shards_need_truncate: HashSet<u64>) -> LoadTableFilterFn {
+    Arc::new(move |shard_id, _: &_| shards_need_truncate.contains(&shard_id))
+}
+
+fn build_lock_resolving_restore_table_filter(
+    shards_need_truncate: HashSet<u64>,
+) -> LoadTableFilterFn {
+    Arc::new(move |shard_id, table: &kvengine::FileMeta| {
+        shards_need_truncate.contains(&shard_id) || table.has_locks()
+    })
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -141,6 +174,7 @@ pub enum RestoreStep {
     Pending,
     Init,
     InstantBackup,
+    CaptureOnlineSnapshot,
     RemoveTiFlashReplicas,
     LoadBackupMeta,
     ExtractBackupShards,
@@ -161,6 +195,62 @@ pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_pending_restore_data_size(&self, _data_size: i64) {}
 }
 
+/// Selects the subset of restored files that must be retained explicitly.
+///
+/// Online snapshot restore uses this after the last target `RestoreShard` to
+/// subtract files that are still referenced by the live source keyspace. An
+/// error must be treated as an optimization failure and fall back to retaining
+/// every target file.
+pub(crate) trait RetainFileFilter {
+    fn filter_files(&self, target_files: Vec<TableFile>) -> Result<Vec<TableFile>>;
+}
+
+/// In-memory hard deadline for one restore attempt.
+///
+/// It is deliberately not serializable: an interrupted online snapshot task
+/// restarts from a new branch timestamp and creates a new deadline.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RestoreDeadline {
+    expires_at: StdInstant,
+}
+
+impl RestoreDeadline {
+    pub(crate) fn after(timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(box_err!(
+                "online snapshot attempt timeout must be greater than zero"
+            ));
+        }
+        let expires_at = StdInstant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| -> Error { box_err!("online snapshot attempt deadline overflowed") })?;
+        Ok(Self { expires_at })
+    }
+
+    pub(crate) fn remaining(&self, phase: &str) -> Result<Duration> {
+        let remaining = self.expires_at.saturating_duration_since(StdInstant::now());
+        if remaining.is_zero() {
+            Err(box_err!(
+                "online snapshot attempt deadline exceeded before {}",
+                phase
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    pub(crate) fn cap_timeout(&self, timeout: Duration, phase: &str) -> Result<Duration> {
+        Ok(cmp::min(timeout, self.remaining(phase)?))
+    }
+}
+
+fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Result<()> {
+    if let Some(deadline) = deadline {
+        deadline.remaining(phase)?;
+    }
+    Ok(())
+}
+
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
     keyspace_name: &str,
@@ -177,22 +267,19 @@ pub fn restore_keyspace_with_cfg(
     limiter: Option<Arc<ThroughputLimiter>>,
     rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
+    let load_keyspace_id = |name: &str| {
+        pd_client
+            .load_keyspace(name.to_owned())
+            .map(|keyspace| keyspace.get_id())
+    };
+
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
-    let keyspace_id = {
-        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
-        assert_eq!(keyspace_name, keyspace.name);
-        keyspace.id
-    };
+    let keyspace_id = load_keyspace_id(keyspace_name)?;
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
     let target_keyspace_id = if keyspace_name != target_keyspace_name {
-        let target_id = {
-            let target_keyspace =
-                runtime.block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?;
-            assert_eq!(target_keyspace_name, target_keyspace.name);
-            target_keyspace.id
-        };
+        let target_id = load_keyspace_id(target_keyspace_name)?;
         step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
         target_id
     } else {
@@ -259,56 +346,135 @@ pub fn load_norm_backup_meta(
     }
 }
 
-async fn patch_target_keyspace_encryption_from_exported_meta(
+fn target_keyspace_encryption_config_patch(
+    exported_encryption_meta: Option<&[u8]>,
+    has_exported_encryption_key: bool,
+) -> Result<(Option<String>, &'static str)> {
+    if exported_encryption_meta.is_some() && has_exported_encryption_key {
+        return Err(Error::Other(box_err!(
+            "restored shard contains both ENCRYPTION_META_KEY and ENCRYPTION_KEY"
+        )));
+    }
+
+    let (encryption_config, mode) = if let Some(exported_encryption_meta) = exported_encryption_meta
+    {
+        let mut meta = pb::EncryptionMeta::default();
+        meta.merge_from_bytes(exported_encryption_meta)
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to parse exported ENCRYPTION_META_KEY: {}",
+                    err
+                ))
+            })?;
+        let master_key = meta.get_master_key();
+        (
+            Some(KeyspaceEncryptionConfig::enabled(
+                (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
+                (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
+                (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
+                (!master_key.get_endpoint().is_empty()).then(|| master_key.get_endpoint().into()),
+                master_key_encryption_context(master_key),
+            )),
+            "metadata",
+        )
+    } else if has_exported_encryption_key {
+        (
+            Some(KeyspaceEncryptionConfig::enabled(
+                None,
+                None,
+                None,
+                None,
+                Default::default(),
+            )),
+            "legacy",
+        )
+    } else {
+        (None, "disabled")
+    };
+
+    let config_value = encryption_config
+        .map(|config| {
+            config.to_pd_config_value().map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to serialize keyspace encryption config: {}",
+                    err
+                ))
+            })
+        })
+        .transpose()?;
+    Ok((config_value, mode))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetEncryptionConfigSync {
+    /// Preserve the established in-place restore behavior: only exported
+    /// metadata encryption requires a target PD config update.
+    ExportedMetadataOnly,
+    /// Cross-keyspace restores must make future target files use the restored
+    /// source mode, including legacy and plaintext.
+    RestoredMode,
+}
+
+impl TargetEncryptionConfigSync {
+    fn for_restore(is_in_place: bool) -> Self {
+        if is_in_place {
+            Self::ExportedMetadataOnly
+        } else {
+            Self::RestoredMode
+        }
+    }
+
+    fn should_patch(self, exported_encryption_meta: Option<&[u8]>) -> bool {
+        self == Self::RestoredMode || exported_encryption_meta.is_some()
+    }
+}
+
+async fn patch_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
     source_keyspace_id: u32,
     target_keyspace_id: u32,
     exported_encryption_meta: Option<&[u8]>,
-) -> Result<bool> {
-    let Some(exported_encryption_meta) = exported_encryption_meta else {
-        info!(
-            "skip patching keyspace encryption config because backup has no exported ENCRYPTION_META_KEY";
-            "source_keyspace_id" => source_keyspace_id,
-            "target_keyspace_id" => target_keyspace_id,
-        );
-        return Ok(false);
-    };
-    let mut meta = pb::EncryptionMeta::default();
-    meta.merge_from_bytes(exported_encryption_meta)
-        .map_err(|err| {
-            Error::Other(box_err!(
-                "failed to parse exported ENCRYPTION_META_KEY: {}",
-                err
-            ))
-        })?;
-    let master_key = meta.get_master_key();
-    let encryption_config = KeyspaceEncryptionConfig::enabled(
-        (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
-        (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
-        (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
-        (!master_key.get_endpoint().is_empty()).then(|| master_key.get_endpoint().into()),
-        master_key_encryption_context(master_key),
-    );
-
+    has_exported_encryption_key: bool,
+) -> Result<&'static str> {
+    let (encryption_config, mode) = target_keyspace_encryption_config_patch(
+        exported_encryption_meta,
+        has_exported_encryption_key,
+    )?;
     let mut config = std::collections::HashMap::new();
-    config.insert(
-        KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(),
-        Some(encryption_config.to_pd_config_value().map_err(|err| {
-            Error::Other(box_err!(
-                "failed to serialize keyspace encryption config: {}",
-                err
-            ))
-        })?),
-    );
+    config.insert(KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(), encryption_config);
     pd_client
-        .patch_keyspace_config(target_keyspace_id, config)
+        .patch_keyspace_config(target_keyspace_id, config, None)
         .await?;
     info!(
-        "patched target keyspace encryption config from exported ENCRYPTION_META_KEY";
+        "patched target keyspace encryption config";
         "source_keyspace_id" => source_keyspace_id,
         "target_keyspace_id" => target_keyspace_id,
+        "mode" => mode,
     );
-    Ok(true)
+    Ok(mode)
+}
+
+/// Republishes source encryption metadata under a newer file ID without
+/// changing its key lineage or key material.
+fn regenerate_encryption_meta(
+    source_meta: &pb::EncryptionMeta,
+    new_file_id: u64,
+) -> Result<pb::EncryptionMeta> {
+    let mut meta = source_meta.clone();
+    let current = meta.get_current();
+    if new_file_id <= current.get_file_id() {
+        return Err(Error::Other(box_err!(
+            "target PD allocated encryption meta file_id {} which is not newer than source file_id {}",
+            new_file_id,
+            current.get_file_id()
+        )));
+    }
+
+    // This republishes the same encryption epoch; it is not a key rotation.
+    // Keep the source keyspace ID and all key material unchanged so retries can
+    // safely publish another, newer copy without introducing a new data key.
+    meta.mut_current().set_file_id(new_file_id);
+    Ok(meta)
 }
 
 fn sync_target_keyspace_encryption_config(
@@ -316,20 +482,34 @@ fn sync_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
     cluster: &BackupCluster,
 ) -> Result<()> {
-    // Keep the target keyspace's PD encryption config aligned with the restored
-    // ENCRYPTION_META_KEY.
-    let exported_encryption_meta = cluster.get_keyspace_exported_encryption_meta();
-    if runtime.block_on(patch_target_keyspace_encryption_from_exported_meta(
+    // Cross-keyspace restores make future target files use the restored source
+    // mode. In-place restores preserve their historical behavior and only sync
+    // the republished ENCRYPTION_META_KEY.
+    let exported_encryption_meta = cluster.get_restore_encryption_meta();
+    let is_in_place = cluster.source_cluster_id == pd_client.get_cluster_id()?
+        && cluster.keyspace_id == cluster.target_keyspace_id;
+    let sync_policy = TargetEncryptionConfigSync::for_restore(is_in_place);
+    if !sync_policy.should_patch(exported_encryption_meta.as_deref()) {
+        info!(
+            "skip patching target keyspace encryption config because in-place restore has no exported ENCRYPTION_META_KEY";
+            "source_keyspace_id" => cluster.keyspace_id,
+            "target_keyspace_id" => cluster.target_keyspace_id,
+        );
+        return Ok(());
+    }
+    let has_exported_encryption_key = cluster.get_keyspace_exported_encryption_key().is_some();
+    let mode = runtime.block_on(patch_target_keyspace_encryption_config(
         pd_client,
         cluster.keyspace_id,
         cluster.target_keyspace_id,
         exported_encryption_meta.as_deref(),
-    ))? {
-        step!(
-            "Patched target keyspace {} encryption config from exported ENCRYPTION_META_KEY",
-            cluster.target_keyspace_id
-        );
-    }
+        has_exported_encryption_key,
+    ))?;
+    step!(
+        "Patched target keyspace {} encryption config to {} mode",
+        cluster.target_keyspace_id,
+        mode
+    );
     Ok(())
 }
 
@@ -453,6 +633,21 @@ pub fn restore_keyspace(
         cluster.shards_count()
     );
 
+    resolve_flush_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter, None, None)
+}
+
+fn resolve_flush_and_restore_cluster(
+    cluster: &mut BackupCluster,
+    config: RestoreConfig,
+    runtime: &Runtime,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    retain_file_filter: Option<&dyn RetainFileFilter>,
+    deadline: Option<RestoreDeadline>,
+) -> Result<RestoredKeyspace> {
+    let keyspace_tag = cluster.tag.clone();
+    let truncate_ts = cluster.truncate_ts;
+
     // Resolve locks
     // In order to avoid data inconsistency, it is necessary to commit all locks of
     // secondary keys of a committed transaction that are in the backup.
@@ -460,6 +655,7 @@ pub fn restore_keyspace(
     // committed record of primary key is compacted after restoration.
     // This is likely to happen because the timestamp of restored data is generally
     // smaller than the GC safepoint at that time.
+    check_restore_deadline(deadline, "lock resolution")?;
     reporter.report_step(RestoreStep::ResolveLocks);
     let lock_resolver = LockResolver::new(
         &keyspace_tag,
@@ -480,25 +676,103 @@ pub fn restore_keyspace(
 
     // Trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
+    check_restore_deadline(deadline, "memtable flush")?;
     reporter.report_step(RestoreStep::FlushShards);
-    let flush_cnt = cluster.flush_shards(config.timeout_wait_flush.0)?;
+    let flush_timeout = match deadline {
+        Some(deadline) => deadline.cap_timeout(config.timeout_wait_flush.0, "memtable flush")?,
+        None => config.timeout_wait_flush.0,
+    };
+    let flush_cnt = cluster.flush_shards(flush_timeout)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
-    let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter)?;
+    let mut res = prepare_and_restore_cluster(
+        cluster,
+        config,
+        runtime,
+        reporter,
+        limiter,
+        retain_file_filter,
+        deadline,
+    )?;
     res.resolved_ts = resolved_ts.unwrap_or_else(|| TimeStamp::from(truncate_ts));
     Ok(res)
 }
 
+/// Restores a set of already validated online source snapshots through the
+/// common native-BR lock/flush/truncate/RestoreShard pipeline.
+pub(crate) fn restore_captured_online_snapshots(
+    keyspace_id: u32,
+    target_keyspace_id: u32,
+    snapshots: Vec<OnlineSnapshotShard>,
+    working_path: PathBuf,
+    dfs: Arc<dyn Dfs>,
+    config: RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+    pd_control: PdControl,
+    runtime: &Runtime,
+    branch_ts: u64,
+    master_key: Option<MasterKey>,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    retain_file_filter: Option<&dyn RetainFileFilter>,
+    deadline: RestoreDeadline,
+) -> Result<RestoredKeyspace> {
+    if keyspace_id == target_keyspace_id {
+        return Err(box_err!(
+            "online snapshot branch requires different source and target keyspaces"
+        ));
+    }
+    if ApiV2::is_default_keyspace(keyspace_id) || ApiV2::is_default_keyspace(target_keyspace_id) {
+        return Err(Error::RestoreWithDefaultKeyspace);
+    }
+
+    deadline.remaining("online snapshot materialization")?;
+    reporter.report_step(RestoreStep::ExtractBackupShards);
+    let mut cluster = BackupCluster::of_online_snapshots(
+        keyspace_id,
+        snapshots,
+        working_path,
+        pd_client,
+        Some(pd_control),
+        dfs,
+        config.clone(),
+        target_keyspace_id,
+        branch_ts,
+        master_key,
+    )?;
+    step!(
+        "Keyspace {} restore {} shards from online snapshots at {}",
+        cluster.tag(),
+        cluster.shards_count(),
+        branch_ts
+    );
+    resolve_flush_and_restore_cluster(
+        &mut cluster,
+        config,
+        runtime,
+        reporter,
+        limiter,
+        retain_file_filter,
+        Some(deadline),
+    )
+}
+
 /// This should be call after all data are loaded into the KVEngine.
 /// Rfengine won't be involved in this function.
-pub fn prepare_and_restore_cluster(
+pub(crate) fn prepare_and_restore_cluster(
     cluster: &mut BackupCluster,
     config: RestoreConfig,
     runtime: &Runtime,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     limiter: Option<Arc<ThroughputLimiter>>,
+    retain_file_filter: Option<&dyn RetainFileFilter>,
+    deadline: Option<RestoreDeadline>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
+    check_restore_deadline(deadline, "schema preparation")?;
+    cluster.prepare_schema_at_truncate_ts(runtime)?;
+    cluster.prepare_derived_metadata_retention();
+    check_restore_deadline(deadline, "timestamp truncation")?;
     reporter.report_step(RestoreStep::TruncateTs);
     let truncate_ts_cnt = runtime.block_on(cluster.truncate_ts())?;
     step!(
@@ -508,8 +782,11 @@ pub fn prepare_and_restore_cluster(
         cluster.truncate_ts
     );
 
+    cluster.prepare_restore_encryption_meta(runtime)?;
+
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
+    check_restore_deadline(deadline, "target Region split")?;
     reporter.report_step(RestoreStep::SplitRegions);
     cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
@@ -530,8 +807,11 @@ pub fn prepare_and_restore_cluster(
     ));
     let mut restore_bytes = 0;
     let mut rng = rand::thread_rng();
+    let mut restored_target_files = Vec::new();
+    let mut restored_target_file_ids = HashSet::default();
     // NOTE: must call `bo::on_error` before every "continue".
     loop {
+        check_restore_deadline(deadline, "RestoreShard retry")?;
         let mut target_regions = match runtime.block_on(get_target_regions(
             cluster.pd_client.as_ref(),
             &target_keyspace_start,
@@ -577,6 +857,7 @@ pub fn prepare_and_restore_cluster(
             sstables_cnt,
             target_shards.len(),
         );
+        let target_shards_for_retain = retain_file_filter.is_some().then(|| target_shards.clone());
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
         let mut snapshots = cluster.generate_snapshots(target_shards);
@@ -596,9 +877,23 @@ pub fn prepare_and_restore_cluster(
             &config,
             &mut bo,
             &limiter,
+            deadline,
         )?;
         reporter.report_step(RestoreStep::RestoreSnapshotsFinished);
         restore_bytes += ret.restore_bytes;
+        if let Some(target_shards) = target_shards_for_retain {
+            for target_shard in target_shards {
+                let start = target_shard.range.outer_start.to_vec();
+                let end = target_shard.range.outer_end.to_vec();
+                if success_ranges.covered(&start, &end) {
+                    for file in BackupCluster::get_shard_files(target_shard.id, &target_shard) {
+                        if restored_target_file_ids.insert((file.ftype, file.id)) {
+                            restored_target_files.push(file);
+                        }
+                    }
+                }
+            }
+        }
         step!(
             "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
             ret,
@@ -614,8 +909,34 @@ pub fn prepare_and_restore_cluster(
         );
     }
 
+    check_restore_deadline(deadline, "file retention")?;
     reporter.report_step(RestoreStep::RetainSstFiles);
-    let files = cluster.get_all_shard_files(None, None);
+    let mut all_files = if retain_file_filter.is_some() {
+        restored_target_files
+    } else {
+        cluster.get_all_shard_files(None, None)
+    };
+    append_restored_schema_file_to_retain(
+        cluster
+            .restored_schema
+            .as_ref()
+            .expect("schema must be prepared before retaining restored files"),
+        &mut all_files,
+    );
+    let files = match retain_file_filter {
+        Some(filter) => match filter.filter_files(all_files.clone()) {
+            Ok(files) => files,
+            Err(err) => {
+                warn!(
+                    "Keyspace {} selective retain validation failed, retain all target files: {:?}",
+                    keyspace_tag, err
+                );
+                all_files
+            }
+        },
+        None => all_files,
+    };
+    check_restore_deadline(deadline, "file retention")?;
     match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
@@ -628,6 +949,7 @@ pub fn prepare_and_restore_cluster(
             step!("Keyspace {keyspace_tag} retain {file_cnt} files successfully");
         }
     }
+    check_restore_deadline(deadline, "file retention completion")?;
 
     sync_target_keyspace_encryption_config(runtime, cluster.pd_client.clone(), cluster)?;
 
@@ -640,6 +962,20 @@ pub fn prepare_and_restore_cluster(
         resolved_ts: TimeStamp::zero(),
     };
     Ok(restore_ret)
+}
+
+fn append_restored_schema_file_to_retain(
+    restored_schema: &RestoredSchema,
+    retained_files: &mut Vec<TableFile>,
+) {
+    if let Some(schema_file) = restored_schema.target_file.as_ref() {
+        retained_files.push(TableFile {
+            id: schema_file.get_file_id(),
+            ftype: FileType::Schema,
+            shard_id: 0,
+            size: 0,
+        });
+    }
 }
 
 fn check_backup_meta_ts(meta: &ClusterBackupMeta, truncate_ts: u64) -> Result<()> {
@@ -673,6 +1009,15 @@ pub struct BackupShard {
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
     raft_state: RaftState,
+}
+
+/// A source leader snapshot captured by the online branch protocol.
+#[derive(Clone)]
+pub(crate) struct OnlineSnapshotShard {
+    pub(crate) leader: metapb::Peer,
+    pub(crate) region: metapb::Region,
+    pub(crate) change_set: pb::ChangeSet,
+    pub(crate) mem_table_data: Vec<u8>,
 }
 
 impl fmt::Debug for BackupShard {
@@ -751,7 +1096,147 @@ impl BoundedDataSet for BackupShard {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone)]
+struct BackupSchemaShard {
+    id: u64,
+    version: u64,
+    start_key: Bytes,
+    end_key: Bytes,
+}
+
+#[derive(Clone)]
+struct BackupSchemaReader {
+    engine: kvengine::Engine,
+    shards: Vec<BackupSchemaShard>,
+}
+
+impl BackupSchemaReader {
+    fn new(engine: kvengine::Engine, shards: impl Iterator<Item = BackupSchemaShard>) -> Self {
+        Self {
+            engine,
+            shards: shards.collect(),
+        }
+    }
+
+    fn first_shard_at_or_after(&self, key: &[u8]) -> usize {
+        self.shards
+            .partition_point(|shard| shard.end_key.as_ref() <= key)
+    }
+
+    fn shard_for_key(&self, key: &[u8]) -> Option<&BackupSchemaShard> {
+        self.shards
+            .get(self.first_shard_at_or_after(key))
+            .filter(|shard| shard.start_key.as_ref() <= key && key < shard.end_key.as_ref())
+    }
+
+    fn snapshot(
+        &self,
+        shard: &BackupSchemaShard,
+    ) -> std::result::Result<kvengine::SnapAccess, String> {
+        let load = || {
+            self.engine
+                .try_get_snap_access(shard.id, shard.version)
+                .map_err(|err| format!("load backup shard {} snapshot failed: {err}", shard.id))?
+                .ok_or_else(|| {
+                    format!(
+                        "backup shard {} version {} not found",
+                        shard.id, shard.version
+                    )
+                })
+        };
+        let mut snapshot = load()?;
+        if snapshot.has_unloaded_tables() {
+            self.engine
+                .load_unloaded_tables(shard.id, shard.version, false)
+                .map_err(|err| {
+                    format!(
+                        "load backup shard {} version {} tables failed: {err}",
+                        shard.id, shard.version
+                    )
+                })?;
+            snapshot = load()?;
+        }
+        Ok(snapshot)
+    }
+}
+
+#[async_trait]
+impl schema::KvGetter for BackupSchemaReader {
+    async fn get(
+        &self,
+        key: &[u8],
+        start_ts: TimeStamp,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        let Some(shard) = self.shard_for_key(key) else {
+            return Ok(None);
+        };
+        let snapshot = self.snapshot(shard)?;
+        let item = snapshot
+            .get_async(WRITE_CF, key, start_ts.into_inner())
+            .await;
+        let value = item.get_value();
+        // Committed MVCC deletes are stored as empty user values rather than table
+        // tombstones. Hide them to match transactional snapshot semantics.
+        if item.version == 0 || item.is_deleted() || value.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(value.to_vec()))
+        }
+    }
+
+    async fn batch_get(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: TimeStamp,
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, String> {
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(self.get(key, start_ts).await?);
+        }
+        Ok(values)
+    }
+}
+
+#[async_trait]
+impl schema::KvScanner for BackupSchemaReader {
+    async fn scan(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        start_ts: TimeStamp,
+    ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+
+        let mut pairs = Vec::with_capacity(schema::DEFAULT_SCAN_BATCH_SIZE as usize);
+        for shard in &self.shards[self.first_shard_at_or_after(start)..] {
+            if shard.start_key.as_ref() >= end {
+                break;
+            }
+            let snapshot = self.snapshot(shard)?;
+            let mut iterator = snapshot
+                .new_iterator_async(WRITE_CF, false, false, Some(start_ts.into_inner()), true)
+                .await;
+            let scan_start = cmp::max(start, shard.start_key.as_ref());
+            iterator.seek_async(scan_start).await;
+            while iterator.valid() && iterator.key() < end {
+                let value = iterator.val().to_vec();
+                // See `get`: an empty value represents a committed MVCC delete.
+                if !value.is_empty() {
+                    pairs.push((iterator.key().to_vec(), value));
+                    if pairs.len() == schema::DEFAULT_SCAN_BATCH_SIZE as usize {
+                        return Ok(pairs);
+                    }
+                }
+                iterator.next_async().await;
+            }
+        }
+        Ok(pairs)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
     backup_shards_id: Vec<u64>,
@@ -789,6 +1274,8 @@ pub struct BackupCluster {
     dfs: Arc<dyn Dfs>,
     security_conf: SecurityConfig,
     master_key: MasterKey,
+    // Physical cluster recorded in the source backup.
+    source_cluster_id: u64,
     keyspace_id: u32,
     target_keyspace_id: u32,
     keyspace_start: Vec<u8>,
@@ -811,6 +1298,8 @@ pub struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id -> StorePeer{store_id, peer_id}. Used to resolve locks.
     shards_store_map: Option<Arc<HashMap<u64 /* shard_id */, StorePeer>>>,
+    // Static source Region metadata used by online snapshot lock resolution.
+    static_region_metas: HashMap<u64, (metapb::Region, metapb::Peer)>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
     // Set<shard_id>.
@@ -819,6 +1308,15 @@ pub struct BackupCluster {
     shards_need_truncate: HashSet<u64>,
     // Set<shard_id>.
     shards_need_reset_columnar: HashSet<u64>,
+
+    // Schema at truncate_ts, prepared once and shared by all target Regions.
+    restored_schema: Option<RestoredSchema>,
+    // Derived metadata retention decided from source file IDs before truncate_ts
+    // rewrites create new files.
+    derived_metadata_retention: Option<HashMap<u64, DerivedMetadataRetention>>,
+    // Source encryption meta republished with a target-PD file ID when the
+    // restore is not same-cluster in-place.
+    restore_encryption_meta: Option<Vec<u8>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -838,6 +1336,27 @@ pub struct BackupCluster {
     /// Override the dfs used by kvengine.
     override_dfs: Option<Arc<dyn Dfs>>,
     // NOTE: New members need to check if need to clear in reset_keyspace.
+}
+
+struct RestoredSchema {
+    version: i64,
+    target_file: Option<SchemaFile>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DerivedMetadataRetention {
+    retain_columnar: bool,
+    retain_fts: bool,
+    retained_vector_indexes: HashSet<(i64, i64, i64)>,
+}
+
+impl RestoredSchema {
+    fn target_file_id(&self) -> u64 {
+        self.target_file
+            .as_ref()
+            .map(SchemaFile::get_file_id)
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for BackupCluster {
@@ -880,10 +1399,14 @@ impl BackupCluster {
         self.raw_metas.clear();
         self.store_shards.clear();
         self.shards_store_map = None;
+        self.static_region_metas.clear();
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
         self.shards_need_reset_columnar.clear();
+        self.restored_schema = None;
+        self.derived_metadata_retention = None;
+        self.restore_encryption_meta = None;
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
         self.load_shards()?;
@@ -970,6 +1493,7 @@ impl BackupCluster {
             dfs,
             security_conf,
             master_key,
+            source_cluster_id: cluster_meta.cluster_id,
             keyspace_id,
             target_keyspace_id,
             keyspace_start,
@@ -983,10 +1507,14 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
             shards_need_reset_columnar: Default::default(),
+            restored_schema: None,
+            derived_metadata_retention: None,
+            restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1146,8 +1674,9 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    pub fn of_packed(
-        packed_backup: &PackedBackup,
+    fn new_snapshot_restore_cluster(
+        source_cluster_id: u64,
+        keyspace_id: u32,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         pd_control: Option<PdControl>,
@@ -1157,20 +1686,20 @@ impl BackupCluster {
         truncate_ts: u64,
         master_key: Option<MasterKey>,
     ) -> Result<Self> {
-        let (keyspace_start, keyspace_end) =
-            ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
-        let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
+        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
-        let mut cluster = Self {
-            tag: tag.clone(),
+        Ok(Self {
+            tag,
             path,
             pd_client: pd_client.clone(),
             pd_control,
             dfs,
             security_conf,
             master_key,
-            keyspace_id: packed_backup.keyspace_id,
+            source_cluster_id,
+            keyspace_id,
             target_keyspace_id,
             keyspace_start,
             keyspace_end,
@@ -1183,89 +1712,210 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
             shards_need_reset_columnar: Default::default(),
+            restored_schema: None,
+            derived_metadata_retention: None,
+            restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
-            txn_chunk_ids_in_wal: None,
+            txn_chunk_ids_in_wal: Some(vec![]),
             load_all_tables: false,
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             override_dfs: None,
-        };
+        })
+    }
 
-        let shards = packed_backup
-            .shards
-            .iter()
-            .map(|s| {
+    fn initialize_snapshot_shards<'a>(
+        &mut self,
+        change_sets: impl IntoIterator<Item = &'a pb::ChangeSet>,
+    ) -> Result<()> {
+        let shards = change_sets
+            .into_iter()
+            .map(|change_set| {
                 (
-                    s.shard_id,
+                    change_set.shard_id,
                     BackupShard {
-                        region_id: s.shard_id,
-                        store_id: PACKED_STORE_ID,
-                        peer_id: PACKED_PEER_ID,
+                        region_id: change_set.shard_id,
+                        store_id: SNAPSHOT_RESTORE_STORE_ID,
+                        peer_id: SNAPSHOT_RESTORE_PEER_ID,
                         need_flush: false,
-                        meta: ShardMeta::new(PACKED_STORE_ID, s),
-                        raw_meta: Some(s.clone()),
+                        meta: ShardMeta::new(SNAPSHOT_RESTORE_STORE_ID, change_set),
+                        raw_meta: Some(change_set.clone()),
                         raft_state: RaftState::default(),
                     },
                 )
             })
             .collect::<HashMap<_, _>>();
+        if shards.is_empty() {
+            return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+        }
         let shard_ids = shards
             .keys()
             .copied()
-            .sorted_by_key(|v| shards.get(v).unwrap().lower_bound())
+            .sorted_by_key(|shard_id| shards.get(shard_id).unwrap().lower_bound())
             .collect::<Vec<_>>();
-        cluster.raw_metas = shards
+        self.raw_metas = shards
             .iter()
-            .map(|(k, v)| (*k, v.raw_meta.clone().unwrap()))
+            .map(|(shard_id, shard)| (*shard_id, shard.raw_meta.clone().unwrap()))
             .collect();
-        cluster.shards = shards.clone();
-        cluster
-            .store_shards
-            .insert(PACKED_STORE_ID, shard_ids.clone());
-        cluster.sorted_shards = shard_ids;
-        cluster.shards_need_truncate.extend(
-            cluster
-                .shards
+        self.shards = shards;
+        self.store_shards
+            .insert(SNAPSHOT_RESTORE_STORE_ID, shard_ids.clone());
+        self.sorted_shards = shard_ids;
+        self.shards_need_truncate.extend(
+            self.shards
                 .iter()
-                .filter(|(_, shard)| shard.meta.max_ts >= cluster.truncate_ts)
+                .filter(|(_, shard)| shard.meta.max_ts >= self.truncate_ts)
                 .map(|(&shard_id, _)| shard_id),
         );
+        Ok(())
+    }
 
-        #[derive(Clone)]
-        struct NoopRecovery;
-        impl kvengine::RecoverHandler for NoopRecovery {
-            fn recover(
-                &self,
-                _: &kvengine::Engine,
-                _: &Arc<kvengine::Shard>,
-                _: &ShardMeta,
-                _: bool,
-            ) -> kvengine::Result<()> {
-                Ok(())
-            }
-        }
-
-        cluster.setup_kv_engine_with(
-            None,
-            &cluster.generate_store_config(PACKED_STORE_ID),
-            NoopRecovery,
+    pub fn of_packed(
+        packed_backup: &PackedBackup,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+    ) -> Result<Self> {
+        let mut cluster = Self::new_snapshot_restore_cluster(
+            packed_backup.cluster_id,
+            packed_backup.keyspace_id,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
         )?;
-        // NOTE: should we save the txn_chunks_ids_in_wal to the pack metadata?
-        cluster.txn_chunk_ids_in_wal = Some(vec![]);
-        let mut applied_shards = cluster
+        cluster.initialize_snapshot_shards(packed_backup.get_shards())?;
+        cluster.verify_snapshot_shards()?;
+        let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
+        let table_filter = cluster.packed_restore_table_filter();
+        cluster.setup_kv_engine_with(
+            SNAPSHOT_RESTORE_STORE_ID,
+            &config,
+            SnapshotNoopRecovery,
+            table_filter,
+        )?;
+        cluster.shards = cluster
             .meta_applier
             .as_ref()
             .unwrap()
             .take_shards()
             .unwrap();
-        cluster.shards = mem::take(&mut applied_shards);
+        Ok(cluster)
+    }
 
-        cluster.verify_shards()?;
+    /// Builds the normal restore-side temporary KVEngine directly from online
+    /// source snapshots, without reconstructing per-Store rfengines.
+    fn of_online_snapshots(
+        keyspace_id: u32,
+        snapshots: Vec<OnlineSnapshotShard>,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+    ) -> Result<Self> {
+        if snapshots.is_empty() {
+            return Err(Error::BackupEmptyForKeyspace(keyspace_id));
+        }
+
+        let source_cluster_id = pd_client.get_cluster_id()?;
+        let mut cluster = Self::new_snapshot_restore_cluster(
+            source_cluster_id,
+            keyspace_id,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
+        )?;
+        cluster
+            .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
+        cluster.verify_snapshot_shards()?;
+
+        let mut shard_store_map = HashMap::with_capacity(snapshots.len());
+        let mut static_region_metas = HashMap::with_capacity(snapshots.len());
+        for snapshot in &snapshots {
+            let shard_id = snapshot.change_set.get_shard_id();
+            shard_store_map.insert(
+                shard_id,
+                StorePeer {
+                    store_id: snapshot.leader.get_store_id(),
+                    peer_id: snapshot.leader.get_id(),
+                },
+            );
+            static_region_metas
+                .insert(shard_id, (snapshot.region.clone(), snapshot.leader.clone()));
+        }
+        cluster.shards_store_map = Some(Arc::new(shard_store_map));
+        cluster.static_region_metas = static_region_metas;
+
+        let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
+        let table_filter = cluster.lock_resolving_restore_table_filter();
+        cluster.setup_kv_engine_with(
+            SNAPSHOT_RESTORE_STORE_ID,
+            &config,
+            SnapshotNoopRecovery,
+            table_filter,
+        )?;
+
+        let engine = cluster.get_kvengine();
+        for snapshot in snapshots {
+            let shard_id = snapshot.change_set.get_shard_id();
+            let shard_ver = snapshot.change_set.get_shard_ver();
+            let snap = snapshot.change_set.get_snapshot();
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                engine.get_encryption_key_manager(),
+                &engine.get_master_key(),
+                Some(keyspace_id),
+            )
+            .map_err(|err| -> Error {
+                box_err!(
+                    "failed to resolve encryption key for online snapshot shard {}: {}",
+                    shard_id,
+                    err
+                )
+            })?;
+            let mem_tbls =
+                cluster
+                    .dfs
+                    .get_runtime()
+                    .block_on(kvengine::SnapAccess::construct_memtables(
+                        shard_id,
+                        shard_ver,
+                        &snapshot.mem_table_data,
+                        &engine.get_txn_chunk_manager(),
+                        encryption_key,
+                    ))?;
+            let needs_flush = mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty());
+            engine
+                .get_shard_with_ver(shard_id, shard_ver)?
+                .install_memtables_for_restore(mem_tbls)?;
+            if needs_flush {
+                cluster.shards_need_flush.insert(shard_id);
+            }
+        }
         Ok(cluster)
     }
 
@@ -1417,17 +2067,37 @@ impl BackupCluster {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-        self.setup_kv_engine_with(Some(store_id), &conf, recoverer)
+        let table_filter = self.lock_resolving_restore_table_filter();
+        self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)
+    }
+
+    fn packed_restore_table_filter(&self) -> Option<LoadTableFilterFn> {
+        if self.load_all_tables {
+            None
+        } else {
+            Some(build_packed_restore_table_filter(
+                self.shards_need_truncate.clone(),
+            ))
+        }
+    }
+
+    fn lock_resolving_restore_table_filter(&self) -> Option<LoadTableFilterFn> {
+        if self.load_all_tables {
+            None
+        } else {
+            Some(build_lock_resolving_restore_table_filter(
+                self.shards_need_truncate.clone(),
+            ))
+        }
     }
 
     fn setup_kv_engine_with(
         &mut self,
-        store_id: Option<u64>,
+        store_id: u64,
         conf: &TikvConfig,
         recoverer: impl kvengine::RecoverHandler + 'static,
+        table_filter: Option<LoadTableFilterFn>,
     ) -> Result<()> {
-        let restoring_packed_backup = store_id.is_none();
-        let store_id = store_id.unwrap_or(PACKED_STORE_ID);
         if self.kv_engine.is_none() {
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -1496,7 +2166,9 @@ impl BackupCluster {
             self.kv_engine = Some(kv_engine);
         }
 
-        // Load L0 & LOCK_CF of all shards for scanning locks.
+        // Load immutable tables selected by the source path. Normal and online
+        // restores include L0 and LOCK_CF tables for lock resolution; packed
+        // backups have already resolved locks.
         // TODO: L0 & LOCK_CF with `max_ts` < `safe_ts` can be skipped.
         // (Currently there is no `max_ts` for LOCK_CF of L0)
         let store_shards = self.store_shards.get(&store_id).unwrap().to_owned();
@@ -1523,25 +2195,6 @@ impl BackupCluster {
                 }
             }
 
-            let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
-                None
-            } else if restoring_packed_backup {
-                // We have to load shards needing to be truncated.
-                // As its `max-ts` is in the footer, or we have no way to know whether a file is
-                // needed to be truncated.
-                let shard_need_truncate = self.shards_need_truncate.clone();
-                let table_filter = move |shard_id, _: &_| shard_need_truncate.contains(&shard_id);
-                Some(Arc::new(table_filter))
-            } else {
-                // Load the following tables from DFS:
-                // 1. Tables of shards need truncate, to get the `max_ts`.
-                // 2. Tables has locks (L0 or LOCK_CF) to replay commit requests.
-                let shard_need_truncate = self.shards_need_truncate.clone();
-                let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
-                    shard_need_truncate.contains(&shard_id) || tb.has_locks()
-                };
-                Some(Arc::new(table_filter))
-            };
             tikv_util::init_task_local_sync(|| {
                 kv_engine.load_shards(metas, recoverer, table_filter)
             })?;
@@ -1831,7 +2484,80 @@ impl BackupCluster {
                 .map(|(&shard_id, _)| shard_id),
         );
 
-        self.verify_shards()
+        if is_full_range {
+            self.verify_full_shards();
+        }
+        Ok(())
+    }
+
+    fn get_shard_files(shard_id: u64, meta: &ShardMeta) -> Vec<TableFile> {
+        let mut files = meta
+            .all_files()
+            .iter()
+            .filter(|(_, file)| {
+                !matches!(
+                    file.file_type,
+                    FileType::VectorIndex | FileType::FtsPackedFile | FileType::FtsDedicatedFile
+                )
+            })
+            .map(|(&id, file)| {
+                let size = if file.file_type == FileType::Blob {
+                    file.table_meta_off as u64
+                } else if file.l0_size > 0 {
+                    file.l0_size as u64
+                } else {
+                    (file.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
+                };
+                TableFile {
+                    id,
+                    ftype: file.file_type,
+                    shard_id,
+                    size,
+                }
+            })
+            .collect::<Vec<_>>();
+        files.extend(meta.all_txn_chunk_ids().into_iter().map(|id| TableFile {
+            id,
+            ftype: FileType::TxnChunk,
+            shard_id,
+            size: 0,
+        }));
+        if meta.schema.is_valid() {
+            files.push(TableFile {
+                id: meta.schema.file_id(),
+                ftype: FileType::Schema,
+                shard_id,
+                size: 0,
+            });
+        }
+        for vector_index in &meta.vector_indexes {
+            files.extend(vector_index.get_files().iter().map(|file| TableFile {
+                id: file.get_id(),
+                ftype: FileType::VectorIndex,
+                shard_id,
+                size: (file.get_meta_offset() as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                    as u64,
+            }));
+        }
+        files.extend(
+            meta.fts_l0_files
+                .iter()
+                .chain(&meta.fts_l1_files)
+                .map(|file| TableFile {
+                    id: file.get_id(),
+                    ftype: FileType::FtsPackedFile,
+                    shard_id,
+                    size: (file.get_meta_offset() as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                        as u64,
+                }),
+        );
+        files.extend(meta.fts_l2_files.iter().map(|file| TableFile {
+            id: file.get_id(),
+            ftype: FileType::FtsDedicatedFile,
+            shard_id,
+            size: (file.get_meta_offset() as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64,
+        }));
+        files
     }
 
     // Should be called after load_shard & collect_txn_chunks_in_wal.
@@ -1868,55 +2594,7 @@ impl BackupCluster {
                     }
                 }
             }
-            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| {
-                let size = if fm.file_type == FileType::Blob {
-                    fm.table_meta_off as u64
-                } else if fm.l0_size > 0 {
-                    fm.l0_size as u64
-                } else {
-                    (fm.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
-                };
-                TableFile {
-                    id,
-                    ftype: fm.file_type,
-                    shard_id: shard.region_id,
-                    size,
-                }
-            }));
-            files.extend(
-                shard
-                    .meta
-                    .all_txn_chunk_ids()
-                    .into_iter()
-                    .map(|id| TableFile {
-                        id,
-                        ftype: FileType::TxnChunk,
-                        shard_id: shard.region_id,
-                        size: 0,
-                    }),
-            );
-            if shard.meta.schema.is_valid() {
-                files.push(TableFile {
-                    id: shard.meta.schema.file_id(),
-                    ftype: FileType::Schema,
-                    shard_id: shard.region_id,
-                    size: 0,
-                });
-            }
-            for vec_idx in &shard.meta.vector_indexes {
-                for idx_file in vec_idx.get_files() {
-                    let size = (idx_file.get_meta_offset() as f64
-                        * crate::limiter::TABLE_SIZE_MULTIPLIER)
-                        as u64;
-                    files.push(TableFile {
-                        id: idx_file.get_id(),
-                        ftype: FileType::VectorIndex,
-                        shard_id: shard.region_id,
-                        size,
-                    });
-                }
-            }
-            // TODO: Add more file types here. e.g. ftspacked/ftsdedicated.
+            files.extend(Self::get_shard_files(shard.region_id, &shard.meta));
         }
         files.extend(
             self.txn_chunk_ids_in_wal
@@ -1933,10 +2611,19 @@ impl BackupCluster {
         files
     }
 
-    #[inline]
-    fn is_file_type_need_archive(ftype: FileType) -> bool {
-        // TODO: Add more file types here. e.g. ftspacked/ftsdedicated.
-        ftype != FileType::Columnar && ftype != FileType::VectorIndex
+    fn plan_archive_file_restore(
+        not_found_files: Vec<TableFile>,
+    ) -> (HashSet<u64>, Vec<TableFile>) {
+        let mut shards_need_reset_columnar = HashSet::default();
+        let mut files_to_restore = Vec::with_capacity(not_found_files.len());
+        for file in not_found_files {
+            if !is_derived_file_type(file.ftype) {
+                files_to_restore.push(file);
+            } else {
+                shards_need_reset_columnar.insert(file.shard_id);
+            }
+        }
+        (shards_need_reset_columnar, files_to_restore)
     }
 
     // Should be called after load_shard and before setup_kv_engine.
@@ -1944,14 +2631,11 @@ impl BackupCluster {
         let files = self.get_all_shard_files(None, None);
         let mut shards_need_reset_columnar = HashSet::default();
         if let Some(archive_reader) = &self.archive_reader {
-            let mut not_found_files = get_not_found_files(self.dfs.clone(), files)?;
-            shards_need_reset_columnar = not_found_files
-                .iter()
-                .filter(|f| !Self::is_file_type_need_archive(f.ftype))
-                .map(|f| f.shard_id)
-                .collect::<HashSet<_>>();
-            not_found_files.retain(|f| !shards_need_reset_columnar.contains(&f.shard_id));
-            archive_reader.restore_files(not_found_files)?;
+            let not_found_files = get_not_found_files(self.dfs.clone(), files)?;
+            let (shards_to_reset, files_to_restore) =
+                Self::plan_archive_file_restore(not_found_files);
+            shards_need_reset_columnar = shards_to_reset;
+            archive_reader.restore_files(files_to_restore)?;
         }
         step!(
             "Keyspace {} need reset columnar shards: {:?}",
@@ -2268,9 +2952,9 @@ impl BackupCluster {
         Ok(has_new_peer)
     }
 
-    // Not necessary as `find_intact_shards` already check the shards.
-    // TODO: remove when `find_intact_shards` is stable.
-    fn verify_shards(&self) -> Result<()> {
+    /// Strictly verifies that a canonical snapshot shard list covers the source
+    /// keyspace without gaps or overlaps.
+    fn verify_snapshot_shards(&self) -> Result<()> {
         debug_assert!(!self.sorted_shards.is_empty());
         if self.is_full_range() {
             self.verify_full_shards();
@@ -2370,6 +3054,7 @@ impl BackupCluster {
         RegionMetaGetter {
             shard_store_map: self.shards_store_map.as_ref().unwrap().clone(),
             raft_engines: Arc::new(self.raft_engines.clone()),
+            static_regions: Arc::new(self.static_region_metas.clone()),
         }
     }
 
@@ -2677,44 +3362,593 @@ impl BackupCluster {
         Ok(())
     }
 
-    fn update_schema_file_restore_version(&self, schema_file_id: u64) -> Result<u64> {
-        let runtime = self.dfs.get_runtime();
-        let schema_file = runtime.block_on(
-            self.kv_engine
-                .as_ref()
-                .unwrap()
-                .load_schema_file(schema_file_id),
-        )?;
+    fn select_schema_file(shards: &[&BackupShard]) -> Option<(u64, i64)> {
+        shards
+            .iter()
+            .filter(|shard| shard.meta.schema.is_valid())
+            .map(|shard| (shard.meta.schema.file_id(), shard.meta.schema.file_ver()))
+            .max_by_key(|&(file_id, _)| file_id)
+    }
+
+    fn schema_reader(&self) -> Arc<BackupSchemaReader> {
+        Arc::new(BackupSchemaReader::new(
+            self.kv_engine.as_ref().unwrap().clone(),
+            self.sorted_shards.iter().map(|shard_id| {
+                let shard = self.get_shard(*shard_id).unwrap();
+                BackupSchemaShard {
+                    id: shard.meta.id,
+                    version: shard.meta.ver,
+                    start_key: shard.meta.range.outer_start.clone(),
+                    end_key: shard.meta.range.outer_end.clone(),
+                }
+            }),
+        ))
+    }
+
+    fn load_source_schema_file(
+        &self,
+        runtime: &Runtime,
+        file_id: u64,
+        file_version: i64,
+    ) -> Result<SchemaFile> {
+        let schema_file =
+            runtime.block_on(self.kv_engine.as_ref().unwrap().load_schema_file(file_id))?;
+        if schema_file.get_keyspace_id() != self.keyspace_id
+            || schema_file.get_version() != file_version
+        {
+            return Err(box_err!(
+                "schema file {} metadata mismatch: expected keyspace {} version {}, got keyspace {} version {}",
+                file_id,
+                self.keyspace_id,
+                file_version,
+                schema_file.get_keyspace_id(),
+                schema_file.get_version()
+            ));
+        }
+        Ok(schema_file)
+    }
+
+    fn write_restored_schema_file(
+        &self,
+        runtime: &Runtime,
+        schema_data: Vec<u8>,
+    ) -> Result<SchemaFile> {
+        let file_id = *self.id_allocator.alloc_id(1)?.first().unwrap();
+        let schema_data = Bytes::from(schema_data);
+        runtime.block_on(self.dfs.create(
+            file_id,
+            schema_data.clone(),
+            dfs::Options::default().with_type(dfs::FileType::Schema),
+        ))?;
+        SchemaFile::open(Arc::new(InMemFile::new(file_id, schema_data))).map_err(|err| {
+            box_err!(
+                "{} open restored schema file {} failed: {}",
+                self.tag(),
+                file_id,
+                err
+            )
+        })
+    }
+
+    fn rewrite_schema_file(
+        &self,
+        runtime: &Runtime,
+        schema_file: SchemaFile,
+    ) -> Result<SchemaFile> {
         info!(
-            "Keyspace {} set schema file {schema_file_id} restore version to {}",
+            "Keyspace {} set schema file {} restore version to {}",
             self.tag(),
+            schema_file.get_file_id(),
             self.truncate_ts
         );
         let new_schema_file = schema_file
             .set_restore_version_and_keyspace_id(self.truncate_ts, self.target_keyspace_id);
-        let new_schema_file_id = *self.id_allocator.alloc_id(1)?.first().unwrap();
-        let schema_data = new_schema_file.to_bytes();
-        let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
-        runtime.block_on(
-            self.dfs
-                .create(new_schema_file_id, Bytes::from(schema_data), opts),
-        )?;
+        let source_file_id = new_schema_file.get_file_id();
+        let new_schema_file =
+            self.write_restored_schema_file(runtime, new_schema_file.to_bytes())?;
         info!(
-            "Keyspace {} update schema file {schema_file_id} restore version to {} and keyspace_id to {}, new file id {new_schema_file_id}",
+            "Keyspace {} update schema file {} restore version to {} and keyspace_id to {}, new file id {}",
             self.tag(),
+            source_file_id,
             self.truncate_ts,
             self.target_keyspace_id,
+            new_schema_file.get_file_id(),
         );
-        Ok(new_schema_file_id)
+        Ok(new_schema_file)
+    }
+
+    fn rebuild_schema_file(
+        &self,
+        runtime: &Runtime,
+        reader: Arc<BackupSchemaReader>,
+        effective_schema_version: i64,
+    ) -> Result<Option<SchemaFile>> {
+        let sync_result = runtime
+            .block_on(schema::sync_schema(
+                reader.clone(),
+                reader,
+                self.keyspace_id,
+                None,
+                TimeStamp::new(self.truncate_ts),
+            ))
+            .map_err(|err| -> Error {
+                box_err!(
+                    "{} rebuild schema at {} failed: {}",
+                    self.tag(),
+                    self.truncate_ts,
+                    err
+                )
+            })?;
+        if !sync_result.is_full_sync || sync_result.schema_version != effective_schema_version {
+            return Err(box_err!(
+                "{} inconsistent schema at {}: expected version {}, full sync returned version {} (full_sync={})",
+                self.tag(),
+                self.truncate_ts,
+                effective_schema_version,
+                sync_result.schema_version,
+                sync_result.is_full_sync
+            ));
+        }
+
+        let schemas = sync_result
+            .table_infos
+            .iter()
+            .map(schema_from_table_info)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|err| -> Error {
+                box_err!(
+                    "{} convert schema at {} failed: {}",
+                    self.tag(),
+                    self.truncate_ts,
+                    err
+                )
+            })?;
+        if schemas.is_empty() {
+            return Ok(None);
+        }
+        self.write_restored_schema_file(
+            runtime,
+            build_schema_file(
+                self.target_keyspace_id,
+                effective_schema_version,
+                schemas,
+                self.truncate_ts,
+            ),
+        )
+        .map(Some)
+    }
+
+    fn prepare_schema_at_truncate_ts(&mut self, runtime: &Runtime) -> Result<()> {
+        if self.restored_schema.is_some() {
+            return Ok(());
+        }
+        let source_schema = {
+            let shards = self
+                .sorted_shards
+                .iter()
+                .map(|shard_id| self.get_shard(*shard_id).unwrap())
+                .collect::<Vec<_>>();
+            Self::select_schema_file(&shards)
+        };
+        let reader = self.schema_reader();
+        let effective_schema_version = runtime
+            .block_on(schema::get_effective_schema_version(
+                reader.clone(),
+                self.keyspace_id,
+                TimeStamp::new(self.truncate_ts),
+            ))
+            .map_err(|err| -> Error {
+                box_err!(
+                    "{} read schema version at {} failed: {}",
+                    self.tag(),
+                    self.truncate_ts,
+                    err
+                )
+            })?;
+
+        let target_file = match source_schema {
+            Some((file_id, file_version)) if file_version == effective_schema_version => {
+                let source_file = self.load_source_schema_file(runtime, file_id, file_version)?;
+                Some(self.rewrite_schema_file(runtime, source_file)?)
+            }
+            _ if effective_schema_version == 0 => None,
+            _ => self.rebuild_schema_file(runtime, reader, effective_schema_version)?,
+        };
+        info!(
+            "{} prepared schema at truncate timestamp", self.tag();
+            "truncate_ts" => self.truncate_ts,
+            "schema_version" => effective_schema_version,
+            "schema_file_id" => target_file.as_ref().map(SchemaFile::get_file_id).unwrap_or_default(),
+            "source_schema" => ?source_schema,
+        );
+        self.restored_schema = Some(RestoredSchema {
+            version: effective_schema_version,
+            target_file,
+        });
+        Ok(())
+    }
+
+    fn expected_columnar_table_ids(
+        restored_schema: &RestoredSchema,
+        shard: &BackupShard,
+    ) -> Vec<i64> {
+        restored_schema
+            .target_file
+            .as_ref()
+            .map(|schema_file| {
+                schema_file.overlap_columnar_tables(shard.inner_start(), shard.inner_end())
+            })
+            .unwrap_or_default()
+    }
+
+    fn fts_metadata_matches_schema(
+        restored_schema: &RestoredSchema,
+        source: &BackupShard,
+        expected_columnar_table_ids: &[i64],
+        truncate_ts: u64,
+    ) -> bool {
+        let Some(schema_file) = restored_schema.target_file.as_ref() else {
+            return source.meta.fts_indexes.is_empty()
+                && source.meta.fts_index_metas.is_empty()
+                && source.meta.fts_l0_files.is_empty()
+                && source.meta.fts_l1_files.is_empty()
+                && source.meta.fts_l2_files.is_empty()
+                && source.meta.fts_pending_l0_ids.is_empty()
+                && source.meta.fts_l0_snap_version.into_inner() == 0;
+        };
+        let expected_columnar_table_ids = expected_columnar_table_ids
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        let expected_indexes = schema_file
+            .iter_tables()
+            .filter(|(table_id, _)| expected_columnar_table_ids.contains(table_id))
+            .flat_map(|(&table_id, schema)| {
+                schema
+                    .fulltext_indexes
+                    .iter()
+                    .map(move |index| ((table_id, index.get_index_id()), index))
+            })
+            .collect::<HashMap<_, _>>();
+        let expected_index_ids = expected_indexes.keys().copied().collect::<HashSet<_>>();
+        if source.meta.fts_indexes.len() != expected_index_ids.len()
+            || source
+                .meta
+                .fts_indexes
+                .iter()
+                .any(|index_id| !expected_index_ids.contains(index_id))
+        {
+            return false;
+        }
+
+        let actual_meta_ids = source
+            .meta
+            .fts_index_metas
+            .iter()
+            .flat_map(|(&table_id, indexes)| {
+                indexes.keys().map(move |&index_id| (table_id, index_id))
+            })
+            .collect::<HashSet<_>>();
+        if actual_meta_ids != expected_index_ids {
+            return false;
+        }
+        for (&(table_id, index_id), index_def) in &expected_indexes {
+            let tracked_meta = &source.meta.fts_index_metas[&table_id][&index_id];
+            let expected_index_fields = kvengine::table::fts::tracked_index_fields_for_layout(
+                index_def,
+                tracked_meta.get_field_layout(),
+            );
+            let actual_index_fields =
+                kvengine::table::fts::tracked_index_fields_from_meta_or_index_def(
+                    tracked_meta,
+                    index_def,
+                );
+            if actual_index_fields != expected_index_fields {
+                return false;
+            }
+        }
+
+        let fts_file_ids = source
+            .meta
+            .fts_l0_files
+            .iter()
+            .map(|file| file.get_id())
+            .chain(source.meta.fts_l1_files.iter().map(|file| file.get_id()))
+            .chain(source.meta.fts_l2_files.iter().map(|file| file.get_id()))
+            .collect::<Vec<_>>();
+        if fts_file_ids.iter().any(|&file_id| file_id > truncate_ts) {
+            return false;
+        }
+        // Fileless watermarks cannot be placed on either side of truncate_ts.
+        // Rebuilding an empty index is cheap and avoids treating such metadata as
+        // proof of coverage.
+        if !expected_indexes.is_empty() && fts_file_ids.is_empty() {
+            return false;
+        }
+        if expected_indexes.is_empty()
+            && (!fts_file_ids.is_empty()
+                || !source.meta.fts_pending_l0_ids.is_empty()
+                || source.meta.fts_l0_snap_version.into_inner() != 0)
+        {
+            return false;
+        }
+
+        let columnar_l0_ids = source
+            .meta
+            .all_files()
+            .iter()
+            .filter(|(_, file)| file.is_columnar_file() && file.get_level() == 0)
+            .map(|(&file_id, _)| file_id)
+            .collect::<HashSet<_>>();
+        source
+            .meta
+            .fts_pending_l0_ids
+            .iter()
+            .all(|file_id| columnar_l0_ids.contains(file_id))
+    }
+
+    fn vector_index_matches_schema(
+        restored_schema: &RestoredSchema,
+        expected_columnar_table_ids: &HashSet<i64>,
+        index: &VectorIndex,
+        truncate_ts: u64,
+    ) -> bool {
+        if index.get_files().is_empty() {
+            return false;
+        }
+        if index
+            .get_files()
+            .iter()
+            .any(|file| file.get_id() > truncate_ts)
+        {
+            return false;
+        }
+        if !expected_columnar_table_ids.contains(&index.get_table_id()) {
+            return false;
+        }
+        restored_schema
+            .target_file
+            .as_ref()
+            .and_then(|schema_file| schema_file.get_table(index.get_table_id()))
+            .is_some_and(|table_schema| {
+                table_schema.vector_indexes.iter().any(|definition| {
+                    definition.index_id == index.get_index_id()
+                        && definition.col_id == index.get_col_id()
+                })
+            })
+    }
+
+    fn derive_metadata_retention(
+        restored_schema: &RestoredSchema,
+        shard: &BackupShard,
+        truncate_ts: u64,
+    ) -> DerivedMetadataRetention {
+        let mut expected_columnar_table_ids =
+            Self::expected_columnar_table_ids(restored_schema, shard);
+        expected_columnar_table_ids.sort_unstable();
+        expected_columnar_table_ids.dedup();
+        let mut source_columnar_table_ids = shard.meta.columnar_table_ids.clone();
+        source_columnar_table_ids.sort_unstable();
+        source_columnar_table_ids.dedup();
+        let columnar_file_ids = shard
+            .meta
+            .all_files()
+            .iter()
+            .filter(|(_, file)| file.is_columnar_file())
+            .map(|(&file_id, _)| file_id)
+            .collect::<Vec<_>>();
+
+        // A physical file ID is allocated after the MVCC timestamps represented
+        // by that file. Therefore ID <= truncate_ts proves that the file cannot
+        // contain post-truncate data; larger IDs are conservatively rebuilt.
+        let retain_columnar = source_columnar_table_ids == expected_columnar_table_ids
+            && columnar_file_ids
+                .iter()
+                .all(|&file_id| file_id <= truncate_ts)
+            && (expected_columnar_table_ids.is_empty()
+                || (shard.meta.schema.is_valid() && !columnar_file_ids.is_empty()));
+        let mut retention = DerivedMetadataRetention {
+            retain_columnar,
+            ..Default::default()
+        };
+        if retain_columnar {
+            retention.retain_fts = Self::fts_metadata_matches_schema(
+                restored_schema,
+                shard,
+                &expected_columnar_table_ids,
+                truncate_ts,
+            );
+            let expected_columnar_table_ids_set = expected_columnar_table_ids
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>();
+            let mut vector_index_reusable = HashMap::default();
+            for index in &shard.meta.vector_indexes {
+                let index_id = (
+                    index.get_table_id(),
+                    index.get_index_id(),
+                    index.get_col_id(),
+                );
+                let reusable = Self::vector_index_matches_schema(
+                    restored_schema,
+                    &expected_columnar_table_ids_set,
+                    index,
+                    truncate_ts,
+                );
+                vector_index_reusable
+                    .entry(index_id)
+                    // Multiple entries for one logical index make its coverage
+                    // ambiguous. Rebuild it instead of merging duplicate state.
+                    .and_modify(|all_reusable| *all_reusable = false)
+                    .or_insert(reusable);
+            }
+            retention.retained_vector_indexes.extend(
+                vector_index_reusable
+                    .into_iter()
+                    .filter_map(|(index_id, reusable)| reusable.then_some(index_id)),
+            );
+        }
+        retention
+    }
+
+    fn prepare_derived_metadata_retention(&mut self) {
+        if self.derived_metadata_retention.is_some() {
+            return;
+        }
+        let restored_schema = self
+            .restored_schema
+            .as_ref()
+            .expect("schema must be prepared before derived metadata retention");
+        let mut retention_by_shard = HashMap::with_capacity(self.shards.len());
+        for (&shard_id, shard) in &self.shards {
+            let retention =
+                Self::derive_metadata_retention(restored_schema, shard, self.truncate_ts);
+            info!(
+                "{} prepared derived metadata retention", self.tag();
+                "shard_id" => shard_id,
+                "retain_columnar" => retention.retain_columnar,
+                "retain_fts" => retention.retain_fts,
+                "retained_vector_indexes" => retention.retained_vector_indexes.len(),
+                "truncate_ts" => self.truncate_ts,
+            );
+            retention_by_shard.insert(shard_id, retention);
+        }
+        self.derived_metadata_retention = Some(retention_by_shard);
+    }
+
+    /// Copies FTS state already validated against schema-at-T and source file
+    /// IDs, filtering physical files and pending columnar L0s to `target`.
+    fn copy_retained_fts(source: &ShardMeta, target: &mut ShardMeta) -> usize {
+        target.fts_indexes = source
+            .fts_indexes
+            .iter()
+            .filter(|(table_id, _)| target.columnar_table_ids.contains(table_id))
+            .copied()
+            .collect();
+        target.fts_index_metas = source
+            .fts_index_metas
+            .iter()
+            .filter(|(table_id, _)| target.columnar_table_ids.contains(table_id))
+            .map(|(&table_id, indexes)| (table_id, indexes.clone()))
+            .collect();
+        target.fts_l0_snap_version = source.fts_l0_snap_version;
+        target.fts_l0_files = source
+            .fts_l0_files
+            .iter()
+            .filter(|file| {
+                target.overlap_bound(kvengine::FileMeta::from_fts_l0_file(file).data_bound())
+            })
+            .cloned()
+            .collect();
+        target.fts_l1_files = source
+            .fts_l1_files
+            .iter()
+            .filter(|file| {
+                target.overlap_bound(kvengine::FileMeta::from_fts_l1_file(file).data_bound())
+            })
+            .cloned()
+            .collect();
+        target.fts_l2_files = source
+            .fts_l2_files
+            .iter()
+            .filter(|file| {
+                target.overlap_bound(kvengine::FileMeta::from_fts_l2_file(file).data_bound())
+            })
+            .cloned()
+            .collect();
+
+        let file_count =
+            target.fts_l0_files.len() + target.fts_l1_files.len() + target.fts_l2_files.len();
+        if target.fts_indexes.is_empty() || file_count == 0 {
+            // A split may filter all source FTS files out of this target range.
+            // Do not carry a fileless watermark that could suppress rebuilding
+            // historical columnar data.
+            target.fts_indexes.clear();
+            target.fts_index_metas.clear();
+            target.fts_l0_snap_version = Default::default();
+            target.fts_l0_files.clear();
+            target.fts_l1_files.clear();
+            target.fts_l2_files.clear();
+            target.fts_pending_l0_ids.clear();
+            return 0;
+        }
+
+        let columnar_l0_ids = target
+            .all_files()
+            .iter()
+            .filter(|(_, file)| file.is_columnar_file() && file.get_level() == 0)
+            .map(|(&file_id, _)| file_id)
+            .collect::<HashSet<_>>();
+        target.fts_pending_l0_ids = source
+            .fts_pending_l0_ids
+            .iter()
+            .filter(|file_id| columnar_l0_ids.contains(file_id))
+            .copied()
+            .collect();
+        file_count
+    }
+
+    /// Copies validated vector indexes and range-overlapping files to `target`.
+    fn copy_retained_vector_indexes(
+        source: &ShardMeta,
+        target: &mut ShardMeta,
+        retained_indexes: &HashSet<(i64, i64, i64)>,
+    ) -> usize {
+        let mut file_count = 0;
+        for source_index in &source.vector_indexes {
+            let index_id = (
+                source_index.get_table_id(),
+                source_index.get_index_id(),
+                source_index.get_col_id(),
+            );
+            if !target
+                .columnar_table_ids
+                .contains(&source_index.get_table_id())
+                || !retained_indexes.contains(&index_id)
+            {
+                continue;
+            }
+            let files = source_index
+                .get_files()
+                .iter()
+                .filter(|file| {
+                    target.overlap_bound(
+                        kvengine::FileMeta::from_vector_index_file(file).data_bound(),
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if files.is_empty() {
+                continue;
+            }
+            for file in &files {
+                target.add_file(
+                    file.get_id(),
+                    kvengine::FileMeta::from_vector_index_file(file),
+                );
+            }
+            file_count += files.len();
+            let mut index = source_index.clone();
+            index.set_files(files.into());
+            target.vector_indexes.push(index);
+        }
+        file_count
     }
 
     fn gather_all_tables(
         &self,
         aligned_regions: Vec<AlignedRegion>,
     ) -> Result<(Vec<ShardMeta>, usize /* number of sstables */)> {
+        let restored_schema = self
+            .restored_schema
+            .as_ref()
+            .expect("schema must be prepared before gathering target tables");
+        let retention_by_shard = self
+            .derived_metadata_retention
+            .as_ref()
+            .expect("derived metadata retention must be prepared before gathering target tables");
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
-        let mut new_schema_file_id = None;
         for region in aligned_regions {
             let shards = region
                 .backup_shards_id
@@ -2730,6 +3964,24 @@ impl BackupCluster {
                 region.target_region.get_end_key(),
             );
             meta.inner_key_off = self.target_inner_key_off();
+            let retention = if shards.len() == 1 {
+                retention_by_shard
+                    .get(&shards[0].region_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                DerivedMetadataRetention::default()
+            };
+            let target_columnar_table_ids = restored_schema
+                .target_file
+                .as_ref()
+                .map(|schema_file| {
+                    schema_file
+                        .overlap_columnar_tables(meta.range.inner_start(), meta.range.inner_end())
+                })
+                .unwrap_or_default();
+            let retain_target_columnar =
+                retention.retain_columnar && !target_columnar_table_ids.is_empty();
 
             let shards_change_inner_key_off = shards
                 .iter()
@@ -2744,7 +3996,7 @@ impl BackupCluster {
                 );
             }
 
-            let encryption_meta = self.get_keyspace_exported_encryption_meta();
+            let encryption_meta = self.get_restore_encryption_meta();
             let encryption_key = self.get_keyspace_exported_encryption_key();
             if let Some(encryption_meta) = encryption_meta {
                 meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());
@@ -2754,10 +4006,15 @@ impl BackupCluster {
             let mut properties_helper =
                 kvengine::util::PropertiesHelper::new_from_shard_meta(&meta);
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
-            let mut vector_indexes = HashMap::default();
-            for shard in shards {
+            for shard in &shards {
                 let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
+                    if file_meta.is_vector_index_file()
+                        || file_meta.is_fts_file()
+                        || (file_meta.is_columnar_file() && !retain_target_columnar)
+                    {
+                        continue;
+                    }
                     if meta.overlap_bound(file_meta.data_bound()) {
                         meta.add_file(file_id, file_meta.clone());
                         sstables_cnt += 1;
@@ -2766,18 +4023,6 @@ impl BackupCluster {
                         }
                     }
                 }
-                for vec_idx in shard.meta.vector_indexes.iter() {
-                    let entry = vector_indexes
-                        .entry((vec_idx.table_id, vec_idx.col_id, vec_idx.index_id))
-                        .or_insert((HashMap::default(), vec_idx.get_snap_version()));
-                    for file in vec_idx.files.iter() {
-                        entry.0.insert(file.get_id(), file.clone());
-                    }
-                }
-                meta.columnar_l2_snap_version = cmp::max(
-                    meta.columnar_l2_snap_version,
-                    shard.meta.columnar_l2_snap_version,
-                );
                 // Only add the filtered l0s from ShardMeta.unconverted_l0s
                 // to meta.unconverted_l0s
                 meta.unconverted_l0s.extend(
@@ -2791,38 +4036,52 @@ impl BackupCluster {
                 // And they will be adjusted at server side in `restore_shard` procedure.
                 meta.base_version = cmp::max(meta.base_version, shard.table_version());
                 properties_helper.merge_shard_meta(&shard.meta);
-                if shard.meta.schema.is_valid() {
-                    if new_schema_file_id.is_none() {
-                        // Get the schema file and update schema_restore_version. Then put the new
-                        // schema file to dfs.
-                        new_schema_file_id = Some(
-                            self.update_schema_file_restore_version(shard.meta.schema.file_id())?,
-                        );
-                    }
-                    meta.schema.update_by_restore(
-                        new_schema_file_id.unwrap(),
-                        shard.meta.schema.file_ver(),
-                        self.truncate_ts,
+            }
+            if retain_target_columnar {
+                let source = shards[0];
+                meta.columnar_table_ids = target_columnar_table_ids;
+                meta.columnar_l2_snap_version = meta
+                    .all_files()
+                    .values()
+                    .filter(|file| file.is_columnar_file() && file.get_level() == 2)
+                    .map(|file| file.get_snap_version())
+                    .max()
+                    .unwrap_or_default();
+
+                if retention.retain_fts {
+                    sstables_cnt += Self::copy_retained_fts(&source.meta, &mut meta);
+                }
+                sstables_cnt += Self::copy_retained_vector_indexes(
+                    &source.meta,
+                    &mut meta,
+                    &retention.retained_vector_indexes,
+                );
+            } else {
+                meta.clear_columnar_related_meta();
+                if !retention.retain_columnar
+                    && shards.iter().any(|shard| {
+                        !shard.meta.columnar_table_ids.is_empty()
+                            || shard
+                                .meta
+                                .all_files()
+                                .values()
+                                .any(|file| file.is_columnar_file())
+                    })
+                {
+                    warn!(
+                        "{} reset derived metadata because columnar state is unsafe to reuse",
+                        self.tag();
+                        "target_region_id" => meta.id,
+                        "source_shards" => ?region.backup_shards_id,
+                        "truncate_ts" => self.truncate_ts,
                     );
-                    // Update columnar_snap_version to initial value to guarantee the new flushed
-                    // l0s can be added to unconverted_l0s in target shard.
-                    meta.columnar_table_ids = shard.meta.columnar_table_ids.clone();
-                } else {
-                    meta.schema.update_by_restore(0, 0, self.truncate_ts);
                 }
             }
-            meta.vector_indexes = vector_indexes
-                .into_iter()
-                .map(|((table_id, col_id, index_id), (files, snap_version))| {
-                    let mut vector_index = VectorIndex::default();
-                    vector_index.set_table_id(table_id);
-                    vector_index.set_col_id(col_id);
-                    vector_index.set_index_id(index_id);
-                    vector_index.set_files(files.into_values().collect());
-                    vector_index.set_snap_version(snap_version);
-                    vector_index
-                })
-                .collect();
+            meta.schema.update_by_restore(
+                restored_schema.target_file_id(),
+                restored_schema.version,
+                self.truncate_ts,
+            );
 
             properties_helper.build_to_shard_meta(&mut meta);
             target_shards.push(meta);
@@ -2942,14 +4201,80 @@ impl BackupCluster {
         self.get_sorted_shard(0)
             .meta
             .get_property(ENCRYPTION_KEY)
-            .map(|x| x.to_vec())
+            .map(|bytes| bytes.to_vec())
     }
 
-    fn get_keyspace_exported_encryption_meta(&self) -> Option<Vec<u8>> {
-        self.get_sorted_shard(0)
-            .meta
-            .get_property(ENCRYPTION_META_KEY)
-            .map(|x| x.to_vec())
+    fn get_restore_encryption_meta(&self) -> Option<Vec<u8>> {
+        self.restore_encryption_meta.clone().or_else(|| {
+            self.get_sorted_shard(0)
+                .meta
+                .get_property(ENCRYPTION_META_KEY)
+                .map(|bytes| bytes.to_vec())
+        })
+    }
+
+    fn prepare_restore_encryption_meta(&mut self, runtime: &Runtime) -> Result<()> {
+        if self.restore_encryption_meta.is_some() {
+            return Ok(());
+        }
+
+        let target_cluster_id = self.pd_client.get_cluster_id()?;
+        if self.source_cluster_id == target_cluster_id && self.is_inplace_restore() {
+            return Ok(());
+        }
+
+        let source_meta = self
+            .get_restore_encryption_meta()
+            .map(|bytes| protobuf::parse_from_bytes(bytes.as_slice()))
+            .transpose()
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to parse exported ENCRYPTION_META_KEY: {}",
+                    err
+                ))
+            })?;
+        let Some(source_meta) = source_meta else {
+            return Ok(());
+        };
+        self.restore_encryption_meta = Some(self.generate_restore_encryption_meta(
+            runtime,
+            &source_meta,
+            target_cluster_id,
+        )?);
+        Ok(())
+    }
+
+    fn generate_restore_encryption_meta(
+        &self,
+        runtime: &Runtime,
+        source_meta: &pb::EncryptionMeta,
+        target_cluster_id: u64,
+    ) -> Result<Vec<u8>> {
+        let new_file_id = runtime
+            .block_on(self.pd_client.batch_get_tso(1))?
+            .into_inner();
+        let encryption_meta = regenerate_encryption_meta(source_meta, new_file_id)?;
+        let encryption_meta = encryption_meta.write_to_bytes().map_err(|err| {
+            Error::Other(box_err!(
+                "failed to serialize regenerated ENCRYPTION_META_KEY: {}",
+                err
+            ))
+        })?;
+        let opts = dfs::Options::default().with_type(dfs::FileType::EncryptionDict);
+        runtime.block_on(self.dfs.create(
+            new_file_id,
+            Bytes::from(encryption_meta.clone()),
+            opts,
+        ))?;
+        info!(
+            "regenerated source encryption meta for restore";
+            "source_cluster_id" => self.source_cluster_id,
+            "target_cluster_id" => target_cluster_id,
+            "source_keyspace_id" => self.keyspace_id,
+            "target_keyspace_id" => self.target_keyspace_id,
+            "file_id" => new_file_id,
+        );
+        Ok(encryption_meta)
     }
 
     fn tolerated_err(&self) -> usize {
@@ -3223,24 +4548,78 @@ impl kvengine::MetaIterator for MetaIterator {
     }
 }
 
+/// Scans a bounded key range and requires the returned Regions to form an
+/// exact, contiguous cover of that range.
+pub(crate) async fn scan_regions(
+    pd_client: &dyn PdClient,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> Result<Vec<pdpb::Region>> {
+    let encoded_start_key = Key::from_raw(start_key).into_encoded();
+    let encoded_end_key = Key::from_raw(end_key).into_encoded();
+    let mut regions = Vec::new();
+    let mut next_key = encoded_start_key;
+    // PD uses an empty Region start key as the negative-infinity sentinel,
+    // while a scan request encodes an empty raw start into a non-empty
+    // memcomparable key.
+    let mut expected_region_start = if start_key.is_empty() {
+        Vec::new()
+    } else {
+        next_key.clone()
+    };
+    while next_key < encoded_end_key && !next_key.is_empty() {
+        let scanned_regions = pd_client
+            .scan_regions(
+                next_key.clone(),
+                encoded_end_key.clone(),
+                SCAN_REGION_BATCH_SIZE,
+            )
+            .await?;
+        if scanned_regions.is_empty() {
+            break;
+        }
+        for scanned_region in scanned_regions {
+            let region = scanned_region.get_region();
+            if region.get_start_key() != expected_region_start.as_slice() {
+                return Err(box_err!(
+                    "Region {} leaves a gap or overlap in Region scan",
+                    region.get_id()
+                ));
+            }
+            let region_end = region.get_end_key();
+            if region_end.is_empty() || region_end <= next_key.as_slice() {
+                return Err(box_err!(
+                    "Region {} does not advance Region scan",
+                    region.get_id()
+                ));
+            }
+            next_key = region_end.to_vec();
+            expected_region_start.clone_from(&next_key);
+            regions.push(scanned_region);
+        }
+    }
+    if !regions.is_empty() && next_key != encoded_end_key {
+        return Err(box_err!(
+            "Regions do not align with the requested range boundaries"
+        ));
+    }
+    Ok(regions)
+}
+
 async fn get_target_regions(
     pd_client: &dyn PdClient,
     start_key: &[u8],
     end_key: &[u8],
 ) -> Result<Vec<RawRegion>> {
-    let encoded_start_key = Key::from_raw(start_key).into_encoded();
-    let encoded_end_key = Key::from_raw(end_key).into_encoded();
-
-    let mut regions = vec![];
-    let mut next_key = encoded_start_key.clone();
-    while next_key < encoded_end_key && !next_key.is_empty() {
-        let region = pd_client.get_region_async(&next_key).await?;
-        next_key = region.get_end_key().to_vec();
-        regions.push(region.into());
-    }
+    let scanned_regions = scan_regions(pd_client, start_key, end_key).await?;
+    let regions = scanned_regions
+        .into_iter()
+        .map(|mut scanned_region| scanned_region.take_region().into())
+        .collect::<Vec<_>>();
     debug!("target_regions: {:?}", regions);
-
-    verify_regions_boundary(start_key, end_key, &regions)?;
+    if regions.is_empty() {
+        return Err(box_err!("no region"));
+    }
     Ok(regions)
 }
 
@@ -3258,40 +4637,6 @@ async fn get_target_regions_with_retry(
     .await
 }
 
-fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegion]) -> Result<()> {
-    if regions.is_empty() {
-        return Err(box_err!("no region"));
-    }
-
-    let first_region = regions.first().unwrap();
-    let last_region = regions.last().unwrap();
-    if first_region.get_start_key() != start_key {
-        return Err(box_err!(
-            "unexpected start key of first region: {:?}, start_key: {:?}",
-            first_region,
-            start_key
-        ));
-    } else if last_region.get_end_key() != end_key {
-        return Err(box_err!(
-            "unexpected end key of last region: {:?}, end_key: {:?}",
-            last_region,
-            end_key
-        ));
-    }
-
-    for region in regions.windows(2) {
-        if region[0].get_end_key() != region[1].get_start_key() {
-            return Err(box_err!(
-                "region boundary not match: {:?}, {:?}",
-                region[0],
-                region[1]
-            ));
-        }
-    }
-
-    Ok(())
-}
-
 fn restore_snapshots(
     tag: &str,
     runtime: &Runtime,
@@ -3302,6 +4647,7 @@ fn restore_snapshots(
     config: &RestoreConfig,
     bo: &mut Backoff,
     limiter: &Option<Arc<ThroughputLimiter>>,
+    deadline: Option<RestoreDeadline>,
 ) -> Result<RestoredSnapshots> {
     let (snapshots_size, need_calibrate) = estimate_snapshot_size(&snapshots, limiter, REPLICAS);
     debug_assert_eq!(snapshots.len(), snapshots_size.len());
@@ -3348,6 +4694,7 @@ fn restore_snapshots(
                 limiter,
                 snapshot_size,
                 need_calibrate,
+                deadline,
             )
             .await
         };
@@ -3419,6 +4766,7 @@ async fn request_restore_snapshot(
     limiter: Option<Arc<ThroughputLimiter>>,
     snapshot_size: SnapshotSize,
     restore_size_need_calibrate: bool,
+    deadline: Option<RestoreDeadline>,
 ) -> Result<RestoreShardResponse> {
     let security_mgr = pd_client.get_security_mgr();
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
@@ -3427,6 +4775,7 @@ async fn request_restore_snapshot(
     let start_time = Instant::now();
     defer! { metrics::NATIVE_BR_RESTORE_SNAPSHOT_REQUEST_SECS.observe(start_time.saturating_elapsed_secs()) }
     'retry: while start_time.saturating_elapsed() < timeout {
+        check_restore_deadline(deadline, "RestoreShard request")?;
         retry_cnt += 1;
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
             Some((region, leader)) => (region, leader),
@@ -3505,7 +4854,11 @@ async fn request_restore_snapshot(
             .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
             .body(Body::from(post_data.clone()))
             .unwrap();
-        match send_request_to_store(req, &store, &client, timeout / 2).await {
+        let request_timeout = match deadline {
+            Some(deadline) => deadline.cap_timeout(timeout / 2, "RestoreShard request")?,
+            None => timeout / 2,
+        };
+        match send_request_to_store(req, &store, &client, request_timeout).await {
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 metrics::NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES.inc_by(resp.restore_bytes);
@@ -3719,9 +5072,18 @@ mod tests {
     use std::collections::BTreeMap;
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
-    use kvengine::dfs::test_util::new_test_s3fs;
+    use kvengine::{
+        UserMeta, WriteBatch,
+        dfs::test_util::new_test_s3fs,
+        test_engine::{ApplyTask, new_test_engine_api_v2},
+    };
+    use schema::{
+        KvGetter,
+        schema::{DbInfo, STATE_PUBLIC},
+    };
     use security::{GetSecurityManager, SecurityConfig};
     use tempfile::Builder as TempDirBuilder;
+    use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
 
     use super::*;
 
@@ -3730,6 +5092,116 @@ mod tests {
     impl PdClient for MockPdClient {}
 
     impl GetSecurityManager for MockPdClient {}
+
+    struct RegionScanPdClient {
+        region: pdpb::Region,
+    }
+
+    impl PdClient for RegionScanPdClient {
+        fn scan_regions(
+            &self,
+            _key: Vec<u8>,
+            _end_key: Vec<u8>,
+            _limit: usize,
+        ) -> pd_client::PdFuture<Vec<pdpb::Region>> {
+            let region = self.region.clone();
+            Box::pin(async move { Ok(vec![region]) })
+        }
+    }
+
+    impl GetSecurityManager for RegionScanPdClient {}
+
+    #[test]
+    fn test_scan_regions_accepts_empty_start_sentinel() {
+        let raw_end = ApiV2::get_keyspace_end_by_id(0);
+        let mut region = metapb::Region::default();
+        region.set_id(1);
+        region.set_end_key(Key::from_raw(&raw_end).into_encoded());
+        let mut scanned_region = pdpb::Region::default();
+        scanned_region.set_region(region);
+        let pd_client = RegionScanPdClient {
+            region: scanned_region,
+        };
+
+        let runtime = Runtime::new().unwrap();
+        let regions = runtime
+            .block_on(scan_regions(&pd_client, b"", &raw_end))
+            .unwrap();
+
+        assert_eq!(regions.len(), 1);
+        assert!(regions[0].get_region().get_start_key().is_empty());
+    }
+
+    fn test_db_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
+        let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        key.push(b'm');
+        key.extend_from_slice(&encode_bytes(b"DBs"));
+        key.encode_u64(b'h' as u64).unwrap();
+        key.extend_from_slice(&encode_bytes(format!("DB:{db_id}").as_bytes()));
+        key
+    }
+
+    #[test]
+    fn test_backup_schema_reader_skips_deleted_values_across_batch_boundary() {
+        const KEYSPACE_ID: u32 = 1;
+        const READ_TS: u64 = 10;
+        const LIVE_DB_ID: i64 = 9_999;
+
+        let (engine, apply_tx) = new_test_engine_api_v2();
+        let shard = engine.get_shard(1).unwrap();
+        let mut write_batch = WriteBatch::default();
+        write_batch.reset(shard.id);
+        let user_meta = UserMeta::new(READ_TS - 1, READ_TS).to_array();
+        let first_deleted_key = test_db_key(KEYSPACE_ID, 1_000);
+        for db_id in 1_000..1_000 + schema::DEFAULT_SCAN_BATCH_SIZE as i64 {
+            let key = test_db_key(KEYSPACE_ID, db_id);
+            write_batch.put(WRITE_CF, &key, &[], 0, &user_meta, READ_TS);
+        }
+        let live_db = DbInfo {
+            id: LIVE_DB_ID,
+            state: STATE_PUBLIC,
+            ..Default::default()
+        };
+        write_batch.put(
+            WRITE_CF,
+            &test_db_key(KEYSPACE_ID, LIVE_DB_ID),
+            &serde_json::to_vec(&live_db).unwrap(),
+            0,
+            &user_meta,
+            READ_TS,
+        );
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        apply_tx
+            .send(ApplyTask::new_wb(write_batch, result_tx))
+            .unwrap();
+        result_rx.recv().unwrap().unwrap();
+
+        let reader = Arc::new(BackupSchemaReader::new(
+            engine.engine.clone(),
+            [BackupSchemaShard {
+                id: shard.id,
+                version: shard.ver,
+                start_key: shard.range.outer_start.clone(),
+                end_key: shard.range.outer_end.clone(),
+            }]
+            .into_iter(),
+        ));
+        let runtime = Runtime::new().unwrap();
+        let read_ts = TimeStamp::new(READ_TS);
+
+        assert_eq!(
+            runtime
+                .block_on(reader.get(&first_deleted_key, read_ts))
+                .unwrap(),
+            None
+        );
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let dbs = runtime
+            .block_on(schema::load_schema(reader, &keyspace_prefix, read_ts))
+            .unwrap();
+        assert_eq!(dbs.len(), 1);
+        assert_eq!(dbs[0].id, LIVE_DB_ID);
+    }
 
     fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
         let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
@@ -3749,6 +5221,140 @@ mod tests {
         packed.set_unpacked(true);
         packed.mut_shards().push(shard);
         packed
+    }
+
+    fn new_test_encryption_meta(
+        keyspace_id: u32,
+        file_id: u64,
+        data_key_id: u32,
+    ) -> pb::EncryptionMeta {
+        let mut current = pb::EncryptionEpoch::default();
+        current.set_file_id(file_id);
+        current.set_data_key_id(data_key_id);
+        current.set_created_at(123);
+
+        let mut master_key = pb::MasterKey::default();
+        master_key.set_vendor("test".to_owned());
+        master_key.set_cmek_id("cmek".to_owned());
+        master_key.set_ciphertext(vec![1, 2, 3]);
+
+        let mut data_key = pb::DataKey::default();
+        data_key.set_ciphertext(vec![cloud_encryption::KEY_TYPE_AES_256_CTR, 4, 5, 6]);
+
+        let mut meta = pb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        meta.set_current(current);
+        meta.set_master_key(master_key);
+        meta.mut_data_keys().insert(data_key_id, data_key);
+        meta
+    }
+
+    #[test]
+    fn test_online_restore_loads_lock_files_but_packed_restore_skips_them() {
+        let shards_need_truncate = HashSet::from_iter([1]);
+        let packed_filter = build_packed_restore_table_filter(shards_need_truncate.clone());
+        let online_filter = build_lock_resolving_restore_table_filter(shards_need_truncate);
+
+        let lock_file = kvengine::FileMeta::from_l0_table(&pb::L0Create::default());
+        let mut regular_table = pb::TableCreate::default();
+        regular_table.set_cf(WRITE_CF as i32);
+        regular_table.set_level(1);
+        let regular_file = kvengine::FileMeta::from_table(&regular_table);
+        let mut lock_table = pb::TableCreate::default();
+        lock_table.set_cf(kvengine::LOCK_CF as i32);
+        lock_table.set_level(1);
+        let lock_cf_file = kvengine::FileMeta::from_table(&lock_table);
+
+        assert!(packed_filter(1, &regular_file));
+        assert!(online_filter(1, &regular_file));
+        assert!(!packed_filter(2, &lock_file));
+        assert!(online_filter(2, &lock_file));
+        assert!(!packed_filter(2, &lock_cf_file));
+        assert!(online_filter(2, &lock_cf_file));
+        assert!(!packed_filter(2, &regular_file));
+        assert!(!online_filter(2, &regular_file));
+    }
+
+    #[test]
+    fn test_regenerate_encryption_meta_only_advances_file_id() {
+        let source = new_test_encryption_meta(1, 100, 7);
+        let encryption_meta = regenerate_encryption_meta(&source, 200).unwrap();
+
+        assert_eq!(encryption_meta.get_keyspace_id(), source.get_keyspace_id());
+        assert_eq!(encryption_meta.get_master_key(), source.get_master_key());
+        assert_eq!(encryption_meta.get_data_keys(), source.get_data_keys());
+        assert_eq!(encryption_meta.get_history(), source.get_history());
+        assert_eq!(encryption_meta.get_current().get_file_id(), 200);
+        assert_eq!(
+            encryption_meta.get_current().get_data_key_id(),
+            source.get_current().get_data_key_id()
+        );
+        assert_eq!(
+            encryption_meta.get_current().get_created_at(),
+            source.get_current().get_created_at()
+        );
+    }
+
+    #[test]
+    fn test_regenerate_encryption_meta_requires_newer_file_id() {
+        let source = new_test_encryption_meta(1, 100, 7);
+
+        regenerate_encryption_meta(&source, 100).unwrap_err();
+        regenerate_encryption_meta(&source, 99).unwrap_err();
+    }
+
+    #[test]
+    fn test_target_keyspace_encryption_patch_matches_restored_shard_mode() {
+        let (config, mode) = target_keyspace_encryption_config_patch(None, false).unwrap();
+        assert_eq!(config, None);
+        assert_eq!(mode, "disabled");
+
+        let (config, mode) = target_keyspace_encryption_config_patch(None, true).unwrap();
+        let config = KeyspaceEncryptionConfig::from_pd_config_value(&config.unwrap()).unwrap();
+        assert_eq!(
+            config.intended_encryption_method().unwrap(),
+            Some(cloud_encryption::EncryptionMethod::Legacy)
+        );
+        assert_eq!(mode, "legacy");
+
+        let mut meta = pb::EncryptionMeta::default();
+        let mut master_key = pb::MasterKey::default();
+        master_key.set_cmek_id("test-cmek".to_owned());
+        master_key.set_vendor("test-kms".to_owned());
+        master_key.set_region("test-region".to_owned());
+        meta.set_master_key(master_key);
+        let meta = meta.write_to_bytes().unwrap();
+
+        let (config, mode) = target_keyspace_encryption_config_patch(Some(&meta), false).unwrap();
+        let config = KeyspaceEncryptionConfig::from_pd_config_value(&config.unwrap()).unwrap();
+        assert_eq!(
+            config.intended_encryption_method().unwrap(),
+            Some(cloud_encryption::EncryptionMethod::Metadata)
+        );
+        assert_eq!(config.cmek_id.as_deref(), Some("test-cmek"));
+        assert_eq!(config.vendor.as_deref(), Some("test-kms"));
+        assert_eq!(config.region.as_deref(), Some("test-region"));
+        assert_eq!(mode, "metadata");
+
+        target_keyspace_encryption_config_patch(Some(&meta), true).unwrap_err();
+    }
+
+    #[test]
+    fn test_target_encryption_sync_policy_distinguishes_in_place_and_branch() {
+        assert_eq!(
+            TargetEncryptionConfigSync::for_restore(true),
+            TargetEncryptionConfigSync::ExportedMetadataOnly
+        );
+        assert_eq!(
+            TargetEncryptionConfigSync::for_restore(false),
+            TargetEncryptionConfigSync::RestoredMode
+        );
+        assert!(
+            !TargetEncryptionConfigSync::ExportedMetadataOnly.should_patch(None),
+            "in-place plaintext or legacy restores must not add a new PD patch"
+        );
+        assert!(TargetEncryptionConfigSync::ExportedMetadataOnly.should_patch(Some(b"meta")));
+        assert!(TargetEncryptionConfigSync::RestoredMode.should_patch(None));
     }
 
     #[test]
@@ -3828,6 +5434,332 @@ mod tests {
         .unwrap();
 
         assert_eq!(cluster.get_master_key().export(), injected.export());
+    }
+
+    #[test]
+    fn test_select_schema_file_uses_largest_file_id() {
+        let mut higher_version = BackupShard::default();
+        higher_version.meta.schema.update_by_restore(10, 21, 0);
+        let mut higher_file_id = BackupShard::default();
+        higher_file_id.meta.schema.update_by_restore(11, 20, 0);
+
+        assert_eq!(
+            BackupCluster::select_schema_file(&[&higher_version, &higher_file_id]),
+            Some((11, 20)),
+        );
+    }
+
+    #[test]
+    fn test_append_restored_schema_file_to_retain() {
+        let schema_data = build_schema_file(1, 20, Vec::new(), 30);
+        let restored_schema = RestoredSchema {
+            version: 20,
+            target_file: Some(
+                SchemaFile::open(Arc::new(InMemFile::new(10, schema_data.into()))).unwrap(),
+            ),
+        };
+        let mut retained_files = Vec::new();
+
+        append_restored_schema_file_to_retain(&restored_schema, &mut retained_files);
+
+        assert_eq!(retained_files.len(), 1);
+        assert_eq!(retained_files[0].id, 10);
+        assert_eq!(retained_files[0].ftype, FileType::Schema);
+    }
+
+    #[test]
+    fn test_derived_file_inventory_and_archive_plan() {
+        let start = key_with_suffix(1, b"_r");
+        let end = key_with_suffix(1, b"_s");
+        let mut meta = ShardMeta::default();
+        meta.id = 10;
+        let vector_index = new_vector_index(3, 700, &start, &end);
+        let vector_file = &vector_index.get_files()[0];
+        meta.add_file(
+            vector_file.get_id(),
+            kvengine::FileMeta::from_vector_index_file(vector_file),
+        );
+        meta.vector_indexes.push(vector_index);
+        meta.fts_l0_files
+            .push(new_fts_packed_file(800, &start, &end));
+
+        let files = BackupCluster::get_shard_files(10, &meta);
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| file.ftype == FileType::VectorIndex && file.id == 700)
+                .count(),
+            1
+        );
+        assert!(
+            files
+                .iter()
+                .any(|file| { file.ftype == FileType::FtsPackedFile && file.id == 800 })
+        );
+
+        let missing_files = vec![
+            TableFile {
+                id: 1,
+                ftype: FileType::Sst,
+                shard_id: 10,
+                size: 100,
+            },
+            TableFile {
+                id: 800,
+                ftype: FileType::FtsPackedFile,
+                shard_id: 10,
+                size: 100,
+            },
+        ];
+        let (shards_to_reset, files_to_restore) =
+            BackupCluster::plan_archive_file_restore(missing_files);
+        assert_eq!(shards_to_reset, HashSet::from_iter([10]));
+        assert_eq!(files_to_restore.len(), 1);
+        assert_eq!(files_to_restore[0].id, 1);
+        assert_eq!(files_to_restore[0].ftype, FileType::Sst);
+    }
+
+    #[test]
+    fn test_derived_metadata_retention_uses_schema_and_source_file_ids() {
+        const TRUNCATE_TS: u64 = 1_000;
+
+        let start = key_with_suffix(1, b"_r");
+        let end = key_with_suffix(1, b"_s");
+        let restored_schema = RestoredSchema {
+            version: 20,
+            target_file: Some(new_derived_test_schema_file()),
+        };
+        let mut shard = BackupShard::default();
+        shard.region_id = 10;
+        shard.meta.range = ShardRange::new(&start, &end);
+        shard.meta.schema.update_by_restore(100, 20, 0);
+        shard.meta.columnar_table_ids = vec![1];
+        shard.meta.add_file(
+            900,
+            new_columnar_file(900, 10, start.as_slice(), end.as_slice()),
+        );
+
+        install_tracked_fts_index(&mut shard.meta, 1, 7);
+        shard
+            .meta
+            .fts_l0_files
+            .push(new_fts_packed_file(800, &start, &end));
+        shard.meta.vector_indexes.extend([
+            // A file ID equal to truncate_ts is safe because file IDs are
+            // allocated after the data timestamps represented by the file.
+            new_vector_index(3, TRUNCATE_TS, &start, &end),
+            new_vector_index(4, 1_001, &start, &end),
+            new_vector_index(5, 600, &start, &end),
+        ]);
+
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(retention.retain_columnar);
+        assert!(retention.retain_fts);
+        assert_eq!(
+            retention.retained_vector_indexes,
+            HashSet::from_iter([(1, 3, 2)])
+        );
+
+        let mut target = ShardMeta::default();
+        target.range = ShardRange::new(&start, &end);
+        target.columnar_table_ids = vec![1];
+        assert_eq!(
+            BackupCluster::copy_retained_fts(&shard.meta, &mut target),
+            1
+        );
+        assert_eq!(
+            BackupCluster::copy_retained_vector_indexes(
+                &shard.meta,
+                &mut target,
+                &retention.retained_vector_indexes,
+            ),
+            1
+        );
+        assert_eq!(target.vector_indexes.len(), 1);
+
+        shard
+            .meta
+            .fts_index_metas
+            .get_mut(&1)
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .mut_index_fields()[0]
+            .mut_index_field_option()
+            .set_analyzer_type(pb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(retention.retain_columnar);
+        assert!(!retention.retain_fts);
+        shard
+            .meta
+            .fts_index_metas
+            .get_mut(&1)
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .mut_index_fields()[0]
+            .mut_index_field_option()
+            .set_analyzer_type(pb::fts::FullTextAnalyzerType::FtsAnalyzerStandardV1);
+
+        let mut non_overlapping_target = ShardMeta::default();
+        non_overlapping_target.range =
+            ShardRange::new(&key_with_suffix(1, b"_a"), &key_with_suffix(1, b"_b"));
+        non_overlapping_target.columnar_table_ids = vec![1];
+        assert_eq!(
+            BackupCluster::copy_retained_fts(&shard.meta, &mut non_overlapping_target),
+            0
+        );
+        assert!(non_overlapping_target.fts_indexes.is_empty());
+
+        shard.meta.fts_l0_files[0].set_id(TRUNCATE_TS + 1);
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(retention.retain_columnar);
+        assert!(!retention.retain_fts);
+        assert_eq!(
+            retention.retained_vector_indexes,
+            HashSet::from_iter([(1, 3, 2)])
+        );
+
+        shard.meta.add_file(
+            TRUNCATE_TS + 1,
+            new_columnar_file(TRUNCATE_TS + 1, 11, &start, &end),
+        );
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(!retention.retain_columnar);
+        assert!(!retention.retain_fts);
+        assert!(retention.retained_vector_indexes.is_empty());
+    }
+
+    #[test]
+    fn test_derived_metadata_retention_rebuilds_columnar_on_table_id_mismatch() {
+        let start = key_with_suffix(1, b"_r");
+        let end = key_with_suffix(1, b"_s");
+        let restored_schema = RestoredSchema {
+            version: 20,
+            target_file: Some(new_derived_test_schema_file()),
+        };
+        let mut shard = BackupShard::default();
+        shard.meta.range = ShardRange::new(&start, &end);
+        shard.meta.schema.update_by_restore(100, 20, 0);
+        shard.meta.columnar_table_ids.clear();
+        shard.meta.add_file(
+            900,
+            new_columnar_file(900, 10, start.as_slice(), end.as_slice()),
+        );
+
+        let retention = BackupCluster::derive_metadata_retention(&restored_schema, &shard, 1_000);
+
+        assert!(!retention.retain_columnar);
+    }
+
+    fn key_with_suffix(table_id: i64, suffix: &[u8]) -> Vec<u8> {
+        let mut key = kvengine::table_id::encode_table_prefix_key(table_id).to_vec();
+        key.extend_from_slice(suffix);
+        key
+    }
+
+    fn new_derived_test_schema_file() -> SchemaFile {
+        let mut column = kvengine::table::columnar::new_int_handle_column_info();
+        column.set_column_id(2);
+
+        let vector_indexes = [3, 4]
+            .into_iter()
+            .map(|index_id| kvengine::table::columnar::VectorIndexDef {
+                index_id,
+                col_id: 2,
+                dimension: 3,
+                ..Default::default()
+            })
+            .collect();
+        let mut fulltext_index = pb::fts::FullTextIndexDef::new();
+        fulltext_index.set_index_id(7);
+        fulltext_index.set_index_fields(vec![new_test_fts_index_field(2)].into());
+
+        let mut builder = kvengine::table::schema_file::SchemaBufBuilder::new(1);
+        builder.columns(
+            kvengine::table::columnar::new_int_handle_column_info(),
+            kvengine::table::columnar::new_version_column_info(),
+            vec![column],
+            Vec::new(),
+            2,
+            vector_indexes,
+            vec![fulltext_index],
+        );
+        let schema = kvengine::table::schema_file::Schema::new(builder.build());
+        let data = build_schema_file(2, 20, vec![schema], 1_000);
+        SchemaFile::open(Arc::new(InMemFile::new(200, data.into()))).unwrap()
+    }
+
+    fn new_columnar_file(
+        id: u64,
+        snap_version: u64,
+        smallest: &[u8],
+        biggest: &[u8],
+    ) -> kvengine::FileMeta {
+        let mut file = pb::ColumnarCreate::new();
+        file.set_id(id);
+        file.set_level(0);
+        file.set_snap_version(snap_version);
+        file.set_smallest(smallest.to_vec());
+        file.set_biggest(biggest.to_vec());
+        kvengine::FileMeta::from_columnar_table(&file)
+    }
+
+    fn new_vector_index(
+        index_id: i64,
+        file_id: u64,
+        smallest: &[u8],
+        biggest: &[u8],
+    ) -> VectorIndex {
+        let mut file = pb::VectorIndexFile::new();
+        file.set_id(file_id);
+        file.set_snap_version(10);
+        file.set_smallest(smallest.to_vec());
+        file.set_biggest(biggest.to_vec());
+
+        let mut index = VectorIndex::new();
+        index.set_table_id(1);
+        index.set_index_id(index_id);
+        index.set_col_id(2);
+        index.set_snap_version(10);
+        index.set_files(vec![file].into());
+        index
+    }
+
+    fn new_fts_packed_file(id: u64, smallest: &[u8], biggest: &[u8]) -> pb::FtsPackedFileInfo {
+        let mut file = pb::FtsPackedFileInfo::new();
+        file.set_id(id);
+        file.set_smallest(smallest.to_vec());
+        file.set_biggest(biggest.to_vec());
+        file
+    }
+
+    fn install_tracked_fts_index(meta: &mut ShardMeta, table_id: i64, index_id: i64) {
+        let tracked_meta = kvengine::table::fts::new_tracked_index_meta(
+            table_id,
+            index_id,
+            vec![new_test_fts_index_field(2)],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        meta.fts_indexes.insert((table_id, index_id));
+        meta.fts_index_metas
+            .entry(table_id)
+            .or_default()
+            .insert(index_id, tracked_meta);
+    }
+
+    fn new_test_fts_index_field(col_id: i64) -> pb::fts::FullTextIndexFieldDef {
+        let mut option = pb::fts::FullTextIndexFieldOption::new();
+        option.set_analyzer_type(pb::fts::FullTextAnalyzerType::FtsAnalyzerStandardV1);
+        option.set_enable_bm25(true);
+        let mut field = pb::fts::FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field.set_index_field_option(option);
+        field
     }
 
     #[test]

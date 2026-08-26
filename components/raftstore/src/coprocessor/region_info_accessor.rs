@@ -86,6 +86,7 @@ pub struct RegionInfo {
     pub region: Region,
     pub role: StateRole,
     pub leader_id: u64,
+    pub is_cold_peer: bool,
     pub buckets: Arc<BucketMeta>,
 }
 
@@ -95,6 +96,7 @@ impl RegionInfo {
             region,
             role,
             leader_id,
+            is_cold_peer: false,
             buckets: Arc::new(BucketMeta::default()),
         }
     }
@@ -145,6 +147,10 @@ pub type SeekRegionCallback = Box<dyn FnOnce(&mut dyn Iterator<Item = &RegionInf
 /// sending commands to the thread.
 pub enum RegionInfoQuery {
     RaftStoreEvent(RaftStoreEvent),
+    UpdateColdState {
+        region_id: u64,
+        is_cold: bool,
+    },
     /// Gets all contents from the collection. Only used for testing.
     DebugDump(mpsc::Sender<(RegionsMap, RegionRangesMap)>),
 }
@@ -153,6 +159,9 @@ impl Display for RegionInfoQuery {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             RegionInfoQuery::RaftStoreEvent(e) => write!(f, "RaftStoreEvent({:?})", e),
+            RegionInfoQuery::UpdateColdState { region_id, is_cold } => {
+                write!(f, "UpdateColdState({region_id}, {is_cold})")
+            }
             RegionInfoQuery::DebugDump(_) => write!(f, "DebugDump"),
         }
     }
@@ -174,6 +183,15 @@ impl RegionChangeObserver for RegionEventListener {
         event: RegionChangeEvent,
         role: StateRole,
     ) {
+        if let RegionChangeEvent::UpdateColdState(is_cold) = &event {
+            self.scheduler
+                .schedule(RegionInfoQuery::UpdateColdState {
+                    region_id: context.region().get_id(),
+                    is_cold: *is_cold,
+                })
+                .unwrap();
+            return;
+        }
         let region = context.region().clone();
         let event = match event {
             RegionChangeEvent::Create => RaftStoreEvent::CreateRegion { region, role },
@@ -185,6 +203,7 @@ impl RegionChangeObserver for RegionEventListener {
             RegionChangeEvent::UpdateLeader(leader_id) => {
                 RaftStoreEvent::LeaderChange { region, leader_id }
             }
+            RegionChangeEvent::UpdateColdState(_) => unreachable!(),
         };
         self.scheduler
             .schedule(RegionInfoQuery::RaftStoreEvent(event))
@@ -391,6 +410,19 @@ impl RegionCollector {
         warn!(
             "trying to update region leader but the region doesn't exist, ignore";
             "region_id" => region.get_id(),
+        );
+    }
+
+    fn handle_update_cold_state(&mut self, region_id: u64, is_cold: bool) {
+        let guard = self.regions.guard();
+        self.regions.update(
+            region_id,
+            |existing_info| {
+                let mut updated_info = existing_info.clone();
+                updated_info.is_cold_peer = is_cold;
+                updated_info
+            },
+            &guard,
         );
     }
 
@@ -659,6 +691,9 @@ impl Runnable for RegionCollector {
         match task {
             RegionInfoQuery::RaftStoreEvent(event) => {
                 self.handle_raftstore_event(event);
+            }
+            RegionInfoQuery::UpdateColdState { region_id, is_cold } => {
+                self.handle_update_cold_state(region_id, is_cold);
             }
             RegionInfoQuery::DebugDump(tx) => {
                 tx.send((self.regions.clone(), self.region_ranges_skl.clone()))
@@ -1383,6 +1418,17 @@ mod tests {
                 (new_region(5, b"k99", b"", 2), StateRole::Follower),
             ],
         );
+    }
+
+    #[test]
+    fn test_update_cold_state() {
+        let mut c = RegionCollector::default();
+        c.create_region(new_region(1, b"", b"", 1), StateRole::Follower);
+        c.run(RegionInfoQuery::UpdateColdState {
+            region_id: 1,
+            is_cold: true,
+        });
+        assert!(c.handle_find_region_by_id(1).unwrap().is_cold_peer);
     }
 
     /// Simulates splitting a region into 3 regions, and the region with old id

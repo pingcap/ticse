@@ -9,8 +9,7 @@ use std::{
 };
 
 use encryption_export::{FileConfig, MasterKeyConfig};
-use engine_rocks::{RocksEngine, config::BlobRunMode};
-use engine_traits::Peekable;
+use engine_traits::CfName;
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, Environment};
 use kvproto::{
@@ -29,16 +28,23 @@ use protobuf::RepeatedField;
 use raft::eraftpb::ConfChangeType;
 use raftstore::{Result, store::*};
 use test_pd_client::TestPdClient;
-use tikv::{config::*, storage::point_key_range};
+use tikv::{
+    config::*,
+    storage::{BTreeEngine, Engine, Snapshot, point_key_range},
+};
 pub use tikv_util::store::{find_peer, new_learner_peer, new_peer};
 use tikv_util::{HandyRwLock, config::*, escape, time::ThreadReadId};
 use txn_types::Key;
 
 use crate::{Cluster, Config, ServerCluster, Simulator};
 
-pub fn must_get(engine: &RocksEngine, cf: &str, key: &[u8], value: Option<&[u8]>) {
+pub fn must_get(engine: &BTreeEngine, cf: CfName, key: &[u8], value: Option<&[u8]>) {
     for _ in 1..300 {
-        let res = engine.get_value_cf(cf, &keys::data_key(key)).unwrap();
+        let mut engine = engine.clone();
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let res = snapshot
+            .get_cf(cf, &Key::from_encoded(keys::data_key(key)))
+            .unwrap();
         if let (Some(value), Some(res)) = (value, res.as_ref()) {
             assert_eq!(value, &res[..]);
             return;
@@ -49,7 +55,11 @@ pub fn must_get(engine: &RocksEngine, cf: &str, key: &[u8], value: Option<&[u8]>
         thread::sleep(Duration::from_millis(20));
     }
     debug!("last try to get {}", log_wrappers::hex_encode_upper(key));
-    let res = engine.get_value_cf(cf, &keys::data_key(key)).unwrap();
+    let mut engine = engine.clone();
+    let snapshot = engine.snapshot(Default::default()).unwrap();
+    let res = snapshot
+        .get_cf(cf, &Key::from_encoded(keys::data_key(key)))
+        .unwrap();
     if value.is_none() && res.is_none()
         || value.is_some() && res.is_some() && value.unwrap() == &*res.unwrap()
     {
@@ -62,19 +72,19 @@ pub fn must_get(engine: &RocksEngine, cf: &str, key: &[u8], value: Option<&[u8]>
     )
 }
 
-pub fn must_get_equal(engine: &RocksEngine, key: &[u8], value: &[u8]) {
+pub fn must_get_equal(engine: &BTreeEngine, key: &[u8], value: &[u8]) {
     must_get(engine, "default", key, Some(value));
 }
 
-pub fn must_get_none(engine: &RocksEngine, key: &[u8]) {
+pub fn must_get_none(engine: &BTreeEngine, key: &[u8]) {
     must_get(engine, "default", key, None);
 }
 
-pub fn must_get_cf_equal(engine: &RocksEngine, cf: &str, key: &[u8], value: &[u8]) {
+pub fn must_get_cf_equal(engine: &BTreeEngine, cf: CfName, key: &[u8], value: &[u8]) {
     must_get(engine, cf, key, Some(value));
 }
 
-pub fn must_get_cf_none(engine: &RocksEngine, cf: &str, key: &[u8]) {
+pub fn must_get_cf_none(engine: &BTreeEngine, cf: CfName, key: &[u8]) {
     must_get(engine, cf, key, None);
 }
 
@@ -589,22 +599,6 @@ pub fn configure_for_lease_read<T: Simulator>(
     cluster.cfg.raft_store.max_leader_missing_duration = ReadableDuration(election_timeout * 5);
 
     election_timeout
-}
-
-pub fn configure_for_enable_titan<T: Simulator>(
-    cluster: &mut Cluster<T>,
-    min_blob_size: ReadableSize,
-) {
-    cluster.cfg.rocksdb.titan.enabled = true;
-    cluster.cfg.rocksdb.titan.purge_obsolete_files_period = ReadableDuration::secs(1);
-    cluster.cfg.rocksdb.titan.max_background_gc = 10;
-    cluster.cfg.rocksdb.defaultcf.titan.min_blob_size = min_blob_size;
-    cluster.cfg.rocksdb.defaultcf.titan.blob_run_mode = BlobRunMode::Normal;
-    cluster.cfg.rocksdb.defaultcf.titan.min_gc_batch_size = ReadableSize::kb(0);
-}
-
-pub fn configure_for_disable_titan<T: Simulator>(cluster: &mut Cluster<T>) {
-    cluster.cfg.rocksdb.titan.enabled = false;
 }
 
 pub fn configure_for_encryption<T: Simulator>(cluster: &mut Cluster<T>) {

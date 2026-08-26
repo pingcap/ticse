@@ -26,7 +26,7 @@ use crate::{
         },
         *,
     },
-    storage::{Snapshot, Statistics, txn::CloudStore},
+    storage::{Snapshot, Statistics, config::ReadRescheduleOptions, txn::CloudStore},
 };
 
 // `ChecksumContext` is used to handle `ChecksumRequest`
@@ -47,6 +47,7 @@ impl<S: Snapshot> ChecksumContext<S> {
         req_ctx: &ReqContext,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Result<Self> {
         let remote_ctx = remote_ctx
             .filter(|ctx| ctx.active_worker_addr().is_some())
@@ -59,7 +60,7 @@ impl<S: Snapshot> ChecksumContext<S> {
                     );
                     kv_ranges.push(kv_range)
                 }
-                let (key, req_body) = encode_remote_request_body(
+                let (key, req_body, _) = encode_remote_request_body(
                     &remote_req.cop_req,
                     kv_ranges.as_slice(),
                     start_ts,
@@ -74,7 +75,9 @@ impl<S: Snapshot> ChecksumContext<S> {
             start_ts,
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
-        );
+            false,
+        )
+        .with_read_reschedule_options(read_reschedule_options);
         info!("checksum ranges"; "ranges" => ?ranges);
         let scanner = RangesScanner::new(RangesScannerOptions {
             storage: TikvStorage::new(store, false),
@@ -84,6 +87,7 @@ impl<S: Snapshot> ChecksumContext<S> {
                 .collect(),
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule: read_reschedule_options.range_scan(),
         });
         Ok(Self {
             req,

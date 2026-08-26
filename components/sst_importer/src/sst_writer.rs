@@ -1,12 +1,18 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use api_version::{KeyMode, KvFormat, dispatch_api_version};
-use encryption::DataKeyManager;
-use engine_rocks::RocksSstWriter;
+use encryption::{DataKeyManager, EncrypterWriter};
+use engine_traits::SstCompressionType;
+use file_system::File;
 use kvproto::{import_sstpb::*, kvrpcpb::ApiVersion};
+use legacy_sst::{CompressionType, Options, Writer as LegacyWriter};
 use tikv_util::time::Instant;
 use txn_types::{Key, TimeStamp, Write as KvWrite, WriteType, is_short_value};
 
@@ -19,12 +25,12 @@ pub enum SstWriterType {
 }
 
 pub struct TxnSstWriter {
-    default: RocksSstWriter,
+    default: LegacySstFileWriter,
     default_entries: u64,
     default_bytes: u64,
     default_path: ImportPath,
     default_meta: SstMeta,
-    write: RocksSstWriter,
+    write: LegacySstFileWriter,
     write_entries: u64,
     write_bytes: u64,
     write_path: ImportPath,
@@ -34,9 +40,9 @@ pub struct TxnSstWriter {
 }
 
 impl TxnSstWriter {
-    pub fn new(
-        default: RocksSstWriter,
-        write: RocksSstWriter,
+    pub(crate) fn new(
+        default: LegacySstFileWriter,
+        write: LegacySstFileWriter,
         default_path: ImportPath,
         write_path: ImportPath,
         default_meta: SstMeta,
@@ -157,6 +163,77 @@ impl TxnSstWriter {
     }
 }
 
+trait SstFileSink: Write + Send {
+    fn sync_all(&self) -> io::Result<()>;
+}
+
+impl SstFileSink for File {
+    fn sync_all(&self) -> io::Result<()> {
+        File::sync_all(self)
+    }
+}
+
+impl SstFileSink for EncrypterWriter<File> {
+    fn sync_all(&self) -> io::Result<()> {
+        EncrypterWriter::sync_all(self)
+    }
+}
+
+type StreamingLegacyWriter = LegacyWriter<Box<dyn SstFileSink>>;
+
+pub(crate) struct LegacySstFileWriter {
+    inner: Option<StreamingLegacyWriter>,
+    options: Options,
+    path: PathBuf,
+    key_manager: Option<Arc<DataKeyManager>>,
+}
+
+impl LegacySstFileWriter {
+    pub(crate) fn new(
+        path: PathBuf,
+        compression: Option<SstCompressionType>,
+        compression_level: i32,
+        key_manager: Option<Arc<DataKeyManager>>,
+    ) -> Result<Self> {
+        let compression = match compression {
+            None | Some(SstCompressionType::Lz4) => CompressionType::Lz4,
+            Some(SstCompressionType::Snappy) => CompressionType::Snappy,
+            Some(SstCompressionType::Zstd) => CompressionType::Zstd,
+        };
+        Ok(Self {
+            inner: None,
+            options: Options {
+                compression,
+                compression_level,
+                ..Options::default()
+            },
+            path,
+            key_manager,
+        })
+    }
+
+    pub(crate) fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.inner.is_none() {
+            let output: Box<dyn SstFileSink> = if let Some(key_manager) = &self.key_manager {
+                Box::new(key_manager.create_file_for_write(&self.path)?)
+            } else {
+                Box::new(File::create(&self.path)?)
+            };
+            self.inner = Some(LegacyWriter::new_with_output(self.options.clone(), output)?);
+        }
+        Ok(self.inner.as_mut().unwrap().put(key, value)?)
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        let inner = self
+            .inner
+            .ok_or_else(|| legacy_sst::Error::Corruption("cannot create an empty SST".into()))?;
+        let file = inner.finish_into_inner()?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -232,7 +309,7 @@ mod tests {
 
         // put a valid key
         let mut pair = Pair::default();
-        pair.set_key(b"xk1".to_vec());
+        pair.set_key(b"x\0\0\0k1".to_vec());
         pair.set_value(b"short_value".to_vec());
         let pairs = vec![pair];
         batch.set_pairs(pairs.into());

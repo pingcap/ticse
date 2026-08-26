@@ -11,7 +11,7 @@ use kvproto::coprocessor::KeyRange;
 use smallvec::SmallVec;
 use tidb_query_common::{
     Result,
-    storage::{IntervalRange, Storage},
+    storage::{IntervalRange, Storage, scanner::ScanRescheduleOptions},
 };
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
@@ -49,7 +49,9 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         mut table_scan: TableScan,
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         allow_columnar_scanner: bool,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         // Byte-budget paging relies on row-store scanned range and byte
         // accounting. CSE columnar scans use different batch boundaries.
@@ -123,6 +125,8 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_backward,
                 is_key_only,
                 accept_prefix_next_point: no_common_handle,
+                scan_limiter,
+                reschedule,
             },
             columnar_scanner,
         )?;
@@ -764,7 +768,9 @@ mod tests {
             table_scan,
             ranges,
             None,
+            None,
             true,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -846,7 +852,9 @@ mod tests {
             table_scan,
             vec![helper.whole_table_range()],
             None,
+            None,
             true,
+            ScanRescheduleOptions::default(),
         )
         .unwrap()
         .collect_summary(1);
@@ -988,7 +996,9 @@ mod tests {
                     key_range_point[corrupted_row_index].clone(),
                 ],
                 None,
+                None,
                 true,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1094,7 +1104,9 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
                 true,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1141,7 +1153,9 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
                 true,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1182,7 +1196,9 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
                 true,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1220,7 +1236,9 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
+                None,
                 true,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1240,7 +1258,9 @@ mod tests {
                 table_scan,
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
                 None,
+                None,
                 true,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1273,7 +1293,9 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone()],
                 None,
+                None,
                 true,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1322,7 +1344,9 @@ mod tests {
             table_scan,
             vec![key_range],
             None,
+            None,
             true,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1430,7 +1454,9 @@ mod tests {
             table_scan,
             vec![key_range],
             None,
+            None,
             true,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1610,7 +1636,9 @@ mod tests {
             table_scan,
             vec![key_range],
             None,
+            None,
             true,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 

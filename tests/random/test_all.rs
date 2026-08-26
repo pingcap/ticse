@@ -4,12 +4,13 @@ use std::{
     collections::HashSet,
     io::Write as _,
     path::Path,
-    sync::{Arc, RwLock, atomic::Ordering},
+    sync::{Arc, Mutex, RwLock, atomic::Ordering},
     time::Duration,
 };
 
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
+use cloud_worker::native_br::{NativeBrConfig, test_utils::NativeBrSvcClient};
 use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
@@ -20,12 +21,12 @@ use kvengine::{
     },
 };
 use load_data::task::LoadDataConfig;
-use native_br::{backup, backup_worker, restore::RestoreConfig, rfengine_cache::RfEngineCache};
+use native_br::{backup, restore::RestoreConfig, rfengine_cache::RfEngineCache};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
 use schema::schema::{StorageClass, StorageClassSpec};
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF, ServerCluster,
     ServerClusterBuilder, TikvWorkerOptions,
@@ -35,7 +36,7 @@ use test_cloud_server::{
     tidb::TidbCluster,
     util::broadcast_schema_file_request_and_check,
 };
-use test_pd_client::{PdClientExt, PdWrapper};
+use test_pd_client::{PdClientExt, PdWrapper, TestPdControlServer};
 use tikv::server::config::GrpcCompressionType;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -44,6 +45,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tokio::runtime::Runtime;
 use txn_types::Key;
 
 use crate::{
@@ -67,6 +69,11 @@ const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
 const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
 const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
+const ON_DEMAND_BACKUP_INTERVAL_MIN: Duration = Duration::from_secs(10);
+const ON_DEMAND_BACKUP_INTERVAL_MAX: Duration = Duration::from_secs(25);
+const BACKUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const ONLINE_SNAPSHOT_RESTORE_RATIO_ENV: &str = "ONLINE_SNAPSHOT_RESTORE_RATIO";
+const ONLINE_SNAPSHOT_RESTORE_RATIO_DEFAULT: f64 = 0.1;
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
@@ -107,7 +114,8 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         prepare_dfs("oss_")
     };
     let security_conf = new_security_config();
-    let mut cluster = prepare_cluster(
+    let (mut cluster, _pd_control_server) = prepare_cluster(
+        &runtime,
         dfs_config.clone(),
         &security_conf,
         NODES_COUNT,
@@ -201,6 +209,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     if !use_builtin_dfs {
         let object_cache = cluster.create_object_cache_randomly();
         let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
+        let active_source_restores = Arc::new(Mutex::new(HashSet::new()));
         for _ in 0..RESTORE_CONCURRENCY {
             handles.push(spawn_restore_keyspace(
                 cluster.get_pd_client(),
@@ -215,6 +224,10 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 switches.enable_cmek,
                 TIMEOUT,
                 rfengine_cache.clone(),
+                cluster.tikv_worker_endpoints(),
+                pd_client.get_security_mgr(),
+                switches.online_snapshot_restore_ratio,
+                active_source_restores.clone(),
             ));
         }
         let load_data_task_timeout =
@@ -244,22 +257,29 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             skip_keyspace_meta: true,
             ..Default::default()
         };
-        let backup_worker = {
-            Arc::new(backup_worker::BackupWorker::new(
-                backup_config.clone(),
-                pd_client.clone(),
-                PERIODIC_BACKUP_INTERVAL,
-                BACKUP_BATCH_INTERVAL,
-            ))
-        };
-        async_handles.push(spawn_backup(
+        let mut br_client = NativeBrSvcClient::new(
+            pd_client.get_cluster_id().unwrap(),
+            vec![cluster.tikv_api_endpoint().to_owned()],
+            Arc::new(SecurityManager::new(&security_conf).unwrap()),
+        )
+        .unwrap();
+        br_client.set_timeout(BACKUP_OPERATION_TIMEOUT, BACKUP_OPERATION_TIMEOUT);
+        async_handles.push(BackupWorkload::spawn(
             cluster.new_client(),
+            pd_client.clone(),
+            br_client,
             keyspace_manager.clone(),
             backup_config,
-            backup_worker,
             s3fs.clone(),
-            Duration::from_secs(5),
-            TIMEOUT,
+            BackupWorkloadConfig {
+                periodic_interval: PERIODIC_BACKUP_INTERVAL,
+                batch_interval: BACKUP_BATCH_INTERVAL,
+                instant_interval: Duration::from_secs(5),
+                on_demand_interval_range: ON_DEMAND_BACKUP_INTERVAL_MIN
+                    ..=ON_DEMAND_BACKUP_INTERVAL_MAX,
+                operation_timeout: BACKUP_OPERATION_TIMEOUT,
+                workload_timeout: TIMEOUT,
+            },
         ));
     }
     async_handles.push(spawn_gc_worker(
@@ -351,7 +371,11 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     // Verify.
     info!("verify cluster");
-    let verified_records_count = runtime.block_on(verify_cluster(&mut cluster, use_builtin_dfs));
+    let verified_records_count = runtime.block_on(verify_cluster(
+        &mut cluster,
+        use_builtin_dfs,
+        switches.online_snapshot_restore_ratio,
+    ));
 
     // Stop cluster.
     info!("stopping cluster");
@@ -376,6 +400,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 }
 
 fn prepare_cluster(
+    runtime: &Runtime,
     mut dfs_config: DFSConfig,
     security_conf: &SecurityConfig,
     nodes_count: usize,
@@ -383,7 +408,7 @@ fn prepare_cluster(
     switches: &Switches,
     oss: &ObjectStorageService,
     use_builtin_dfs: bool,
-) -> ServerCluster {
+) -> (ServerCluster, TestPdControlServer) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
@@ -528,12 +553,35 @@ fn prepare_cluster(
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
         .pd(pd_wrapper)
         .build();
+    let keyspace_manager = cluster.keyspace_manager().clone();
+    let pd_control_server = TestPdControlServer::start(runtime, move |keyspace_name| {
+        keyspace_manager
+            .get_all_keyspaces()
+            .into_iter()
+            .find_map(|keyspace_id| {
+                let keyspace = keyspace_manager.get_keyspace_meta(keyspace_id)?;
+                (keyspace.name() == keyspace_name).then_some(keyspace_id)
+            })
+    });
     if !use_builtin_dfs {
+        let worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT);
         cluster.start_tikv_workers(
-            alloc_node_id_vec(TIKV_WORKERS_COUNT),
+            worker_ids,
             TikvWorkerOptions {
                 kv_target_file_size: KV_TARGET_FILE_SIZE,
                 cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+                pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),
+                ..Default::default()
+            },
+        );
+        cluster.start_tikv_api_worker(
+            alloc_node_id(),
+            NativeBrConfig {
+                instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
+                backup_interval: ReadableDuration::ZERO,
+                backup_delay: ReadableDuration::secs(1),
+                backup_skip_keyspace_meta: true,
+                backup_tolerate_err: true,
                 ..Default::default()
             },
         );
@@ -671,11 +719,14 @@ fn prepare_cluster(
         move_scheduler.move_random_region();
     }
 
-    cluster
+    (cluster, pd_control_server)
 }
 
-async fn verify_cluster(cluster: &mut ServerCluster, use_builtin_dfs: bool) -> usize /* records count in ref store */
-{
+async fn verify_cluster(
+    cluster: &mut ServerCluster,
+    use_builtin_dfs: bool,
+    online_snapshot_restore_ratio: f64,
+) -> usize /* records count in ref store */ {
     // Verify data.
     let mut handles = vec![];
     for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {
@@ -704,7 +755,7 @@ async fn verify_cluster(cluster: &mut ServerCluster, use_builtin_dfs: bool) -> u
     verify_rfengine_keyspace_id(cluster);
 
     if !use_builtin_dfs {
-        check_br();
+        check_br(online_snapshot_restore_ratio);
         check_load_data();
     }
     check_gc();
@@ -728,6 +779,7 @@ pub(crate) struct Switches {
     pub enable_cmek: bool,
     pub restore_lower_memory: bool,
     pub txn_file_pessimistic: bool,
+    pub online_snapshot_restore_ratio: f64,
 }
 
 impl Switches {
@@ -743,6 +795,16 @@ impl Switches {
         let enable_cmek = env_switch("ENABLE_CMEK");
         let lower_memory = rng.gen_bool(0.5);
         let txn_file_pessimistic = env_switch_opt("TXN_FILE_PESSIMISTIC", 0);
+        let online_snapshot_restore_ratio = env_param(
+            ONLINE_SNAPSHOT_RESTORE_RATIO_ENV,
+            ONLINE_SNAPSHOT_RESTORE_RATIO_DEFAULT,
+        );
+        assert!(
+            (0.0..=1.0).contains(&online_snapshot_restore_ratio),
+            "{} must be between 0 and 1, got {}",
+            ONLINE_SNAPSHOT_RESTORE_RATIO_ENV,
+            online_snapshot_restore_ratio,
+        );
 
         Self {
             for_serverless,
@@ -755,6 +817,7 @@ impl Switches {
             enable_cmek,
             restore_lower_memory: lower_memory,
             txn_file_pessimistic,
+            online_snapshot_restore_ratio,
         }
     }
 
@@ -776,8 +839,10 @@ struct WorkloadStats {
     transfer_count: usize,
     node_restart: usize,
     backup_count: usize,
+    on_demand_backup_count: usize,
     backup_tolerated_err_count: usize,
     restore_count: usize,
+    online_snapshot_restore_count: usize,
     restore_tolerated_err_count: usize,
     broken_backup_count: usize,
     load_data_count: usize,
@@ -799,8 +864,10 @@ impl WorkloadStats {
         let transfer_count = TRANSFER_COUNTER.load(Ordering::SeqCst);
         let node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
         let backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
+        let on_demand_backup_count = ON_DEMAND_BACKUP_COUNTER.load(Ordering::SeqCst);
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
+        let online_snapshot_restore_count = ONLINE_SNAPSHOT_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
         let broken_backup_count = BROKEN_BACKUP_COUNTER.load(Ordering::SeqCst);
         let load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
@@ -821,8 +888,10 @@ impl WorkloadStats {
             transfer_count,
             node_restart,
             backup_count,
+            on_demand_backup_count,
             backup_tolerated_err_count,
             restore_count,
+            online_snapshot_restore_count,
             restore_tolerated_err_count,
             broken_backup_count,
             load_data_count,

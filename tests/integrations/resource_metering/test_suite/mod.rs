@@ -22,7 +22,7 @@ use test_util::alloc_port;
 use tikv::{
     config::{ConfigController, TikvConfig},
     storage::{
-        RocksEngine, StorageApiV1, TestEngineBuilder, TestStorageBuilderApiV1,
+        BTreeEngine, StorageApiV1, TestEngineBuilder, TestStorageBuilderApiV1,
         lock_manager::MockLockManager,
     },
 };
@@ -33,7 +33,7 @@ pub struct TestSuite {
     pubsub_server_port: u16,
     receiver_server: Option<MockReceiverServer>,
 
-    storage: StorageApiV1<RocksEngine, MockLockManager>,
+    storage: StorageApiV1<BTreeEngine, MockLockManager>,
     cfg_controller: ConfigController,
     resource_tag_factory: ResourceTagFactory,
 
@@ -123,7 +123,7 @@ impl TestSuite {
         }
     }
 
-    pub fn get_storage(&self) -> StorageApiV1<RocksEngine, MockLockManager> {
+    pub fn get_storage(&self) -> StorageApiV1<BTreeEngine, MockLockManager> {
         self.storage.clone()
     }
 
