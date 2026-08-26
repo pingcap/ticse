@@ -149,7 +149,6 @@ impl Tikv for CopService {
         let handle_start = Instant::now_coarse();
         let tag = get_cop_req_tag(&req);
         let request_type = remote_cop_request_type(&req);
-        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::received);
         REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(req.get_ranges().len() as f64);
         let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
         if self.ctx.config.black_list.rejects_request(&req) {

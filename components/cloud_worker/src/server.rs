@@ -594,7 +594,6 @@ async fn handle_remote_coprocessor(
     let keyspace_id = cop_ctx.keyspace_id;
     let handle_start = Instant::now_coarse();
     let request_type = remote_cop_request_type(&cop_req);
-    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::received);
     REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(cop_req.get_ranges().len() as f64);
     let tag = get_cop_req_tag(&cop_req);
     if ctx.config.black_list.rejects_request(&cop_req) {

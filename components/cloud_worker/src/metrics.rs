@@ -27,7 +27,6 @@ make_static_metric! {
     }
 
     pub label_enum RemoteCopRequestOutcome {
-        received,
         success,
         failure,
     }
@@ -109,7 +108,7 @@ lazy_static! {
     pub static ref REMOTE_COPR_REQUESTS_COUNTER_VEC: RemoteCopRequestsCounterVec = register_static_int_counter_vec!(
         RemoteCopRequestsCounterVec,
         "tikv_worker_remote_cop_requests_total",
-        "Number of remote coprocessor requests by request type and outcome",
+        "Number of terminal remote coprocessor request outcomes by request type",
         &["request_type", "outcome"]
     )
     .unwrap();
@@ -283,6 +282,32 @@ mod tests {
     use prometheus::core::Collector;
 
     use super::*;
+
+    #[test]
+    fn test_remote_cop_request_metric_has_only_terminal_outcomes() {
+        let vector = IntCounterVec::new(
+            Opts::new(
+                "test_remote_cop_requests_total",
+                "Remote cop request outcomes for this test",
+            ),
+            &["request_type", "outcome"],
+        )
+        .unwrap();
+        let _static_metrics = RemoteCopRequestsCounterVec::from(&vector);
+
+        let mut outcomes = vector
+            .collect()
+            .into_iter()
+            .flat_map(|family| family.get_metric().to_vec())
+            .flat_map(|metric| metric.get_label().to_vec())
+            .filter(|label| label.get_name() == "outcome")
+            .map(|label| label.get_value().to_owned())
+            .collect::<Vec<_>>();
+        outcomes.sort();
+        outcomes.dedup();
+
+        assert_eq!(outcomes, ["failure", "success"]);
+    }
 
     #[test]
     fn test_remote_compact_failure_metric_has_only_compaction_labels() {
