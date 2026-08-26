@@ -12,6 +12,16 @@ from __future__ import annotations
 import argparse
 import json
 
+from common import heatmap_panel as common_heatmap_panel
+from common import stat_panel as common_stat_panel
+from common import target as common_target
+from common import (
+    timeseries_panel,
+    yaxis,
+)
+from grafanalib._gen import DashboardEncoder
+from grafanalib.core import GridPos, Target
+
 DS = "${DS_TEST-CLUSTER}"
 DATASOURCE = DS
 RATE = "$__rate_interval"
@@ -26,10 +36,18 @@ FAIR = TIKV + ',name=~"unified-read.*",keyspace_id=~"$keyspace_id"'
 
 def target(
     expr: str, legend: str = "", instant: bool = False, ref_id: str = "A"
-) -> dict:
+) -> Target:
     # Convert local placeholders to the Clinic physical-cluster selector.
     expr = expr.replace('job="tidb-tikv",tidb_cluster=~"[0-9]+"', TIKV)
-    return {"expr": expr, "legendFormat": legend, "refId": ref_id, "instant": instant}
+    result = common_target(expr=expr, legend_format=legend, data_source=DATASOURCE)
+    result.instant = instant
+    result.refId = ref_id
+    return result
+
+
+def panel_json(panel) -> dict:
+    """Serialize a grafanalib panel while keeping this dashboard as plain JSON."""
+    return json.loads(json.dumps(panel, cls=DashboardEncoder))
 
 
 def panel(
@@ -40,7 +58,7 @@ def panel(
     y: int,
     w: int,
     h: int,
-    targets: list[dict],
+    targets: list[Target],
     *,
     unit: str = "short",
     description: str = "",
@@ -49,41 +67,42 @@ def panel(
     overrides: list[dict] | None = None,
     bars: bool = False,
 ) -> dict:
-    defaults: dict = {"unit": unit, "color": {"mode": "palette-classic"}}
+    if panel_type == "stat":
+        result_panel = common_stat_panel(
+            title=title,
+            targets=targets,
+            description=description,
+            format=unit,
+            graph_mode="none",
+            data_source=DATASOURCE,
+        )
+        result_panel.orientation = "horizontal"
+    else:
+        result_panel = timeseries_panel(
+            title=title,
+            targets=targets,
+            description=description,
+            unit=unit,
+            draw_style="bars" if bars else "line",
+            line_width=0 if bars else 1,
+            fill_opacity=80 if bars else 0,
+            gradient_mode="none",
+            legend_calcs=[],
+            legend_display_mode="list",
+            legend_placement=legend_placement,
+            data_source=DATASOURCE,
+        )
+
+    result_panel.id = panel_id
+    result_panel.gridPos = GridPos(x=x, y=y, w=w, h=h)
+    result = panel_json(result_panel)
+    defaults = result["fieldConfig"]["defaults"]
     if thresholds:
         defaults["thresholds"] = {"mode": "absolute", "steps": thresholds}
     if bars:
-        defaults["custom"] = {
-            "drawStyle": "bars",
-            "barAlignment": 0,
-            "fillOpacity": 80,
-            "lineWidth": 0,
-            "showPoints": "never",
-            "stacking": {"mode": "normal", "group": "A"},
-        }
-    result = {
-        "id": panel_id,
-        "title": title,
-        "description": description,
-        "type": panel_type,
-        "datasource": DATASOURCE,
-        "gridPos": {"x": x, "y": y, "w": w, "h": h},
-        "targets": targets,
-        "fieldConfig": {"defaults": defaults, "overrides": overrides or []},
-        # Tables consume most of a 9-row chart when Top-N is selected.  Keep
-        # the canvas dominant; exact values remain available in the tooltip.
-        "options": {
-            "legend": {"displayMode": "list", "placement": legend_placement},
-            "tooltip": {"mode": "multi"},
-        },
-    }
-    if panel_type == "stat":
-        result["options"] = {
-            "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
-            "orientation": "horizontal",
-            "colorMode": "value",
-            "graphMode": "none",
-        }
+        defaults["custom"]["showPoints"] = "never"
+        defaults["custom"]["stacking"] = {"mode": "normal", "group": "A"}
+    result["fieldConfig"]["overrides"] = overrides or []
     return result
 
 
@@ -126,34 +145,19 @@ def heatmap_panel(
 ) -> dict:
     """Prometheus native-histogram bucket view used by the #5534 wait-count panel."""
     heatmap_target = target(expr, "{{le}}")
-    heatmap_target["format"] = "heatmap"
-    return {
-        "id": panel_id,
-        "title": title,
-        "description": description,
-        "type": "heatmap",
-        "datasource": DATASOURCE,
-        "gridPos": {"x": x, "y": y, "w": 12, "h": 9},
-        "targets": [heatmap_target],
-        "dataFormat": "tsbuckets",
-        "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
-        "options": {},
-        "cards": {"cardPadding": None, "cardRound": None},
-        "color": {
-            "cardColor": "#b4ff00",
-            "colorScale": "sqrt",
-            "colorScheme": "interpolateSpectral",
-            "exponent": 0.5,
-            "mode": "spectrum",
-        },
-        "hideZeroBuckets": True,
-        "highlightCards": True,
-        "legend": {"show": False},
-        "tooltip": {"show": True, "showHistogram": True},
-        "xAxis": {"mode": "time", "show": True, "values": []},
-        "yAxis": {"decimals": 0, "format": "short", "logBase": 1, "show": True},
-        "yBucketBound": "upper",
-    }
+    heatmap_target.format = "heatmap"
+    result_panel = common_heatmap_panel(
+        title=title,
+        metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket",
+        description=description,
+        y_axis=yaxis("short", decimals=0),
+        data_source=DATASOURCE,
+        skip_default_instance=True,
+    )
+    result_panel.id = panel_id
+    result_panel.gridPos = GridPos(x=x, y=y, w=12, h=9)
+    result_panel.targets = [heatmap_target]
+    return panel_json(result_panel)
 
 
 def dashboard() -> dict:

@@ -130,523 +130,1018 @@
       "panels": []
     },
     {
-      "id": 1,
-      "title": "Clusters",
-      "description": "",
-      "type": "stat",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 1,
-        "w": 4,
-        "h": 5
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "short",
+          "noValue": "none"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 0,
+        "y": 1
+      },
+      "hideTimeOverride": false,
+      "id": 1,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "count(count by (tidb_cluster_id) (tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "query": "count(count by (tidb_cluster_id) (tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Clusters",
+      "transparent": false,
+      "transformations": [],
       "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
           "fields": "",
           "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
+        }
+      },
+      "type": "stat"
     },
     {
-      "id": 2,
-      "title": "QPS",
-      "description": "",
-      "type": "stat",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 4,
-        "y": 1,
-        "w": 4,
-        "h": 5
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "ops",
+          "noValue": "none"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 4,
+        "y": 1
+      },
+      "hideTimeOverride": false,
+      "id": 2,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "sum(rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]))",
+          "query": "sum(rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "QPS",
+      "transparent": false,
+      "transformations": [],
       "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
           "fields": "",
           "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
+        }
+      },
+      "type": "stat"
     },
     {
-      "id": 3,
-      "title": "P99 latency",
-      "description": "",
-      "type": "stat",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 8,
-        "y": 1,
-        "w": 4,
-        "h": 5
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "s",
+          "noValue": "none"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 8,
+        "y": 1
+      },
+      "hideTimeOverride": false,
+      "id": 3,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) by (le))",
+          "query": "histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) by (le))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "P99 latency",
+      "transparent": false,
+      "transformations": [],
       "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
           "fields": "",
           "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
+        }
+      },
+      "type": "stat"
     },
     {
-      "id": 4,
-      "title": "Error QPS",
-      "description": "",
-      "type": "stat",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 1,
-        "w": 4,
-        "h": 5
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "ops",
+          "noValue": "none"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 12,
+        "y": 1
+      },
+      "hideTimeOverride": false,
+      "id": 4,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "sum(rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]))",
+          "query": "sum(rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Error QPS",
+      "transparent": false,
+      "transformations": [],
       "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
           "fields": "",
           "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
+        }
+      },
+      "type": "stat"
     },
     {
-      "id": 13,
-      "title": "RU / s",
-      "description": "",
-      "type": "stat",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 16,
-        "y": 1,
-        "w": 4,
-        "h": 5
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "ops",
+          "noValue": "none"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 16,
+        "y": 1
+      },
+      "hideTimeOverride": false,
+      "id": 13,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "sum(rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])) + sum(rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]))",
+          "query": "sum(rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])) + sum(rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "RU / s",
+      "transparent": false,
+      "transformations": [],
       "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
           "fields": "",
           "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
+        }
+      },
+      "type": "stat"
     },
     {
-      "id": 36,
-      "title": "Connections",
-      "description": "",
-      "type": "stat",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 20,
-        "y": 1,
-        "w": 4,
-        "h": 5
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "short",
+          "noValue": "none"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 20,
+        "y": 1
+      },
+      "hideTimeOverride": false,
+      "id": 36,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "sum(tidb_server_connections{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"})",
+          "query": "sum(tidb_server_connections{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"})",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Connections",
+      "transparent": false,
+      "transformations": [],
       "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
           "fields": "",
           "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
+        }
+      },
+      "type": "stat"
     },
     {
-      "id": 5,
-      "title": "QPS by cluster",
-      "description": "Successful SQL throughput by logical cluster. All-cluster views are capped at Top 10; select a cluster for exact drill-down.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 15,
-        "w": 12,
-        "h": 9
+      "description": "Successful SQL throughput by logical cluster. All-cluster views are capped at Top 10; select a cluster for exact drill-down.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "ops"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      },
+      "hideTimeOverride": false,
+      "id": 5,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"OK\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"OK\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "cluster-{{tidb_cluster_id}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "QPS by cluster",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 6,
-      "title": "Latency by cluster",
-      "description": "Operational thresholds: green below 100 ms, yellow below 500 ms, red at or above 500 ms. Tune to the cluster SLA when one is defined.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 15,
-        "w": 12,
-        "h": 9
+      "description": "Operational thresholds: green below 100 ms, yellow below 500 ms, red at or above 500 ms. Tune to the cluster SLA when one is defined.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 15
+      },
+      "hideTimeOverride": false,
+      "id": 6,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "topk(10, histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) by (tidb_cluster_id, le)))",
+          "query": "topk(10, histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) by (tidb_cluster_id, le)))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "P99 · cluster-{{tidb_cluster_id}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         },
         {
           "expr": "topk(10, histogram_quantile(0.90, sum(rate(tidb_server_handle_query_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) by (tidb_cluster_id, le)))",
+          "query": "topk(10, histogram_quantile(0.90, sum(rate(tidb_server_handle_query_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) by (tidb_cluster_id, le)))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "P90 · cluster-{{tidb_cluster_id}}",
+          "metric": "",
           "refId": "B",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 0.1
-              },
-              {
-                "color": "red",
-                "value": 0.5
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Latency by cluster",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 37,
-      "title": "Error QPS by cluster",
-      "description": "Failed SQL throughput by logical cluster, capped at Top 10 for the all-cluster view.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 24,
-        "w": 12,
-        "h": 9
+      "description": "Failed SQL throughput by logical cluster, capped at Top 10 for the all-cluster view.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 0,
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "never",
+            "pointSize": 5,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "ops"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "hideTimeOverride": false,
+      "id": 37,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"Error\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",result=\"Error\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "cluster-{{tidb_cluster_id}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Error QPS by cluster",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "New slow queries per second by logical cluster, capped at Top 10 for the all-cluster view.",
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
           "color": {
             "mode": "palette-classic"
           },
           "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
             "drawStyle": "bars",
+            "lineInterpolation": "linear",
             "barAlignment": 0,
-            "fillOpacity": 80,
             "lineWidth": 0,
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "spanNulls": false,
             "showPoints": "never",
+            "pointSize": 5,
             "stacking": {
               "mode": "normal",
               "group": "A"
-            }
-          }
+            },
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "ops"
         },
         "overrides": []
       },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 38,
-      "title": "Slow queries by cluster",
-      "description": "New slow queries per second by logical cluster, capped at Top 10 for the all-cluster view.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
+      "height": null,
       "gridPos": {
-        "x": 12,
-        "y": 24,
+        "h": 9,
         "w": 12,
-        "h": 9
+        "x": 12,
+        "y": 24
       },
+      "hideTimeOverride": false,
+      "id": 38,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_slow_query_process_duration_seconds_count{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_slow_query_process_duration_seconds_count{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "cluster-{{tidb_cluster_id}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Slow queries by cluster",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Rows changed by each logical cluster across SQL types, capped at Top 10.",
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
           "color": {
             "mode": "palette-classic"
           },
           "custom": {
-            "drawStyle": "bars",
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
             "barAlignment": 0,
-            "fillOpacity": 80,
-            "lineWidth": 0,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
-            }
-          }
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "rows/s"
         },
         "overrides": []
       },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 39,
-      "title": "Affected rows by cluster",
-      "description": "Rows changed by each logical cluster across SQL types, capped at Top 10.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
+      "height": null,
       "gridPos": {
-        "x": 0,
-        "y": 33,
+        "h": 9,
         "w": 12,
-        "h": 9
+        "x": 0,
+        "y": 33
       },
+      "hideTimeOverride": false,
+      "id": 39,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "topk(10, sum by (tidb_cluster_id) (rate(tidb_executor_affected_rows{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (tidb_cluster_id) (rate(tidb_executor_affected_rows{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "cluster-{{tidb_cluster_id}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "rows/s",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Affected rows by cluster",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 40,
-      "title": "Idle in transaction P99",
-      "description": "P99 connection idle duration while a transaction remains open, by logical cluster.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 33,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, histogram_quantile(0.99, sum by (tidb_cluster_id, le) (rate(tidb_server_conn_idle_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",in_txn=\"1\"}[$__rate_interval]))))",
-          "legendFormat": "cluster-{{tidb_cluster_id}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
+      "description": "P99 connection idle duration while a transaction remains open, by logical cluster.",
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -663,169 +1158,430 @@
                 "value": 0.5
               }
             ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 7,
-      "title": "RU read / write by cluster",
-      "description": "Read and write RU consumption rate by logical cluster in the shared PD resource manager.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 42,
-        "w": 8,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])))",
-          "legendFormat": "read · keyspace-{{keyspace_name}}",
-          "refId": "A",
-          "instant": false
-        },
-        {
-          "expr": "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])))",
-          "legendFormat": "write · keyspace-{{keyspace_name}}",
-          "refId": "B",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 9,
-      "title": "RU / query by cluster",
-      "description": "RU efficiency by logical cluster. A rise while QPS is stable points to a more expensive query mix.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 8,
-        "y": 42,
-        "w": 8,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, (sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]) + rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]))) / on (keyspace_name) sum by (keyspace_name) (rate(tidb_session_resource_group_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
-          "legendFormat": "keyspace-{{keyspace_name}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 46,
-      "title": "Cop response throughput by cluster",
-      "description": "Logical coprocessor response bytes returned from TiKV to TiDB by cluster. This is request-level logical throughput, not physical disk IO.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 16,
-        "y": 42,
-        "w": 8,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, sum by (tidb_cluster_id) (rate(tidb_ruv2_tikv_coprocessor_response_bytes{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
-          "legendFormat": "cluster-{{tidb_cluster_id}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "Bps",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 41,
-      "title": "TiDB Server CPU utilization by cluster",
-      "description": "TiDB process CPU divided by its GOMAXPROCS quota for each logical cluster. 1.0 is displayed as 100%.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 6,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, sum by (tidb_cluster_id) (rate(process_cpu_seconds_total{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) / sum by (tidb_cluster_id) (tidb_server_maxprocs{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}))",
-          "legendFormat": "cluster-{{tidb_cluster_id}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
+          },
           "color": {
             "mode": "palette-classic"
           },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 33
+      },
+      "hideTimeOverride": false,
+      "id": 40,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, histogram_quantile(0.99, sum by (tidb_cluster_id, le) (rate(tidb_server_conn_idle_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",in_txn=\"1\"}[$__rate_interval]))))",
+          "query": "topk(10, histogram_quantile(0.99, sum by (tidb_cluster_id, le) (rate(tidb_server_conn_idle_duration_seconds_bucket{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\",in_txn=\"1\"}[$__rate_interval]))))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "cluster-{{tidb_cluster_id}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Idle in transaction P99",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Read and write RU consumption rate by logical cluster in the shared PD resource manager.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 42
+      },
+      "hideTimeOverride": false,
+      "id": 7,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "read · keyspace-{{keyspace_name}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        },
+        {
+          "expr": "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (keyspace_name) (rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "write · keyspace-{{keyspace_name}}",
+          "metric": "",
+          "refId": "B",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "RU read / write by cluster",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "RU efficiency by logical cluster. A rise while QPS is stable points to a more expensive query mix.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 8,
+        "y": 42
+      },
+      "hideTimeOverride": false,
+      "id": 9,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, (sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]) + rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]))) / on (keyspace_name) sum by (keyspace_name) (rate(tidb_session_resource_group_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "query": "topk(10, (sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]) + rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]))) / on (keyspace_name) sum by (keyspace_name) (rate(tidb_session_resource_group_query_total{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "keyspace-{{keyspace_name}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "RU / query by cluster",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Logical coprocessor response bytes returned from TiKV to TiDB by cluster. This is request-level logical throughput, not physical disk IO.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 16,
+        "y": 42
+      },
+      "hideTimeOverride": false,
+      "id": 46,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, sum by (tidb_cluster_id) (rate(tidb_ruv2_tikv_coprocessor_response_bytes{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (tidb_cluster_id) (rate(tidb_ruv2_tikv_coprocessor_response_bytes{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "cluster-{{tidb_cluster_id}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Cop response throughput by cluster",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "TiDB process CPU divided by its GOMAXPROCS quota for each logical cluster. 1.0 is displayed as 100%.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -842,52 +1598,146 @@
                 "value": 0.9
               }
             ]
-          }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "percentunit"
         },
         "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "hideTimeOverride": false,
+      "id": 41,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, sum by (tidb_cluster_id) (rate(process_cpu_seconds_total{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) / sum by (tidb_cluster_id) (tidb_server_maxprocs{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "query": "topk(10, sum by (tidb_cluster_id) (rate(process_cpu_seconds_total{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}[$__rate_interval])) / sum by (tidb_cluster_id) (tidb_server_maxprocs{sharedpool_id=\"$tidb_cluster\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "cluster-{{tidb_cluster_id}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "TiDB Server CPU utilization by cluster",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 42,
-      "title": "TiDB Server status by cluster",
-      "description": "Healthy and unavailable TiDB Server scrape targets by logical cluster. Any down series above zero requires investigation.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 6,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, sum by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}))",
-          "legendFormat": "up · cluster-{{tidb_cluster_id}}",
-          "refId": "A",
-          "instant": false
-        },
-        {
-          "expr": "topk(10, count by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}) - sum by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}))",
-          "legendFormat": "down · cluster-{{tidb_cluster_id}}",
-          "refId": "B",
-          "instant": false
-        }
-      ],
+      "description": "Healthy and unavailable TiDB Server scrape targets by logical cluster. Any down series above zero requires investigation.",
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
           "color": {
             "mode": "palette-classic"
-          }
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "short"
         },
         "overrides": [
           {
@@ -922,15 +1772,72 @@
           }
         ]
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "hideTimeOverride": false,
+      "id": 42,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, sum by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "query": "topk(10, sum by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "up · cluster-{{tidb_cluster_id}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        },
+        {
+          "expr": "topk(10, count by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}) - sum by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "query": "topk(10, count by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}) - sum by (tidb_cluster_id) (up{sharedpool_id=\"$tidb_cluster\",component=~\"worker-tidb|tidb\",tidb_cluster_id=~\"$cluster_id\"}))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "down · cluster-{{tidb_cluster_id}}",
+          "metric": "",
+          "refId": "B",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "TiDB Server status by cluster",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
       "id": 102,
@@ -946,31 +1853,13 @@
       "panels": []
     },
     {
-      "id": 18,
-      "title": "TiKV CPU",
-      "description": "Whole-process CPU utilisation against TiKV's configured CPU-core quota, by instance.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 52,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "sum by (instance) (rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])) / on (instance) group_left sum by (instance) (tikv_server_cpu_cores_quota{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
-          "legendFormat": "{{instance}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
+      "description": "Whole-process CPU utilisation against TiKV's configured CPU-core quota, by instance.",
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
-          "color": {
-            "mode": "palette-classic"
-          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -987,153 +1876,471 @@
                 "value": 0.9
               }
             ]
-          }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "percentunit"
         },
         "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 52
+      },
+      "hideTimeOverride": false,
+      "id": 18,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "sum by (instance) (rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])) / on (instance) group_left sum by (instance) (tikv_server_cpu_cores_quota{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "query": "sum by (instance) (rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])) / on (instance) group_left sum by (instance) (tikv_server_cpu_cores_quota{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{instance}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "TiKV CPU",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 43,
-      "title": "TiKV gRPC latency P99",
-      "description": "P99 execution latency of TiKV gRPC message types, matching TiKV Details gRPC message duration.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 52,
-        "w": 12,
-        "h": 9
+      "description": "P99 execution latency of TiKV gRPC message types, matching TiKV Details gRPC message duration.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 52
+      },
+      "hideTimeOverride": false,
+      "id": 43,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "topk(12, histogram_quantile(0.99, sum by (type, le) (rate(tikv_grpc_msg_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",type!=\"kv_gc\"}[$__rate_interval]))))",
+          "query": "topk(12, histogram_quantile(0.99, sum by (type, le) (rate(tikv_grpc_msg_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",type!=\"kv_gc\"}[$__rate_interval]))))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "{{type}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 0.1
-              },
-              {
-                "color": "red",
-                "value": 0.5
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "TiKV gRPC latency P99",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 44,
-      "title": "IO throughput breakdown",
-      "description": "TiKV engine IO throughput split by operation and workload source. Top 10 active contributors only.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 61,
-        "w": 12,
-        "h": 9
+      "description": "TiKV engine IO throughput split by operation and workload source. Top 10 active contributors only.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "Bps"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 61
+      },
+      "hideTimeOverride": false,
+      "id": 44,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "topk(10, sum by (op, type) (rate(tikv_io_bytes{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])) > 0)",
+          "query": "topk(10, sum by (op, type) (rate(tikv_io_bytes{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])) > 0)",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "{{op}} · {{type}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "Bps",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "IO throughput breakdown",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 45,
-      "title": "Storage & IO wait P99",
-      "description": "P99 storage request and write-path waiting latency. Use it with IO throughput to identify storage saturation and write backpressure.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 61,
-        "w": 12,
-        "h": 9
+      "description": "P99 storage request and write-path waiting latency. Use it with IO throughput to identify storage saturation and write backpressure.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 61
+      },
+      "hideTimeOverride": false,
+      "id": 45,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "histogram_quantile(0.99, sum by (type, le) (rate(tikv_storage_engine_async_request_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",type=~\"snapshot_read_index_propose_wait|snapshot_read_index_confirm|write\"}[$__rate_interval])))",
+          "query": "histogram_quantile(0.99, sum by (type, le) (rate(tikv_storage_engine_async_request_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",type=~\"snapshot_read_index_propose_wait|snapshot_read_index_confirm|write\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "storage · {{type}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         },
         {
           "expr": "histogram_quantile(0.99, sum by (le) (rate(tikv_raftstore_store_write_task_wait_duration_secs_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])))",
+          "query": "histogram_quantile(0.99, sum by (le) (rate(tikv_raftstore_store_write_task_wait_duration_secs_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "write task wait",
+          "metric": "",
           "refId": "B",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         },
         {
           "expr": "histogram_quantile(0.99, sum by (le) (rate(tikv_raftstore_store_min_write_pause_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])))",
+          "query": "histogram_quantile(0.99, sum by (le) (rate(tikv_raftstore_store_min_write_pause_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "minimum write pause",
+          "metric": "",
           "refId": "C",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Storage & IO wait P99",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Storage-side queueing by TiKV YATP pool. Use this to identify CPU/thread-pool saturation in the shared physical pool.",
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1150,46 +2357,106 @@
                 "value": 0.5
               }
             ]
-          }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
         },
         "overrides": []
       },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 12,
-      "title": "Thread pool wait P99",
-      "description": "Storage-side queueing by TiKV YATP pool. Use this to identify CPU/thread-pool saturation in the shared physical pool.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
+      "height": null,
       "gridPos": {
-        "x": 0,
-        "y": 70,
+        "h": 9,
         "w": 12,
-        "h": 9
+        "x": 0,
+        "y": 70
       },
+      "hideTimeOverride": false,
+      "id": 12,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "(histogram_quantile(0.99, sum by (name, le) (rate(tikv_yatp_pool_schedule_wait_duration_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) or vector(0))",
+          "query": "(histogram_quantile(0.99, sum by (name, le) (rate(tikv_yatp_pool_schedule_wait_duration_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) or vector(0))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "{{name}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Thread pool wait P99",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Wait introduced by TiKV rate limiting, grouped by priority class. This is a shared-pool throttling signal.",
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1206,75 +2473,97 @@
                 "value": 0.5
               }
             ]
-          }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
         },
         "overrides": []
       },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 14,
-      "title": "Rate-limit wait P99",
-      "description": "Wait introduced by TiKV rate limiting, grouped by priority class. This is a shared-pool throttling signal.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
+      "height": null,
       "gridPos": {
-        "x": 12,
-        "y": 70,
+        "h": 9,
         "w": 12,
-        "h": 9
+        "x": 12,
+        "y": 70
       },
+      "hideTimeOverride": false,
+      "id": 14,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "(histogram_quantile(0.99, sum by (type, le) (rate(tikv_rate_limiter_request_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) or vector(0))",
+          "query": "(histogram_quantile(0.99, sum by (type, le) (rate(tikv_rate_limiter_request_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) or vector(0))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "{{type}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 0.1
-              },
-              {
-                "color": "red",
-                "value": 0.5
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Rate-limit wait P99",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
       "id": 103,
@@ -1290,621 +2579,1336 @@
       "panels": []
     },
     {
-      "id": 17,
-      "title": "Running tasks",
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
       "description": "Instantaneous tasks executing in each TiKV unified read pool. This identifies which physical store is busy; it cannot yet attribute CPU to a logical cluster or SQL pattern.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 85,
-        "w": 24,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "sum by (instance) (tikv_unified_read_pool_running_tasks{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
-          "legendFormat": "{{instance}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
+      "editable": true,
+      "error": false,
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 19,
-      "title": "Coprocessor queue P99",
-      "description": "Request-class queueing in TiKV. This is the current best signal for anomalous internal work (for example analyse/checksum-style classes), but the req label does not establish logical-cluster ownership.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 94,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_wait_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) )",
-          "legendFormat": "{{req}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
           "color": {
             "mode": "palette-classic"
           },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 0.1
-              },
-              {
-                "color": "red",
-                "value": 0.5
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 20,
-      "title": "Coprocessor exec P99",
-      "description": "Execution latency by bounded TiKV request class. Pair it with the queue-wait panel to distinguish CPU/pool contention from expensive execution.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 94,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) )",
-          "legendFormat": "{{req}}",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
           },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 0.1
-              },
-              {
-                "color": "red",
-                "value": 0.5
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 26,
-      "title": "Read CPU cores",
-      "description": "",
-      "type": "stat",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 80,
-        "w": 6,
-        "h": 5
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "cores",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
-    },
-    {
-      "id": 27,
-      "title": "Active keyspaces",
-      "description": "",
-      "type": "stat",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 6,
-        "y": 80,
-        "w": 6,
-        "h": 5
-      },
-      "targets": [
-        {
-          "expr": "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) > 0)",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
-    },
-    {
-      "id": 28,
-      "title": "Slice wait P99",
-      "description": "",
-      "type": "stat",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 80,
-        "w": 6,
-        "h": 5
-      },
-      "targets": [
-        {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
-    },
-    {
-      "id": 29,
-      "title": "Max groups / TiKV",
-      "description": "",
-      "type": "stat",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 18,
-        "y": 80,
-        "w": 6,
-        "h": 5
-      },
-      "targets": [
-        {
-          "expr": "max(max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\"}))",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "orientation": "horizontal",
-        "colorMode": "value",
-        "graphMode": "none"
-      }
-    },
-    {
-      "id": 30,
-      "title": "CPU / wall · Top 10",
-      "description": "#5534 CPU and wall time rate for selected unified-read keyspaces. All-keyspace views are capped at Top 10 to control series cardinality.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 103,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
-          "legendFormat": "CPU · KSID-{{keyspace_id}}",
-          "refId": "A",
-          "instant": false
-        },
-        {
-          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
-          "legendFormat": "wall · KSID-{{keyspace_id}}",
-          "refId": "B",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 31,
-      "title": "Slice wait · P99 / avg",
-      "description": "#5534 P99 and average time from enqueueing a task slice until the fair queue pops it.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 103,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
-          "legendFormat": "P99 · KSID-{{keyspace_id}}",
-          "refId": "A",
-          "instant": false
-        },
-        {
-          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
-          "legendFormat": "avg · KSID-{{keyspace_id}}",
-          "refId": "B",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "color": {
-            "mode": "palette-classic"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 0.1
-              },
-              {
-                "color": "red",
-                "value": 0.5
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 32,
-      "title": "Queue depth · P99 / avg",
-      "description": "#5534 P99 and average queue depth observed when a task slice enters the fair queue.",
-      "type": "timeseries",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 112,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
-          "legendFormat": "P99 · KSID-{{keyspace_id}}",
-          "refId": "A",
-          "instant": false
-        },
-        {
-          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
-          "legendFormat": "avg · KSID-{{keyspace_id}}",
-          "refId": "B",
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "right"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 34,
-      "title": "Task slice waits · distribution",
-      "description": "#5534 distribution of other successful task-slice pops seen while selected keyspace slices wait. Multiple selected keyspaces are aggregated.",
-      "type": "heatmap",
-      "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 112,
-        "w": 12,
-        "h": 9
-      },
-      "targets": [
-        {
-          "expr": "sum(increase(tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) by (le)",
-          "legendFormat": "{{le}}",
-          "refId": "A",
-          "instant": false,
-          "format": "heatmap"
-        }
-      ],
-      "dataFormat": "tsbuckets",
-      "fieldConfig": {
-        "defaults": {
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
           "unit": "short"
         },
         "overrides": []
       },
-      "options": {},
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 85
+      },
+      "hideTimeOverride": false,
+      "id": 17,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "sum by (instance) (tikv_unified_read_pool_running_tasks{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "query": "sum by (instance) (tikv_unified_read_pool_running_tasks{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{instance}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Running tasks",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Request-class queueing in TiKV. This is the current best signal for anomalous internal work (for example analyse/checksum-style classes), but the req label does not establish logical-cluster ownership.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 94
+      },
+      "hideTimeOverride": false,
+      "id": 19,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_wait_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) )",
+          "query": "topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_wait_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) )",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{req}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Coprocessor queue P99",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Execution latency by bounded TiKV request class. Pair it with the queue-wait panel to distinguish CPU/pool contention from expensive execution.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 94
+      },
+      "hideTimeOverride": false,
+      "id": 20,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) )",
+          "query": "topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))) )",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{req}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Coprocessor exec P99",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "cores",
+          "noValue": "none"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 80
+      },
+      "hideTimeOverride": false,
+      "id": 26,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "sum(rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))",
+          "query": "sum(rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Read CPU cores",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "type": "stat"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "short",
+          "noValue": "none"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 80
+      },
+      "hideTimeOverride": false,
+      "id": 27,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) > 0)",
+          "query": "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) > 0)",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Active keyspaces",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "type": "stat"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "s",
+          "noValue": "none"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 80
+      },
+      "hideTimeOverride": false,
+      "id": 28,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "query": "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Slice wait P99",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "type": "stat"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": ""
+          },
+          "color": null,
+          "custom": {},
+          "decimals": null,
+          "mappings": null,
+          "unit": "short",
+          "noValue": "none"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 80
+      },
+      "hideTimeOverride": false,
+      "id": 29,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "max(max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\"}))",
+          "query": "max(max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\"}))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Max groups / TiKV",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "type": "stat"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "#5534 CPU and wall time rate for selected unified-read keyspaces. All-keyspace views are capped at Top 10 to control series cardinality.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 103
+      },
+      "hideTimeOverride": false,
+      "id": 30,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "CPU · KSID-{{keyspace_id}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        },
+        {
+          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "wall · KSID-{{keyspace_id}}",
+          "metric": "",
+          "refId": "B",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "CPU / wall · Top 10",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "#5534 P99 and average time from enqueueing a task slice until the fair queue pops it.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 103
+      },
+      "hideTimeOverride": false,
+      "id": 31,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
+          "query": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "P99 · KSID-{{keyspace_id}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        },
+        {
+          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "avg · KSID-{{keyspace_id}}",
+          "metric": "",
+          "refId": "B",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Slice wait · P99 / avg",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "#5534 P99 and average queue depth observed when a task slice enters the fair queue.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 112
+      },
+      "hideTimeOverride": false,
+      "id": 32,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
+          "query": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "P99 · KSID-{{keyspace_id}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        },
+        {
+          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "query": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "avg · KSID-{{keyspace_id}}",
+          "metric": "",
+          "refId": "B",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Queue depth · P99 / avg",
+      "transparent": false,
+      "transformations": [],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "type": "timeseries"
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "#5534 distribution of other successful task-slice pops seen while selected keyspace slices wait. Multiple selected keyspaces are aggregated.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 112
+      },
+      "hideTimeOverride": false,
+      "id": 34,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 512,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "sum(increase(tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) by (le)",
+          "query": "sum(increase(tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) by (le)",
+          "target": "",
+          "format": "heatmap",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{le}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Task slice waits · distribution",
+      "transparent": false,
+      "transformations": [],
       "cards": {
         "cardPadding": null,
         "cardRound": null
       },
       "color": {
+        "mode": "spectrum",
         "cardColor": "#b4ff00",
         "colorScale": "sqrt",
-        "colorScheme": "interpolateSpectral",
         "exponent": 0.5,
-        "mode": "spectrum"
+        "colorScheme": "interpolateSpectral",
+        "max": null,
+        "min": null
       },
+      "dataFormat": "tsbuckets",
+      "heatmap": {},
       "hideZeroBuckets": true,
       "highlightCards": true,
       "legend": {
         "show": false
       },
+      "options": {},
+      "reverseYBuckets": false,
       "tooltip": {
-        "show": true,
-        "showHistogram": true
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual",
+        "showHistogram": true,
+        "show": true
       },
+      "type": "heatmap",
       "xAxis": {
         "mode": "time",
-        "show": true,
-        "values": []
+        "name": null,
+        "values": [],
+        "show": true
       },
+      "xBucketNumber": null,
+      "xBucketSize": null,
       "yAxis": {
         "decimals": 0,
         "format": "short",
+        "label": null,
         "logBase": 1,
+        "max": null,
+        "min": null,
         "show": true
       },
-      "yBucketBound": "upper"
+      "yBucketBound": "upper",
+      "yBucketNumber": null,
+      "yBucketSize": null
     },
     {
-      "id": 35,
-      "title": "CPU / wall per slice",
-      "description": "#5534 average CPU and wall time consumed by each popped unified-read task slice.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 0,
-        "y": 121,
-        "w": 12,
-        "h": 9
+      "description": "#5534 average CPU and wall time consumed by each popped unified-read task slice.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "ms"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 121
+      },
+      "hideTimeOverride": false,
+      "id": 35,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
+          "query": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "CPU · KSID-{{keyspace_id}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         },
         {
           "expr": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
+          "query": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "wall · KSID-{{keyspace_id}}",
+          "metric": "",
           "refId": "B",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ms",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "CPU / wall per slice",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "bottom"
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     },
     {
-      "id": 33,
-      "title": "Active groups by TiKV",
-      "description": "#5534 active keyspace groups in each TiKV unified-read fair queue. This is a scheduling-scale guardrail, not CPU usage.",
-      "type": "timeseries",
+      "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "gridPos": {
-        "x": 12,
-        "y": 121,
-        "w": 12,
-        "h": 9
+      "description": "#5534 active keyspace groups in each TiKV unified-read fair queue. This is a scheduling-scale guardrail, not CPU usage.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "barAlignment": 0,
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "spanNulls": false,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {},
+            "scaleDistribution": {
+              "type": "linear",
+              "log": 2
+            },
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMin": null,
+            "axisSoftMax": null
+          },
+          "mappings": [],
+          "min": null,
+          "max": null,
+          "decimals": null,
+          "unit": "short"
+        },
+        "overrides": []
       },
+      "height": null,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 121
+      },
+      "hideTimeOverride": false,
+      "id": 33,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
       "targets": [
         {
           "expr": "max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\"})",
+          "query": "max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\"})",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
           "legendFormat": "{{instance}}",
+          "metric": "",
           "refId": "A",
-          "instant": false
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Active groups by TiKV",
+      "transparent": false,
+      "transformations": [],
       "options": {
         "legend": {
           "displayMode": "list",
-          "placement": "right"
+          "placement": "right",
+          "calcs": []
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "none"
         }
-      }
+      },
+      "type": "timeseries"
     }
   ],
   "__inputs": [
