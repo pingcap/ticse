@@ -2100,9 +2100,11 @@ name = "clara_fts"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64 0.13.0",
  "charabia",
  "fastrand 2.3.0",
  "flate2",
+ "kvenginepb",
  "lazy_static",
  "memmap2 0.9.5",
  "once_cell",
@@ -2110,10 +2112,12 @@ dependencies = [
  "paste",
  "prost 0.13.5",
  "prost-build 0.13.5",
+ "serde",
  "serde_json",
  "stable_deref_trait",
  "tantivy",
  "tempfile",
+ "tidb_query_datatype",
  "tipb",
  "workspace-hack",
 ]
@@ -2225,6 +2229,7 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
+ "overload_protector",
  "papaya",
  "paste",
  "pd_client",
@@ -2245,6 +2250,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "schema",
  "seahash",
  "security",
  "serde",
@@ -2410,7 +2416,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -5543,7 +5549,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
+source = "git+https://github.com/pingcap/kvproto.git?rev=059694ae4472276644613acccefa24cbc89d959f#059694ae4472276644613acccefa24cbc89d959f"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6860,9 +6866,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
+name = "overload_protector"
+version = "0.1.0"
+dependencies = [
+ "online_config",
+ "serde",
+ "serde_derive",
+ "slog",
+ "slog-global",
+ "tikv_util",
+ "txn_types",
+ "workspace-hack",
+]
+
+[[package]]
 name = "ownedbytes"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -7538,7 +7558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "once_cell",
@@ -7571,7 +7591,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.104",
@@ -7584,7 +7604,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.104",
@@ -8364,6 +8384,7 @@ dependencies = [
  "log_wrappers",
  "lz4",
  "matches",
+ "online_config",
  "papaya",
  "prometheus",
  "prometheus-static-metric",
@@ -8388,6 +8409,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tracker",
+ "uuid 0.8.2",
  "workspace-hack",
 ]
 
@@ -10122,7 +10144,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.22.1"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "aho-corasick",
  "arc-swap 1.7.1",
@@ -10172,7 +10194,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.6.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "bitpacking",
 ]
@@ -10180,7 +10202,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -10195,7 +10217,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -10218,7 +10240,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.22.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "nom 7.1.3",
 ]
@@ -10226,7 +10248,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "tantivy-bitpacker",
  "tantivy-common",
@@ -10237,7 +10259,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "murmurhash32",
  "rand_distr",
@@ -10247,7 +10269,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "serde",
 ]
@@ -10472,6 +10494,8 @@ dependencies = [
  "fail 0.5.0",
  "futures 0.3.28",
  "grpcio",
+ "http 0.2.9",
+ "hyper 0.14.26",
  "keys",
  "kvproto",
  "log_wrappers",
@@ -11098,6 +11122,7 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
+ "overload_protector",
  "panic_hook",
  "papaya",
  "parking_lot 0.12.5",
@@ -12769,7 +12794,6 @@ dependencies = [
  "proc-macro2",
  "prost 0.11.9",
  "protobuf 2.8.0",
- "protobuf-build",
  "rand 0.8.5",
  "rand_core 0.6.4",
  "regex",

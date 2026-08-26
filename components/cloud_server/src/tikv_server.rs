@@ -51,6 +51,7 @@ use kvproto::{
     resource_usage_agent::create_resource_metering_pub_sub,
 };
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
+use overload_protector::{OverloadConfigManager, OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
     INVALID_ID, PdClient, RpcClient,
     keyspace::init_keyspace_manager,
@@ -105,9 +106,10 @@ use tikv_util::{
     get_panic_region_count,
     memory::MemoryQuota,
     mpsc,
+    quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         SysQuota, register_memory_usage_high_water,
-        thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
+        thread::{GRPC_SERVER_THREAD, StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
@@ -154,6 +156,95 @@ const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
 
+/// Startup-fixed compatibility runtime for admission mechanisms that predate
+/// read-pool keyspace fairness.
+///
+/// Keeping the objects optional is intentional: with fairness enabled there
+/// is no worker, config manager, or request-path object that an online legacy
+/// config update could reactivate.
+struct LegacyAdmissionRuntime {
+    storage_quota_limiter: Option<Arc<QuotaLimiter>>,
+    coprocessor_quota_limiter: Option<Arc<QuotaLimiter>>,
+    overload_protector: Option<OverloadProtector>,
+}
+
+impl LegacyAdmissionRuntime {
+    fn new(config: &TikvConfig) -> Self {
+        if config.readpool.unified.keyspace_fairness.enabled {
+            let quota = &config.quota;
+            if quota.foreground_cpu_time > 0
+                || quota.foreground_write_bandwidth.0 > 0
+                || quota.foreground_read_bandwidth.0 > 0
+                || quota.background_cpu_time > 0
+                || quota.background_write_bandwidth.0 > 0
+                || quota.background_read_bandwidth.0 > 0
+                || quota.enable_auto_tune
+            {
+                warn!(
+                    "legacy quota configuration is ignored while read-pool keyspace fairness is enabled"
+                );
+            }
+            if config.overload.enable {
+                warn!(
+                    "legacy overload protection is ignored while read-pool keyspace fairness is enabled"
+                );
+            }
+            return Self {
+                storage_quota_limiter: None,
+                coprocessor_quota_limiter: None,
+                overload_protector: None,
+            };
+        }
+
+        let quota = &config.quota;
+        let storage_quota_limiter = Arc::new(QuotaLimiter::new(
+            quota.foreground_cpu_time,
+            quota.foreground_write_bandwidth,
+            quota.foreground_read_bandwidth,
+            quota.background_cpu_time,
+            quota.background_write_bandwidth,
+            quota.background_read_bandwidth,
+            quota.max_delay_duration,
+            quota.enable_auto_tune,
+        ));
+
+        // Preserve the historical split: storage uses the configured limiter,
+        // while coprocessor DAG/analyze uses its own default (inert) limiter.
+        let coprocessor_quota_limiter = Arc::new(QuotaLimiter::default());
+
+        let mut overload_worker = OverloadProtectorWorker::new(config.overload.clone());
+        let overload_protector = overload_worker.get_protector();
+        std::thread::Builder::new()
+            .name("overload-protect-worker".into())
+            .spawn_wrapper(move || overload_worker.run())
+            .unwrap();
+
+        Self {
+            storage_quota_limiter: Some(storage_quota_limiter),
+            coprocessor_quota_limiter: Some(coprocessor_quota_limiter),
+            overload_protector: Some(overload_protector),
+        }
+    }
+
+    fn quota_config_manager(&self) -> Option<QuotaLimitConfigManager> {
+        self.storage_quota_limiter
+            .as_ref()
+            .map(|limiter| QuotaLimitConfigManager::new(limiter.clone()))
+    }
+
+    fn overload_config_manager(&self, config: &TikvConfig) -> Option<OverloadConfigManager> {
+        self.overload_protector
+            .as_ref()
+            .map(|protector| OverloadConfigManager::new(protector.clone(), config.overload.clone()))
+    }
+
+    fn stop(&self) {
+        if let Some(protector) = &self.overload_protector {
+            protector.stop();
+        }
+    }
+}
+
 #[derive(Default)]
 #[cfg(feature = "testexport")]
 /// A set of hooks for tweaking TikvServer during testing.
@@ -196,6 +287,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
+    legacy_admission: LegacyAdmissionRuntime,
     dfs: Arc<dyn Dfs>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 
@@ -438,6 +530,7 @@ impl TikvServer {
             info!("Causal timestamp provider startup.");
         }
         let mut resource_controller = Self::init_resource_controller(&config);
+        let legacy_admission = LegacyAdmissionRuntime::new(&config);
 
         // Lock in storage-size metric schemas before anything can emit them;
         // pre-warm the keyspace cache only when emitting names.
@@ -512,6 +605,7 @@ impl TikvServer {
             io_rate_limiter,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
+            legacy_admission,
             dfs,
             causal_ts_provider,
 
@@ -531,9 +625,11 @@ impl TikvServer {
         let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
         self.init_raftkv(&store_meta);
 
-        let server_config = dispatch_api_version!(self.config.storage.api_version(), {
-            self.init_servers::<API>(store_meta)
-        });
+        let server_config = dispatch_api_version!(
+            self.config.storage.api_version(),
+            { self.init_servers::<API>(store_meta) },
+            unreachable!("API V3 is not supported on the cloud-engine branch")
+        );
 
         self.register_services();
         let fetcher = self.init_io_utility();
@@ -747,8 +843,17 @@ impl TikvServer {
 
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
+        if let Some(manager) = self.legacy_admission.quota_config_manager() {
+            cfg_controller.register(tikv::config::Module::Quota, Box::new(manager));
+        }
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
+        cfg_controller.register(
+            tikv::config::Module::Rfengine,
+            Box::new(rfengine::RfEngineConfigManager::new(
+                self.raw_engines.raft.clone(),
+            )),
+        );
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         cfg_controller.register(
@@ -901,10 +1006,16 @@ impl TikvServer {
             Box::new(cfg_manager),
         );
 
-        let resource_control_cfg_manager = resource_control::ConfigManager::new(
-            self.resource_controller.publisher(),
-            self.config.resource_control.clone(),
-        );
+        if let Some(manager) = self.legacy_admission.overload_config_manager(&self.config) {
+            cfg_controller.register(tikv::config::Module::Overload, Box::new(manager));
+        }
+
+        let resource_control_cfg_manager =
+            resource_control::ConfigManager::new_with_legacy_read_limiter(
+                self.resource_controller.publisher(),
+                self.config.resource_control.clone(),
+                !self.config.readpool.unified.keyspace_fairness.enabled,
+            );
         cfg_controller.register(
             tikv::config::Module::ResourceControl,
             Box::new(resource_control_cfg_manager),
@@ -954,6 +1065,7 @@ impl TikvServer {
             self.flow_controller.clone(),
             reporter,
             resource_tag_factory.clone(),
+            self.legacy_admission.storage_quota_limiter.clone(),
             self.pd_client.feature_gate().clone(),
             Some(self.region_info_accessor.clone()),
         )
@@ -1027,6 +1139,10 @@ impl TikvServer {
             region_info_accessor,
             resource_tag_factory,
             self.security_mgr.clone(),
+        );
+        copr.set_legacy_admission_controls(
+            self.legacy_admission.coprocessor_quota_limiter.clone(),
+            self.legacy_admission.overload_protector.clone(),
         );
         copr.set_read_reschedule_config(storage.get_read_reschedule_config());
         coprocessor::register_keyspace_cpu_metric();
@@ -1402,6 +1518,7 @@ impl TikvServer {
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
         self.raw_engines.raft.close_writer();
+        self.legacy_admission.stop();
         self.resource_controller.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
@@ -1837,7 +1954,17 @@ impl TikvServer {
         let mut resource_controller = ResourceController::new(config.resource_control.clone());
 
         // Read
-        let read_limiter = ReadLimiter::new(config.resource_control.clone());
+        if config.readpool.unified.keyspace_fairness.enabled
+            && config.resource_control.get_read_enabled()
+        {
+            warn!(
+                "legacy resource-control read limiter is ignored while read-pool keyspace fairness is enabled"
+            );
+        }
+        let read_limiter = ReadLimiter::new_with_legacy_read_limiter(
+            config.resource_control.clone(),
+            !config.readpool.unified.keyspace_fairness.enabled,
+        );
         resource_controller.set_read_limiter(read_limiter.clone());
         let mut read_subscriber =
             ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
@@ -1899,6 +2026,9 @@ impl TikvServer {
             },
             Box::new(read_subscriber.clone()),
         );
+        resource_controller
+            .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+
         // Total CPU subscriber
         let total_cpu_subscriber = TotalCpuSubscriber::new(
             resource_controller.total_cpu_monitor(),
@@ -2204,5 +2334,74 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
 impl Stop for Arc<resource_control::ServiceLimitFetcher> {
     fn stop(self: Box<Self>) {
         self.stop_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_admission_runtime_available_without_fairness() {
+        let mut config = TikvConfig::default();
+        config.quota.foreground_cpu_time = 750;
+        config.overload.enable = true;
+
+        let runtime = LegacyAdmissionRuntime::new(&config);
+        assert_eq!(
+            runtime
+                .storage_quota_limiter
+                .as_ref()
+                .unwrap()
+                .cputime_limiter(true),
+            750_000.0
+        );
+        assert!(runtime.coprocessor_quota_limiter.is_some());
+        assert!(runtime.overload_protector.is_some());
+        assert!(runtime.quota_config_manager().is_some());
+        assert!(runtime.overload_config_manager(&config).is_some());
+        runtime.stop();
+    }
+
+    #[test]
+    fn test_fairness_hard_disables_legacy_admission_runtime_and_managers() {
+        let mut config = TikvConfig::default();
+        config.readpool.unified.keyspace_fairness.enabled = true;
+        config.quota.foreground_cpu_time = 750;
+        config.quota.foreground_read_bandwidth = ReadableSize::mb(1);
+        config.overload.enable = true;
+
+        let runtime = LegacyAdmissionRuntime::new(&config);
+        assert!(runtime.storage_quota_limiter.is_none());
+        assert!(runtime.coprocessor_quota_limiter.is_none());
+        assert!(runtime.overload_protector.is_none());
+        assert!(runtime.quota_config_manager().is_none());
+        assert!(runtime.overload_config_manager(&config).is_none());
+    }
+
+    #[test]
+    fn test_fairness_online_legacy_config_cannot_create_runtime() {
+        let (mut config, _dir) = TikvConfig::with_tmp().unwrap();
+        config.readpool.unified.keyspace_fairness.enabled = true;
+        let runtime = LegacyAdmissionRuntime::new(&config);
+        let cfg_controller = ConfigController::new(config);
+
+        cfg_controller
+            .update_config("quota.foreground-cpu-time", "750")
+            .unwrap();
+        cfg_controller
+            .update_config("overload.enable", "true")
+            .unwrap();
+        let updated = cfg_controller.get_current();
+        assert_eq!(updated.quota.foreground_cpu_time, 750);
+        assert!(updated.overload.enable);
+
+        // The startup-fixed runtime remains absent because neither module had
+        // a manager or request-path object to mutate.
+        assert!(runtime.storage_quota_limiter.is_none());
+        assert!(runtime.coprocessor_quota_limiter.is_none());
+        assert!(runtime.overload_protector.is_none());
+        assert!(runtime.quota_config_manager().is_none());
+        assert!(runtime.overload_config_manager(&updated).is_none());
     }
 }

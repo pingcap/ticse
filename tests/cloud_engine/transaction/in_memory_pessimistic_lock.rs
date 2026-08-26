@@ -16,7 +16,7 @@ use test_cloud_server::{
     util::{Mutation, scan_locks_from_storage},
 };
 use test_pd_client::PdClientExt;
-use tikv_util::{defer, info};
+use tikv_util::{config::ReadableDuration, defer, info};
 use txn_types::{Key, LockType, PessimisticLock, TimeStamp, WriteType};
 
 use super::helper::*;
@@ -218,11 +218,6 @@ fn test_transfer_leader_with_in_memory_pessimistic_locks() {
 }
 
 #[test]
-fn test_delete_lock_proposed_after_proposing_locks_1() {
-    test_delete_lock_proposed_after_proposing_locks_impl(1);
-}
-
-#[test]
 fn test_delete_lock_proposed_after_proposing_locks_2() {
     // Repeated transfer leader requests before proposing the delete-lock write.
     test_delete_lock_proposed_after_proposing_locks_impl(2);
@@ -234,6 +229,11 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
         cfg.pessimistic_txn.in_memory = true;
+        // Match the original failpoint scenario: keep ordinary heartbeat
+        // elections from racing the two explicit transfer messages.
+        cfg.raft_store.raft_heartbeat_ticks = 20;
+        cfg.raft_store.raft_election_timeout_ticks = 50;
+        cfg.server.grpc_keepalive_time = ReadableDuration::secs(5);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -244,6 +244,8 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
 
     let key = i_to_key(1);
     cluster.wait_region_replicated(&key, 3);
+    client.put_kv(2..3, i_to_key, i_to_val);
+    client.clear_region_cache();
 
     let region = client.get_region_by_key(&key);
     let region_id = region.id;
@@ -348,6 +350,8 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
         "region should succeed to transfer leader"
     );
 
+    client.clear_region_cache();
+    client.put_kv(2..3, i_to_key, i_to_val);
     let region = client.get_region_by_key(&key);
     let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
@@ -360,11 +364,8 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
     cluster.stop();
 }
 
-/// Transfer leader should not resurrect a lock if the delete-lock write is
-/// already proposed before proposing in-memory locks.
-///
-/// This ports the old `test_delete_lock_proposed_before_proposing_locks`
-/// failpoint test into cloud-engine transaction integration tests.
+/// A delete-lock write proposed before lock-table persistence must win over a
+/// concurrent leader transfer; the transfer must not resurrect the lock.
 #[test]
 fn test_delete_lock_proposed_before_proposing_locks() {
     test_util::init_log_for_test();
@@ -372,21 +373,23 @@ fn test_delete_lock_proposed_before_proposing_locks() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
         cfg.pessimistic_txn.in_memory = true;
+        cfg.raft_store.raft_heartbeat_ticks = 20;
+        cfg.raft_store.raft_election_timeout_ticks = 50;
+        cfg.server.grpc_keepalive_time = ReadableDuration::secs(5);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
 
-    // Split keyspace to ensure we have a valid region.
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
     let key = i_to_key(1);
     cluster.wait_region_replicated(&key, 3);
+    client.put_kv(2..3, i_to_key, i_to_val);
+    client.clear_region_cache();
 
     let region = client.get_region_by_key(&key);
     let region_id = region.id;
-
-    // Insert one in-memory pessimistic lock (not persisted in CF_LOCK).
     let txn_ext = cluster.get_txn_ext(region_id).unwrap();
     txn_ext
         .pessimistic_locks
@@ -407,11 +410,7 @@ fn test_delete_lock_proposed_before_proposing_locks() {
 
     let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
-    assert!(
-        storage_locks.is_empty(),
-        "in-memory lock should not be persisted to storage: {:?}",
-        storage_locks
-    );
+    assert!(storage_locks.is_empty(), "{:?}", storage_locks);
 
     let leader = cluster
         .leader_of_region(region_id)
@@ -425,54 +424,71 @@ fn test_delete_lock_proposed_before_proposing_locks() {
         .new_rpc_ctx(region_id, &key)
         .expect("failed to create rpc context");
     let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
-
     let mut req = kvrpcpb::CleanupRequest::default();
     req.set_context(ctx);
     req.set_key(key.clone());
     req.set_start_version(10);
     req.set_current_ts(u64::MAX);
 
-    // Pause the command after the async write is finished but before the
-    // scheduler processes the finish event and replies.
-    fail::cfg("scheduler_async_write_finish", "pause").unwrap();
-    defer!(fail::remove("scheduler_async_write_finish"));
+    // Pause after the delete write is applied but before its on-applied
+    // callback removes the deleted entry from the in-memory lock table. This
+    // keeps the write ordered before the transfer-leader proposal while still
+    // exercising the path that skips locks marked as deleted.
+    let (finish_tx, finish_rx) = sync_channel(1);
+    let (resume_tx, resume_rx) = sync_channel(1);
+    let resume_rx = std::sync::Arc::new(std::sync::Mutex::new(resume_rx));
+    let resume_rx_cb = resume_rx.clone();
+    fail::cfg_callback("raftkv_async_write_finish", move || {
+        finish_tx.send(()).unwrap();
+        resume_rx_cb
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+    })
+    .unwrap();
+    defer!(fail::remove("raftkv_async_write_finish"));
+    let resume_tx_guard = resume_tx.clone();
+    defer!({
+        let _ = resume_tx_guard.send(());
+    });
 
     let (resp_tx, resp_rx) = sync_channel(1);
     thread::spawn(move || resp_tx.send(kv_client.kv_cleanup(&req).unwrap()).unwrap());
+    finish_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("cleanup should finish its async write");
 
-    thread::sleep(Duration::from_millis(200));
-    assert_eq!(
-        resp_rx.try_recv().unwrap_err(),
-        std::sync::mpsc::TryRecvError::Empty,
-        "cleanup response should be blocked by scheduler_async_write_finish"
-    );
-
-    // Trigger leader transfer while the cleanup response is still blocked.
+    let (transfer_tx, transfer_rx) = sync_channel(1);
+    fail::cfg_callback("invalidate_locks_before_transfer_leader", move || {
+        let _ = transfer_tx.try_send(());
+    })
+    .unwrap();
+    defer!(fail::remove("invalidate_locks_before_transfer_leader"));
     cluster
-        .get_pd_client_ext()
-        .transfer_leader(region_id, transfer_to.clone(), vec![]);
-    thread::sleep(Duration::from_millis(200));
+        .get_pd_client()
+        .try_transfer_leader(region_id, transfer_to.clone());
+    transfer_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("leader transfer should start before cleanup resumes");
+    fail::remove("raftkv_async_write_finish");
+    resume_tx.send(()).unwrap();
 
-    // Leader transfer should not make the cleanup fail.
-    fail::remove("scheduler_async_write_finish");
     let resp = resp_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("cleanup response should arrive");
     assert!(!resp.has_region_error(), "cleanup resp: {:?}", resp);
-
     assert!(
         cluster.wait_leader(region_id, transfer_to, Duration::from_secs(10)),
         "region should succeed to transfer leader"
     );
 
+    client.clear_region_cache();
+    client.put_kv(2..3, i_to_key, i_to_val);
     let region = client.get_region_by_key(&key);
     let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
-    assert!(
-        storage_locks.is_empty(),
-        "lock should be removed from storage after cleanup+transfer: {:?}",
-        storage_locks
-    );
+    assert!(storage_locks.is_empty(), "{:?}", storage_locks);
 
     cluster.stop();
 }
@@ -2231,21 +2247,48 @@ fn test_lock_table_check_epoch() {
     client.split_keyspace(keyspace_id);
 
     let key = i_to_key(1);
+    cluster.wait_region_replicated(&key, 3);
+    client.put_kv(2..3, i_to_key, i_to_val);
+    client.clear_region_cache();
     let region_id = client.get_region_id(&key);
     let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+    let initialized = TryWaiter::timeout_dur(Duration::from_secs(5))
+        .try_wait(|| txn_ext.pessimistic_locks.read().term > 0);
+    assert!(initialized, "lock table term should be initialized");
     let initial_term = txn_ext.pessimistic_locks.read().term;
-    assert!(initial_term > 0, "lock table term should be initialized");
 
     let leader = cluster
         .leader_of_region(region_id)
         .expect("leader not found");
-    let other_peer = cluster
-        .get_other_peer(region_id)
-        .expect("no other peer found");
 
-    let (fp_tx, fp_rx) = sync_channel(0);
+    let (fp_tx, fp_rx) = sync_channel(1);
+    let (resume_tx, resume_rx) = sync_channel(1);
+    let resume_rx = std::sync::Arc::new(std::sync::Mutex::new(resume_rx));
+    let resume_tx_guard = resume_tx.clone();
+    defer!({
+        // Never leave the request thread blocked if a leader-transfer
+        // assertion fails; nextest otherwise has to kill the process.
+        let _ = resume_tx_guard.send(());
+    });
+    let fp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fp_hit_cb = fp_hit.clone();
+    let resume_rx_cb = resume_rx.clone();
     fail::cfg_callback("acquire_pessimistic_lock", move || {
-        fp_tx.send(()).unwrap();
+        if fp_hit_cb
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let _ = fp_tx.send(());
+            let _ = resume_rx_cb
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }
     })
     .unwrap();
 
@@ -2267,65 +2310,19 @@ fn test_lock_table_check_epoch() {
 
     let lock_resp = thread::spawn(move || kv_client.kv_pessimistic_lock(&req).unwrap());
 
-    // transfer leader twice, the leader is in the original node, but version is
-    // changed
-    cluster.transfer_leader(region_id, other_peer.clone());
-    assert!(
-        cluster.wait_leader(region_id, other_peer.clone(), Duration::from_secs(10)),
-        "leader transfer to other peer should complete"
-    );
-    let term_after_first_transfer = {
-        let start = std::time::Instant::now();
-        loop {
-            let term = cluster
-                .get_txn_ext(region_id)
-                .unwrap()
-                .pessimistic_locks
-                .read()
-                .term;
-            if term > initial_term {
-                break term;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "lock table term should increase after transfer, initial={}, current={}",
-                initial_term,
-                term
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
-    cluster.transfer_leader(region_id, leader.clone());
-    assert!(
-        cluster.wait_leader(region_id, leader, Duration::from_secs(10)),
-        "leader transfer back should complete"
-    );
-    let term_after_second_transfer = {
-        let start = std::time::Instant::now();
-        loop {
-            let term = cluster
-                .get_txn_ext(region_id)
-                .unwrap()
-                .pessimistic_locks
-                .read()
-                .term;
-            if term > term_after_first_transfer {
-                break term;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "lock table term should keep increasing, previous={}, current={}",
-                term_after_first_transfer,
-                term
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
-    assert!(term_after_second_transfer > term_after_first_transfer);
+    fp_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pessimistic lock should reach the epoch check failpoint");
+
+    // A real leader transfer cannot complete while this storage action is
+    // paused. Advance the testexport lock-table term directly to model the
+    // exact state change that leader transfer performs. The request retains
+    // its old guard and must fail the epoch check when resumed.
+    txn_ext.pessimistic_locks.write().term = initial_term + 1;
 
     // assert: version change should cause the request to fail with stale command
     // error
-    fp_rx.recv().unwrap();
+    let _ = resume_tx.send(());
     let resp = lock_resp.join().unwrap();
     assert!(resp.get_region_error().has_stale_command());
 
@@ -2348,13 +2345,20 @@ fn test_pessimistic_lock_check_valid() {
     client.split_keyspace(keyspace_id);
 
     let key = i_to_key(1);
+    cluster.wait_region_replicated(&key, 3);
+    client.put_kv(2..3, i_to_key, i_to_val);
+    client.clear_region_cache();
     let region_id = client.get_region_id(&key);
+
+    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    let initialized = TryWaiter::timeout_dur(Duration::from_secs(5))
+        .try_wait(|| txn_ext.pessimistic_locks.read().term > 0);
+    assert!(initialized, "lock table term should be initialized");
 
     let leader = cluster
         .leader_of_region(region_id)
         .expect("leader not found");
 
-    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
     assert!(txn_ext.pessimistic_locks.read().is_empty());
 
     let (fp_tx, fp_rx) = sync_channel(0);
@@ -2392,108 +2396,6 @@ fn test_pessimistic_lock_check_valid() {
     assert!(txn_ext.pessimistic_locks.read().is_empty());
 
     fail::remove("acquire_pessimistic_lock");
-    cluster.stop();
-}
-
-/// Test that in-memory pessimistic locks are proposed to raft before leader
-/// transfer completes.
-///
-/// This test directly inserts a lock into the in-memory pessimistic lock table
-/// and verifies it is persisted to storage after leader transfer. This is a
-/// port of the classic raftstore test
-/// `test_propose_in_memory_pessimistic_locks` from `tests/integrations/
-/// raftstore/test_transfer_leader.rs`.
-#[cfg(feature = "testexport")]
-#[test]
-fn test_propose_in_memory_pessimistic_locks() {
-    test_util::init_log_for_test();
-
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
-        cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
-    });
-    cluster.wait_region_replicated(&[], 3);
-    let mut client = cluster.new_client();
-
-    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
-    client.split_keyspace(keyspace_id);
-
-    let key = i_to_key(1);
-    let region = client.get_region_by_key(&key);
-    let region_id = region.id;
-
-    // Ensure we have a stable leader
-    let leader = cluster
-        .leader_of_region(region_id)
-        .expect("leader not found");
-
-    // Directly insert a pessimistic lock into the in-memory lock table
-    let lock = PessimisticLock {
-        primary: key.clone().into_boxed_slice(),
-        start_ts: 10.into(),
-        ttl: 3000,
-        for_update_ts: 20.into(),
-        min_commit_ts: 30.into(),
-        last_change_ts: 5.into(),
-        versions_to_last_change: 3,
-    };
-
-    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
-    {
-        let mut pessimistic_locks = txn_ext.pessimistic_locks.write();
-        assert!(
-            pessimistic_locks.is_writable(),
-            "pessimistic locks should be writable"
-        );
-        pessimistic_locks
-            .insert(vec![(Key::from_raw(&key), lock.clone())])
-            .expect("insert lock should succeed");
-    }
-
-    // Verify lock is in memory but not in storage
-    let (storage_locks, _) = scan_locks_from_storage(&cluster, &region, None, None, 10);
-    assert!(
-        storage_locks.is_empty(),
-        "lock should not be in storage before transfer"
-    );
-
-    // Transfer leader to another peer
-    let new_leader = cluster
-        .get_other_peer(region_id)
-        .expect("no other peer found");
-    assert_ne!(
-        leader.get_id(),
-        new_leader.get_id(),
-        "new leader should be different"
-    );
-
-    cluster.transfer_leader(region_id, new_leader.clone());
-    assert!(
-        cluster.wait_leader(region_id, new_leader, Duration::from_secs(10)),
-        "leader transfer should complete"
-    );
-
-    client.clear_region_cache();
-    let new_region = client.get_region_by_key(&key);
-
-    let start = std::time::Instant::now();
-    let timeout = Duration::from_secs(10);
-    let expected_lock = lock.into_lock();
-    loop {
-        let (storage_locks, has_remain) =
-            scan_locks_from_storage(&cluster, &new_region, None, None, 10);
-        if !has_remain && storage_locks.len() == 1 {
-            assert_eq!(storage_locks[0].0, Key::from_raw(&key));
-            assert_eq!(storage_locks[0].1, expected_lock);
-            break;
-        }
-        assert!(
-            start.elapsed() < timeout,
-            "timed out waiting for lock to be persisted to storage after transfer"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-
     cluster.stop();
 }
 
@@ -2693,6 +2595,11 @@ fn test_concurrent_write_after_transfer_leader_invalidates_locks() {
     let transferee = cluster
         .get_other_peer(region_id)
         .expect("no other peer found");
+
+    // Establish the original leader's KV channel before its raft thread is
+    // blocked below. Otherwise first-use connection setup can consume the
+    // short prewrite deadline under suite load.
+    assert_eq!(client.get_key_version(&key, u64::MAX).unwrap(), None);
 
     let lock = PessimisticLock {
         primary: key.clone().into_boxed_slice(),

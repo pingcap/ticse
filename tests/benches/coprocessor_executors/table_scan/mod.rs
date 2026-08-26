@@ -245,6 +245,7 @@ fn build_kvengine_executor(
         black_box(table_scan),
         black_box(ranges.to_vec()),
         Some(kvengine_snap),
+        None,
         true,
         ScanRescheduleOptions::default(),
     )

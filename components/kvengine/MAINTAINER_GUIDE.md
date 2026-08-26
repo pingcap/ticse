@@ -523,9 +523,10 @@ Why:
   reappear. Reconstruction uses the default Crossbeam backend for every CF, so
   large captured values remain supported and all CFs retain one backend.
 - Online metadata uses a dedicated marshal path that records the captured
-  `base_version`, the same `write_sequence` in `Snapshot.data_sequence`, and
-  range-filtered pending delete prefixes. Legacy marshal intentionally leaves
-  the data sequence unset.
+  `base_version`, the same `write_sequence` in `Snapshot.data_sequence`, the
+  shard `TERM_KEY` needed by restore-side lock resolution, and range-filtered
+  pending delete prefixes. Legacy marshal intentionally leaves the data
+  sequence unset.
 - Full-CF capture exposes the cumulative memtable skiplist KV bytes as a cheap,
   conservative input to Store-side memory admission. It excludes txn-file
   contents because the payload carries only their references.
@@ -1106,24 +1107,42 @@ Why:
 ### 20.2 Tracking And Watermarks
 
 - tracked_indexes: set of (table id, index id).
-  - Used in read path - untracked indexes fall back to brute-force scan.
+  - Used in read path to select indexed reads and to resolve the physical layout
+    for indexed and brute-force execution. All FTS queries require a resolved
+    tracked layout; an untracked index is not executable.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
   - New tracked indexes choose their field layout when tracked metadata is first
     built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
     keeps the legacy single-field `"body"` layout for rolling-upgrade
-    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
-    `col_ids`. This switch is online configurable because it only affects
-    future tracked-index metadata.
+    compatibility. `false` records
+    `FtsFieldLayoutIndexFieldOrdinalString` with complete
+    `FullTextIndexFieldDef` entries in `FullTextIndexDef.index_fields` order.
+    This switch is online configurable because it only affects future
+    tracked-index metadata.
   - After tracked metadata is written, that recorded layout becomes the source
     of truth for both read and write paths. Changing the config later only
     affects future tracked indexes.
+  - Legacy tracked metadata may contain only the physical `"body"` layout and
+    omit index-field definitions. Match-expression reads hydrate that missing
+    logical field definition from the current table schema before resolving
+    `(column id, analyzer)` references; non-empty tracked field definitions
+    remain authoritative and are validated against the schema.
   - Remote compaction requests from older binaries may omit tracked-layout
     metadata entirely. In that compatibility path, the worker must reconstruct
     legacy single-field `"body"` layout from schema definitions so old
     requests continue to build the same physical index format.
-  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
-    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
-    and Tantivy field ids are the positions in that sorted `col_ids` list.
+  - For `FtsFieldLayoutIndexFieldOrdinalString`, tracked metadata preserves the
+    complete `FullTextIndexDef.index_fields` definitions and their order.
+    Tantivy field names are `field_idx.to_string()`, and Tantivy field ids are
+    the corresponding positions in that ordered list. A column ID may appear
+    more than once when the schema assigns multiple analyzers to the same
+    column; each occurrence remains a distinct physical field by ordinal.
+  - Tracked `index_fields` are physical index-format metadata. Their order,
+    analyzer options, and BM25 settings are immutable for a (table id, index id),
+    and stable-index builders and delta writers must use the same tracked values.
+    Field-local tokenizer names intentionally omit analyzer parameters, so a
+    schema mismatch must fail or clear and rebuild the index under new metadata;
+    postings produced by incompatible analyzers must never be merged.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
@@ -1143,6 +1162,9 @@ Invariants:
 - Columnar L0 compaction must not compact away columnar L0 files that are not
   tracked by FTS yet (newer than watermark or explicitly pending), because the
   incremental indexer and read fallback rely on those L0 files.
+- Scored searches aggregate BM25 document frequencies per complete Tantivy
+  term and token totals per physical field across every selected FTS source
+  before comparing or pruning cross-source results.
 
 ### 20.3 `safe_ts` Pruning And Full-L2 Compaction
 
@@ -1154,6 +1176,59 @@ Invariants:
   all L2 files of an LP; it can be triggered by
   `fts_build_options.l2_full_compact_dead_ratio` and
   `fts_build_options.l2_full_compact_dead_bytes`.
+
+### 20.4 Query Evaluation And Brute-Force Fallback
+
+- A resolved `clara_fts::Query` owns the physical Tantivy schema, tokenizer
+  registry, source-column-to-field bindings, and the fields and terms needed by
+  BM25. Indexed search and brute-force fallback therefore use the same lowered
+  Tantivy query and analyzer configuration.
+- `CloudColumnarReaders` shares only the immutable request-level
+  `FtsQueryInfo`. `SnapAccessCore::new_fts_reader` resolves that request into a
+  fresh, complete `QueryCore` for each concrete table/shard reader. Clones
+  inside that reader's indexed/fallback chain deliberately share the same
+  lazily prepared BM25 statistics. Queries and prepared BM25 statistics must
+  not be shared across table readers or shard snapshots.
+- Whole-table fallback builds the complete query from the tracked index's
+  physical layout even when columnar reads are disabled or the indexed reader
+  cannot be constructed. Legacy and match-expression queries both require a
+  resolved tracked layout; an unresolved layout is an error and must never be
+  inferred from the number of fields in the current schema. The legacy layout
+  is exactly one text `"body"` field using a standard or multilingual analyzer.
+  Ordinal layout supports one or more physical fields and is required for
+  multi-field definitions.
+- Brute-force readers materialize a Tantivy document from every source column
+  referenced by the resolved query. One source column may populate multiple
+  physical fields when the index defines multiple analyzers for that column.
+  Source columns omitted from the TableScan projection recover their
+  `ColumnInfo` only from the complete table schema. Match-expression requests
+  identify source fields in their expression metadata and may leave the legacy
+  `FtsQueryInfo.columns` field empty; request-level columns must not replace
+  physical schema metadata.
+- `BruteScoredSearcher` prepares each document once with Tantivy's
+  single-document preparer. The prepared document supplies both evaluator input
+  and per-field token/term statistics, so the read path must not tokenize the
+  source text independently.
+- When indexed shard statistics have been prepared, fallback rows use those
+  aggregate BM25 statistics and remain score-compatible with indexed hits.
+  Otherwise, the single-document evaluator uses valid empty BM25 statistics;
+  scores do not depend on other fallback rows or block boundaries.
+- In conditional fallback, a non-NULL score means the indexed path already
+  evaluated the row. Such rows are never re-evaluated and are retained
+  regardless of the score's numeric value; in particular, zero is a valid
+  filter-mode match score. Only rows with a NULL score invoke the
+  single-document evaluator, and rows that remain unmatched are filtered.
+  Consequently, query kinds unsupported by Tantivy's single-document evaluator
+  fail only when an actual fallback row is encountered.
+- The conditional reader's physical input contains only source columns
+  referenced by the resolved query expression, with their original table
+  nullability, plus a nullable internal score. TableScan columns used only for
+  projection must not be read before filtering.
+- Query source columns are consumed and discarded by the conditional reader.
+  Its output contains only handle/version and, for scored queries, a non-NULL
+  score. `FtsJoinReader` materializes every final projected physical column by
+  exact handle/version lookup in row storage. Indexed source placeholders are
+  therefore ignored values and never use NULL as a control signal.
 
 ## 21. TxnFile And Lock Handling
 
