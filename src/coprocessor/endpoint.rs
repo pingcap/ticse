@@ -605,7 +605,7 @@ impl<E: Engine> Endpoint<E> {
                 if resource_debug && !wait_time.is_zero() {
                     info!(
                         "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                        req_ctx.context.keyspace_id,
+                        req_ctx.context.get_keyspace_id(),
                         req_ctx.context.region_id,
                         req_ctx.context.task_id,
                         resource_dry_run,
@@ -1355,7 +1355,7 @@ impl<E: Engine> Endpoint<E> {
             if !controller.get_enabled() {
                 return None;
             }
-            let keyspace_id = req_ctx.context.keyspace_id;
+            let keyspace_id = req_ctx.context.get_keyspace_id();
             let region_id = req_ctx.context.region_id;
             let task_id = req_ctx.context.task_id;
             let dry_run = controller.get_dry_run();
@@ -1424,7 +1424,7 @@ impl<E: Engine> Endpoint<E> {
 
         let keyspace_read_limiter = read_limiter
             .as_ref()
-            .and_then(|limiter| limiter.get_limiter(req_ctx.context.keyspace_id));
+            .and_then(|limiter| limiter.get_limiter(req_ctx.context.get_keyspace_id()));
         let req_ctx = req_ctx.clone();
         Some(Box::new(move || {
             Box::pin(async move {
@@ -1765,7 +1765,7 @@ impl<E: Engine> Endpoint<E> {
                         bytes: total_size as u64,
                     },
                     scope: Scope::Region {
-                        keyspace_id: tracker.req_ctx.context.keyspace_id,
+                        keyspace_id: tracker.req_ctx.context.get_keyspace_id(),
                         region_id: tracker.req_ctx.context.region_id,
                     },
                     severity: Severity::Normal,
@@ -3530,7 +3530,7 @@ mod tests {
         keyspace_read_limiter_override: Option<KeyspaceReadLimiter>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             &req_ctx.context,
             RequestType::CoprocessorDag,
@@ -3907,7 +3907,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
