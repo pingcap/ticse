@@ -4915,10 +4915,10 @@ impl CloudColumnarReader {
                 let hybrid = hybrid;
                 let key = key.clone();
                 async move {
-                    let (column, skipped) = hybrid
+                    let column = hybrid
                         .materialize_selected_late_column(plan, idx, id, schema, files, key)
                         .await?;
-                    Ok::<_, crate::Error>((id, column, skipped))
+                    Ok::<_, crate::Error>((id, column))
                 }
             }))
             // Limit fan-out so a wide projection does not exhaust the runtime or remote IO slots.
@@ -4927,9 +4927,7 @@ impl CloudColumnarReader {
             .await
         })?;
         let mut output = HashMap::new();
-        let mut skipped: u64 = 0;
-        for (id, column, count) in result {
-            skipped = skipped.saturating_add(count);
+        for (id, column) in result {
             output.insert(
                 id,
                 Self::serialize_column_for_tiflash(
@@ -4942,10 +4940,6 @@ impl CloudColumnarReader {
             .as_mut()
             .unwrap()
             .materialized_late_columns = output;
-        self.runtime_stats.late_materialization_skipped_packs = self
-            .runtime_stats
-            .late_materialization_skipped_packs
-            .saturating_add(skipped);
         Ok(())
     }
 
@@ -5001,19 +4995,14 @@ impl CloudColumnarReader {
                         )
                     })?;
             let column_info = schema.find_column_by_id(column_id).unwrap();
-            let (column, skipped_packs) =
-                runtime.block_on(hybrid.materialize_selected_late_column(
-                    materialization_plan,
-                    late_column_idx,
-                    column_id,
-                    &schema,
-                    &pending.l2_files,
-                    encryption_key,
-                ))?;
-            self.runtime_stats.late_materialization_skipped_packs = self
-                .runtime_stats
-                .late_materialization_skipped_packs
-                .saturating_add(skipped_packs);
+            let column = runtime.block_on(hybrid.materialize_selected_late_column(
+                materialization_plan,
+                late_column_idx,
+                column_id,
+                &schema,
+                &pending.l2_files,
+                encryption_key,
+            ))?;
             pending.late_columns_taken.insert(column_id);
             return Ok(Self::serialize_column_for_tiflash(&column, column_info));
         }
