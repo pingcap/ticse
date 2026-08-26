@@ -216,12 +216,6 @@ impl Display for ErrorHeaderKind {
 const SCHEDULER_IS_BUSY: &str = "scheduler is busy";
 const GC_WORKER_IS_BUSY: &str = "gc worker is busy";
 
-fn new_server_is_busy_error(type_: ServerIsBusyType, reason: &str) -> errorpb::Error {
-    let mut err = errorpb::Error::default();
-    err.set_server_is_busy(new_server_is_busy(type_, reason));
-    err
-}
-
 /// Get the `ErrorHeaderKind` enum that corresponds to the error in the protobuf
 /// message. Returns `ErrorHeaderKind::Other` if no match found.
 pub fn get_error_kind_from_header(header: &errorpb::Error) -> ErrorHeaderKind {
@@ -292,14 +286,22 @@ pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
                 .set_message(message.clone());
             Some(err)
         }
-        Error(box ErrorInner::SchedTooBusy) => Some(new_server_is_busy_error(
-            ServerIsBusyType::Scheduler,
-            SCHEDULER_IS_BUSY,
-        )),
-        Error(box ErrorInner::GcWorkerTooBusy) => Some(new_server_is_busy_error(
-            ServerIsBusyType::GcWorker,
-            GC_WORKER_IS_BUSY,
-        )),
+        Error(box ErrorInner::SchedTooBusy) => {
+            let mut err = errorpb::Error::default();
+            err.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::Scheduler,
+                SCHEDULER_IS_BUSY,
+            ));
+            Some(err)
+        }
+        Error(box ErrorInner::GcWorkerTooBusy) => {
+            let mut err = errorpb::Error::default();
+            err.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::GcWorker,
+                GC_WORKER_IS_BUSY,
+            ));
+            Some(err)
+        }
         Error(box ErrorInner::Closed) => {
             // TiKV is closing, return an RegionError to tell the client that this region is
             // unavailable temporarily, the client should retry the request in other TiKVs.
