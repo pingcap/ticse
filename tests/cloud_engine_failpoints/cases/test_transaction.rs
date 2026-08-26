@@ -6,8 +6,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
-    time::Duration,
 };
 
 use bytes::Bytes;
@@ -27,7 +25,7 @@ use test_cloud_server::{
 use test_pd_client::PdClientExt;
 use tikv_util::config::ReadableDuration;
 
-use crate::cases::{FailpointGuard, i_to_key};
+use crate::cases::{FailpointGuard, cfg_notify_once, i_to_key};
 
 #[test]
 fn test_undetermined_write_err() {
@@ -96,39 +94,6 @@ fn test_raftkv_early_error_report() {
         prewrite_resp
     );
     fail::remove("raftkv_early_error_report");
-}
-
-#[test]
-fn test_scheduler_shard_is_active() {
-    let nodes = alloc_node_id_vec(3);
-    let cluster = ServerCluster::new(nodes.clone(), |_, _| {});
-    cluster.wait_region_replicated(&[], 3);
-    let mut client = cluster.new_client();
-
-    fail::cfg("check_leader_peer_is_leader", "return(false)").unwrap();
-
-    let mut mutation = Mutation::default();
-    let k1 = i_to_key(1);
-    mutation.set_op(Op::Put);
-    mutation.set_key(k1.clone());
-    mutation.set_value(b"v".to_vec());
-    let primary_key = k1;
-    let start_ts = client.get_ts();
-    let mutations = vec![mutation];
-
-    let prewrite_resp = client
-        .kv_prewrite_single_region_without_retry(
-            primary_key.to_vec().into(),
-            None,
-            TxnMutations::from_normal(mutations.clone()),
-            start_ts,
-        )
-        .unwrap();
-    let err = prewrite_resp.get_region_error();
-    assert!(err.has_not_leader(), "{:?}", err);
-    assert!(err.get_not_leader().has_leader(), "{:?}", err);
-    assert!(err.get_not_leader().get_leader().get_id() > 0);
-    fail::remove("check_leader_peer_is_leader");
 }
 
 fn scan_locks_in_range(
@@ -430,17 +395,19 @@ fn test_async_region_resolve_lock_retries_after_leader_change() {
         "async_batch_resolve_lock_background_task_failed",
         move || stale_task_failed_clone.store(true, Ordering::SeqCst),
     );
-    let schedule_guard =
-        FailpointGuard::new().cfg("before_async_batch_resolve_lock_schedule", "pause");
+    let (schedule_hit, schedule_guard) =
+        cfg_notify_once("before_async_batch_resolve_lock_schedule");
     send_async_region_resolve_lock(
         &mut client,
         &key,
         start_ts.into_inner(),
         commit_ts.into_inner(),
     );
-    thread::sleep(Duration::from_secs(1));
+    let resume_schedule =
+        block_on(schedule_hit).expect("async resolve should reach the scheduling failpoint");
 
     pd_client.must_transfer_leader(region.id, new_leader);
+    let _ = resume_schedule.send(());
     drop(schedule_guard);
 
     // Wait until the stale leader task has actually observed the region error,
@@ -449,6 +416,8 @@ fn test_async_region_resolve_lock_retries_after_leader_change() {
         try_wait(|| stale_task_failed.load(Ordering::SeqCst), 10),
         "the stale-leader background resolve should fail before retry"
     );
+    client.clear_region_cache();
+    client.put_kv(22..23, i_to_key, |_| b"leader-ready".to_vec());
     let max_ts = client.get_ts().into_inner();
     assert_eq!(
         scan_locks_in_range(

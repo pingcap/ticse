@@ -4,6 +4,7 @@
 mod sql_util;
 mod test_all;
 mod test_cdc;
+mod test_cold_region;
 mod test_columnar;
 mod test_drop_table;
 mod test_jepsen;
@@ -115,8 +116,10 @@ lazy_static::lazy_static! {
     pub static ref TRANSFER_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref NODE_RESTART_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref ON_DEMAND_BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BACKUP_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref ONLINE_SNAPSHOT_RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BROKEN_BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref LOAD_DATA_COUNTER: AtomicUsize = AtomicUsize::new(0);

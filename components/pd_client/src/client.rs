@@ -25,7 +25,7 @@ use futures::{
     stream::StreamExt,
 };
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
-use http::Method;
+use http::{Method, StatusCode};
 use kvproto::{
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
@@ -115,6 +115,19 @@ where
 
 fn keyspace_not_found(keyspace_id: u32) -> Error {
     Error::KeyspaceNotFound(keyspace_id)
+}
+
+fn ensure_exact_keyspace_name(
+    keyspace_name: &str,
+    meta: kvproto::keyspacepb::KeyspaceMeta,
+) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+    if meta.get_name() != keyspace_name {
+        return Err(Error::Other(box_err!(
+            "PD returned keyspace {} for requested keyspace {keyspace_name}",
+            meta.get_name()
+        )));
+    }
+    Ok(meta)
 }
 
 fn ensure_exact_keyspace(
@@ -1728,7 +1741,7 @@ impl PdClient for RpcClient {
             keyspace_client.load_keyspace_opt(&req, option)
         })?;
         check_resp_header(resp.get_header())?;
-        Ok(resp.take_keyspace())
+        ensure_exact_keyspace_name(req.get_name(), resp.take_keyspace())
     }
 
     fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
@@ -1775,6 +1788,7 @@ impl PdClient for RpcClient {
         &self,
         keyspace_id: u32,
         config: HashMap<String, Option<String>>,
+        preconditions: Option<HashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
         let meta = self.load_keyspace_by_id(keyspace_id);
         let meta = match meta {
@@ -1800,16 +1814,43 @@ impl PdClient for RpcClient {
         Box::pin(async move {
             let client = RestfulClient::new("pd_keyspace_config", endpoints, security_mgr)
                 .map_err(|e| Error::Other(Box::new(e)))?;
-            let body = serde_json::to_vec(&serde_json::json!({ "config": config }))
-                .map_err(|e| Error::Other(Box::new(e)))?;
-            let _ = client
-                .request(
+            let mut body_map = serde_json::Map::new();
+            body_map.insert(
+                "config".into(),
+                serde_json::to_value(&config).map_err(|e| Error::Other(Box::new(e)))?,
+            );
+            if let Some(ref preconditions) = preconditions {
+                if !preconditions.is_empty() {
+                    body_map.insert(
+                        "preconditions".into(),
+                        serde_json::to_value(preconditions)
+                            .map_err(|e| Error::Other(Box::new(e)))?,
+                    );
+                }
+            }
+            let body = serde_json::to_vec(&body_map).map_err(|e| Error::Other(Box::new(e)))?;
+            let (status, resp_body) = client
+                .request_with_status(
                     format!("pd/api/v2/keyspaces/{}/config", name),
                     Method::PATCH,
                     Some(Bytes::from(body)),
                 )
                 .await
                 .map_err(|e| Error::Other(Box::new(e)))?;
+            if status == StatusCode::CONFLICT {
+                return Err(Error::Other(box_err!(
+                    "keyspace config precondition failed: {}",
+                    String::from_utf8_lossy(&resp_body)
+                )));
+            }
+            if !status.is_success() {
+                return Err(Error::Other(box_err!(
+                    "patch keyspace {} config failed: status={}, body={}",
+                    name,
+                    status,
+                    String::from_utf8_lossy(&resp_body)
+                )));
+            }
             Ok(())
         })
     }
@@ -2017,6 +2058,25 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("keyspace not found: requested 10, got 11")
+        );
+    }
+
+    #[test]
+    fn test_ensure_exact_keyspace_name_rejects_mismatch() {
+        let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        meta.set_name("requested".to_owned());
+        assert_eq!(
+            ensure_exact_keyspace_name("requested", meta.clone())
+                .unwrap()
+                .get_name(),
+            "requested"
+        );
+
+        meta.set_name("returned".to_owned());
+        let err = ensure_exact_keyspace_name("requested", meta).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("PD returned keyspace returned for requested keyspace requested")
         );
     }
 }

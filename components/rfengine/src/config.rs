@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     warn,
@@ -65,7 +66,7 @@ pub struct Config {
     ///
     /// 0 disables multipart upload for snapshot rlog backups.
     ///
-    /// Default: "4GB"
+    /// Default: "128MB"
     pub snapshot_rlog_multipart_upload_threshold: ReadableSize,
 
     /// Part size for snapshot rlog multipart upload.
@@ -99,8 +100,8 @@ pub struct Config {
     #[serde(skip)]
     pub disable_compaction: bool,
 
-    /// Rlog file cache capacity. Available only when `lightweight_backup` is
-    /// enabled.
+    /// Rlog file cache capacity. The cache is populated independently of
+    /// `lightweight_backup`. Set to zero to disable the cache.
     ///
     /// Default: "128MB"
     pub rlog_cache_capacity: ReadableSize,
@@ -108,7 +109,7 @@ pub struct Config {
     /// Size of rlog files not more that this threshold will be cached in memory
     /// for performance.
     ///
-    /// Must be non-zero when `lightweight_backup` is enabled.
+    /// Must be non-zero when `rlog_cache_capacity` is non-zero.
     ///
     /// Default: "4KB"
     pub rlog_cache_size_threshold: ReadableSize,
@@ -192,6 +193,39 @@ pub struct Config {
     pub force_rotate_interval: Option<ReadableDuration>,
 }
 
+impl<'a> OnlineConfig<'a> for Config {
+    type Encoder = &'a Self;
+
+    fn diff(&self, incoming: &Self) -> ConfigChange {
+        let mut diff = ConfigChange::new();
+        if self.lightweight_backup != incoming.lightweight_backup {
+            diff.insert(
+                "lightweight_backup".to_owned(),
+                ConfigValue::Bool(incoming.lightweight_backup),
+            );
+        }
+        diff
+    }
+
+    fn update(&mut self, mut incoming: ConfigChange) -> online_config::Result<()> {
+        if let Some(value) = incoming.remove("lightweight_backup") {
+            self.lightweight_backup = value.into();
+        }
+        Ok(())
+    }
+
+    fn get_encoder(&'a self) -> Self::Encoder {
+        self
+    }
+
+    fn typed(&self) -> ConfigChange {
+        ConfigChange::from([(
+            "lightweight_backup".to_owned(),
+            ConfigValue::Bool(self.lightweight_backup),
+        )])
+    }
+}
+
 #[allow(deprecated)]
 impl Default for Config {
     fn default() -> Self {
@@ -235,6 +269,12 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&mut self, dir: &str) -> Result<(), String> {
+        if self.rlog_cache_capacity.0 > 0 && self.rlog_cache_size_threshold.0 == 0 {
+            return Err(
+                "rfengine rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
+                    .to_owned(),
+            );
+        }
         if self.compaction_concurrency == 0 {
             return Err(
                 "rfengine compaction_concurrency is invalid, it must be at least 1".to_owned(),
@@ -355,7 +395,7 @@ mod tests {
         );
         assert_eq!(
             cfg.snapshot_rlog_multipart_upload_threshold,
-            ReadableSize::gb(4)
+            ReadableSize::mb(128)
         );
         assert_eq!(
             cfg.snapshot_rlog_multipart_upload_part_size,
@@ -393,6 +433,17 @@ mod tests {
         let mut cfg = Config::default();
         cfg.compaction_batch_size = 0;
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
+        // An enabled rlog cache needs a non-zero size threshold.
+        let mut cfg = Config::default();
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
+        // Zero capacity disables the rlog cache and does not need a threshold.
+        let mut cfg = Config::default();
+        cfg.rlog_cache_capacity = ReadableSize(0);
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+        cfg.validate(base_path.to_str().unwrap()).unwrap();
 
         // Invalid snapshot rlog max object size - zero
         let mut cfg = Config::default();

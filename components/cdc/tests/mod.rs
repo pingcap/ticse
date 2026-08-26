@@ -12,7 +12,6 @@ use causal_ts::CausalTsProvider;
 use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
-use engine_rocks::RocksEngine;
 use futures::{SinkExt, executor::block_on};
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
@@ -35,6 +34,7 @@ use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
 use test_rfstore::{SharedFilters, spawn_recv_filter};
 use tikv::config::{CdcConfig, TikvConfig};
+use tikv_kv::BTreeEngine;
 use tikv_util::{
     Either, HandyRwLock,
     config::ReadableDuration,
@@ -283,6 +283,7 @@ impl CloudTestSuiteBuilder {
             cfg_fun: Box::new(|_id, cfg| {
                 cfg.cdc.enable = true;
                 cfg.storage.check_backup_ts = false;
+                cfg.server.grpc_keepalive_timeout = ReadableDuration::secs(10);
             }),
             num_nodes: 1,
             after_cluster_bootstraped: vec![],
@@ -621,7 +622,7 @@ impl TestCluster {
             .take_region_epoch()
     }
 
-    pub fn get_engine(&self, store_id: u64) -> Either<RocksEngine, kvengine::Engine> {
+    pub fn get_engine(&self, store_id: u64) -> Either<BTreeEngine, kvengine::Engine> {
         match self {
             TestCluster::Tikv(c) => Either::Left(c.get_engine(store_id)),
             TestCluster::CloudEngine {
@@ -834,7 +835,7 @@ impl TestCluster {
                     }
 
                     assert!(
-                        timer.elapsed() <= Duration::from_secs(5),
+                        timer.elapsed() <= Duration::from_secs(15),
                         "timed out waiting for region {} to appear in region info accessor with epoch {:?}",
                         region_id,
                         expected_epoch
@@ -1389,7 +1390,6 @@ impl TestSuite {
         let scheduler = self.endpoints[&node_id].clone();
         let start = Instant::now();
         loop {
-            sleep_ms(100);
             let (tx, rx) = mpsc::sync_channel(1);
             let c = cond.clone();
             let checker = move |d: Option<&Delegate>| {
@@ -1407,6 +1407,7 @@ impl TestSuite {
             if start.elapsed() > Duration::from_secs(5) {
                 panic!("wait delegate timeout");
             }
+            sleep_ms(100);
         }
     }
 

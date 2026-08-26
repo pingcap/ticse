@@ -424,19 +424,19 @@ struct RlogCacheValue {
 
 impl RlogCache {
     pub(crate) fn new(capacity: usize, size_threshold: usize) -> Self {
-        // Consider `size_threshold / 2` as average rlog size.
-        let inner =
-            QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
+        let inner = if capacity == 0 {
+            None
+        } else {
+            // Consider `size_threshold / 2` as average rlog size.
+            Some(QuickCache::with_weighter(
+                capacity * 2 / size_threshold,
+                capacity as u64,
+                RlogWeighter,
+            ))
+        };
         Self {
             size_threshold,
-            inner: Some(inner),
-        }
-    }
-
-    pub(crate) fn none() -> Self {
-        Self {
-            size_threshold: 0,
-            inner: None,
+            inner,
         }
     }
 
