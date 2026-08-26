@@ -592,8 +592,9 @@ fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, region_sta
     req.set_query_stats(region_stat.query_stats);
     req.set_approximate_size(region_stat.approximate_size);
     req.set_approximate_keys(region_stat.approximate_keys);
-    req.set_approximate_kv_size(region_stat.approximate_kv_size);
-    req.set_approximate_ia_kv_size(region_stat.approximate_ia_kv_size);
+    let approximate_kv_size = region_stat.approximate_kv_size;
+    req.set_approximate_kv_size(approximate_kv_size);
+    req.set_approximate_ia_kv_size(region_stat.approximate_ia_kv_size.min(approximate_kv_size));
     req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
     req.set_cpu_usage(region_stat.cpu_usage);
     req.set_cpu_stats(region_stat.cpu_stats);
@@ -1947,6 +1948,16 @@ mod tests {
         assert_eq!(req.get_approximate_kv_size(), 100);
         assert_eq!(req.get_approximate_ia_kv_size(), 40);
         assert_eq!(req.get_approximate_columnar_kv_size(), 10);
+
+        set_region_heartbeat_stats(
+            &mut req,
+            RegionStat {
+                approximate_kv_size: 100,
+                approximate_ia_kv_size: 120,
+                ..Default::default()
+            },
+        );
+        assert_eq!(req.get_approximate_ia_kv_size(), 100);
     }
 
     #[test]

@@ -5549,7 +5549,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/Connor1996/kvproto?branch=codex%2Freport-ia-row-storage#d52c22d27dccee5d3b58c6fafd47c32cd2b0707a"
+source = "git+https://github.com/Connor1996/kvproto?rev=6d7b39c2ef2d418ac614bacf60d327164b77066e#6d7b39c2ef2d418ac614bacf60d327164b77066e"
 dependencies = [
  "bytes",
  "futures 0.3.28",
