@@ -1020,6 +1020,7 @@ impl TxnFileCommand {
                 deadline: resolve_lock.deadline,
                 txn_status: resolve_lock.txn_status,
                 scan_key: None,
+                is_background: resolve_lock.is_background,
             };
             return Ok(ProcessResult::NextCommand {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
@@ -1984,6 +1985,7 @@ mod tests {
             scan_key: None,
             key_locks: vec![],
             txn_file_status,
+            is_background: false,
         };
         let mut cmd = new_missing_test_txn_file_command(42);
 

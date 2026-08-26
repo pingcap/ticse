@@ -371,6 +371,12 @@ pub struct Config {
     pub low_space_threshold: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
+    /// Interval to batch async region-level resolve-lock requests.
+    ///
+    /// Setting this to 0 disables the async resolve-lock path. Requests marked
+    /// with `is_async` then fall back to the ordinary region-level resolve
+    /// path.
+    pub scheduler_async_resolve_lock_batch_interval: ReadableDuration,
     pub max_txn_file_locks_per_region: usize,
     #[online_config(skip)]
     pub check_backup_ts: bool,
@@ -426,6 +432,7 @@ impl Default for Config {
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
             enable_async_apply_prewrite: false,
+            scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
             check_backup_ts: false,
             api_version: 1,

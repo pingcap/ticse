@@ -128,6 +128,13 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
         if let Some(v) = change.remove("enable_get_in_read_pool") {
             self.runtime_config.set_enable_get_in_read_pool(v.into());
         }
+        if let Some(v) = change.remove("scheduler_async_resolve_lock_batch_interval") {
+            let interval: ReadableDuration = v.into();
+            self.scheduler
+                .lock()
+                .unwrap()
+                .set_async_resolve_lock_batch_interval(interval.0);
+        }
         if let Some(ConfigValue::Module(mut max_ts)) = change.remove("max_ts") {
             if let Some(v) = max_ts.remove("action_on_invalid_update") {
                 let str_v: String = v.into();
