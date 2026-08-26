@@ -27,9 +27,8 @@ Ensure source keyspace Region boundaries
 -> Establish the attempt deadline
 -> Install source schedule=deny
 -> Snapshot operators, scan source Regions, drain relevant operators, and rescan
--> Split/place hidden target Regions
 -> Install target schedule=deny guard
--> Revalidate target split/placement under both guards
+-> Split/place hidden target Regions once under both guards
 -> Establish the existing backup-ts barrier on source Stores
 -> Export a stable KVEngine snapshot from each source Region leader
 ```
@@ -491,13 +490,14 @@ set. Capture-time source splits are tolerated: the shared restore pipeline
 performs a final target split and placement reconciliation under the
 already-installed target guard before `RestoreShard`.
 
-Target boundary reconciliation intentionally occurs at three points: an
-initial pass before installing the target guard, a guarded pass before capture
-to close the installation race, and the shared pre-restore pass to incorporate
-source splits observed during capture. Every pass derives split keys only for
-source boundaries missing from the current target scan. When no boundary is
-missing, it sends no split request. These are idempotent reconciliation checks,
-not repeated splits of boundaries that already exist.
+Target boundary reconciliation intentionally occurs at two points: one guarded
+pass before capture and the shared pre-restore pass that incorporates source
+splits observed during capture. The target guard is installed before the first
+target mutation, so there is no guard-installation race to repair. Every pass
+derives split keys only for source boundaries missing from the current target
+scan. When no boundary is missing, it sends no split request. These are
+idempotent reconciliation checks, not repeated splits of boundaries that
+already exist.
 
 Unlike ordinary native BR restore, online snapshot reconciliation does not
 best-effort scatter coarse-split Regions. Every target split phase is followed
@@ -525,13 +525,12 @@ whole-task retry whose hidden target contains data from a prior partial restore.
 
 `tikv-api` must:
 
-1. submit bounded-concurrency PD move/change-peer operators while the target is hidden;
-2. wait for the operators to finish and validate voter roles and Store IDs; leader alignment is requested but is best effort;
-3. install one `schedule=deny` guard for the entire target keyspace;
-4. immediately re-scan and repair placement under both source and target guards, closing the race before the target guard became active;
-5. capture the source while continuously renewing both guards;
-6. reconcile any capture-time split refinement under the target guard;
-7. immediately before `RestoreShard`, query the current target Region and require the expected voter roles and Store IDs again; use its current leader even if preferred-leader alignment did not converge.
+1. install one `schedule=deny` guard for the entire target keyspace before its first mutation;
+2. submit bounded-concurrency PD move/change-peer operators while the target is hidden;
+3. validate voter roles and Store IDs from observed Region metadata; while they do not match, wait for any active operator before submitting another one; leader alignment is requested but is best effort;
+4. capture the source while continuously renewing both guards;
+5. reconcile any capture-time split refinement under the target guard;
+6. immediately before `RestoreShard`, query the current target Region and require the expected voter roles and Store IDs again; use its current leader even if preferred-leader alignment did not converge.
 
 PD already implements the operator HTTP API required to schedule a Region onto a target Store set. `tikv-api` creates a `transfer-region` operator through `POST /pd/api/v1/operators`:
 
@@ -548,17 +547,28 @@ PD already implements the operator HTTP API required to schedule a Region onto a
 rules are enabled. The source leader Store is assigned `leader` and the other
 Stores are assigned `follower`. PD's `CreateMoveRegionOperator` generates the
 add-learner, promote, transfer-leader, and remove-peer steps. The implementation
-requests this leader alignment, but its timeout fallback and final safety check
-require only the desired voter Store set. A different current leader is safe
-because every target voter has the required source-file locality or can use the
-normal DFS load path.
+requests this leader alignment whenever voter movement requires a
+`transfer-region`, but convergence and final safety checks require only the
+desired voter Store set. A different current leader is safe because every
+target voter has the required source-file locality or can use the normal DFS
+load path.
 
-TiKV only needs a typed `transfer_region` POST wrapper in `PdControl`. Before and after submission, it reuses the existing `get_operators()` call (`GET /pd/api/v1/operators?object=1`) to check whether the Region still has an active operator. After the operator disappears, it rereads Region topology and validates the final voter Store set; the preferred leader is best effort. On `ErrAddOperator`, it first rereads active operators and topology, then waits or retries subject to the placement-phase timeout capped by the remaining attempt time.
+TiKV only needs a typed `transfer_region` POST wrapper in `PdControl`. Before
+and after submission, it reuses the existing `get_operators()` call
+(`GET /pd/api/v1/operators?object=1`) to check whether the Region still has an
+active operator. The observed voter Store set is the source of truth for
+convergence even while an operator remains active. If the voters do not match,
+any active operator suppresses a conflicting submission until the next
+reconciliation round. The preferred leader is best effort and never gates
+convergence. On `ErrAddOperator`, it first rereads active operators and topology,
+then waits or retries subject to the placement-phase timeout capped by the
+remaining attempt time.
 
 `tikv-api` does not cancel PD operators. If a Region already has an active
-operator, it waits for completion and then rereads the topology. If the
-operator remains active when the placement-phase timeout expires, the attempt
-fails. If no operator remains, a non-converged voter Store set is instead
+operator and its voters do not match, it waits for completion and then rereads
+the topology. If the operator remains active while placement is still
+non-converged when the placement-phase timeout expires, the attempt fails. If
+no operator remains, a non-converged voter Store set is instead
 accounted in `U`. A whole-task retry always starts from the current topology.
 
 Placement checks and operator submissions run with bounded concurrency across
@@ -743,8 +753,8 @@ When a persisted task record is loaded after an incomplete execution, the task i
 
 ### Placement Failures
 
-- A target Region may have only one active placement operator. `tikv-api` waits for it to finish, rereads the topology, and does not cancel it.
-- If an active operator has not finished by the placement-phase timeout, capped by the remaining attempt time, the attempt fails. If no operator remains, final voter Store mismatches contribute to `U`.
+- A target Region may have only one active operator. If its observed voters do not match, `tikv-api` waits for the operator to finish, rereads the topology, and does not cancel it. The observed voter Store set alone defines convergence.
+- If an active operator has not finished while placement is still non-converged by the placement-phase timeout, capped by the remaining attempt time, the attempt fails. If no operator remains, final voter Store mismatches contribute to `U`.
 - Reread the Region and leader after every operator, then validate Store state and voter topology.
 - Obey placement rules, Store labels, disk state, and replica count.
 - After operator retries are exhausted, calculate `U` from the final target voter Store sets, not from the number of failed requests. If `U` exceeds `max_unaligned_voter_peers`, terminate the attempt before any `RestoreShard`.

@@ -543,12 +543,10 @@ cancel operators that PD already accepted: the adapter snapshots active
 operators before its first Region scan, waits only for merge or peer-movement
 operators whose Region IDs occur in that scan, and then rescans the source
 keyspace. Unrelated-keyspace, leader-only, and split operators do not block
-capture. After that stable scan, a lightweight plan splits and places the empty
-target before source snapshot payloads are captured. The target's
-`schedule=deny` lease is installed after this initial placement, followed by an
-immediate guarded validation/repair that closes the installation race. Only
-then does the adapter prepare current leader Stores with the existing backup-ts
-barrier and begin capture. A leader transfer lazily prepares
+capture. After that stable scan, the target's `schedule=deny` lease is installed
+before a lightweight plan splits and places the empty target once under both
+scheduling guards. Only then does the adapter prepare current leader Stores
+with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
 another initially fenced Store before retrying capture. A Region split discards
 the partial capture and re-captures the refined Region set at the same
 `branch_ts`; a disappeared old boundary, range-crossing merge, or other
@@ -588,15 +586,17 @@ target files remain readable with the restored shard properties. In-place
 Normal/PITR restore keeps its established behavior of patching the target only
 for exported metadata encryption.
 
-Before capture, online restore attempts to align target voters with source voter
-Stores and tolerates a configured number of unaligned voters. It installs the
-target scheduling guard after that initial placement and immediately validates
-the placement again under both scheduling guards. Before the first
+Before capture, online restore installs the target scheduling guard and then
+attempts once to align target voters with source voter Stores under both guards,
+tolerating a configured number of unaligned voters. Before the first
 `RestoreShard`, it reconciles capture-time source splits under the target guard.
 Region metadata checks and placement submissions use bounded concurrency;
 `online-snapshot-placement-concurrency` defaults to 64. Each placement round
 shares one active-operator snapshot and retains per-Region submission backoff.
-A target-keyspace `schedule=deny` lease is held from the pre-capture validation
+The observed voter Store set alone defines convergence; while it does not match,
+any active operator suppresses a conflicting submission. Preferred leader
+placement remains best effort. A target-keyspace
+`schedule=deny` lease is held from the pre-capture reconciliation
 through the last successful `RestoreShard`. A transient renewal failure is tolerated only until the last
 conservatively acknowledged TTL expires; crossing that deadline is terminal for
 the attempt. Each online `RestoreShard` also fences the target Region's

@@ -1218,16 +1218,6 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
             deadline,
         ))?;
         let placement_plan = OnlineSnapshotPlacementPlan::new(&regions)?;
-        placement_plan.prepare_target(
-            target.id,
-            pd_client.clone(),
-            pd_control.clone(),
-            &config,
-            std::slice::from_ref(&source_schedule_guard_state),
-            runtime,
-            deadline,
-        )?;
-
         let (target_start, target_end) = ApiV2::get_keyspace_range_by_id(target.id);
         let target_ranges = vec![(target_start.as_slice(), target_end.as_slice())];
         let target_schedule_guard =
@@ -1237,9 +1227,8 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
             source_schedule_guard_state.clone(),
             target_schedule_guard_state,
         ];
-        // Close the race between placement convergence and installation of the
-        // target guard. This is normally a read-only validation, but can repair
-        // topology changed by an operator that started just before the guard.
+        // Install the target guard before the first target mutation, then run
+        // one pre-capture reconciliation under both scheduling guards.
         placement_plan.prepare_target(
             target.id,
             pd_client.clone(),

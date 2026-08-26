@@ -1653,25 +1653,17 @@ struct OnlinePlacementTarget {
     region_id: u64,
     desired_peers: Vec<(u64, TransferRegionPeerRole)>,
     desired_stores: HashSet<u64>,
-    desired_leader_store: u64,
 }
 
 impl OnlinePlacementTarget {
-    fn is_converged(
-        &self,
-        region: &metapb::Region,
-        leader: &metapb::Peer,
-        operator_active: bool,
-    ) -> bool {
-        !operator_active
-            && region
-                .get_peers()
-                .iter()
-                .filter(|peer| peer.get_role() == PeerRole::Voter)
-                .map(|peer| peer.get_store_id())
-                .collect::<HashSet<_>>()
-                == self.desired_stores
-            && leader.get_store_id() == self.desired_leader_store
+    fn is_converged(&self, region: &metapb::Region) -> bool {
+        region
+            .get_peers()
+            .iter()
+            .filter(|peer| peer.get_role() == PeerRole::Voter)
+            .map(|peer| peer.get_store_id())
+            .collect::<HashSet<_>>()
+            == self.desired_stores
     }
 }
 
@@ -1864,7 +1856,6 @@ impl OnlineSnapshotPlacementPlan {
                     region_id: target_region.id,
                     desired_peers,
                     desired_stores,
-                    desired_leader_store,
                 },
             );
         }
@@ -2045,8 +2036,11 @@ fn align_online_snapshot_placement_targets(
                         check_schedule_guards(scheduling_guards)?;
                         let current = pd_client.get_region_leader_by_id(target.region_id).await?;
                         check_schedule_guards(scheduling_guards)?;
-                        if let Some((region, leader)) = current {
-                            if target.is_converged(&region, &leader, operator_active) {
+                        if let Some((region, _)) = current {
+                            // A move operator retains OpRegion while only its
+                            // best-effort leader step may remain, so observed
+                            // voters take precedence over the operator snapshot.
+                            if target.is_converged(&region) {
                                 return Ok::<_, Error>((target.region_id, true, false));
                             }
                         }
@@ -6944,7 +6938,7 @@ mod tests {
     }
 
     #[test]
-    fn test_online_placement_waits_for_active_operator_after_topology_matches() {
+    fn test_online_placement_convergence_uses_only_voter_stores() {
         let peer = |peer_id, store_id| {
             let mut peer = metapb::Peer::default();
             peer.set_id(peer_id);
@@ -6956,13 +6950,15 @@ mod tests {
         region.set_peers(vec![leader.clone(), peer(2, 2), peer(3, 3)].into());
         let target = OnlinePlacementTarget {
             region_id: 1,
-            desired_peers: vec![],
+            desired_peers: vec![
+                (2, TransferRegionPeerRole::Leader),
+                (1, TransferRegionPeerRole::Follower),
+                (3, TransferRegionPeerRole::Follower),
+            ],
             desired_stores: HashSet::from_iter([1, 2, 3]),
-            desired_leader_store: 1,
         };
 
-        assert!(target.is_converged(&region, &leader, false));
-        assert!(!target.is_converged(&region, &leader, true));
+        assert!(target.is_converged(&region));
     }
 
     #[test]
@@ -7684,11 +7680,20 @@ mod tests {
         })
         .collect::<Vec<_>>();
         let targets = plan.placement_targets(target_regions).unwrap();
+        let preferred_leader_store = |target: &OnlinePlacementTarget| {
+            target
+                .desired_peers
+                .iter()
+                .find_map(|(store_id, role)| {
+                    matches!(role, &TransferRegionPeerRole::Leader).then_some(*store_id)
+                })
+                .unwrap()
+        };
         assert_eq!(targets.len(), 4);
-        assert_eq!(targets[&20].desired_leader_store, 1);
-        assert_eq!(targets[&21].desired_leader_store, 1);
-        assert_eq!(targets[&22].desired_leader_store, 2);
-        assert_eq!(targets[&23].desired_leader_store, 3);
+        assert_eq!(preferred_leader_store(&targets[&20]), 1);
+        assert_eq!(preferred_leader_store(&targets[&21]), 1);
+        assert_eq!(preferred_leader_store(&targets[&22]), 2);
+        assert_eq!(preferred_leader_store(&targets[&23]), 3);
     }
 
     #[test]
