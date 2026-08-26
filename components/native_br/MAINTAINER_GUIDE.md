@@ -402,6 +402,15 @@ synchronizes the target CMEK config from the republished metadata.
 
 Important invariants:
 - `sorted_shards` must cover the keyspace range without gaps.
+- Full-range reconstruction excludes only peers whose persisted
+  `RegionLocalState` is `Tombstone`; transitional states remain eligible so
+  split and merge preprocessing can recover a continuous view.
+- If persisted full-range peers are observed but tombstone filtering removes
+  every eligible peer across all stores, reconstruction fails with an integrity
+  error rather than treating the backup as a genuinely empty cluster.
+- Full-range coverage verification returns a structured integrity error.
+  Endpoint mismatches, gaps, or overlaps must abort reconstruction rather than
+  publishing a partial view.
 - `raw_metas` is consumed when initializing kvengine and must be
   reconstructed if the keyspace changes.
 - `shards_need_flush` and `shards_need_truncate` are computed only
@@ -774,11 +783,12 @@ Empty archive input is a no-op, not an archive failure:
 - An archive candidate is considered to have cluster data only when its
   collected file map is non-empty. Empty candidates are kept as scan state
   but never write archive packages or indexes.
-- A full-range candidate that returns `RejectReplayRestore` is skipped at the
-  calendar-date level. The last usable backup remains the comparison base, no
-  archive package or index is written for the rejected candidate, and the
-  existing next-backup lookup selects a later date. All other candidate errors
-  remain fatal.
+- A full-range candidate that returns `RejectReplayRestore` or
+  `ShardRangeIntegrityError` is skipped at the calendar-date level. The last
+  usable backup remains the comparison base, no archive package or index is
+  written for the rejected candidate, and the existing next-backup lookup
+  selects a later date. All other candidate errors remain fatal and do not
+  advance archive scan state.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.
@@ -882,6 +892,10 @@ Backup:
 - `native_br_backup_success`, `native_br_backup_error`.
 - `native_br_backup_missing_commit_record`: backup consistency warning.
 - `native_br_backup_batch_size`: batch sizes in backup worker.
+
+Archive:
+- `native_br_archive_candidate_skipped_total{reason=...}`: candidates skipped
+  after reconstruction proves they are unsafe to use as an archive boundary.
 
 Restore:
 - `native_br_restore_error{type=...}`: categorized restore failures.
