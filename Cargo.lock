@@ -2250,6 +2250,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "schema",
  "seahash",
  "security",
  "serde",
