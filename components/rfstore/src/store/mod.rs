@@ -4,6 +4,7 @@
 pub mod apply;
 pub mod bootstrap;
 pub mod cmd_resp;
+pub mod committed_log_recover;
 pub mod config;
 pub mod config_manager;
 pub mod engine;
@@ -21,6 +22,7 @@ pub mod preprocess;
 pub mod read;
 pub mod read_queue;
 pub mod recover;
+mod recovery_log;
 pub mod rlog;
 pub mod snapshot;
 pub mod state;
@@ -38,6 +40,7 @@ pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync
 
 pub use apply::*;
 pub use bootstrap::*;
+pub use committed_log_recover::*;
 pub use config::*;
 pub use engine::*;
 pub use msg::*;

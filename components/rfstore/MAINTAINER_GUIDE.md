@@ -1014,16 +1014,18 @@ Why encryption is tied to proposal context.
 rfstore includes a recovery path for offline or special restore flows.
 
 Recover handler overview.
-- `RecoverHandler` loads region meta and raft state from rfengine.
-- It replays entries from applied index to last preprocessed index.
+- `RecoverHandler` handles best-effort startup recovery. It loads region meta
+  and raft state from rfengine and replays entries from applied index to last
+  preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
-- Logical committed-log replay exposes the engine metadata change sets it
-  applied so native BR can keep its independently owned snapshot metadata in
-  sync with the recovered KVEngine.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
+- `CommittedLogRecoverHandler` is a separate fail-closed path for native BR. It
+  replays only logical changes from exported committed logs and exposes applied
+  engine metadata change sets so native BR can keep its independently owned
+  snapshot metadata in sync with the recovered KVEngine.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

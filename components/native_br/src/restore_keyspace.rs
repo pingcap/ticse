@@ -2113,14 +2113,18 @@ impl BackupCluster {
     fn setup_kv_engine(&mut self, store_id: u64) -> Result<()> {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
-        let mut recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-        recoverer.set_logical_replay_only(self.logical_replay_only);
         let table_filter = self.lock_resolving_restore_table_filter();
-        self.setup_kv_engine_with(store_id, &conf, recoverer.clone(), table_filter)?;
-        self.meta_applier
-            .as_ref()
-            .unwrap()
-            .apply_replayed_change_sets(recoverer.take_replayed_change_sets())?;
+        if self.logical_replay_only {
+            let recoverer = rfstore::store::CommittedLogRecoverHandler::new(rf_engine.clone());
+            self.setup_kv_engine_with(store_id, &conf, recoverer.clone(), table_filter)?;
+            self.meta_applier
+                .as_ref()
+                .unwrap()
+                .apply_replayed_change_sets(recoverer.take_replayed_change_sets())?;
+        } else {
+            let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+            self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)?;
+        }
         Ok(())
     }
 
