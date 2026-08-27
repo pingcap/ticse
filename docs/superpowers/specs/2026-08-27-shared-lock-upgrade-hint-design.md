@@ -85,20 +85,34 @@ The queue supplies the current pending upgrader and token when it consumes the h
 
 ## Hint production
 
-`SharedLockWriteKind` gains a `HolderRemoved` variant. Holder-removal call sites use this variant when they rewrite a non-empty shared wrapper after removing one holder. Shared-lock acquisition, holder metadata changes, and new wrapper creation retain their non-removal variants.
+`SharedLockMutation` describes the mutation that produced a non-empty shared-lock wrapper write:
+
+```rust
+/// Describes the mutation that produced a non-empty shared-lock wrapper write.
+pub(crate) enum SharedLockMutation {
+    /// Creates a wrapper containing its first holder.
+    NewWrapper,
+    /// Adds a holder or updates an existing holder.
+    HolderUpserted,
+    /// Removes a holder while leaving the wrapper non-empty.
+    HolderRemoved,
+}
+```
+
+Holder-removal call sites use `HolderRemoved` when they rewrite a non-empty shared wrapper after removing one holder. Shared-lock acquisition and holder metadata changes use `HolderUpserted`, while new wrapper creation uses `NewWrapper`. Final wrapper deletion bypasses this enum and continues through `delete_shared_lock_wrapper`.
 
 `MvccTxn::put_shared_locks` records a hint only when both conditions hold:
 
-- The write kind is `HolderRemoved`.
+- The mutation is `HolderRemoved`.
 - The resulting wrapper contains exactly one holder.
 
 The hint contains the key and the remaining holder's start timestamp. No other transition emits a hint.
 
-| Transition | Write classification | Result |
+| Transition | Mutation | Result |
 | --- | --- | --- |
 | New wrapper | `NewWrapper` | No hint |
-| Add a holder | `ExistingHolderStateChanged` | No hint |
-| Change an existing holder's state or metadata | `ExistingHolderStateChanged` | No hint |
+| Add a holder | `HolderUpserted` | No hint |
+| Change an existing holder's state or metadata | `HolderUpserted` | No hint |
 | Remove a holder and retain more than one holder | `HolderRemoved` | No hint |
 | Remove a holder and retain one holder | `HolderRemoved` | One hint for the remaining holder |
 | Delete the final holder and wrapper | Wrapper deletion path | No hint |

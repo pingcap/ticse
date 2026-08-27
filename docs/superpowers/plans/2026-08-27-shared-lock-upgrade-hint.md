@@ -84,7 +84,7 @@
   cargo test -p tikv --lib shared_lock_upgrade_hint -- --nocapture
   ```
 
-  Expected before implementation: compilation fails because `SharedLockUpgradeHint`, `SharedLockWriteKind::HolderRemoved`, `take_shared_lock_upgrade_hints`, and the queue consumer do not exist. If the filter misses a newly named test, run its full module path instead of broadening to the workspace.
+  Expected before implementation: compilation fails because `SharedLockUpgradeHint`, `SharedLockMutation::HolderRemoved`, `take_shared_lock_upgrade_hints`, and the queue consumer do not exist. If the filter misses a newly named test, run its full module path instead of broadening to the workspace.
 
 - [ ] **Implement the compact producer and migrate every `WriteResult` constructor.**
 
@@ -98,14 +98,18 @@
   }
 
   #[derive(Debug)]
-  pub(crate) enum SharedLockWriteKind {
+  /// Describes the mutation that produced a non-empty shared-lock wrapper write.
+  pub(crate) enum SharedLockMutation {
+      /// Creates a wrapper containing its first holder.
       NewWrapper,
-      ExistingHolderStateChanged,
+      /// Adds a holder or updates an existing holder.
+      HolderUpserted,
+      /// Removes a holder while leaving the wrapper non-empty.
       HolderRemoved,
   }
   ```
 
-  Replace `MvccTxn::lock_updates` with `shared_lock_upgrade_hints`, add `take_shared_lock_upgrade_hints`, and clear this vector in `MvccTxn::clear`. In `put_shared_locks`, record a hint only in the `HolderRemoved` arm when `shared_locks.len() == 1`; obtain the timestamp with `*shared_locks.iter_ts().next().unwrap()` before consuming or serializing the wrapper. Preserve `new_locks` only for `NewWrapper`. `ExistingHolderStateChanged` and `HolderRemoved` otherwise serialize the wrapper identically.
+  Replace `MvccTxn::lock_updates` with `shared_lock_upgrade_hints`, add `take_shared_lock_upgrade_hints`, and clear this vector in `MvccTxn::clear`. Change `put_shared_locks` to accept `mutation: SharedLockMutation`. Record a hint only in the `HolderRemoved` arm when `shared_locks.len() == 1`; obtain the timestamp with `*shared_locks.iter_ts().next().unwrap()` before consuming or serializing the wrapper. Preserve `new_locks` only for `NewWrapper`. `HolderUpserted` and `HolderRemoved` otherwise serialize the wrapper identically. Final wrapper deletion continues through `delete_shared_lock_wrapper` and does not use this enum.
 
   Remove `LockStateUpdate`, `LockPostState`, `LockStateSnapshot`, `MaterializedLockState`, `record_lock_state_update`, and all update recording from exclusive replacement and wrapper deletion. Export `SharedLockUpgradeHint` from `src/storage/mvcc/mod.rs` and replace `WriteResult.lock_updates` with `shared_lock_upgrade_hints` in `src/storage/txn/commands/mod.rs`.
 
@@ -113,9 +117,9 @@
 
 - [ ] **Classify only actual holder-removal rewrites as `HolderRemoved`.**
 
-  Change the non-empty wrapper rewrite after `remove_lock` in both branches of `src/storage/txn/actions/commit.rs`, both branches of `rollback_shared_lock` in `src/storage/txn/actions/check_txn_status.rs`, and `src/storage/txn/commands/pessimistic_rollback.rs` to `SharedLockWriteKind::HolderRemoved`. `cleanup`, `ResolveLock`, and `ResolveLockLite` inherit the classification through these actions.
+  Change the non-empty wrapper rewrite after `remove_lock` in both branches of `src/storage/txn/actions/commit.rs`, both branches of `rollback_shared_lock` in `src/storage/txn/actions/check_txn_status.rs`, and `src/storage/txn/commands/pessimistic_rollback.rs` to `SharedLockMutation::HolderRemoved`. `cleanup`, `ResolveLock`, and `ResolveLockLite` inherit the classification through these actions.
 
-  Leave shared acquisition, repeat acquisition/metadata refresh, prewrite, and shrink-only flag changes on `NewWrapper`, `ExistingHolderStateChanged`, or `put_shared_lock_flags`. They must not emit hints. Final wrapper deletion and shared-to-exclusive replacement must not emit hints.
+  Use `SharedLockMutation::NewWrapper` for new wrapper creation and `SharedLockMutation::HolderUpserted` for shared acquisition into an existing wrapper, repeat acquisition/metadata refresh, and prewrite. Shrink-only flag changes continue through `put_shared_lock_flags`. These paths must not emit hints. Final wrapper deletion and shared-to-exclusive replacement must not emit hints.
 
 - [ ] **Implement speculative queue consumption and scheduler ordering, then delete the generic mechanisms.**
 
@@ -329,8 +333,8 @@
 - [ ] Confirm producer classifications are narrow:
 
   ```bash
-  rg -n 'SharedLockWriteKind::HolderRemoved' src/storage
-  rg -n 'SharedLockWriteKind::ExistingHolderStateChanged' src/storage/txn/actions src/storage/txn/commands
+  rg -n 'SharedLockMutation::HolderRemoved' src/storage
+  rg -n 'SharedLockMutation::HolderUpserted' src/storage/txn/actions src/storage/txn/commands
   ```
 
   Manually verify `HolderRemoved` appears only after a successful holder removal and that acquisition/prewrite/metadata paths remain non-removal.
