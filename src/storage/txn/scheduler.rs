@@ -2156,13 +2156,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             new_res
         };
 
-        // A callback action lets a failpoint test observe and pause at this
-        // exact boundary. The test then switches the same failpoint to a
-        // `return` action before releasing the callback, so this immediately
-        // adjacent second evaluation exits without consuming an event.
-        fail_point!("scheduler_drop_write_event_stream", |_| ());
-        fail_point!("scheduler_drop_write_event_stream", |_| ());
-
         while let Some(ev) = res.next().await {
             match ev {
                 WriteEvent::Committed => {

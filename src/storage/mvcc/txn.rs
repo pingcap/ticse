@@ -70,7 +70,9 @@ pub(crate) enum SharedLockMutation {
 /// Identifies a holder-removal write that leaves one shared-lock holder.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SharedLockUpgradeHint {
+    /// Key whose shared-lock wrapper has been reduced to one holder.
     pub key: Key,
+    /// Start timestamp of the remaining holder used to validate the hint.
     pub sole_holder_start_ts: TimeStamp,
 }
 
@@ -149,6 +151,7 @@ impl MvccTxn {
         std::mem::take(&mut self.new_locks)
     }
 
+    /// Drains the shared-lock upgrade hints collected since the last call.
     pub fn take_shared_lock_upgrade_hints(&mut self) -> Vec<SharedLockUpgradeHint> {
         std::mem::take(&mut self.shared_lock_upgrade_hints)
     }

@@ -253,6 +253,7 @@ impl LockManager for MockLockManager {
 }
 
 impl MockLockManager {
+    /// Returns the cumulative number of wait-for events recorded by the mock.
     pub fn update_wait_for_event_count(&self) -> usize {
         self.update_wait_for_event_count.load(Ordering::Relaxed)
     }
@@ -281,6 +282,9 @@ impl MockLockManager {
     }
 
     #[cfg(test)]
+    /// Returns whether a tracked waiter was registered as a lock upgrade.
+    ///
+    /// Returns `None` when the token is no longer tracked by the mock.
     pub fn is_lock_upgrade(&self, token: LockWaitToken) -> Option<bool> {
         self.waiters
             .lock()

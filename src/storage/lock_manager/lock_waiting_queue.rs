@@ -834,7 +834,7 @@ impl<L: LockManager> LockWaitQueues<L> {
 mod tests {
     use std::{
         sync::{
-            Barrier, Mutex,
+            Mutex,
             mpsc::{Receiver, RecvTimeoutError, channel},
         },
         thread,
@@ -843,7 +843,8 @@ mod tests {
 
     use super::*;
     use crate::storage::{
-        ErrorInner as StorageErrorInner, PessimisticLockKeyResult, StorageCallback,
+        ErrorInner as StorageErrorInner, PessimisticLockKeyResult, PessimisticLockResults,
+        StorageCallback,
         errors::SharedError,
         lock_manager::{MockLockManager, WaitTimeout, lock_wait_context::LockWaitContext},
         txn::ErrorInner as TxnErrorInner,
@@ -873,6 +874,12 @@ mod tests {
     struct TestLockWaitEntryHandle {
         token: LockWaitToken,
         wake_up_rx: Receiver<Result<PessimisticLockKeyResult, SharedError>>,
+        cancel_cb: Box<dyn FnOnce()>,
+    }
+
+    struct TestUpgradeWaitRequestHandle {
+        request_rx:
+            Receiver<crate::storage::Result<crate::storage::Result<PessimisticLockResults>>>,
         cancel_cb: Box<dyn FnOnce()>,
     }
 
@@ -1038,6 +1045,68 @@ mod tests {
             entry.is_lock_upgrade = true;
             self.push_lock_wait(entry, lock_info_pb);
             handle
+        }
+
+        fn mock_upgrade_wait_with_request_callback(
+            &self,
+            key: &[u8],
+            start_ts: impl Into<TimeStamp>,
+            encountered_lock_ts: impl Into<TimeStamp>,
+        ) -> TestUpgradeWaitRequestHandle {
+            let start_ts = start_ts.into();
+            let mut lock_info_pb = self.make_lock_info_pb(key, encountered_lock_ts);
+            lock_info_pb.set_lock_type(kvrpcpb::Op::SharedLock);
+
+            let mut holder = self.make_lock_info_pb(key, start_ts);
+            holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+            lock_info_pb.set_shared_lock_infos(vec![holder].into());
+
+            let token = self.inner.lock_mgr.allocate_token();
+            let (request_tx, request_rx) = channel();
+            let request_cb = StorageCallback::PessimisticLock(Box::new(move |res| {
+                request_tx.send(res).unwrap()
+            }));
+            let wait_ctx =
+                LockWaitContext::new(Key::from_raw(key), self.clone(), token, request_cb, false);
+            let cancel_cb = wait_ctx.get_callback_for_cancellation();
+            let cancel_lock_info = lock_info_pb.clone();
+            let cancel = move || {
+                cancel_cb(StorageError::from(TxnError::from(MvccError::from(
+                    MvccErrorInner::KeyIsLocked(cancel_lock_info),
+                ))))
+            };
+            let key = Key::from_raw(key);
+            let lock_wait_entry = Box::new(LockWaitEntry {
+                key: key.clone(),
+                lock_hash: key.gen_hash(),
+                parameters: PessimisticLockParameters {
+                    pb_ctx: Default::default(),
+                    primary: key.to_raw().unwrap(),
+                    start_ts,
+                    lock_ttl: 1000,
+                    for_update_ts: start_ts,
+                    wait_timeout: Some(WaitTimeout::Default),
+                    return_values: false,
+                    min_commit_ts: 0.into(),
+                    check_existence: false,
+                    is_first_lock: false,
+                    lock_only_if_exists: false,
+                    allow_lock_with_conflict: false,
+                },
+                should_not_exist: false,
+                is_shared_lock: false,
+                is_lock_upgrade: true,
+                lock_wait_token: token,
+                req_states: wait_ctx.get_shared_states().clone(),
+                legacy_wake_up_index: None,
+                key_cb: Some(SyncWrapper::new(wait_ctx.get_callback_for_blocked_key())),
+            });
+            assert!(self.push_lock_wait(lock_wait_entry, lock_info_pb));
+
+            TestUpgradeWaitRequestHandle {
+                request_rx,
+                cancel_cb: Box::new(cancel),
+            }
         }
 
         /// Pop an entry from the queue of the specified key, but do not create
@@ -1719,32 +1788,54 @@ mod tests {
     #[test]
     fn test_upgrade_hint_races_with_cancellation_by_exact_token() {
         let queues = LockWaitQueues::new(MockLockManager::new());
-        let upgrader = queues.mock_upgrade_wait(b"k-cancel-hint", 10, 5);
-        let TestLockWaitEntryHandle {
-            wake_up_rx,
+        let TestUpgradeWaitRequestHandle {
+            request_rx,
             cancel_cb,
-            ..
-        } = upgrader;
-        let barrier = Arc::new(Barrier::new(2));
-        let consumer_queues = queues.clone();
-        let consumer_barrier = barrier.clone();
+        } = queues.mock_upgrade_wait_with_request_callback(b"k-cancel-hint", 10, 5);
 
-        let consumer = thread::spawn(move || {
-            consumer_barrier.wait();
-            consumer_queues
-                .consume_shared_lock_upgrade_hints(vec![upgrade_hint(b"k-cancel-hint", 10)]);
-        });
-        barrier.wait();
         cancel_cb();
-        consumer.join().unwrap();
+        queues.consume_shared_lock_upgrade_hints(vec![upgrade_hint(b"k-cancel-hint", 10)]);
 
-        wake_up_rx
+        let err = request_rx
             .recv_timeout(Duration::from_secs(1))
-            .expect("either cancellation or the exact-token hint must finish the waiter")
+            .expect("cancellation should finish the request")
             .unwrap_err();
-        wake_up_rx.try_recv().unwrap_err();
+        assert!(matches!(
+            &*err.0,
+            StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                box MvccErrorInner::KeyIsLocked(_),
+            ))))
+        ));
         assert!(queues.pending_upgrader(b"k-cancel-hint").is_none());
         assert_eq!(queues.entry_count(), 0);
+        assert!(queues.is_empty());
+
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let TestUpgradeWaitRequestHandle {
+            request_rx,
+            cancel_cb,
+        } = queues.mock_upgrade_wait_with_request_callback(b"k-cancel-hint", 10, 5);
+
+        queues.consume_shared_lock_upgrade_hints(vec![upgrade_hint(b"k-cancel-hint", 10)]);
+        cancel_cb();
+
+        let err = request_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("matching upgrade hint should finish the request")
+            .unwrap_err();
+        expect_write_conflict(&err, 0, 0);
+        assert!(matches!(
+            &*err.0,
+            StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                box MvccErrorInner::WriteConflict {
+                    reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
+                    ..
+                },
+            ))))
+        ));
+        assert!(queues.pending_upgrader(b"k-cancel-hint").is_none());
+        assert_eq!(queues.entry_count(), 0);
+        assert!(queues.is_empty());
     }
 
     #[test]
