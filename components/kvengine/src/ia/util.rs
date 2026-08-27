@@ -617,7 +617,6 @@ pub struct IaConfig {
     pub table_meta_mtime_interval: ReadableDuration,
     #[online_config(skip)]
     pub dynamic_capacity: bool,
-    #[online_config(skip)]
     pub cache_cap_to_total_data_size_ratio: f64,
 
     #[online_config(skip)]

@@ -61,6 +61,15 @@ pub(crate) fn small_queue_capacity_floor(segment_size: i64) -> i64 {
     segment_size * SMALL_QUEUE_MIN_SEGMENT_COUNT
 }
 
+pub(crate) fn validate_cache_capacity_ratio(ratio: f64) -> Result<()> {
+    if !ratio.is_finite() || ratio < 0.0 {
+        return Err(Error::IaMgr(format!(
+            "ia.cache-cap-to-total-data-size-ratio must be finite and non-negative, got {ratio}"
+        )));
+    }
+    Ok(())
+}
+
 /// `buf` can be empty, which means to request the specified range of data but
 /// do not actually read it. Used to prefetch segments from remote.
 pub(crate) struct ReadAt<'a> {
@@ -213,7 +222,10 @@ pub struct IaManagerOptions {
 
     pub table_meta_mtime_interval: Duration,
 
-    /// Whether to enable dynamic capacity adjustment.
+    /// Whether to use dynamic-capacity initialization, manifest restore, and
+    /// memory/disk-cap update behavior. This does not gate data-size reports or
+    /// ratio updates. Callers that disable it and never report IA data size
+    /// retain fixed queue capacities.
     pub dynamic_capacity: bool,
 
     /// The ratio of cache capacity to total data size.
@@ -256,6 +268,11 @@ impl IaManagerOptions {
             self.main_queue.cap
         }
     }
+}
+
+struct CacheCapacityState {
+    ratio: f64,
+    total_data_size: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -322,6 +339,10 @@ impl IaManager {
             Arc::new(Semaphore::new(local_segment_memory_cap as usize));
         let small_queue_max_cap = opts.small_queue.cap;
         let main_queue_max_cap = opts.main_queue.cap;
+        let cache_capacity_state = CacheCapacityState {
+            ratio: opts.cache_cap_to_total_data_size_ratio,
+            total_data_size: None,
+        };
 
         let core = Arc::new(IaManagerCore {
             opts,
@@ -332,7 +353,7 @@ impl IaManager {
             loading_segments: Default::default(),
             segments,
             table_metas: Default::default(),
-            queue_cap_update_lock: Mutex::new(()),
+            cache_capacity_state: Mutex::new(cache_capacity_state),
             small_queue_cap,
             main_queue_cap,
             small_queue_max_cap: AtomicI64::new(small_queue_max_cap),
@@ -366,6 +387,20 @@ impl IaManager {
     ) -> Result<()> {
         self.core.update_cache_capacity(mem_cap, disk_cap)
     }
+
+    /// Update the ratio between the IA cache capacity and the latest reported
+    /// local IA data size.
+    pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
+        self.core.update_cache_capacity_ratio(ratio)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_queue_capacities(&self) -> (i64, i64) {
+        (
+            self.core.small_queue_cap.load(Ordering::Relaxed),
+            self.core.main_queue_cap.load(Ordering::Relaxed),
+        )
+    }
 }
 
 pub struct IaManagerCore {
@@ -380,8 +415,9 @@ pub struct IaManagerCore {
 
     table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
 
-    // Serializes updates to queue capacities.
-    queue_cap_update_lock: Mutex<()>,
+    // Serializes the data-size sample, ratio, and all queue-capacity updates so
+    // a concurrent notification cannot overwrite a newer online ratio update.
+    cache_capacity_state: Mutex<CacheCapacityState>,
 
     // Live S3-FIFO queue capacities after dynamic adjustment. Unlike the max
     // caps below, these change when the total IA data size changes.
@@ -454,7 +490,9 @@ impl IaManagerCore {
 
     fn init_from_manifest(&self, manifest: &Manifest) {
         info!("init from manifest: {:?}", manifest);
-        self.adjust_queue_cap(manifest.main_queue_cap);
+        if self.opts.dynamic_capacity {
+            self.adjust_queue_cap(manifest.main_queue_cap);
+        }
     }
 
     // TODO: take snapshot for queue & restore from it.
@@ -677,7 +715,7 @@ impl IaManagerCore {
         self.local_segment_memory_cap.load(Ordering::Relaxed)
     }
 
-    // Called while holding `queue_cap_update_lock`. Growing is safe because
+    // Called while holding `cache_capacity_state`. Growing is safe because
     // Tokio semaphores support adding permits. Shrinking would need to revoke
     // permits that may already be held, so the admission limit intentionally
     // stays at its high-water mark while the queue trim enforces the live cap.
@@ -901,16 +939,15 @@ impl IaManagerCore {
     }
 
     pub fn notify_total_data_size(&self, total_data_size: u64) {
-        let main_queue_cap =
-            (total_data_size as f64 * self.opts.cache_cap_to_total_data_size_ratio) as i64;
-        self.adjust_queue_cap(main_queue_cap);
+        let mut state = self.cache_capacity_state.lock();
+        state.total_data_size = Some(total_data_size);
+        let desired_main_queue_cap = Self::desired_main_queue_cap(total_data_size, state.ratio);
+        self.adjust_queue_cap_locked(desired_main_queue_cap);
+        drop(state);
         self.persist_manifest();
     }
 
     /// Update the IA cache queue capacity limits.
-    ///
-    /// With dynamic capacity, lower limits shrink the live queues immediately;
-    /// higher limits take effect on the next total-data-size notification.
     pub fn update_cache_capacity(
         &self,
         mem_cap: AbsoluteOrPercentSize,
@@ -926,6 +963,29 @@ impl IaManagerCore {
         self.update_queue_cap_limits(small_queue_max_cap, main_queue_max_cap)?;
         self.persist_manifest();
         Ok(())
+    }
+
+    /// Update the IA cache ratio and immediately recompute live queue
+    /// capacities when a local IA data-size sample is available.
+    pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
+        validate_cache_capacity_ratio(ratio)?;
+
+        let mut state = self.cache_capacity_state.lock();
+        let old_ratio = state.ratio;
+        state.ratio = ratio;
+        if let Some(total_data_size) = state.total_data_size {
+            let desired_main_queue_cap = Self::desired_main_queue_cap(total_data_size, ratio);
+            self.adjust_queue_cap_locked(desired_main_queue_cap);
+        }
+        drop(state);
+        self.persist_manifest();
+        info!("update IA cache capacity ratio: {}->{}", old_ratio, ratio);
+        Ok(())
+    }
+
+    #[inline]
+    fn desired_main_queue_cap(total_data_size: u64, ratio: f64) -> i64 {
+        (total_data_size as f64 * ratio) as i64
     }
 
     fn cache_cap_to_i64(name: &str, cap: u64) -> Result<i64> {
@@ -947,7 +1007,7 @@ impl IaManagerCore {
                 "IA cache capacity must be positive, small: {small_queue_max_cap}, main: {main_queue_max_cap}",
             )));
         }
-        let _guard = self.queue_cap_update_lock.lock();
+        let state = self.cache_capacity_state.lock();
         // Grow admission before exposing a larger live small-queue cap. The
         // admission high-water mark is intentionally not reduced on shrink.
         self.grow_local_segment_memory_cap(small_queue_max_cap)?;
@@ -966,6 +1026,9 @@ impl IaManagerCore {
                     .load(Ordering::Relaxed)
                     .min(main_queue_max_cap),
             )
+        } else if let Some(total_data_size) = state.total_data_size {
+            let desired_main_queue_cap = Self::desired_main_queue_cap(total_data_size, state.ratio);
+            self.calc_queue_caps(desired_main_queue_cap)
         } else {
             (small_queue_max_cap, main_queue_max_cap)
         };
@@ -981,7 +1044,11 @@ impl IaManagerCore {
     }
 
     fn adjust_queue_cap(&self, desired_main_queue_cap: i64) {
-        let _guard = self.queue_cap_update_lock.lock();
+        let _guard = self.cache_capacity_state.lock();
+        self.adjust_queue_cap_locked(desired_main_queue_cap);
+    }
+
+    fn adjust_queue_cap_locked(&self, desired_main_queue_cap: i64) {
         let (small_cap, main_cap) = self.calc_queue_caps(desired_main_queue_cap);
         self.set_queue_caps_locked(small_cap, main_cap);
     }
@@ -1008,9 +1075,6 @@ impl IaManagerCore {
     fn calc_queue_caps(&self, desired_main_queue_cap: i64) -> (i64, i64) {
         let main_queue_max_cap = self.main_queue_max_cap.load(Ordering::Relaxed);
         let small_queue_max_cap = self.small_queue_max_cap.load(Ordering::Relaxed);
-        if !self.opts.dynamic_capacity {
-            return (small_queue_max_cap, main_queue_max_cap);
-        }
 
         let main_cap = desired_main_queue_cap.clamp(
             self.main_queue_min_cap(main_queue_max_cap),
@@ -1029,20 +1093,12 @@ impl IaManagerCore {
 
     #[inline]
     fn small_queue_min_cap(&self, max_cap: i64) -> i64 {
-        if self.opts.dynamic_capacity {
-            small_queue_capacity_floor(self.opts.segment_size).min(max_cap)
-        } else {
-            max_cap
-        }
+        small_queue_capacity_floor(self.opts.segment_size).min(max_cap)
     }
 
     #[inline]
     fn main_queue_min_cap(&self, max_cap: i64) -> i64 {
-        if self.opts.dynamic_capacity {
-            (self.opts.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT).min(max_cap)
-        } else {
-            max_cap
-        }
+        (self.opts.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT).min(max_cap)
     }
 
     fn persist_manifest(&self) {
@@ -1338,6 +1394,73 @@ pub mod tests {
 
         let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
         assert_eq!(manifest1, manifest);
+    }
+
+    #[test]
+    fn test_dynamic_capacity_controls_manifest_restore() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let dir = tempfile::tempdir().unwrap();
+        Manifest {
+            main_queue_cap: 256,
+        }
+        .persist_to_path(dir.path())
+        .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![dir.path().to_path_buf()],
+                    cap: 1000,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .build()
+            .unwrap();
+
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let dir = tempfile::tempdir().unwrap();
+        Manifest {
+            main_queue_cap: 500,
+        }
+        .persist_to_path(dir.path())
+        .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![dir.path().to_path_buf()],
+                    cap: 1000,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .build()
+            .unwrap();
+
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (64, 500));
     }
 
     #[test]
@@ -2197,6 +2320,64 @@ pub mod tests {
         mgr.core.notify_total_data_size(10_000);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
+    }
+
+    #[test]
+    fn test_cache_capacity_ratio_is_independent_of_dynamic_capacity() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1000,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .cache_cap_to_total_data_size_ratio(1.0)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        // A fixed-capacity caller keeps its configured caps until it reports
+        // IA data size, even if the ratio is updated first.
+        mgr.update_cache_capacity_ratio(0.5).unwrap();
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
+
+        mgr.notify_total_data_size(1000);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 500);
+
+        // Ratio changes recompute from the latest size sample immediately in
+        // both directions, without consulting dynamic_capacity.
+        mgr.update_cache_capacity_ratio(0.1).unwrap();
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 256);
+        mgr.update_cache_capacity_ratio(0.75).unwrap();
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 75);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 750);
+
+        assert!(mgr.update_cache_capacity_ratio(f64::NAN).is_err());
+        mgr.notify_total_data_size(400);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 300);
+
+        // Once a nominally static caller reports data size, later max-cap
+        // changes also preserve the ratio-derived live capacity.
+        mgr.core.update_queue_cap_limits(80, 400).unwrap();
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 300);
     }
 
     #[test]

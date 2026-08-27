@@ -1355,10 +1355,20 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- IA cache cap updates refresh the small/main queue max caps. Static live caps
-  change immediately. Dynamic cap reductions immediately clamp the current
-  live caps and schedule a queue trim; increases take effect on the next
-  total-data-size notification.
+- `dynamic-capacity` continues to control initialization, manifest restore,
+  and memory/disk-cap update behavior. Callers such as cloud worker disable it
+  and keep fixed queue caps because they do not report IA data size. TiKV
+  server enables it and reports the local IA data size to drive cache sizing.
+- `cache-cap-to-total-data-size-ratio` is independent of `dynamic-capacity`.
+  Once a caller reports IA data size, an online ratio change immediately
+  recomputes both live queue caps from the latest sample; reductions schedule a
+  queue trim. Before the first sample, the new ratio is retained for the next
+  notification without changing fixed-capacity callers.
+- IA memory/disk cap updates refresh the small/main queue max caps. Dynamic cap
+  reductions immediately clamp the current live caps and schedule a queue
+  trim; increases take effect on the next total-data-size notification. Static
+  callers without a data-size sample continue to replace their live caps
+  immediately.
 - Online memory-cap updates must be at least `64 * segment-size`, matching the
   dynamic small-queue floor. Startup keeps the existing behavior, and a
   disk-only update does not revalidate an unchanged memory cap.

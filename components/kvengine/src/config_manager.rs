@@ -15,7 +15,10 @@ use crate::{
     config::Config as KvEngineConfig,
     context::IaCtx,
     ia::{
-        manager::{SMALL_QUEUE_MIN_SEGMENT_COUNT, small_queue_capacity_floor},
+        manager::{
+            SMALL_QUEUE_MIN_SEGMENT_COUNT, small_queue_capacity_floor,
+            validate_cache_capacity_ratio,
+        },
         transition::TransitionLimiter,
     },
     options::Options,
@@ -30,6 +33,7 @@ pub struct KvEngineConfigManager {
 #[derive(Default)]
 struct IaSideEffects {
     cache_capacity: Option<(AbsoluteOrPercentSize, AbsoluteOrPercentSize)>,
+    cache_capacity_ratio: Option<f64>,
     remote_read_max_throughput: Option<ReadableSize>,
     local_write_max_throughput: Option<ReadableSize>,
     transition_max_throughput: Option<ReadableSize>,
@@ -60,6 +64,12 @@ impl KvEngineConfigManager {
         let mut ia_change = ia_change.clone();
         let mem_cap_changed = ia_change.remove("mem_cap").is_some();
         let disk_cap_changed = ia_change.remove("disk_cap").is_some();
+        let cache_capacity_ratio = ia_change
+            .remove("cache_cap_to_total_data_size_ratio")
+            .map(|_| new_config.ia.cache_cap_to_total_data_size_ratio);
+        if let Some(ratio) = cache_capacity_ratio {
+            validate_cache_capacity_ratio(ratio)?;
+        }
         if mem_cap_changed {
             let mem_cap = new_config.ia.mem_cap.as_memory_size();
             let min_mem_cap = small_queue_capacity_floor(new_config.ia.segment_size);
@@ -115,6 +125,7 @@ impl KvEngineConfigManager {
         Ok(Some(IaSideEffects {
             cache_capacity: (mem_cap_changed || disk_cap_changed)
                 .then_some((new_config.ia.mem_cap, new_config.ia.disk_cap)),
+            cache_capacity_ratio,
             remote_read_max_throughput,
             local_write_max_throughput,
             transition_max_throughput,
@@ -129,6 +140,9 @@ impl KvEngineConfigManager {
                 if let Some((mem_cap, disk_cap)) = side_effects.cache_capacity {
                     ia_mgr.update_cache_capacity(mem_cap, disk_cap)?;
                 }
+                if let Some(ratio) = side_effects.cache_capacity_ratio {
+                    ia_mgr.update_cache_capacity_ratio(ratio)?;
+                }
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
                     ia_mgr.update_remote_read_rate_limit(max_throughput);
                 }
@@ -137,7 +151,9 @@ impl KvEngineConfigManager {
                 }
             }
             IaCtx::Disabled(_) => {
-                if side_effects.cache_capacity.is_some() {
+                if side_effects.cache_capacity.is_some()
+                    || side_effects.cache_capacity_ratio.is_some()
+                {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "IA cache capacity can not be updated because IA is disabled",
@@ -303,6 +319,7 @@ mod tests {
             .segment_size(cfg.ia.segment_size)
             .dfs_concurrency(1, 1)
             .dynamic_capacity(cfg.ia.dynamic_capacity)
+            .cache_cap_to_total_data_size_ratio(cfg.ia.cache_cap_to_total_data_size_ratio)
             .build()
             .unwrap();
         let ia_mgr =
@@ -382,6 +399,54 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{err:?}").contains("capacity: 64"));
+    }
+
+    #[test]
+    fn test_dispatch_updates_cache_capacity_ratio_with_dynamic_capacity_disabled() {
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = 1;
+        cfg.ia.mem_cap = 100_u64.into();
+        cfg.ia.disk_cap = 1000_u64.into();
+        cfg.ia.dynamic_capacity = false;
+        cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
+        let (track, mut manager, ia_mgr) = new_enabled_manager(cfg.clone(), 100, 1000);
+
+        ia_mgr.notify_total_data_size(1000);
+        let mut reduced = cfg.clone();
+        reduced.ia.cache_cap_to_total_data_size_ratio = 0.1;
+        manager.dispatch(cfg.diff(&reduced)).unwrap();
+
+        assert_eq!(track.value().ia.cache_cap_to_total_data_size_ratio, 0.1);
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 256));
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_cache_capacity_ratio_without_side_effects() {
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = 1;
+        cfg.ia.mem_cap = 100_u64.into();
+        cfg.ia.disk_cap = 1000_u64.into();
+        cfg.ia.dynamic_capacity = false;
+        cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
+        let (track, mut manager, ia_mgr) = new_enabled_manager(cfg.clone(), 100, 1000);
+        ia_mgr.notify_total_data_size(1000);
+
+        let mut invalid = cfg.clone();
+        invalid.ia.mem_cap = 80_u64.into();
+        invalid.ia.disk_cap = 800_u64.into();
+        invalid.ia.cache_cap_to_total_data_size_ratio = -0.1;
+        let err = manager.dispatch(cfg.diff(&invalid)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cache-cap-to-total-data-size-ratio")
+        );
+        assert_eq!(*track.value(), cfg);
+        assert_eq!(ia_mgr.cache_queue_capacities(), (100, 1000));
+
+        // The runtime ratio and max caps remain unchanged after validation
+        // fails.
+        ia_mgr.notify_total_data_size(800);
+        assert_eq!(ia_mgr.cache_queue_capacities(), (80, 800));
     }
 
     #[test]
@@ -509,6 +574,18 @@ mod tests {
                 .contains("IA cache capacity can not be updated because IA is disabled"),
             "expected reject for disabled IA cache update, got: {}",
             err
+        );
+        assert_eq!(*track.value(), snapshot_before);
+
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "cache_cap_to_total_data_size_ratio".to_string(),
+            ConfigValue::F64(0.5),
+        );
+        let err = mgr.dispatch(change_ia(ia_change)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("IA cache capacity can not be updated because IA is disabled")
         );
         assert_eq!(*track.value(), snapshot_before);
     }
