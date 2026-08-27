@@ -62,7 +62,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Rollback {
             released_locks.push(released_lock);
         }
 
-        let lock_updates = txn.take_lock_updates();
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Rollback);
@@ -76,7 +76,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Rollback {
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
-            lock_updates,
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],

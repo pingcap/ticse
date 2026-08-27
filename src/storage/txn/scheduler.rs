@@ -96,7 +96,9 @@ use crate::{
             lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
         },
         metrics::*,
-        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockStateUpdate, ReleasedLock},
+        mvcc::{
+            Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock, SharedLockUpgradeHint,
+        },
         txn::{
             Error, ProcessResult,
             async_batch_resolve_lock::{
@@ -1317,7 +1319,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         pipelined: bool,
         async_apply_prewrite: bool,
         new_acquired_locks: Vec<kvrpcpb::LockInfo>,
-        lock_updates: Vec<LockStateUpdate>,
         known_txn_status: Vec<(TimeStamp, TimeStamp)>,
         tag: CommandKind,
     ) {
@@ -1356,11 +1357,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let tctx = self.inner.dequeue_task_context(cid);
-        // Dequeuing removes scheduler bookkeeping but does not release `tctx.lock`.
-        // Finalize wrapper state while that same-key latch is still held, before any
-        // callback can cause a retry or the normal latch-release path can run.
-        self.on_lock_state_updates_finished(lock_updates, &result);
-
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
         // guaranteed that the proposed or committed callback is surely invoked, which
@@ -1501,22 +1497,26 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     #[cfg(any(test, debug_assertions))]
-    fn lock_state_updates_are_latched(lock: &Lock, updates: &[LockStateUpdate]) -> bool {
+    fn shared_lock_upgrade_hints_are_latched(lock: &Lock, hints: &[SharedLockUpgradeHint]) -> bool {
         lock.acquired()
-            && updates.iter().all(|update| {
+            && hints.iter().all(|hint| {
                 lock.required_hashes
-                    .binary_search(&Lock::hash(update.key()))
+                    .binary_search(&Lock::hash(&hint.key))
                     .is_ok()
             })
     }
 
     #[cfg(any(test, debug_assertions))]
-    fn debug_assert_lock_state_updates_latched(&self, cid: u64, updates: &[LockStateUpdate]) {
+    fn debug_assert_shared_lock_upgrade_hints_latched(
+        &self,
+        cid: u64,
+        hints: &[SharedLockUpgradeHint],
+    ) {
         let slot = self.inner.get_task_slot(cid);
         let task = slot.get(&cid).expect("write task must remain registered");
         debug_assert!(
-            Self::lock_state_updates_are_latched(&task.lock, updates),
-            "lock state updates must be covered by acquired same-key latches"
+            Self::shared_lock_upgrade_hints_are_latched(&task.lock, hints),
+            "shared-lock upgrade hints must be covered by acquired same-key latches"
         );
     }
 
@@ -1581,6 +1581,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         resumable_wake_up_list
     }
 
+    fn on_shared_lock_upgrade_hints_and_release_locks(
+        &self,
+        hints: Vec<SharedLockUpgradeHint>,
+        released_locks: ReleasedLocks,
+    ) -> SVec<Box<LockWaitEntry>> {
+        self.inner
+            .lock_wait_queues
+            .consume_shared_lock_upgrade_hints(hints);
+        if released_locks.is_empty() {
+            smallvec![]
+        } else {
+            self.on_release_locks(released_locks)
+        }
+    }
+
     fn on_acquired_locks_finished(&self, new_acquired_locks: Vec<kvrpcpb::LockInfo>) {
         if new_acquired_locks.is_empty() || self.inner.lock_wait_queues.is_empty() {
             return;
@@ -1588,36 +1603,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         self.inner
             .lock_wait_queues
             .update_lock_wait(new_acquired_locks);
-    }
-
-    fn on_lock_state_updates_finished(
-        &self,
-        lock_updates: Vec<LockStateUpdate>,
-        write_result: &EngineResult<()>,
-    ) {
-        if lock_updates.is_empty() || self.inner.lock_wait_queues.is_empty() {
-            return;
-        }
-
-        match write_result {
-            Ok(()) => self
-                .inner
-                .lock_wait_queues
-                .apply_lock_state_updates(lock_updates),
-            Err(err) if Self::is_undetermined_error(err) => {
-                // Either the old or new wrapper may be durable. Do not install the
-                // staged holder set or infer lock loss; retry only the affected
-                // pending upgrader so its next MVCC read determines the truth.
-                self.inner
-                    .lock_wait_queues
-                    .retry_pending_upgraders(lock_updates);
-            }
-            Err(_) => {
-                // A determined failure did not make the staged wrapper mutation
-                // durable, so retaining the waiting queue's previous view is
-                // the only state transition required.
-            }
-        }
     }
 
     fn wake_up_legacy_pessimistic_locks(
@@ -1854,7 +1839,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_info,
             released_locks,
             new_acquired_locks,
-            mut lock_updates,
+            shared_lock_upgrade_hints,
             lock_guards,
             response_policy,
             known_txn_status,
@@ -1915,29 +1900,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
         }
 
-        // `released_locks` are retry hints: the same-key latch prevents a retried
-        // command from reading until this writer finishes, so a failed release simply
-        // re-reads the old lock. `lock_updates` are stronger because they can install
-        // holder metadata or complete a pending upgrader; keep them owned until the
-        // engine supplies a `Finished` outcome.
-        //
-        // All lock-info handling, including enqueuing the current command's waiter
-        // and resumed-waiter reinsertion, is complete before this point. The task
-        // remains registered and still owns all command latches, so its updates can
-        // be safely reduced to keys with an interested waiter.
+        // All lock-info handling is complete and the task still owns every command
+        // latch. Consume upgrade hints before ordinary releases so a same-batch final
+        // wrapper deletion cannot finish the pending upgrader's token first.
         #[cfg(any(test, debug_assertions))]
-        scheduler.debug_assert_lock_state_updates_latched(cid, &lock_updates);
-        scheduler
-            .inner
-            .lock_wait_queues
-            .retain_final_updates_for_waiting_keys(&mut lock_updates);
-        fail_point!("after_lock_state_update_filter");
-
-        let woken_up_resumable_entries = if !released_locks.is_empty() {
-            scheduler.on_release_locks(released_locks)
-        } else {
-            smallvec![]
-        };
+        scheduler.debug_assert_shared_lock_upgrade_hints_latched(cid, &shared_lock_upgrade_hints);
+        let woken_up_resumable_entries = scheduler.on_shared_lock_upgrade_hints_and_release_locks(
+            shared_lock_upgrade_hints,
+            released_locks,
+        );
 
         if !woken_up_resumable_entries.is_empty() {
             scheduler
@@ -1954,7 +1925,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 false,
                 false,
                 new_acquired_locks,
-                lock_updates,
                 known_txn_status,
                 tag,
             );
@@ -1997,7 +1967,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 false,
                 false,
                 new_acquired_locks,
-                lock_updates,
                 known_txn_status,
                 tag,
             );
@@ -2252,7 +2221,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         pipelined,
                         is_async_apply_prewrite,
                         new_acquired_locks,
-                        lock_updates,
                         known_txn_status,
                         tag,
                     );
@@ -2273,10 +2241,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
         }
         // A closed stream without `Finished` leaves the write outcome unknown.
-        // Keep the task context and its latches in place: applying
-        // staged lock state could publish a write that never happened,
-        // while retrying a pending upgrader and releasing the latch
-        // could let it read before an in-flight write settles.
+        // Keep the task context and its latches in place so any speculative
+        // callback-triggered request remains serialized behind this write.
     }
 
     /// Returns whether it succeeds to write pessimistic locks to the in-memory
@@ -2706,12 +2672,8 @@ mod tests {
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
-    use tikv_util::{
-        codec::bytes::BytesEncoder, config::ReadableSize, future::paired_future_callback,
-    };
-    use txn_types::{
-        Key, PessimisticLock, TimeStamp, decode_lock_start_ts, parse_lock, parse_non_shared_lock,
-    };
+    use tikv_util::{config::ReadableSize, future::paired_future_callback};
+    use txn_types::{Key, PessimisticLock, TimeStamp};
 
     use super::*;
     use crate::{
@@ -2741,14 +2703,16 @@ mod tests {
     #[derive(Clone)]
     struct ScriptedWriteEngine {
         inner: TestKvEngine,
-        stream_closed: Arc<AtomicBool>,
+        finish_write: Arc<tokio::sync::Notify>,
+        write_started: Arc<AtomicBool>,
     }
 
     impl ScriptedWriteEngine {
         fn new(inner: TestKvEngine) -> Self {
             Self {
                 inner,
-                stream_closed: Arc::new(AtomicBool::new(false)),
+                finish_write: Arc::new(tokio::sync::Notify::new()),
+                write_started: Arc::new(AtomicBool::new(false)),
             }
         }
     }
@@ -2784,17 +2748,19 @@ mod tests {
             _on_applied: Option<tikv_kv::OnAppliedCb>,
             _tracker: Option<TrackerToken>,
         ) -> Self::WriteRes {
-            let stream_closed = self.stream_closed.clone();
+            self.write_started.store(true, Ordering::SeqCst);
+            let finish_write = self.finish_write.clone();
             Box::pin(futures::stream::unfold(
-                (0, stream_closed),
-                |(event_index, stream_closed)| async move {
+                (0, finish_write),
+                |(event_index, finish_write)| async move {
                     match event_index {
-                        0 => Some((WriteEvent::Proposed, (1, stream_closed))),
-                        1 => Some((WriteEvent::Committed, (2, stream_closed))),
-                        _ => {
-                            stream_closed.store(true, Ordering::SeqCst);
-                            None
+                        0 => Some((WriteEvent::Proposed, (1, finish_write))),
+                        1 => Some((WriteEvent::Committed, (2, finish_write))),
+                        2 => {
+                            finish_write.notified().await;
+                            Some((WriteEvent::Finished(Ok(())), (3, finish_write)))
                         }
+                        _ => None,
                     }
                 },
             ))
@@ -2837,89 +2803,58 @@ mod tests {
         (new_test_scheduler_with_engine(engine.clone()), engine)
     }
 
-    fn lazy_deleted_update(key: Key) -> LockStateUpdate {
-        let mut txn = MvccTxn::new(
-            TimeStamp::zero(),
-            ConcurrencyManager::new(TimeStamp::zero()),
+    fn push_test_waiter<E: Engine>(
+        scheduler: &Scheduler<E, MockLockManager>,
+        key: &Key,
+        start_ts: TimeStamp,
+        is_lock_upgrade: bool,
+        resumable: bool,
+    ) -> (
+        LockWaitToken,
+        std_mpsc::Receiver<Result<PessimisticLockKeyResult, crate::storage::errors::SharedError>>,
+    ) {
+        let token = scheduler.inner.lock_mgr.allocate_token();
+        let req_states = Arc::new(LockWaitContextSharedState::new_dummy(token, key.clone()));
+        let (result_tx, result_rx) = std_mpsc::channel();
+        let callback: PessimisticLockKeyCallback = Box::new(move |result, _| {
+            result_tx.send(result).unwrap();
+        });
+        let entry = Box::new(LockWaitEntry {
+            key: key.clone(),
+            lock_hash: key.gen_hash(),
+            parameters: PessimisticLockParameters {
+                primary: b"test-waiter-primary".to_vec(),
+                start_ts,
+                for_update_ts: start_ts,
+                wait_timeout: Some(WaitTimeout::Default),
+                allow_lock_with_conflict: resumable,
+                ..Default::default()
+            },
+            should_not_exist: false,
+            is_shared_lock: false,
+            is_lock_upgrade,
+            lock_wait_token: token,
+            req_states,
+            legacy_wake_up_index: None,
+            key_cb: Some(callback.into()),
+        });
+        let mut current_lock = kvrpcpb::LockInfo::default();
+        current_lock.set_key(key.to_raw().unwrap());
+        current_lock.set_lock_type(kvrpcpb::Op::SharedLock);
+        assert!(
+            scheduler
+                .inner
+                .lock_wait_queues
+                .push_lock_wait(entry, current_lock)
         );
-        txn.delete_shared_lock_wrapper(key, TimeStamp::zero());
-        txn.take_lock_updates().pop().unwrap()
+        (token, result_rx)
     }
 
-    fn lazy_shared_update(key: Key, holders: &[u64]) -> LockStateUpdate {
-        let raw_key = key.to_raw().unwrap();
-        let mut shared_locks = txn_types::SharedLocks::new();
-        for start_ts in holders {
-            shared_locks
-                .insert_lock(mvcc::Lock::new(
-                    mvcc::LockType::Pessimistic,
-                    raw_key.clone(),
-                    (*start_ts).into(),
-                    1000,
-                    None,
-                    (*start_ts).into(),
-                    1,
-                    TimeStamp::zero(),
-                ))
-                .unwrap();
+    fn scheduler_upgrade_hint(key: &Key, sole_holder_start_ts: TimeStamp) -> SharedLockUpgradeHint {
+        SharedLockUpgradeHint {
+            key: key.clone(),
+            sole_holder_start_ts,
         }
-        let mut txn = MvccTxn::new(
-            TimeStamp::zero(),
-            ConcurrencyManager::new(TimeStamp::zero()),
-        );
-        txn.put_shared_locks(
-            key,
-            shared_locks,
-            mvcc::SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-        txn.take_lock_updates().pop().unwrap()
-    }
-
-    fn malformed_lazy_shared_update(key: Key) -> LockStateUpdate {
-        let raw_key = key.to_raw().unwrap();
-        let holder = mvcc::Lock::new(
-            mvcc::LockType::Pessimistic,
-            b"scheduler-malformed-holder".to_vec(),
-            10.into(),
-            1000,
-            None,
-            11.into(),
-            1,
-            TimeStamp::zero(),
-        );
-        let holder_bytes = holder.to_bytes();
-        let malformed_holder = (1..holder_bytes.len())
-            .map(|len| &holder_bytes[..len])
-            .find(|prefix| {
-                decode_lock_start_ts(prefix).is_ok() && parse_non_shared_lock(prefix).is_err()
-            })
-            .expect("valid holder should contain a header-only malformed prefix");
-
-        let mut shared_locks = txn_types::SharedLocks::new();
-        shared_locks.insert_lock(holder).unwrap();
-        let mut encoded_holder = Vec::new();
-        encoded_holder.encode_compact_bytes(&holder_bytes).unwrap();
-        let mut wrapper_bytes = shared_locks.to_bytes();
-        assert!(wrapper_bytes.ends_with(&encoded_holder));
-        wrapper_bytes.truncate(wrapper_bytes.len() - encoded_holder.len());
-        wrapper_bytes
-            .encode_compact_bytes(malformed_holder)
-            .unwrap();
-        let shared_locks = parse_lock(&wrapper_bytes)
-            .unwrap()
-            .right()
-            .expect("expected malformed shared-lock wrapper");
-
-        let mut txn = MvccTxn::new(
-            TimeStamp::zero(),
-            ConcurrencyManager::new(TimeStamp::zero()),
-        );
-        txn.put_shared_locks(
-            Key::from_raw(&raw_key),
-            shared_locks,
-            mvcc::SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-        txn.take_lock_updates().pop().unwrap()
     }
 
     fn new_test_scheduler_with_pending_write_threshold(
@@ -3040,7 +2975,6 @@ mod tests {
             false,
             vec![],
             vec![],
-            vec![],
             tag,
         );
         drop(
@@ -3053,102 +2987,54 @@ mod tests {
     }
 
     #[test]
-    fn test_lock_state_updates_require_acquired_same_key_latches() {
+    fn test_shared_lock_upgrade_hints_require_acquired_same_key_latches() {
         let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
-        let latched_key = Key::from_raw(b"latched-lock-state-update");
-        let missing_key = Key::from_raw(b"missing-lock-state-update");
+        let latched_key = Key::from_raw(b"latched-upgrade-hint");
+        let missing_key = Key::from_raw(b"missing-upgrade-hint");
         let cid = scheduler.inner.gen_id();
         let cmd = commands::Pause::new(vec![latched_key], 0, Context::default()).cmd;
         let mut lock = cmd.gen_lock();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
-        let updates = vec![lazy_deleted_update(missing_key)];
+        let hints = vec![scheduler_upgrade_hint(&missing_key, 10.into())];
         assert!(lock.acquired());
         assert!(
-            !Scheduler::<BTreeEngine, MockLockManager>::lock_state_updates_are_latched(
-                &lock, &updates,
+            !Scheduler::<BTreeEngine, MockLockManager>::shared_lock_upgrade_hints_are_latched(
+                &lock, &hints,
             )
         );
         assert!(scheduler.inner.latches.release(&lock, cid, None).is_empty());
     }
 
     #[test]
-    fn test_current_command_waiter_is_visible_before_lock_update_filtering() {
+    fn test_shared_lock_upgrade_hints_run_before_released_locks() {
         let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
-        let key = Key::from_raw(b"current-command-waiter");
-        let wait_key = key.clone();
-        let start_ts = TimeStamp::new(10);
+        let key = Key::from_raw(b"upgrade-hint-before-release");
+        let (pending_token, pending_rx) =
+            push_test_waiter(&scheduler, &key, 10.into(), true, false);
+        let (ordinary_token, _ordinary_rx) =
+            push_test_waiter(&scheduler, &key, 20.into(), false, true);
+        let mut released_locks = ReleasedLocks::new();
+        released_locks.push(Some(ReleasedLock::new(
+            30.into(),
+            TimeStamp::zero(),
+            key.clone(),
+            true,
+        )));
 
-        let cid = scheduler.inner.gen_id();
-        let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
-        let tag = cmd.tag();
-        let mut tctx = scheduler.inner.new_task_context(
-            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
-            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::PessimisticLock(
-                Box::new(|_| ()),
-            )),
-            None,
-        );
-        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
-        assert!(
-            scheduler
-                .inner
-                .get_task_slot(cid)
-                .insert(cid, tctx)
-                .is_none()
+        let woken = scheduler.on_shared_lock_upgrade_hints_and_release_locks(
+            vec![scheduler_upgrade_hint(&key, 10.into())],
+            released_locks,
         );
 
-        let mut holder = kvrpcpb::LockInfo::default();
-        holder.set_key(key.to_raw().unwrap());
-        holder.set_lock_version(start_ts.into_inner());
-        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
-
-        let mut wrapper = kvrpcpb::LockInfo::default();
-        wrapper.set_key(key.to_raw().unwrap());
-        wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
-        wrapper.set_shared_lock_infos(vec![holder].into());
-
-        let parameters = PessimisticLockParameters {
-            primary: b"current-command-waiter-primary".to_vec(),
-            start_ts,
-            for_update_ts: 11.into(),
-            wait_timeout: Some(WaitTimeout::Default),
-            ..Default::default()
-        };
-        let lock_info = WriteResultLockInfo::new(wrapper, parameters, key.clone(), false, false);
-
-        scheduler.on_wait_for_lock(&Context::default(), cid, lock_info, TrackerToken::default());
-
-        let tokens = scheduler.inner.lock_mgr.get_all_tokens();
-        assert_eq!(tokens.len(), 1);
-        let token = *tokens.iter().next().unwrap();
-
-        let mut updates = vec![lazy_deleted_update(key)];
-        scheduler
-            .inner
-            .lock_wait_queues
-            .retain_final_updates_for_waiting_keys(&mut updates);
-        assert_eq!(updates.len(), 1);
-
-        scheduler.on_write_finished(
-            cid,
-            Some(ProcessResult::Res),
-            Ok(()),
-            vec![],
-            false,
-            false,
-            vec![],
-            vec![],
-            vec![],
-            tag,
-        );
-        drop(
-            scheduler
-                .inner
-                .lock_wait_queues
-                .remove_by_token(&wait_key, token),
-        );
-        scheduler.inner.lock_mgr.simulate_timeout_all();
+        let pending_err = pending_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("matching hint should consume the pending upgrader")
+            .unwrap_err();
+        assert!(format!("{pending_err:?}").contains("PessimisticRetry"));
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].lock_wait_token, ordinary_token);
+        assert_ne!(woken[0].lock_wait_token, pending_token);
     }
 
     #[test]
@@ -3252,7 +3138,6 @@ mod tests {
                 false,
                 vec![shared_wrapper],
                 vec![],
-                vec![],
                 tag,
             );
 
@@ -3273,311 +3158,23 @@ mod tests {
     }
 
     #[test]
-    fn test_finished_outcome_applies_drops_or_retries_lazy_lock_state() {
-        #[derive(Clone, Copy)]
-        enum WriteOutcome {
-            Success,
-            DeterminedError,
-            Undetermined,
-        }
-
-        for outcome in [
-            WriteOutcome::Success,
-            WriteOutcome::DeterminedError,
-            WriteOutcome::Undetermined,
-        ] {
-            let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
-            let key = Key::from_raw(b"finished-lazy-lock-state-outcome");
-            let raw_key = key.to_raw().unwrap();
-
-            let mut current_lock = kvrpcpb::LockInfo::default();
-            current_lock.set_key(raw_key.clone());
-            current_lock.set_lock_type(kvrpcpb::Op::SharedLock);
-            current_lock.set_shared_lock_infos(
-                [10, 20]
-                    .iter()
-                    .map(|start_ts| {
-                        let mut holder = kvrpcpb::LockInfo::default();
-                        holder.set_key(raw_key.clone());
-                        holder.set_lock_version(*start_ts);
-                        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
-                        holder
-                    })
-                    .collect::<Vec<_>>()
-                    .into(),
-            );
-
-            let pending_token = scheduler.inner.lock_mgr.allocate_token();
-            let pending_states = Arc::new(LockWaitContextSharedState::new_dummy(
-                pending_token,
-                key.clone(),
-            ));
-            let (pending_tx, pending_rx) = std_mpsc::channel();
-            let pending_cb: PessimisticLockKeyCallback = Box::new(move |res, _| {
-                pending_tx.send(res).unwrap();
-            });
-            let pending = Box::new(LockWaitEntry {
-                key: key.clone(),
-                lock_hash: key.gen_hash(),
-                parameters: PessimisticLockParameters {
-                    primary: b"finished-outcome-upgrader".to_vec(),
-                    start_ts: 10.into(),
-                    for_update_ts: 11.into(),
-                    wait_timeout: Some(WaitTimeout::Default),
-                    ..Default::default()
-                },
-                should_not_exist: false,
-                is_shared_lock: false,
-                is_lock_upgrade: true,
-                lock_wait_token: pending_token,
-                req_states: pending_states,
-                legacy_wake_up_index: None,
-                key_cb: Some(pending_cb.into()),
-            });
-            assert!(
-                scheduler
-                    .inner
-                    .lock_wait_queues
-                    .push_lock_wait(pending, current_lock.clone())
-            );
-
-            let ordinary_token = scheduler.inner.lock_mgr.allocate_token();
-            let ordinary_states = Arc::new(LockWaitContextSharedState::new_dummy(
-                ordinary_token,
-                key.clone(),
-            ));
-            let ordinary_cb: PessimisticLockKeyCallback = Box::new(|_, _| {});
-            let ordinary = Box::new(LockWaitEntry {
-                key: key.clone(),
-                lock_hash: key.gen_hash(),
-                parameters: PessimisticLockParameters {
-                    primary: b"finished-outcome-ordinary".to_vec(),
-                    start_ts: 30.into(),
-                    for_update_ts: 31.into(),
-                    wait_timeout: Some(WaitTimeout::Default),
-                    ..Default::default()
-                },
-                should_not_exist: false,
-                is_shared_lock: false,
-                is_lock_upgrade: false,
-                lock_wait_token: ordinary_token,
-                req_states: ordinary_states,
-                legacy_wake_up_index: None,
-                key_cb: Some(ordinary_cb.into()),
-            });
-            assert!(
-                scheduler
-                    .inner
-                    .lock_wait_queues
-                    .push_lock_wait(ordinary, current_lock.clone())
-            );
-
-            let cid = scheduler.inner.gen_id();
-            let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
-            let tag = cmd.tag();
-            let (callback, callback_future) = paired_future_callback();
-            let mut tctx = scheduler.inner.new_task_context(
-                Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
-                SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(callback)),
-                None,
-            );
-            assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
-            tctx.task.take();
-            assert!(
-                scheduler
-                    .inner
-                    .get_task_slot(cid)
-                    .insert(cid, tctx)
-                    .is_none()
-            );
-
-            let write_result = match outcome {
-                WriteOutcome::Success => Ok(()),
-                WriteOutcome::DeterminedError => {
-                    let mut region_error = kvproto::errorpb::Error::default();
-                    region_error.mut_region_not_found().set_region_id(42);
-                    Err(tikv_kv::ErrorInner::Request(region_error).into())
-                }
-                WriteOutcome::Undetermined => Err(tikv_kv::ErrorInner::Undetermined(
-                    "test undetermined lazy-state result".to_owned(),
-                )
-                .into()),
-            };
-
-            scheduler.on_write_finished(
-                cid,
-                Some(ProcessResult::Res),
-                write_result,
-                vec![],
-                false,
-                false,
-                vec![],
-                vec![lazy_shared_update(key.clone(), &[10])],
-                vec![],
-                tag,
-            );
-
-            let client_result = block_on(callback_future).unwrap();
-            let observed_lock = scheduler
-                .inner
-                .lock_wait_queues
-                .current_lock_for_test(&key)
-                .unwrap();
-            match outcome {
-                WriteOutcome::Success => {
-                    assert!(client_result.is_ok());
-                    assert_eq!(observed_lock.get_shared_lock_infos().len(), 1);
-                    assert_eq!(
-                        observed_lock.get_shared_lock_infos()[0].get_lock_version(),
-                        10
-                    );
-                    pending_rx
-                        .recv_timeout(Duration::from_secs(1))
-                        .unwrap()
-                        .unwrap_err();
-                }
-                WriteOutcome::DeterminedError => {
-                    assert!(client_result.is_err());
-                    assert_eq!(observed_lock, current_lock);
-                    assert!(matches!(
-                        pending_rx.try_recv(),
-                        Err(std_mpsc::TryRecvError::Empty)
-                    ));
-                    assert!(
-                        scheduler
-                            .inner
-                            .lock_wait_queues
-                            .remove_by_token(&key, pending_token)
-                            .is_some()
-                    );
-                }
-                WriteOutcome::Undetermined => {
-                    assert!(client_result.is_err());
-                    assert_eq!(observed_lock, current_lock);
-                    pending_rx
-                        .recv_timeout(Duration::from_secs(1))
-                        .unwrap()
-                        .unwrap_err();
-                }
-            }
-            assert!(
-                scheduler
-                    .inner
-                    .lock_wait_queues
-                    .remove_by_token(&key, ordinary_token)
-                    .is_some()
-            );
-        }
-    }
-
-    #[test]
-    fn test_determined_outcome_drops_lazy_state_without_materializing() {
-        let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
-        let key = Key::from_raw(b"determined-malformed-update");
-
-        let token = scheduler.inner.lock_mgr.allocate_token();
-        let req_states = Arc::new(LockWaitContextSharedState::new_dummy(token, key.clone()));
-        let (pending_tx, pending_rx) = std_mpsc::channel();
-        let pending_cb: PessimisticLockKeyCallback = Box::new(move |res, _| {
-            pending_tx.send(res).unwrap();
-        });
-        let entry = Box::new(LockWaitEntry {
-            key: key.clone(),
-            lock_hash: key.gen_hash(),
-            parameters: PessimisticLockParameters {
-                primary: b"determined-upgrader-primary".to_vec(),
-                start_ts: 10.into(),
-                for_update_ts: 11.into(),
-                wait_timeout: Some(WaitTimeout::Default),
-                ..Default::default()
-            },
-            should_not_exist: false,
-            is_shared_lock: false,
-            is_lock_upgrade: true,
-            lock_wait_token: token,
-            req_states,
-            legacy_wake_up_index: None,
-            key_cb: Some(pending_cb.into()),
-        });
-        let mut current_lock = kvrpcpb::LockInfo::default();
-        current_lock.set_key(b"last-confirmed-lock".to_vec());
-        current_lock.set_lock_type(kvrpcpb::Op::SharedLock);
-        assert!(
-            scheduler
-                .inner
-                .lock_wait_queues
-                .push_lock_wait(entry, current_lock.clone())
-        );
-
-        let cid = scheduler.inner.gen_id();
-        let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
-        let tag = cmd.tag();
-        let (callback, callback_future) = paired_future_callback();
-        let mut tctx = scheduler.inner.new_task_context(
-            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
-            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(callback)),
-            None,
-        );
-        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
-        tctx.task.take();
-        assert!(
-            scheduler
-                .inner
-                .get_task_slot(cid)
-                .insert(cid, tctx)
-                .is_none()
-        );
-
-        let mut region_error = kvproto::errorpb::Error::default();
-        region_error.mut_region_not_found().set_region_id(42);
-        scheduler.on_write_finished(
-            cid,
-            Some(ProcessResult::Res),
-            Err(tikv_kv::ErrorInner::Request(region_error).into()),
-            vec![],
-            false,
-            false,
-            vec![],
-            vec![malformed_lazy_shared_update(key.clone())],
-            vec![],
-            tag,
-        );
-
-        assert!(block_on(callback_future).unwrap().is_err());
-        assert_eq!(
-            scheduler.inner.lock_wait_queues.current_lock_for_test(&key),
-            Some(current_lock)
-        );
-        assert!(matches!(
-            pending_rx.try_recv(),
-            Err(std_mpsc::TryRecvError::Empty)
-        ));
-        assert!(
-            scheduler
-                .inner
-                .lock_wait_queues
-                .remove_by_token(&key, token)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn test_proposed_and_committed_events_do_not_finalize_lazy_lock_state() {
-        let key = Key::from_raw(b"early-events-holder-refresh");
-        let raw_key = key.to_raw().unwrap();
-        let holder = mvcc::Lock::new(
-            mvcc::LockType::Pessimistic,
-            b"holder-primary".to_vec(),
-            10.into(),
-            1000,
-            None,
-            11.into(),
-            1,
-            TimeStamp::zero(),
-        );
+    fn test_speculative_upgrade_hint_keeps_retry_behind_writer_latch() {
+        let key = Key::from_raw(b"speculative-hint-writer-latch");
         let mut shared_locks = txn_types::SharedLocks::new();
-        shared_locks.insert_lock(holder).unwrap();
-        let old_current_lock = shared_locks.clone().into_lock_info(raw_key.clone());
+        for start_ts in [10, 20] {
+            shared_locks
+                .insert_lock(mvcc::Lock::new(
+                    mvcc::LockType::Pessimistic,
+                    b"shared-holder-primary".to_vec(),
+                    start_ts.into(),
+                    1000,
+                    None,
+                    start_ts.into(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
 
         let inner = TestKvEngine::new().unwrap();
         let mut setup_txn = MvccTxn::new(
@@ -3587,13 +3184,15 @@ mod tests {
         setup_txn.put_shared_locks(
             key.clone(),
             shared_locks,
-            mvcc::SharedLockWriteKind::NewWrapper,
+            mvcc::SharedLockMutation::NewWrapper,
         );
         let mut setup_write = WriteData::from_modifies(setup_txn.into_modifies());
         setup_write.extra.req_type = txn_types::ReqType::PessimisticLock;
         inner.write(&Context::default(), setup_write).unwrap();
+
         let engine = ScriptedWriteEngine::new(inner);
-        let stream_closed = engine.stream_closed.clone();
+        let finish_write = engine.finish_write.clone();
+        let write_started = engine.write_started.clone();
         let config = Config {
             scheduler_concurrency: 1024,
             scheduler_worker_pool_size: 1,
@@ -3606,7 +3205,7 @@ mod tests {
             1,
             DummyReporter,
             latest_feature_gate(),
-            "scripted-write-events",
+            "scripted-upgrade-hint",
         ));
         let scheduler = Scheduler::new(
             engine,
@@ -3628,64 +3227,29 @@ mod tests {
             scheduler_pool,
             None,
         );
-
-        let wait_token = scheduler.inner.lock_mgr.allocate_token();
-        let req_states = Arc::new(LockWaitContextSharedState::new_dummy(
-            wait_token,
-            key.clone(),
-        ));
-        let waiter_cb: PessimisticLockKeyCallback = Box::new(|_, _| {});
-        let waiter = Box::new(LockWaitEntry {
-            key: key.clone(),
-            lock_hash: key.gen_hash(),
-            parameters: PessimisticLockParameters {
-                primary: b"ordinary-waiter-primary".to_vec(),
-                start_ts: 30.into(),
-                for_update_ts: 31.into(),
-                wait_timeout: Some(WaitTimeout::Default),
-                ..Default::default()
-            },
-            should_not_exist: false,
-            is_shared_lock: false,
-            is_lock_upgrade: false,
-            lock_wait_token: wait_token,
-            req_states,
-            legacy_wake_up_index: None,
-            key_cb: Some(waiter_cb.into()),
-        });
-        assert!(
-            scheduler
-                .inner
-                .lock_wait_queues
-                .push_lock_wait(waiter, old_current_lock.clone())
-        );
+        let (_pending_token, pending_rx) =
+            push_test_waiter(&scheduler, &key, 10.into(), true, false);
 
         let cid = scheduler.inner.gen_id();
-        let cmd = commands::AcquirePessimisticLock::new(
-            vec![(key.clone(), false, true)],
-            b"holder-primary".to_vec(),
-            10.into(),
-            2000,
-            false,
+        let command = commands::PessimisticRollback::new(
+            vec![key.clone()],
+            20.into(),
             20.into(),
             None,
-            false,
-            TimeStamp::zero(),
-            false,
-            false,
-            false,
             Context::default(),
         )
         .cmd;
-        let (response_tx, response_rx) = std_mpsc::channel();
-        let callback = Box::new(move |response| {
-            response_tx.send(response).unwrap();
-        });
+        let (write_tx, write_rx) = std_mpsc::channel();
         let mut tctx = scheduler.inner.new_task_context(
-            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
-            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::PessimisticLock(
-                callback,
-            )),
+            Task::new(
+                cid,
+                TrackerToken::default(),
+                TraceContext::default(),
+                command,
+            ),
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Booleans(Box::new(
+                move |result| write_tx.send(result).unwrap(),
+            ))),
             None,
         );
         assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
@@ -3700,187 +3264,42 @@ mod tests {
         );
         scheduler.execute(task);
 
-        let response = response_rx
+        let pending_err = pending_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("holder refresh must reach Proposed or return a prepare error");
-        assert!(response.is_ok(), "holder refresh failed: {:?}", response);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !stream_closed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            stream_closed.load(Ordering::SeqCst),
-            "scripted write stream did not consume both early events"
-        );
-        {
-            let task_slot = scheduler.inner.get_task_slot(cid);
-            let tctx = task_slot
-                .get(&cid)
-                .expect("EOF without Finished must preserve the task context");
-            assert!(tctx.lock.acquired());
-            assert_eq!(tctx.lock.owned_count, 1);
-            assert_eq!(
-                scheduler.inner.lock_wait_queues.current_lock_for_test(&key),
-                Some(old_current_lock)
-            );
-        }
+            .unwrap_or_else(|err| {
+                panic!(
+                    "matching speculative hint should retry the pending upgrader: {err:?}; write_started={}, queue_entries={}, writer_result={:?}",
+                    write_started.load(Ordering::SeqCst),
+                    scheduler.inner.lock_wait_queues.entry_count(),
+                    write_rx.try_recv(),
+                )
+            })
+            .unwrap_err();
+        assert!(format!("{pending_err:?}").contains("PessimisticRetry"));
 
-        let tctx = scheduler.inner.dequeue_task_context(cid);
-        scheduler.release_latches(tctx.lock, cid, None);
-        assert!(
-            scheduler
-                .inner
-                .lock_wait_queues
-                .remove_by_token(&key, wait_token)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn test_pipelined_determined_finish_preserves_deleted_upgrader_and_releases_latch() {
-        let (scheduler, _engine) = new_test_scheduler();
-        let key = Key::from_raw(b"pipelined-deleted-determined");
-
-        // Install a pending shared-lock upgrader directly in the real waiting
-        // queue. The normal sole-holder protocol cannot produce Deleted while
-        // an upgrader is pending, so this scheduler seam deliberately supplies
-        // that exact outcome without fabricating an impossible RaftKV state.
-        let token = scheduler.inner.lock_mgr.allocate_token();
-        let req_states = Arc::new(LockWaitContextSharedState::new_dummy(token, key.clone()));
-        let (pending_tx, pending_rx) = std_mpsc::channel();
-        let pending_cb: PessimisticLockKeyCallback = Box::new(move |res, _| {
-            pending_tx.send(res).unwrap();
-        });
-        let entry = Box::new(LockWaitEntry {
-            key: key.clone(),
-            lock_hash: key.gen_hash(),
-            parameters: PessimisticLockParameters {
-                primary: b"upgrader-primary".to_vec(),
-                start_ts: 10.into(),
-                for_update_ts: 11.into(),
-                wait_timeout: Some(WaitTimeout::Default),
-                ..Default::default()
-            },
-            should_not_exist: false,
-            is_shared_lock: false,
-            is_lock_upgrade: true,
-            lock_wait_token: token,
-            req_states,
-            legacy_wake_up_index: None,
-            key_cb: Some(pending_cb.into()),
-        });
-        let mut current_lock = kvrpcpb::LockInfo::default();
-        current_lock.set_key(key.to_raw().unwrap());
-        current_lock.set_lock_type(kvrpcpb::Op::SharedLock);
-        assert!(
-            scheduler
-                .inner
-                .lock_wait_queues
-                .push_lock_wait(entry, current_lock)
-        );
-
-        // Create the in-flight task explicitly so the test can model the
-        // engine event boundary: Proposed consumes the client callback but
-        // intentionally retains the same-key scheduler latch.
-        let cid = scheduler.inner.gen_id();
-        let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
-        let tag = cmd.tag();
-        let (proposed_cb, proposed_future) = paired_future_callback();
-        let mut tctx = scheduler.inner.new_task_context(
-            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
-            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(proposed_cb)),
+        let (probe_tx, probe_rx) = std_mpsc::channel();
+        scheduler.schedule_command(
             None,
-        );
-        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
-        tctx.task.take();
-        assert!(
-            scheduler
-                .inner
-                .get_task_slot(cid)
-                .insert(cid, tctx)
-                .is_none()
-        );
-
-        let cb = scheduler
-            .inner
-            .take_task_cb(cid)
-            .expect("Proposed should consume the request callback");
-        Scheduler::<BTreeEngine, MockLockManager>::early_response(
-            cid,
-            cb,
-            ProcessResult::Res,
-            tag,
-            CommandStageKind::pipelined_write,
-        );
-        block_on(proposed_future).unwrap().unwrap();
-        assert!(
-            scheduler
-                .inner
-                .get_task_slot(cid)
-                .get(&cid)
-                .unwrap()
-                .cb
-                .is_none()
-        );
-        assert_eq!(
-            scheduler
-                .inner
-                .get_task_slot(cid)
-                .get(&cid)
-                .unwrap()
-                .lock
-                .owned_count,
-            1,
-            "Proposed must retain the same-key latch until Finished"
-        );
-
-        // A determined Finished means the staged Deleted mutation is known not
-        // to be durable. Even though Proposed already took the callback,
-        // finalization must drop Deleted, preserve the exact pending token and
-        // callback, dequeue the finished task, and release its latch.
-        let mut region_error = kvproto::errorpb::Error::default();
-        region_error.mut_region_not_found().set_region_id(42);
-        scheduler.on_write_finished(
-            cid,
+            commands::Pause::new(vec![key], 0, Context::default()).cmd,
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(Box::new(
+                move |result| probe_tx.send(result).unwrap(),
+            ))),
             None,
-            Err(tikv_kv::ErrorInner::Request(region_error).into()),
-            vec![],
-            true,
-            false,
-            vec![],
-            vec![lazy_deleted_update(key.clone())],
-            vec![],
-            tag,
-        );
-
-        assert!(!scheduler.inner.get_task_slot(cid).contains_key(&cid));
-        let probe_cid = scheduler.inner.gen_id();
-        let mut probe_lock = Lock::new(DEFAULT_KEYSPACE_ID, std::slice::from_ref(&key), None);
-        assert!(
-            scheduler.inner.latches.acquire(&mut probe_lock, probe_cid),
-            "Finished must release the same-key latch even without a callback"
-        );
-        assert!(
-            scheduler
-                .inner
-                .latches
-                .release(&probe_lock, probe_cid, None)
-                .is_empty()
         );
         assert!(matches!(
-            pending_rx.try_recv(),
-            Err(std_mpsc::TryRecvError::Empty)
+            probe_rx.recv_timeout(Duration::from_millis(100)),
+            Err(std_mpsc::RecvTimeoutError::Timeout)
         ));
-        let preserved = scheduler
-            .inner
-            .lock_wait_queues
-            .remove_by_token(&key, token)
-            .expect("determined failure must preserve the exact pending token");
-        assert_eq!(preserved.lock_wait_token, token);
-        assert!(
-            preserved.key_cb.is_some(),
-            "pending callback must be preserved"
-        );
+
+        finish_write.notify_one();
+        write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer should finish after the scripted Finished event")
+            .unwrap();
+        probe_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("same-key probe should run after the writer releases its latch")
+            .unwrap();
     }
 
     #[test]

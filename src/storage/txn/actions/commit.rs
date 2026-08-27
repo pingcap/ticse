@@ -180,7 +180,7 @@ pub async fn commit<S: Snapshot>(
             txn.put_shared_locks(
                 key,
                 shared_locks,
-                crate::storage::mvcc::SharedLockWriteKind::ExistingHolderStateChanged,
+                crate::storage::mvcc::SharedLockMutation::HolderRemoved,
             );
             return Ok(None);
         }
@@ -210,7 +210,7 @@ pub async fn commit<S: Snapshot>(
             txn.put_shared_locks(
                 key,
                 shared_locks,
-                crate::storage::mvcc::SharedLockWriteKind::ExistingHolderStateChanged,
+                crate::storage::mvcc::SharedLockMutation::HolderRemoved,
             );
             Ok(None)
         }
@@ -495,6 +495,23 @@ pub mod tests {
         must_succeed(&mut engine, key, 10, 20);
         must_unlocked_from_cloud(&mut engine, key);
         must_commit_shared_lock(&mut engine, key, 10, 20);
+    }
+
+    #[test]
+    fn test_commit_shared_lock_emits_upgrade_hint_for_remaining_holder() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = b"k-shared-commit-upgrade-hint";
+        write_shared_prewrite_locks(&engine, key, b"primary", &[(10, 20), (20, 30)]);
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(20.into(), snapshot, true);
+        let mut txn = MvccTxn::new(20.into(), ConcurrencyManager::new(TimeStamp::zero()));
+
+        commit(&mut txn, &mut reader, Key::from_raw(key), 30.into()).unwrap();
+
+        let hints = txn.take_shared_lock_upgrade_hints();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].key, Key::from_raw(key));
+        assert_eq!(hints[0].sole_holder_start_ts, 10.into());
     }
 
     #[test]

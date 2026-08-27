@@ -11,7 +11,7 @@ use txn_types::{
 use crate::storage::{
     Snapshot,
     mvcc::{
-        ErrorInner, MvccTxn, Result as MvccResult, SharedLockWriteKind, SharedLocksShrinkReason,
+        ErrorInner, MvccTxn, Result as MvccResult, SharedLockMutation, SharedLocksShrinkReason,
         SnapshotReader,
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
     },
@@ -373,8 +373,8 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
             let (mut shared_locks, kind) = match current_shared_locks {
-                Some(l) => (l, SharedLockWriteKind::ExistingHolderStateChanged),
-                None => (SharedLocks::new(), SharedLockWriteKind::NewWrapper),
+                Some(l) => (l, SharedLockMutation::HolderUpserted),
+                None => (SharedLocks::new(), SharedLockMutation::NewWrapper),
             };
             shared_locks
                 .insert_lock(lock.into_lock())
@@ -598,11 +598,7 @@ async fn handle_existing_shared_lock<S: Snapshot>(
         shared_locks
             .update_lock(lock.into_lock())
             .map_err(crate::storage::mvcc::Error::from)?;
-        txn.put_shared_locks(
-            key,
-            shared_locks,
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
+        txn.put_shared_locks(key, shared_locks, SharedLockMutation::HolderUpserted);
     } else {
         MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock

@@ -19,11 +19,11 @@ pub use txn_types::{
     Value, Write, WriteRef, WriteType,
 };
 
-pub(crate) use self::txn::{MaterializedLockState, SharedLockWriteKind};
+pub(crate) use self::txn::SharedLockMutation;
 pub use self::{
     metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM},
     reader::*,
-    txn::{GcInfo, LockStateUpdate, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
+    txn::{GcInfo, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock, SharedLockUpgradeHint},
 };
 
 /// Identifies why a shared-lock wrapper must enter shrink-only mode.
