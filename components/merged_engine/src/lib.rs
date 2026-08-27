@@ -1819,6 +1819,7 @@ impl MergedEngine {
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
+            row_file_ownership: None,
             scene: PreprocessScene::MergedEngine {
                 router: Some(&router),
             },

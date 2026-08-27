@@ -1,7 +1,10 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::{Display, Formatter, Write},
     fs,
@@ -28,7 +31,11 @@ use tikv_util::{
     worker::{Runnable, RunnableWithTimer},
 };
 
-use crate::store::{Config, worker::metrics::*};
+use crate::store::{
+    Config,
+    row_file::{Attribution, RowFileId, RowFileOwnership, RowFileState, RowFileType},
+    worker::metrics::*,
+};
 pub struct GcTask {}
 
 impl Display for GcTask {
@@ -37,6 +44,7 @@ impl Display for GcTask {
     }
 }
 
+#[derive(Clone, Copy)]
 enum LocalFileType {
     Sst,
     Blob,
@@ -101,6 +109,8 @@ pub struct CollectFileIds {
 /// resources.
 pub struct GcRunner {
     kv: kvengine::Engine,
+    raft: Option<rfengine::RfEngine>,
+    ownership: Arc<RowFileOwnership>,
     ia_gc_runner: Option<IaGcRunner>,
     importer: Option<Arc<SstImporter>>,
     timeout: Duration,
@@ -121,6 +131,7 @@ impl Runnable for GcRunner {
         }
 
         if let Err(err) = self.gc_kv_files() {
+            self.publish_incomplete();
             LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
             error!("local file gc kv files failed {:?}", err);
 
@@ -153,7 +164,7 @@ impl GcRunner {
         importer: Option<Arc<SstImporter>>,
         timeout: Duration,
     ) -> Self {
-        Self::new_impl(kv, importer, timeout, None)
+        Self::new_impl(kv, importer, timeout, None, None, RowFileOwnership::empty())
     }
 
     pub fn new_with_tracker(
@@ -162,7 +173,32 @@ impl GcRunner {
         timeout: Duration,
         cfg_tracker: Tracker<Config>,
     ) -> Self {
-        Self::new_impl(kv, importer, timeout, Some(cfg_tracker))
+        Self::new_impl(
+            kv,
+            importer,
+            timeout,
+            Some(cfg_tracker),
+            None,
+            RowFileOwnership::empty(),
+        )
+    }
+
+    pub(crate) fn new_with_row_file_tracker(
+        kv: kvengine::Engine,
+        importer: Option<Arc<SstImporter>>,
+        timeout: Duration,
+        cfg_tracker: Tracker<Config>,
+        raft: rfengine::RfEngine,
+        ownership: Arc<RowFileOwnership>,
+    ) -> Self {
+        Self::new_impl(
+            kv,
+            importer,
+            timeout,
+            Some(cfg_tracker),
+            Some(raft),
+            ownership,
+        )
     }
 
     fn new_impl(
@@ -170,6 +206,8 @@ impl GcRunner {
         importer: Option<Arc<SstImporter>>,
         timeout: Duration,
         cfg_tracker: Option<Tracker<Config>>,
+        raft: Option<rfengine::RfEngine>,
+        ownership: Arc<RowFileOwnership>,
     ) -> Self {
         let ia_gc_runner = match kv.ia_ctx() {
             IaCtx::Enabled(ia_mgr, meta_paths) => {
@@ -181,6 +219,8 @@ impl GcRunner {
         info!("{} start gc runner", kv.get_engine_id(); "timeout" => ?timeout);
         Self {
             kv,
+            raft,
+            ownership,
             ia_gc_runner,
             importer,
             timeout,
@@ -189,12 +229,16 @@ impl GcRunner {
     }
 
     fn gc_kv_files(&mut self) -> kvengine::Result<()> {
+        let pending_before_scan = self.ownership.pending_files();
         // Take a snapshot of the filesystem at the beginning of GC process.
         let collect_fs_files = self.collect_files_from_dir()?;
         LOCAL_FILES
             .set((collect_fs_files.normal_files.len() + collect_fs_files.txn_files.len()) as i64);
 
         let collect_file_ids = self.collect_file_ids()?;
+        let present = self.collect_present_row_files(&collect_fs_files.normal_files)?;
+        self.ownership
+            .remove_absent_pending(&pending_before_scan, &present);
         LOCAL_ALIVE_FILES
             .with_label_values(&[LocalFileType::Sst.label()])
             .set(collect_file_ids.sst_file_ids.len() as i64);
@@ -238,6 +282,7 @@ impl GcRunner {
             &collect_file_ids.skip_gc_file_ids,
         )?;
         LOCAL_PENDING_GC_FILES.set(pending_gc_count);
+        self.publish_row_file_metrics(&collect_fs_files.normal_files)?;
         Ok(())
     }
 
@@ -270,10 +315,21 @@ impl GcRunner {
     fn collect_file_ids(&self) -> kvengine::Result<CollectFileIds> {
         let mut collect_file_ids = CollectFileIds::default();
         let shards = self.kv.safe_collect_all_shards()?;
+        let mut ownership_shards = BTreeMap::new();
+        let known = self.raft.as_ref().map_or_else(BTreeSet::new, |raft| {
+            raft.get_region_peer_map().into_keys().collect()
+        });
         // Start with existing blacklist files
         let mut skip_gc_files = (*self.kv.get_files_in_blacklist()).clone();
 
         for shard in shards.into_values() {
+            ownership_shards.insert(
+                shard.id,
+                (
+                    shard.range.keyspace_id,
+                    RowFileOwnership::files_from_shard(&shard),
+                ),
+            );
             let (sst_files, ia_files) = shard.get_local_sst_files();
             let (blob_file_ids, blob_ia_file_ids) = shard.get_local_blob_files();
             collect_file_ids
@@ -303,8 +359,123 @@ impl GcRunner {
             skip_gc_files.extend(unapplied_pending_files);
         }
 
+        self.ownership.reconcile_shards(ownership_shards, &known);
+
         collect_file_ids.skip_gc_file_ids = skip_gc_files;
         Ok(collect_file_ids)
+    }
+
+    fn parse_row_file(path: &Path) -> kvengine::Result<Option<RowFileId>> {
+        let name = path.to_str().unwrap_or_default();
+        if name.ends_with(SST_FILE_SUFFIX) {
+            return Ok(Some(RowFileId::new(
+                RowFileType::Sst,
+                sstable::parse_file_id(path)
+                    .map_err(|e| kvengine::Error::Other(e.to_string().into()))?,
+            )));
+        }
+        if name.ends_with(BLOB_FILE_SUFFIX) {
+            return Ok(Some(RowFileId::new(
+                RowFileType::Blob,
+                Self::parse_file_id(path, BLOB_FILE_SUFFIX.len())?,
+            )));
+        }
+        Ok(None)
+    }
+
+    fn collect_present_row_files(
+        &self,
+        paths: &[PathBuf],
+    ) -> kvengine::Result<BTreeSet<RowFileId>> {
+        let mut result = BTreeSet::new();
+        for path in paths {
+            if let Some(file) = Self::parse_row_file(path)? {
+                result.insert(file);
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(unix)]
+    fn allocated_bytes(meta: &Metadata) -> u64 {
+        meta.blocks().saturating_mul(512)
+    }
+
+    #[cfg(not(unix))]
+    fn allocated_bytes(meta: &Metadata) -> u64 {
+        meta.len()
+    }
+
+    fn publish_row_file_metrics(&self, paths: &[PathBuf]) -> kvengine::Result<()> {
+        let mut files = Vec::new();
+        for path in paths {
+            let Some(file) = Self::parse_row_file(path)? else {
+                continue;
+            };
+            let metadata =
+                match fs::metadata(path).with_ctx(|| format!("row-file.metadata:{path:?}")) {
+                    Ok(metadata) => metadata,
+                    Err(err) if Self::not_found_ctx(&err).is_some() => continue,
+                    Err(err) => return Err(err),
+                };
+            files.push((file, Self::allocated_bytes(&metadata)));
+        }
+        let (totals, complete) = Self::aggregate_row_file_metrics(&self.ownership, files);
+        KEYSPACE_LOCAL_ROW_FILE_BYTES.reset();
+        for ((key, ty, state), bytes) in totals {
+            KEYSPACE_LOCAL_ROW_FILE_BYTES
+                .with_label_values(&[&key.to_string(), ty.label(), state.label()])
+                .set(bytes.min(i64::MAX as u64) as i64);
+        }
+        KEYSPACE_LOCAL_ROW_FILE_COMPLETE.reset();
+        for (key, ok) in complete {
+            KEYSPACE_LOCAL_ROW_FILE_COMPLETE
+                .with_label_values(&[&key.to_string()])
+                .set(i64::from(ok));
+        }
+        Ok(())
+    }
+
+    fn aggregate_row_file_metrics(
+        ownership: &RowFileOwnership,
+        files: impl IntoIterator<Item = (RowFileId, u64)>,
+    ) -> (
+        BTreeMap<(u32, RowFileType, RowFileState), u64>,
+        BTreeMap<u32, bool>,
+    ) {
+        let mut totals = BTreeMap::new();
+        let mut complete: BTreeMap<u32, bool> = ownership
+            .keyspaces()
+            .into_iter()
+            .map(|k| (k, true))
+            .collect();
+        let mut seen = BTreeSet::new();
+        for (file, bytes) in files {
+            if !seen.insert(file) {
+                continue;
+            }
+            match ownership.attribution(file) {
+                Some(Attribution::Conflict(keys)) => {
+                    for key in keys {
+                        complete.insert(key, false);
+                    }
+                }
+                Some(Attribution::Owned(key, state)) => {
+                    *totals.entry((key, file.file_type, state)).or_insert(0) += bytes;
+                }
+                None => complete.values_mut().for_each(|ok| *ok = false),
+            }
+        }
+        (totals, complete)
+    }
+
+    fn publish_incomplete(&self) {
+        KEYSPACE_LOCAL_ROW_FILE_COMPLETE.reset();
+        for key in self.ownership.keyspaces() {
+            KEYSPACE_LOCAL_ROW_FILE_COMPLETE
+                .with_label_values(&[&key.to_string()])
+                .set(0);
+        }
     }
 
     /// Parse file id from file name. filename is like
@@ -536,6 +707,15 @@ impl GcRunner {
         }
         cleanup_before_remove(self, id);
         Self::remove_file(store_id, path, file_type).table_ctx(id, remove_ctx)?;
+        let row_type = match file_type {
+            LocalFileType::Sst => Some(RowFileType::Sst),
+            LocalFileType::Blob => Some(RowFileType::Blob),
+            _ => None,
+        };
+        if let Some(row_type) = row_type {
+            self.ownership
+                .remove_physical_file(RowFileId::new(row_type, id));
+        }
         Ok(0)
     }
 
@@ -809,5 +989,52 @@ mod tests {
             ctx: "gc.tmp.metadata".to_string(),
         };
         assert_eq!(GcRunner::not_found_ctx(&err), None);
+    }
+
+    #[test]
+    fn row_file_metrics_deduplicate_and_mark_unknown_files_incomplete() {
+        let ownership = RowFileOwnership::empty();
+        ownership.reconcile_shards(
+            std::iter::once((
+                1,
+                (
+                    7,
+                    BTreeSet::from([
+                        RowFileId::new(RowFileType::Sst, 11),
+                        RowFileId::new(RowFileType::Sst, 12),
+                    ]),
+                ),
+            ))
+            .collect(),
+            &BTreeSet::new(),
+        );
+        let files = [
+            (RowFileId::new(RowFileType::Sst, 11), 10),
+            (RowFileId::new(RowFileType::Sst, 11), 10),
+            (RowFileId::new(RowFileType::Sst, 12), 20),
+            (RowFileId::new(RowFileType::Sst, 99), 30),
+        ];
+        let (totals, complete) = GcRunner::aggregate_row_file_metrics(&ownership, files);
+        assert_eq!(
+            totals.get(&(7, RowFileType::Sst, RowFileState::Live)),
+            Some(&30)
+        );
+        assert_eq!(complete.get(&7), Some(&false));
+    }
+
+    #[test]
+    fn row_file_metrics_mark_conflicting_owners_incomplete() {
+        let ownership = RowFileOwnership::empty();
+        let file = RowFileId::new(RowFileType::Sst, 11);
+        ownership.reconcile_shards(
+            std::iter::once((1, (7, BTreeSet::from([file]))))
+                .chain(std::iter::once((2, (8, BTreeSet::from([file])))))
+                .collect(),
+            &BTreeSet::new(),
+        );
+        let (totals, complete) = GcRunner::aggregate_row_file_metrics(&ownership, [(file, 10)]);
+        assert!(totals.is_empty());
+        assert_eq!(complete.get(&7), Some(&false));
+        assert_eq!(complete.get(&8), Some(&false));
     }
 }

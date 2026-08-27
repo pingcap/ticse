@@ -211,6 +211,7 @@ fn new_test_raft_ctx(
 
     let global_ctx: GlobalContext = GlobalContext {
         cfg,
+        row_file_ownership: RowFileOwnership::from_kv(&engines.kv).unwrap(),
         engines,
         store: metapb::Store::default(),
         readers: StoreMeta::new(PENDING_MSG_CAP).readers.clone(),

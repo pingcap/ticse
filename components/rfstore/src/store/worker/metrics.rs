@@ -37,4 +37,16 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref KEYSPACE_LOCAL_ROW_FILE_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_keyspace_local_row_file_bytes",
+        "Allocated local SST and Blob bytes.",
+        &["keyspace_id", "component", "state"]
+    )
+    .unwrap();
+    pub static ref KEYSPACE_LOCAL_ROW_FILE_COMPLETE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_keyspace_local_row_file_complete",
+        "Whether row-file accounting is complete.",
+        &["keyspace_id"]
+    )
+    .unwrap();
 }

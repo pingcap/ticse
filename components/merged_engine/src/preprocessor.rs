@@ -318,6 +318,7 @@ impl<'a> RecoverTxnFileLocksContext<'a> {
             apply_msgs: &mut self.apply_msgs,
             cfg: &self.cfg,
             destroying: &mut self.destroying,
+            row_file_ownership: None,
             scene: PreprocessScene::MergedEngine { router: None },
         }
     }

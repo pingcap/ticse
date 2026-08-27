@@ -37,7 +37,7 @@ use crate::{
     errors::*,
     store::{
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
+        RowFileOwnership, SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
     },
 };
 
@@ -828,7 +828,12 @@ impl PeerStorage {
         self.apply_state.applied_index = last_index;
         self.apply_state.applied_index_term = last_term;
         let shard_meta = ShardMeta::new(self.store_id, &change_set);
-        write_engine_meta(&mut ctx.raft_wb, self.peer_id, &shard_meta);
+        write_engine_meta_with_ownership(
+            &mut ctx.raft_wb,
+            self.peer_id,
+            &shard_meta,
+            Some(&ctx.global.row_file_ownership),
+        );
         self.truncate_raft_log(&mut ctx.raft_wb, last_index, last_term);
         self.shard_meta = Some(shard_meta);
         self.region = region;
@@ -1060,7 +1065,19 @@ pub fn write_peer_state(
 // write_engine_meta write the latest meta to rfengine. The
 // `KV_ENGINE_META_DIFF_KEY` will be cleared.
 pub fn write_engine_meta(raft_wb: &mut rfengine::WriteBatch, peer_id: u64, meta: &ShardMeta) {
+    write_engine_meta_with_ownership(raft_wb, peer_id, meta, None);
+}
+
+pub(crate) fn write_engine_meta_with_ownership(
+    raft_wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    meta: &ShardMeta,
+    ownership: Option<&RowFileOwnership>,
+) {
     info!("{} write_engine_meta, sequence: {}", meta.tag(), meta.seq);
+    if let Some(ownership) = ownership {
+        ownership.update_shard_meta(meta);
+    }
     write_engine_meta_bytes(
         raft_wb,
         peer_id,
@@ -1103,6 +1120,26 @@ pub fn write_engine_meta_diff(
     cs: Option<&kvenginepb::ChangeSet>,
     rewrite_percent: usize,
 ) {
+    write_engine_meta_diff_with_ownership(
+        raft,
+        raft_wb,
+        peer_id,
+        shard_meta,
+        cs,
+        rewrite_percent,
+        None,
+    );
+}
+
+pub(crate) fn write_engine_meta_diff_with_ownership(
+    raft: &rfengine::RfEngine,
+    raft_wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    shard_meta: &ShardMeta,
+    cs: Option<&kvenginepb::ChangeSet>,
+    rewrite_percent: usize,
+    ownership: Option<&RowFileOwnership>,
+) {
     let shard_id = shard_meta.id;
     let shard_ver = shard_meta.ver;
     let store_id = raft.get_engine_id();
@@ -1111,6 +1148,9 @@ pub fn write_engine_meta_diff(
         "{}:{}:{} write_engine_meta_diff, sequence: {}",
         store_id, shard_id, shard_ver, shard_meta.seq
     );
+    if let Some(ownership) = ownership {
+        ownership.update_shard_meta(shard_meta);
+    }
     raft_wb.set_state(
         peer_id,
         shard_id,
@@ -1137,7 +1177,7 @@ pub fn write_engine_meta_diff(
         for cs in merged_diffs.change_sets.iter() {
             shard_meta.apply_change_set(cs);
         }
-        write_engine_meta(raft_wb, peer_id, &shard_meta);
+        write_engine_meta_with_ownership(raft_wb, peer_id, &shard_meta, ownership);
     } else if !cs.has_snapshot_diff() && !cs.has_update_schema_meta() {
         raft_wb.set_state(
             peer_id,
