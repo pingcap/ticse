@@ -134,8 +134,11 @@ impl ValueNode {
 // readers retain whichever head or suffix they observed. `map_entry_size`
 // remains charged until Crossbeam actually destroys this map value.
 struct VersionChain {
-    // Owns one strong reference created by `Arc::into_raw`. Every replacement
-    // retains the preceding head through `ValueNode::older` before publication.
+    // Logically owns exactly one strong reference created by `Arc::into_raw`.
+    // Readers must clone that ownership with `load_head`; they must never take
+    // this reference directly. Every replacement must retain the preceding head
+    // through `ValueNode::older` before publication. See `load_head` for the
+    // invariants that make its load-then-increment sequence safe.
     head: AtomicPtr<ValueNode>,
     map_entry_size: usize,
 }
@@ -179,10 +182,20 @@ impl VersionChain {
 
     fn load_head(&self) -> Arc<ValueNode> {
         let head = self.head.load(Ordering::Acquire);
-        // SAFETY: the atomic pointer owns one strong reference. A concurrently
-        // published successor owns this node through `older` before the old
-        // atomic reference is released, so the pointer remains valid while the
-        // serialized writer swaps heads and this reader acquires its reference.
+        // SAFETY: loading the pointer and incrementing its strong count are not
+        // one atomic operation. The pointer cannot be freed between them because:
+        //
+        // 1. `self` stays alive for this call. Callers obtain it from a Crossbeam
+        //    `Entry` (directly or through `OwnedEntry`), which at the pinned Crossbeam
+        //    revision retains the map node even after removal.
+        // 2. Head replacements are serialized by `write_lock`. Before swapping, `put`
+        //    makes the new head own the previous head through `older`; only then does
+        //    `store_head` release the atomic's previous reference.
+        //
+        // The atomic logically keeps its own strong reference. Incrementing first
+        // creates a separate reference for this reader; `from_raw` adopts that
+        // newly created reference. Calling `from_raw` without the increment would
+        // steal the atomic's reference and allow a reader to release it.
         unsafe {
             Arc::increment_strong_count(head);
             Arc::from_raw(head)
@@ -957,6 +970,97 @@ mod tests {
             list.get(b"key", u64::MAX).get_value(),
             VERSION_COUNT.to_le_bytes()
         );
+    }
+
+    #[test]
+    fn test_concurrent_reads_and_iteration_during_reinsertion() {
+        const KEY_COUNT: usize = 16;
+        const READER_COUNT: usize = 4;
+        const ROUND_COUNT: u64 = 10_000;
+
+        fn value_for(key: &[u8; 8], version: u64) -> [u8; 16] {
+            let mut value = [0; 16];
+            value[..8].copy_from_slice(key);
+            value[8..].copy_from_slice(&version.to_le_bytes());
+            value
+        }
+
+        fn assert_value_matches(key: &[u8], value: &Value) {
+            let encoded = value.get_value();
+            assert_eq!(&encoded[..8], key);
+            assert_eq!(&encoded[8..], &value.version.to_le_bytes());
+        }
+
+        let list = Arc::new(SkipList::new());
+        for key_index in 0..KEY_COUNT {
+            let key = (key_index as u64).to_be_bytes();
+            put(&list, &key, 1, &value_for(&key, 1));
+        }
+
+        let start = Arc::new(Barrier::new(READER_COUNT + 1));
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::with_capacity(READER_COUNT);
+        for reader_index in 0..READER_COUNT {
+            let list = list.clone();
+            let start = start.clone();
+            let finished = finished.clone();
+            readers.push(std::thread::spawn(move || {
+                start.wait();
+                let mut iteration = reader_index;
+                loop {
+                    let key = ((iteration % KEY_COUNT) as u64).to_be_bytes();
+                    if reader_index < READER_COUNT / 2 {
+                        let value = list.get(&key, u64::MAX);
+                        if value.is_valid() {
+                            assert_value_matches(&key, value.value());
+                        }
+                    } else {
+                        let mut iterator = list.new_iterator(reader_index % 2 == 0);
+                        iterator.seek(InnerKey::from_inner_buf(&key));
+                        for _ in 0..2 {
+                            if !iterator.valid() {
+                                break;
+                            }
+                            assert_value_matches(iterator.key().deref(), &iterator.value());
+                            iterator.next();
+                        }
+                    }
+                    iteration += 1;
+                    if finished.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        start.wait();
+        for round in 0..ROUND_COUNT {
+            let key = (round % KEY_COUNT as u64).to_be_bytes();
+            let version = 2 * round + 2;
+            let mut batch = WriteBatch::new();
+            batch.put(
+                InnerKey::from_inner_buf(&key),
+                BIT_DELETE,
+                &[],
+                version,
+                &[],
+            );
+            batch.put(
+                InnerKey::from_inner_buf(&key),
+                0,
+                &[],
+                version + 1,
+                &value_for(&key, version + 1),
+            );
+            list.put_batch(&mut batch, None, 0);
+            if round % 64 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        finished.store(true, Ordering::Release);
+        for reader in readers {
+            reader.join().unwrap();
+        }
     }
 
     #[test]
