@@ -505,7 +505,16 @@ Optional committed-log export.
   before a truncation batch persists them can only cause re-export.
 - A baseline is eligible only after initial flush produced a self-contained
   `ShardMeta`. Export state is bound to epoch and range and is
-  invalidated while a replacement baseline is pending.
+  invalidated while a new baseline is pending. When rfengine's
+  optional `raft_log_export_max_bytes_per_baseline` is set, export state also
+  persists estimated serialized entry bytes since the baseline. An `Advance`
+  that includes a Region flush and exceeds the limit may append a newer
+  baseline from the newly flushed `ShardMeta`. Rotation keeps all older
+  baselines and staged log records, and is skipped unless the snapshot index
+  has caught up with the continuous log tail from before that `Advance`; this
+  avoids both a continuity gap and log refetching. Restore selects the greatest
+  eligible baseline index in the base segment. Other advances never rebuild
+  the same snapshot solely because the byte count remains over the limit.
 - Published export state is propagated to followers. Planned leader transfer
   also carries it in the pre-transfer request, and the target applies it before
   acknowledging the transfer.
@@ -1259,6 +1268,9 @@ Worker pools and batching.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 - `raft_log_export_segment_size` controls the target committed-log object size;
   partial objects are published only by an explicit backup flush.
+- Rfengine's optional `raft_log_export_max_bytes_per_baseline` bounds estimated
+  serialized committed-log bytes per Region baseline. `None` disables
+  proactive rotation.
 
 Metadata persistence.
 - `enable_kv_engine_meta_diff` enables diff based meta persistence.

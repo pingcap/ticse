@@ -980,6 +980,20 @@ durability and retention implications.
 - `rlog_cache_size_threshold` must be non-zero when lightweight backup is
   enabled, otherwise engine open rejects the configuration.
 
+### `raft_log_export_max_bytes_per_baseline`
+
+- The default `None` disables proactive committed-log baseline generation.
+- When set, rfengine retains the limit for the rfstore export worker. The
+  worker persists its serialized `RaftEntryRecord` byte estimate in each
+  `RegionExportState`, so the count survives segment publication and restart.
+- Once a Region exceeds the limit, an exported flush entry may make `Advance`
+  append a new baseline from the newly flushed `ShardMeta`. Rotation is
+  deferred when that snapshot has not caught up with the previously exported
+  log tail. Older baselines and log records stay immutable, so the exporter
+  preserves continuity without refetching logs.
+  Advances without a Region flush continue exporting entries without
+  rebuilding the same snapshot.
+
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`
 
 - Rate limiting is applied to rlog file writes during compaction.

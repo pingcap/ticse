@@ -1309,9 +1309,13 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
-    /// When set, periodic backup uses exported committed Raft logs for this
-    /// keyspace instead of creating lightweight cluster backups.
+    /// Selects the keyspace for periodic committed-log backup instead of
+    /// lightweight cluster backup.
     pub backup_committed_log_keyspace_id: Option<u32>,
+    /// Interval for periodic committed-log backup. `None` disables it.
+    ///
+    /// This takes effect only when `backup_committed_log_keyspace_id` is set.
+    pub backup_committed_log_interval: Option<ReadableDuration>,
     /// Interval for gathering backup requests as a batch.
     pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
@@ -1370,6 +1374,7 @@ impl Default for NativeBrConfig {
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
             backup_committed_log_keyspace_id: None,
+            backup_committed_log_interval: None,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
@@ -1397,7 +1402,9 @@ impl NativeBrConfig {
         match self.backup_committed_log_keyspace_id {
             Some(keyspace_id) => PeriodicBackup::CommittedLog {
                 keyspace_id,
-                interval: self.backup_interval.0,
+                interval: self
+                    .backup_committed_log_interval
+                    .map_or(Duration::ZERO, |interval| interval.0),
             },
             None => PeriodicBackup::Lightweight {
                 interval: self.backup_interval.0,
@@ -4224,6 +4231,10 @@ mod tests {
 
     #[test]
     fn test_periodic_backup_config() {
+        assert_eq!(
+            NativeBrConfig::default().backup_committed_log_interval,
+            None
+        );
         let config = NativeBrConfig {
             backup_interval: ReadableDuration::secs(10),
             ..Default::default()
@@ -4237,13 +4248,26 @@ mod tests {
 
         let config = NativeBrConfig {
             backup_committed_log_keyspace_id: Some(42),
+            backup_committed_log_interval: Some(ReadableDuration::secs(20)),
             ..config
         };
         assert_eq!(
             config.periodic_backup(),
             PeriodicBackup::CommittedLog {
                 keyspace_id: 42,
-                interval: Duration::from_secs(10)
+                interval: Duration::from_secs(20)
+            }
+        );
+
+        let config = NativeBrConfig {
+            backup_committed_log_interval: None,
+            ..config
+        };
+        assert_eq!(
+            config.periodic_backup(),
+            PeriodicBackup::CommittedLog {
+                keyspace_id: 42,
+                interval: Duration::ZERO
             }
         );
     }

@@ -190,6 +190,14 @@ pub struct Config {
     ///
     /// Default: None
     pub force_rotate_interval: Option<ReadableDuration>,
+
+    /// Maximum estimated serialized Raft-entry bytes exported for one Region
+    /// after its baseline before a newer baseline is generated.
+    ///
+    /// `None` disables proactive baseline generation.
+    ///
+    /// Default: None
+    pub raft_log_export_max_bytes_per_baseline: Option<ReadableSize>,
 }
 
 #[allow(deprecated)]
@@ -229,12 +237,22 @@ impl Default for Config {
             max_batch_size: WAL_BATCH_SIZE_LIMIT,
             rlog_soft_memory_limit: ReadableSize::gb(4),
             force_rotate_interval: None,
+            raft_log_export_max_bytes_per_baseline: None,
         }
     }
 }
 
 impl Config {
     pub fn validate(&mut self, dir: &str) -> Result<(), String> {
+        if self
+            .raft_log_export_max_bytes_per_baseline
+            .is_some_and(|size| size.0 == 0)
+        {
+            return Err(
+                "rfengine raft_log_export_max_bytes_per_baseline is invalid, it must be non-zero"
+                    .to_owned(),
+            );
+        }
         if self.compaction_concurrency == 0 {
             return Err(
                 "rfengine compaction_concurrency is invalid, it must be at least 1".to_owned(),
@@ -349,6 +367,7 @@ mod tests {
     #[test]
     fn test_default_snapshot_rlog_multipart_upload_threshold() {
         let cfg = Config::default();
+        assert_eq!(cfg.raft_log_export_max_bytes_per_baseline, None);
         assert_eq!(
             cfg.snapshot_rlog_multipart_upload_threshold.0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD
@@ -410,6 +429,10 @@ mod tests {
             ReadableSize(MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE + 1);
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
+        let mut cfg = Config::default();
+        cfg.raft_log_export_max_bytes_per_baseline = Some(ReadableSize(0));
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
         // Test 6: Existing WAL files - should adjust epoch_rotate_len
         let existing_files_path = base_path.join("existing_files");
         std::fs::create_dir(&existing_files_path).unwrap();
@@ -425,6 +448,16 @@ mod tests {
         test_interruption_scenario(base_path, "interruption_1_file", 1, false);
         test_interruption_scenario(base_path, "interruption_3_files", 3, false);
         test_interruption_scenario(base_path, "interruption_2_files", 2, false);
+    }
+
+    #[test]
+    fn test_serde_raft_log_export_max_bytes_per_baseline() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"raft-log-export-max-bytes-per-baseline":"128MiB"}"#).unwrap();
+        assert_eq!(
+            cfg.raft_log_export_max_bytes_per_baseline,
+            Some(ReadableSize::mb(128))
+        );
     }
 
     fn create_wal_files(dir: &Path, count: usize) {

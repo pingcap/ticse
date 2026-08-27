@@ -56,16 +56,7 @@ struct RegionCandidate {
 }
 
 impl RegionCandidate {
-    fn from_export(state: &RegionExportState, baseline: &RaftLogBaseline) -> Option<Self> {
-        if baseline.region_id != state.region_id
-            || baseline.epoch_version != state.epoch_version
-            || baseline.start_key != state.start_key
-            || baseline.end_key != state.end_key
-            || baseline.index > state.exported_index
-            || state.end_segment_id < state.base_segment_id
-        {
-            return None;
-        }
+    fn from_export(state: &RegionExportState, baseline: &RaftLogBaseline) -> Self {
         let mut meta = RegionBackupMeta::new();
         meta.region_id = baseline.region_id;
         meta.epoch_version = baseline.epoch_version;
@@ -74,11 +65,31 @@ impl RegionCandidate {
         meta.base_segment_id = state.base_segment_id;
         meta.end_segment_id = state.end_segment_id;
         meta.exported_index = state.exported_index;
-        Some(Self {
+        Self {
             meta,
             dependencies: state.dependency_objects.to_vec(),
-        })
+        }
     }
+}
+
+fn select_baseline<'a>(
+    baselines: &'a [RaftLogBaseline],
+    region_id: u64,
+    epoch_version: u64,
+    start_key: &[u8],
+    end_key: &[u8],
+    exported_index: u64,
+) -> Option<&'a RaftLogBaseline> {
+    baselines
+        .iter()
+        .filter(|baseline| {
+            baseline.region_id == region_id
+                && baseline.epoch_version == epoch_version
+                && baseline.start_key == start_key
+                && baseline.end_key == end_key
+                && baseline.index <= exported_index
+        })
+        .max_by_key(|baseline| baseline.index)
 }
 
 fn select_region_tree(
@@ -256,7 +267,7 @@ impl ReplayRegion {
     fn load_baseline(&mut self, baseline: &RaftLogBaseline) -> Result<()> {
         if self.region.is_some() {
             return Err(committed_log_error(format!(
-                "region {} has multiple baselines in segment {}",
+                "region {} baseline segment {} was replayed more than once",
                 self.target.region_id, self.target.base_segment_id
             )));
         }
@@ -404,32 +415,31 @@ impl SegmentReplay {
         engine: &rfengine::RfEngine,
         segment: &RaftEntrySegment,
     ) -> Result<()> {
-        for baseline in &segment.baselines {
-            let Some(region) = self.regions.get_mut(&baseline.region_id) else {
-                continue;
-            };
-            if region.target.base_segment_id != segment.segment_id {
-                continue;
-            }
-            let was_complete = region.complete;
-            region.load_baseline(baseline)?;
-            if !was_complete && region.complete {
-                self.remaining -= 1;
-            }
-        }
-
         for region_id in self
             .baseline_regions
             .get(&segment.segment_id)
             .into_iter()
             .flatten()
         {
-            let region = &self.regions[region_id];
-            if region.region.is_none() {
-                return Err(committed_log_error(format!(
+            let region = self.regions.get_mut(region_id).unwrap();
+            let baseline = select_baseline(
+                &segment.baselines,
+                region.target.region_id,
+                region.target.epoch_version,
+                &region.target.start_key,
+                &region.target.end_key,
+                region.target.exported_index,
+            )
+            .ok_or_else(|| {
+                committed_log_error(format!(
                     "segment {} is missing the baseline for region {}",
                     segment.segment_id, region.target.region_id
-                )));
+                ))
+            })?;
+            let was_complete = region.complete;
+            region.load_baseline(baseline)?;
+            if !was_complete && region.complete {
+                self.remaining -= 1;
             }
         }
 
@@ -675,7 +685,7 @@ pub(crate) async fn build_committed_log_backup_meta(
         .stores
         .iter()
         .flat_map(|store| store.region_exports.iter().cloned())
-        .filter(|state| state.base_segment_id != 0)
+        .filter(|state| state.base_segment_id != 0 && state.end_segment_id >= state.base_segment_id)
         .collect::<Vec<_>>();
 
     let mut exports_by_segment = BTreeMap::<u64, Vec<RegionExportState>>::new();
@@ -693,12 +703,17 @@ pub(crate) async fn build_committed_log_backup_meta(
         // segment while constructing the manifest.
         let segment = read_segment(dfs, cluster_meta.cluster_id, segment_id).await?;
         for state in states {
-            candidates.extend(
-                segment
-                    .baselines
-                    .iter()
-                    .filter_map(|baseline| RegionCandidate::from_export(&state, baseline)),
-            );
+            let Some(baseline) = select_baseline(
+                &segment.baselines,
+                state.region_id,
+                state.epoch_version,
+                &state.start_key,
+                &state.end_key,
+                state.exported_index,
+            ) else {
+                continue;
+            };
+            candidates.push(RegionCandidate::from_export(&state, baseline));
         }
     }
 
@@ -1081,6 +1096,35 @@ mod tests {
         let recovered_meta = load_raft_engine_meta(&engine, 7).unwrap();
         assert_eq!(recovered_meta.get_snapshot().data_sequence, 5);
         assert!(!recovered_meta.has_parent());
+    }
+
+    #[test]
+    fn test_replay_selects_latest_eligible_baseline() {
+        let (meta, baseline) = replay_fixture(8);
+        let (_dir, engine) = open_replay_engine();
+        let mut replay = SegmentReplay::new(&meta);
+
+        let mut older_baseline = baseline.clone();
+        older_baseline.index = baseline.index - 1;
+        let mut segment = RaftEntrySegment::new();
+        segment.segment_id = 10;
+        segment.baselines.push(baseline);
+        segment.baselines.push(older_baseline);
+        for index in 6..=8 {
+            segment
+                .entries
+                .push(record_entry(7, &entry(index, &[index as u8])));
+        }
+
+        replay.replay_segment(&engine, &segment).unwrap();
+        replay.finish(&engine).unwrap();
+        assert_eq!(
+            load_raft_engine_meta(&engine, 7)
+                .unwrap()
+                .get_snapshot()
+                .data_sequence,
+            5
+        );
     }
 
     #[test]

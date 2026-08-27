@@ -396,6 +396,9 @@ temporary rfengine:
 - Restore reads only that committed-log meta. Its embedded `ClusterBackupMeta`
   drives the shared native BR pipeline; the region manifest supplies the exact
   baseline and end segment for each Region.
+- A base segment may contain multiple baselines for the same Region. Manifest
+  construction and restore both select the matching baseline with the greatest
+  index not exceeding that Region's exported index.
 - Restore validates the embedded cluster identity, segment checksums, entry
   continuity and duplicates, and selected end segments while streaming segments
   into the temporary rfengine.

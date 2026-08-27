@@ -3912,6 +3912,7 @@ pub struct RegionExportState {
     pub start_key: ::std::vec::Vec<u8>,
     pub end_key: ::std::vec::Vec<u8>,
     pub end_segment_id: u64,
+    pub estimated_entry_bytes_since_baseline: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -4079,6 +4080,21 @@ impl RegionExportState {
     pub fn set_end_segment_id(&mut self, v: u64) {
         self.end_segment_id = v;
     }
+
+    // uint64 estimated_entry_bytes_since_baseline = 10;
+
+
+    pub fn get_estimated_entry_bytes_since_baseline(&self) -> u64 {
+        self.estimated_entry_bytes_since_baseline
+    }
+    pub fn clear_estimated_entry_bytes_since_baseline(&mut self) {
+        self.estimated_entry_bytes_since_baseline = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_estimated_entry_bytes_since_baseline(&mut self, v: u64) {
+        self.estimated_entry_bytes_since_baseline = v;
+    }
 }
 
 impl ::protobuf::Message for RegionExportState {
@@ -4139,6 +4155,13 @@ impl ::protobuf::Message for RegionExportState {
                     let tmp = is.read_uint64()?;
                     self.end_segment_id = tmp;
                 },
+                10 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.estimated_entry_bytes_since_baseline = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -4176,6 +4199,9 @@ impl ::protobuf::Message for RegionExportState {
         if self.end_segment_id != 0 {
             my_size += ::protobuf::rt::value_size(9, self.end_segment_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.estimated_entry_bytes_since_baseline != 0 {
+            my_size += ::protobuf::rt::value_size(10, self.estimated_entry_bytes_since_baseline, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -4207,6 +4233,9 @@ impl ::protobuf::Message for RegionExportState {
         }
         if self.end_segment_id != 0 {
             os.write_uint64(9, self.end_segment_id)?;
+        }
+        if self.estimated_entry_bytes_since_baseline != 0 {
+            os.write_uint64(10, self.estimated_entry_bytes_since_baseline)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -4290,6 +4319,11 @@ impl ::protobuf::Message for RegionExportState {
                     |m: &RegionExportState| { &m.end_segment_id },
                     |m: &mut RegionExportState| { &mut m.end_segment_id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "estimated_entry_bytes_since_baseline",
+                    |m: &RegionExportState| { &m.estimated_entry_bytes_since_baseline },
+                    |m: &mut RegionExportState| { &mut m.estimated_entry_bytes_since_baseline },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RegionExportState>(
                     "RegionExportState",
                     fields,
@@ -4320,6 +4354,7 @@ impl ::protobuf::Clear for RegionExportState {
         self.start_key.clear();
         self.end_key.clear();
         self.end_segment_id = 0;
+        self.estimated_entry_bytes_since_baseline = 0;
         self.unknown_fields.clear();
     }
 }
@@ -4337,6 +4372,7 @@ impl ::protobuf::PbPrint for RegionExportState {
         ::protobuf::PbPrint::fmt(&self.start_key, "start_key", buf);
         ::protobuf::PbPrint::fmt(&self.end_key, "end_key", buf);
         ::protobuf::PbPrint::fmt(&self.end_segment_id, "end_segment_id", buf);
+        ::protobuf::PbPrint::fmt(&self.estimated_entry_bytes_since_baseline, "estimated_entry_bytes_since_baseline", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -4355,6 +4391,7 @@ impl ::std::fmt::Debug for RegionExportState {
         ::protobuf::PbPrint::fmt(&self.start_key, "start_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.end_key, "end_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.end_segment_id, "end_segment_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.estimated_entry_bytes_since_baseline, "estimated_entry_bytes_since_baseline", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -6344,29 +6381,30 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\
     \x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0\":\n\x0eFileDependency\x12\x13\
     \n\tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01\
-    (\x04B\0:\0\"\xee\x01\n\x11RegionExportState\x12\x13\n\tregion_id\x18\
+    (\x04B\0:\0\"\x9e\x02\n\x11RegionExportState\x12\x13\n\tregion_id\x18\
     \x01\x20\x01(\x04B\0\x12\x19\n\x0fbase_segment_id\x18\x03\x20\x01(\x04B\
     \0\x12\x18\n\x0eexported_index\x18\x04\x20\x01(\x04B\0\x122\n\x12depende\
     ncy_objects\x18\x05\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x17\n\r\
     epoch_version\x18\x06\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x07\x20\
     \x01(\x0cB\0\x12\x11\n\x07end_key\x18\x08\x20\x01(\x0cB\0\x12\x18\n\x0ee\
-    nd_segment_id\x18\t\x20\x01(\x04B\0:\0\"\xa3\x01\n\x0fRaftLogBaseline\
+    nd_segment_id\x18\t\x20\x01(\x04B\0\x12.\n$estimated_entry_bytes_since_b\
+    aseline\x18\n\x20\x01(\x04B\0:\0\"\xa3\x01\n\x0fRaftLogBaseline\x12\x13\
+    \n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\
+    \x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\
+    \x07end_key\x18\x04\x20\x01(\x0cB\0\x12\x0f\n\x05index\x18\x05\x20\x01(\
+    \x04B\0\x12\x0e\n\x04term\x18\x06\x20\x01(\x04B\0\x12\x17\n\rsnapshot_da\
+    ta\x18\x07\x20\x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\t\
+    region_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\
+    \x04B\0\x12\x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\
+    \x18\x04\x20\x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\
+    \0\x12\x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"\xbd\x01\n\x10RaftEntry\
+    Segment\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\
+    \x18\x02\x20\x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfp\
+    b.RaftLogBaselineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.Ra\
+    ftEntryRecordB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\n\
+    cluster_id\x18\x06\x20\x01(\x04B\0:\0\"\xb9\x01\n\x10RegionBackupMeta\
     \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\
     \x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
-    \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12\x0f\n\x05index\x18\x05\
-    \x20\x01(\x04B\0\x12\x0e\n\x04term\x18\x06\x20\x01(\x04B\0\x12\x17\n\rsn\
-    apshot_data\x18\x07\x20\x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\
-    \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\
-    \x20\x01(\x04B\0\x12\x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nen\
-    try_type\x18\x04\x20\x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\
-    \x01(\rB\0\x12\x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"\xbd\x01\n\x10R\
-    aftEntrySegment\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nse\
-    gment_id\x18\x02\x20\x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\
-    \x15.rfpb.RaftLogBaselineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15\
-    .rfpb.RaftEntryRecordB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\
-    \x14\n\ncluster_id\x18\x06\x20\x01(\x04B\0:\0\"\xb9\x01\n\x10RegionBacku\
-    pMeta\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_vers\
-    ion\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
     \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0fbase_segment_\
     id\x18\x05\x20\x01(\x04B\0\x12\x18\n\x0eexported_index\x18\x06\x20\x01(\
     \x04B\0\x12\x18\n\x0eend_segment_id\x18\x07\x20\x01(\x04B\0:\0\"\xc1\x01\

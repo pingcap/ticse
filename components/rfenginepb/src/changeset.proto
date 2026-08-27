@@ -121,6 +121,7 @@ message RegionExportState {
     bytes start_key = 7;
     bytes end_key = 8;
     uint64 end_segment_id = 9;
+    uint64 estimated_entry_bytes_since_baseline = 10;
 }
 
 message RaftLogBaseline {
