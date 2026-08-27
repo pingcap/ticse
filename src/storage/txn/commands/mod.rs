@@ -455,6 +455,8 @@ pub struct WriteResult {
     pub lock_info: Vec<WriteResultLockInfo>,
     pub released_locks: ReleasedLocks,
     pub new_acquired_locks: Vec<LockInfo>,
+    /// Hints to consume while affected per-key latches remain held, before
+    /// submitting the corresponding writes to the engine.
     pub shared_lock_upgrade_hints: Vec<SharedLockUpgradeHint>,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
