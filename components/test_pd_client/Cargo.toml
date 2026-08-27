@@ -19,6 +19,7 @@ log_wrappers = { workspace = true }
 pd_client = { workspace = true }
 raft = { workspace = true }
 security = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }

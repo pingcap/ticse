@@ -10502,6 +10502,7 @@ dependencies = [
  "pd_client",
  "raft",
  "security",
+ "serde",
  "serde_json",
  "slog",
  "slog-global",
