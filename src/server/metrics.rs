@@ -533,14 +533,8 @@ make_auto_flush_static_metric! {
         scheduler_first_poll_wait,
         // Starts when the RaftKv snapshot callback has produced its result.
         snapshot_callback_to_scheduler_poll,
-        // Measures only acquisition of the Region pessimistic-lock table.
-        pre_submit_lock_wait,
-        // This subset exists only when apply removes in-memory pessimistic locks.
-        on_applied_lock_wait,
-        // Includes on-applied lock acquisition and removal work.
-        on_applied_callback,
-        // Starts when that event is notified and ends when the scheduler observes it.
-        response_to_scheduler_poll,
+        // Starts when the write event is notified and ends when the scheduler observes it.
+        write_event_to_scheduler_poll,
     }
 
     pub struct AsyncRequestsCounterVec: LocalIntCounter {
@@ -599,7 +593,7 @@ lazy_static! {
         auto_flush_from!(ASYNC_REQUESTS_DURATIONS, AsyncRequestsDurationVec);
     pub static ref PREWRITE_PHASE_DURATION: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_prewrite_phase_duration_seconds",
-        "Coarse-clock histogram of Prewrite lifecycle waits and callback costs. Per-phase counts are independent, phases may overlap, and on-applied callbacks may finish after the client response.",
+        "Coarse-clock histogram of Prewrite scheduler poll waits. Per-phase counts are independent and phases may overlap.",
         &["phase"],
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )

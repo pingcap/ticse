@@ -288,7 +288,7 @@ impl WriteResSub {
         }
         let wait_nanos = timespec_to_ns(monotonic_coarse_now()).saturating_sub(notified_at_ns);
         PREWRITE_PHASE_DURATION_STATIC
-            .response_to_scheduler_poll
+            .write_event_to_scheduler_poll
             .observe(wait_nanos as f64 / 1_000_000_000.0);
     }
 }
