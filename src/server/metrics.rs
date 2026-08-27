@@ -593,7 +593,7 @@ lazy_static! {
         auto_flush_from!(ASYNC_REQUESTS_DURATIONS, AsyncRequestsDurationVec);
     pub static ref PREWRITE_PHASE_DURATION: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_prewrite_phase_duration_seconds",
-        "Coarse-clock histogram of Prewrite scheduler poll waits. Per-phase counts are independent and phases may overlap.",
+        "Coarse-clock histogram of non-txn-file Prewrite scheduler poll waits. Per-phase counts are independent and phases may overlap.",
         &["phase"],
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )

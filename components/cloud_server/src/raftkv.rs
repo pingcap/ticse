@@ -113,8 +113,17 @@ fn get_status_kind_from_engine_error(e: &kv::Error) -> RequestStatusKind {
 }
 
 #[inline]
-fn prewrite_snapshot_callback_timestamp(track_callback_to_poll: bool) -> Option<Instant> {
-    track_callback_to_poll.then(Instant::now_coarse)
+fn monotonic_coarse_now_ns() -> u64 {
+    timespec_to_ns(monotonic_coarse_now()).max(1)
+}
+
+#[inline]
+fn prewrite_snapshot_callback_timestamp_ns(track_callback_to_poll: bool) -> u64 {
+    if track_callback_to_poll {
+        monotonic_coarse_now_ns()
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -183,7 +192,7 @@ struct WriteResCore {
     ev: AtomicU8,
     result: UnsafeCell<Option<kv::Result<()>>>,
     wake: AtomicWaker,
-    prewrite_response: Option<PrewriteResponseTiming>,
+    prewrite_response: PrewriteResponseTiming,
 }
 
 struct PrewriteResponseTiming {
@@ -193,6 +202,8 @@ struct PrewriteResponseTiming {
 }
 
 impl PrewriteResponseTiming {
+    // A zero event disables Prewrite response timing. It is also the terminal
+    // state after the response event has been observed.
     fn new(response_event: u8) -> Self {
         Self {
             pending_response_event: AtomicU8::new(response_event),
@@ -246,9 +257,7 @@ impl Stream for WriteResSub {
 impl WriteResSub {
     #[inline]
     fn observe_response_poll(&self, event: u8) {
-        let Some(timing) = &self.core.prewrite_response else {
-            return;
-        };
+        let timing = &self.core.prewrite_response;
         let is_response_event = match event {
             WriteEvent::EVENT_COMMITTED => timing
                 .pending_response_event
@@ -286,7 +295,7 @@ impl WriteResSub {
         if notified_at_ns == 0 {
             return;
         }
-        let wait_nanos = timespec_to_ns(monotonic_coarse_now()).saturating_sub(notified_at_ns);
+        let wait_nanos = monotonic_coarse_now_ns().saturating_sub(notified_at_ns);
         PREWRITE_PHASE_DURATION_STATIC
             .write_event_to_scheduler_poll
             .observe(wait_nanos as f64 / 1_000_000_000.0);
@@ -301,12 +310,12 @@ struct WriteResFeed {
 unsafe impl Send for WriteResFeed {}
 
 impl WriteResFeed {
-    fn pair(prewrite_response: Option<PrewriteResponseTiming>) -> (Self, WriteResSub) {
+    fn pair(prewrite_response_event: u8) -> (Self, WriteResSub) {
         let core = Arc::new(WriteResCore {
             ev: AtomicU8::new(0),
             result: UnsafeCell::new(None),
             wake: AtomicWaker::new(),
-            prewrite_response,
+            prewrite_response: PrewriteResponseTiming::new(prewrite_response_event),
         });
         (
             Self { core: core.clone() },
@@ -325,13 +334,11 @@ impl WriteResFeed {
     }
 
     fn notify_committed(&self) {
-        if let Some(timing) = &self.core.prewrite_response {
-            if timing.pending_response_event.load(Ordering::Relaxed) == WriteEvent::EVENT_COMMITTED
-            {
-                timing
-                    .committed_notified_at_ns
-                    .store(timespec_to_ns(monotonic_coarse_now()), Ordering::Relaxed);
-            }
+        let timing = &self.core.prewrite_response;
+        if timing.pending_response_event.load(Ordering::Relaxed) == WriteEvent::EVENT_COMMITTED {
+            timing
+                .committed_notified_at_ns
+                .store(monotonic_coarse_now_ns(), Ordering::Relaxed);
         }
         self.core
             .ev
@@ -343,12 +350,11 @@ impl WriteResFeed {
         unsafe {
             (*self.core.result.get()) = Some(result);
         }
-        if let Some(timing) = &self.core.prewrite_response {
-            if timing.pending_response_event.load(Ordering::Relaxed) != 0 {
-                timing
-                    .finished_notified_at_ns
-                    .store(timespec_to_ns(monotonic_coarse_now()), Ordering::Relaxed);
-            }
+        let timing = &self.core.prewrite_response;
+        if timing.pending_response_event.load(Ordering::Relaxed) != 0 {
+            timing
+                .finished_notified_at_ns
+                .store(monotonic_coarse_now_ns(), Ordering::Relaxed);
         }
         self.core.ev.store(u8::MAX, Ordering::Release);
         self.core.wake.wake();
@@ -541,15 +547,15 @@ impl Engine for RaftKv {
             })();
         }
 
-        let is_prewrite = batch.extra.req_type == ReqType::Prewrite;
-        let prewrite_response = is_prewrite.then(|| {
-            let response_event = if WriteEvent::subscribed_committed(subscribed) {
+        let prewrite_response_event = if batch.extra.req_type == ReqType::Prewrite {
+            if WriteEvent::subscribed_committed(subscribed) {
                 WriteEvent::EVENT_COMMITTED
             } else {
                 u8::MAX
-            };
-            PrewriteResponseTiming::new(response_event)
-        });
+            }
+        } else {
+            0
+        };
         let req = modifies_to_requests(ctx, &mut batch);
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
@@ -565,7 +571,7 @@ impl Engine for RaftKv {
 
         let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
-        let (tx, rx) = WriteResFeed::pair(prewrite_response);
+        let (tx, rx) = WriteResFeed::pair(prewrite_response_event);
         if res.is_ok() {
             let region_id = ctx.get_region_id();
             let create_cb_for_logging =
@@ -702,7 +708,7 @@ impl Engine for RaftKv {
         let (cb, f) = paired_must_called_future_callback(move || {
             (
                 drop_snapshot_callback(),
-                prewrite_snapshot_callback_timestamp(track_prewrite_callback_to_poll),
+                prewrite_snapshot_callback_timestamp_ns(track_prewrite_callback_to_poll),
             )
         });
 
@@ -758,7 +764,7 @@ impl Engine for RaftKv {
                     }
                     cb((
                         res,
-                        prewrite_snapshot_callback_timestamp(track_prewrite_callback_to_poll),
+                        prewrite_snapshot_callback_timestamp_ns(track_prewrite_callback_to_poll),
                     ));
                 })),
             );
@@ -766,13 +772,14 @@ impl Engine for RaftKv {
         async move {
             let res = match res {
                 Ok(()) => {
-                    let (res, callback_at) = f
+                    let (res, callback_at_ns) = f
                         .await
                         .map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?;
-                    if let Some(callback_at) = callback_at {
-                        observe_prewrite_snapshot_callback_to_scheduler_poll(
-                            callback_at.saturating_elapsed(),
-                        );
+                    if callback_at_ns != 0 {
+                        let wait_nanos = monotonic_coarse_now_ns().saturating_sub(callback_at_ns);
+                        observe_prewrite_snapshot_callback_to_scheduler_poll(Duration::from_nanos(
+                            wait_nanos,
+                        ));
                     }
                     res
                 }
@@ -1411,7 +1418,6 @@ mod tests {
         iter::FromIterator,
         sync::{Mutex, mpsc},
         task::Context as TaskContext,
-        thread,
     };
 
     use futures::task::noop_waker_ref;
@@ -1423,6 +1429,17 @@ mod tests {
 
     use super::*;
 
+    static WRITE_EVENT_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn write_event_metric_count() -> u64 {
+        PREWRITE_PHASE_DURATION_STATIC
+            .write_event_to_scheduler_poll
+            .flush();
+        PREWRITE_PHASE_DURATION
+            .with_label_values(&["write_event_to_scheduler_poll"])
+            .get_sample_count()
+    }
+
     fn poll_write_event(rx: &mut WriteResSub) -> WriteEvent {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         match Pin::new(rx).poll_next(&mut cx) {
@@ -1433,26 +1450,21 @@ mod tests {
 
     #[test]
     fn test_async_apply_prewrite_observes_committed_response_event() {
-        let (tx, mut rx) = WriteResFeed::pair(Some(PrewriteResponseTiming::new(
-            WriteEvent::EVENT_COMMITTED,
-        )));
-        thread::sleep(Duration::from_millis(10));
+        let _guard = WRITE_EVENT_METRIC_TEST_LOCK.lock().unwrap();
+        let before = write_event_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(WriteEvent::EVENT_COMMITTED);
         tx.notify_committed();
         let committed_at_ns = rx
             .core
             .prewrite_response
-            .as_ref()
-            .unwrap()
             .committed_notified_at_ns
             .load(Ordering::Relaxed);
         assert!(committed_at_ns > 0);
-        thread::sleep(Duration::from_millis(10));
         assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
+        assert_eq!(write_event_metric_count(), before + 1);
         assert_eq!(
             rx.core
                 .prewrite_response
-                .as_ref()
-                .unwrap()
                 .pending_response_event
                 .load(Ordering::Relaxed),
             0
@@ -1463,28 +1475,28 @@ mod tests {
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        let timing = rx.core.prewrite_response.as_ref().unwrap();
+        let timing = &rx.core.prewrite_response;
         assert_eq!(
             timing.committed_notified_at_ns.load(Ordering::Relaxed),
             committed_at_ns
         );
         assert_eq!(timing.finished_notified_at_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(write_event_metric_count(), before + 1);
     }
 
     #[test]
     fn test_async_apply_prewrite_observes_finished_when_committed_is_coalesced() {
-        let (tx, mut rx) = WriteResFeed::pair(Some(PrewriteResponseTiming::new(
-            WriteEvent::EVENT_COMMITTED,
-        )));
-        thread::sleep(Duration::from_millis(10));
+        let _guard = WRITE_EVENT_METRIC_TEST_LOCK.lock().unwrap();
+        let before = write_event_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(WriteEvent::EVENT_COMMITTED);
         tx.notify_committed();
         tx.notify(Ok(()));
-        thread::sleep(Duration::from_millis(10));
         assert!(matches!(
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        let timing = rx.core.prewrite_response.as_ref().unwrap();
+        assert_eq!(write_event_metric_count(), before + 1);
+        let timing = &rx.core.prewrite_response;
         assert_eq!(timing.pending_response_event.load(Ordering::Relaxed), 0);
         assert!(timing.committed_notified_at_ns.load(Ordering::Relaxed) > 0);
         assert!(timing.finished_notified_at_ns.load(Ordering::Relaxed) > 0);
@@ -1492,23 +1504,32 @@ mod tests {
 
     #[test]
     fn test_normal_prewrite_observes_finished_response_event() {
-        let (tx, mut rx) = WriteResFeed::pair(Some(PrewriteResponseTiming::new(u8::MAX)));
-        thread::sleep(Duration::from_millis(10));
+        let _guard = WRITE_EVENT_METRIC_TEST_LOCK.lock().unwrap();
+        let before = write_event_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(u8::MAX);
         tx.notify(Ok(()));
-        thread::sleep(Duration::from_millis(10));
         assert!(matches!(
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        let timing = rx.core.prewrite_response.as_ref().unwrap();
+        assert_eq!(write_event_metric_count(), before + 1);
+        let timing = &rx.core.prewrite_response;
         assert_eq!(timing.pending_response_event.load(Ordering::Relaxed), 0);
         assert!(timing.finished_notified_at_ns.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
     fn test_non_prewrite_write_event_does_not_record_response_timing() {
-        let (tx, mut rx) = WriteResFeed::pair(None);
-        assert!(rx.core.prewrite_response.is_none());
+        let _guard = WRITE_EVENT_METRIC_TEST_LOCK.lock().unwrap();
+        let before = write_event_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(0);
+        assert_eq!(
+            rx.core
+                .prewrite_response
+                .pending_response_event
+                .load(Ordering::Relaxed),
+            0
+        );
         tx.notify_committed();
         assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
         tx.notify(Ok(()));
@@ -1516,13 +1537,20 @@ mod tests {
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        assert!(rx.core.prewrite_response.is_none());
+        assert_eq!(
+            rx.core
+                .prewrite_response
+                .pending_response_event
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(write_event_metric_count(), before);
     }
 
     #[test]
     fn test_snapshot_callback_to_poll_timing_is_prewrite_only() {
-        assert!(prewrite_snapshot_callback_timestamp(false).is_none());
-        assert!(prewrite_snapshot_callback_timestamp(true).is_some());
+        assert_eq!(prewrite_snapshot_callback_timestamp_ns(false), 0);
+        assert!(prewrite_snapshot_callback_timestamp_ns(true) > 0);
 
         let histogram =
             PREWRITE_PHASE_DURATION.with_label_values(&["snapshot_callback_to_scheduler_poll"]);

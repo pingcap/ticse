@@ -2438,7 +2438,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                 let snap_ctx = SnapContext {
                     pb_ctx: cmd.ctx(),
-                    track_prewrite_callback_to_poll: tag == CommandKind::prewrite,
                     ..Default::default()
                 };
                 match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
