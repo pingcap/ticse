@@ -1,23 +1,18 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::{
-    sync::mpsc::{self, TryRecvError},
-    thread,
-    time::Duration,
-};
+use std::{sync::mpsc, thread, time::Duration};
 
 use bytes::Bytes;
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, ApiVersion, Context, GetLockWaitInfoRequest, WriteConflictReason},
 };
-use matches::assert_matches;
 use test_cloud_server::{
     ServerCluster,
     client::{ClusterClient, PrewriteExt, TxnMutations},
     util::Mutation,
 };
-use tikv_util::time::Instant;
+use tikv_util::{config::ReadableDuration, time::Instant};
 use txn_types::{TimeStamp, WriteType};
 
 use super::helper::*;
@@ -201,7 +196,9 @@ fn assert_pessimistic_retry(errors: &[kvrpcpb::KeyError]) {
 #[test]
 fn test_resolve_lock_batch_handles_upgrade_hint_before_final_release() {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        cfg.pessimistic_txn.wake_up_delay_duration = ReadableDuration::secs(30);
+    });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
@@ -212,6 +209,11 @@ fn test_resolve_lock_batch_handles_upgrade_hint_before_final_release() {
     let primary_h1 = i_to_key(42);
     let primary_h2 = i_to_key(43);
     let primary_x = i_to_key(44);
+
+    // X has the oldest start_ts, but enters the wait queue after U. If the
+    // upgrade hint is not consumed, the final release wakes X and leaves U for
+    // the delayed ordinary-waiter fallback.
+    let start_x = client.get_ts();
     let (start_u, for_update_u) = prewrite_shared_holder(&mut client, &primary_u, &key);
     let (start_h1, _) = prewrite_shared_holder(&mut client, &primary_h1, &key);
     let (start_h2, _) = prewrite_shared_holder(&mut client, &primary_h2, &key);
@@ -248,7 +250,6 @@ fn test_resolve_lock_batch_handles_upgrade_hint_before_final_release() {
     wait_for_lock_wait_count(&client, store_id, keyspace_id, &key, 1);
 
     // Add an ordinary exclusive waiter behind the pending upgrader.
-    let start_x = client.get_ts();
     let for_update_x = client.get_ts();
     let (_, primary_errors) = client
         .kv_pessimistic_lock(
@@ -293,8 +294,8 @@ fn test_resolve_lock_batch_handles_upgrade_hint_before_final_release() {
         .unwrap();
 
     let (_, upgrade_errors) = upgrade_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the batch should complete the pending upgrader")
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the upgrade hint should complete U before the delayed fallback")
         .unwrap();
     assert_eq!(upgrade_errors.len(), 1, "{:?}", upgrade_errors);
     if upgrade_errors[0].has_shared_lock_lost() {
@@ -305,10 +306,9 @@ fn test_resolve_lock_batch_handles_upgrade_hint_before_final_release() {
         assert_pessimistic_retry(&upgrade_errors);
     }
     upgrade_task.join().unwrap();
-    assert_matches!(upgrade_rx.try_recv(), Err(TryRecvError::Disconnected));
 
     let (_, waiter_errors) = waiter_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(5))
         .expect("the final release should retry the ordinary waiter")
         .unwrap();
     assert_pessimistic_retry(&waiter_errors);
