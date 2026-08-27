@@ -383,12 +383,18 @@ impl WaitTable {
         Some((result, waiter.diag_ctx.clone()))
     }
 
-    fn take_waiter_by_lock_digest(
+    fn take_waiter_for_deadlock(
         &mut self,
         lock: LockDigest,
         waiter_ts: TimeStamp,
     ) -> Option<Waiter> {
         let token = *self.wait_table.get(&(lock.hash, waiter_ts))?;
+        // Deadlock responses don't carry `LockWaitToken`, so a delayed response can
+        // match a later detector-inert waiter through this legacy index. Check before
+        // removal to preserve the later waiter's normal wake-up and timeout lifecycle.
+        if !self.waiter_pool.get(&token)?.deadlock_detection_enabled {
+            return None;
+        }
         self.take_waiter(token)
     }
 
@@ -611,7 +617,7 @@ impl WaiterManager {
         let waiter = self
             .wait_table
             .borrow_mut()
-            .take_waiter_by_lock_digest(lock, waiter_ts);
+            .take_waiter_for_deadlock(lock, waiter_ts);
         if let Some(waiter) = waiter {
             if waiter.deadlock_detection_enabled && waiter.wait_info.lock_info.is_shared_lock() {
                 self.detector_scheduler
@@ -980,7 +986,7 @@ pub mod tests {
 
         for (waiter_ts, lock) in waiter_info {
             let waiter = wait_table
-                .take_waiter_by_lock_digest(lock, waiter_ts)
+                .take_waiter_for_deadlock(lock, waiter_ts)
                 .unwrap();
             assert_eq!(waiter.start_ts, waiter_ts);
             assert_eq!(waiter.wait_info.lock_digest, lock);
@@ -989,7 +995,7 @@ pub mod tests {
         assert!(wait_table.wait_table.is_empty());
         assert!(
             wait_table
-                .take_waiter_by_lock_digest(
+                .take_waiter_for_deadlock(
                     LockDigest {
                         ts: TimeStamp::zero(),
                         hash: 0,
@@ -1016,14 +1022,12 @@ pub mod tests {
         );
         // Increase waiter_count manually and assert the previous value is zero
         assert_eq!(waiter_count.fetch_add(1, Ordering::SeqCst), 0);
-        wait_table
-            .take_waiter_by_lock_digest(lock, 1.into())
-            .unwrap();
+        wait_table.take_waiter_for_deadlock(lock, 1.into()).unwrap();
         assert_eq!(waiter_count.load(Ordering::SeqCst), 0);
         // Removing a non-existed waiter shouldn't decrease waiter count.
         assert!(
             wait_table
-                .take_waiter_by_lock_digest(lock, 1.into())
+                .take_waiter_for_deadlock(lock, 1.into())
                 .is_none()
         );
         assert_eq!(waiter_count.load(Ordering::SeqCst), 0);
@@ -1044,7 +1048,7 @@ pub mod tests {
         // Removing a non-existed waiter shouldn't decrease waiter count.
         assert!(
             wait_table
-                .take_waiter_by_lock_digest(lock, 1.into())
+                .take_waiter_for_deadlock(lock, 1.into())
                 .is_none()
         );
         assert_eq!(waiter_count.load(Ordering::SeqCst), 0);
@@ -1255,6 +1259,58 @@ pub mod tests {
         scheduler.deadlock(waiter_ts, b"foo".to_vec(), lock, 30, vec![]);
         assert_elapsed(
             || expect_deadlock(block_on(f).unwrap(), waiter_ts, lock_info, 30, &[]),
+            0,
+            200,
+        );
+        worker.stop().unwrap();
+    }
+
+    #[test]
+    fn test_detector_inert_waiter_ignores_stale_deadlock_result() {
+        let (mut worker, scheduler) = start_waiter_manager(1000, 100);
+        let token = LockWaitToken(Some(1));
+        let (waiter_ts, lock) = (
+            10.into(),
+            LockDigest {
+                ts: 20.into(),
+                hash: 20,
+            },
+        );
+        let (waiter, _, f) = new_test_waiter(waiter_ts, lock.ts, lock.hash);
+        scheduler.wait_for(
+            token,
+            1,
+            RegionEpoch::default(),
+            1,
+            waiter.start_ts,
+            waiter.wait_info,
+            false,
+            WaitTimeout::Millis(1000),
+            waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+
+        scheduler.deadlock(waiter_ts, b"foo".to_vec(), lock, 30, vec![]);
+
+        let (dump_callback, dump_future) = paired_future_callback();
+        assert!(scheduler.dump_wait_table(None, dump_callback));
+        let waiters = block_on(dump_future).unwrap();
+        assert_eq!(waiters.len(), 1);
+        assert_eq!(waiters[0].get_txn(), waiter_ts.into_inner());
+        assert_eq!(waiters[0].get_wait_for_txn(), lock.ts.into_inner());
+        assert_eq!(waiters[0].get_key_hash(), lock.hash);
+
+        scheduler.remove_lock_wait(token);
+
+        assert_elapsed(
+            || {
+                let result = block_on(f);
+                assert!(
+                    result.is_err(),
+                    "stale deadlock result canceled detector-inert waiter: {:?}",
+                    result
+                );
+            },
             0,
             200,
         );
