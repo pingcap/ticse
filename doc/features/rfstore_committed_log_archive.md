@@ -34,9 +34,14 @@ baseline record 进入 segment 后，rfstore 还需要记住它在导出流中�
 
 ```text
 RegionExportState {
+    region_id,
+    epoch_version,
+    key_range,
     base_segment_id,
+    end_segment_id,
     exported_index,
     dependency_objects,
+    estimated_entry_bytes_since_baseline,
 }
 ```
 
@@ -83,15 +88,18 @@ entry record 可以沿用 rfengine rlog 对 `RaftLogOp` 的逻辑编码。`RaftL
 
 ## 备份
 
-选择从每个 store 当前能够提供的恢复位置开始。store 侧的 backup 接口从 rfengine 取得当前各 region 的 export state，并根据 `base_segment_id` 对应的 baseline record 补充 region、epoch version 和 key range。每个 <u>候选恢复位置</u> 使用一份 <u><code>RegionBackupMeta</code></u> 表示：
+选择从每个 store 当前能够提供的恢复位置开始. store 侧的 backup 接口从 rfengine 取得当前各 region 的 export state, 并根据 `base_segment_id` 对应的 baseline record 校验 region, epoch version 和 key range. 每个 <u>候选恢复位置</u> 直接使用一份 <u><code>RegionExportState</code></u> 表示:
 
 ```text
-RegionBackupMeta {
+RegionExportState {
     region_id,
     epoch_version,
     key_range,
     base_segment_id,
+    end_segment_id,
     exported_index,
+    dependency_objects,
+    estimated_entry_bytes_since_baseline,
 }
 ```
 
@@ -103,9 +111,9 @@ cloud backup worker 是 cluster 级的备份协调者。它汇总各 stores 返�
 
 完整的 region tree 确定之后，备份协调者再把 cluster backup metadata、这次选择以及恢复所需的对象引用固定到 `CommittedLogBackupMeta`。
 
-`CommittedLogBackupMeta` 记录选中的 `RegionBackupMeta`，包括每个 region 的 range 身份、导出流起点和回放终点。恢复端从 `base_segment_id` 开始，沿有序导出流向后读取到 `exported_index`。
+`CommittedLogBackupMeta` 记录选中的 `RegionExportState`, 包括每个 region 的 range 身份, 导出流起点, 回放终点和对象依赖. 恢复端从 `base_segment_id` 开始, 沿有序导出流向后读取到 `exported_index`.
 
-备份协调者还会合并选中 export states 的 `dependency_objects`，并通过 `CommittedLogBackupMeta` 的对象引用字段保存它们。这些引用使 baseline 文件、事务文件和 ingest 文件都能在恢复时取得。构建 manifest 时使用的 per-store export positions 不保留在内嵌的 `ClusterBackupMeta` 中。
+选中 export states 的 `dependency_objects` 随各自的 region 状态直接保存在 `CommittedLogBackupMeta` 中. 这些引用使 baseline 文件, 事务文件和 ingest 文件都能在恢复时取得. 构建 manifest 时使用的 per-store export positions 不保留在内嵌的 `ClusterBackupMeta` 中.
 
 只有 cluster metadata 和 committed-log manifest 都构建完成后，备份协调者才把 `CommittedLogBackupMeta` 写入 `committed_log_backup/<date>/<time>.meta` 并返回成功。此时它已经给出恢复要使用的 region tree、每个 region 的导出流起点和终点，以及全部外部对象依赖。
 
@@ -125,7 +133,7 @@ cloud backup worker 是 cluster 级的备份协调者。它汇总各 stores 返�
 
 baseline 保存了回放起点时的用户数据和事务锁。恢复端随后处理普通 KV 写入，以及事务的 `Prewrite`、`Commit`、`OnePc`、`ResolveLock`、pessimistic lock 和 rollback 等操作。位于 baseline 之前的 `Prewrite` 所留下的 lock 也在 baseline 中，因此后续的 compact `Commit`，即省略 mutation 内容的压缩 Commit，可以继续取得 mutation 和 `start_ts`。
 
-`TxnFileRef` 和 ingest 也作为数据操作处理。entry 中的文件 ID 通过 `CommittedLogBackupMeta` 保存的对象引用解析，恢复端取得对应外部文件后，沿用在线 apply 的事务与 ingest 语义更新 region 数据。
+`TxnFileRef` 和 ingest 也作为数据操作处理. entry 中的文件 ID 通过对应 `RegionExportState` 保存的对象引用解析, 恢复端取得对应外部文件后, 沿用在线 apply 的事务与 ingest 语义更新 region 数据.
 
 region metadata 和 Raft admin commands 不参与回放。flush、switch memtable 和 compaction 描述 kvengine 的物理组织，恢复端在最终生成 snapshot 时重新安排这些工作。源端 compaction 已清理的旧多版本并发控制（multi-version concurrency control，MVCC）记录可以继续保留；这些历史记录不会改变 `exported_index` 时可见的用户数据。
 
@@ -143,7 +151,7 @@ region metadata 和 Raft admin commands 不参与回放。flush、switch memtabl
 
 上述主线引入了新的导出状态、segment 内容和数据操作回放，其余环节可以接入已有的备份与 snapshot 基础设施。
 
-显式 committed-log backup 复用 lightweight backup 的 store RPC 机制、cluster metadata 收集、cloud worker 编排和对象存储访问。只有 committed-log 类型的 store RPC 会 flush export 并返回 per-region export states；普通 backup 不执行这些动作。cloud worker 从返回状态中选择完整的 region tree、合并对象引用，并写入独立的 committed-log backup 名字空间。
+显式 committed-log backup 复用 lightweight backup 的 store RPC 机制, cluster metadata 收集, cloud worker 编排和对象存储访问. 只有 committed-log 类型的 store RPC 会 flush export 并返回 per-region export states; 普通 backup 不执行这些动作. cloud worker 从返回状态中选择完整的 region tree, 并将选中的状态写入独立的 committed-log backup 名字空间.
 
 正常 Raft snapshot 提供 baseline 的生成、文件准备和最终 snapshot 安装路径。rfengine rlog，即 rfengine 的本地不可变 Raft 日志格式，提供 `RaftLogOp` 编码、checksum 和按 index 读取的基础逻辑。native backup and restore（native BR）流程可以继续负责 cluster metadata、ID 分配、store 启动和 snapshots 的交付。
 

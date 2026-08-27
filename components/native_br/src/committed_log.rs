@@ -21,8 +21,8 @@ use pd_client::{PdClient, pd_control::PdControl};
 use protobuf::Message;
 use raft::eraftpb;
 use rfenginepb::{
-    ClusterBackupMeta, CommittedLogBackupMeta, FileDependency, RaftEntryRecord, RaftEntrySegment,
-    RaftLogBaseline, RegionBackupMeta, RegionExportState,
+    ClusterBackupMeta, CommittedLogBackupMeta, RaftEntryRecord, RaftEntrySegment, RaftLogBaseline,
+    RegionExportState,
 };
 use rfstore::store::{
     TERM_KEY,
@@ -49,29 +49,6 @@ use crate::{
 /// Store ID used by the temporary rfengine built for committed-log restore.
 pub const COMMITTED_LOG_RESTORE_STORE_ID: u64 = 1;
 
-#[derive(Clone)]
-struct RegionCandidate {
-    meta: RegionBackupMeta,
-    dependencies: Vec<FileDependency>,
-}
-
-impl RegionCandidate {
-    fn from_export(state: &RegionExportState, baseline: &RaftLogBaseline) -> Self {
-        let mut meta = RegionBackupMeta::new();
-        meta.region_id = baseline.region_id;
-        meta.epoch_version = baseline.epoch_version;
-        meta.start_key = baseline.start_key.clone();
-        meta.end_key = baseline.end_key.clone();
-        meta.base_segment_id = state.base_segment_id;
-        meta.end_segment_id = state.end_segment_id;
-        meta.exported_index = state.exported_index;
-        Self {
-            meta,
-            dependencies: state.dependency_objects.to_vec(),
-        }
-    }
-}
-
 fn select_baseline<'a>(
     baselines: &'a [RaftLogBaseline],
     region_id: u64,
@@ -93,42 +70,41 @@ fn select_baseline<'a>(
 }
 
 fn select_region_tree(
-    mut candidates: Vec<RegionCandidate>,
+    mut candidates: Vec<RegionExportState>,
     keyspace_start: &[u8],
     keyspace_end: &[u8],
-) -> Option<Vec<RegionCandidate>> {
+) -> Option<Vec<RegionExportState>> {
     candidates.retain(|candidate| {
-        candidate.meta.start_key.as_slice() >= keyspace_start
-            && candidate.meta.end_key.as_slice() <= keyspace_end
-            && candidate.meta.start_key < candidate.meta.end_key
+        candidate.start_key.as_slice() >= keyspace_start
+            && candidate.end_key.as_slice() <= keyspace_end
+            && candidate.start_key < candidate.end_key
     });
     candidates.sort_by(|left, right| {
-        left.meta
-            .start_key
-            .cmp(&right.meta.start_key)
-            .then_with(|| right.meta.epoch_version.cmp(&left.meta.epoch_version))
-            .then_with(|| right.meta.exported_index.cmp(&left.meta.exported_index))
-            .then_with(|| right.meta.base_segment_id.cmp(&left.meta.base_segment_id))
-            .then_with(|| left.meta.region_id.cmp(&right.meta.region_id))
+        left.start_key
+            .cmp(&right.start_key)
+            .then_with(|| right.epoch_version.cmp(&left.epoch_version))
+            .then_with(|| right.exported_index.cmp(&left.exported_index))
+            .then_with(|| right.base_segment_id.cmp(&left.base_segment_id))
+            .then_with(|| left.region_id.cmp(&right.region_id))
     });
 
-    let mut path = Vec::<RegionCandidate>::new();
+    let mut path = Vec::<RegionExportState>::new();
     let mut used_regions = HashSet::new();
     for candidate in candidates {
         // The first candidate at an uncovered start key has the newest epoch.
         // Do not fall back to an older topology if that choice leaves a gap.
         let expected_start = path
             .last()
-            .map_or(keyspace_start, |selected| selected.meta.end_key.as_slice());
-        match candidate.meta.start_key.as_slice().cmp(expected_start) {
+            .map_or(keyspace_start, |selected| selected.end_key.as_slice());
+        match candidate.start_key.as_slice().cmp(expected_start) {
             std::cmp::Ordering::Less => continue,
             std::cmp::Ordering::Greater => return None,
             std::cmp::Ordering::Equal => {}
         }
-        if !used_regions.insert(candidate.meta.region_id) {
+        if !used_regions.insert(candidate.region_id) {
             return None;
         }
-        let complete = candidate.meta.end_key.as_slice() == keyspace_end;
+        let complete = candidate.end_key.as_slice() == keyspace_end;
         path.push(candidate);
         if complete {
             return Some(path);
@@ -242,7 +218,7 @@ pub fn validate_committed_log_backup_meta(
 }
 
 struct ReplayRegion {
-    target: RegionBackupMeta,
+    target: RegionExportState,
     peer_id: u64,
     region: Option<metapb::Region>,
     meta: Option<ShardMeta>,
@@ -252,7 +228,7 @@ struct ReplayRegion {
 }
 
 impl ReplayRegion {
-    fn new(target: RegionBackupMeta) -> Self {
+    fn new(target: RegionExportState) -> Self {
         Self {
             peer_id: target.region_id,
             target,
@@ -703,7 +679,7 @@ pub(crate) async fn build_committed_log_backup_meta(
         // segment while constructing the manifest.
         let segment = read_segment(dfs, cluster_meta.cluster_id, segment_id).await?;
         for state in states {
-            let Some(baseline) = select_baseline(
+            let Some(_) = select_baseline(
                 &segment.baselines,
                 state.region_id,
                 state.epoch_version,
@@ -713,7 +689,7 @@ pub(crate) async fn build_committed_log_backup_meta(
             ) else {
                 continue;
             };
-            candidates.push(RegionCandidate::from_export(&state, baseline));
+            candidates.push(state);
         }
     }
 
@@ -725,28 +701,11 @@ pub(crate) async fn build_committed_log_backup_meta(
             ))
         })?;
 
-    let mut dependencies = BTreeSet::new();
     let mut meta = CommittedLogBackupMeta::new();
     meta.keyspace_id = keyspace_id;
-    for mut candidate in selected {
-        dependencies.extend(
-            candidate
-                .dependencies
-                .drain(..)
-                .map(|dependency| (dependency.file_type, dependency.file_id)),
-        );
-        meta.regions.push(candidate.meta);
+    for state in selected {
+        meta.regions.push(state);
     }
-    meta.dependency_objects = dependencies
-        .into_iter()
-        .map(|(file_type, file_id)| {
-            let mut dependency = FileDependency::new();
-            dependency.file_type = file_type;
-            dependency.file_id = file_id;
-            dependency
-        })
-        .collect::<Vec<_>>()
-        .into();
     for store in cluster_meta.mut_stores().iter_mut() {
         store.clear_region_exports();
     }
@@ -848,8 +807,9 @@ pub fn restore_keyspace_from_committed_log(
     let mut raft_engines = TiKvHashMap::default();
     raft_engines.insert(COMMITTED_LOG_RESTORE_STORE_ID, raft_engine);
     let prebuilt_txn_chunk_ids = backup_meta
-        .dependency_objects
+        .regions
         .iter()
+        .flat_map(|region| region.dependency_objects.iter())
         .filter(|dependency| dependency.file_type == FileType::TxnChunk as u32)
         .map(|dependency| dependency.file_id)
         .collect::<BTreeSet<_>>()
@@ -899,19 +859,16 @@ mod tests {
         end_key: Vec<u8>,
         epoch_version: u64,
         exported_index: u64,
-    ) -> RegionCandidate {
-        let mut meta = RegionBackupMeta::new();
-        meta.region_id = region_id;
-        meta.epoch_version = epoch_version;
-        meta.start_key = start_key;
-        meta.end_key = end_key;
-        meta.base_segment_id = region_id;
-        meta.end_segment_id = region_id;
-        meta.exported_index = exported_index;
-        RegionCandidate {
-            meta,
-            dependencies: Vec::new(),
-        }
+    ) -> RegionExportState {
+        let mut state = RegionExportState::new();
+        state.region_id = region_id;
+        state.epoch_version = epoch_version;
+        state.start_key = start_key;
+        state.end_key = end_key;
+        state.base_segment_id = region_id;
+        state.end_segment_id = region_id;
+        state.exported_index = exported_index;
+        state
     }
 
     #[test]
@@ -932,7 +889,7 @@ mod tests {
         assert_eq!(
             selected
                 .iter()
-                .map(|candidate| candidate.meta.region_id)
+                .map(|state| state.region_id)
                 .collect::<Vec<_>>(),
             vec![3, 4]
         );
@@ -1011,20 +968,20 @@ mod tests {
         baseline.term = baseline_term;
         baseline.snapshot_data = snapshot_data.to_vec();
 
-        let mut region_meta = RegionBackupMeta::new();
-        region_meta.region_id = region_id;
-        region_meta.epoch_version = epoch_version;
-        region_meta.start_key = start_key;
-        region_meta.end_key = end_key;
-        region_meta.base_segment_id = 10;
-        region_meta.end_segment_id = 12;
-        region_meta.exported_index = exported_index;
+        let mut region_state = RegionExportState::new();
+        region_state.region_id = region_id;
+        region_state.epoch_version = epoch_version;
+        region_state.start_key = start_key;
+        region_state.end_key = end_key;
+        region_state.base_segment_id = 10;
+        region_state.end_segment_id = 12;
+        region_state.exported_index = exported_index;
         let mut cluster_meta = ClusterBackupMeta::new();
         cluster_meta.cluster_id = 1;
         let mut backup_meta = CommittedLogBackupMeta::new();
         backup_meta.set_cluster_meta(cluster_meta);
         backup_meta.keyspace_id = keyspace_id;
-        backup_meta.regions.push(region_meta);
+        backup_meta.regions.push(region_state);
         (backup_meta, baseline)
     }
 

@@ -394,8 +394,9 @@ temporary rfengine:
   region tree, and writes one self-contained `CommittedLogBackupMeta` only after
   its embedded cluster metadata and committed-log manifest are both complete.
 - Restore reads only that committed-log meta. Its embedded `ClusterBackupMeta`
-  drives the shared native BR pipeline; the region manifest supplies the exact
-  baseline and end segment for each Region.
+  drives the shared native BR pipeline; the region manifest directly preserves
+  each selected `RegionExportState`, including its exact baseline and end
+  segment, replay ceiling, and per-Region object dependencies.
 - A base segment may contain multiple baselines for the same Region. Manifest
   construction and restore both select the matching baseline with the greatest
   index not exceeding that Region's exported index.
