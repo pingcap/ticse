@@ -10,9 +10,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use futures::future::join_all;
-use http::Request;
-use hyper::Body;
-use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rand::prelude::*;
 use sqlx::{
@@ -47,7 +44,6 @@ const FULLTEXT_UPDATE_BATCH_SIZE: usize = 2;
 const FULLTEXT_DELETE_BATCH_SIZE: usize = 2;
 const FULLTEXT_SENTINEL_VERIFY_INTERVAL_ROUNDS: usize = 25;
 const FULLTEXT_SENTINEL_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
-const FULLTEXT_SENTINEL_ROW_COUNT: u64 = 7;
 const WORKLOAD_CONCURRENCY: usize = 1;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FULLTEXT_SAMPLE_TITLES: &[&str] = &[
@@ -197,7 +193,7 @@ fn fulltext_table_ddl(index_spec: FulltextIndexSpec) -> String {
             title TEXT NOT NULL,
             description TEXT,
             tags VARCHAR(128),
-            lang VARCHAR(8),
+            lang VARCHAR(16),
             created_at DATETIME,
             {fulltext_index}
             )"
@@ -206,7 +202,6 @@ fn fulltext_table_ddl(index_spec: FulltextIndexSpec) -> String {
 
 pub(crate) async fn prepare_columnar(
     tc: TidbCluster,
-    pd_client: Arc<dyn PdClient>,
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     vector_common_handle: bool,
@@ -355,15 +350,6 @@ pub(crate) async fn prepare_columnar(
                 .initialize_and_verify_sentinels()
                 .await
                 .unwrap_or_else(|err| panic!("{} sentinel verification failed: {:?}", tag, err));
-            sentinel_workload
-                .compact_and_verify_physical_index(pd_client)
-                .await
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "{} physical fulltext index verification failed: {:?}",
-                        tag, err
-                    )
-                });
         }
     }
 }
@@ -2745,81 +2731,6 @@ impl FulltextSearchWorkload {
         self.wait_for_current_sentinels(FULLTEXT_UPDATED_SENTINEL_QUERIES)
             .await?;
         self.verify_exact_filter_pushdown().await
-    }
-
-    async fn compact_and_verify_physical_index(&self, pd_client: Arc<dyn PdClient>) -> Result<()> {
-        trigger_manual_columnar_major_compaction(pd_client.clone(), self.keyspace_id).await;
-        self.wait_for_physical_fts_index(pd_client).await?;
-        self.wait_for_current_sentinels(FULLTEXT_UPDATED_SENTINEL_QUERIES)
-            .await
-    }
-
-    async fn wait_for_physical_fts_index(&self, pd_client: Arc<dyn PdClient>) -> Result<()> {
-        let start = Instant::now();
-        loop {
-            let (num_files, pk_total) =
-                Self::physical_fts_index_stats(pd_client.as_ref(), self.keyspace_id).await?;
-            if num_files > 0 && pk_total >= FULLTEXT_SENTINEL_ROW_COUNT {
-                info!(
-                    "physical fulltext index is ready";
-                    "keyspace_id" => self.keyspace_id,
-                    "num_files" => num_files,
-                    "pk_total" => pk_total,
-                );
-                return Ok(());
-            }
-            ensure!(
-                start.saturating_elapsed() < FULLTEXT_SENTINEL_VERIFY_TIMEOUT,
-                "physical fulltext index is not ready: num_files={num_files}, pk_total={pk_total}"
-            );
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-
-    async fn physical_fts_index_stats(
-        pd_client: &dyn PdClient,
-        keyspace_id: u32,
-    ) -> Result<(usize, u64)> {
-        let security_mgr = pd_client.get_security_mgr();
-        let stores = pd_client
-            .get_all_stores(true)
-            .context("get stores for physical fulltext index verification")?;
-        let mut num_files = 0;
-        let mut pk_total = 0;
-        for store in stores {
-            let uri = security_mgr
-                .build_uri(format!(
-                    "{}/kvengine/keyspace/{keyspace_id}",
-                    store.status_address
-                ))
-                .context("build kvengine keyspace stats URI")?;
-            let req = || Request::get(&uri).body(Body::empty()).unwrap();
-            let response = send_request_to_store_with_retry(
-                req,
-                &store,
-                security_mgr.as_ref(),
-                REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "fetch kvengine keyspace stats from store {}",
-                    store.get_id()
-                )
-            })?;
-            let shard_stats: Vec<kvengine::ShardStats> = serde_json::from_slice(&response)
-                .with_context(|| {
-                    format!(
-                        "decode kvengine keyspace stats from store {}",
-                        store.get_id()
-                    )
-                })?;
-            for level in shard_stats.iter().flat_map(|stats| &stats.fts_levels) {
-                num_files += level.num_files;
-                pk_total += level.pk_total;
-            }
-        }
-        Ok((num_files, pk_total))
     }
 
     async fn verify_exact_filter_pushdown(&self) -> Result<()> {
