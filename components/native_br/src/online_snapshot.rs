@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashSet,
+    future::Future,
     path::PathBuf,
     sync::{
         Arc,
@@ -28,7 +29,11 @@ use kvproto::{
     coprocessor::DelegateResponse,
     metapb::{Peer, Region, Store},
 };
-use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
+use pd_client::{
+    PdClient,
+    pd_control::{OpKind, Operator, PdControl},
+    util::get_all_stores_except_tiflash_async,
+};
 use protobuf::Message;
 use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
@@ -43,8 +48,9 @@ use crate::{
     limiter::ThroughputLimiter,
     restore::RestoreConfig,
     restore_keyspace::{
-        OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline, RestoreStep,
-        RestoredKeyspace, RetainFileFilter, restore_captured_online_snapshots, scan_regions,
+        OnlineSnapshotPlacementPlan, OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline,
+        RestoreScheduleGuard, RestoreScheduleGuardState, RestoreStep, RestoredKeyspace,
+        RetainFileFilter, check_schedule_guards, restore_captured_online_snapshots, scan_regions,
     },
 };
 
@@ -54,6 +60,28 @@ const FENCE_RENEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 const SAFE_POINT_TTL: Duration = Duration::from_secs(60);
 const ONLINE_SNAPSHOT_REQUEST_CONCURRENCY: usize = 32;
+const SOURCE_OPERATOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SCHEDULE_GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+async fn wait_while_schedule_guards_healthy<F, T>(
+    scheduling_guards: &[RestoreScheduleGuardState],
+    future: F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::pin!(future);
+    loop {
+        check_schedule_guards(scheduling_guards)?;
+        tokio::select! {
+            result = &mut future => {
+                check_schedule_guards(scheduling_guards)?;
+                return result;
+            }
+            _ = tokio::time::sleep(SCHEDULE_GUARD_CHECK_INTERVAL) => {}
+        }
+    }
+}
 
 struct RestoreShardFenceLease {
     keyspace_id: u32,
@@ -495,6 +523,83 @@ async fn scan_source_regions(
         .collect()
 }
 
+fn changes_source_topology(operator: &Operator) -> bool {
+    let topology_kind_mask = OpKind::OpMerge as u32 | OpKind::OpRegion as u32;
+    operator.kind_mask & topology_kind_mask != 0
+}
+
+fn source_topology_operator_region_ids(
+    operators: &[Operator],
+    regions: &[(Region, Peer)],
+) -> HashSet<u64> {
+    let source_region_ids = regions
+        .iter()
+        .map(|(region, _)| region.get_id())
+        .collect::<HashSet<_>>();
+    operators
+        .iter()
+        .filter(|operator| changes_source_topology(operator))
+        .filter_map(|operator| {
+            source_region_ids
+                .contains(&operator.region_id)
+                .then_some(operator.region_id)
+        })
+        .collect()
+}
+
+async fn scan_source_regions_after_operator_drain(
+    pd_client: &dyn PdClient,
+    pd_control: &PdControl,
+    keyspace_id: u32,
+    scheduling_guard: &RestoreScheduleGuardState,
+    deadline: RestoreDeadline,
+) -> Result<Vec<(Region, Peer)>> {
+    deadline.remaining("source operator discovery")?;
+    scheduling_guard.check_healthy()?;
+    // Read the operator list before scanning Regions. Once schedule=deny is
+    // installed, no new automatic move or merge operator should enter this
+    // keyspace, so only this snapshot can overlap the following Region scan.
+    let operators = pd_control.get_operators().await?;
+    scheduling_guard.check_healthy()?;
+    let regions = scan_source_regions(pd_client, keyspace_id).await?;
+    let operator_region_ids = source_topology_operator_region_ids(&operators, &regions);
+    if operator_region_ids.is_empty() {
+        return Ok(regions);
+    }
+
+    info!(
+        "waiting for existing source topology operators";
+        "source_keyspace_id" => keyspace_id,
+        "operators" => operator_region_ids.len(),
+    );
+    loop {
+        deadline.remaining("source operator drain")?;
+        scheduling_guard.check_healthy()?;
+        let active_count = pd_control
+            .get_operators()
+            .await?
+            .iter()
+            .filter(|operator| operator_region_ids.contains(&operator.region_id))
+            .filter(|operator| changes_source_topology(operator))
+            .count();
+        if active_count == 0 {
+            break;
+        }
+        tokio::time::sleep(SOURCE_OPERATOR_POLL_INTERVAL).await;
+    }
+
+    deadline.remaining("source Region rescan after operator drain")?;
+    scheduling_guard.check_healthy()?;
+    let rescanned_regions = scan_source_regions(pd_client, keyspace_id).await?;
+    info!(
+        "rescanned source Regions after existing topology operators finished";
+        "source_keyspace_id" => keyspace_id,
+        "previous_regions" => regions.len(),
+        "current_regions" => rescanned_regions.len(),
+    );
+    Ok(rescanned_regions)
+}
+
 async fn ensure_source_region_boundaries(
     pd_client: &dyn PdClient,
     keyspace_id: u32,
@@ -528,6 +633,7 @@ async fn capture_region(
     branch_ts: u64,
     timeout: Duration,
     max_retry: usize,
+    scheduling_guards: &[RestoreScheduleGuardState],
     deadline: RestoreDeadline,
 ) -> Result<OnlineSnapshotShard> {
     let expected_region_id = region.get_id();
@@ -536,26 +642,28 @@ async fn capture_region(
 
     for _ in 0..max_retry.max(1) {
         deadline.remaining("source Region capture")?;
+        check_schedule_guards(scheduling_guards)?;
         if region.get_id() != expected_region_id
             || region.get_region_epoch().get_version() != expected_region_ver
         {
-            return Err(box_err!(
-                "source Region {} epoch changed during online snapshot capture",
-                expected_region_id
-            ));
+            return Err(Error::SourceRegionEpochChanged(expected_region_id));
         }
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
+        check_schedule_guards(scheduling_guards)?;
         if !prepared_stores.lock().await.contains(&store.get_id()) {
             // Leader transfer to a previously unseen Store is rare. Serialize
             // this slow path so the Store-wide backup-ts barrier runs once.
             let mut prepared = prepared_stores.lock().await;
             if !prepared.contains(&store.get_id()) {
-                prepare_store(
-                    security_manager,
-                    client,
-                    &store,
-                    branch_ts,
-                    deadline.cap_timeout(timeout, "source Store prepare")?,
+                wait_while_schedule_guards_healthy(
+                    scheduling_guards,
+                    prepare_store(
+                        security_manager,
+                        client,
+                        &store,
+                        branch_ts,
+                        deadline.cap_timeout(timeout, "source Store prepare")?,
+                    ),
                 )
                 .await?;
                 prepared.insert(store.get_id());
@@ -571,17 +679,20 @@ async fn capture_region(
         )));
         let request = Request::get(uri).body(Body::empty()).unwrap();
         let request_timeout = deadline.cap_timeout(timeout, "source Region capture")?;
-        match send_request_to_store(request, &store, client, request_timeout).await {
+        check_schedule_guards(scheduling_guards)?;
+        let capture_result = wait_while_schedule_guards_healthy(
+            scheduling_guards,
+            send_request_to_store(request, &store, client, request_timeout),
+        )
+        .await;
+        match capture_result {
             Ok((_, body)) => {
                 let mut response = DelegateResponse::default();
                 box_try!(response.merge_from_bytes(&body));
                 if response.has_region_error() {
                     let region_error = response.get_region_error();
                     if region_error.has_epoch_not_match() {
-                        return Err(box_err!(
-                            "source Region {} epoch changed during capture",
-                            expected_region_id
-                        ));
+                        return Err(Error::SourceRegionEpochChanged(expected_region_id));
                     }
                     last_error = Some(box_err!(
                         "source Region {} leader changed: {:?}",
@@ -646,15 +757,14 @@ async fn capture_region(
             }
         }
 
+        check_schedule_guards(scheduling_guards)?;
         let Some((new_region, new_leader)) = pd_client
             .get_region_leader_by_id(expected_region_id)
             .await?
         else {
-            return Err(box_err!(
-                "source Region {} disappeared during capture",
-                expected_region_id
-            ));
+            return Err(Error::SourceRegionEpochChanged(expected_region_id));
         };
+        check_schedule_guards(scheduling_guards)?;
         region = new_region;
         leader = new_leader;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -668,6 +778,126 @@ async fn capture_region(
     }))
 }
 
+fn validate_source_split_refinement(
+    previous: &[(Region, Peer)],
+    current: &[(Region, Peer)],
+) -> Result<()> {
+    let (Some((previous_first, _)), Some((previous_last, _))) = (previous.first(), previous.last())
+    else {
+        return Err(box_err!("previous source Region scan is empty"));
+    };
+    let (Some((current_first, _)), Some((current_last, _))) = (current.first(), current.last())
+    else {
+        return Err(box_err!("source Region scan after split is empty"));
+    };
+    if current_first.get_start_key() != previous_first.get_start_key()
+        || current_last.get_end_key() != previous_last.get_end_key()
+    {
+        return Err(box_err!(
+            "source Region topology crossed the capture range boundary; merge detected"
+        ));
+    }
+
+    let current_boundaries = current
+        .iter()
+        .map(|(region, _)| region.get_start_key().to_vec())
+        .chain(
+            current
+                .last()
+                .map(|(region, _)| region.get_end_key().to_vec()),
+        )
+        .collect::<HashSet<_>>();
+    for boundary in previous
+        .iter()
+        .skip(1)
+        .map(|(region, _)| region.get_start_key())
+    {
+        if !current_boundaries.contains(boundary) {
+            return Err(box_err!(
+                "source Region boundary {} disappeared during capture; merge detected",
+                log_wrappers::hex_encode_upper(boundary)
+            ));
+        }
+    }
+    if current.len() <= previous.len() {
+        return Err(box_err!(
+            "source Region epoch changed without a split-only topology refinement"
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_source_regions_allowing_splits(
+    pd_client: Arc<dyn PdClient>,
+    prepared_stores: Arc<tokio::sync::Mutex<HashSet<u64>>>,
+    security_manager: &SecurityManager,
+    client: &HttpClient,
+    source_keyspace_id: u32,
+    mut regions: Vec<(Region, Peer)>,
+    branch_ts: u64,
+    timeout: Duration,
+    max_retry: usize,
+    capture_concurrency: usize,
+    scheduling_guards: &[RestoreScheduleGuardState],
+    deadline: RestoreDeadline,
+) -> Result<Vec<OnlineSnapshotShard>> {
+    loop {
+        check_schedule_guards(scheduling_guards)?;
+        deadline.remaining("online snapshot capture")?;
+        let previous_regions = regions.clone();
+        let results = stream::iter(regions)
+            .map(|(region, leader)| {
+                capture_region(
+                    pd_client.clone(),
+                    prepared_stores.clone(),
+                    security_manager,
+                    client,
+                    region,
+                    leader,
+                    branch_ts,
+                    timeout,
+                    max_retry,
+                    scheduling_guards,
+                    deadline,
+                )
+            })
+            .buffer_unordered(capture_concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut captured = Vec::with_capacity(results.len());
+        let mut epoch_changed = false;
+        let mut first_error = None;
+        for result in results {
+            match result {
+                Ok(snapshot) => captured.push(snapshot),
+                Err(Error::SourceRegionEpochChanged(_)) => epoch_changed = true,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+        if !epoch_changed {
+            return first_error.map_or_else(|| Ok(captured), Err);
+        }
+
+        check_schedule_guards(scheduling_guards)?;
+        let current_regions = wait_while_schedule_guards_healthy(
+            scheduling_guards,
+            scan_source_regions(pd_client.as_ref(), source_keyspace_id),
+        )
+        .await?;
+        validate_source_split_refinement(&previous_regions, &current_regions)?;
+        info!(
+            "source Regions split during online snapshot capture; recapture descendants";
+            "previous_regions" => previous_regions.len(),
+            "current_regions" => current_regions.len(),
+            "branch_ts" => branch_ts,
+        );
+        regions = current_regions;
+    }
+}
+
 async fn prepare_current_leader_stores(
     pd_client: Arc<dyn PdClient>,
     security_manager: &SecurityManager,
@@ -675,6 +905,7 @@ async fn prepare_current_leader_stores(
     regions: &[(Region, Peer)],
     branch_ts: u64,
     timeout: Duration,
+    scheduling_guards: &[RestoreScheduleGuardState],
     deadline: RestoreDeadline,
 ) -> Result<HashSet<u64>> {
     let store_ids = regions
@@ -685,13 +916,18 @@ async fn prepare_current_leader_stores(
         .map(|store_id| {
             let pd_client = pd_client.clone();
             async move {
+                check_schedule_guards(scheduling_guards)?;
                 let store = pd_client.get_store_async(store_id).await?;
-                prepare_store(
-                    security_manager,
-                    client,
-                    &store,
-                    branch_ts,
-                    deadline.cap_timeout(timeout, "source Store prepare")?,
+                check_schedule_guards(scheduling_guards)?;
+                wait_while_schedule_guards_healthy(
+                    scheduling_guards,
+                    prepare_store(
+                        security_manager,
+                        client,
+                        &store,
+                        branch_ts,
+                        deadline.cap_timeout(timeout, "source Store prepare")?,
+                    ),
                 )
                 .await?;
                 Ok::<_, Error>(store_id)
@@ -880,10 +1116,11 @@ impl RetainFileFilter for SourceFileRefsFilter<'_> {
     }
 }
 
-fn validate_capture_concurrency(concurrency: usize) -> Result<usize> {
+fn validate_online_snapshot_concurrency(phase: &str, concurrency: usize) -> Result<usize> {
     if concurrency == 0 {
         return Err(box_err!(
-            "online snapshot capture concurrency must be greater than 0"
+            "online snapshot {} concurrency must be greater than 0",
+            phase
         ));
     }
     Ok(concurrency)
@@ -904,8 +1141,14 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
-    let capture_concurrency =
-        validate_capture_concurrency(config.online_snapshot_capture_concurrency)?;
+    let capture_concurrency = validate_online_snapshot_concurrency(
+        "capture",
+        config.online_snapshot_capture_concurrency,
+    )?;
+    validate_online_snapshot_concurrency(
+        "placement",
+        config.online_snapshot_placement_concurrency,
+    )?;
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
     let source = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
@@ -958,12 +1201,46 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         }
     };
 
-    reporter.report_step(RestoreStep::CaptureOnlineSnapshot);
     let result = (|| {
-        deadline.remaining("online snapshot capture")?;
+        deadline.remaining("online snapshot source guard installation")?;
         let security_manager = pd_client.get_security_mgr();
         let client = box_try!(security_manager.http_client(hyper::Client::builder()));
-        let regions = runtime.block_on(scan_source_regions(pd_client.as_ref(), source.id))?;
+        let (source_start, source_end) = ApiV2::get_keyspace_range_by_id(source.id);
+        let source_ranges = vec![(source_start.as_slice(), source_end.as_slice())];
+        let source_schedule_guard =
+            RestoreScheduleGuard::install(pd_control.clone(), &source_ranges, true, runtime)?;
+        let source_schedule_guard_state = source_schedule_guard.state();
+        let regions = runtime.block_on(scan_source_regions_after_operator_drain(
+            pd_client.as_ref(),
+            &pd_control,
+            source.id,
+            &source_schedule_guard_state,
+            deadline,
+        ))?;
+        let placement_plan = OnlineSnapshotPlacementPlan::new(&regions)?;
+        let (target_start, target_end) = ApiV2::get_keyspace_range_by_id(target.id);
+        let target_ranges = vec![(target_start.as_slice(), target_end.as_slice())];
+        let target_schedule_guard =
+            RestoreScheduleGuard::install(pd_control.clone(), &target_ranges, true, runtime)?;
+        let target_schedule_guard_state = target_schedule_guard.state();
+        let capture_schedule_guards = [
+            source_schedule_guard_state.clone(),
+            target_schedule_guard_state,
+        ];
+        // Install the target guard before the first target mutation, then run
+        // one pre-capture reconciliation under both scheduling guards.
+        placement_plan.prepare_target(
+            target.id,
+            pd_client.clone(),
+            pd_control.clone(),
+            &config,
+            &capture_schedule_guards,
+            runtime,
+            deadline,
+        )?;
+
+        reporter.report_step(RestoreStep::CaptureOnlineSnapshot);
+        deadline.remaining("online snapshot capture")?;
         let prepared_stores = Arc::new(tokio::sync::Mutex::new(runtime.block_on(
             prepare_current_leader_stores(
                 pd_client.clone(),
@@ -972,30 +1249,29 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
                 &regions,
                 branch_ts,
                 config.timeout_restore_snapshot.0,
+                &capture_schedule_guards,
                 deadline,
             ),
         )?));
         fence.check_healthy()?;
         safe_point.check_healthy()?;
-        let snapshots = runtime.block_on(
-            stream::iter(regions)
-                .map(|(region, leader)| {
-                    capture_region(
-                        pd_client.clone(),
-                        prepared_stores.clone(),
-                        &security_manager,
-                        &client,
-                        region,
-                        leader,
-                        branch_ts,
-                        config.timeout_restore_snapshot.0,
-                        config.max_retry,
-                        deadline,
-                    )
-                })
-                .buffer_unordered(capture_concurrency)
-                .try_collect::<Vec<_>>(),
-        )?;
+        let snapshots = runtime.block_on(capture_source_regions_allowing_splits(
+            pd_client.clone(),
+            prepared_stores.clone(),
+            &security_manager,
+            &client,
+            source.id,
+            regions,
+            branch_ts,
+            config.timeout_restore_snapshot.0,
+            config.max_retry,
+            capture_concurrency,
+            &capture_schedule_guards,
+            deadline,
+        ))?;
+        source_schedule_guard.check_healthy()?;
+        target_schedule_guard.check_healthy()?;
+        drop(source_schedule_guard);
         runtime.block_on(fence.check_no_new_stores(pd_client.as_ref()))?;
         let prepared_store_ids = runtime.block_on(async { prepared_stores.lock().await.clone() });
         info!(
@@ -1037,6 +1313,7 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
             limiter,
             Some(&retain_file_filter),
             deadline,
+            target_schedule_guard,
         )?;
         fence.check_healthy()?;
         safe_point.check_healthy()?;
@@ -1065,15 +1342,116 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_capture_concurrency_must_be_positive() {
+    fn test_online_snapshot_concurrency_must_be_positive() {
         assert_eq!(
-            validate_capture_concurrency(
+            validate_online_snapshot_concurrency(
+                "capture",
                 crate::restore::DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY
             )
             .unwrap(),
             32
         );
-        validate_capture_concurrency(0).unwrap_err();
+        assert_eq!(
+            validate_online_snapshot_concurrency(
+                "placement",
+                crate::restore::DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
+            )
+            .unwrap(),
+            64
+        );
+        validate_online_snapshot_concurrency("capture", 0).unwrap_err();
+        validate_online_snapshot_concurrency("placement", 0).unwrap_err();
+    }
+
+    #[test]
+    fn test_guarded_wait_stops_when_any_schedule_lease_expires() {
+        let runtime = Runtime::new().unwrap();
+        let source_guard = RestoreScheduleGuardState::with_valid_until_for_test(
+            std::time::Instant::now() + Duration::from_secs(10),
+        );
+        let target_guard = RestoreScheduleGuardState::with_valid_until_for_test(
+            std::time::Instant::now() + Duration::from_millis(20),
+        );
+        let started_at = std::time::Instant::now();
+
+        let err = runtime
+            .block_on(wait_while_schedule_guards_healthy(
+                &[source_guard, target_guard],
+                std::future::pending::<Result<()>>(),
+            ))
+            .unwrap_err();
+
+        assert!(err.to_string().contains("lease expired"), "{err:?}");
+        assert!(started_at.elapsed() < Duration::from_secs(2));
+    }
+
+    fn source_region(id: u64, start: &[u8], end: &[u8]) -> (Region, Peer) {
+        let mut peer = Peer::default();
+        peer.set_id(id);
+        peer.set_store_id(1);
+        let mut region = Region::default();
+        region.set_id(id);
+        region.set_start_key(start.to_vec());
+        region.set_end_key(end.to_vec());
+        region.mut_peers().push(peer.clone());
+        (region, peer)
+    }
+
+    #[test]
+    fn test_source_operator_filter_waits_only_for_overlapping_topology_changes() {
+        let operator = |region_id, kind| Operator {
+            region_id,
+            kind_mask: kind as u32,
+            ..Default::default()
+        };
+        let regions = vec![
+            source_region(1, b"a", b"f"),
+            source_region(2, b"f", b"m"),
+            source_region(3, b"m", b"t"),
+            source_region(4, b"t", b"z"),
+        ];
+        let operators = vec![
+            operator(1, OpKind::OpMerge),
+            operator(2, OpKind::OpRegion),
+            operator(3, OpKind::OpSplit),
+            operator(4, OpKind::OpLeader),
+            operator(99, OpKind::OpRegion),
+        ];
+
+        assert_eq!(
+            source_topology_operator_region_ids(&operators, &regions),
+            HashSet::from_iter([1, 2])
+        );
+    }
+
+    #[test]
+    fn test_source_split_refinement_accepts_new_boundaries() {
+        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
+        let current = vec![
+            source_region(1, b"a", b"g"),
+            source_region(3, b"g", b"m"),
+            source_region(2, b"m", b"z"),
+        ];
+
+        validate_source_split_refinement(&previous, &current).unwrap();
+    }
+
+    #[test]
+    fn test_source_split_refinement_rejects_missing_old_boundary() {
+        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
+        let current = vec![source_region(1, b"a", b"z")];
+
+        let err = validate_source_split_refinement(&previous, &current).unwrap_err();
+        assert!(err.to_string().contains("merge"), "{err:?}");
+    }
+
+    #[test]
+    fn test_source_split_refinement_rejects_non_split_epoch_change() {
+        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
+        let current = vec![source_region(3, b"a", b"m"), source_region(2, b"m", b"z")];
+
+        let err = validate_source_split_refinement(&previous, &current).unwrap_err();
+        assert!(err.to_string().contains("without a split-only"), "{err:?}");
     }
 
     fn start_fence_server(
