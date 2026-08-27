@@ -938,6 +938,10 @@ Store maintenance ticks.
 - Store heartbeat to PD includes region count and write stats.
 - Safe ts updates are issued at fixed intervals.
 - Local file GC runs periodically to reclaim disk space.
+- The storage-stats task runs once during startup and then periodically. When
+  IA is enabled, it refreshes a percentage disk cache limit from the IA paths
+  before reporting the latest IA data size. Refresh failures keep the previous
+  limit and do not block the data-size report.
 
 ## Security and encryption
 rfstore integrates with encryption for user data.

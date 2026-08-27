@@ -673,6 +673,12 @@ impl RaftBatchSystem {
             .kv
             .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+            if let Err(err) = mgr.refresh_disk_cache_capacity() {
+                warn!(
+                    "refresh IA disk cache capacity failed; keep the previous limit";
+                    "err" => ?err,
+                );
+            }
             mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
         for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {

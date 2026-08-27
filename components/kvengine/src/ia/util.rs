@@ -370,6 +370,7 @@ impl IaCapacity {
                 options.main_queue.cap = mem_cap - options.small_queue.cap;
             }
             IaCapacity::MemoryAndDiskCap(mem_cap, local_dirs, disk_cap) => {
+                let configured_disk_cap = disk_cap;
                 let mem_cap = mem_cap.as_memory_size();
                 options.small_queue.paths = vec![];
                 options.small_queue.cap = mem_cap as i64;
@@ -385,6 +386,7 @@ impl IaCapacity {
                     .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?;
                 options.main_queue.paths = local_dirs;
                 options.main_queue.cap = disk_cap as i64;
+                options.configured_disk_cap = Some(configured_disk_cap);
             }
         }
         Ok(())
@@ -563,6 +565,7 @@ impl IaManagerOptionsBuilder {
         let mut options = IaManagerOptions {
             small_queue: QueueOptions::default(),
             main_queue: QueueOptions::default(),
+            configured_disk_cap: None,
             segment_size,
             freq_update_interval,
             dfs_concurrency,

@@ -1359,6 +1359,12 @@ Why:
   change immediately. Dynamic cap reductions immediately clamp the current
   live caps and schedule a queue trim; increases take effect on the next
   total-data-size notification.
+- TiKV server re-resolves a percentage `disk-cap` from the IA segment paths on
+  every storage-stats cycle, before reporting the latest IA data size. This
+  lets disk expansion affect the live cache in the same cycle. Absolute,
+  manual, and memory-only capacities are not refreshed, and callers without
+  the server storage-stats loop, such as cloud worker, keep their existing
+  behavior.
 - Online memory-cap updates must be at least `64 * segment-size`, matching the
   dynamic small-queue floor. Startup keeps the existing behavior, and a
   disk-only update does not revalidate an unchanged memory cap.
