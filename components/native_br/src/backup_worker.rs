@@ -51,6 +51,36 @@ enum InstantBackupType {
     CommittedLog { keyspace_id: u32 },
 }
 
+/// Configures the backup requests generated automatically by a
+/// [`BackupWorker`]. A zero interval disables periodic backup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeriodicBackup {
+    /// Periodically creates a lightweight cluster backup.
+    Lightweight { interval: Duration },
+    /// Periodically creates a committed-log backup for one keyspace.
+    CommittedLog {
+        keyspace_id: u32,
+        interval: Duration,
+    },
+}
+
+impl PeriodicBackup {
+    fn interval(self) -> Duration {
+        match self {
+            Self::Lightweight { interval } | Self::CommittedLog { interval, .. } => interval,
+        }
+    }
+
+    fn backup_type(self) -> InstantBackupType {
+        match self {
+            Self::Lightweight { .. } => InstantBackupType::Normal,
+            Self::CommittedLog { keyspace_id, .. } => {
+                InstantBackupType::CommittedLog { keyspace_id }
+            }
+        }
+    }
+}
+
 enum BackupTask {
     InstantBackup {
         backup_type: InstantBackupType,
@@ -82,8 +112,26 @@ impl BackupWorker {
         config: BackupConfig,
         pd_client: Arc<dyn PdClient>,
         periodic_backup_interval: Duration,
+        batch_interval: Duration,
+    ) -> Self {
+        Self::new_with_periodic_backup(
+            config,
+            pd_client,
+            PeriodicBackup::Lightweight {
+                interval: periodic_backup_interval,
+            },
+            batch_interval,
+        )
+    }
+
+    /// Creates a worker with the selected type of periodic backup.
+    pub fn new_with_periodic_backup(
+        config: BackupConfig,
+        pd_client: Arc<dyn PdClient>,
+        periodic_backup: PeriodicBackup,
         mut batch_interval: Duration,
     ) -> Self {
+        let periodic_backup_interval = periodic_backup.interval();
         if batch_interval < MIN_BATCH_INTERVAL {
             warn!(
                 "batch interval too small ({:?}), adjust to {:?}",
@@ -100,7 +148,7 @@ impl BackupWorker {
 
         let mut worker = LazyWorker::new("backup-worker");
         let scheduler = worker.scheduler();
-        let runner = BackupRunner::new(config, pd_client, periodic_backup_interval, batch_interval);
+        let runner = BackupRunner::new(config, pd_client, periodic_backup, batch_interval);
         runner.init();
         let ok = worker.start_with_timer(runner);
         assert!(ok);
@@ -227,7 +275,7 @@ impl BackupWorker {
 struct BackupRunner {
     config: BackupConfig,
     pd_client: Arc<dyn PdClient>,
-    periodic_backup_interval: Duration,
+    periodic_backup: PeriodicBackup,
     batch_interval: Duration,
 
     last_backup_time: Instant, // The `backup_time` of last batch.
@@ -245,7 +293,7 @@ impl BackupRunner {
     fn new(
         config: BackupConfig,
         pd_client: Arc<dyn PdClient>,
-        periodic_backup_interval: Duration,
+        periodic_backup: PeriodicBackup,
         batch_interval: Duration,
     ) -> Self {
         let pd_meta_provider = if config.backup_pd_meta_watch_cache_enabled {
@@ -266,7 +314,7 @@ impl BackupRunner {
         Self {
             config,
             pd_client,
-            periodic_backup_interval,
+            periodic_backup,
             batch_interval,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
@@ -480,7 +528,7 @@ impl BackupRunner {
     }
 
     fn periodic_backup_enabled(&self) -> bool {
-        !self.periodic_backup_interval.is_zero()
+        !self.periodic_backup.interval().is_zero()
     }
 }
 
@@ -518,9 +566,11 @@ impl RunnableWithTimer for BackupRunner {
         }
 
         if self.periodic_backup_enabled()
-            && self.last_backup_time.saturating_elapsed() >= self.periodic_backup_interval
+            && self.last_backup_time.saturating_elapsed() >= self.periodic_backup.interval()
         {
-            self.pending_reqs.push(BackupRequest::new_periodic_backup());
+            self.pending_reqs.push(BackupRequest::new_periodic_backup(
+                self.periodic_backup.backup_type(),
+            ));
         }
 
         self.handle_pending_backups();
@@ -549,9 +599,9 @@ impl BackupRequest {
         }
     }
 
-    fn new_periodic_backup() -> Self {
+    fn new_periodic_backup(backup_type: InstantBackupType) -> Self {
         Self {
-            backup_type: InstantBackupType::Normal,
+            backup_type,
             cb: None,
         }
     }

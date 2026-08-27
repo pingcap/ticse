@@ -239,7 +239,10 @@ The worker exists because callers need a cheap "instant backup" API.
 Its behavior is more nuanced than it looks:
 - **batch_interval** controls when a batch is collected.
 - **backup_delay** defers execution to allow WAL flush to complete.
-- **periodic_backup_interval** injects periodic requests into the queue.
+- **PeriodicBackup** injects either lightweight requests or committed-log
+  requests for one keyspace into the same queue at its configured interval.
+  Explicit instant requests retain their own type and share the existing
+  batching and execution paths.
 
 Why introduce a delay at all?
 - The backup RPC captures a boundary, but the latest WAL chunks

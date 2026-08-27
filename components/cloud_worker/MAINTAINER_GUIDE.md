@@ -725,6 +725,12 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
+Periodic backup uses `backup_interval`. By default it creates lightweight
+cluster backups. Setting `backup_committed_log_keyspace_id` instead makes the
+same `BackupWorker` periodically publish committed-log backups for that one
+keyspace; explicit instant lightweight backups remain available for restore
+protection and API requests.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.

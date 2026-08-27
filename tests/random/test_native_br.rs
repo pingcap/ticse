@@ -1,7 +1,7 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -14,7 +14,7 @@ use cloud_worker::native_br::{
     RestoreProgressResponse, RestoreState, test_utils::NativeBrSvcClient,
 };
 use engine_traits::ObjectCache;
-use kvengine::dfs::{Dfs, new_dfs_from_config};
+use kvengine::dfs::{self, Dfs, new_dfs_from_config};
 use native_br::{
     backup::BackupConfig,
     backup_worker, committed_log,
@@ -26,6 +26,7 @@ use native_br::{
 };
 use pd_client::{PdClient, pd_control::PdControl};
 use rand::{Rng, seq::IteratorRandom};
+use rfenginepb::CommittedLogBackupMeta;
 use security::SecurityManager;
 use test_cloud_server::{
     client::ClusterClient,
@@ -51,7 +52,103 @@ const ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100
 const MIN_COMMITTED_LOG_BACKUPS: usize = 2;
 const MAX_COMMITTED_LOG_BACKUPS: usize = 5;
 const COMMITTED_LOG_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
+const COMMITTED_LOG_BACKUP_INTERVAL: Duration = Duration::from_secs(2);
+const COMMITTED_LOG_BACKUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+async fn list_committed_log_backup_names(dfs: &dyn Dfs) -> dfs::Result<HashSet<String>> {
+    let prefix = "committed_log_backup/";
+    let mut start_after = String::new();
+    let mut names = HashSet::new();
+    loop {
+        let (objects, _, next_start_after) = dfs.list(&start_after, Some(prefix), None).await?;
+        names.extend(objects.into_iter().filter_map(|object| {
+            object
+                .key
+                .rsplit_once(prefix)
+                .map(|(_, name)| name.to_owned())
+                .filter(|name| name.ends_with(".meta"))
+        }));
+        let Some(next_start_after) = next_start_after else {
+            break;
+        };
+        start_after = next_start_after;
+    }
+    Ok(names)
+}
+
+pub(crate) fn create_periodic_committed_log_backups(
+    runtime: &Runtime,
+    backup_config: BackupConfig,
+    pd_client: Arc<dyn PdClient>,
+    dfs: &dyn Dfs,
+    keyspace_id: u32,
+    min_backup_count: usize,
+    timeout: Duration,
+) -> Vec<(String, CommittedLogBackupMeta)> {
+    let start = Instant::now();
+    let existing = loop {
+        match runtime.block_on(list_committed_log_backup_names(dfs)) {
+            Ok(names) => break names,
+            Err(err) => {
+                assert!(
+                    start.saturating_elapsed() < timeout,
+                    "failed to list existing committed-log backups within {:?}: {:?}",
+                    timeout,
+                    err,
+                );
+                sleep(COMMITTED_LOG_BACKUP_POLL_INTERVAL);
+            }
+        }
+    };
+    let mut backup_worker = backup_worker::BackupWorker::new_with_periodic_backup(
+        backup_config,
+        pd_client,
+        backup_worker::PeriodicBackup::CommittedLog {
+            keyspace_id,
+            interval: COMMITTED_LOG_BACKUP_INTERVAL,
+        },
+        Duration::from_secs(1),
+    );
+    let mut backups = HashMap::new();
+    loop {
+        if let Ok(names) = runtime.block_on(list_committed_log_backup_names(dfs)) {
+            for name in names.difference(&existing) {
+                if backups.contains_key(name) {
+                    continue;
+                }
+                if let Ok(meta) = committed_log::load_committed_log_backup_meta(dfs, name) {
+                    if meta.keyspace_id == keyspace_id {
+                        backups.insert(name.clone(), meta);
+                    }
+                }
+            }
+        }
+        if backups.len() >= min_backup_count {
+            backup_worker.stop();
+            let mut backups = backups.into_iter().collect::<Vec<_>>();
+            backups.sort_unstable_by(|(lhs_name, lhs_meta), (rhs_name, rhs_meta)| {
+                lhs_meta
+                    .get_cluster_meta()
+                    .backup_ts
+                    .cmp(&rhs_meta.get_cluster_meta().backup_ts)
+                    .then_with(|| lhs_name.cmp(rhs_name))
+            });
+            return backups;
+        }
+        if start.saturating_elapsed() >= timeout {
+            backup_worker.stop();
+            panic!(
+                "periodic committed-log backup for keyspace {} produced {} manifests within {:?}, expected at least {}",
+                keyspace_id,
+                backups.len(),
+                timeout,
+                min_backup_count,
+            );
+        }
+        sleep(COMMITTED_LOG_BACKUP_POLL_INTERVAL);
+    }
+}
 
 pub(crate) fn spawn_committed_log_restore(
     pd_client: Arc<TestPdClient>,
@@ -75,12 +172,6 @@ pub(crate) fn spawn_committed_log_restore(
             skip_keyspace_meta: true,
             ..Default::default()
         };
-        let mut backup_worker = backup_worker::BackupWorker::new(
-            backup_config,
-            pd_client.clone(),
-            Duration::ZERO,
-            Duration::from_secs(1),
-        );
         let reporter = Arc::new(DummyStepReporter::default());
         let mut restored_keyspaces = HashSet::new();
         let mut rng = rand::thread_rng();
@@ -131,21 +222,22 @@ pub(crate) fn spawn_committed_log_restore(
                 .map(Vec::len)
                 .sum::<usize>();
 
-            let backup_count = rng.gen_range(MIN_COMMITTED_LOG_BACKUPS..=MAX_COMMITTED_LOG_BACKUPS);
-            let mut last_backup = None;
-            for _ in 0..backup_count {
-                let backup = runtime
-                    .block_on(backup_worker.instant_committed_log_backup_with_retry(
-                        keyspace_id,
-                        COMMITTED_LOG_BACKUP_TIMEOUT,
-                    ))
-                    .unwrap();
-                COMMITTED_LOG_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                last_backup = Some(backup);
-            }
-            let last_backup = last_backup.unwrap();
-            let backup_name = last_backup.backup_file.name().to_owned();
-            let mut expected = keyspace_manager.backup_keyspace(keyspace_id, last_backup.backup_ts);
+            let min_backup_count =
+                rng.gen_range(MIN_COMMITTED_LOG_BACKUPS..=MAX_COMMITTED_LOG_BACKUPS);
+            let backups = create_periodic_committed_log_backups(
+                &runtime,
+                backup_config.clone(),
+                pd_client.clone(),
+                dfs.as_ref(),
+                keyspace_id,
+                min_backup_count,
+                COMMITTED_LOG_BACKUP_TIMEOUT,
+            );
+            COMMITTED_LOG_BACKUP_COUNTER.fetch_add(backups.len(), Ordering::Relaxed);
+            let (backup_name, last_backup) = backups.last().unwrap();
+            let backup_name = backup_name.clone();
+            let mut expected = keyspace_manager
+                .backup_keyspace(keyspace_id, last_backup.get_cluster_meta().backup_ts);
             expected.backup_name = Some(backup_name.clone());
 
             let restored = committed_log::restore_keyspace_from_committed_log(
@@ -197,7 +289,7 @@ pub(crate) fn spawn_committed_log_restore(
             info!(
                 "committed-log restore success";
                 "keyspace" => keyspace_id,
-                "backup_count" => backup_count,
+                "backup_count" => backups.len(),
                 "records" => verified_records,
                 "key_bytes" => source_key_bytes,
                 "value_bytes" => source_value_bytes,
@@ -206,7 +298,6 @@ pub(crate) fn spawn_committed_log_restore(
             );
         }
 
-        backup_worker.stop();
         info!(
             "committed-log restore thread exit";
             "restored_keyspaces" => ?restored_keyspaces,

@@ -101,6 +101,7 @@ fn flush_raft_log_exports(
     runtime: &Runtime,
     cluster: &ServerCluster,
     dfs_config: &DFSConfig,
+    dfs: Arc<dyn dfs::Dfs>,
     security_conf: &SecurityConfig,
     keyspace_id: u32,
 ) {
@@ -111,19 +112,15 @@ fn flush_raft_log_exports(
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let mut backup_worker = backup_worker::BackupWorker::new(
+    create_periodic_committed_log_backups(
+        runtime,
         backup_config,
         cluster.get_pd_client(),
-        Duration::ZERO,
-        Duration::from_secs(1),
+        dfs.as_ref(),
+        keyspace_id,
+        1,
+        Duration::from_secs(30),
     );
-    runtime
-        .block_on(
-            backup_worker
-                .instant_committed_log_backup_with_retry(keyspace_id, Duration::from_secs(30)),
-        )
-        .unwrap();
-    backup_worker.stop();
 }
 
 fn flush_all_memtables(cluster: &ServerCluster) {
@@ -433,6 +430,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
             &runtime,
             &cluster,
             &dfs_config,
+            s3fs.clone(),
             &security_conf,
             keyspace_manager.get_first_keyspace().unwrap(),
         );

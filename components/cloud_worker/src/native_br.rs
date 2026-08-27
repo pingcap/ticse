@@ -25,7 +25,7 @@ use native_br::{
     backup,
     backup::IncrementalBackupFile,
     backup_worker,
-    backup_worker::BackupWorker,
+    backup_worker::{BackupWorker, PeriodicBackup},
     common::get_all_incremental_backups,
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
     restore, restore_keyspace,
@@ -1309,6 +1309,9 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    /// When set, periodic backup uses exported committed Raft logs for this
+    /// keyspace instead of creating lightweight cluster backups.
+    pub backup_committed_log_keyspace_id: Option<u32>,
     /// Interval for gathering backup requests as a batch.
     pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
@@ -1366,6 +1369,7 @@ impl Default for NativeBrConfig {
                 restore::DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            backup_committed_log_keyspace_id: None,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
@@ -1389,6 +1393,18 @@ impl Default for NativeBrConfig {
 }
 
 impl NativeBrConfig {
+    fn periodic_backup(&self) -> PeriodicBackup {
+        match self.backup_committed_log_keyspace_id {
+            Some(keyspace_id) => PeriodicBackup::CommittedLog {
+                keyspace_id,
+                interval: self.backup_interval.0,
+            },
+            None => PeriodicBackup::Lightweight {
+                interval: self.backup_interval.0,
+            },
+        }
+    }
+
     fn object_cache_average_item_size(&self) -> u64 {
         if self.restore_cache_for_decompressed_wal_chunks {
             self.wal_chunk_target_file_size.0
@@ -1413,10 +1429,10 @@ impl NativeBrManager {
         config: Config,
     ) -> Self {
         let backup_config = config.to_backup_config();
-        let backup_worker = BackupWorker::new(
+        let backup_worker = BackupWorker::new_with_periodic_backup(
             backup_config,
             pd_client.clone(),
-            config.native_br.backup_interval.0,
+            config.native_br.periodic_backup(),
             config.native_br.backup_batch_interval.0,
         );
         let restore_concurrency = cmp::max(
@@ -4205,6 +4221,32 @@ mod tests {
 
     use super::*;
     use crate::native_br::RestoreState::{Init, Running, Succeed};
+
+    #[test]
+    fn test_periodic_backup_config() {
+        let config = NativeBrConfig {
+            backup_interval: ReadableDuration::secs(10),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.periodic_backup(),
+            PeriodicBackup::Lightweight {
+                interval: Duration::from_secs(10)
+            }
+        );
+
+        let config = NativeBrConfig {
+            backup_committed_log_keyspace_id: Some(42),
+            ..config
+        };
+        assert_eq!(
+            config.periodic_backup(),
+            PeriodicBackup::CommittedLog {
+                keyspace_id: 42,
+                interval: Duration::from_secs(10)
+            }
+        );
+    }
 
     #[test]
     fn test_restore_task_state() {
