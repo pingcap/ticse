@@ -5374,6 +5374,27 @@ pub mod tests {
         Arc::new(InMemFile::new(file_id, file_data.into()))
     }
 
+    fn build_columnar_file_from_block_with_options(
+        file_id: u64,
+        schema: &Schema,
+        block: &Block,
+        opts: ColumnarTableBuildOptions,
+        level: u32,
+    ) -> Arc<dyn File> {
+        let mut file_builder = ColumnarFileBuilder::new(file_id, Some(100.into()), None);
+        let mut table_builder =
+            ColumnarTableBuilder::new(schema.clone(), opts, None, file_id, level);
+        let mut offset = 0;
+        while offset < block.length() {
+            let next_offset = table_builder.append_block(block, offset);
+            assert!(next_offset > offset);
+            offset = next_offset;
+        }
+        file_builder.add_table(table_builder);
+        let (file_data, _) = file_builder.build();
+        Arc::new(InMemFile::new(file_id, file_data.into()))
+    }
+
     fn build_clean_block(schema: &Schema, start: i32, end: i32, version: u64) -> Block {
         let mut block = Block::new(schema);
         for i in start..end {
@@ -6440,38 +6461,61 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn test_late_column_accessor_loads_each_touched_pack_once_in_output_order() {
+    #[rstest]
+    #[case::int_handle(false)]
+    #[case::common_handle(true)]
+    fn test_late_column_accessor_uses_variable_width_offsets(#[case] common_handle: bool) {
         init_log_for_test();
-        let schema = new_schema(1, false);
-        let block = build_clean_block(&schema, 0, 24, 100);
-        let file = build_columnar_file_from_block(42, &schema, &block, 8, 2);
+        let schema = new_schema(1, common_handle);
+        let mut block = Block::new(&schema);
+        let mut expected_values = Vec::new();
+        for i in 0..24 {
+            let handle = if common_handle {
+                i_to_common_handle(i)
+            } else {
+                (i as i64).to_le_bytes().to_vec()
+            };
+            block.handles.push_value(&handle);
+            block.versions.push_version(100, false);
+            block.columns[0].push_value(&(i as i64).to_le_bytes());
+            let value = vec![b'x'; 1 + (i as usize % 6) * 17];
+            block.columns[1].push_value(&value);
+            expected_values.push(value);
+        }
+
+        let mut opts = ColumnarTableBuildOptions::default();
+        opts.pack_max_row_count = 8;
+        opts.pack_max_size = 32;
+        let file = build_columnar_file_from_block_with_options(45, &schema, &block, opts, 2);
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        assert!(table_meta.columns[&2].pack_offsets.num_packs() > 3);
+
         let mut accessor = LateColumnAccessor::new(&columnar_file, &schema, 2, None).unwrap();
         let slots = [
             LateReadSlot {
-                physical_row_idx: 1,
-                selected_output_idx: 2,
-            },
-            LateReadSlot {
-                physical_row_idx: 2,
+                physical_row_idx: 17,
                 selected_output_idx: 0,
             },
             LateReadSlot {
-                physical_row_idx: 9,
+                physical_row_idx: 1,
                 selected_output_idx: 1,
+            },
+            LateReadSlot {
+                physical_row_idx: 22,
+                selected_output_idx: 2,
             },
         ];
         let mut out = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
+        block_on(accessor.read_selected(&slots, &mut out)).unwrap();
 
-        let stats = block_on(accessor.read_selected(&slots, &mut out)).unwrap();
-
-        assert_eq!(stats.packs_loaded, 2);
-        assert_eq!(stats.rows_gathered, 3);
-        assert_eq!(out.length(), 3);
-        assert_eq!(out.get_value(0), block.columns[1].get_value(2));
-        assert_eq!(out.get_value(1), block.columns[1].get_value(9));
-        assert_eq!(out.get_value(2), block.columns[1].get_value(1));
+        assert_eq!(out.length(), slots.len());
+        for (output_idx, slot) in slots.iter().enumerate() {
+            assert_eq!(
+                out.get_value(output_idx),
+                Some(expected_values[slot.physical_row_idx as usize].as_slice())
+            );
+        }
 
         let duplicate_slots = [
             LateReadSlot {
@@ -6485,6 +6529,118 @@ pub mod tests {
         ];
         let mut rejected = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
         block_on(accessor.read_selected(&duplicate_slots, &mut rejected)).unwrap_err();
+    }
+
+    #[test]
+    fn test_hybrid_common_handle_merge_materializes_late_values_and_ranges() {
+        init_log_for_test();
+        let full_schema = new_schema(1, true);
+        let handle_id = full_schema.handle_column.get_column_id();
+        let version_id = full_schema.version_column.get_column_id();
+        let early_schema = Schema::new(full_schema.to_schema_buf().retain_columns(|column| {
+            let column_id = column.get_column_id();
+            column_id == handle_id || column_id == version_id || column_id == 1
+        }));
+        let late_column = full_schema.find_column_by_id(2).unwrap().clone();
+
+        let first_block = build_clean_block(&full_schema, 0, 4, 100);
+        let second_block = build_clean_block(&full_schema, 4, 8, 100);
+        let first_file = ColumnarFile::open(
+            build_columnar_file_from_block(46, &full_schema, &first_block, 2, 2),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        let second_file = ColumnarFile::open(
+            build_columnar_file_from_block(47, &full_schema, &second_block, 2, 2),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+
+        let make_reader = || {
+            let sources = vec![
+                HybridSourceReader::L2 {
+                    reader: ColumnarConcatReader::new(
+                        std::slice::from_ref(&second_file),
+                        early_schema.clone(),
+                        None,
+                        None,
+                    ),
+                    l2_reader_id: 1,
+                },
+                HybridSourceReader::L2 {
+                    reader: ColumnarConcatReader::new(
+                        std::slice::from_ref(&first_file),
+                        early_schema.clone(),
+                        None,
+                        None,
+                    ),
+                    l2_reader_id: 0,
+                },
+            ];
+            HybridMvccReader::new(
+                HybridMergeReader::new(
+                    early_schema.clone(),
+                    full_schema.clone(),
+                    vec![late_column.clone()],
+                    sources,
+                ),
+                100,
+                vec![vec![first_file.clone()], vec![second_file.clone()]],
+            )
+        };
+
+        let mut reader = make_reader();
+        block_on(reader.set_handle_range(&[], GLOBAL_COMMON_HANDLE_END)).unwrap();
+        let mut batch = HybridBatch::new(
+            Block::new(&early_schema),
+            vec![ColumnBuffer::new_from_col_info(&late_column)],
+        );
+        assert_eq!(block_on(reader.read(&mut batch, 64)).unwrap(), 8);
+        assert_eq!(
+            (0..8).map(i_to_common_handle).collect::<Vec<_>>(),
+            (0..batch.early.length())
+                .map(|row_idx| batch.early.handles.get_not_null_value(row_idx).to_vec())
+                .collect::<Vec<_>>()
+        );
+
+        let plan = batch.build_materialization_plan(&[1; 8]).unwrap();
+        let late = block_on(batch.materialize_selected_late_column(
+            &plan,
+            0,
+            2,
+            &full_schema,
+            reader.l2_files(),
+            None,
+        ))
+        .unwrap();
+        for i in 0..8 {
+            assert_eq!(late.get_value(i), Some(format!("v{i}").as_bytes()));
+        }
+
+        let mut reader = make_reader();
+        block_on(reader.set_handle_range(&i_to_common_handle(2), &i_to_common_handle(6))).unwrap();
+        let mut bounded = HybridBatch::new(
+            Block::new(&early_schema),
+            vec![ColumnBuffer::new_from_col_info(&late_column)],
+        );
+        assert_eq!(block_on(reader.read(&mut bounded, 64)).unwrap(), 4);
+        for (row_idx, expected_handle) in (2..6).enumerate() {
+            assert_eq!(
+                bounded.early.handles.get_not_null_value(row_idx),
+                i_to_common_handle(expected_handle)
+            );
+        }
+
+        let mut reader = make_reader();
+        let same_handle = i_to_common_handle(4);
+        block_on(reader.set_handle_range(&same_handle, &same_handle)).unwrap();
+        let mut empty = HybridBatch::new(
+            Block::new(&early_schema),
+            vec![ColumnBuffer::new_from_col_info(&late_column)],
+        );
+        assert_eq!(block_on(reader.read(&mut empty, 64)).unwrap(), 0);
     }
 
     #[test]
