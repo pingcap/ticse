@@ -227,9 +227,12 @@ fn test_ingest_files_key_not_in_region() {
     let mut split_key = keyspace_prefix.to_vec();
     split_key.extend(table::encode_row_key(11, 100));
     client.split(&split_key);
+    cluster.wait_region_replicated(&split_key, 1);
 
     let mut region_key = keyspace_prefix.to_vec();
     region_key.extend(table::encode_row_key(11, 200));
+    client.put_kv(0..1, |_| region_key.clone(), |_| b"ready".to_vec());
+    client.clear_region_cache();
     let region_info = pd_client
         .get_region_info(&encode_bytes(&region_key))
         .unwrap();

@@ -21,6 +21,24 @@ use thiserror::Error;
 use super::blobtable::BlobRef;
 use crate::{GLOBAL_SHARD_END_KEY, dfs};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaOutOfDateInfo {
+    pub schema_ver: i64,
+    pub table_id: i64,
+    pub column_id: i64,
+    pub detail: String,
+}
+
+impl Display for SchemaOutOfDateInfo {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "schema_ver:{} tbl:{} col:{} {}",
+            self.schema_ver, self.table_id, self.column_id, self.detail
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Row {
     pub key: Vec<u8>,
@@ -441,6 +459,13 @@ impl Value {
         }
     }
 
+    pub(crate) fn decode_with_separate_value(preamble: &[u8], value: &[u8]) -> Self {
+        let mut decoded = Self::decode(preamble);
+        decoded.len = value.len() as u32;
+        decoded.blob_ptr = value.as_ptr();
+        decoded
+    }
+
     pub(crate) fn new_with_meta_version(
         meta: u8,
         version: u64,
@@ -619,9 +644,11 @@ pub enum Error {
     #[error("EOF")]
     Eof,
     #[error("Schema out of date: {0}")]
-    SchemaOutOfDate(String),
+    SchemaOutOfDate(SchemaOutOfDateInfo),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
+    #[error("Encryption key unavailable: {0}")]
+    EncryptionKeyUnavailable(String),
     #[error("IA manager error: {0}")]
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]

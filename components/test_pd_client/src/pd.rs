@@ -1057,6 +1057,12 @@ impl PdCluster {
         Ok(new_safe_point)
     }
 
+    fn remove_gc_service_safe_point(&mut self, service: &str) {
+        info!("remove_gc_service_safe_point: {}", service);
+        self.gc_service_safe_points.remove(service);
+        self.refresh_gc_safe_point();
+    }
+
     fn refresh_gc_safe_point(&mut self) -> u64 {
         self.gc_safe_point = self
             .gc_service_safe_points
@@ -1151,7 +1157,8 @@ pub struct TestPdClient {
 pub struct GcServiceSafePoint {
     pub service: String,
     pub safe_point: u64,
-    // `expire_time` is not supported for simplicity.
+    // Positive-TTL expiration is not supported for simplicity. A zero TTL
+    // still removes the service, matching PD behavior.
     // pub expire_time: Option<Instant>,
 }
 
@@ -2106,6 +2113,15 @@ impl PdClient for TestPdClient {
         // Cache it directly now.
         let store_id = stats.get_store_id();
         let mut cluster = self.cluster.wl();
+        if let Some(store) = cluster.stores.get_mut(&store_id) {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            store
+                .store
+                .set_last_heartbeat(now.min(i64::MAX as u128) as i64);
+        }
         let hot_spots = cluster
             .store_hotspots
             .entry(store_id)
@@ -2296,8 +2312,12 @@ impl PdClient for TestPdClient {
         &self,
         name: String,
         safe_point: TimeStamp,
-        _ttl: Duration, // `ttl` is not supported yet.
+        ttl: Duration,
     ) -> PdFuture<()> {
+        if ttl.is_zero() {
+            self.cluster.wl().remove_gc_service_safe_point(&name);
+            return Box::pin(ok(()));
+        }
         match self
             .cluster
             .wl()
@@ -2380,6 +2400,30 @@ impl PdClient for TestPdClient {
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
     }
 
+    fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        fail_point!("test_pd::load_keyspace", |_| Err(Error::Other(
+            "injected load keyspace failure".into()
+        )));
+
+        let keyspace = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_values()
+            .find(|info| info.name == keyspace_name)
+            .ok_or_else(|| Error::Other(format!("keyspace not found: {keyspace_name}").into()))?;
+        self.keyspace_meta_from_info(keyspace)
+    }
+
+    fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let info = self
+            .cluster
+            .rl()
+            .get_keyspace_info(keyspace_id)
+            .ok_or(Error::KeyspaceNotFound(keyspace_id))?;
+        self.keyspace_meta_from_info(info)
+    }
+
     fn get_all_keyspaces(
         &self,
         start_id: Option<u32>,
@@ -2411,9 +2455,7 @@ impl PdClient for TestPdClient {
     ) -> PdFuture<()> {
         let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
         if !keyspace_exists {
-            return Box::pin(err(Error::Other(
-                format!("keyspace not found: {}", keyspace_id).into(),
-            )));
+            return Box::pin(err(Error::KeyspaceNotFound(keyspace_id)));
         }
 
         {

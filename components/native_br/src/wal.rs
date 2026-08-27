@@ -71,12 +71,12 @@ impl WalChunkData {
         }
     }
 
-    pub fn must_into_local_file_without_meta(&self) -> LocalObject {
+    pub fn must_into_local_file_without_meta(self) -> TempLocalObject {
         match self {
             Self::Memory(_) => unreachable!(),
             Self::MemoryWithMeta { .. } => unreachable!(),
-            Self::LocalFile { local_obj, .. } => local_obj.clone_inner(),
-            Self::LocalFileWithoutMeta(local_obj) => local_obj.clone_inner(),
+            Self::LocalFile { local_obj, .. } => local_obj,
+            Self::LocalFileWithoutMeta(local_obj) => local_obj,
         }
     }
 }
@@ -187,7 +187,7 @@ impl AssembledWalData {
 
 // Assemble WAL chunk files into a original WAL file.
 pub fn assemble_wal_chunks_to_wal_file(
-    mut chunks: Vec<LocalObject>,
+    mut chunks: Vec<TempLocalObject>,
 ) -> rfengine::Result<TempLocalObject> {
     let mut path = chunks.first().unwrap().path.deref().clone();
     let file_name = path.file_name().unwrap().to_string_lossy().to_string();

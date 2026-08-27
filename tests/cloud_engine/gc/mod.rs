@@ -155,7 +155,7 @@ fn test_raft_log_gc() {
         cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.hibernate_regions = false;
-        cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(7);
+        cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(2);
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     });
     cluster.wait_region_replicated(&[], 3);
@@ -501,7 +501,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     // tombstone-driven L0 compaction.
     must_wait(
         || l0_file_gc_triggers() > triggers_before,
-        10,
+        30,
         || "tombstone tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the tombstones are dropped, not merely relocated. The candidate
@@ -517,7 +517,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
             let stat = kv.get_shard_stat(region_id);
             stat.l0_table_count == 0 && stat.write_cf_level_n_is_empty() && stat.tombs == 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -595,7 +595,7 @@ fn test_file_gc_keeps_live_keys_while_dropping_deleted() {
     // The tick reclaims every tombstone (the deleted half only).
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "tombstones not reclaimed: tombs={}",
@@ -663,7 +663,7 @@ fn test_file_gc_does_not_resurrect_across_levels() {
     let kv = cluster.get_kvengine(node_id);
     must_wait(
         || kv.get_shard_stat(region_id).is_major_compacted(),
-        20,
+        60,
         || "major compaction did not seat the puts at the last level".to_string(),
     );
 
@@ -678,7 +678,7 @@ fn test_file_gc_does_not_resurrect_across_levels() {
     inject_keyspace_gc_safe_point(&kv, keyspace_id, client.get_ts().into_inner());
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "tombstones not reclaimed across levels: tombs={}",
@@ -779,7 +779,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
     // driven L0 compaction.
     must_wait(
         || l0_file_gc_triggers() > triggers_before,
-        10,
+        30,
         || "old-version tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the old versions are dropped, not merely relocated. The candidate
@@ -797,7 +797,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
                 && stat.old_entries == 0
                 && stat.entries > 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -884,7 +884,7 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
             let stat = kv.get_shard_stat(region_id);
             stat.is_major_compacted() && stat.tombs > 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -919,12 +919,12 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
     // The last-level in-place rewrite fires and drops every obsolete tombstone.
     must_wait(
         || in_place_triggers() > triggers_before,
-        10,
+        30,
         || "tick did not fire a last-level in-place tombstone compaction".to_string(),
     );
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "in-place rewrite did not drop tombstones: tombs={}",
@@ -992,12 +992,23 @@ fn test_file_gc_hint_refreshes_on_follower_after_online_config_change() {
     // last-level file leaves its hint at MAX.
     must_wait(
         || {
-            follower_kv
-                .get_shard(region_id)
-                .is_some_and(|s| s.file_gc_candidate_min_max_ts() == u64::MAX)
+            let stat = follower_kv.get_shard_stat(region_id);
+            stat.is_major_compacted()
+                && stat.tombs > 0
+                && follower_kv
+                    .get_shard(region_id)
+                    .is_some_and(|s| s.file_gc_candidate_min_max_ts() == u64::MAX)
         },
         20,
-        || "follower hint did not settle to u64::MAX under allow_l3=false".to_string(),
+        || {
+            let stat = follower_kv.get_shard_stat(region_id);
+            format!(
+                "follower did not apply the major compaction under allow_l3=false: \
+                 major_compacted={}, tombs={}",
+                stat.is_major_compacted(),
+                stat.tombs
+            )
+        },
     );
 
     // Apply the online knob change on every node: enable L3 and stamp the

@@ -266,11 +266,6 @@ Design rationale:
 - Vector-index compaction is CPU heavy and must not queue long.
 - Use semaphores instead of queues to keep timeouts simple.
 
-### QuotaLimiter
-
-- Used in remote coprocessor execution paths.
-- Limits per-request resource usage inside coprocessor.
-
 ### Thread pools and runtime separation
 
 - Heavy work is delegated to the `worker-server` runtime.
@@ -316,6 +311,14 @@ based on size or policy.
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
 - `cop_max_resp_size` limits response size during execution.
+- TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`
+  while it still has the parsed DAG, sending `TopN.limit - 1` as the page for a
+  larger non-partition TopN. The worker's `cop_topn_max_pushdown_rows` is a
+  rolling-upgrade compatibility override for older TiKV requests carrying the
+  `u32::MAX` paging sentinel. It defaults to zero, which returns before parsing
+  the nested DAG. A finite page from a newer TiKV also skips worker parsing.
+  Rewritten responses stop at the row cap, `cop_max_resp_size`, or source drain,
+  whichever comes first; the byte cap is checked after a complete batch.
 - If the request includes `DFS_REMOTE_CACHE_ADDR_HEADER`,
   the worker wraps S3Fs with `RemoteCachedDfs`.
 - The remote cache path uses `cop_remote_dfs_cache_ttl`
@@ -354,7 +357,9 @@ Errors are mapped to:
 - `500` for internal failures.
 - `503` for retryable failures (permit timeout, memory limit, deadline).
 - If the client accepted protobuf, error responses are serialized
-  in protobuf format to avoid client-side parsing issues.
+  in protobuf format to avoid client-side parsing issues. This covers
+  both prefetch and processing errors; a prefetch deadline error becomes
+  a `server_is_busy` region error so tidb-server retries it.
 
 ### Observability
 
@@ -420,7 +425,6 @@ which then proxies a request back to TiKV.
 ### Concurrency and memory protection
 
 - MemoryLimiter is applied to snapshot construction.
-- QuotaLimiter is used for coprocessor execution.
 - The gRPC server has explicit channel settings to avoid
   default low limits for message size.
 
@@ -671,8 +675,9 @@ and store them in DFS for later commit.
 
 1. Client sends `/txn_chunk` POST with keyspace id.
 2. Worker acquires per-keyspace permit.
-3. Worker fetches keyspace shard meta from PD / TiKV.
-4. Worker derives encryption key from shard properties (if any).
+3. Worker resolves the keyspace encryption state through PD and DFS, falling
+   back to shard metadata when PD has no encryption-meta file id.
+4. Worker decrypts the selected encryption key (if any).
 5. Worker validates checksum and parses entries.
 6. Worker builds a `TxnChunk` file with target block size.
 7. Worker stores the file to DFS with type `TxnChunk`.
@@ -685,13 +690,17 @@ and store them in DFS for later commit.
 
 ### Encryption key handling
 
-- Key is retrieved from shard properties.
+- The normal next-generation CMEK path selects the current encryption-meta file
+  through PD and reads its stable `EncryptionMeta` from DFS.
+- Shard metadata is used only when PD reports the encryption-meta file id as
+  unavailable.
 - Master key decrypts the exported key.
-- The derived key is cached per keyspace.
+- Only next-generation keyspace-level encryption results are cached per worker
+  and keyspace; legacy per-shard keys are not cached by keyspace.
 
 Reasoning:
-- Avoid repeated PD or TiKV lookups.
-- Keep encryption consistent with store metadata.
+- Avoid repeated PD/DFS or fallback TiKV-store lookups.
+- Use encryption metadata that has rolled out consistently across regions.
 
 ### Integrity checks
 
@@ -709,6 +718,11 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
+Cluster backup ownership is an exception to the general multi-worker deployment
+model: cluster backup requests are routed to one designated cloud worker. Its
+`BackupWorker` owns periodic and instant backups, including instant requests
+made while a client temporarily enables DFS workers.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.
@@ -716,6 +730,14 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
+- `POST /api/v1/x/cluster/lightweight_backup`: enqueue an ordinary instant
+  backup and flush every store's WAL before returning its backup name.
+- `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
+
+There is no cluster DFS-worker proxy or dedicated on-demand-backup task API. A
+caller that needs temporary remote durability updates each TiKV through
+`POST /config`, polls each TiKV's `GET /rfengine/dfs_worker`, calls the ordinary
+instant-backup API, and restores the initial configuration afterwards.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
@@ -729,10 +751,16 @@ A PiTR request can select:
 - An existing incremental backup after the target time.
 - An instant backup if no later backup exists.
 
-Why instant backup is always taken:
-- PiTR needs a consistent boundary for WAL replay.
-- Even normal restore uses instant backup to protect new data.
-- This avoids data loss between last backup and restore start.
+When instant backup is taken:
+- PiTR needs a consistent boundary for WAL replay, so restore normally takes an
+  instant backup to protect data written after the selected backup.
+- Restore skips this backup only when every non-tombstone TiKV store reports
+  that its DFS worker is disabled. PiTR is already unavailable in this state,
+  so the extra backup provides no recovery guarantee.
+- Mixed or unknown DFS-worker state does not qualify for skipping; restore
+  keeps the conservative instant-backup behavior.
+- A PiTR request with no later incremental backup still needs an instant backup
+  as its restore source and fails if all DFS workers are disabled.
 
 ### Restore task state machine
 
@@ -782,8 +810,11 @@ Why persistence is needed:
 ### Restore execution
 
 Main steps (simplified):
-1. Register rfengine cache if enabled.
-2. Run instant backup.
+1. Resolve source and target keyspace names through the injected `PdClient`,
+   which rejects mismatched returned names, and register rfengine cache if
+   enabled.
+2. Query each TiKV's DFS-worker status and run instant backup unless every
+   worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
 5. Update progress reporter at key steps.
@@ -1128,6 +1159,9 @@ The worker exposes multiple signals:
 
 Key metric groups:
 - Remote coprocessor durations and sizes.
+- `tikv_worker_remote_cop_topn_paging_rewrite_total` counts compatibility
+  rewrites performed by the worker. New TiKV servers count dispatch-side
+  rewrites in `tikv_coprocessor_remote_topn_paging_rewrite_total`.
 - Remote compaction durations.
 - Native BR durations and counters.
 - Worker scaler query failures.
@@ -1237,8 +1271,12 @@ If you merge the runtimes:
 
 ### Txn chunk encryption
 
-- Encryption keys are retrieved from shard metadata.
-- The key is cached per keyspace to avoid repeated calls.
+- Next-generation encryption keys normally come from the current
+  `EncryptionMeta` selected through PD and read from DFS; shard metadata is the
+  fallback when PD has no encryption-meta file id.
+- Only next-generation keyspace-level results are cached per worker and
+  keyspace. Legacy per-shard keys are not cached by keyspace, and cache state
+  does not leak across worker lifecycles.
 - If you change keyspace metadata, consider cache invalidation.
 
 --------------------------------------------------------------------------
@@ -1294,6 +1332,11 @@ Use targeted tests during iteration:
   - Unit tests in `worker_scaler.rs`.
 - Native BR and restore keyspace:
   - Integration tests under `tests/cloud_engine/`.
+  - The random-test harness starts one dedicated `tikv_api_worker` for instant
+    backup and DFS-worker runtime control. The random backup workload
+    temporarily enables DFS workers through the client helper and owns, stops,
+    and rebuilds its regular `BackupWorker` around those requests. Ordinary
+    `tikv_workers` continue serving non-BR worker workloads.
 - Txn chunk:
   - Unit tests in `txn_chunk.rs`.
 

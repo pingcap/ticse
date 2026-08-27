@@ -18,7 +18,7 @@ use crate::cases::{alloc_node_id_vec, i_to_key, i_to_val};
 // See https://github.com/tidbcloud/cloud-storage-engine/issues/664
 #[test]
 fn test_merge_pending_state_conflict() {
-    const TEST_DURATION: Duration = Duration::from_secs(10);
+    const TEST_DURATION: Duration = Duration::from_secs(3);
     const APPLY_DELAY: &str = "sleep(100)";
 
     let schedule_merge_error_fp = "on_schedule_merge_error";

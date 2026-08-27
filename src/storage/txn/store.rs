@@ -8,6 +8,43 @@ use crate::storage::{
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, NewerTsCheckState},
 };
 
+/// Runs the canonical per-key BatchGet loop with caller-owned cooperative
+/// reschedule checkpoints while preserving request order and one statistics
+/// entry per key.
+pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
+    store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+    checkpoint_keys: usize,
+) -> Result<Vec<Result<Option<Value>>>> {
+    let cooperative_safe_points_active = tikv_util::cooperative_safe_points_active();
+    let use_async_path = !store.is_snapshot_sync();
+    let checkpoint_keys = if cooperative_safe_points_active {
+        checkpoint_keys
+    } else {
+        0
+    };
+    let mut results = Vec::with_capacity(keys.len());
+    for (index, key) in keys.iter().enumerate() {
+        let mut key_statistics = Statistics::default();
+        let result = if use_async_path {
+            store.get_async(key, &mut key_statistics).await
+        } else {
+            store.get(key, &mut key_statistics)
+        };
+        results.push(result);
+        statistics.push(key_statistics);
+        let processed_keys = index + 1;
+        if checkpoint_keys != 0
+            && processed_keys < keys.len()
+            && processed_keys.is_multiple_of(checkpoint_keys)
+        {
+            tikv_util::cooperative_checkpoint().await;
+        }
+    }
+    Ok(results)
+}
+
 /// Byte counter used by NextGen `paging_size_bytes`.
 ///
 /// Classic TiKV counts only returned entries. CloudStore also reports
@@ -45,8 +82,7 @@ pub trait Store: Send {
     fn is_check_has_newer_ts_data(&self) -> bool;
 
     /// Fetch the provided set of keys.
-    #[maybe_async]
-    fn batch_get(
+    async fn batch_get(
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
@@ -67,7 +103,12 @@ pub trait Store: Send {
         None
     }
 
-    fn is_sync(&self) -> bool {
+    /// Returns whether the underlying snapshot can be read synchronously.
+    ///
+    /// An async method is also required for a local snapshot when that method
+    /// contains cooperative safe points that its synchronous counterpart
+    /// cannot reach.
+    fn is_snapshot_sync(&self) -> bool {
         true
     }
 
@@ -86,43 +127,14 @@ pub trait Scanner: Send {
     #[maybe_async]
     fn next(&mut self) -> Result<Option<(Key, Value)>>;
 
+    /// Returns whether the underlying snapshot can be read synchronously.
+    fn is_snapshot_sync(&self) -> bool;
+
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
-    #[maybe_async]
     async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
-        debug!("scan limit {}", limit);
-        let mut row_count = 0;
-        let mut results = Vec::with_capacity(limit);
-        while results.len() < limit {
-            match self.next().await {
-                Ok(Some((k, v))) => {
-                    if sample_step > 0 {
-                        row_count += 1;
-                        if (row_count - 1) % sample_step != 0 {
-                            continue;
-                        }
-                    }
-                    results.push(Ok((k.to_raw()?, v)));
-                }
-                Ok(None) => break,
-                Err(
-                    e @ Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::KeyIsLocked {
-                        ..
-                    }))),
-                ) => {
-                    // If we return key level error, TiDB will assume the key is in order, cause
-                    // DDL skip a table range to build the table index.
-                    // In cloud storage engine, the lock CF is checked first, then a large lock
-                    // cf key maybe returned before write CF.
-                    // So here we return a response level error, TiDB will resolve the lock and
-                    // retry the scan request.
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(results)
+        scan_with_reschedule(self, limit, sample_step, 0).await
     }
 
     /// Whether there was data > ts during previous scans.
@@ -143,6 +155,90 @@ pub trait Scanner: Send {
         _upper_bound: Option<Key>,
     ) -> Result<bool> {
         Ok(false)
+    }
+}
+
+/// Runs the generic Scan loop with a caller-owned cooperative checkpoint
+/// cadence.
+///
+/// The scanner owns safe points for expensive work inside one `next`; this
+/// driver owns repeated calls to `next`.
+pub(crate) async fn scan_with_reschedule<S: Scanner + ?Sized>(
+    scanner: &mut S,
+    limit: usize,
+    sample_step: usize,
+    checkpoint_keys: usize,
+) -> Result<Vec<Result<KvPair>>> {
+    debug!("scan limit {}", limit);
+    let cooperative_safe_points_active = tikv_util::cooperative_safe_points_active();
+    let use_async_path = !scanner.is_snapshot_sync() || cooperative_safe_points_active;
+    let checkpoint_keys = if cooperative_safe_points_active {
+        checkpoint_keys
+    } else {
+        0
+    };
+    let mut keys_since_checkpoint = 0;
+    let mut row_count = 0;
+    let mut results = Vec::with_capacity(limit);
+    while results.len() < limit {
+        let next = if use_async_path {
+            scanner.next_async().await
+        } else {
+            scanner.next()
+        };
+        if collect_scan_next(next, sample_step, &mut row_count, &mut results)? == ScanNext::Finished
+        {
+            break;
+        }
+
+        if checkpoint_keys != 0 && results.len() < limit {
+            keys_since_checkpoint += 1;
+            if keys_since_checkpoint >= checkpoint_keys {
+                keys_since_checkpoint %= checkpoint_keys;
+                tikv_util::cooperative_checkpoint().await;
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[derive(PartialEq, Eq)]
+enum ScanNext {
+    VisibleKey,
+    Finished,
+}
+
+/// Collects one canonical Scan result while preserving sampling and error
+/// semantics. Every successful `Some` is reported as a visible key even if it
+/// is later skipped by sampling.
+fn collect_scan_next(
+    next: Result<Option<(Key, Value)>>,
+    sample_step: usize,
+    row_count: &mut usize,
+    results: &mut Vec<Result<KvPair>>,
+) -> Result<ScanNext> {
+    match next {
+        Ok(Some((k, v))) => {
+            if sample_step > 0 {
+                *row_count += 1;
+                if !(*row_count - 1).is_multiple_of(sample_step) {
+                    return Ok(ScanNext::VisibleKey);
+                }
+            }
+            results.push(Ok((k.to_raw()?, v)));
+            Ok(ScanNext::VisibleKey)
+        }
+        Ok(None) => Ok(ScanNext::Finished),
+        Err(e @ Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::KeyIsLocked { .. })))) => {
+            // If we return key level error, TiDB will assume the key is in order, cause
+            // DDL skip a table range to build the table index.
+            // In cloud storage engine, the lock CF is checked first, then a large lock
+            // cf key maybe returned before write CF.
+            // So here we return a response level error, TiDB will resolve the lock and
+            // retry the scan request.
+            Err(e)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -390,11 +486,12 @@ impl FixtureStore {
     }
 }
 
+#[maybe_async::async_trait]
 impl Store for FixtureStore {
     type Scanner = FixtureStoreScanner;
 
-    #[inline]
-    fn get(&self, key: &Key, _statistics: &mut Statistics) -> Result<Option<Vec<u8>>> {
+    #[maybe_async]
+    async fn get(&self, key: &Key, _statistics: &mut Statistics) -> Result<Option<Vec<u8>>> {
         let r = self.data.get(key);
         match r {
             None => Ok(None),
@@ -403,10 +500,10 @@ impl Store for FixtureStore {
         }
     }
 
-    #[inline]
-    fn incremental_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>> {
+    #[maybe_async]
+    async fn incremental_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>> {
         let mut s = Statistics::default();
-        self.get(key, &mut s)
+        self.get(key, &mut s).await
     }
 
     #[inline]
@@ -429,22 +526,16 @@ impl Store for FixtureStore {
     }
 
     #[inline]
-    fn batch_get(
+    async fn batch_get(
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Vec<u8>>>>> {
-        Ok(keys
-            .iter()
-            .map(|key| {
-                statistics.push(Statistics::default());
-                self.get(key, statistics.last_mut().unwrap())
-            })
-            .collect())
+        batch_get_with_reschedule(self, keys, statistics, 0).await
     }
 
-    #[inline]
-    fn scanner(
+    #[maybe_async]
+    async fn scanner(
         &mut self,
         desc: bool,
         key_only: bool,
@@ -505,15 +596,21 @@ pub struct FixtureStoreScanner {
     data: std::vec::IntoIter<(Key, Result<Vec<u8>>)>,
 }
 
+#[maybe_async::async_trait]
 impl Scanner for FixtureStoreScanner {
-    #[inline]
-    fn next(&mut self) -> Result<Option<(Key, Vec<u8>)>> {
+    #[maybe_async]
+    async fn next(&mut self) -> Result<Option<(Key, Vec<u8>)>> {
         let value = self.data.next();
         match value {
             None => Ok(None),
             Some((k, Ok(v))) => Ok(Some((k, v))),
             Some((_k, Err(e))) => Err(e),
         }
+    }
+
+    #[inline]
+    fn is_snapshot_sync(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -934,7 +1031,9 @@ mod benches {
         b.iter(|| {
             let store = test::black_box(&store);
             let mut statistics = Vec::default();
-            let value = store.batch_get(test::black_box(&batch_get_keys), &mut statistics);
+            let value = futures::executor::block_on(
+                store.batch_get(test::black_box(&batch_get_keys), &mut statistics),
+            );
             test::black_box(value.unwrap());
         })
     }
@@ -1007,7 +1106,7 @@ mod benches {
                     test::black_box(None),
                 )
                 .unwrap();
-            test::black_box(scanner.scan(1000, 0).unwrap());
+            test::black_box(futures::executor::block_on(scanner.scan(1000, 0)).unwrap());
         })
     }
 }

@@ -10,6 +10,7 @@ use std::{
 
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
+use cloud_worker::native_br::{NativeBrConfig, test_utils::NativeBrSvcClient};
 use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
@@ -20,12 +21,12 @@ use kvengine::{
     },
 };
 use load_data::task::LoadDataConfig;
-use native_br::{backup, backup_worker, restore::RestoreConfig, rfengine_cache::RfEngineCache};
+use native_br::{backup, restore::RestoreConfig, rfengine_cache::RfEngineCache};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
 use schema::schema::{StorageClass, StorageClassSpec};
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF, ServerCluster,
     ServerClusterBuilder, TikvWorkerOptions,
@@ -67,6 +68,9 @@ const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
 const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
 const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
+const ON_DEMAND_BACKUP_INTERVAL_MIN: Duration = Duration::from_secs(10);
+const ON_DEMAND_BACKUP_INTERVAL_MAX: Duration = Duration::from_secs(25);
+const BACKUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
@@ -238,22 +242,29 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             skip_keyspace_meta: true,
             ..Default::default()
         };
-        let backup_worker = {
-            Arc::new(backup_worker::BackupWorker::new(
-                backup_config.clone(),
-                pd_client.clone(),
-                PERIODIC_BACKUP_INTERVAL,
-                BACKUP_BATCH_INTERVAL,
-            ))
-        };
-        async_handles.push(spawn_backup(
+        let mut br_client = NativeBrSvcClient::new(
+            pd_client.get_cluster_id().unwrap(),
+            vec![cluster.tikv_api_endpoint().to_owned()],
+            Arc::new(SecurityManager::new(&security_conf).unwrap()),
+        )
+        .unwrap();
+        br_client.set_timeout(BACKUP_OPERATION_TIMEOUT, BACKUP_OPERATION_TIMEOUT);
+        async_handles.push(BackupWorkload::spawn(
             cluster.new_client(),
+            pd_client.clone(),
+            br_client,
             keyspace_manager.clone(),
             backup_config,
-            backup_worker,
             s3fs.clone(),
-            Duration::from_secs(5),
-            TIMEOUT,
+            BackupWorkloadConfig {
+                periodic_interval: PERIODIC_BACKUP_INTERVAL,
+                batch_interval: BACKUP_BATCH_INTERVAL,
+                instant_interval: Duration::from_secs(5),
+                on_demand_interval_range: ON_DEMAND_BACKUP_INTERVAL_MIN
+                    ..=ON_DEMAND_BACKUP_INTERVAL_MAX,
+                operation_timeout: BACKUP_OPERATION_TIMEOUT,
+                workload_timeout: TIMEOUT,
+            },
         ));
     }
     async_handles.push(spawn_gc_worker(
@@ -516,11 +527,23 @@ fn prepare_cluster(
         .pd(pd_wrapper)
         .build();
     if !use_builtin_dfs {
+        let worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT);
         cluster.start_tikv_workers(
-            alloc_node_id_vec(TIKV_WORKERS_COUNT),
+            worker_ids,
             TikvWorkerOptions {
                 kv_target_file_size: KV_TARGET_FILE_SIZE,
                 cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+                ..Default::default()
+            },
+        );
+        cluster.start_tikv_api_worker(
+            alloc_node_id(),
+            NativeBrConfig {
+                instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
+                backup_interval: ReadableDuration::ZERO,
+                backup_delay: ReadableDuration::secs(1),
+                backup_skip_keyspace_meta: true,
+                backup_tolerate_err: true,
                 ..Default::default()
             },
         );
@@ -760,6 +783,7 @@ struct WorkloadStats {
     transfer_count: usize,
     node_restart: usize,
     backup_count: usize,
+    on_demand_backup_count: usize,
     backup_tolerated_err_count: usize,
     restore_count: usize,
     restore_tolerated_err_count: usize,
@@ -783,6 +807,7 @@ impl WorkloadStats {
         let transfer_count = TRANSFER_COUNTER.load(Ordering::SeqCst);
         let node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
         let backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
+        let on_demand_backup_count = ON_DEMAND_BACKUP_COUNTER.load(Ordering::SeqCst);
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
@@ -805,6 +830,7 @@ impl WorkloadStats {
             transfer_count,
             node_restart,
             backup_count,
+            on_demand_backup_count,
             backup_tolerated_err_count,
             restore_count,
             restore_tolerated_err_count,

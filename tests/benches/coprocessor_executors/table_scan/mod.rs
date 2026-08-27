@@ -10,6 +10,7 @@ use kvengine::{Engine as KvEngine, WRITE_CF, test_engine::KEYSPACE_ID};
 use kvproto::{coprocessor::KeyRange, kvrpcpb};
 use rfstore::store::RegionSnapshot;
 use test_coprocessor::{ColumnBuilder, TYPE_LONG, TYPE_VAR_CHAR, Table, TableBuilder};
+use tidb_query_common::storage::scanner::ScanRescheduleOptions;
 use tidb_query_datatype::{
     codec::{Datum, table as table_codec},
     expr::{EvalConfig, EvalContext},
@@ -245,6 +246,7 @@ fn build_kvengine_executor(
         Some(kvengine_snap),
         None,
         true,
+        ScanRescheduleOptions::default(),
     )
     .unwrap();
     let warmup_batch = block_on(executor.next_batch(1));

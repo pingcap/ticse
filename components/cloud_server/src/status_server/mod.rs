@@ -34,7 +34,6 @@ use hyper::{
     },
     service::{make_service_fn, service_fn},
 };
-use hyper_rustls::acceptor::TlsStream;
 use keys::next_key;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag,
@@ -70,7 +69,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use security::{self, SecurityConfig};
+use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
@@ -904,7 +903,15 @@ impl StatusServer {
                     }
                 }
                 let start = Instant::now_coarse();
-                let snap_access = shard.new_snap_access();
+                let snap_access = match shard.try_new_snap_access() {
+                    Ok(snap_access) => snap_access,
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            err.to_string(),
+                        ));
+                    }
+                };
                 let outer_start = if query_pairs.contains_key("start_key") {
                     match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
                         Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
@@ -1008,21 +1015,29 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
-        let meta_bin = u64::from_str(last)
-            .map(|id| {
-                engine
-                    .get_shard(id)
-                    .map(|shard| {
-                        let (_, meta_bin) = shard.new_snap_access().marshal(
-                            &[(shard.outer_start.clone(), shard.outer_end.clone())],
-                            false,
-                            false,
-                        );
-                        meta_bin
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
+        let meta_bin = match u64::from_str(last) {
+            Ok(id) => match engine.get_shard(id) {
+                Some(shard) => {
+                    let snap_access = match shard.try_new_snap_access() {
+                        Ok(snap_access) => snap_access,
+                        Err(err) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                err.to_string(),
+                            ));
+                        }
+                    };
+                    let (_, meta_bin) = snap_access.marshal(
+                        &[(shard.outer_start.clone(), shard.outer_end.clone())],
+                        false,
+                        false,
+                    );
+                    meta_bin
+                }
+                None => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
         Ok(Response::builder().body(Body::from(meta_bin)).unwrap())
     }
 
@@ -1395,9 +1410,6 @@ impl StatusServer {
         engine: &RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
-        if !engine.is_lightweight_backup_enabled() {
-            return Ok(bad_request_resp("lightweight backup not enabled"));
-        }
 
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1421,6 +1433,10 @@ impl StatusServer {
             Ok(end_off) => end_off,
             Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
         };
+        // Async WAL remains available when the DFS worker is disabled. Regular
+        // backups may legitimately need this local tail when it has not reached
+        // object storage, so WAL reads must not depend on the worker's runtime
+        // configuration. `dump_wal_chunk` reports unavailable or overwritten WAL.
         engine.dump_wal_chunk(epoch_id, start_off, end_off, callback);
 
         Ok(match future.await {
@@ -2597,6 +2613,18 @@ impl StatusServer {
         }
     }
 
+    async fn get_rfengine_dfs_worker_status(
+        engine: &rfengine::RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        Ok(match engine.get_dfs_worker_status().await {
+            Ok(status) => json_response(StatusCode::OK, &status),
+            Err(err) => {
+                error!("rfengine dfs worker status error: {:?}", err);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+            }
+        })
+    }
+
     fn get_covered_shards_by_range(
         range: Option<(Vec<u8>, Vec<u8>)>,
         engine: &kvengine::Engine,
@@ -3596,7 +3624,9 @@ impl StatusServer {
                                 }
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
-                                if path.starts_with("/rfengine/wal_chunk") {
+                                if path == "/rfengine/dfs_worker" {
+                                    Self::get_rfengine_dfs_worker_status(&ctx.rfengine).await
+                                } else if path.starts_with("/rfengine/wal_chunk") {
                                     Self::rfengine_wal_chunk(req, &ctx.rfengine).await
                                 } else {
                                     Self::dump_rfengine_stats(req, &ctx.rfengine).await

@@ -15,6 +15,7 @@ mod security;
 
 use std::{
     env,
+    net::TcpListener,
     sync::atomic::{AtomicU16, Ordering},
     thread,
     time::Duration,
@@ -73,8 +74,10 @@ pub fn setup_for_ci() {
 }
 
 static INITIAL_PORT: AtomicU16 = AtomicU16::new(0);
-/// Linux by default use [32768, 61000] for local port.
-const MIN_LOCAL_PORT: u16 = 32767;
+// Keep test ports above test_cloud_server's highest node port (28999) and
+// below Linux's default ephemeral range (32768 and above).
+const MIN_TEST_PORT: u16 = 30000;
+const MAX_TEST_PORT: u16 = 32767;
 
 /// Allocates a port for testing purpose.
 pub fn alloc_port() -> u16 {
@@ -82,16 +85,21 @@ pub fn alloc_port() -> u16 {
     if p == 0 {
         let _ = INITIAL_PORT.compare_exchange(
             0,
-            rand::thread_rng().gen_range(10240..MIN_LOCAL_PORT),
+            rand::thread_rng().gen_range(MIN_TEST_PORT..=MAX_TEST_PORT),
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
     }
     let mut p = INITIAL_PORT.load(Ordering::SeqCst);
     loop {
-        let next = if p >= MIN_LOCAL_PORT { 10240 } else { p + 1 };
+        let next = if p >= MAX_TEST_PORT {
+            MIN_TEST_PORT
+        } else {
+            p + 1
+        };
         match INITIAL_PORT.compare_exchange_weak(p, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return next,
+            Ok(_) if TcpListener::bind(("127.0.0.1", next)).is_ok() => return next,
+            Ok(_) => p = next,
             Err(e) => p = e,
         }
     }

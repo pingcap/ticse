@@ -29,6 +29,15 @@ pub struct ReadSubscriberData {
     pub(crate) usages: KeyspaceInstantUsages,
     pub(crate) read_limiter: ReadLimiter,
     pub(crate) cpu_throttle_manager: Option<Arc<crate::CpuThrottleManager>>,
+    /// CPU quota captured when this subscriber is initialized. Cache it so the
+    /// periodic usage path does not repeatedly read and parse cgroup files.
+    cpu_cores: f64,
+    /// The `max_read_cpu_ratio` the global CPU bucket was sized from at
+    /// startup. The fair-gate charge scale is always relative to this value,
+    /// never to a later config's ratio, because the bucket is never resized.
+    /// The non-fair legacy path continues to use online config updates for its
+    /// usage denominator without resizing that bucket.
+    startup_max_read_cpu_ratio: f64,
 }
 
 impl ReadSubscriberData {
@@ -43,26 +52,58 @@ impl ReadSubscriberData {
             usages: Default::default(),
             read_limiter,
             cpu_throttle_manager: None,
+            cpu_cores: SysQuota::cpu_cores_quota().max(1.0),
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
         };
         subscriber.update_config(&config);
         subscriber
     }
 
+    fn max_cpu_time_for_ratio(&self, config: &Config, ratio: f64) -> f64 {
+        let window_secs = config.window_size.as_secs_f64();
+        self.cpu_cores * ratio * window_secs
+    }
+
+    fn effective_max_read_cpu_ratio(&self, config: &Config) -> f64 {
+        if self.read_limiter.is_legacy_read_limiter_allowed() {
+            return config.max_read_cpu_ratio;
+        }
+        self.cpu_throttle_manager
+            .as_ref()
+            .map_or(config.max_read_cpu_ratio, |manager| {
+                manager.enforced_max_read_cpu_ratio()
+            })
+    }
+
+    fn refresh_max_cpu_time(&mut self) {
+        let ratio = self.effective_max_read_cpu_ratio(&self.config);
+        self.max_cpu_time = self.max_cpu_time_for_ratio(&self.config, ratio);
+    }
+
     pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
+        manager.initialize_fair_max_read_cpu_ratio(self.startup_max_read_cpu_ratio);
         self.cpu_throttle_manager = Some(manager);
+        self.refresh_max_cpu_time();
     }
 
     pub fn update_config(&mut self, new_config: &Config) {
         let window_secs = new_config.window_size.as_secs_f64();
-        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-        self.max_cpu_time = cpu_cores * new_config.max_read_cpu_ratio * window_secs;
         self.max_read_bytes = (new_config.max_read_bytes_per_core_per_second.0 as f64
-            * cpu_cores
+            * self.cpu_cores
             * window_secs) as u64;
         self.severity_threshold = SeverityThreshold::from_config(new_config);
         if self.config.get_read_enabled() != new_config.get_read_enabled() {
             self.read_limiter
                 .update_enabled(new_config.get_read_enabled());
+        }
+        if self.config.dry_run != new_config.dry_run {
+            if let (true, Some(manager)) = (
+                self.config.dry_run && !new_config.dry_run,
+                self.cpu_throttle_manager.as_ref(),
+            ) {
+                manager.reset_fair_global_cpu_after_dry_run();
+            }
+            self.read_limiter.update_dry_run(new_config.dry_run);
         }
         if self.config.limiter_timeout != new_config.limiter_timeout {
             self.read_limiter
@@ -189,11 +230,24 @@ impl ReadSubscriberData {
                     "new" => ?new_cpu.refill_interval,
                 );
             }
+            if old_cpu.burst_window != new_cpu.burst_window {
+                warn!(
+                    "[CPU throttle] burst-window change requires restart to take effect";
+                    "old" => ?old_cpu.burst_window,
+                    "new" => ?new_cpu.burst_window,
+                );
+            }
         }
+        let ratio = self.effective_max_read_cpu_ratio(new_config);
+        self.max_cpu_time = self.max_cpu_time_for_ratio(new_config, ratio);
         self.config = new_config.clone()
     }
 
     pub fn on_usages(&mut self, usages: &Usages) {
+        // Fair-gate registration can happen after manager injection. Refresh
+        // here so usage ratios always use the ratio currently in force rather
+        // than a startup-only cached denominator.
+        self.refresh_max_cpu_time();
         match usages {
             Usages::Global { usages } => {
                 let cpu_time = usages.cpu_time();
@@ -293,9 +347,14 @@ impl ReadSubscriberData {
     }
 
     fn on_keyspace_read_usages(&mut self, usages: &KeyspaceInstantUsages) {
+        if !self.read_limiter.is_legacy_read_limiter_allowed() {
+            self.read_limiter.clear_all_limiter();
+            return;
+        }
         self.usages = usages.clone();
 
-        if !self.config.enable_qps_bytes_limiter {
+        if !self.config.get_read_enabled() || !self.config.enable_qps_bytes_limiter {
+            self.read_limiter.clear_all_limiter();
             return;
         }
 
@@ -784,6 +843,59 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_read_budget_tracks_online_max_read_cpu_ratio_with_cpu_throttle() {
+        let config = Config {
+            enabled: true,
+            max_read_cpu_ratio: 0.6,
+            cpu_throttle: crate::config::CpuThrottleSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let read_limiter = ReadLimiter::new(config.clone());
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.to_cpu_throttle_config(),
+            config.global_cpu_us_per_interval(manager_refill_interval_ms(&config)),
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let mut data = ReadSubscriberData::new(read_limiter, config.clone());
+        data.set_cpu_throttle_manager(manager);
+        let initial_max_cpu_time = data.max_cpu_time;
+
+        let updated = Config {
+            max_read_cpu_ratio: 0.3,
+            ..config
+        };
+        data.update_config(&updated);
+
+        assert!((data.max_cpu_time - initial_max_cpu_time / 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_legacy_max_wait_time_applies_only_after_online_update() {
+        let config = Config {
+            max_read_wait_time: ReadableDuration::secs(2),
+            ..Config::default()
+        };
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut data = ReadSubscriberData::new(read_limiter.clone(), config.clone());
+        assert_eq!(
+            read_limiter.max_wait_time.load(),
+            crate::limiter::MAX_WAIT_TIME
+        );
+
+        let updated = Config {
+            max_read_wait_time: ReadableDuration::secs(3),
+            ..config
+        };
+        data.update_config(&updated);
+
+        assert_eq!(read_limiter.max_wait_time.load(), Duration::from_secs(3));
+    }
+
+    #[test]
     fn test_tenant_cap_hot_update_rewrites_config_quota_before_removal() {
         let keyspace_id = 991002;
         let mut old_config = Config::default();
@@ -813,6 +925,75 @@ mod tests {
             manager.keyspace_available(keyspace_id),
             Some(expected_quota)
         );
+    }
+
+    fn manager_refill_interval_ms(config: &Config) -> u64 {
+        config.to_cpu_throttle_config().refill_interval_ms
+    }
+
+    fn fair_ratio_test_data() -> (Arc<CpuThrottleManager>, ReadSubscriberData) {
+        let cpu_throttle = crate::config::CpuThrottleSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let config = Config {
+            enabled: true,
+            max_read_cpu_ratio: 0.6,
+            cpu_throttle,
+            ..Config::default()
+        };
+        let refill_interval_ms = manager_refill_interval_ms(&config);
+        let read_limiter = ReadLimiter::new_with_legacy_read_limiter(config.clone(), false);
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.to_cpu_throttle_config(),
+            config.global_cpu_us_per_interval(refill_interval_ms),
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let mut data = ReadSubscriberData::new(read_limiter, config.clone());
+        data.set_cpu_throttle_manager(manager.clone());
+        (manager, data)
+    }
+
+    #[test]
+    fn test_usage_denominator_tracks_fair_max_read_cpu_ratio() {
+        let (manager, mut data) = fair_ratio_test_data();
+        let startup_max_cpu_time = data.max_cpu_time;
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_max_read_cpu_ratio(0.3);
+        let start = Instant::now();
+        let usages = build_global_cpu_usages(
+            CpuType::UnifiedReadPool,
+            (start, 0.0),
+            (start + Duration::from_secs(1), 0.0),
+        );
+        data.on_usages(&usages);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((data.max_cpu_time - startup_max_cpu_time / 2.0).abs() < f64::EPSILON);
+
+        manager.update_fair_max_read_cpu_ratio(0.0);
+        data.on_usages(&usages);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+        assert!((data.max_cpu_time - startup_max_cpu_time).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_usage_denominator_refreshes_after_late_fair_gate_registration() {
+        let (manager, mut data) = fair_ratio_test_data();
+        let startup_max_cpu_time = data.max_cpu_time;
+
+        manager.update_fair_max_read_cpu_ratio(0.2);
+        manager.register_fair_global_cpu_gate();
+        let start = Instant::now();
+        data.on_usages(&build_global_cpu_usages(
+            CpuType::UnifiedReadPool,
+            (start, 0.0),
+            (start + Duration::from_secs(1), 0.0),
+        ));
+
+        let expected_max_cpu_time = startup_max_cpu_time / 3.0;
+        assert!((data.max_cpu_time - expected_max_cpu_time).abs() / expected_max_cpu_time < 1e-12);
     }
 
     #[test]
@@ -891,5 +1072,61 @@ mod tests {
 
         assert!(read_limiter.get_limiter(active_keyspace_id).is_some());
         assert!(read_limiter.get_limiter(inactive_keyspace_id).is_none());
+    }
+
+    #[test]
+    fn test_read_disabled_keeps_legacy_limiter_inactive() {
+        let keyspace_id = 991013;
+        let config = Config {
+            enabled: true,
+            read_enabled: false,
+            enable_qps_bytes_limiter: true,
+            window_size: ReadableDuration(Duration::from_secs(1)),
+            ..Config::default()
+        };
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut data = ReadSubscriberData::new(read_limiter.clone(), config);
+        data.cpu_severity = Severity::Critical;
+        data.max_read_bytes = 100;
+
+        data.on_usages(&build_keyspace_usages(
+            ResourceType::Read,
+            keyspace_id,
+            ResourceValue::Bytes { value: 81 },
+        ));
+
+        assert!(read_limiter.keyspace_limiters.is_empty());
+    }
+
+    #[test]
+    fn test_fairness_gate_keeps_legacy_read_usage_state_and_metrics_empty() {
+        let keyspace_id = 991014;
+        let keyspace_label = keyspace_label(keyspace_id);
+        let _ = ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_label.as_ref()]);
+        let config = Config {
+            enabled: true,
+            read_enabled: true,
+            enable_qps_bytes_limiter: true,
+            window_size: ReadableDuration(Duration::from_secs(1)),
+            ..Config::default()
+        };
+        let read_limiter = ReadLimiter::new_with_legacy_read_limiter(config.clone(), false);
+        let mut data = ReadSubscriberData::new(read_limiter.clone(), config);
+        data.cpu_severity = Severity::Critical;
+        data.max_read_bytes = 100;
+
+        data.on_usages(&build_keyspace_usages(
+            ResourceType::Read,
+            keyspace_id,
+            ResourceValue::Bytes { value: 81 },
+        ));
+
+        assert!(data.usages.usages.is_empty());
+        assert!(read_limiter.keyspace_limiters.is_empty());
+        assert!(
+            ACTIVE_KEYSPACE_READ_BYTES
+                .remove_label_values(&[keyspace_label.as_ref()])
+                .is_err()
+        );
     }
 }

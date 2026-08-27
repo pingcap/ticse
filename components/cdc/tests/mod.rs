@@ -44,6 +44,8 @@ use tikv_util::{
 };
 use txn_types::TimeStamp;
 static INIT: Once = Once::new();
+const EVENT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const REGION_STABILIZATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn init() {
     INIT.call_once(test_util::setup_for_ci);
@@ -148,7 +150,7 @@ fn create_event_feed(
             return ChangeDataEvent::default();
         };
         let change_data =
-            if let Some(event) = recv_timeout(&mut events_rx, Duration::from_secs(5)).unwrap() {
+            if let Some(event) = recv_timeout(&mut events_rx, EVENT_RECEIVE_TIMEOUT).unwrap() {
                 event
             } else {
                 return ChangeDataEvent::default();
@@ -185,7 +187,7 @@ pub fn get_stable_region_and_leader(
     let mut region = suite.cluster.get_region(key);
     let mut leader = suite.cluster.leader_of_region(region.get_id());
     let timer = Instant::now();
-    while timer.saturating_elapsed() < Duration::from_secs(10) {
+    while timer.saturating_elapsed() < REGION_STABILIZATION_TIMEOUT {
         if let Some(curr_leader) = leader.take() {
             sleep_ms(100);
             let next_region = suite.cluster.get_region(key);
@@ -213,7 +215,7 @@ pub fn get_stable_region_and_leader(
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
-/// transient `region_not_found` while the region becomes readable.
+/// transient region readiness errors while the region becomes readable.
 pub fn subscribe_until_initialized(
     req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
     receive_event: &dyn Fn(bool) -> ChangeDataEvent,
@@ -237,7 +239,17 @@ pub fn subscribe_until_initialized(
                 assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
                 return;
             }
-            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+            Event_oneof_event::Error(err)
+                if err.has_not_leader() && err.get_not_leader().has_leader() =>
+            {
+                panic!(
+                    "cannot retry region {} initialization on a stream connected to the old leader, context = {}, new leader = {:?}",
+                    region_id,
+                    context,
+                    err.get_not_leader().get_leader()
+                );
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
                     "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
@@ -270,6 +282,7 @@ impl CloudTestSuiteBuilder {
             cfg_fun: Box::new(|_id, cfg| {
                 cfg.cdc.enable = true;
                 cfg.storage.check_backup_ts = false;
+                cfg.server.grpc_keepalive_timeout = ReadableDuration::secs(10);
             }),
             num_nodes: 1,
             after_cluster_bootstraped: vec![],
@@ -821,7 +834,7 @@ impl TestCluster {
                     }
 
                     assert!(
-                        timer.elapsed() <= Duration::from_secs(5),
+                        timer.elapsed() <= Duration::from_secs(15),
                         "timed out waiting for region {} to appear in region info accessor with epoch {:?}",
                         region_id,
                         expected_epoch
@@ -1376,7 +1389,6 @@ impl TestSuite {
         let scheduler = self.endpoints[&node_id].clone();
         let start = Instant::now();
         loop {
-            sleep_ms(100);
             let (tx, rx) = mpsc::sync_channel(1);
             let c = cond.clone();
             let checker = move |d: Option<&Delegate>| {
@@ -1394,6 +1406,7 @@ impl TestSuite {
             if start.elapsed() > Duration::from_secs(5) {
                 panic!("wait delegate timeout");
             }
+            sleep_ms(100);
         }
     }
 

@@ -443,6 +443,7 @@ impl IaManagerCore {
         deadline: Option<Deadline>,
         read_at: &mut ReadAt<'_>,
         dfs: Option<&dyn Dfs>,
+        charge_ia_remote_read: bool,
     ) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
@@ -476,7 +477,14 @@ impl IaManagerCore {
             }
 
             let (data, memory_permit) = self
-                .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
+                .read_segment_from_remote(
+                    ident,
+                    ftype,
+                    keyspace_id,
+                    deadline,
+                    dfs,
+                    charge_ia_remote_read,
+                )
                 .await?;
             self.segments.set_segment_data(
                 ident,
@@ -502,6 +510,7 @@ impl IaManagerCore {
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
         dfs: Option<&dyn Dfs>,
+        charge_ia_remote_read: bool,
     ) -> Result<(Bytes, OwnedSemaphorePermit)> {
         let _permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
@@ -512,12 +521,17 @@ impl IaManagerCore {
 
         // Throttle before reserving remote-read memory so rate-limit waits do
         // not hold memory admission permits.
-        let remote_read_charge = self.io_limiter.throttle_remote_read(ident.size()).await;
-        if deadline.is_some_and(|d| d.check().is_err()) {
-            return Err(Error::DeadlineExceeded(format!(
-                "throttle remote read timeout: {ident}"
-            )));
-        }
+        let remote_read_charge = if charge_ia_remote_read {
+            let charge = self.io_limiter.throttle_remote_read(ident.size()).await;
+            if deadline.is_some_and(|d| d.check().is_err()) {
+                return Err(Error::DeadlineExceeded(format!(
+                    "throttle remote read timeout: {ident}"
+                )));
+            }
+            Some(charge)
+        } else {
+            None
+        };
 
         // Reserve memory before remote IO starts. The permit is moved into the
         // InMem segment, so concurrent reads cannot accumulate unbounded Bytes
@@ -531,15 +545,23 @@ impl IaManagerCore {
                 "acquire remote read memory timeout: {ident}"
             )));
         }
-        let dfs = dfs.unwrap_or_else(|| self.fs.deref());
-
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
-        let _enter = dfs.get_runtime().enter();
-        let data = dfs.read_file(ident.file_id, opts).await?;
-        remote_read_charge.commit();
+        let data = if let Some(dfs) = dfs {
+            dfs.read_file(ident.file_id, opts).await?
+        } else {
+            let dfs = self.fs.clone();
+            let runtime = dfs.get_runtime().handle().clone();
+            runtime
+                .spawn(async move { dfs.read_file(ident.file_id, opts).await })
+                .await
+                .map_err(|err| Error::Other(err.to_string()))??
+        };
+        if let Some(remote_read_charge) = remote_read_charge {
+            remote_read_charge.commit();
+        }
         Ok((data, memory_permit))
     }
 
@@ -656,6 +678,7 @@ impl IaManagerCore {
         keyspace_id: u32,
         deadline: Deadline,
         dfs: Option<&dyn Dfs>,
+        charge_ia_remote_read: bool,
     ) -> Result<()> {
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, false);
@@ -666,6 +689,7 @@ impl IaManagerCore {
             Some(deadline),
             &mut read_at,
             dfs,
+            charge_ia_remote_read,
         )
         .await
     }
@@ -675,11 +699,20 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         ftype: FileType,
         dfs: Option<&dyn Dfs>,
+        charge_ia_remote_read: bool,
     ) -> Result<SegmentHandle> {
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, true);
-        self.read_segment(ident, ftype, None, None, &mut read_at, dfs)
-            .await?;
+        self.read_segment(
+            ident,
+            ftype,
+            None,
+            None,
+            &mut read_at,
+            dfs,
+            charge_ia_remote_read,
+        )
+        .await?;
         let handle = read_at.segment_handle.unwrap();
         debug!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
         Ok(handle)
@@ -900,6 +933,11 @@ impl IaManager {
         }
         segments
     }
+
+    /// Returns bytes committed to the IA remote-read limiter.
+    pub fn remote_read_total_bytes_consumed(&self) -> usize {
+        self.io_limiter.remote_read_total_bytes_consumed()
+    }
 }
 
 #[cfg(test)]
@@ -1098,7 +1136,15 @@ pub mod tests {
             let mut buf = [0; 10];
             let mut read_at = ReadAt::new(&mut buf, 0, false);
             mgr_for_read
-                .read_segment(remote_ident, FileType::Sst, None, None, &mut read_at, None)
+                .read_segment(
+                    remote_ident,
+                    FileType::Sst,
+                    None,
+                    None,
+                    &mut read_at,
+                    None,
+                    true,
+                )
                 .await
                 .unwrap();
             read_tx.send(buf).unwrap();
@@ -1162,12 +1208,59 @@ pub mod tests {
                     Some(Deadline::from_now(Duration::from_millis(50))),
                     &mut read_at,
                     None,
+                    true,
                 )
                 .await
                 .unwrap_err()
         });
 
         assert!(matches!(err, Error::DeadlineExceeded(_)));
+        assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 0);
+    }
+
+    #[test]
+    fn test_remote_read_can_skip_ia_throttle() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                1,
+                Bytes::from(vec![1; 64]),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1024,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1024,
+                },
+            })
+            .segment_size(64)
+            .remote_read_max_throughput(ReadableSize::kb(1))
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        let ident = FileSegmentIdent::new(1, 0, 64);
+        let mgr_for_read = mgr.clone();
+        mgr.runtime_handle()
+            .block_on(async move {
+                mgr_for_read
+                    .get_segment_handle(ident, FileType::Sst, None, false)
+                    .await
+            })
+            .unwrap();
+
         assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 0);
     }
 

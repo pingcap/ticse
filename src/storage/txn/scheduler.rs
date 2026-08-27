@@ -34,11 +34,13 @@ use std::{
     time::Duration,
 };
 
+use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
-use crossbeam::utils::CachePadded;
+use crossbeam::{atomic::AtomicCell, utils::CachePadded};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
+use kvengine::ToEncryptionState;
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -66,6 +68,7 @@ use tikv_util::{
     timer::GLOBAL_TIMER_HANDLE,
     txn_debug,
 };
+use tokio::sync::mpsc;
 use trace_event::types::TraceContext;
 use tracker::{
     GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
@@ -80,7 +83,7 @@ use crate::{
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
         PessimisticLockKeyResult, PessimisticLockResults,
-        config::Config,
+        config::{Config, ExtraCfScanMode},
         errors::SharedError,
         get_priority_tag,
         kv::{
@@ -96,9 +99,12 @@ use crate::{
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
             Error, ProcessResult,
+            async_batch_resolve_lock::{
+                AsyncResolveLockTask, BatchAsyncResolveWorker, duration_to_micros,
+            },
             commands::{
-                self, Command, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo, txn_file,
+                self, Command, ReleasedLocks, ResolveLockReadPhase, ResponsePolicy, WriteContext,
+                WriteResult, WriteResultLockInfo, txn_file,
                 txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
             flow_controller::{FlowControlHelper, FlowController},
@@ -140,12 +146,18 @@ pub enum SchedulerPool {
 }
 
 impl SchedulerPool {
-    pub fn spawn<F>(&self, future: F, priority: CommandPri, cid: u64) -> Result<(), ReadPoolError>
+    pub fn spawn<F>(
+        &self,
+        future: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        cid: u64,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         match self {
-            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
+            SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
             SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
         }
     }
@@ -362,6 +374,8 @@ struct SchedulerInner<L: LockManager> {
 
     concurrency_manager: ConcurrencyManager,
 
+    extra_cf_scan_mode: AtomicCell<ExtraCfScanMode>,
+
     pipelined_pessimistic_lock: Arc<AtomicBool>,
 
     in_memory_pessimistic_lock: Arc<AtomicBool>,
@@ -377,13 +391,16 @@ struct SchedulerInner<L: LockManager> {
 
     lock_wait_queues: LockWaitQueues<L>,
 
-    quota_limiter: Arc<QuotaLimiter>,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
 
     feature_gate: FeatureGate,
 
     region_info_accessor: Option<RegionInfoAccessor>,
 
     txn_status_cache: TxnStatusCache,
+
+    async_resolve_lock_task_tx: mpsc::Sender<AsyncResolveLockTask>,
+    async_resolve_lock_batch_interval_us: Arc<AtomicU64>,
 }
 
 #[inline]
@@ -609,7 +626,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         flow_controller: Arc<FlowController>,
         _reporter: R,
         resource_tag_factory: ResourceTagFactory,
-        quota_limiter: Arc<QuotaLimiter>,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
         feature_gate: FeatureGate,
         scheduler_pool: SchedulerPool,
         region_info_accessor: Option<RegionInfoAccessor>,
@@ -645,7 +662,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched_pending_write_threshold = config.scheduler_pending_write_threshold.0 as usize;
         let sched_pending_write_threshold_per_keyspace =
             per_keyspace_pending_write_threshold(sched_pending_write_threshold);
-
+        let async_resolve_lock_batch_interval_us = Arc::new(AtomicU64::new(duration_to_micros(
+            config.scheduler_async_resolve_lock_batch_interval.0,
+        )));
+        let (batch_resolve_worker, async_resolve_lock_task_tx) =
+            BatchAsyncResolveWorker::new(async_resolve_lock_batch_interval_us.clone());
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
@@ -658,6 +679,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             background_pool: Arc::new(background_pool.into()),
             lock_mgr,
             concurrency_manager,
+            extra_cf_scan_mode: AtomicCell::new(config.extra_cf_scan_mode()),
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
             in_memory_pessimistic_lock: dynamic_configs.in_memory_pessimistic_lock,
             enable_async_apply_prewrite: config.enable_async_apply_prewrite,
@@ -674,16 +696,20 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             feature_gate,
             region_info_accessor,
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
+            async_resolve_lock_task_tx,
+            async_resolve_lock_batch_interval_us,
         });
 
         slow_log!(
             t.saturating_elapsed(),
             "initialized the transaction scheduler"
         );
-        Scheduler {
+        let scheduler = Scheduler {
             inner,
             _engine: PhantomData,
-        }
+        };
+        scheduler.spawn_async_batch_resolve_loop(batch_resolve_worker);
+        scheduler
     }
 
     pub fn dump_wait_for_entries(
@@ -698,6 +724,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         self.inner.scale_pool_size(pool_size);
     }
 
+    /// Returns the EXTRA_CF scan mode used by new commands on this scheduler.
+    pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
+        self.inner.extra_cf_scan_mode.load()
+    }
+
+    /// Updates the EXTRA_CF scan mode for new commands on this scheduler.
+    /// Commands already being processed keep the mode captured in their
+    /// `WriteContext`.
+    pub fn set_extra_cf_scan_mode(&self, mode: ExtraCfScanMode) {
+        self.inner.extra_cf_scan_mode.store(mode);
+    }
+
     pub fn get_max_txn_file_locks_per_region(&self) -> usize {
         self.inner
             .max_txn_file_locks_per_region
@@ -708,6 +746,20 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         self.inner
             .max_txn_file_locks_per_region
             .store(limit, Ordering::Relaxed);
+    }
+
+    pub fn get_async_resolve_lock_batch_interval(&self) -> Duration {
+        Duration::from_micros(
+            self.inner
+                .async_resolve_lock_batch_interval_us
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_async_resolve_lock_batch_interval(&self, interval: Duration) {
+        self.inner
+            .async_resolve_lock_batch_interval_us
+            .store(duration_to_micros(interval), Ordering::Relaxed);
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
@@ -762,6 +814,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
     }
 
+    pub(in crate::storage) fn apply_async_resolve_lock_config(&self, cmd: Command) -> Command {
+        if self.get_async_resolve_lock_batch_interval().is_zero() {
+            if let Command::ResolveLockAsync(cmd) = cmd {
+                return Command::ResolveLockReadPhase(ResolveLockReadPhase {
+                    ctx: cmd.ctx,
+                    deadline: cmd.deadline,
+                    txn_status: cmd.txn_status,
+                    scan_key: None,
+                    is_background: false,
+                });
+            }
+        }
+        cmd
+    }
+
     fn check_leader(&self, region_id: u64) -> kv::Result<()> {
         if let Some(region_info_accessor) = self.inner.region_info_accessor.as_ref() {
             let region = region_info_accessor.find_region_by_id(region_id);
@@ -771,7 +838,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 })
                 .flatten()
                 .unwrap_or(region.is_leader());
-                if is_leader {
+                // Let Snap trigger a cold-follower probe or campaign.
+                if is_leader || region.is_cold_peer {
                     return Ok(());
                 }
                 let mut not_leader_err = kvproto::errorpb::Error::default();
@@ -943,6 +1011,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     },
+                    // This is an internal error completion task. It is not
+                    // associated with a request context that should affect
+                    // keyspace fairness.
+                    DEFAULT_KEYSPACE_ID,
                     cid,
                 );
             }
@@ -1004,24 +1076,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, cid: u64, tag: CommandKind)
+    fn try_spawn<F>(&self, f: F, priority: CommandPri, keyspace_id: u32, cid: u64, tag: CommandKind)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self.get_sched_pool().spawn(f, priority, keyspace_id, cid) {
             txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
     }
 
-    pub fn force_spawn<F>(&self, f: F, cid: u64)
+    pub fn force_spawn<F>(&self, f: F, keyspace_id: u32, cid: u64)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         // Spawn high priority task must succeed.
         self.get_sched_pool()
-            .spawn(f, CommandPri::High, cid)
+            .spawn(f, CommandPri::High, keyspace_id, cid)
             .unwrap()
     }
 
@@ -1036,6 +1108,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         let sched = self.clone();
         let pri = task.cmd.priority();
+        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
         self.try_spawn(TrackedFuture::new(
@@ -1101,6 +1174,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             }),
             pri,
+            keyspace_id,
             cid,
             tag,
         );
@@ -1165,11 +1239,55 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             "cid" => cid, "tag" => ?tag, "result" => ?pr
         );
         let tctx = self.inner.dequeue_task_context(cid);
-        if let ProcessResult::NextCommand { cmd } = pr {
-            SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
-            self.schedule_command(None, cmd, tctx.cb.unwrap(), None);
-        } else {
-            tctx.cb.unwrap().execute(pr);
+        match pr {
+            ProcessResult::NextCommand { cmd } => {
+                SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
+                self.schedule_command(None, cmd, tctx.cb.unwrap(), None);
+            }
+            ProcessResult::AsyncResolveLockTask { task } => {
+                let pr = match self.inner.async_resolve_lock_task_tx.try_send(task) {
+                    Ok(()) => {
+                        // Foreground success means the async resolve signal is
+                        // enqueued to TiKV's background worker, not that the
+                        // lock has been resolved or that later background
+                        // processing is guaranteed to succeed.
+                        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC
+                            .get(AsyncResolveLockDispatchResult::ok)
+                            .inc();
+                        ProcessResult::Res
+                    }
+                    Err(mpsc::error::TrySendError::Full(task)) => {
+                        warn!(
+                            "failed to dispatch async resolve lock task";
+                            "error" => "task channel is full",
+                            "task" => ?task,
+                        );
+                        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC
+                            .get(AsyncResolveLockDispatchResult::err_full)
+                            .inc();
+                        ProcessResult::Failed {
+                            err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(task)) => {
+                        warn!(
+                            "failed to dispatch async resolve lock task";
+                            "error" => "task channel is closed",
+                            "task" => ?task,
+                        );
+                        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC
+                            .get(AsyncResolveLockDispatchResult::err_closed)
+                            .inc();
+                        ProcessResult::Failed {
+                            err: StorageError::from(StorageErrorInner::Closed),
+                        }
+                    }
+                };
+                tctx.cb.unwrap().execute(pr);
+            }
+            pr => {
+                tctx.cb.unwrap().execute(pr);
+            }
         }
 
         self.release_latches(tctx.lock, cid, None);
@@ -1458,10 +1576,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 );
                             }
                         },
+                        // This is an internal delayed wakeup task. The resumed
+                        // lock, if any, will be rescheduled later with its own
+                        // command context.
+                        DEFAULT_KEYSPACE_ID,
                         0,
                     );
                 }
             },
+            // This legacy wakeup task only synthesizes callbacks and schedules
+            // follow-up work; it is not itself tenant request work.
+            DEFAULT_KEYSPACE_ID,
             0,
         );
     }
@@ -1584,13 +1709,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
         tikv_util::set_current_region(region_id);
-        let write_bytes = task.cmd.write_bytes();
+        let quota_limiter = self.inner.quota_limiter.clone();
+        let mut quota_sample = quota_limiter
+            .as_ref()
+            .map(|limiter| limiter.new_sample(true));
+        let write_bytes = quota_limiter.as_ref().map_or(0, |_| task.cmd.write_bytes());
         let tag = task.cmd.tag();
         let cid = task.cid;
         let tracker = task.tracker;
         let scheduler = self.clone();
-        let quota_limiter = self.inner.quota_limiter.clone();
-        let mut sample = quota_limiter.new_sample(true);
         let pessimistic_lock_mode = self.pessimistic_lock_mode();
         let pipelined =
             task.cmd.can_be_pipelined() && pessimistic_lock_mode == PessimisticLockMode::Pipelined;
@@ -1604,12 +1731,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_mgr: &self.inner.lock_mgr,
                 concurrency_manager,
                 extra_op: task.extra_op,
+                extra_cf_scan_mode: self.extra_cf_scan_mode(),
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
                 txn_status_cache: &self.inner.txn_status_cache,
             };
             let begin_instant = Instant::now();
-            let res = command_process_write!(task.cmd, snapshot, context, sample)
+            let res = command_process_write!(task.cmd, snapshot, context, quota_sample)
                 .map_err(StorageError::from);
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
@@ -1617,20 +1745,22 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             res
         };
 
-        if write_result.is_ok() {
-            // TODO: write bytes can be a bit inaccurate due to error requests or in-memory
-            // pessimistic locks.
-            sample.add_write_bytes(write_bytes);
-        }
-        let read_bytes = statistics.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
-            + statistics.cf_statistics(CF_LOCK).flow_stats.read_bytes
-            + statistics.cf_statistics(CF_WRITE).flow_stats.read_bytes;
-        sample.add_read_bytes(read_bytes);
-        let quota_delay = quota_limiter.consume_sample(sample, true).await;
-        if !quota_delay.is_zero() {
-            TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                .get(tag)
-                .inc_by(quota_delay.as_micros() as u64);
+        if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
+            if write_result.is_ok() {
+                // This is intentionally approximate for error requests and
+                // in-memory pessimistic locks, matching the legacy limiter.
+                sample.add_write_bytes(write_bytes);
+            }
+            let read_bytes = statistics.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
+                + statistics.cf_statistics(CF_LOCK).flow_stats.read_bytes
+                + statistics.cf_statistics(CF_WRITE).flow_stats.read_bytes;
+            sample.add_read_bytes(read_bytes);
+            let quota_delay = quota_limiter.consume_sample(sample, true).await;
+            if !quota_delay.is_zero() {
+                TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                    .get(tag)
+                    .inc_by(quota_delay.as_micros() as u64);
+            }
         }
 
         let WriteResult {
@@ -2256,6 +2386,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
+        let keyspace_id = cmd.ctx().get_keyspace_id();
         // Force spawn as we just re-enqueue the tasks. Besides, as the task has not
         // been inserted to task slot, `finish_with_err` will fail.
         sched.clone().force_spawn(
@@ -2290,7 +2421,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let encryption_key = snap.get_encryption_key();
+                            let encryption_state = snap.get_encryption_key().to_encryption_state();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
                             let prepare_res = worker_pool
@@ -2300,7 +2431,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
                                     manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key)?;
+                                        .prepare_txn_chunks(chunks_id.clone(), encryption_state)?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)
@@ -2363,6 +2494,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
             },
+            keyspace_id,
             cid,
         );
     }
@@ -2382,6 +2514,35 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         SCHED_STAGE_COUNTER_VEC.get(tag).error.inc();
         callback.execute(ProcessResult::Failed { err });
+    }
+
+    fn spawn_async_batch_resolve_loop(&self, worker: BatchAsyncResolveWorker) {
+        let inner = Arc::downgrade(&self.inner);
+        self.inner
+            .spawn_background(tikv_util::init_task_local(async move {
+                worker
+                    .loop_with_scheduler(move |batch, cb| {
+                        let Some(inner) = inner.upgrade() else {
+                            cb(Err(StorageErrorInner::Closed.into()));
+                            return;
+                        };
+                        let scheduler = Scheduler::<E, L> {
+                            inner,
+                            _engine: PhantomData,
+                        };
+                        let cmd: Command = batch.into_command().into();
+                        cmd.incr_cmd_metric();
+                        scheduler.schedule_command(
+                            None,
+                            cmd,
+                            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
+                                Box::new(move |result| cb(result)),
+                            )),
+                            None,
+                        );
+                    })
+                    .await;
+            }));
     }
 
     #[cfg(test)]
@@ -2459,7 +2620,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
@@ -2496,7 +2657,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
@@ -2520,6 +2681,37 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_async_resolve_lock_disabled_falls_back_to_normal_resolve() {
+        let (scheduler, _engine) = new_test_scheduler();
+        assert_eq!(
+            scheduler.get_async_resolve_lock_batch_interval(),
+            Duration::from_millis(500)
+        );
+
+        scheduler.set_async_resolve_lock_batch_interval(Duration::ZERO);
+        let cmd = commands::ResolveLockAsync::new(
+            vec![(TimeStamp::new(1), TimeStamp::new(2))]
+                .into_iter()
+                .collect(),
+            Context::default(),
+        )
+        .cmd;
+
+        let cmd = scheduler.apply_async_resolve_lock_config(cmd);
+        match cmd {
+            Command::ResolveLockReadPhase(cmd) => {
+                assert!(!cmd.is_background);
+                assert!(cmd.scan_key.is_none());
+                assert_eq!(
+                    cmd.txn_status.get(&TimeStamp::new(1)),
+                    Some(&TimeStamp::new(2))
+                );
+            }
+            other => panic!("unexpected command after fallback: {:?}", other),
+        }
     }
 
     #[test]
@@ -2550,7 +2742,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2621,7 +2813,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(read_pool),
                 None,
@@ -2648,7 +2840,8 @@ mod tests {
         let mut temp_map = HashMap::default();
         temp_map.insert(10.into(), 20.into());
         let readonly_cmds: Vec<Command> = vec![
-            commands::ResolveLockReadPhase::new(temp_map.clone(), None, Context::default()).into(),
+            commands::ResolveLockReadPhase::new(temp_map.clone(), None, false, Context::default())
+                .into(),
             commands::MvccByKey::new(Key::from_raw(b"k"), Context::default()).into(),
             commands::MvccByStartTs::new(25.into(), Context::default()).into(),
         ];
@@ -2723,6 +2916,7 @@ mod tests {
                     ),
                 )],
                 Default::default(),
+                false,
                 Context::default(),
             )
             .into(),
@@ -2802,7 +2996,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2912,7 +3106,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2926,6 +3120,7 @@ mod tests {
             .spawn(
                 async { thread::sleep(Duration::from_millis(500)) },
                 CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
                 1,
             )
             .unwrap();
@@ -2980,7 +3175,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3052,7 +3247,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3252,7 +3447,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,

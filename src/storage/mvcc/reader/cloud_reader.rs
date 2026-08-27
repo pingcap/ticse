@@ -1,16 +1,24 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
 use bytes::Bytes;
-use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
+use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF, table::InnerKey};
 use raftstore::store::TxnExt;
 use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::{
+    config::{ExtraCfScanMode, ReadRescheduleOptions},
     kv::Error as KvError,
-    mvcc::{ErrorInner, Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS},
+    mvcc::{
+        ErrorInner, Result, TxnCommitRecord,
+        metrics::{
+            EXTRA_CF_CONFLICT_CHECK_COUNTER, EXTRA_CF_PRUNING_DATASETS_COUNTER,
+            EXTRA_CF_SCAN_EXAMINED_ENTRIES, ExtraCfConflictOutcomeKind, ExtraCfScanModeKind,
+            ExtraCfScanStrategyKind,
+        },
+    },
 };
 
 // Context for scanning in-memory pessimistic locks.
@@ -19,6 +27,19 @@ pub struct InMemoryLockContext {
     pub txn_ext: Arc<TxnExt>,
     pub term: u64,
     pub version: u64,
+}
+
+/// Cooperative safe point for the lock scan.
+///
+/// The pair is hand-written rather than generated: `maybe_async` rewrites every
+/// awaited call by appending `_async`, so the checkpoint has to be reached
+/// through a name that already follows that convention. Taking no arguments
+/// keeps `CloudReader`, which is not `Sync`, out of the generated future.
+#[inline]
+fn check_lock_scan_reschedule() {}
+
+async fn check_lock_scan_reschedule_async() {
+    tikv_util::cooperative_checkpoint().await;
 }
 
 fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
@@ -37,22 +58,237 @@ fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Resul
     .into())
 }
 
+/// Parameters for EXTRA_CF conflict scanning.
+struct ScanParams {
+    /// Exclusive lower bound for dataset-level pruning.
+    pruning_threshold: TimeStamp,
+    /// Exclusive lower bound for write-conflict detection.
+    conflict_threshold: TimeStamp,
+    /// Detect self-rollback inline when set.
+    detect_self_rollback: Option<TimeStamp>,
+}
+
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
     fill_cache: bool,
+    extra_cf_scan_mode: ExtraCfScanMode,
     pub statistics: tikv_kv::Statistics,
-    /// Cached EXTRA_CF iterator for reuse across multiple conflict checks
+    /// Cached EXTRA_CF iterator for reuse across multiple legacy conflict
+    /// checks.
     cached_extra_cf_iter: Option<kvengine::read::Iterator>,
+    /// Number of LOCK_CF iterator entries between cooperative checkpoints in
+    /// the lock scan. Zero disables the checkpoints.
+    fair_cpu_checkpoint_entries: usize,
 }
 
 impl CloudReader {
     pub fn new(snapshot: kvengine::SnapAccess, fill_cache: bool) -> Self {
+        Self::new_with_scan_mode(snapshot, fill_cache, ExtraCfScanMode::default())
+    }
+
+    /// Creates a reader with an explicitly selected EXTRA_CF scan mode.
+    pub fn new_with_scan_mode(
+        snapshot: kvengine::SnapAccess,
+        fill_cache: bool,
+        extra_cf_scan_mode: ExtraCfScanMode,
+    ) -> Self {
         Self {
             snapshot,
             fill_cache,
+            extra_cf_scan_mode,
             statistics: tikv_kv::Statistics::default(),
             cached_extra_cf_iter: None,
+            fair_cpu_checkpoint_entries: ReadRescheduleOptions::default()
+                .cloud_store_fair_cpu_checkpoint_entries,
         }
+    }
+
+    /// Applies the caller's snapshot of the read reschedule intervals.
+    ///
+    /// Callers that run outside a read-pool poll can skip this: the
+    /// cooperative checkpoint is a no-op without a poll-scoped context.
+    pub fn with_read_reschedule_options(mut self, options: ReadRescheduleOptions) -> Self {
+        self.fair_cpu_checkpoint_entries = options.cloud_store_fair_cpu_checkpoint_entries;
+        self
+    }
+
+    /// Returns whether the lock scan has consumed one checkpoint interval
+    /// worth of LOCK_CF entries since the previous checkpoint.
+    ///
+    /// The cadence follows the iterator's entry counter rather than the number
+    /// of returned locks: one `Iterator::next` can walk an unbounded number of
+    /// physical entries while skipping tombstones and filtered-out locks, so
+    /// counting loop iterations would place no checkpoint at all on a range
+    /// that returns few locks.
+    fn take_lock_scan_checkpoint_due(
+        &self,
+        lock_iter: &kvengine::read::Iterator,
+        checkpointed_entries: &mut usize,
+    ) -> bool {
+        if self.fair_cpu_checkpoint_entries == 0 {
+            return false;
+        }
+        let scanned_entries = lock_iter.iter_stats().keys;
+        if scanned_entries.saturating_sub(*checkpointed_entries) < self.fair_cpu_checkpoint_entries
+        {
+            return false;
+        }
+        *checkpointed_entries = scanned_entries;
+        true
+    }
+
+    #[inline]
+    fn extra_cf_mode_label(mode: ExtraCfScanMode) -> ExtraCfScanModeKind {
+        match mode {
+            ExtraCfScanMode::Legacy => ExtraCfScanModeKind::legacy,
+            ExtraCfScanMode::Pruned => ExtraCfScanModeKind::pruned,
+            ExtraCfScanMode::Both => ExtraCfScanModeKind::both,
+        }
+    }
+
+    #[inline]
+    fn extra_cf_strategy_label(strategy: ExtraCfScanStrategyKind) -> &'static str {
+        match strategy {
+            ExtraCfScanStrategyKind::unified => "unified",
+            ExtraCfScanStrategyKind::two_step => "two_step",
+        }
+    }
+
+    fn compare_both_mode_results(
+        strategy: ExtraCfScanStrategyKind,
+        full: Option<UserMeta>,
+        pruned: Option<UserMeta>,
+    ) -> Option<UserMeta> {
+        let strategy = Self::extra_cf_strategy_label(strategy);
+        match (full, pruned) {
+            (None, None) => None,
+            (Some(full_um), Some(pruned_um))
+                if full_um.is_rollback() && pruned_um.is_rollback() =>
+            {
+                if full_um.start_ts != pruned_um.start_ts {
+                    panic!(
+                        "EXTRA_CF both-mode mismatch ({strategy}): legacy rollback start_ts {} != pruned rollback start_ts {}",
+                        full_um.start_ts, pruned_um.start_ts,
+                    );
+                }
+                Some(pruned_um)
+            }
+            (Some(full_um), Some(pruned_um))
+                if full_um.is_rollback() != pruned_um.is_rollback() =>
+            {
+                panic!(
+                    "EXTRA_CF both-mode mismatch ({strategy}): legacy rollback flag {} != pruned rollback flag {}; legacy={:?}, pruned={:?}",
+                    full_um.is_rollback(),
+                    pruned_um.is_rollback(),
+                    full_um,
+                    pruned_um,
+                );
+            }
+            (Some(full_um), Some(pruned_um)) => {
+                if full_um.start_ts != pruned_um.start_ts
+                    || full_um.commit_ts != pruned_um.commit_ts
+                {
+                    panic!(
+                        "EXTRA_CF both-mode mismatch ({strategy}): legacy write conflict {:?} != pruned write conflict {:?}",
+                        full_um, pruned_um,
+                    );
+                }
+                Some(pruned_um)
+            }
+            (full, pruned) => {
+                panic!(
+                    "EXTRA_CF both-mode mismatch ({strategy}): legacy={:?}, pruned={:?}",
+                    full, pruned,
+                );
+            }
+        }
+    }
+
+    fn run_extra_cf_conflict_scan(
+        &mut self,
+        raw_key: &[u8],
+        params: &ScanParams,
+        strategy: ExtraCfScanStrategyKind,
+    ) -> Result<Option<UserMeta>> {
+        match self.extra_cf_scan_mode {
+            ExtraCfScanMode::Legacy => self.scan_extra_cf_for_write_conflict_full(raw_key, params),
+            ExtraCfScanMode::Pruned => {
+                self.scan_extra_cf_for_write_conflict_pruned(raw_key, params)
+            }
+            ExtraCfScanMode::Both => {
+                let full = self.scan_extra_cf_for_write_conflict_full(raw_key, params)?;
+                let pruned = self.scan_extra_cf_for_write_conflict_pruned(raw_key, params)?;
+                Ok(Self::compare_both_mode_results(strategy, full, pruned))
+            }
+        }
+    }
+
+    fn observe_extra_cf_pruned_iter_stats(stats: &kvengine::read::TsFilterStats) {
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.candidate.memtable,
+            stats.candidate_memtables,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.candidate.l0,
+            stats.candidate_l0s,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.candidate.stable,
+            stats.candidate_stables,
+        );
+
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.filtered.memtable,
+            stats.pruned_memtables_by_max_ts,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.filtered.l0,
+            stats.pruned_l0s_by_max_ts,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.filtered.stable,
+            stats.pruned_stables_by_max_ts,
+        );
+
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.selected.memtable,
+            stats.surviving_memtables,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.selected.l0,
+            stats.surviving_l0s,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.selected.stable,
+            stats.surviving_stables,
+        );
+    }
+
+    fn inc_extra_cf_pruning_datasets(counter: &prometheus::IntCounter, count: usize) {
+        if count == 0 {
+            return;
+        }
+        counter.inc_by(count as u64);
+    }
+
+    #[inline]
+    fn observe_extra_cf_scan_examined_entries(mode: ExtraCfScanMode, entries: usize) {
+        EXTRA_CF_SCAN_EXAMINED_ENTRIES
+            .get(Self::extra_cf_mode_label(mode))
+            .observe(entries as f64);
+    }
+
+    #[inline]
+    fn observe_extra_cf_conflict_check(
+        mode: ExtraCfScanMode,
+        strategy: ExtraCfScanStrategyKind,
+        outcome: ExtraCfConflictOutcomeKind,
+    ) {
+        EXTRA_CF_CONFLICT_CHECK_COUNTER
+            .get(Self::extra_cf_mode_label(mode))
+            .get(strategy)
+            .get(outcome)
+            .inc();
     }
 
     fn get_commit_by_item(
@@ -128,12 +364,33 @@ impl CloudReader {
         }
     }
 
-    /// Find transaction status records using optimal strategy based on search
-    /// criteria.
+    /// If the physical time gap between `max_allowed_write` and `start_ts`
+    /// exceeds this threshold, fall back to the two-step approach (point GET +
+    /// scan with `max_allowed_write` as threshold) instead of the unified scan
+    /// (scan with `start_ts - 1` as threshold).
+    ///
+    /// Rationale: the unified scan uses a lower pruning threshold (`start_ts -
+    /// 1`) which retains more datasets. When the gap is large (e.g. pessimistic
+    /// transactions with many for_update_ts bumps), the extra datasets can make
+    /// the scan significantly slower, outweighing the saved point GET.
+    const UNIFIED_SCAN_MAX_PHYSICAL_GAP_MS: u64 = 1000;
+
     /// Check for write conflicts in EXTRA_CF.
     /// Returns the first conflict found (either self-rollback or newer write).
-    /// Always checks for self-rollback first (ExactMatch) before checking newer
-    /// writes.
+    /// Self-rollback is not a global priority over newer conflicts: in the
+    /// unified strategy it is detected inline and follows EXTRA_CF iteration
+    /// order. The two-step strategy performs the exact self-rollback lookup
+    /// before scanning for newer conflicts.
+    ///
+    /// `Legacy` restores the pre-pruning conflict-selection behavior by always
+    /// using one ordered full-source scan. `Pruned` and `Both` use a heuristic
+    /// to choose between two strategies:
+    /// - **Unified scan** (when `max_allowed_write` is close to `start_ts`):
+    ///   single scan with conservative pruning, detecting self-rollback inline.
+    ///   Saves one point GET in the common no-conflict path.
+    /// - **Two-step** (when `max_allowed_write >> start_ts`): separate point
+    ///   GET for self-rollback, then scan with `threshold = max_allowed_write`
+    ///   for better pruning.
     ///
     /// # Parameters
     /// - `start_ts`: The start_ts of the transaction to be checked for
@@ -143,13 +400,106 @@ impl CloudReader {
     pub fn find_extra_cf_conflict_record(
         &mut self,
         key: &Key,
-        start_ts: Option<TimeStamp>,
-        max_allowed_write: Option<TimeStamp>,
+        start_ts: TimeStamp,
+        max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
-        match (start_ts, max_allowed_write) {
-            (Some(start_ts), None) => self.check_self_rollback(key, start_ts),
-            _ => self.scan_extra_cf_for_write_conflict(key, start_ts, max_allowed_write),
+        let raw_key = key.to_raw()?;
+        self.find_extra_cf_conflict_record_with_raw_key(&raw_key, start_ts, max_allowed_write)
+    }
+
+    /// Checks for an EXTRA_CF conflict using a timestamp-free raw user key.
+    pub fn find_extra_cf_conflict_record_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+        max_allowed_write: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        if self.extra_cf_scan_mode == ExtraCfScanMode::Legacy {
+            return self.find_extra_cf_conflict_unified(raw_key, start_ts, max_allowed_write);
         }
+
+        let physical_gap = max_allowed_write
+            .physical()
+            .saturating_sub(start_ts.physical());
+        if physical_gap <= Self::UNIFIED_SCAN_MAX_PHYSICAL_GAP_MS {
+            self.find_extra_cf_conflict_unified(raw_key, start_ts, max_allowed_write)
+        } else {
+            self.find_extra_cf_conflict_two_step(raw_key, start_ts, max_allowed_write)
+        }
+    }
+
+    /// Two-step strategy: point GET for self-rollback, then scan with
+    /// `max_allowed_write` as the pruning/conflict threshold.
+    fn find_extra_cf_conflict_two_step(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+        max_allowed_write: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        if let Some(user_meta) = self.check_self_rollback(raw_key, start_ts)? {
+            Self::observe_extra_cf_conflict_check(
+                self.extra_cf_scan_mode,
+                ExtraCfScanStrategyKind::two_step,
+                ExtraCfConflictOutcomeKind::self_rollback,
+            );
+            return Ok(Some(user_meta));
+        }
+
+        let params = ScanParams {
+            pruning_threshold: max_allowed_write,
+            conflict_threshold: max_allowed_write,
+            detect_self_rollback: None,
+        };
+        let result =
+            self.run_extra_cf_conflict_scan(raw_key, &params, ExtraCfScanStrategyKind::two_step)?;
+        Self::observe_extra_cf_conflict_check(
+            self.extra_cf_scan_mode,
+            ExtraCfScanStrategyKind::two_step,
+            if result.is_some() {
+                ExtraCfConflictOutcomeKind::write_conflict
+            } else {
+                ExtraCfConflictOutcomeKind::no_conflict
+            },
+        );
+        Ok(result)
+    }
+
+    /// Unified strategy: scan from `start_ts.prev()` to include self-rollback.
+    fn find_extra_cf_conflict_unified(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+        max_allowed_write: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        let pruning_threshold = if max_allowed_write < start_ts {
+            warn!(
+                "unexpected EXTRA_CF conflict check threshold below start_ts";
+                "start_ts" => start_ts,
+                "max_allowed_write" => max_allowed_write,
+            );
+            max_allowed_write
+        } else {
+            start_ts.prev()
+        };
+        let params = ScanParams {
+            pruning_threshold,
+            conflict_threshold: max_allowed_write,
+            detect_self_rollback: Some(start_ts),
+        };
+        let result =
+            self.run_extra_cf_conflict_scan(raw_key, &params, ExtraCfScanStrategyKind::unified)?;
+
+        let outcome = match &result {
+            Some(um) if um.is_rollback() => ExtraCfConflictOutcomeKind::self_rollback,
+            Some(_) => ExtraCfConflictOutcomeKind::write_conflict,
+            None => ExtraCfConflictOutcomeKind::no_conflict,
+        };
+        Self::observe_extra_cf_conflict_check(
+            self.extra_cf_scan_mode,
+            ExtraCfScanStrategyKind::unified,
+            outcome,
+        );
+        Ok(result)
     }
 
     // Backward-compatible point-get for EXTRA_CF.
@@ -182,68 +532,122 @@ impl CloudReader {
     }
 
     /// Check for self-rollback using point lookup optimization.
-    fn check_self_rollback(&mut self, key: &Key, start_ts: TimeStamp) -> Result<Option<UserMeta>> {
-        let raw_key = key.to_raw()?;
-        Ok(self.lookup_extra_user_meta(&raw_key, start_ts))
+    fn check_self_rollback(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        Ok(self
+            .lookup_extra_user_meta(raw_key, start_ts)
+            .filter(UserMeta::is_rollback))
     }
 
-    /// Scan EXTRA_CF for write conflicts.
-    /// Returns immediately upon finding the first conflict.
-    fn scan_extra_cf_for_write_conflict(
+    /// Legacy implementation: scan EXTRA_CF via the normal high-level snapshot
+    /// iterator path, i.e. the same path used when `extra_cf_scan_mode=legacy`.
+    fn scan_extra_cf_for_write_conflict_full(
         &mut self,
-        key: &Key,
-        start_ts: Option<TimeStamp>,
-        max_allowed_write: Option<TimeStamp>,
+        raw_key: &[u8],
+        params: &ScanParams,
     ) -> Result<Option<UserMeta>> {
-        let raw_key = key.to_raw()?;
-
-        // Try to reuse cached iterator, otherwise create new one
+        let conflict_threshold = params.conflict_threshold.into_inner();
         let mut extra_iter = self.cached_extra_cf_iter.take().unwrap_or_else(|| {
             self.snapshot
                 .new_iterator(EXTRA_CF, false, false, None, self.fill_cache)
         });
-        extra_iter.seek(&raw_key);
+        extra_iter.seek(raw_key);
 
         let mut iterations = 0usize;
+        let mut result = None;
         // Raw keys can interleave in the EXTRA CF.
         // This loop handles it well by checking the prefix and the length match.
         // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
         // property that all TiDB keys are mem-comparable, i.e. their order won't change
         // when appending a ts. In other words, no key can be a prefix of
         // another key.
-        while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
-            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
-
-            let um = UserMeta::from_slice(extra_iter.user_meta());
-            let record_start_ts = TimeStamp::new(um.start_ts);
+        while extra_iter.valid() && extra_iter.key().starts_with(raw_key) {
             iterations += 1;
+            validate_extra_key_matches_raw_key(raw_key, extra_iter.key())?;
 
-            // Priority 1: Check for self-rollback (exact match)
-            // Note: Self-rollback does not necessarily precede newer writes
-            if let Some(target_start_ts) = start_ts
-                && um.is_rollback()
-                && record_start_ts == target_start_ts
-            {
-                EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-                // Cache iterator for potential reuse
-                self.cached_extra_cf_iter = Some(extra_iter);
-                return Ok(Some(um));
+            if kvengine::table::is_deleted(extra_iter.meta()) {
+                extra_iter.next();
+                continue;
             }
 
-            // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
-            if let Some(threshold) = max_allowed_write {
-                if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
-                    EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-                    // Cache iterator for potential reuse
-                    self.cached_extra_cf_iter = Some(extra_iter);
-                    return Ok(Some(um));
+            let um = UserMeta::from_slice(extra_iter.user_meta());
+            if let Some(self_start_ts) = params.detect_self_rollback {
+                if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
+                    result = Some(um);
+                    break;
                 }
+            }
+            if !um.is_rollback() && um.commit_ts > conflict_threshold {
+                result = Some(um);
+                break;
             }
             extra_iter.next();
         }
-        EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-        // Cache iterator for potential reuse
+        Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Legacy, iterations);
         self.cached_extra_cf_iter = Some(extra_iter);
+        Ok(result)
+    }
+
+    /// Scan EXTRA_CF for write conflicts using pruned iterator sources.
+    /// Returns immediately upon finding the first conflict.
+    fn scan_extra_cf_for_write_conflict_pruned(
+        &mut self,
+        raw_key: &[u8],
+        params: &ScanParams,
+    ) -> Result<Option<UserMeta>> {
+        let raw_inner_key = InnerKey::from_outer_key(raw_key);
+        let conflict_threshold = params.conflict_threshold.into_inner();
+        let mut prune_stats = kvengine::read::TsFilterStats::default();
+        let mut extra_iter = self.snapshot.build_pruned_extra_cf_iter(
+            raw_key,
+            params.pruning_threshold.into_inner(),
+            self.fill_cache,
+            &mut prune_stats,
+        );
+        Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
+
+        extra_iter.seek(raw_inner_key);
+
+        if !extra_iter.valid() {
+            Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, 0);
+            return Ok(None);
+        }
+
+        let mut iterations = 0usize;
+        // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
+        // property that all TiDB keys are mem-comparable, i.e. their order
+        // won't change when appending a ts. In other words, no key can be a
+        // prefix of another key.
+        while extra_iter.valid() && extra_iter.key().starts_with(raw_inner_key.deref()) {
+            iterations += 1;
+            validate_extra_key_matches_raw_key(raw_inner_key.deref(), extra_iter.key().deref())?;
+
+            if extra_iter.value().is_deleted() {
+                extra_iter.next();
+                continue;
+            }
+
+            let um = UserMeta::from_slice(extra_iter.value().user_meta());
+
+            if let Some(self_start_ts) = params.detect_self_rollback {
+                if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
+                    Self::observe_extra_cf_scan_examined_entries(
+                        ExtraCfScanMode::Pruned,
+                        iterations,
+                    );
+                    return Ok(Some(um));
+                }
+            }
+            if !um.is_rollback() && um.commit_ts > conflict_threshold {
+                Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
+                return Ok(Some(um));
+            }
+            extra_iter.next();
+        }
+        Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
         Ok(None)
     }
 
@@ -441,7 +845,8 @@ impl CloudReader {
     ///
     /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
     /// there MAY be remaining locks that can be scanned.
-    pub fn scan_locks_from_storage<F>(
+    #[maybe_async::both]
+    pub async fn scan_locks_from_storage<F>(
         &mut self,
         start: Option<&Key>,
         end: Option<&Key>,
@@ -454,6 +859,14 @@ impl CloudReader {
         let mut locks = vec![];
         let mut lock_count = 0usize;
         let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
+        // The initial seek already walks past every tombstone and filtered
+        // version before the first live lock, so take the first checkpoint
+        // before entering the loop. Entries consumed inside a single iterator
+        // advance cannot be subdivided at this layer.
+        let mut checkpointed_entries = 0usize;
+        if self.take_lock_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
+            check_lock_scan_reschedule().await;
+        }
         let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
@@ -501,6 +914,9 @@ impl CloudReader {
             lock_iter.next();
             self.statistics.lock.next += 1;
             self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
+            if self.take_lock_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
+                check_lock_scan_reschedule().await;
+            }
         }
         self.statistics.lock.processed_keys += lock_count;
         self.statistics.total_size += lock_iter.take_iter_stats().total_size;
@@ -509,7 +925,8 @@ impl CloudReader {
 
     /// Scans locks from both storage and optionally in-memory pessimistic
     /// locks.
-    pub fn scan_locks<F>(
+    #[maybe_async::both]
+    pub async fn scan_locks<F>(
         &mut self,
         in_memory_lock_ctx: Option<InMemoryLockContext>,
         start: Option<&Key>,
@@ -535,11 +952,14 @@ impl CloudReader {
         };
 
         if memory_locks.is_empty() {
-            return self.scan_locks_from_storage(start, end, filter, limit);
+            return self
+                .scan_locks_from_storage(start, end, filter, limit)
+                .await;
         }
 
-        let (storage_locks, storage_has_remain) =
-            self.scan_locks_from_storage(start, end, &filter, limit)?;
+        let (storage_locks, storage_has_remain) = self
+            .scan_locks_from_storage(start, end, &filter, limit)
+            .await?;
 
         let capacity = if limit == 0 {
             memory_locks.len().saturating_add(storage_locks.len())
@@ -705,4 +1125,237 @@ pub fn parse_write(user_meta: &UserMeta, value: &[u8]) -> (TimeStamp, Write) {
         TimeStamp::new(commit_ts),
         Write::new(write_type, TimeStamp::new(user_meta.start_ts), short_value),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use cpu_time::ThreadTime;
+    use kvengine::{
+        UserMeta,
+        test_engine::{
+            DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, install_lock_cf_test_table, new_test_engine_opt,
+        },
+    };
+    use tikv_util::{
+        mpsc,
+        yatp_pool::{
+            DefaultTicker, FairAdmitOutcome, FairCpuAdmissionMetadata, FairCpuBudgetAction,
+            FairCpuPermit, FairQueueAdmissionController, FairQueueAdmissionResult, TaskMetadata,
+            YatpPoolBuilder, set_task_meta,
+        },
+    };
+    use txn_types::{Key, Lock, LockType, TimeStamp};
+    use yatp::{queue::Extras, task::future::TaskCell};
+
+    use super::{CloudReader, ExtraCfScanStrategyKind};
+    use crate::{read_pool::FairCpuTaskType, storage::config::ReadRescheduleOptions};
+
+    struct YieldOnCheckpoint;
+
+    impl FairCpuPermit for YieldOnCheckpoint {
+        fn consume(&mut self, _cpu_delta_us: u64) -> FairCpuBudgetAction {
+            FairCpuBudgetAction::YieldToScheduler
+        }
+    }
+
+    #[derive(Default)]
+    struct YieldingAdmissionController {
+        admissions: AtomicUsize,
+    }
+
+    impl FairQueueAdmissionController for YieldingAdmissionController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            _keyspace_id: u32,
+            _task_type: u8,
+            _deadline: Option<std::time::Instant>,
+        ) -> FairAdmitOutcome {
+            self.admissions.fetch_add(1, Ordering::SeqCst);
+            FairAdmitOutcome::Admitted(Box::new(YieldOnCheckpoint))
+        }
+    }
+
+    fn lock_bytes(key: &[u8], start_ts: u64) -> Vec<u8> {
+        Lock::new(
+            LockType::Put,
+            key.to_vec(),
+            TimeStamp::new(start_ts),
+            3000,
+            Some(b"value".to_vec()),
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+        )
+        .to_bytes()
+    }
+
+    fn read_reschedule_options(checkpoint_entries: usize) -> ReadRescheduleOptions {
+        ReadRescheduleOptions {
+            cloud_store_fair_cpu_checkpoint_entries: checkpoint_entries,
+            ..Default::default()
+        }
+    }
+
+    fn run_fair_scan(
+        mut reader: CloudReader,
+        start: Key,
+        end: Key,
+        filter: fn(&Lock) -> bool,
+        limit: usize,
+    ) -> (
+        super::Result<(Vec<(Key, txn_types::LockOrSharedLocks)>, bool)>,
+        tikv_kv::Statistics,
+        usize,
+    ) {
+        let controller = Arc::new(YieldingAdmissionController::default());
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("test-cloud-reader-lock-scan-yields")
+            .thread_count(1, 1, 1);
+        let (pool, _queue) = builder.build_keyspace_fair_pool(Some(controller.clone()));
+        let (tx, rx) = mpsc::unbounded();
+
+        let future = async move {
+            // Make the fair-CPU checkpoint's one-millisecond sampling interval
+            // due before the entry cadence reaches its first safe point.
+            {
+                let timer = ThreadTime::now();
+                while timer.elapsed() < Duration::from_millis(2) {
+                    std::hint::black_box(());
+                }
+            }
+            let result = reader
+                .scan_locks_from_storage_async(Some(&start), Some(&end), filter, limit)
+                .await;
+            tx.send((result, reader.take_statistics())).unwrap();
+        };
+        let mut extras = Extras::new_multilevel(1, None);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 1,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: FairCpuTaskType::KvScanLock as u8,
+                    deadline: None,
+                }),
+            },
+        );
+        pool.spawn(TaskCell::new(future, extras));
+
+        let (result, stats) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        (result, stats, controller.admissions.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    #[should_panic(expected = "legacy rollback flag true != pruned rollback flag false")]
+    fn test_both_mode_compare_panics_on_rollback_kind_mismatch() {
+        CloudReader::compare_both_mode_results(
+            ExtraCfScanStrategyKind::unified,
+            Some(UserMeta::new(10, 0)),
+            Some(UserMeta::new(11, 12)),
+        );
+    }
+
+    #[test]
+    fn test_scan_locks_async_yields_after_filtered_entries_without_changing_results() {
+        const LOCK_COUNT: usize = 128;
+        const CHECKPOINT_ENTRIES: usize = 16;
+        const FIRST_KEY_INDEX: usize = 300;
+
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let entries = (0..LOCK_COUNT)
+            .map(|offset| {
+                let key_index = FIRST_KEY_INDEX + offset;
+                let key = kb.i_to_outer_key(key_index);
+                (key_index, lock_bytes(&key, 10))
+            })
+            .collect::<Vec<_>>();
+        install_lock_cf_test_table(&engine, 2001, &entries);
+
+        let start = Key::from_raw(&kb.i_to_outer_key(FIRST_KEY_INDEX));
+        let end = Key::from_raw(&kb.i_to_outer_key(FIRST_KEY_INDEX + LOCK_COUNT));
+        let snapshot = engine.get_shard(1).unwrap().new_snap_access();
+
+        // Establish the synchronous behavior for a range whose locks are all
+        // examined but rejected by the caller's max-ts-style filter.
+        let mut sync_reader = CloudReader::new(snapshot.clone(), false)
+            .with_read_reschedule_options(read_reschedule_options(CHECKPOINT_ENTRIES));
+        let (sync_locks, sync_has_remain) = sync_reader
+            .scan_locks_from_storage(Some(&start), Some(&end), |_| false, 1)
+            .unwrap();
+        let sync_stats = sync_reader.take_statistics();
+        assert!(sync_locks.is_empty());
+        assert!(!sync_has_remain);
+        assert_eq!(sync_stats.lock.next, LOCK_COUNT);
+        assert_eq!(sync_stats.lock.processed_keys, 0);
+
+        let async_reader = CloudReader::new(snapshot, false)
+            .with_read_reschedule_options(read_reschedule_options(CHECKPOINT_ENTRIES));
+        let (result, async_stats, admissions) =
+            run_fair_scan(async_reader, start, end, |_| false, 1);
+        let (async_locks, async_has_remain) = result.unwrap();
+
+        assert!(async_locks.is_empty());
+        assert_eq!(async_has_remain, sync_has_remain);
+        assert_eq!(async_stats.lock.next, sync_stats.lock.next);
+        assert_eq!(
+            async_stats.lock.processed_keys,
+            sync_stats.lock.processed_keys
+        );
+        assert!(
+            admissions > 1,
+            "physical LOCK_CF entries must checkpoint even when the filter returns no locks"
+        );
+    }
+
+    #[test]
+    fn test_scan_locks_async_checkpoints_tombstones_skipped_by_initial_seek() {
+        const TOMBSTONE_COUNT: usize = 64;
+        const CHECKPOINT_ENTRIES: usize = 16;
+        const FIRST_KEY_INDEX: usize = 500;
+
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let mut entries = (0..TOMBSTONE_COUNT)
+            .map(|offset| (FIRST_KEY_INDEX + offset, Vec::new()))
+            .collect::<Vec<_>>();
+        let live_key_index = FIRST_KEY_INDEX + TOMBSTONE_COUNT;
+        let live_key = kb.i_to_outer_key(live_key_index);
+        entries.push((live_key_index, lock_bytes(&live_key, 10)));
+        install_lock_cf_test_table(&engine, 2002, &entries);
+
+        let start = Key::from_raw(&kb.i_to_outer_key(FIRST_KEY_INDEX));
+        let end = Key::from_raw(&kb.i_to_outer_key(live_key_index + 1));
+        let snapshot = engine.get_shard(1).unwrap().new_snap_access();
+        let reader = CloudReader::new(snapshot, false)
+            .with_read_reschedule_options(read_reschedule_options(CHECKPOINT_ENTRIES));
+        // Stop at the first live lock. With this limit, the loop does not call
+        // `next` after processing it, so only the pre-loop checkpoint can
+        // account for the tombstones skipped by the initial seek.
+        let (result, stats, admissions) = run_fair_scan(reader, start, end, |_| true, 1);
+        let (locks, has_remain) = result.unwrap();
+
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].0, Key::from_raw(&live_key));
+        assert!(has_remain);
+        assert_eq!(stats.lock.seek_tombstone, TOMBSTONE_COUNT);
+        assert_eq!(stats.lock.processed_keys, 1);
+        assert!(
+            admissions > 1,
+            "the initial seek must checkpoint after skipping many LOCK_CF tombstones"
+        );
+    }
 }
