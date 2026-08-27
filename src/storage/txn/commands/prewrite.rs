@@ -794,7 +794,7 @@ impl<K: PrewriteKind> Prewriter<K> {
             // If an error (KeyIsLocked or WriteConflict) occurs before, these lock guards
             // are dropped along with `txn` automatically.
             let lock_guards = txn.take_guards();
-            let lock_updates = txn.take_lock_updates();
+            let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
             let backup_ts_checked = txn.take_checked_backup_ts();
             let mut to_be_write = WriteData::new(txn.into_modifies(), extra, backup_ts_checked);
             to_be_write.set_disk_full_opt(self.ctx.get_disk_full_opt());
@@ -807,7 +807,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks,
                 new_acquired_locks: vec![],
-                lock_updates,
+                shared_lock_upgrade_hints,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: if !one_pc_commit_ts.is_zero() {
@@ -833,7 +833,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks: ReleasedLocks::new(),
                 new_acquired_locks: vec![],
-                lock_updates: vec![],
+                shared_lock_upgrade_hints: vec![],
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: vec![],
@@ -1833,7 +1833,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prewrite_discards_staged_lock_updates_when_write_is_skipped() {
+    fn test_prewrite_skipped_write_emits_no_shared_lock_upgrade_hint() {
         let mut engine = TestKvEngine::new().unwrap();
         let cm = concurrency_manager::ConcurrencyManager::new(1.into());
         let mut statistics = Statistics::default();
@@ -1917,7 +1917,7 @@ mod tests {
             .unwrap();
 
         assert!(ret.to_be_write.modifies.is_empty());
-        assert!(ret.lock_updates.is_empty());
+        assert!(ret.shared_lock_upgrade_hints.is_empty());
         match ret.pr {
             ProcessResult::PrewriteResult { result } => assert_eq!(result.locks.len(), 1),
             result => panic!("unexpected result: {:?}", result),

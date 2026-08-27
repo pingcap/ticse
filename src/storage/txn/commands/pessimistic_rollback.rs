@@ -11,7 +11,7 @@ use crate::storage::{
     kv::WriteData,
     lock_manager::LockManager,
     mvcc::{
-        ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SharedLockWriteKind,
+        ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SharedLockMutation,
         SnapshotReader,
     },
     txn::{
@@ -123,7 +123,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                                 txn.put_shared_locks(
                                     key,
                                     shared_locks,
-                                    SharedLockWriteKind::ExistingHolderStateChanged,
+                                    SharedLockMutation::HolderRemoved,
                                 );
                                 Ok(None)
                             }
@@ -153,7 +153,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
             }
         };
 
-        let lock_updates = txn.take_lock_updates();
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::PessimisticRollback);
@@ -167,7 +167,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
-            lock_updates,
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],
@@ -316,6 +316,44 @@ pub mod tests {
             Ok(_) => panic!("expected pessimistic rollback to fail"),
             Err(err) => err,
         }
+    }
+
+    #[test]
+    fn test_pessimistic_rollback_shared_lock_emits_upgrade_hint_for_remaining_holder() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = b"pessimistic-rollback-upgrade-hint";
+        write_shared_pessimistic_locks(&engine, key, b"primary", &[(10, 10), (20, 20)]);
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let lock_mgr = MockLockManager::new();
+        let command = crate::storage::txn::commands::PessimisticRollback {
+            ctx: Context::default(),
+            keys: vec![Key::from_raw(key)],
+            start_ts: 20.into(),
+            for_update_ts: 20.into(),
+            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+            scan_key: None,
+        };
+        let result = command
+            .process_write(
+                snapshot,
+                WriteContext {
+                    lock_mgr: &lock_mgr,
+                    concurrency_manager: ConcurrencyManager::new(TimeStamp::zero()),
+                    extra_op: Default::default(),
+                    extra_cf_scan_mode: Default::default(),
+                    statistics: &mut Default::default(),
+                    async_apply_prewrite: false,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(result.shared_lock_upgrade_hints.len(), 1);
+        assert_eq!(result.shared_lock_upgrade_hints[0].key, Key::from_raw(key));
+        assert_eq!(
+            result.shared_lock_upgrade_hints[0].sole_holder_start_ts,
+            10.into()
+        );
     }
 
     #[test]

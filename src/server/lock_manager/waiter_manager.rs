@@ -364,11 +364,10 @@ impl WaitTable {
         assert_eq!(waiter.wait_info.key, update_event.wait_info.key);
 
         // This path is fed by `new_acquired_locks` through
-        // `LockWaitQueues::update_lock_wait`. Existing shared-wrapper mutations use
-        // `LockStateUpdate` and intentionally do not emit `UpdateWaitForEvent` because
-        // replacing a waiter's holder snapshot without reconciling detector edges can
-        // leave stale edges after cleanup. Any future holder-set refresh must update
-        // the detector graph before replacing `wait_info`.
+        // `LockWaitQueues::update_lock_wait`. Subsequent shared-holder shrink does not
+        // refresh an ordinary waiter's snapshot: replacing it without reconciling
+        // detector edges can leave stale edges after cleanup. Any future holder-set
+        // refresh must update the detector graph before replacing `wait_info`.
         let maybe_shared_lock_shrink = waiter.wait_info.lock_info.is_shared_lock()
             && update_event.wait_info.lock_info.is_shared_lock();
         if !maybe_shared_lock_shrink

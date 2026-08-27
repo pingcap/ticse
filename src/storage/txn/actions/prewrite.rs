@@ -726,7 +726,7 @@ impl<'a> PrewriteMutation<'a> {
             txn.put_shared_locks(
                 self.key,
                 shared_locks,
-                crate::storage::mvcc::SharedLockWriteKind::ExistingHolderStateChanged,
+                crate::storage::mvcc::SharedLockMutation::HolderUpserted,
             );
         } else if try_one_pc {
             txn.put_locks_for_1pc(self.key, lock, lock_status.has_pessimistic_lock());

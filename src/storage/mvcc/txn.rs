@@ -56,75 +56,22 @@ impl ReleasedLock {
     }
 }
 
+/// Describes the mutation that produced a non-empty shared-lock wrapper write.
 #[derive(Debug)]
-pub struct LockStateUpdate {
-    key: Key,
-    post_state: LockPostState,
-}
-
-#[derive(Debug)]
-enum LockPostState {
-    Present(LockStateSnapshot),
-    Deleted,
-}
-
-#[derive(Debug)]
-enum LockStateSnapshot {
-    Shared(SharedLocks),
-    Exclusive(Lock),
-}
-
-#[derive(Debug)]
-pub(crate) enum MaterializedLockState {
-    Present { key: Key, lock_info: LockInfo },
-    Deleted(Key),
-}
-
-#[derive(Debug)]
-pub(crate) enum SharedLockWriteKind {
+pub(crate) enum SharedLockMutation {
+    /// Creates a wrapper containing its first holder.
     NewWrapper,
-    ExistingHolderStateChanged,
+    /// Adds a holder or updates an existing holder.
+    HolderUpserted,
+    /// Removes a holder while leaving the wrapper non-empty.
+    HolderRemoved,
 }
 
-impl LockStateUpdate {
-    fn present(key: Key, snapshot: LockStateSnapshot) -> Self {
-        Self {
-            key,
-            post_state: LockPostState::Present(snapshot),
-        }
-    }
-
-    fn deleted(key: Key) -> Self {
-        Self {
-            key,
-            post_state: LockPostState::Deleted,
-        }
-    }
-
-    pub(crate) fn key(&self) -> &Key {
-        &self.key
-    }
-
-    pub(crate) fn into_key(self) -> Key {
-        self.key
-    }
-
-    pub(crate) fn materialize(self) -> MaterializedLockState {
-        let Self { key, post_state } = self;
-        match post_state {
-            LockPostState::Deleted => MaterializedLockState::Deleted(key),
-            LockPostState::Present(snapshot) => {
-                let raw_key = key.to_raw().unwrap_or_else(|err| {
-                    panic!("failed to decode lazy lock-state key {:?}: {:?}", key, err)
-                });
-                let lock_info = match snapshot {
-                    LockStateSnapshot::Shared(shared_locks) => shared_locks.into_lock_info(raw_key),
-                    LockStateSnapshot::Exclusive(lock) => lock.into_lock_info(raw_key),
-                };
-                MaterializedLockState::Present { key, lock_info }
-            }
-        }
-    }
+/// Identifies a holder-removal write that leaves one shared-lock holder.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SharedLockUpgradeHint {
+    pub key: Key,
+    pub sole_holder_start_ts: TimeStamp,
 }
 
 /// An abstraction of a locally-transactional MVCC key-value store
@@ -138,10 +85,7 @@ pub struct MvccTxn {
     // (key, lock, remove_pessimistic_lock)
     pub(crate) locks_for_1pc: Vec<(Key, Lock, bool)>,
     pub(crate) new_locks: Vec<LockInfo>,
-    /// Records lock-key state changes. Currently this is mainly used for
-    /// shared-lock holder set changes, so the scheduler / waiter-manager can
-    /// determine whether the pending upgrader should be woken up.
-    lock_updates: Vec<LockStateUpdate>,
+    shared_lock_upgrade_hints: Vec<SharedLockUpgradeHint>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -172,7 +116,7 @@ impl MvccTxn {
             shared_lock_lifecycle: false,
             locks_for_1pc: Vec::new(),
             new_locks: vec![],
-            lock_updates: vec![],
+            shared_lock_upgrade_hints: vec![],
             concurrency_manager,
             guards: vec![],
             backup_ts: None,
@@ -205,8 +149,8 @@ impl MvccTxn {
         std::mem::take(&mut self.new_locks)
     }
 
-    pub fn take_lock_updates(&mut self) -> Vec<LockStateUpdate> {
-        std::mem::take(&mut self.lock_updates)
+    pub fn take_shared_lock_upgrade_hints(&mut self) -> Vec<SharedLockUpgradeHint> {
+        std::mem::take(&mut self.shared_lock_upgrade_hints)
     }
 
     pub fn write_size(&self) -> usize {
@@ -239,10 +183,6 @@ impl MvccTxn {
         self.mark_shared_lock_lifecycle();
         let lock = lock.into_lock();
         let value = lock.to_bytes();
-        self.record_lock_state_update(LockStateUpdate::present(
-            key.clone(),
-            LockStateSnapshot::Exclusive(lock),
-        ));
         self.put_serialized_lock(key, value);
     }
 
@@ -250,21 +190,24 @@ impl MvccTxn {
         &mut self,
         key: Key,
         shared_locks: SharedLocks,
-        kind: SharedLockWriteKind,
+        mutation: SharedLockMutation,
     ) {
         self.mark_shared_lock_lifecycle();
         let value = shared_locks.to_bytes();
-        match kind {
-            SharedLockWriteKind::NewWrapper => {
+        match mutation {
+            SharedLockMutation::NewWrapper => {
                 self.new_locks
                     .push(shared_locks.into_lock_info(key.to_raw().unwrap()));
             }
-            SharedLockWriteKind::ExistingHolderStateChanged => {
-                self.record_lock_state_update(LockStateUpdate::present(
-                    key.clone(),
-                    LockStateSnapshot::Shared(shared_locks),
-                ));
+            SharedLockMutation::HolderUpserted => {}
+            SharedLockMutation::HolderRemoved if shared_locks.len() == 1 => {
+                let sole_holder_start_ts = *shared_locks.iter_ts().next().unwrap();
+                self.shared_lock_upgrade_hints.push(SharedLockUpgradeHint {
+                    key: key.clone(),
+                    sole_holder_start_ts,
+                });
             }
+            SharedLockMutation::HolderRemoved => {}
         }
         self.put_serialized_lock(key, value);
     }
@@ -278,18 +221,6 @@ impl MvccTxn {
         let write = Modify::Put(CF_LOCK, key, value);
         self.write_size += write.size();
         self.modifies.push(write);
-    }
-
-    fn record_lock_state_update(&mut self, update: LockStateUpdate) {
-        if self
-            .lock_updates
-            .last()
-            .is_some_and(|previous| previous.key() == update.key())
-        {
-            *self.lock_updates.last_mut().unwrap() = update;
-        } else {
-            self.lock_updates.push(update);
-        }
     }
 
     pub(crate) fn mark_shared_lock_lifecycle(&mut self) {
@@ -306,7 +237,6 @@ impl MvccTxn {
         commit_ts: TimeStamp,
     ) -> Option<ReleasedLock> {
         self.mark_shared_lock_lifecycle();
-        self.record_lock_state_update(LockStateUpdate::deleted(key.clone()));
         self.unlock_key(key, true, commit_ts)
     }
 
@@ -406,7 +336,7 @@ impl MvccTxn {
         self.shared_lock_lifecycle = false;
         self.locks_for_1pc.clear();
         self.new_locks.clear();
-        self.lock_updates.clear();
+        self.shared_lock_upgrade_hints.clear();
         self.guards.clear();
         self.backup_ts.take();
         self.backup_ts_checked = false;
@@ -520,9 +450,7 @@ pub(crate) fn make_txn_error(
 #[cfg(test)]
 pub(crate) mod tests {
     use kvproto::kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*};
-    use txn_types::{
-        LockInfoExt, LockType, SHORT_VALUE_MAX_LEN, SharedLocks, TimeStamp, WriteType,
-    };
+    use txn_types::{LockType, SHORT_VALUE_MAX_LEN, SharedLocks, TimeStamp, WriteType};
 
     use super::*;
     use crate::storage::{
@@ -1920,254 +1848,103 @@ pub(crate) mod tests {
         must_prewrite_put_err(&mut engine, k2, v2, k2, 20);
     }
 
-    fn shared_locks_for_notification_test(start_ts: u64) -> SharedLocks {
+    fn shared_locks_for_upgrade_hint_test(start_tss: &[u64]) -> SharedLocks {
         let mut shared_locks = SharedLocks::new();
-        shared_locks
-            .insert_lock(Lock::new(
-                LockType::Pessimistic,
-                format!("primary-{start_ts}").into_bytes(),
-                start_ts.into(),
-                3000,
-                None,
-                start_ts.into(),
-                1,
-                TimeStamp::zero(),
-            ))
-            .unwrap();
-        shared_locks
-    }
-
-    fn pessimistic_lock_for_notification_test(start_ts: u64) -> PessimisticLock {
-        PessimisticLock {
-            primary: format!("primary-{start_ts}").into_bytes().into(),
-            start_ts: start_ts.into(),
-            ttl: 3000,
-            for_update_ts: (start_ts + 10).into(),
-            min_commit_ts: TimeStamp::zero(),
-            last_change_ts: TimeStamp::zero(),
-            versions_to_last_change: 0,
+        for start_ts in start_tss {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Pessimistic,
+                    format!("primary-{start_ts}").into_bytes(),
+                    (*start_ts).into(),
+                    3000,
+                    None,
+                    (*start_ts).into(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
         }
-    }
-
-    fn assert_lock_put_bytes(modifies: &[Modify], key: &Key, expected_bytes: &[u8]) {
-        assert!(matches!(
-            modifies,
-            [Modify::Put(cf, modified_key, value)]
-                if *cf == CF_LOCK && modified_key == key && value == expected_bytes
-        ));
+        shared_locks
     }
 
     #[test]
-    fn test_lazy_lock_state_new_wrapper_uses_only_new_locks() {
+    fn test_shared_lock_upgrade_hints_only_at_one_holder_boundary() {
+        let key = Key::from_raw(b"k-upgrade-hint-boundary");
         let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let shared_locks = shared_locks_for_notification_test(60);
 
-        txn.put_shared_locks(
-            Key::from_raw(b"k-new-shared-wrapper"),
-            shared_locks,
-            SharedLockWriteKind::NewWrapper,
-        );
-
-        assert!(txn.has_shared_lock_lifecycle());
-        let new_locks = txn.take_new_locks();
-        assert_eq!(new_locks.len(), 1);
-        assert!(new_locks[0].is_shared_lock());
-        assert!(txn.take_lock_updates().is_empty());
-    }
-
-    #[test]
-    fn test_lazy_lock_state_existing_wrapper_owns_shared_snapshot() {
-        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let shared_locks = shared_locks_for_notification_test(60);
-        let expected_bytes = shared_locks.to_bytes();
-
-        txn.put_shared_locks(
-            Key::from_raw(b"k-existing-shared-wrapper"),
-            shared_locks,
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-
-        assert!(txn.has_shared_lock_lifecycle());
-        assert!(txn.take_new_locks().is_empty());
-        let updates = txn.take_lock_updates();
-        assert!(matches!(
-            updates.as_slice(),
-            [LockStateUpdate {
-                post_state: LockPostState::Present(LockStateSnapshot::Shared(snapshot)),
-                ..
-            }] if snapshot.to_bytes() == expected_bytes
-        ));
-    }
-
-    #[test]
-    fn test_lazy_lock_state_shared_to_exclusive_owns_lock_snapshot() {
-        let mut txn = MvccTxn::new(50.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let lock = pessimistic_lock_for_notification_test(50);
-
-        txn.put_pessimistic_lock_with_shared_lifecycle(
-            Key::from_raw(b"k-shared-upgrade-fast-path"),
-            lock,
-        );
-
-        assert!(txn.has_shared_lock_lifecycle());
-        let updates = txn.take_lock_updates();
-        assert!(matches!(
-            updates.as_slice(),
-            [LockStateUpdate {
-                post_state: LockPostState::Present(LockStateSnapshot::Exclusive(lock)),
-                ..
-            }] if lock.lock_type == LockType::Pessimistic
-                && lock.ts == 50.into()
-                && lock.for_update_ts == 60.into()
-        ));
-    }
-
-    #[test]
-    fn test_lazy_lock_state_flags_only_write_emits_no_update() {
-        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let key = Key::from_raw(b"k-shared-flags-only");
-        let mut shared_locks = shared_locks_for_notification_test(60);
-        shared_locks.set_shrink_only();
-        let expected_bytes = shared_locks.to_bytes();
-
-        txn.put_shared_lock_flags(key.clone(), &shared_locks);
-
-        assert!(txn.take_lock_updates().is_empty());
-        let client_lock = shared_locks.into_lock_info(key.to_raw().unwrap());
-        assert!(client_lock.is_shared_lock());
-        assert_lock_put_bytes(&txn.modifies, &key, &expected_bytes);
-    }
-
-    #[test]
-    fn test_lazy_lock_state_delete_shared_wrapper_groups_all_effects() {
-        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let key = Key::from_raw(b"k-shared-delete");
-        let commit_ts = 80.into();
-
-        let released = txn
-            .delete_shared_lock_wrapper(key.clone(), commit_ts)
-            .expect("semantic shared wrapper deletion must release the lock");
-
-        assert!(txn.has_shared_lock_lifecycle());
-        assert!(matches!(
-            txn.take_lock_updates().as_slice(),
-            [LockStateUpdate {
-                key: update_key,
-                post_state: LockPostState::Deleted,
-            }] if update_key == &key
-        ));
-        assert!(matches!(
-            txn.modifies.as_slice(),
-            [Modify::Delete(cf, modified_key)] if *cf == CF_LOCK && modified_key == &key
-        ));
-        assert_eq!(released.start_ts, 60.into());
-        assert_eq!(released.commit_ts, commit_ts);
-        assert_eq!(released.key, key);
-        assert!(released.pessimistic);
-    }
-
-    #[test]
-    fn test_lazy_lock_state_adjacent_updates_replace_previous_snapshot() {
-        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let key = Key::from_raw(b"k-adjacent-update");
-
-        txn.put_shared_locks(
-            key.clone(),
-            shared_locks_for_notification_test(60),
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-        txn.put_shared_locks(
-            key.clone(),
-            shared_locks_for_notification_test(70),
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-
-        let updates = txn.take_lock_updates();
-        assert_eq!(updates.len(), 1);
-        assert!(matches!(
-            updates.as_slice(),
-            [LockStateUpdate {
-                key: update_key,
-                post_state: LockPostState::Present(LockStateSnapshot::Shared(snapshot)),
-            }] if update_key == &key && snapshot.contains_start_ts(70.into())
-        ));
-    }
-
-    #[test]
-    fn test_lazy_lock_state_nonadjacent_updates_remain_for_scheduler() {
-        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let first_key = Key::from_raw(b"k-first-update");
-        let second_key = Key::from_raw(b"k-second-update");
-
-        txn.put_shared_locks(
-            first_key.clone(),
-            shared_locks_for_notification_test(60),
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-        txn.put_shared_locks(
-            second_key.clone(),
-            shared_locks_for_notification_test(70),
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-        txn.put_shared_locks(
-            first_key.clone(),
-            shared_locks_for_notification_test(80),
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-
-        let updates = txn.take_lock_updates();
-        assert_eq!(updates.len(), 3);
-        assert_eq!(updates[0].key(), &first_key);
-        assert_eq!(updates[1].key(), &second_key);
-        assert_eq!(updates[2].key(), &first_key);
-    }
-
-    #[test]
-    fn test_lazy_lock_state_serialized_bytes_match_original_state() {
-        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let key = Key::from_raw(b"k-materialized-shared-wrapper");
-        let shared_locks = shared_locks_for_notification_test(60);
-        let expected_bytes = shared_locks.to_bytes();
-
-        txn.put_shared_locks(
-            key.clone(),
-            shared_locks,
-            SharedLockWriteKind::ExistingHolderStateChanged,
-        );
-
-        assert_lock_put_bytes(&txn.modifies, &key, &expected_bytes);
-        match txn.take_lock_updates().pop().unwrap().materialize() {
-            MaterializedLockState::Present {
-                key: update_key,
-                lock_info,
-            } => {
-                assert_eq!(update_key, key);
-                assert!(lock_info.is_shared_lock());
-                assert_eq!(lock_info.get_shared_lock_infos().len(), 1);
-                assert_eq!(lock_info.get_shared_lock_infos()[0].get_lock_version(), 60);
+        for (holders, mutation, expected) in [
+            (&[10][..], SharedLockMutation::NewWrapper, None),
+            (&[10, 20][..], SharedLockMutation::HolderUpserted, None),
+            (&[10, 20][..], SharedLockMutation::HolderUpserted, None),
+            (&[10, 20][..], SharedLockMutation::HolderRemoved, None),
+            (&[20][..], SharedLockMutation::HolderRemoved, Some(20)),
+        ] {
+            txn.put_shared_locks(
+                key.clone(),
+                shared_locks_for_upgrade_hint_test(holders),
+                mutation,
+            );
+            let hints = txn.take_shared_lock_upgrade_hints();
+            match expected {
+                Some(sole_holder_start_ts) => assert_eq!(
+                    hints,
+                    vec![SharedLockUpgradeHint {
+                        key: key.clone(),
+                        sole_holder_start_ts: sole_holder_start_ts.into(),
+                    }]
+                ),
+                None => assert!(hints.is_empty()),
             }
-            MaterializedLockState::Deleted(_) => panic!("expected a present shared wrapper"),
         }
+
+        txn.delete_shared_lock_wrapper(key, TimeStamp::zero());
+        assert!(txn.take_shared_lock_upgrade_hints().is_empty());
     }
 
     #[test]
-    fn test_lazy_lock_state_clear_drops_owned_snapshots() {
+    fn test_shared_lock_upgrade_hints_keep_intermediate_boundary() {
+        let key = Key::from_raw(b"k-upgrade-hint-intermediate");
         let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
 
         txn.put_shared_locks(
-            Key::from_raw(b"k-discarded-shared-wrapper"),
-            shared_locks_for_notification_test(60),
-            SharedLockWriteKind::ExistingHolderStateChanged,
+            key.clone(),
+            shared_locks_for_upgrade_hint_test(&[10, 20]),
+            SharedLockMutation::HolderRemoved,
         );
-        txn.put_pessimistic_lock_with_shared_lifecycle(
-            Key::from_raw(b"k-discarded-exclusive-lock"),
-            pessimistic_lock_for_notification_test(70),
+        txn.put_shared_locks(
+            key.clone(),
+            shared_locks_for_upgrade_hint_test(&[20]),
+            SharedLockMutation::HolderRemoved,
         );
+        txn.delete_shared_lock_wrapper(key.clone(), TimeStamp::zero());
 
+        assert_eq!(
+            txn.take_shared_lock_upgrade_hints(),
+            vec![SharedLockUpgradeHint {
+                key,
+                sole_holder_start_ts: 20.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_clear_discards_shared_lock_upgrade_hints() {
+        let key = Key::from_raw(b"k-upgrade-hint-clear");
+        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
+
+        txn.put_shared_locks(
+            key.clone(),
+            shared_locks_for_upgrade_hint_test(&[20]),
+            SharedLockMutation::HolderRemoved,
+        );
         txn.clear();
+        assert!(txn.take_shared_lock_upgrade_hints().is_empty());
 
-        assert!(txn.take_new_locks().is_empty());
-        assert!(txn.take_lock_updates().is_empty());
-        assert!(txn.into_modifies().is_empty());
+        txn.put_shared_locks(
+            key,
+            shared_locks_for_upgrade_hint_test(&[30]),
+            SharedLockMutation::HolderUpserted,
+        );
+        assert!(txn.take_shared_lock_upgrade_hints().is_empty());
     }
 }
