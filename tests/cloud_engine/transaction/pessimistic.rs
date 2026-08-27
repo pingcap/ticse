@@ -966,7 +966,7 @@ fn test_external_exclusive_waits_for_shared_holders_then_retries_to_acquire_lock
 }
 
 #[test]
-fn test_confirmed_holder_removal_returns_shared_lock_lost() {
+fn test_removed_pending_holder_returns_shared_lock_lost() {
     test_util::init_log_for_test();
 
     // Start the test cluster and acquire U and H as shared holders of the same key.
@@ -1027,7 +1027,7 @@ fn test_confirmed_holder_removal_returns_shared_lock_lost() {
     let store_id = client.get_stores()[0];
     wait_for_lock_wait_info_entry(&client, store_id, ApiVersion::V2, keyspace_id, &shared_key);
 
-    // Durably remove U's shared holder through its pessimistic rollback.
+    // Remove U's shared holder through its pessimistic rollback.
     let rollback_errors = client
         .kv_pessimistic_rollback(vec![shared_key.clone()], start_u, for_update_u)
         .unwrap();
@@ -1036,7 +1036,7 @@ fn test_confirmed_holder_removal_returns_shared_lock_lost() {
     // Verify that the pending upgrade receives the typed shared-lock-loss response.
     let (_, upgrade_errors) = upgrade_rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("confirmed holder removal should finish pending upgrader")
+        .expect("holder removal should finish pending upgrader")
         .unwrap();
     assert_eq!(upgrade_errors.len(), 1, "{:?}", upgrade_errors);
     assert!(
