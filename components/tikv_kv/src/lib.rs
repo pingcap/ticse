@@ -368,6 +368,8 @@ pub struct ExtraRegionOverride {
 #[derive(Debug, Clone, Default)]
 pub struct SnapContext<'a> {
     pub pb_ctx: &'a Context,
+    /// Whether to measure the Prewrite snapshot callback-to-poll delay.
+    pub track_prewrite_callback_to_poll: bool,
     pub read_id: Option<ThreadReadId>,
     // When start_ts is None and `stale_read` is true, it means acquire a snapshot without any
     // consistency guarantee.

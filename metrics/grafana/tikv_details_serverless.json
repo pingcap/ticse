@@ -46594,7 +46594,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Time tasks wait to be scheduled (YATP or Tokio backend)",
+          "description": "Store-level scheduler pool mean wait and per-instance Prewrite P99 waits before first poll or after snapshot/write wakeups.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -46688,6 +46688,21 @@
               "legendFormat": "mean-tokio",
               "metric": "",
               "query": "((\n    tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_scheduler_prewrite_phase_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",phase=~\"scheduler_first_poll_wait|snapshot_callback_to_scheduler_poll|response_to_scheduler_poll\"}\n    [$__rate_interval]\n)) by (instance, phase, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "p99-{{instance}}-{{phase}}",
+              "metric": "",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_scheduler_prewrite_phase_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",phase=~\"scheduler_first_poll_wait|snapshot_callback_to_scheduler_poll|response_to_scheduler_poll\"}\n    [$__rate_interval]\n)) by (instance, phase, le) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""

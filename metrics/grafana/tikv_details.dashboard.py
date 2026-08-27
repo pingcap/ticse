@@ -3916,7 +3916,7 @@ def Scheduler() -> RowPanel:
         [
             graph_panel(
                 title="Scheduler Pool Wait Duration",
-                description="Time tasks wait to be scheduled (YATP or Tokio backend)",
+                description="Store-level scheduler pool mean wait and per-instance Prewrite P99 waits before first poll or after snapshot/write wakeups.",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
@@ -3931,6 +3931,17 @@ def Scheduler() -> RowPanel:
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
                         legend_format="mean-tokio",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_scheduler_prewrite_phase_duration_seconds",
+                            label_selectors=[
+                                'phase=~"scheduler_first_poll_wait|snapshot_callback_to_scheduler_poll|response_to_scheduler_poll"'
+                            ],
+                            by_labels=["instance", "phase"],
+                        ),
+                        legend_format="p99-{{instance}}-{{phase}}",
                     ),
                 ],
             ),

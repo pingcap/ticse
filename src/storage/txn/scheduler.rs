@@ -79,7 +79,7 @@ use txn_types::{Key, LockInfoExt, TimeStamp};
 use crate::{
     command_process_read, command_process_write,
     read_pool::{ReadPoolError, ReadPoolHandle},
-    server::lock_manager::waiter_manager,
+    server::{lock_manager::waiter_manager, metrics::PREWRITE_PHASE_DURATION_STATIC},
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
         PessimisticLockKeyResult, PessimisticLockResults,
@@ -173,6 +173,13 @@ impl SchedulerPool {
             }
         }
     }
+}
+
+#[inline]
+fn observe_prewrite_scheduler_first_poll(wait: Duration) {
+    PREWRITE_PHASE_DURATION_STATIC
+        .scheduler_first_poll_wait
+        .observe(wait.as_secs_f64());
 }
 
 /// Task is a running command.
@@ -1125,8 +1132,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
+        let scheduler_submitted_at = (tag == CommandKind::prewrite).then(Instant::now_coarse);
         self.try_spawn(TrackedFuture::new(
             async move {
+                if let Some(submitted_at) = scheduler_submitted_at {
+                    let wait = submitted_at.saturating_elapsed();
+                    observe_prewrite_scheduler_first_poll(wait);
+                }
                 fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
                     return;
@@ -1145,6 +1157,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                 let snap_ctx = SnapContext {
                     pb_ctx: task.cmd.ctx(),
+                    track_prewrite_callback_to_poll: tag == CommandKind::prewrite,
                     ..Default::default()
                 };
                 // The program is currently in scheduler worker threads.
@@ -1994,9 +2007,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // sched pool, so the whole future must be `Send`.
         let mut res = {
             let txn_ext2 = txn_ext.clone();
+            let is_prewrite = tag == CommandKind::prewrite;
+            let lock_wait_started = (is_prewrite && txn_ext2.is_some()).then(Instant::now_coarse);
             let mut pessimistic_locks_guard = txn_ext2
                 .as_ref()
                 .map(|txn_ext| txn_ext.pessimistic_locks.write());
+            let pre_submit_lock_wait = if let (Some(lock_wait_started), Some(_)) =
+                (lock_wait_started, pessimistic_locks_guard.as_ref())
+            {
+                Some(lock_wait_started.saturating_elapsed())
+            } else {
+                None
+            };
 
             let removed_pessimistic_locks = match pessimistic_locks_guard.as_mut() {
                 Some(locks)
@@ -2053,15 +2075,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
             let backup_ts_checked: Option<TrackedBackupTs> = to_be_write.backup_ts_checked.take();
             let on_applied = Box::new(move |res: &mut kv::Result<()>| {
+                let callback_started = is_prewrite.then(Instant::now_coarse);
                 drop(backup_ts_checked);
                 if res.is_ok() && has_removed_pessimistic_locks {
                     // Removing pessimistic locks when it succeeds to apply. This should be done
                     // in the apply thread, to make sure it happens before other admin commands
                     // are executed.
-                    if let Some(mut pessimistic_locks) = txn_ext
+                    let lock_wait_started = is_prewrite.then(Instant::now_coarse);
+                    let on_applied_lock_wait = if let Some(mut pessimistic_locks) = txn_ext
                         .as_ref()
                         .map(|txn_ext| txn_ext.pessimistic_locks.write())
                     {
+                        let lock_wait = lock_wait_started.map(|t| t.saturating_elapsed());
                         // If epoch version or term does not match, region or leader change has
                         // happened, so we needn't remove the key.
                         if pessimistic_locks.term == term && pessimistic_locks.version == version {
@@ -2069,7 +2094,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 pessimistic_locks.remove(&key);
                             }
                         }
+                        lock_wait
+                    } else {
+                        None
+                    };
+                    if let Some(lock_wait) = on_applied_lock_wait {
+                        PREWRITE_PHASE_DURATION_STATIC
+                            .on_applied_lock_wait
+                            .observe(lock_wait.as_secs_f64());
                     }
+                }
+                if let Some(callback_started) = callback_started {
+                    let callback_duration = callback_started.saturating_elapsed();
+                    PREWRITE_PHASE_DURATION_STATIC
+                        .on_applied_callback
+                        .observe(callback_duration.as_secs_f64());
                 }
             });
 
@@ -2094,6 +2133,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 })
             };
             drop(downgraded_guard);
+            if let Some(lock_wait) = pre_submit_lock_wait {
+                PREWRITE_PHASE_DURATION_STATIC
+                    .pre_submit_lock_wait
+                    .observe(lock_wait.as_secs_f64());
+            }
             new_res
         };
 
@@ -2425,6 +2469,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                 let snap_ctx = SnapContext {
                     pb_ctx: cmd.ctx(),
+                    track_prewrite_callback_to_poll: tag == CommandKind::prewrite,
                     ..Default::default()
                 };
                 match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
@@ -2662,6 +2707,20 @@ mod tests {
             ),
             engine,
         )
+    }
+
+    #[test]
+    fn test_observe_prewrite_scheduler_first_poll() {
+        let histogram = crate::server::metrics::PREWRITE_PHASE_DURATION
+            .with_label_values(&["scheduler_first_poll_wait"]);
+        let before = histogram.get_sample_count();
+
+        observe_prewrite_scheduler_first_poll(Duration::from_millis(17));
+        PREWRITE_PHASE_DURATION_STATIC
+            .scheduler_first_poll_wait
+            .flush();
+
+        assert!(histogram.get_sample_count() > before);
     }
 
     fn new_test_scheduler_with_pending_write_threshold(

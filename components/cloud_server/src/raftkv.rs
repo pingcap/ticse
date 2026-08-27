@@ -13,7 +13,7 @@ use std::{
     result,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -62,8 +62,10 @@ use tikv::{
 };
 use tikv_kv::{ExtraRegionOverride, OnAppliedCb, WriteEvent};
 use tikv_util::{
-    callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
-    time::Instant,
+    callback::must_call,
+    codec::number::NumberEncoder,
+    future::paired_must_called_future_callback,
+    time::{Instant, monotonic_coarse_now, timespec_to_ns},
 };
 use trace_event::types::TraceContext;
 use tracker::{GLOBAL_TRACKERS, TrackerToken, get_tls_tracker_token, set_tls_trace_ctx};
@@ -108,6 +110,18 @@ fn get_status_kind_from_engine_error(e: &kv::Error) -> RequestStatusKind {
         KvError(box KvErrorInner::Undetermined(_)) => RequestStatusKind::err_undetermind,
         KvError(box KvErrorInner::Other(_)) => RequestStatusKind::err_other,
     }
+}
+
+#[inline]
+fn prewrite_snapshot_callback_timestamp(track_callback_to_poll: bool) -> Option<Instant> {
+    track_callback_to_poll.then(Instant::now_coarse)
+}
+
+#[inline]
+fn observe_prewrite_snapshot_callback_to_scheduler_poll(wait: Duration) {
+    PREWRITE_PHASE_DURATION_STATIC
+        .snapshot_callback_to_scheduler_poll
+        .observe(wait.as_secs_f64());
 }
 
 pub type Result<T> = result::Result<T, Error>;
@@ -169,6 +183,23 @@ struct WriteResCore {
     ev: AtomicU8,
     result: UnsafeCell<Option<kv::Result<()>>>,
     wake: AtomicWaker,
+    prewrite_response: Option<PrewriteResponseTiming>,
+}
+
+struct PrewriteResponseTiming {
+    pending_response_event: AtomicU8,
+    committed_notified_at_ns: AtomicU64,
+    finished_notified_at_ns: AtomicU64,
+}
+
+impl PrewriteResponseTiming {
+    fn new(response_event: u8) -> Self {
+        Self {
+            pending_response_event: AtomicU8::new(response_event),
+            committed_notified_at_ns: AtomicU64::new(0),
+            finished_notified_at_ns: AtomicU64::new(0),
+        }
+    }
 }
 
 struct WriteResSub {
@@ -198,13 +229,67 @@ impl Stream for WriteResSub {
         s.notified_ev = cur_ev;
         match cur_ev {
             WriteEvent::EVENT_PROPOSED => Poll::Ready(Some(WriteEvent::Proposed)),
-            WriteEvent::EVENT_COMMITTED => Poll::Ready(Some(WriteEvent::Committed)),
+            WriteEvent::EVENT_COMMITTED => {
+                s.observe_response_poll(WriteEvent::EVENT_COMMITTED);
+                Poll::Ready(Some(WriteEvent::Committed))
+            }
             u8::MAX => {
+                s.observe_response_poll(u8::MAX);
                 let result = unsafe { (*s.core.result.get()).take().unwrap() };
                 Poll::Ready(Some(WriteEvent::Finished(result)))
             }
             e => panic!("unexpected event {}", e),
         }
+    }
+}
+
+impl WriteResSub {
+    #[inline]
+    fn observe_response_poll(&self, event: u8) {
+        let Some(timing) = &self.core.prewrite_response else {
+            return;
+        };
+        let is_response_event = match event {
+            WriteEvent::EVENT_COMMITTED => timing
+                .pending_response_event
+                .compare_exchange(
+                    WriteEvent::EVENT_COMMITTED,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            u8::MAX => loop {
+                let pending = timing.pending_response_event.load(Ordering::Acquire);
+                if pending == 0 {
+                    break false;
+                }
+                debug_assert!(matches!(pending, WriteEvent::EVENT_COMMITTED | u8::MAX));
+                if timing
+                    .pending_response_event
+                    .compare_exchange_weak(pending, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break true;
+                }
+            },
+            _ => false,
+        };
+        if !is_response_event {
+            return;
+        }
+        let notified_at_ns = match event {
+            WriteEvent::EVENT_COMMITTED => timing.committed_notified_at_ns.load(Ordering::Relaxed),
+            u8::MAX => timing.finished_notified_at_ns.load(Ordering::Relaxed),
+            _ => unreachable!(),
+        };
+        if notified_at_ns == 0 {
+            return;
+        }
+        let wait_nanos = timespec_to_ns(monotonic_coarse_now()).saturating_sub(notified_at_ns);
+        PREWRITE_PHASE_DURATION_STATIC
+            .response_to_scheduler_poll
+            .observe(wait_nanos as f64 / 1_000_000_000.0);
     }
 }
 
@@ -216,11 +301,12 @@ struct WriteResFeed {
 unsafe impl Send for WriteResFeed {}
 
 impl WriteResFeed {
-    fn pair() -> (Self, WriteResSub) {
+    fn pair(prewrite_response: Option<PrewriteResponseTiming>) -> (Self, WriteResSub) {
         let core = Arc::new(WriteResCore {
             ev: AtomicU8::new(0),
             result: UnsafeCell::new(None),
             wake: AtomicWaker::new(),
+            prewrite_response,
         });
         (
             Self { core: core.clone() },
@@ -239,6 +325,14 @@ impl WriteResFeed {
     }
 
     fn notify_committed(&self) {
+        if let Some(timing) = &self.core.prewrite_response {
+            if timing.pending_response_event.load(Ordering::Relaxed) == WriteEvent::EVENT_COMMITTED
+            {
+                timing
+                    .committed_notified_at_ns
+                    .store(timespec_to_ns(monotonic_coarse_now()), Ordering::Relaxed);
+            }
+        }
         self.core
             .ev
             .store(WriteEvent::EVENT_COMMITTED, Ordering::Release);
@@ -248,6 +342,13 @@ impl WriteResFeed {
     fn notify(&self, result: kv::Result<()>) {
         unsafe {
             (*self.core.result.get()) = Some(result);
+        }
+        if let Some(timing) = &self.core.prewrite_response {
+            if timing.pending_response_event.load(Ordering::Relaxed) != 0 {
+                timing
+                    .finished_notified_at_ns
+                    .store(timespec_to_ns(monotonic_coarse_now()), Ordering::Relaxed);
+            }
         }
         self.core.ev.store(u8::MAX, Ordering::Release);
         self.core.wake.wake();
@@ -440,6 +541,15 @@ impl Engine for RaftKv {
             })();
         }
 
+        let is_prewrite = batch.extra.req_type == ReqType::Prewrite;
+        let prewrite_response = is_prewrite.then(|| {
+            let response_event = if WriteEvent::subscribed_committed(subscribed) {
+                WriteEvent::EVENT_COMMITTED
+            } else {
+                u8::MAX
+            };
+            PrewriteResponseTiming::new(response_event)
+        });
         let req = modifies_to_requests(ctx, &mut batch);
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
@@ -455,7 +565,7 @@ impl Engine for RaftKv {
 
         let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
-        let (tx, rx) = WriteResFeed::pair();
+        let (tx, rx) = WriteResFeed::pair(prewrite_response);
         if res.is_ok() {
             let region_id = ctx.get_region_id();
             let create_cb_for_logging =
@@ -571,6 +681,7 @@ impl Engine for RaftKv {
 
     type SnapshotRes = impl Future<Output = kv::Result<Self::Snap>> + Send;
     fn async_snapshot(&mut self, mut ctx: SnapContext<'_>) -> Self::SnapshotRes {
+        let track_prewrite_callback_to_poll = ctx.track_prewrite_callback_to_poll;
         let res: kv::Result<()> = (|| {
             fail_point!("raftkv_async_snapshot_err", |_| {
                 Err(box_err!("injected error for async_snapshot"))
@@ -588,7 +699,12 @@ impl Engine for RaftKv {
         }
         ASYNC_REQUESTS_COUNTER_VEC.snapshot.all.inc();
         let begin_instant = Instant::now_coarse();
-        let (cb, f) = paired_must_called_future_callback(drop_snapshot_callback);
+        let (cb, f) = paired_must_called_future_callback(move || {
+            (
+                drop_snapshot_callback(),
+                prewrite_snapshot_callback_timestamp(track_prewrite_callback_to_poll),
+            )
+        });
 
         let mut header = new_request_header(ctx.pb_ctx, ctx.extra_region_override.as_ref());
         let mut flags = 0;
@@ -640,15 +756,26 @@ impl Engine for RaftKv {
                         ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
                         ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
                     }
-                    cb(res);
+                    cb((
+                        res,
+                        prewrite_snapshot_callback_timestamp(track_prewrite_callback_to_poll),
+                    ));
                 })),
             );
         }
         async move {
             let res = match res {
-                Ok(()) => f
-                    .await
-                    .map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?,
+                Ok(()) => {
+                    let (res, callback_at) = f
+                        .await
+                        .map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?;
+                    if let Some(callback_at) = callback_at {
+                        observe_prewrite_snapshot_callback_to_scheduler_poll(
+                            callback_at.saturating_elapsed(),
+                        );
+                    }
+                    res
+                }
                 Err(e) => Err(e),
             };
             match res {
@@ -1283,8 +1410,11 @@ mod tests {
     use std::{
         iter::FromIterator,
         sync::{Mutex, mpsc},
+        task::Context as TaskContext,
+        thread,
     };
 
+    use futures::task::noop_waker_ref;
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::BTreeEngine;
     use tracker::TrackerToken;
@@ -1292,6 +1422,117 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    fn poll_write_event(rx: &mut WriteResSub) -> WriteEvent {
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        match Pin::new(rx).poll_next(&mut cx) {
+            Poll::Ready(Some(event)) => event,
+            _ => panic!("write event should be ready"),
+        }
+    }
+
+    #[test]
+    fn test_async_apply_prewrite_observes_committed_response_event() {
+        let (tx, mut rx) = WriteResFeed::pair(Some(PrewriteResponseTiming::new(
+            WriteEvent::EVENT_COMMITTED,
+        )));
+        thread::sleep(Duration::from_millis(10));
+        tx.notify_committed();
+        let committed_at_ns = rx
+            .core
+            .prewrite_response
+            .as_ref()
+            .unwrap()
+            .committed_notified_at_ns
+            .load(Ordering::Relaxed);
+        assert!(committed_at_ns > 0);
+        thread::sleep(Duration::from_millis(10));
+        assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
+        assert_eq!(
+            rx.core
+                .prewrite_response
+                .as_ref()
+                .unwrap()
+                .pending_response_event
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        tx.notify(Ok(()));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+        let timing = rx.core.prewrite_response.as_ref().unwrap();
+        assert_eq!(
+            timing.committed_notified_at_ns.load(Ordering::Relaxed),
+            committed_at_ns
+        );
+        assert_eq!(timing.finished_notified_at_ns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_async_apply_prewrite_observes_finished_when_committed_is_coalesced() {
+        let (tx, mut rx) = WriteResFeed::pair(Some(PrewriteResponseTiming::new(
+            WriteEvent::EVENT_COMMITTED,
+        )));
+        thread::sleep(Duration::from_millis(10));
+        tx.notify_committed();
+        tx.notify(Ok(()));
+        thread::sleep(Duration::from_millis(10));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+        let timing = rx.core.prewrite_response.as_ref().unwrap();
+        assert_eq!(timing.pending_response_event.load(Ordering::Relaxed), 0);
+        assert!(timing.committed_notified_at_ns.load(Ordering::Relaxed) > 0);
+        assert!(timing.finished_notified_at_ns.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn test_normal_prewrite_observes_finished_response_event() {
+        let (tx, mut rx) = WriteResFeed::pair(Some(PrewriteResponseTiming::new(u8::MAX)));
+        thread::sleep(Duration::from_millis(10));
+        tx.notify(Ok(()));
+        thread::sleep(Duration::from_millis(10));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+        let timing = rx.core.prewrite_response.as_ref().unwrap();
+        assert_eq!(timing.pending_response_event.load(Ordering::Relaxed), 0);
+        assert!(timing.finished_notified_at_ns.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn test_non_prewrite_write_event_does_not_record_response_timing() {
+        let (tx, mut rx) = WriteResFeed::pair(None);
+        assert!(rx.core.prewrite_response.is_none());
+        tx.notify_committed();
+        assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
+        tx.notify(Ok(()));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+        assert!(rx.core.prewrite_response.is_none());
+    }
+
+    #[test]
+    fn test_snapshot_callback_to_poll_timing_is_prewrite_only() {
+        assert!(prewrite_snapshot_callback_timestamp(false).is_none());
+        assert!(prewrite_snapshot_callback_timestamp(true).is_some());
+
+        let histogram =
+            PREWRITE_PHASE_DURATION.with_label_values(&["snapshot_callback_to_scheduler_poll"]);
+        let before = histogram.get_sample_count();
+        observe_prewrite_snapshot_callback_to_scheduler_poll(Duration::from_millis(17));
+        PREWRITE_PHASE_DURATION_STATIC
+            .snapshot_callback_to_scheduler_poll
+            .flush();
+        assert!(histogram.get_sample_count() > before);
+    }
 
     // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
     // index.
