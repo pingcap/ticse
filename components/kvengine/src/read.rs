@@ -4353,8 +4353,8 @@ mod tests {
         read::{MEM_DATA_FORMAT_V2, ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION},
         shard::{ShardDataBuilder, get_shard_property, set_shard_property},
         table::{
-            self, ChecksumType, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction,
-            TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+            self, ChecksumType, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx,
+            TxnFile, TxnFileId,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -4694,13 +4694,8 @@ mod tests {
             Arc::new(EncryptionKeyManager::new()),
         );
         let chunk_id = 77;
-        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
-        chunk_builder.add_entry(
-            InnerKey::from_outer_key(&lock_key),
-            OP_PUT,
-            PessimisticAction::SkipCheck,
-            b"value",
-        );
+        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        chunk_builder.add_entry(InnerKey::from_outer_key(&lock_key), OP_PUT, b"value");
         let mut chunk_data = Vec::new();
         chunk_builder.finish(&mut chunk_data);
         runtime

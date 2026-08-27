@@ -2704,6 +2704,8 @@ fn test_on_ingest_files(
     true,
     false,
     false,
+    false,
+    false,
     Some("invalid changeset"),
     false,
     callback_expect_no_error
@@ -2713,13 +2715,49 @@ fn test_on_ingest_files(
     false,
     true,
     false,
+    false,
+    false,
     Some("invalid snapshot range"),
     false,
     callback_expect_no_error
 )]
-#[case::not_leader(Follower, false, false, false, None, false, callback_expect_not_leader)]
+#[case::not_leader(
+    Follower,
+    false,
+    false,
+    false,
+    false,
+    false,
+    None,
+    false,
+    callback_expect_not_leader
+)]
 #[case::epoch_mismatch(
     Leader,
+    false,
+    false,
+    true,
+    false,
+    false,
+    None,
+    false,
+    callback_expect_epoch_not_match
+)]
+#[case::conf_ver_mismatch(
+    Leader,
+    false,
+    false,
+    false,
+    true,
+    false,
+    None,
+    false,
+    callback_expect_epoch_not_match
+)]
+#[case::pending_conf_change(
+    Leader,
+    false,
+    false,
     false,
     false,
     true,
@@ -2727,12 +2765,24 @@ fn test_on_ingest_files(
     false,
     callback_expect_epoch_not_match
 )]
-#[case::leader_success(Leader, false, false, false, None, true, callback_expect_no_error)]
+#[case::leader_success(
+    Leader,
+    false,
+    false,
+    false,
+    false,
+    false,
+    None,
+    true,
+    callback_expect_no_error
+)]
 fn test_on_restore_shard(
     #[case] role: raft::StateRole,
     #[case] invalid_command: bool,
     #[case] invalid_snap_range: bool,
     #[case] epoch_mismatch: bool,
+    #[case] conf_ver_mismatch: bool,
+    #[case] pending_conf_change: bool,
     #[case] expect_err_msg: Option<&str>,
     #[case] expect_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
@@ -2763,6 +2813,11 @@ fn test_on_restore_shard(
     region.set_start_key(encode_bytes(b"k00000"));
     region.set_end_key(encode_bytes(b"k99999"));
     fsm.peer.mut_store().set_region(region.clone());
+    let expected_conf_ver = (conf_ver_mismatch || pending_conf_change)
+        .then(|| region.get_region_epoch().get_conf_ver() + u64::from(conf_ver_mismatch));
+    if pending_conf_change {
+        fsm.peer.raft_group.raft.pending_conf_index = fsm.peer.get_store().applied_index() + 1;
+    }
 
     if !invalid_command {
         let rs = cs.mut_restore_shard();
@@ -2778,7 +2833,7 @@ fn test_on_restore_shard(
 
     let old_propose_count = raft_ctx.raft_metrics.propose.all.get();
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_restore_shard(cs, cb);
+    handler.on_restore_shard(cs, expected_conf_ver, cb);
     if role == Follower {
         assert!(
             handler

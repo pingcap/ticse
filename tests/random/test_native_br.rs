@@ -749,7 +749,13 @@ pub(crate) fn spawn_restore_keyspace(
                         FETCH_WAL_TIMEOUT
                     };
             }
-            let tolerated_err_limit = config.tolerate_err;
+            let tolerated_err_limit = if online_snapshot {
+                config
+                    .online_snapshot_max_unaligned_voter_peers
+                    .max(config.tolerate_err)
+            } else {
+                config.tolerate_err
+            };
             let online_restore_id = online_snapshot
                 .then(|| ONLINE_SNAPSHOT_RESTORE_TASK_ID.fetch_add(1, Ordering::Relaxed));
 

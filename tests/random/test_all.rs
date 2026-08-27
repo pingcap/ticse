@@ -541,15 +541,16 @@ fn prepare_cluster(
         .pd(pd_wrapper)
         .build();
     let keyspace_manager = cluster.keyspace_manager().clone();
-    let pd_control_server = TestPdControlServer::start(runtime, move |keyspace_name| {
-        keyspace_manager
-            .get_all_keyspaces()
-            .into_iter()
-            .find_map(|keyspace_id| {
-                let keyspace = keyspace_manager.get_keyspace_meta(keyspace_id)?;
-                (keyspace.name() == keyspace_name).then_some(keyspace_id)
-            })
-    });
+    let pd_control_server =
+        TestPdControlServer::start(runtime, cluster.get_pd_client(), move |keyspace_name| {
+            keyspace_manager
+                .get_all_keyspaces()
+                .into_iter()
+                .find_map(|keyspace_id| {
+                    let keyspace = keyspace_manager.get_keyspace_meta(keyspace_id)?;
+                    (keyspace.name() == keyspace_name).then_some(keyspace_id)
+                })
+        });
     if !use_builtin_dfs {
         let worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT);
         cluster.start_tikv_workers(

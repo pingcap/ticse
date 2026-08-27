@@ -53,6 +53,11 @@ use crate::{
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
+/// Minimum production start-time safety interval for DFS GC.
+///
+/// This must remain larger than online snapshot restore's recent-file retain
+/// skip interval so clock drift cannot make both sides skip the same file.
+pub const DFS_GC_MIN_START_TIME_SAFE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 pub const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
 pub const PACKED_META_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
