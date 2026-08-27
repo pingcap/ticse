@@ -253,7 +253,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -862,16 +862,17 @@ Full""",
     layout.row(
         [
             graph_panel(
-                title="Damaged files",
-                description="RocksDB damaged SST files",
+                title="Advertised Address Probe Failures",
+                description=(
+                    "The count of advertised address probe failures per TiKV instance, "
+                    "grouped by loopback, unresolved, and timeout reasons"
+                ),
                 targets=[
                     target(
-                        expr=expr_simple("tikv_rocksdb_damaged_files"),
-                        legend_format=r"{{instance}}-existed",
-                    ),
-                    target(
-                        expr=expr_simple("tikv_rocksdb_damaged_files_deleted"),
-                        legend_format=r"{{instance}}-deleted",
+                        expr=expr_simple(
+                            "tikv_server_advertise_addr_probe_failure_total"
+                        ),
+                        legend_format=r"{{instance}}-{{endpoint}}-{{reason}}",
                     ),
                 ],
             ),
@@ -3232,7 +3233,7 @@ def UnifiedReadPool() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total",
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum",
                             label_selectors=yatp_keyspace_label_selectors,
                             by_labels=yatp_keyspace_by_labels,
                         ),
@@ -3294,7 +3295,7 @@ def UnifiedReadPool() -> RowPanel:
                 targets=[
                     target(
                         expr=keyspace_task_time_per_slice_expr(
-                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total"
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum"
                         ),
                         legend_format="cpu-KSID-{{keyspace_id}}",
                     ),
@@ -3320,6 +3321,36 @@ def UnifiedReadPool() -> RowPanel:
                         legend_format="{{ instance }}",
                     ),
                 ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Keyspace Task Slice CPU Time P99",
+                description="P99 CPU time spent in one YATP read-pool task slice for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_avg=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+            graph_panel_histogram_quantiles(
+                title="Keyspace Task Slice Schedule Interval P99",
+                description="P99 interval from the later of the previous pop and current enqueue to the current task-slice pop for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_avg=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
             ),
         ]
     )

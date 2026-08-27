@@ -6484,7 +6484,7 @@ pub mod tests {
             },
         ];
         let mut rejected = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
-        assert!(block_on(accessor.read_selected(&duplicate_slots, &mut rejected)).is_err());
+        block_on(accessor.read_selected(&duplicate_slots, &mut rejected)).unwrap_err();
     }
 
     #[test]

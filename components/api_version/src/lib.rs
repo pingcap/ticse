@@ -75,7 +75,11 @@ macro_rules! match_template_api_version {
 /// For example, the following code
 ///
 /// ```ignore
-/// let encoded_key = dispatch_api_version(api_version, API::encode_raw_key(key));
+/// let encoded_key = dispatch_api_version!(
+///     api_version,
+///     API::encode_raw_key(key),
+///     return Err("API V3 is not supported"),
+/// );
 /// ```
 ///
 /// generates
@@ -85,11 +89,12 @@ macro_rules! match_template_api_version {
 ///     ApiVersion::V1 => ApiV1::encode_raw_key(key),
 ///     ApiVersion::V1ttl => ApiV1Ttl::encode_raw_key(key),
 ///     ApiVersion::V2 => ApiV2::encode_raw_key(key),
+///     ApiVersion::V3 => return Err("API V3 is not supported"),
 /// };
 /// ```
 #[macro_export]
 macro_rules! dispatch_api_version {
-    ($api_version:expr, $e:expr) => {
+    ($api_version:expr, $e:expr, $v3:expr) => {
         $crate::match_template! {
             API = [
                 V1 => $crate::ApiV1,
@@ -98,6 +103,7 @@ macro_rules! dispatch_api_version {
             ],
             match $api_version {
                 kvproto::kvrpcpb::ApiVersion::API => $e,
+                kvproto::kvrpcpb::ApiVersion::V3 => $v3,
             }
         }
     };

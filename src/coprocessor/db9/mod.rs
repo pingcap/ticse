@@ -1775,6 +1775,7 @@ where
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 !self.req_ctx.context.get_not_fill_cache(),
+                false, // Db9 requests does not support caching, no need to check newer ts data.
             )
             .with_read_reschedule_options(self.read_reschedule_options);
             self.scanner = Some(RangesScanner::new(RangesScannerOptions {
@@ -1782,6 +1783,7 @@ where
                 ranges: db9_scanner_ranges(&self.req_ctx.ranges, self.req.get_scan().get_desc()),
                 scan_backward_in_range: self.req.get_scan().get_desc(),
                 is_key_only: false,
+                load_commit_ts: false,
                 reschedule: self.read_reschedule_options.range_scan(),
             }));
         }
@@ -1798,12 +1800,15 @@ where
             let snap = self.row_fetch_snap.take().ok_or_else(|| {
                 Error::Other("DB9 row fetch store was already initialized".to_owned())
             })?;
+
             self.row_fetch_store = Some(
                 CloudStore::new(
                     snap,
                     self.req_ctx.txn_start_ts.into_inner(),
                     self.req_ctx.bypass_locks.clone(),
                     !self.req_ctx.context.get_not_fill_cache(),
+                    false, /* Db9 requests does not support caching, no need to check newer ts
+                            * data. */
                 )
                 .with_read_reschedule_options(self.read_reschedule_options),
             );

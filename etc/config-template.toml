@@ -54,6 +54,45 @@
 ## Minimum interval between two auto dumps.
 # min-dump-interval = "10m"
 
+[quota]
+## Legacy instance-wide CPU and bandwidth quota. It is available only when
+## `readpool.unified.keyspace-fairness.enabled` is false. With fairness enabled,
+## non-default settings are ignored with a warning and no quota runtime or
+## online config manager is created.
+## CPU quota for foreground requests in millicpu. 0 means unlimited.
+# foreground-cpu-time = 0
+## Foreground write bandwidth. 0 means unlimited.
+# foreground-write-bandwidth = "0B"
+## Foreground read bandwidth. 0 means unlimited.
+# foreground-read-bandwidth = "0B"
+## CPU quota for background requests in millicpu. 0 means unlimited.
+# background-cpu-time = 0
+## Background write bandwidth. 0 means unlimited.
+# background-write-bandwidth = "0B"
+## Background read bandwidth. 0 means unlimited.
+# background-read-bandwidth = "0B"
+## Maximum delay imposed for one sample.
+# max-delay-duration = "500ms"
+## Whether to enable legacy quota auto tuning.
+# enable-auto-tune = false
+
+[overload]
+## Legacy transaction-level coprocessor overload protection. It is available
+## only when `readpool.unified.keyspace-fairness.enabled` is false. With
+## fairness enabled, `enable = true` is ignored with a warning and neither the
+## worker nor its online config manager is created.
+# enable = false
+## Cumulative processed-key threshold for marking a transaction overloaded.
+# max-keys = 200000000
+## Cumulative processed-data threshold for marking a transaction overloaded.
+# max-data-size = "16GB"
+## Ignore tasks below this processed-key count in one processing interval.
+# discard-keys = 10000
+## Interval for aggregating and classifying coprocessor task statistics.
+# process-interval = "30s"
+## Expire unfinished task statistics older than this duration.
+# task-expire = "10m"
+
 [log]
 ## Log levels: debug, info, warn, error, fatal.
 ## Note that `debug` is only available in development builds.
@@ -110,6 +149,8 @@
 # use-tokio = false
 
 ## Whether to enable keyspace-level metrics for the YATP read pool.
+## This is independent of keyspace fairness and disabled by default to avoid
+## creating one persistent metric series per keyspace.
 # enable-yatp-keyspace-metrics = false
 
 [readpool.unified.keyspace-fairness]
@@ -209,6 +250,10 @@
 ## Set the maximum number of worker threads for the status report HTTP service.
 # status-thread-pool-size = 1
 
+## Maximum number of concurrent `/dfs/<file_id>` read responses.
+## This value can be updated online; excess requests return HTTP 503.
+# dfs-file-read-concurrency = 64
+
 ## Compression type for gRPC channel: none, deflate or gzip.
 # grpc-compression-type = "none"
 
@@ -290,8 +335,8 @@
 ## the BatchGet loop.
 # batch-get-fairness-checkpoint-keys = 32
 
-## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
-## checkpoints owned by CloudStore.
+## Number of physical iterator entries between cooperative checkpoints in bottom-level CloudStore
+## scans and the storage-backed KV ScanLock path. Set to 0 to disable checkpoints in both paths.
 # cloud-store-fair-cpu-checkpoint-entries = 512
 
 ## The number of slots in Scheduler latches, which controls write concurrency.
@@ -1305,8 +1350,29 @@
 ## Interval for collecting resource statistics.
 # stats-interval = "1s"
 
+## Limiter timeout when waiting for tokens.
+# limiter-timeout = "2s"
+
 ## Interval for recording limiter statistics.
 # limiter-stats-interval = "1s"
+
+## Smoothing factor for read limiter adjustments (0.0 - 1.0).
+# smoothing-factor = 0.9
+
+## Ratio of active keyspace quota to total quota.
+# active-quota-ratio = 0.8
+
+## Minimum quota ratio for throttled keyspaces.
+# min-quota-ratio = 0.01
+
+## Severity-stressed factor for read limiting.
+# severity-stressed-factor = 1.0
+
+## Severity-critical factor for read limiting.
+# severity-critical-factor = 1.0
+
+## Severity-exhausted factor for read limiting.
+# severity-exhausted-factor = 1.0
 
 ## CPU usage threshold for stressed severity.
 # severity-threshold-stressed = 0.7
@@ -1323,16 +1389,34 @@
 ## Keyspace IDs to ignore for resource control.
 # ignore-keyspace-ids = "[]"
 
+## Enable the legacy adaptive per-keyspace QPS/bytes scan limiter used by
+## Starter. This is separate from the newer CPU-token throttle and read-pool
+## keyspace fairness. Keep it false for RC-enabled Essential/Premium tiers.
+## Avoid enabling it together with resource-control.cpu-throttle.enabled,
+## because requests can be throttled by both mechanisms.
+# read-enabled = false
+
 ## Maximum CPU ratio for read operations.
-## This is a startup-only setting because it sizes the CPU token bucket and is
-## also the denominator used by the legacy admission path. Online config rejects
-## changes to it; change the static configuration and restart the process.
-## When keyspace fairness is enabled, its max-read-cpu-ratio setting can
-## override this ratio online for the fair read-pool path only.
+## With keyspace fairness disabled, the legacy read limiter immediately uses
+## online updates, matching the pre-fairness behavior; an existing global token
+## bucket is not resized. With keyspace fairness enabled, this ratio is a
+## startup bucket anchor and changes require restart. The fairness-specific
+## max-read-cpu-ratio setting can override it online for the fair path only.
 # max-read-cpu-ratio = 0.6
+
+## Factor for maximum read bytes per core per second.
+# max-read-bytes-factor = 1.0
 
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
+
+## Maximum wait time for the legacy read limiter. Startup preserves the
+## historical 50ms limit; an online update applies a different configured value.
+# max-read-wait-time = "50ms"
+
+## Enable adaptive QPS/bytes limit calculation for the legacy read limiter.
+## This has no enforcement effect while read-enabled is false.
+# enable-qps-bytes-limiter = true
 
 ## Enable or disable transfer leader throttling.
 # transfer-leader-enabled = false
@@ -1344,6 +1428,8 @@
 
 [resource-control.cpu-throttle]
 ## Enable or disable CPU throttling feature (requires enabled = true).
+## Avoid enabling it together with resource-control.read-enabled, because
+## requests can be throttled by both mechanisms.
 # enabled = false
 
 ## Global CPU quota in millicores (1000 millicores = 1 CPU core).
@@ -1425,9 +1511,9 @@
 # enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# A shorter interval reduces token-wait latency while burst-window keeps the
-# maximum accumulated tokens independent of the refill cadence.
-# Restart required.
+## A shorter interval reduces token-wait latency while burst-window keeps the
+## maximum accumulated tokens independent of the refill cadence.
+## Restart required.
 # refill-interval = "10ms"
 
 ## Maximum duration of CPU tokens retained by a bucket.

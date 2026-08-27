@@ -6,13 +6,11 @@ use std::{marker::PhantomData, sync::Arc};
 use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
-use protobuf::Message;
 use tikv_kv::Engine;
 use tikv_util::{
     memory::HeapSize,
     time::{self, Duration, Instant},
 };
-use tipb::ResourceGroupTag;
 use txn_types::Key;
 
 use super::metrics::*;
@@ -282,15 +280,10 @@ impl<E: Engine> Tracker<E> {
 
             let source_stmt = self.req_ctx.context.get_source_stmt();
             with_tls_tracker(|tracker| {
-                let mut req_tag = ResourceGroupTag::new();
-                req_tag
-                    .merge_from_bytes(&tracker.req_info.resource_group_tag)
-                    .unwrap_or_default();
-
                 info!(#"slow_log", "slow-query";
                     "connection_id" => source_stmt.get_connection_id(),
                     "session_alias" => source_stmt.get_session_alias(),
-                    "query_digest" => hex::encode(req_tag.get_sql_digest()),
+                    "query_digest" => decode_query_digest(&tracker.req_info.resource_group_tag),
                     "region_id" => &self.req_ctx.context.get_region_id(),
                     "remote_host" => &self.req_ctx.peer,
                     "total_lifetime" => ?self.req_lifetime,
@@ -375,26 +368,30 @@ impl<E: Engine> Tracker<E> {
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 
-        let peer = self.req_ctx.context.get_peer();
-        let region_id = self.req_ctx.context.get_region_id();
-        let start_key = Key::from_raw(&self.req_ctx.lower_bound);
-        let end_key = Key::from_raw(&self.req_ctx.upper_bound);
-        let reverse_scan = self.req_ctx.is_desc_scan.unwrap_or_default();
+        // Only collect read query and flow statistics for user-facing
+        // select/index requests. Transient scans such as analyze and checksum
+        // must not feed PD flow accounting or load-based split sampling.
+        // Ported from tikv#15406.
+        if is_user_read_req(self.req_tag) {
+            let region_id = self.req_ctx.context.get_region_id();
+            let start_key = Key::from_raw(&self.req_ctx.lower_bound);
+            let end_key = Key::from_raw(&self.req_ctx.upper_bound);
+            let reverse_scan = self.req_ctx.is_desc_scan.unwrap_or_default();
 
-        tls_collect_query(
-            region_id,
-            peer,
-            start_key.as_encoded(),
-            end_key.as_encoded(),
-            reverse_scan,
-        );
-        tls_collect_read_flow(
-            self.req_ctx.context.get_region_id(),
-            Some(start_key.as_encoded()),
-            Some(end_key.as_encoded()),
-            &total_storage_stats,
-            self.buckets.as_ref(),
-        );
+            tls_collect_query(
+                region_id,
+                start_key.as_encoded(),
+                end_key.as_encoded(),
+                reverse_scan,
+            );
+            tls_collect_read_flow(
+                region_id,
+                Some(start_key.as_encoded()),
+                Some(end_key.as_encoded()),
+                &total_storage_stats,
+                self.buckets.as_ref(),
+            );
+        }
         self.current_stage = TrackerState::Tracked;
     }
 }
@@ -474,7 +471,7 @@ mod tests {
             inner.into()
         };
         let mut track: Tracker<BTreeEngine> =
-            Tracker::new(req_ctx, ReqTag::test, Duration::default());
+            Tracker::new(req_ctx, ReqTag::select, Duration::default());
         let mut bucket = BucketMeta::default();
         bucket.region_id = 1;
         bucket.version = 1;
@@ -516,6 +513,53 @@ mod tests {
                     .stats
                     .read_keys
             );
+            let metrics = m.borrow();
+            let region_info = &metrics.local_read_stats().region_infos[&1];
+            assert_eq!(region_info.query_stats.get_read_query_num(), 1);
+            assert!(region_info.key_ranges.is_empty());
+            assert_eq!(region_info.key_ranges.capacity(), 0);
+        });
+    }
+
+    // Transient reads such as analyze and checksum must not feed PD flow
+    // accounting or load-based split sampling.
+    #[test]
+    fn test_track_skips_read_stats_for_transient_reqs() {
+        for req_tag in [
+            ReqTag::analyze_table,
+            ReqTag::analyze_index,
+            ReqTag::analyze_full_sampling,
+            ReqTag::checksum_table,
+            ReqTag::checksum_index,
+        ] {
+            let mut context = kvrpcpb::Context::default();
+            context.set_region_id(1);
+
+            let req_ctx: ReqContext = ReqContextInner::new(
+                context,
+                vec![],
+                Duration::from_secs(0),
+                None,
+                None,
+                TimeStamp::max(),
+                None,
+                None,
+            )
+            .into();
+            let mut track: Tracker<BTreeEngine> =
+                Tracker::new(req_ctx, req_tag, Duration::default());
+
+            let mut stat = Statistics::default();
+            stat.write.flow_stats.read_keys = 10;
+            track.total_storage_stats = stat;
+
+            track.track();
+            drop(track);
+        }
+        TLS_COP_METRICS.with(|m| {
+            let metrics = m.borrow();
+            assert!(metrics.local_read_stats().region_infos.is_empty());
+            assert!(metrics.local_read_stats().region_buckets.is_empty());
         });
     }
 }
