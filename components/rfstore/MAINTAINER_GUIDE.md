@@ -1174,6 +1174,11 @@ Why drops are explicit.
 - Explicit counters and logs help diagnose unexpected drops.
 - rfstore also treats a stuck rfengine sync-WAL probe as a fatal zombie-store
   condition.
+- Without a secondary WAL, all fail-fast targets share one probe thread. With
+  a secondary WAL, both sync WAL dirs are probed serially on one WAL thread,
+  while raft-data and kv targets share a second thread. Successful
+  `rfengine.persist` progress vetoes either WAL probe because either writer can
+  preserve availability.
 - When kvengine local dirs live on mounts independent from rfengine, rfstore
   also probes those kv dirs separately with a write+sync pattern, and only
   accepts recent same-dir local publish progress as a veto.
@@ -1182,9 +1187,9 @@ Why drops are explicit.
   veto timestamp. The timestamp source itself is still target-specific:
   raft WAL uses successful `rfengine.persist`, kv uses same-dir local
   temp-file publish progress, and raft data uses successful async WAL sync.
-- The repeated-failure timeout is measured from the last successful probe. If a
-  target has never completed one, the timeout starts at monitor initialization
-  so a disk that is already broken at startup still reaches fail-fast.
+- A target cannot trigger fail-fast until its synthetic probe has succeeded at
+  least once. Disabling and re-enabling the monitor clears that eligibility, so
+  stale success or failure state cannot cross the disabled period.
 - Instead of attempting graceful shutdown, the fail-fast monitor panics so the
   panic hook can terminate the process promptly.
 
@@ -1346,8 +1351,8 @@ How to use these metrics.
 - Repeated slow raft ready logs often indicate expensive preprocessing or IO backpressure.
 - Spikes in lock cache metrics can hint at transaction or lock cleanup issues.
 - Repeated fail-fast veto logs mean the direct disk probe looks bad but recent
-  sync-backed work is still completing on that same probe target, so the node
-  has not yet crossed the "no forward progress" threshold.
+  sync-backed work is still completing for that target or redundant WAL group,
+  so the node has not yet crossed the "no forward progress" threshold.
 
 ## Detailed event sequences
 This section provides step by step flows for complex operations.

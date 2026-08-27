@@ -34,9 +34,7 @@ impl ProbeState {
     fn new() -> Self {
         Self {
             current_probe_started_at: None,
-            // Seed the repeated-failure window from monitor initialization so a
-            // disk that is already broken at startup can still reach fail-fast.
-            last_success_at: Some(Instant::now()),
+            last_success_at: None,
             failure_count_since_last_success: 0,
         }
     }
@@ -58,6 +56,17 @@ impl ProbeState {
     fn finish_probe_failure(&mut self) {
         self.current_probe_started_at = None;
         self.failure_count_since_last_success += 1;
+    }
+
+    fn reset_failure_window(&mut self) {
+        // A new enable period must earn fail-fast eligibility with a fresh
+        // successful probe.
+        let now = Instant::now();
+        if self.current_probe_started_at.is_some() {
+            self.current_probe_started_at = Some(now);
+        }
+        self.last_success_at = None;
+        self.failure_count_since_last_success = 0;
     }
 
     fn current_probe_elapsed(&self) -> Option<Duration> {
@@ -110,6 +119,10 @@ impl ProbeRunner {
         self.state.lock().unwrap().finish_probe_failure();
     }
 
+    pub(crate) fn reset_failure_window(&self) {
+        self.state.lock().unwrap().reset_failure_window();
+    }
+
     pub(crate) fn current_probe_elapsed(&self) -> Option<Duration> {
         self.state.lock().unwrap().current_probe_elapsed()
     }
@@ -147,7 +160,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let runner = ProbeRunner::new(dir.path().join("probe.tmp"), b"payload");
 
-        assert!(runner.time_since_last_success().is_some());
+        assert!(runner.time_since_last_success().is_none());
         assert!(runner.current_probe_elapsed().is_none());
         assert!(runner.try_start_probe());
         assert!(!runner.try_start_probe());
@@ -166,5 +179,9 @@ mod tests {
         runner.finish_probe_failure();
         assert!(runner.time_since_last_success().is_some());
         assert_eq!(runner.failure_count_since_last_success(), 1);
+
+        runner.reset_failure_window();
+        assert!(runner.time_since_last_success().is_none());
+        assert_eq!(runner.failure_count_since_last_success(), 0);
     }
 }

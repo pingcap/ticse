@@ -85,6 +85,13 @@ impl RfEngine {
         Some(self.core.wal_dir())
     }
 
+    /// Returns the directories used by synchronous WAL writers.
+    pub fn sync_wal_dirs(&self) -> Vec<&Path> {
+        let mut dirs = vec![self.core.wal_dir()];
+        dirs.extend(self.core.wal_secondary_dir.as_deref());
+        dirs
+    }
+
     /// Returns the latest successful async WAL sync timestamp in monotonic
     /// milliseconds.
     #[inline]
@@ -119,6 +126,9 @@ pub struct RfEngineCore {
     /// well (e.g. compaction and backup). This setup allows `wal_sync_dir` to
     /// use dedicated IOPS for writes, reducing tail latency.
     pub wal_sync_dir: Option<PathBuf>,
+
+    /// An optional directory for the secondary synchronous WAL writer.
+    wal_secondary_dir: Option<PathBuf>,
 
     /// The sync WAL writer.
     pub(crate) writer: Mutex<WalWriterExt>,
@@ -275,6 +285,7 @@ impl RfEngineCore {
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
+            wal_secondary_dir,
             peers: RaftPeers::new(dir.to_path_buf(), peer_rlog_files.clone()),
             dependants: Default::default(),
             writer: Mutex::new(writer_ext),

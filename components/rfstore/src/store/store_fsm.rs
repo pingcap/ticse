@@ -402,13 +402,21 @@ impl RaftBatchSystem {
 
         // Build one symmetric target list for the fail-fast monitor while
         // keeping the producer-side differences explicit:
-        // - raft WAL carries the `rfengine.persist` progress veto
+        // - all sync WAL dirs share the aggregate `rfengine.persist` progress veto
         // - raft data is probed only when it lives on a different mount
         // - kv contributes one target per independent local dir
-        let mut fail_fast_targets = vec![FailFastTarget::raft_wal(
-            rf_wal_dir.unwrap().to_path_buf(),
-            last_raft_append_success_at_millis.clone(),
-        )];
+        let mut fail_fast_targets = ctx
+            .engines
+            .raft
+            .sync_wal_dirs()
+            .into_iter()
+            .map(|dir| {
+                FailFastTarget::raft_wal(
+                    dir.to_path_buf(),
+                    last_raft_append_success_at_millis.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
         if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
             fail_fast_targets.push(FailFastTarget::raft_data(
                 rfdb_dir.unwrap().to_path_buf(),

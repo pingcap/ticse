@@ -24,7 +24,7 @@ const FAIL_FAST_LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_THREAD_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_PAYLOAD: &[u8] = b"rfstore disk fail fast probe";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeKind {
     RaftWal,
     RaftData,
@@ -77,8 +77,8 @@ pub(crate) struct FailFastTarget {
 }
 
 impl FailFastTarget {
-    /// The primary raft fail-fast target. Recent successful `rfengine.persist`
-    /// may veto fail-fast here.
+    /// One synchronous WAL target. Recent successful `rfengine.persist` may
+    /// veto fail-fast for either WAL target in a double-writer setup.
     pub(crate) fn raft_wal(dir: PathBuf, last_progress_at_millis: Arc<AtomicU64>) -> Self {
         Self {
             kind: ProbeKind::RaftWal,
@@ -210,6 +210,28 @@ fn spawn_probe_thread(
     Ok((handle, exit_rx))
 }
 
+type ProbeThread = (JoinHandle<()>, Receiver<()>);
+
+fn probe_thread_groups(targets: &[ProbeTarget]) -> Vec<(&'static str, Vec<ProbeTarget>)> {
+    let wal_target_count = targets
+        .iter()
+        .filter(|target| target.kind == ProbeKind::RaftWal)
+        .count();
+    if wal_target_count < 2 {
+        return vec![("rfstore-fail-fast-probe", targets.to_vec())];
+    }
+
+    let (wal_targets, other_targets): (Vec<_>, Vec<_>) = targets
+        .iter()
+        .cloned()
+        .partition(|target| target.kind == ProbeKind::RaftWal);
+    let mut groups = vec![("rfstore-fail-fast-wal-probe", wal_targets)];
+    if !other_targets.is_empty() {
+        groups.push(("rfstore-fail-fast-disk-probe", other_targets));
+    }
+    groups
+}
+
 fn should_fail_fast(target: &ProbeTarget, timeout: Duration) -> bool {
     let current_probe_elapsed = target.probe.current_probe_elapsed();
     let stuck_log_threshold = timeout / 2;
@@ -223,6 +245,12 @@ fn should_fail_fast(target: &ProbeTarget, timeout: Duration) -> bool {
             "path" => %target.probe.path().display(),
             "elapsed" => ?elapsed,
         );
+    }
+
+    // A probe must prove that it is configured correctly before it can make
+    // the process fail fast.
+    if target.probe.time_since_last_success().is_none() {
+        return false;
     }
 
     // The checker only cares whether the target has observed recent forward
@@ -262,8 +290,7 @@ fn should_fail_fast(target: &ProbeTarget, timeout: Duration) -> bool {
 pub struct FailFastMonitor {
     stop: Arc<AtomicBool>,
     targets: Vec<ProbeTarget>,
-    probe_thread_handle: Mutex<Option<JoinHandle<()>>>,
-    probe_thread_exit_rx: Mutex<Option<Receiver<()>>>,
+    probe_threads: Mutex<Vec<ProbeThread>>,
 }
 
 impl FailFastMonitor {
@@ -280,23 +307,39 @@ impl FailFastMonitor {
             .map(ProbeTarget::new)
             .collect::<Vec<_>>();
 
-        let (probe_thread_handle, probe_thread_exit_rx) = spawn_probe_thread(
-            "rfstore-fail-fast-probe",
-            cfg.clone(),
-            stop.clone(),
-            targets.clone(),
-        )?;
+        let mut probe_threads = Vec::new();
+        for (name, thread_targets) in probe_thread_groups(&targets) {
+            match spawn_probe_thread(name, cfg.clone(), stop.clone(), thread_targets) {
+                Ok(thread) => probe_threads.push(thread),
+                Err(e) => {
+                    stop.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            }
+        }
 
         let stop_for_check = stop.clone();
         let targets_for_check = targets.clone();
+        let mut fail_fast_enabled = fail_fast_timeout(&cfg.value()).is_some();
         check_worker.spawn_interval_task(PROBE_INTERVAL, move || {
             if stop_for_check.load(Ordering::Acquire) {
                 return;
             }
 
             let Some(timeout) = fail_fast_timeout(&cfg.value()) else {
+                for target in &targets_for_check {
+                    target.probe.reset_failure_window();
+                }
+                fail_fast_enabled = false;
                 return;
             };
+            if !fail_fast_enabled {
+                for target in &targets_for_check {
+                    target.probe.reset_failure_window();
+                }
+                fail_fast_enabled = true;
+                return;
+            }
 
             if targets_for_check
                 .iter()
@@ -312,27 +355,22 @@ impl FailFastMonitor {
         Ok(Self {
             stop,
             targets,
-            probe_thread_handle: Mutex::new(Some(probe_thread_handle)),
-            probe_thread_exit_rx: Mutex::new(Some(probe_thread_exit_rx)),
+            probe_threads: Mutex::new(probe_threads),
         })
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        self.try_join_probe_thread();
+        self.try_join_probe_threads();
         self.cleanup_probe_files();
     }
 
-    fn try_join_probe_thread(&self) {
-        let Some(exit_rx) = self.probe_thread_exit_rx.lock().unwrap().take() else {
-            return;
-        };
-        let Some(probe_thread_handle) = self.probe_thread_handle.lock().unwrap().take() else {
-            return;
-        };
-        if exit_rx.recv_timeout(PROBE_THREAD_STOP_TIMEOUT).is_ok() {
-            if let Err(e) = probe_thread_handle.join() {
-                warn!("fail-fast probe thread panicked during shutdown"; "err" => ?e);
+    fn try_join_probe_threads(&self) {
+        for (probe_thread_handle, exit_rx) in self.probe_threads.lock().unwrap().drain(..) {
+            if exit_rx.recv_timeout(PROBE_THREAD_STOP_TIMEOUT).is_ok() {
+                if let Err(e) = probe_thread_handle.join() {
+                    warn!("fail-fast probe thread panicked during shutdown"; "err" => ?e);
+                }
             }
         }
     }
@@ -417,11 +455,16 @@ mod tests {
     }
 
     #[test]
-    fn test_should_fail_fast_on_timeout() {
+    fn test_should_fail_fast_on_timeout_only_after_probe_success() {
         let dir = tempdir().unwrap();
         let target = new_target(ProbeKind::RaftWal, dir.path().to_path_buf(), None);
         let timeout = Duration::from_millis(10);
 
+        assert!(target.probe.try_start_probe());
+        std::thread::sleep(timeout + Duration::from_millis(5));
+        assert!(!should_fail_fast(&target, timeout));
+
+        target.probe.finish_probe_success();
         assert!(target.probe.try_start_probe());
         std::thread::sleep(timeout + Duration::from_millis(5));
         assert!(should_fail_fast(&target, timeout));
@@ -442,6 +485,15 @@ mod tests {
         target.probe.finish_probe_failure();
         std::thread::sleep(timeout + Duration::from_millis(5));
         assert!(should_fail_fast_on_repeated_failures(
+            &target.probe,
+            timeout
+        ));
+
+        target.probe.reset_failure_window();
+        assert!(target.probe.try_start_probe());
+        target.probe.finish_probe_failure();
+        std::thread::sleep(timeout + Duration::from_millis(5));
+        assert!(!should_fail_fast_on_repeated_failures(
             &target.probe,
             timeout
         ));
@@ -484,10 +536,48 @@ mod tests {
         );
         let timeout = Duration::from_millis(10);
 
+        target.probe.finish_probe_success();
         assert!(target.probe.try_start_probe());
         std::thread::sleep(timeout + Duration::from_millis(5));
         progress.store(monotonic_raw_now_millis(), Ordering::Relaxed);
 
         assert!(!should_fail_fast(&target, timeout));
+    }
+
+    #[test]
+    fn test_probe_threads_split_only_for_redundant_wal() {
+        let dir = tempdir().unwrap();
+        let progress = Arc::new(AtomicU64::new(0));
+        let primary = new_target(
+            ProbeKind::RaftWal,
+            dir.path().join("primary"),
+            Some(progress.clone()),
+        );
+        let raft_data = new_target(ProbeKind::RaftData, dir.path().join("raft-data"), None);
+        let kv = new_target(ProbeKind::Kv, dir.path().join("kv"), None);
+
+        let groups = probe_thread_groups(&[primary.clone(), raft_data.clone(), kv.clone()]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 3);
+
+        let secondary = new_target(
+            ProbeKind::RaftWal,
+            dir.path().join("secondary"),
+            Some(progress),
+        );
+        let groups = probe_thread_groups(&[primary, secondary, raft_data, kv]);
+        assert_eq!(groups.len(), 2);
+        assert!(
+            groups[0]
+                .1
+                .iter()
+                .all(|target| target.kind == ProbeKind::RaftWal)
+        );
+        assert!(
+            groups[1]
+                .1
+                .iter()
+                .all(|target| target.kind != ProbeKind::RaftWal)
+        );
     }
 }
