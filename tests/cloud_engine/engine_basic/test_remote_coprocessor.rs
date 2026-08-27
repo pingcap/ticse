@@ -2503,7 +2503,7 @@ impl DagTestContext {
     }
 }
 
-const KEYSPACE_ID: u32 = 1;
+pub(super) const KEYSPACE_ID: u32 = 1;
 
 const MEM_TABLE_SIZE: usize = 256;
 const BLOCK_SIZE: usize = 256;
@@ -2752,7 +2752,11 @@ impl<'a> DagTest<'a> {
         }
     }
 
-    fn select_all(&mut self, mut req: Request, index_id: Option<i64>) -> tipb::SelectResponse {
+    pub(super) fn select_all(
+        &mut self,
+        mut req: Request,
+        index_id: Option<i64>,
+    ) -> tipb::SelectResponse {
         let ranges = req.mut_ranges();
         for key_range in ranges.iter_mut() {
             encode_key_range(key_range);
@@ -2960,13 +2964,13 @@ fn init_with_data<'a>(
     dag_test
 }
 
-fn add_txn_prefix(key: &[u8]) -> Vec<u8> {
+pub(super) fn add_txn_prefix(key: &[u8]) -> Vec<u8> {
     let mut v = api_version::ApiV2::get_txn_keyspace_prefix(1);
     v.extend_from_slice(key);
     v
 }
 
-fn encode_key_range(key_range: &mut coppb::KeyRange) {
+pub(super) fn encode_key_range(key_range: &mut coppb::KeyRange) {
     key_range.set_start(add_txn_prefix(key_range.get_start()));
     key_range.set_end(add_txn_prefix(key_range.get_end()));
 }

@@ -9,8 +9,8 @@ use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use tikv_util::{Either, txn_debug};
 use txn_types::{
-    Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, Write, WriteType,
-    is_short_value,
+    Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, ValueEntry, Write,
+    WriteType, is_short_value,
 };
 
 use crate::storage::{
@@ -122,6 +122,68 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         Ok(result)
     }
 
+    #[maybe_async]
+    async fn incremental_get_entry(
+        &mut self,
+        user_key: &Key,
+        load_commit_ts: bool,
+    ) -> Result<Option<ValueEntry>> {
+        txn_debug!(
+            trace_event::types::Category::ReadDetails,
+            "CloudStore::incremental_get_entry entry";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "load_commit_ts" => load_commit_ts
+        );
+
+        let item = Self::get_inner(
+            user_key,
+            &self.snapshot,
+            self.start_ts,
+            &self.bypass_locks,
+            &mut self.stats,
+            self.value_cache.as_ref(),
+            &mut self.incremental_get_met_newer_ts_data,
+        )
+        .await?;
+
+        let result = if item.value_len() > 0 {
+            let commit_ts = if load_commit_ts {
+                if item.user_meta_len() == 0 {
+                    return Err(ErrorInner::Other(box_err!(
+                        "CloudStore visible value is missing user metadata"
+                    ))
+                    .into());
+                }
+                Some(TimeStamp::new(
+                    UserMeta::from_slice(item.user_meta()).commit_ts,
+                ))
+            } else {
+                None
+            };
+            Some(ValueEntry::new(item.get_value().to_vec(), commit_ts))
+        } else {
+            None
+        };
+
+        txn_debug!(
+            trace_event::types::Category::ReadDetails,
+            "CloudStore::incremental_get_entry result";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "result" => ?result
+                .as_ref()
+                .map(|entry| log_wrappers::Value::value(&entry.value)),
+            "commit_ts" => ?result.as_ref().and_then(|entry| entry.commit_ts)
+        );
+
+        Ok(result)
+    }
+
     fn incremental_get_take_statistics(&mut self) -> Statistics {
         std::mem::take(&mut self.stats)
     }
@@ -158,6 +220,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         desc: bool,
         _key_only: bool,
         check_has_newer_ts_data: bool,
+        load_commit_ts: bool,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<Self::Scanner> {
@@ -177,6 +240,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             upper_bound,
             false,
             check_has_newer_ts_data,
+            load_commit_ts,
         )
         .await
     }
@@ -438,6 +502,7 @@ impl<S: Snapshot> CloudStore<S> {
         upper_bound: Option<Key>,
         output_delete: bool,
         check_has_newer_ts_data: bool,
+        load_commit_ts: bool,
     ) -> Result<CloudStoreScanner> {
         tikv_util::set_current_region(self.snapshot.get_id());
         let scanner = CloudStoreScanner::new(
@@ -450,6 +515,7 @@ impl<S: Snapshot> CloudStore<S> {
             upper_bound,
             output_delete,
             check_has_newer_ts_data,
+            load_commit_ts,
         )
         .await?;
         Ok(scanner.with_read_reschedule_options(self.read_reschedule_options))
@@ -912,6 +978,7 @@ pub struct CloudStoreScanner {
     upper_bound: Bytes,
     output_delete: bool,
     met_newer_ts_data: NewerTsCheckState,
+    load_commit_ts: bool,
     fair_cpu_checkpoint_entries: usize,
 }
 
@@ -927,6 +994,7 @@ impl CloudStoreScanner {
         upper_bound: Option<Key>,
         output_delete: bool,
         check_has_newer_ts_data: bool,
+        load_commit_ts: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
         let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
@@ -950,6 +1018,7 @@ impl CloudStoreScanner {
             } else {
                 NewerTsCheckState::Unknown
             },
+            load_commit_ts,
             fair_cpu_checkpoint_entries: ReadRescheduleOptions::default()
                 .cloud_store_fair_cpu_checkpoint_entries,
         })
@@ -1093,6 +1162,32 @@ impl super::Scanner for CloudStoreScanner {
         Ok(result)
     }
 
+    #[maybe_async]
+    async fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>> {
+        let result = self.next_inner().await?.map(|(key, user_meta, value)| {
+            let commit_ts = self
+                .load_commit_ts
+                .then(|| TimeStamp::new(user_meta.commit_ts));
+            (key, ValueEntry::new(value, commit_ts))
+        });
+
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStoreScanner::next_entry";
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snap.get_keyspace_id(),
+            "region_id" => self.snap.get_id(),
+            "result" => ?result.as_ref().map(|(key, entry)| {
+                (
+                    key,
+                    log_wrappers::Value::value(&entry.value),
+                    entry.commit_ts,
+                )
+            })
+        );
+
+        Ok(result)
+    }
+
     fn is_snapshot_sync(&self) -> bool {
         self.snap.is_sync()
     }
@@ -1121,6 +1216,7 @@ impl super::Scanner for CloudStoreScanner {
     fn reset_range(
         &mut self,
         desc: bool,
+        load_commit_ts: bool,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<bool> {
@@ -1130,6 +1226,7 @@ impl super::Scanner for CloudStoreScanner {
         let (lower_bound, upper_bound) = verify_range(&self.snap, lower_bound, upper_bound)?;
         self.lower_bound = lower_bound;
         self.upper_bound = upper_bound;
+        self.load_commit_ts = load_commit_ts;
         self.is_started = false;
         Ok(true)
     }
@@ -1184,7 +1281,7 @@ impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
         _after_ts: TimeStamp,
         output_delete: bool,
     ) -> Result<Self::Scanner> {
-        self.scanner_inner(false, lower_bound, upper_bound, output_delete, false)
+        self.scanner_inner(false, lower_bound, upper_bound, output_delete, false, false)
     }
 }
 
@@ -1364,6 +1461,7 @@ mod tests {
             Some(Key::from_raw(&kb.i_to_outer_key(upper))),
             false,
             check_has_newer_ts_data,
+            false,
         )
         .unwrap()
     }
@@ -1579,6 +1677,7 @@ mod tests {
             )),
             false,
             false,
+            false,
         ))
         .unwrap();
         scanner.fair_cpu_checkpoint_entries = CHECKPOINT_ENTRIES;
@@ -1702,6 +1801,7 @@ mod tests {
             u64::MAX,
             Some(Key::from_raw(&active_key)),
             Some(Key::from_raw(&kb.i_to_outer_key(106))),
+            false,
             false,
             false,
         )

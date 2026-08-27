@@ -589,7 +589,7 @@ async fn handle_remote_coprocessor(
         return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
     }
     let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
+    let keyspace_id = cop_ctx.get_keyspace_id();
     let handle_start = Instant::now_coarse();
     let tag = get_cop_req_tag(&cop_req);
     if ctx.config.black_list.rejects_request(&cop_req) {
@@ -889,7 +889,7 @@ fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
 
 pub fn get_cop_req_tag(cop_req: &kvproto::coprocessor::Request) -> String {
     let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
+    let keyspace_id = cop_ctx.get_keyspace_id();
     let start_ts = cop_req.get_start_ts();
     let req_type = cop_req.get_tp();
     let req_type_str = match req_type {
