@@ -29,12 +29,17 @@ pub struct KvEngineConfigManager {
 
 #[derive(Default)]
 struct IaSideEffects {
-    cache_capacity: Option<(AbsoluteOrPercentSize, AbsoluteOrPercentSize)>,
+    cache_capacity: Option<CacheCapacityUpdate>,
     remote_read_max_throughput: Option<ReadableSize>,
     local_write_max_throughput: Option<ReadableSize>,
     transition_max_throughput: Option<ReadableSize>,
     transition_max_regions: Option<usize>,
     transition_wait_timeout: Option<ReadableDuration>,
+}
+
+struct CacheCapacityUpdate {
+    mem_cap: Option<AbsoluteOrPercentSize>,
+    disk_cap: Option<AbsoluteOrPercentSize>,
 }
 
 impl KvEngineConfigManager {
@@ -113,8 +118,10 @@ impl KvEngineConfigManager {
             .into());
         }
         Ok(Some(IaSideEffects {
-            cache_capacity: (mem_cap_changed || disk_cap_changed)
-                .then_some((new_config.ia.mem_cap, new_config.ia.disk_cap)),
+            cache_capacity: (mem_cap_changed || disk_cap_changed).then_some(CacheCapacityUpdate {
+                mem_cap: mem_cap_changed.then_some(new_config.ia.mem_cap),
+                disk_cap: disk_cap_changed.then_some(new_config.ia.disk_cap),
+            }),
             remote_read_max_throughput,
             local_write_max_throughput,
             transition_max_throughput,
@@ -126,8 +133,8 @@ impl KvEngineConfigManager {
     fn apply_ia_side_effects(&self, side_effects: IaSideEffects) -> CfgResult<()> {
         match &self.ia_ctx {
             IaCtx::Enabled(ia_mgr, _) => {
-                if let Some((mem_cap, disk_cap)) = side_effects.cache_capacity {
-                    ia_mgr.update_cache_capacity(mem_cap, disk_cap)?;
+                if let Some(update) = &side_effects.cache_capacity {
+                    ia_mgr.update_cache_capacity(update.mem_cap, update.disk_cap)?;
                 }
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
                     ia_mgr.update_remote_read_rate_limit(max_throughput);
@@ -323,9 +330,14 @@ mod tests {
         let mut new_config = config.clone();
         new_config.ia.disk_cap = 900_u64.into();
         let disk_only_change = config.diff(&new_config);
-        KvEngineConfigManager::collect_ia_side_effects(&disk_only_change, &new_config)
-            .unwrap()
-            .unwrap();
+        let disk_only =
+            KvEngineConfigManager::collect_ia_side_effects(&disk_only_change, &new_config)
+                .unwrap()
+                .unwrap()
+                .cache_capacity
+                .unwrap();
+        assert!(disk_only.mem_cap.is_none());
+        assert_eq!(disk_only.disk_cap, Some(900_u64.into()));
 
         new_config = config.clone();
         new_config.ia.mem_cap = 63_u64.into();
@@ -337,9 +349,14 @@ mod tests {
 
         new_config.ia.mem_cap = 64_u64.into();
         let at_floor_change = config.diff(&new_config);
-        KvEngineConfigManager::collect_ia_side_effects(&at_floor_change, &new_config)
-            .unwrap()
-            .unwrap();
+        let mem_only =
+            KvEngineConfigManager::collect_ia_side_effects(&at_floor_change, &new_config)
+                .unwrap()
+                .unwrap()
+                .cache_capacity
+                .unwrap();
+        assert_eq!(mem_only.mem_cap, Some(64_u64.into()));
+        assert!(mem_only.disk_cap.is_none());
     }
 
     #[test]

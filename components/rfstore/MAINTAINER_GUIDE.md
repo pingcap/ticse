@@ -939,9 +939,11 @@ Store maintenance ticks.
 - Safe ts updates are issued at fixed intervals.
 - Local file GC runs periodically to reclaim disk space.
 - The storage-stats task runs once during startup and then periodically. When
-  IA is enabled, it refreshes a percentage disk cache limit from the IA paths
-  before reporting the latest IA data size. Refresh failures keep the previous
-  limit and do not block the data-size report.
+  IA is enabled, it samples the physical capacity of the IA paths before
+  reporting the latest IA data size. The IA manager caches that sample for
+  online capacity updates and applies it immediately when `disk-cap` is a
+  percentage. Refresh failures keep the previous sample and limit and do not
+  block the data-size report.
 
 ## Security and encryption
 rfstore integrates with encryption for user data.

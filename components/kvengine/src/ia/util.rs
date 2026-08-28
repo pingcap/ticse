@@ -20,7 +20,7 @@ use online_config::OnlineConfig;
 use quick_cache::sync::{Cache, GuardResult};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    sys::SysQuota,
+    sys::{SysQuota, disk},
 };
 
 use crate::{
@@ -381,12 +381,19 @@ impl IaCapacity {
                         })?;
                     }
                 }
-                let disk_cap = disk_cap
-                    .as_disks_size(&local_dirs)
-                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?;
+                let (disk_cap, initial_disk_total_capacity) = match disk_cap {
+                    AbsoluteOrPercentSize::Abs(size) => (size.0, None),
+                    AbsoluteOrPercentSize::Percent(_) => {
+                        let (total, _) = disk::get_disks_stats(&local_dirs).map_err(|err| {
+                            Error::Io(format!("get disks capacity failed: {err:?}"))
+                        })?;
+                        (disk_cap.absolute(total), Some(total))
+                    }
+                };
                 options.main_queue.paths = local_dirs;
                 options.main_queue.cap = disk_cap as i64;
                 options.configured_disk_cap = Some(configured_disk_cap);
+                options.initial_disk_total_capacity = initial_disk_total_capacity;
             }
         }
         Ok(())
@@ -566,6 +573,7 @@ impl IaManagerOptionsBuilder {
             small_queue: QueueOptions::default(),
             main_queue: QueueOptions::default(),
             configured_disk_cap: None,
+            initial_disk_total_capacity: None,
             segment_size,
             freq_update_interval,
             dfs_concurrency,
