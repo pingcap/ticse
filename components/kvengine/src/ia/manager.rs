@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -277,7 +277,6 @@ impl IaManagerOptions {
 }
 
 struct CacheCapacityState {
-    ratio: f64,
     total_data_size: Option<u64>,
 }
 
@@ -345,8 +344,9 @@ impl IaManager {
             Arc::new(Semaphore::new(local_segment_memory_cap as usize));
         let small_queue_max_cap = opts.small_queue.cap;
         let main_queue_max_cap = opts.main_queue.cap;
+        let cache_capacity_ratio_bits =
+            AtomicU64::new(opts.cache_cap_to_total_data_size_ratio.to_bits());
         let cache_capacity_state = CacheCapacityState {
-            ratio: opts.cache_cap_to_total_data_size_ratio,
             total_data_size: None,
         };
 
@@ -359,6 +359,7 @@ impl IaManager {
             loading_segments: Default::default(),
             segments,
             table_metas: Default::default(),
+            cache_capacity_ratio_bits,
             cache_capacity_state: Mutex::new(cache_capacity_state),
             small_queue_cap,
             main_queue_cap,
@@ -394,7 +395,7 @@ impl IaManager {
         self.core.update_cache_capacity(mem_cap, disk_cap)
     }
 
-    /// Update the ratio used by the next local IA data-size notification.
+    /// Update the ratio used by a subsequent local IA data-size notification.
     pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
         self.core.update_cache_capacity_ratio(ratio)
     }
@@ -420,8 +421,12 @@ pub struct IaManagerCore {
 
     table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
 
-    // Serializes the data-size sample, ratio, and all queue-capacity updates so
-    // each notification computes live caps from one consistent state.
+    // The ratio is independent of the capacity-update lock. An in-flight data-
+    // size notification may use the previous value and delay the update by one
+    // reporting interval, which is acceptable for this control-plane setting.
+    cache_capacity_ratio_bits: AtomicU64,
+
+    // Serializes the data-size sample and all queue-capacity update writers.
     cache_capacity_state: Mutex<CacheCapacityState>,
 
     // Live S3-FIFO queue capacities after dynamic adjustment. Unlike the max
@@ -946,7 +951,8 @@ impl IaManagerCore {
     pub fn notify_total_data_size(&self, total_data_size: u64) {
         let mut state = self.cache_capacity_state.lock();
         state.total_data_size = Some(total_data_size);
-        let desired_main_queue_cap = Self::desired_main_queue_cap(total_data_size, state.ratio);
+        let desired_main_queue_cap =
+            Self::desired_main_queue_cap(total_data_size, self.cache_capacity_ratio());
         self.adjust_queue_cap_locked(desired_main_queue_cap);
         drop(state);
         self.persist_manifest();
@@ -970,16 +976,21 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Update the IA cache ratio used by the next data-size notification.
+    /// Update the IA cache ratio used by a subsequent data-size notification.
     pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
         validate_cache_capacity_ratio(ratio)?;
 
-        let old_ratio = {
-            let mut state = self.cache_capacity_state.lock();
-            std::mem::replace(&mut state.ratio, ratio)
-        };
+        let old_ratio = f64::from_bits(
+            self.cache_capacity_ratio_bits
+                .swap(ratio.to_bits(), Ordering::Relaxed),
+        );
         info!("update IA cache capacity ratio: {}->{}", old_ratio, ratio);
         Ok(())
+    }
+
+    #[inline]
+    fn cache_capacity_ratio(&self) -> f64 {
+        f64::from_bits(self.cache_capacity_ratio_bits.load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -1030,7 +1041,8 @@ impl IaManagerCore {
                     .min(main_queue_max_cap),
             )
         } else if let Some(total_data_size) = state.total_data_size {
-            let desired_main_queue_cap = Self::desired_main_queue_cap(total_data_size, state.ratio);
+            let desired_main_queue_cap =
+                Self::desired_main_queue_cap(total_data_size, self.cache_capacity_ratio());
             self.calc_queue_caps(desired_main_queue_cap)
         } else {
             (small_queue_max_cap, main_queue_max_cap)
@@ -2325,8 +2337,7 @@ pub mod tests {
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
     }
 
-    #[test]
-    fn test_cache_capacity_ratio_applies_on_data_size_notification() {
+    fn new_cache_capacity_test_manager() -> IaManager {
         const MIB: u64 = tikv_util::config::MIB;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2352,7 +2363,34 @@ pub mod tests {
             .cache_cap_to_total_data_size_ratio(1.0)
             .build()
             .unwrap();
-        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+        IaManager::new(options, fs, None, runtime.into()).unwrap()
+    }
+
+    #[test]
+    fn test_cache_capacity_ratio_update_does_not_wait_for_capacity_lock() {
+        let mgr = new_cache_capacity_test_manager();
+
+        // A ratio update does not wait for an in-flight capacity writer. The
+        // writer may use the previous ratio, and a later notification applies
+        // the new value.
+        let capacity_guard = mgr.core.cache_capacity_state.lock();
+        let mgr_for_update = mgr.clone();
+        let (updated_tx, updated_rx) = std::sync::mpsc::channel();
+        let update_handle = std::thread::spawn(move || {
+            mgr_for_update.update_cache_capacity_ratio(0.5).unwrap();
+            updated_tx.send(()).unwrap();
+        });
+        let update_result = updated_rx.recv_timeout(Duration::from_secs(1));
+        drop(capacity_guard);
+        update_handle.join().unwrap();
+        update_result.expect("ratio update should not wait for the capacity lock");
+    }
+
+    #[test]
+    fn test_cache_capacity_ratio_applies_on_data_size_notification() {
+        const MIB: u64 = tikv_util::config::MIB;
+
+        let mgr = new_cache_capacity_test_manager();
 
         // A fixed-capacity caller keeps its configured caps until it reports
         // IA data size, even if the ratio is updated first.
