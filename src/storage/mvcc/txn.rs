@@ -9,7 +9,7 @@ use kvproto::kvrpcpb::LockInfo;
 use txn_types::{Key, Lock, PessimisticLock, SharedLocks, TimeStamp, Value};
 
 use super::metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM};
-use crate::storage::kv::Modify;
+use crate::storage::{kv::Modify, metrics::SHARED_LOCK_HOLDER_COUNT_HISTOGRAM};
 
 pub const MAX_TXN_WRITE_SIZE: usize = 32 * 1024;
 
@@ -196,6 +196,7 @@ impl MvccTxn {
         mutation: SharedLockMutation,
     ) {
         self.mark_shared_lock_lifecycle();
+        SHARED_LOCK_HOLDER_COUNT_HISTOGRAM.observe(shared_locks.len() as f64);
         let value = shared_locks.to_bytes();
         match mutation {
             SharedLockMutation::NewWrapper => {
@@ -1868,6 +1869,23 @@ pub(crate) mod tests {
                 .unwrap();
         }
         shared_locks
+    }
+
+    #[test]
+    fn test_shared_lock_holder_count_is_observed_on_wrapper_write() {
+        let histogram = &crate::storage::metrics::SHARED_LOCK_HOLDER_COUNT_HISTOGRAM;
+        let sample_count_before = histogram.get_sample_count();
+        let sample_sum_before = histogram.get_sample_sum();
+        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
+
+        txn.put_shared_locks(
+            Key::from_raw(b"k-holder-count-observation"),
+            shared_locks_for_upgrade_hint_test(&[10, 20, 30]),
+            SharedLockMutation::HolderUpserted,
+        );
+
+        assert!(histogram.get_sample_count() > sample_count_before);
+        assert!(histogram.get_sample_sum() >= sample_sum_before + 3.0);
     }
 
     #[test]
