@@ -259,7 +259,7 @@ impl ConfigManager for KvEngineConfigManager {
 #[cfg(test)]
 mod tests {
     use online_config::{ConfigChange, ConfigValue, OnlineConfig};
-    use tikv_util::config::ReadableDuration;
+    use tikv_util::config::{GIB, MIB, ReadableDuration};
 
     use super::*;
     use crate::{
@@ -402,38 +402,49 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_updates_cache_capacity_ratio_with_dynamic_capacity_disabled() {
+    fn test_dispatch_defers_cache_capacity_ratio_until_next_size_notification() {
         let mut cfg = KvEngineConfig::default();
-        cfg.ia.segment_size = 1;
-        cfg.ia.mem_cap = 100_u64.into();
-        cfg.ia.disk_cap = 1000_u64.into();
+        cfg.ia.segment_size = MIB as i64;
+        cfg.ia.mem_cap = (100 * MIB).into();
+        cfg.ia.disk_cap = (10 * GIB).into();
         cfg.ia.dynamic_capacity = false;
         cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
-        let (track, mut manager, ia_mgr) = new_enabled_manager(cfg.clone(), 100, 1000);
+        let (track, mut manager, ia_mgr) =
+            new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
 
-        ia_mgr.notify_total_data_size(1000);
+        ia_mgr.notify_total_data_size(4 * GIB);
         let mut reduced = cfg.clone();
-        reduced.ia.cache_cap_to_total_data_size_ratio = 0.1;
+        reduced.ia.cache_cap_to_total_data_size_ratio = 0.5;
         manager.dispatch(cfg.diff(&reduced)).unwrap();
 
-        assert_eq!(track.value().ia.cache_cap_to_total_data_size_ratio, 0.1);
-        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 256));
+        assert_eq!(track.value().ia.cache_cap_to_total_data_size_ratio, 0.5);
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (64 * MIB as i64, 4 * GIB as i64)
+        );
+
+        ia_mgr.notify_total_data_size(4 * GIB);
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (64 * MIB as i64, 2 * GIB as i64)
+        );
     }
 
     #[test]
     fn test_dispatch_rejects_invalid_cache_capacity_ratio_without_side_effects() {
         let mut cfg = KvEngineConfig::default();
-        cfg.ia.segment_size = 1;
-        cfg.ia.mem_cap = 100_u64.into();
-        cfg.ia.disk_cap = 1000_u64.into();
+        cfg.ia.segment_size = MIB as i64;
+        cfg.ia.mem_cap = (100 * MIB).into();
+        cfg.ia.disk_cap = (10 * GIB).into();
         cfg.ia.dynamic_capacity = false;
         cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
-        let (track, mut manager, ia_mgr) = new_enabled_manager(cfg.clone(), 100, 1000);
-        ia_mgr.notify_total_data_size(1000);
+        let (track, mut manager, ia_mgr) =
+            new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
+        ia_mgr.notify_total_data_size(4 * GIB);
 
         let mut invalid = cfg.clone();
-        invalid.ia.mem_cap = 80_u64.into();
-        invalid.ia.disk_cap = 800_u64.into();
+        invalid.ia.mem_cap = (80 * MIB).into();
+        invalid.ia.disk_cap = (8 * GIB).into();
         invalid.ia.cache_cap_to_total_data_size_ratio = -0.1;
         let err = manager.dispatch(cfg.diff(&invalid)).unwrap_err();
         assert!(
@@ -441,12 +452,18 @@ mod tests {
                 .contains("cache-cap-to-total-data-size-ratio")
         );
         assert_eq!(*track.value(), cfg);
-        assert_eq!(ia_mgr.cache_queue_capacities(), (100, 1000));
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (64 * MIB as i64, 4 * GIB as i64)
+        );
 
         // The runtime ratio and max caps remain unchanged after validation
         // fails.
-        ia_mgr.notify_total_data_size(800);
-        assert_eq!(ia_mgr.cache_queue_capacities(), (80, 800));
+        ia_mgr.notify_total_data_size(8 * GIB);
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (80 * MIB as i64, 8 * GIB as i64)
+        );
     }
 
     #[test]

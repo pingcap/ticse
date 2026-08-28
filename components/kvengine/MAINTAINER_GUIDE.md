@@ -1360,10 +1360,13 @@ Why:
   and keep fixed queue caps because they do not report IA data size. TiKV
   server enables it and reports the local IA data size to drive cache sizing.
 - `cache-cap-to-total-data-size-ratio` is independent of `dynamic-capacity`.
-  Once a caller reports IA data size, an online ratio change immediately
-  recomputes both live queue caps from the latest sample; reductions schedule a
-  queue trim. Before the first sample, the new ratio is retained for the next
-  notification without changing fixed-capacity callers.
+  An online ratio change only replaces the ratio used by the next IA data-size
+  notification; it does not immediately change queue caps, schedule a trim, or
+  persist the IA manifest. This batches ratio changes with the periodic size
+  sample instead of recomputing from a stale sample. The ratio-derived main
+  queue target is rounded down to a `1 GiB` boundary before the existing
+  segment-count floor and disk-cap ceiling are applied. Callers that never
+  report IA data size, such as cloud worker, keep fixed queue caps.
 - IA memory/disk cap updates refresh the small/main queue max caps. Dynamic cap
   reductions immediately clamp the current live caps and schedule a queue
   trim; increases take effect on the next total-data-size notification. Static

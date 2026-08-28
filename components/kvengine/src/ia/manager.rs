@@ -18,7 +18,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
-    config::{AbsoluteOrPercentSize, ReadableSize},
+    config::{AbsoluteOrPercentSize, GIB, ReadableSize},
     deadline::Deadline,
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
@@ -50,6 +50,7 @@ use crate::{
 };
 
 const MANIFEST_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+const CACHE_CAPACITY_GRANULARITY: i64 = GIB as i64;
 
 pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
@@ -388,8 +389,7 @@ impl IaManager {
         self.core.update_cache_capacity(mem_cap, disk_cap)
     }
 
-    /// Update the ratio between the IA cache capacity and the latest reported
-    /// local IA data size.
+    /// Update the ratio used by the next local IA data-size notification.
     pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
         self.core.update_cache_capacity_ratio(ratio)
     }
@@ -416,7 +416,7 @@ pub struct IaManagerCore {
     table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
 
     // Serializes the data-size sample, ratio, and all queue-capacity updates so
-    // a concurrent notification cannot overwrite a newer online ratio update.
+    // each notification computes live caps from one consistent state.
     cache_capacity_state: Mutex<CacheCapacityState>,
 
     // Live S3-FIFO queue capacities after dynamic adjustment. Unlike the max
@@ -965,27 +965,22 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Update the IA cache ratio and immediately recompute live queue
-    /// capacities when a local IA data-size sample is available.
+    /// Update the IA cache ratio used by the next data-size notification.
     pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
         validate_cache_capacity_ratio(ratio)?;
 
-        let mut state = self.cache_capacity_state.lock();
-        let old_ratio = state.ratio;
-        state.ratio = ratio;
-        if let Some(total_data_size) = state.total_data_size {
-            let desired_main_queue_cap = Self::desired_main_queue_cap(total_data_size, ratio);
-            self.adjust_queue_cap_locked(desired_main_queue_cap);
-        }
-        drop(state);
-        self.persist_manifest();
+        let old_ratio = {
+            let mut state = self.cache_capacity_state.lock();
+            std::mem::replace(&mut state.ratio, ratio)
+        };
         info!("update IA cache capacity ratio: {}->{}", old_ratio, ratio);
         Ok(())
     }
 
     #[inline]
     fn desired_main_queue_cap(total_data_size: u64, ratio: f64) -> i64 {
-        (total_data_size as f64 * ratio) as i64
+        let desired_cap = (total_data_size as f64 * ratio) as i64;
+        desired_cap / CACHE_CAPACITY_GRANULARITY * CACHE_CAPACITY_GRANULARITY
     }
 
     fn cache_cap_to_i64(name: &str, cap: u64) -> Result<i64> {
@@ -2251,7 +2246,7 @@ pub mod tests {
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 256);
 
-        mgr.core.notify_total_data_size(10_000);
+        mgr.core.notify_total_data_size(100 * GIB);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
 
@@ -2275,7 +2270,7 @@ pub mod tests {
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 20);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 100);
 
-        mgr.core.notify_total_data_size(10_000);
+        mgr.core.notify_total_data_size(100 * GIB);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 80);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 400);
     }
@@ -2317,13 +2312,15 @@ pub mod tests {
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
 
-        mgr.core.notify_total_data_size(10_000);
+        mgr.core.notify_total_data_size(10 * GIB);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
     }
 
     #[test]
-    fn test_cache_capacity_ratio_is_independent_of_dynamic_capacity() {
+    fn test_cache_capacity_ratio_applies_on_data_size_notification() {
+        const MIB: u64 = tikv_util::config::MIB;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -2334,14 +2331,14 @@ pub mod tests {
             .capacity(IaCapacity::Manual {
                 small_queue: QueueOptions {
                     paths: vec![],
-                    cap: 100,
+                    cap: 100 * MIB as i64,
                 },
                 main_queue: QueueOptions {
                     paths: vec![],
-                    cap: 1000,
+                    cap: 10 * GIB as i64,
                 },
             })
-            .segment_size(1)
+            .segment_size(MIB as i64)
             .dfs_concurrency(1, 1)
             .dynamic_capacity(false)
             .cache_cap_to_total_data_size_ratio(1.0)
@@ -2352,32 +2349,100 @@ pub mod tests {
         // A fixed-capacity caller keeps its configured caps until it reports
         // IA data size, even if the ratio is updated first.
         mgr.update_cache_capacity_ratio(0.5).unwrap();
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
-        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            100 * MIB as i64
+        );
+        assert_eq!(
+            mgr.core.main_queue_cap.load(Ordering::Relaxed),
+            10 * GIB as i64
+        );
 
-        mgr.notify_total_data_size(1000);
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
-        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 500);
+        mgr.notify_total_data_size(4 * GIB);
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            64 * MIB as i64
+        );
+        assert_eq!(
+            mgr.core.main_queue_cap.load(Ordering::Relaxed),
+            2 * GIB as i64
+        );
 
-        // Ratio changes recompute from the latest size sample immediately in
-        // both directions, without consulting dynamic_capacity.
+        // Ratio changes wait for the next size notification, without
+        // consulting dynamic_capacity.
         mgr.update_cache_capacity_ratio(0.1).unwrap();
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
-        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 256);
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            64 * MIB as i64
+        );
+        assert_eq!(
+            mgr.core.main_queue_cap.load(Ordering::Relaxed),
+            2 * GIB as i64
+        );
+        mgr.notify_total_data_size(4 * GIB);
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            64 * MIB as i64
+        );
+        assert_eq!(
+            mgr.core.main_queue_cap.load(Ordering::Relaxed),
+            256 * MIB as i64
+        );
+
         mgr.update_cache_capacity_ratio(0.75).unwrap();
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 75);
-        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 750);
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            64 * MIB as i64
+        );
+        assert_eq!(
+            mgr.core.main_queue_cap.load(Ordering::Relaxed),
+            256 * MIB as i64
+        );
+        mgr.notify_total_data_size(4 * GIB);
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            64 * MIB as i64
+        );
+        assert_eq!(
+            mgr.core.main_queue_cap.load(Ordering::Relaxed),
+            3 * GIB as i64
+        );
 
         assert!(mgr.update_cache_capacity_ratio(f64::NAN).is_err());
-        mgr.notify_total_data_size(400);
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
-        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 300);
+        mgr.notify_total_data_size(2 * GIB);
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            64 * MIB as i64
+        );
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), GIB as i64);
 
-        // Once a nominally static caller reports data size, later max-cap
-        // changes also preserve the ratio-derived live capacity.
-        mgr.core.update_queue_cap_limits(80, 400).unwrap();
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
-        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 300);
+        // A non-GiB max cap remains the hard ceiling after quantization.
+        let non_gib_max_cap = GIB as i64 - 1;
+        mgr.core
+            .update_queue_cap_limits(80 * MIB as i64, non_gib_max_cap)
+            .unwrap();
+        assert_eq!(
+            mgr.core.small_queue_cap.load(Ordering::Relaxed),
+            80 * MIB as i64
+        );
+        assert_eq!(
+            mgr.core.main_queue_cap.load(Ordering::Relaxed),
+            non_gib_max_cap
+        );
+    }
+
+    #[test]
+    fn test_desired_main_queue_cap_uses_gib_granularity() {
+        assert_eq!(
+            IaManagerCore::desired_main_queue_cap(3 * GIB, 0.5),
+            GIB as i64
+        );
+        assert_eq!(
+            IaManagerCore::desired_main_queue_cap(4 * GIB, 0.5),
+            2 * GIB as i64
+        );
+        assert_eq!(IaManagerCore::desired_main_queue_cap(GIB - 1, 1.0), 0);
+        assert_eq!(IaManagerCore::desired_main_queue_cap(u64::MAX, 0.0), 0);
     }
 
     #[test]
