@@ -34,16 +34,6 @@ pub struct CloudStore<S: Snapshot> {
     read_reschedule_options: ReadRescheduleOptions,
 }
 
-fn cached_value_is_logically_equivalent(
-    origin_item: &Item<'_>,
-    cached_value: &ValueCacheValue,
-) -> bool {
-    // Version zero means the authoritative read found no physical item. An empty
-    // cached tombstone has the same logical value, so only its bytes must match.
-    (origin_item.version == 0 || origin_item.version == cached_value.version)
-        && origin_item.get_value() == cached_value.value.chunk()
-}
-
 #[maybe_async::async_trait]
 impl<S: Snapshot> super::Store for CloudStore<S> {
     type Scanner = CloudStoreScanner;
@@ -644,6 +634,16 @@ fn range_error(
         lower_bound: Some(snap_start.into_encoded()),
         upper_bound: Some(snap_end.into_encoded()),
     }))
+}
+
+fn cached_value_is_logically_equivalent(
+    origin_item: &Item<'_>,
+    cached_value: &ValueCacheValue,
+) -> bool {
+    // Version zero means the authoritative read found no physical item. An empty
+    // cached tombstone has the same logical value, so only its bytes must match.
+    (origin_item.version == 0 || origin_item.version == cached_value.version)
+        && origin_item.get_value() == cached_value.value.chunk()
 }
 
 // DeltaScanner scans a key range and yields all MVCC versions of each key
