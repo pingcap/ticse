@@ -655,7 +655,7 @@ impl ObjectStorageWorker {
             .send(CompactTask::PrepareSnapshot(request_token))
             .is_err()
         {
-            warn!("snapshot request canceled because compact worker is closed";
+            warn!("snapshot request canceled";
                 "engine_id" => self.get_engine_id(),
                 "request_token" => ?request_token,
             );
