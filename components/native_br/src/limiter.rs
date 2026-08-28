@@ -144,9 +144,32 @@ impl Default for RateLimitConfig {
 }
 
 pub struct ThroughputLimiter {
-    bytes: ByteLimiter,
+    bytes: Arc<ByteLimiter>,
     calibrate_threshold: u64,
     stores_files: StoresFiles,
+}
+
+/// Refunds a restore-size limiter charge unless the restore succeeds.
+#[must_use]
+pub struct RestoreSizeCharge {
+    bytes: Arc<ByteLimiter>,
+    restore_size: u64,
+    committed: bool,
+}
+
+impl RestoreSizeCharge {
+    /// Marks the charged restore as completed.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RestoreSizeCharge {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.bytes.unconsume(self.restore_size);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -188,7 +211,7 @@ impl ThroughputLimiter {
             runtime,
         ));
         Ok(Self {
-            bytes,
+            bytes: Arc::new(bytes),
             calibrate_threshold: config.calibrate_restore_size_threshold.0,
             stores_files,
         })
@@ -280,12 +303,15 @@ impl ThroughputLimiter {
         estimated_size
     }
 
-    pub async fn consume_restore_size(&self, restore_size: u64) {
+    /// Charges restore throughput until the returned charge is committed.
+    pub async fn consume_restore_size(&self, restore_size: u64) -> RestoreSizeCharge {
+        let charge = RestoreSizeCharge {
+            bytes: self.bytes.clone(),
+            restore_size,
+            committed: false,
+        };
         self.bytes.consume(restore_size).await;
-    }
-
-    pub fn unconsume(&self, restore_size: u64) {
-        self.bytes.unconsume(restore_size);
+        charge
     }
 }
 
