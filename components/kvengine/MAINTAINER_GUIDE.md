@@ -1366,7 +1366,8 @@ Why:
   sample instead of recomputing from a stale sample. The ratio-derived main
   queue target is rounded down to a `1 GiB` boundary before the existing
   segment-count floor and disk-cap ceiling are applied. Callers that never
-  report IA data size, such as cloud worker, keep fixed queue caps.
+  report IA data size, such as cloud worker, keep fixed queue caps. Startup and
+  online updates both reject non-finite or negative ratios.
 - IA memory/disk cap updates refresh the small/main queue max caps. Dynamic cap
   reductions immediately clamp the current live caps and schedule a queue
   trim; increases take effect on the next total-data-size notification. Static

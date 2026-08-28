@@ -27,7 +27,7 @@ use crate::{
     IoContext,
     ia::{
         flow_control::{IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF, IaIoRateLimiter},
-        manager::{IaManagerOptions, QueueOptions},
+        manager::{IaManagerOptions, QueueOptions, validate_cache_capacity_ratio},
         types::SegmentHandle,
     },
     table::{Error, Result, file::LocalFile, get_local_dir},
@@ -535,6 +535,7 @@ impl IaManagerOptionsBuilder {
         let cache_cap_to_total_data_size_ratio = self
             .cache_cap_to_total_data_size_ratio
             .unwrap_or(IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF);
+        validate_cache_capacity_ratio(cache_cap_to_total_data_size_ratio)?;
         let io_rate_limiter_refill_period = self
             .io_rate_limiter_refill_period
             .unwrap_or(IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF);
@@ -865,5 +866,22 @@ mod tests {
         );
         assert_eq!(options.transition_max_regions, TRANSITION_MAX_REGIONS_DEF);
         assert_eq!(options.transition_wait_timeout, TRANSITION_WAIT_TIMEOUT_DEF);
+    }
+
+    #[test]
+    fn test_manager_options_reject_invalid_cache_capacity_ratio() {
+        for invalid_ratio in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = IaManagerOptionsBuilder::default()
+                .cache_cap_to_total_data_size_ratio(invalid_ratio)
+                .build()
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cache-cap-to-total-data-size-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
     }
 }
