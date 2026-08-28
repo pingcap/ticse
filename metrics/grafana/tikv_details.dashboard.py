@@ -3937,7 +3937,7 @@ def Scheduler() -> RowPanel:
                             0.99,
                             "tikv_scheduler_prewrite_phase_duration_seconds",
                             label_selectors=[
-                                'phase=~"scheduler_first_poll_wait|snapshot_callback_to_scheduler_poll|write_committed_to_scheduler_poll|write_finished_to_scheduler_poll"'
+                                'phase=~"scheduler_first_poll_wait|snapshot_callback_to_scheduler_poll|write_finished_to_scheduler_poll"'
                             ],
                             by_labels=["instance", "phase"],
                         ),

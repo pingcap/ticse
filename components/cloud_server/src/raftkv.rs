@@ -133,9 +133,6 @@ fn observe_prewrite_snapshot_callback_to_scheduler_poll(wait: Duration) {
         .observe(wait.as_secs_f64());
 }
 
-const PREWRITE_COMMITTED_POLL_PHASE: u8 = 1;
-const PREWRITE_FINISHED_POLL_PHASE: u8 = 1 << 1;
-
 pub type Result<T> = result::Result<T, Error>;
 
 impl From<Error> for kv::Error {
@@ -195,22 +192,18 @@ struct WriteResCore {
     ev: AtomicU8,
     result: UnsafeCell<Option<kv::Result<()>>>,
     wake: AtomicWaker,
-    prewrite_response: PrewriteResponseTiming,
+    prewrite_finished_poll: PrewriteFinishedPollTiming,
 }
 
-struct PrewriteResponseTiming {
-    pending_poll_phases: AtomicU8,
-    committed_notified_at_ns: AtomicU64,
+struct PrewriteFinishedPollTiming {
+    track_finished_poll: bool,
     finished_notified_at_ns: AtomicU64,
 }
 
-impl PrewriteResponseTiming {
-    // A zero phase mask disables Prewrite response timing. Each bit is cleared
-    // only after the corresponding event has been observed by the scheduler.
-    fn new(pending_poll_phases: u8) -> Self {
+impl PrewriteFinishedPollTiming {
+    fn new(track_finished_poll: bool) -> Self {
         Self {
-            pending_poll_phases: AtomicU8::new(pending_poll_phases),
-            committed_notified_at_ns: AtomicU64::new(0),
+            track_finished_poll,
             finished_notified_at_ns: AtomicU64::new(0),
         }
     }
@@ -243,12 +236,9 @@ impl Stream for WriteResSub {
         s.notified_ev = cur_ev;
         match cur_ev {
             WriteEvent::EVENT_PROPOSED => Poll::Ready(Some(WriteEvent::Proposed)),
-            WriteEvent::EVENT_COMMITTED => {
-                s.observe_response_poll(WriteEvent::EVENT_COMMITTED);
-                Poll::Ready(Some(WriteEvent::Committed))
-            }
+            WriteEvent::EVENT_COMMITTED => Poll::Ready(Some(WriteEvent::Committed)),
             u8::MAX => {
-                s.observe_response_poll(u8::MAX);
+                s.observe_finished_poll();
                 let result = unsafe { (*s.core.result.get()).take().unwrap() };
                 Poll::Ready(Some(WriteEvent::Finished(result)))
             }
@@ -259,41 +249,17 @@ impl Stream for WriteResSub {
 
 impl WriteResSub {
     #[inline]
-    fn observe_response_poll(&self, event: u8) {
-        let timing = &self.core.prewrite_response;
-        let pending_poll_phases = match event {
-            WriteEvent::EVENT_COMMITTED => {
-                timing
-                    .pending_poll_phases
-                    .fetch_and(!PREWRITE_COMMITTED_POLL_PHASE, Ordering::AcqRel)
-                    & PREWRITE_COMMITTED_POLL_PHASE
-            }
-            // Finished can overwrite an unobserved Committed event. Atomically
-            // claim every remaining phase so this poll records both runnable
-            // intervals without a second clock read.
-            u8::MAX => timing.pending_poll_phases.swap(0, Ordering::AcqRel),
-            _ => 0,
-        };
-        if pending_poll_phases == 0 {
+    fn observe_finished_poll(&self) {
+        let timing = &self.core.prewrite_finished_poll;
+        if !timing.track_finished_poll {
             return;
         }
-
-        let poll_at_ns = monotonic_coarse_now_ns();
-        if pending_poll_phases & PREWRITE_COMMITTED_POLL_PHASE != 0 {
-            let notified_at_ns = timing.committed_notified_at_ns.load(Ordering::Relaxed);
-            if notified_at_ns != 0 {
-                PREWRITE_PHASE_DURATION_STATIC
-                    .write_committed_to_scheduler_poll
-                    .observe(poll_at_ns.saturating_sub(notified_at_ns) as f64 / 1_000_000_000.0);
-            }
-        }
-        if pending_poll_phases & PREWRITE_FINISHED_POLL_PHASE != 0 {
-            let notified_at_ns = timing.finished_notified_at_ns.load(Ordering::Relaxed);
-            if notified_at_ns != 0 {
-                PREWRITE_PHASE_DURATION_STATIC
-                    .write_finished_to_scheduler_poll
-                    .observe(poll_at_ns.saturating_sub(notified_at_ns) as f64 / 1_000_000_000.0);
-            }
+        let notified_at_ns = timing.finished_notified_at_ns.load(Ordering::Relaxed);
+        if notified_at_ns != 0 {
+            let wait_nanos = monotonic_coarse_now_ns().saturating_sub(notified_at_ns);
+            PREWRITE_PHASE_DURATION_STATIC
+                .write_finished_to_scheduler_poll
+                .observe(wait_nanos as f64 / 1_000_000_000.0);
         }
     }
 }
@@ -306,12 +272,12 @@ struct WriteResFeed {
 unsafe impl Send for WriteResFeed {}
 
 impl WriteResFeed {
-    fn pair(prewrite_poll_phases: u8) -> (Self, WriteResSub) {
+    fn pair(track_prewrite_finished_poll: bool) -> (Self, WriteResSub) {
         let core = Arc::new(WriteResCore {
             ev: AtomicU8::new(0),
             result: UnsafeCell::new(None),
             wake: AtomicWaker::new(),
-            prewrite_response: PrewriteResponseTiming::new(prewrite_poll_phases),
+            prewrite_finished_poll: PrewriteFinishedPollTiming::new(track_prewrite_finished_poll),
         });
         (
             Self { core: core.clone() },
@@ -330,12 +296,6 @@ impl WriteResFeed {
     }
 
     fn notify_committed(&self) {
-        let timing = &self.core.prewrite_response;
-        if timing.pending_poll_phases.load(Ordering::Relaxed) & PREWRITE_COMMITTED_POLL_PHASE != 0 {
-            timing
-                .committed_notified_at_ns
-                .store(monotonic_coarse_now_ns(), Ordering::Relaxed);
-        }
         self.core
             .ev
             .store(WriteEvent::EVENT_COMMITTED, Ordering::Release);
@@ -346,8 +306,8 @@ impl WriteResFeed {
         unsafe {
             (*self.core.result.get()) = Some(result);
         }
-        let timing = &self.core.prewrite_response;
-        if timing.pending_poll_phases.load(Ordering::Relaxed) & PREWRITE_FINISHED_POLL_PHASE != 0 {
+        let timing = &self.core.prewrite_finished_poll;
+        if timing.track_finished_poll {
             timing
                 .finished_notified_at_ns
                 .store(monotonic_coarse_now_ns(), Ordering::Relaxed);
@@ -543,16 +503,7 @@ impl Engine for RaftKv {
             })();
         }
 
-        let prewrite_poll_phases = if batch.extra.req_type == ReqType::Prewrite {
-            PREWRITE_FINISHED_POLL_PHASE
-                | if WriteEvent::subscribed_committed(subscribed) {
-                    PREWRITE_COMMITTED_POLL_PHASE
-                } else {
-                    0
-                }
-        } else {
-            0
-        };
+        let track_prewrite_finished_poll = batch.extra.req_type == ReqType::Prewrite;
         let req = modifies_to_requests(ctx, &mut batch);
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
@@ -568,7 +519,7 @@ impl Engine for RaftKv {
 
         let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
-        let (tx, rx) = WriteResFeed::pair(prewrite_poll_phases);
+        let (tx, rx) = WriteResFeed::pair(track_prewrite_finished_poll);
         if res.is_ok() {
             let region_id = ctx.get_region_id();
             let create_cb_for_logging =
@@ -1434,27 +1385,13 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct WritePollMetricCounts {
-        committed: u64,
-        finished: u64,
-    }
-
-    fn write_poll_metric_counts() -> WritePollMetricCounts {
-        PREWRITE_PHASE_DURATION_STATIC
-            .write_committed_to_scheduler_poll
-            .flush();
+    fn write_finished_poll_metric_count() -> u64 {
         PREWRITE_PHASE_DURATION_STATIC
             .write_finished_to_scheduler_poll
             .flush();
-        WritePollMetricCounts {
-            committed: PREWRITE_PHASE_DURATION
-                .with_label_values(&["write_committed_to_scheduler_poll"])
-                .get_sample_count(),
-            finished: PREWRITE_PHASE_DURATION
-                .with_label_values(&["write_finished_to_scheduler_poll"])
-                .get_sample_count(),
-        }
+        PREWRITE_PHASE_DURATION
+            .with_label_values(&["write_finished_to_scheduler_poll"])
+            .get_sample_count()
     }
 
     fn poll_write_event(rx: &mut WriteResSub) -> WriteEvent {
@@ -1466,38 +1403,18 @@ mod tests {
     }
 
     #[test]
-    fn test_async_apply_prewrite_observes_committed_and_finished_polls() {
+    fn test_async_apply_prewrite_observes_only_finished_poll() {
         let _guard = lock_write_event_metric_test();
-        let before = write_poll_metric_counts();
-        let (tx, mut rx) =
-            WriteResFeed::pair(PREWRITE_COMMITTED_POLL_PHASE | PREWRITE_FINISHED_POLL_PHASE);
+        let before = write_finished_poll_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(true);
         tx.notify_committed();
-        let committed_at_ns = rx
-            .core
-            .prewrite_response
-            .committed_notified_at_ns
-            .load(Ordering::Relaxed);
-        assert!(committed_at_ns > 0);
         assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
-        assert_eq!(
-            write_poll_metric_counts(),
-            WritePollMetricCounts {
-                committed: before.committed + 1,
-                finished: before.finished,
-            }
-        );
-        assert_eq!(
-            rx.core
-                .prewrite_response
-                .pending_poll_phases
-                .load(Ordering::Relaxed),
-            PREWRITE_FINISHED_POLL_PHASE
-        );
+        assert_eq!(write_finished_poll_metric_count(), before);
 
         tx.notify(Ok(()));
         assert!(
             rx.core
-                .prewrite_response
+                .prewrite_finished_poll
                 .finished_notified_at_ns
                 .load(Ordering::Relaxed)
                 > 0
@@ -1506,93 +1423,54 @@ mod tests {
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        let timing = &rx.core.prewrite_response;
-        assert_eq!(
-            timing.committed_notified_at_ns.load(Ordering::Relaxed),
-            committed_at_ns
-        );
-        assert_eq!(timing.pending_poll_phases.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            write_poll_metric_counts(),
-            WritePollMetricCounts {
-                committed: before.committed + 1,
-                finished: before.finished + 1,
-            }
-        );
+        assert_eq!(write_finished_poll_metric_count(), before + 1);
     }
 
     #[test]
-    fn test_async_apply_prewrite_observes_both_phases_when_events_are_coalesced() {
+    fn test_async_apply_prewrite_observes_finished_when_events_are_coalesced() {
         let _guard = lock_write_event_metric_test();
-        let before = write_poll_metric_counts();
-        let (tx, mut rx) =
-            WriteResFeed::pair(PREWRITE_COMMITTED_POLL_PHASE | PREWRITE_FINISHED_POLL_PHASE);
+        let before = write_finished_poll_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(true);
         tx.notify_committed();
         tx.notify(Ok(()));
         assert!(matches!(
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        assert_eq!(
-            write_poll_metric_counts(),
-            WritePollMetricCounts {
-                committed: before.committed + 1,
-                finished: before.finished + 1,
-            }
-        );
-        let timing = &rx.core.prewrite_response;
-        assert_eq!(timing.pending_poll_phases.load(Ordering::Relaxed), 0);
-        assert!(timing.committed_notified_at_ns.load(Ordering::Relaxed) > 0);
-        assert!(timing.finished_notified_at_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(write_finished_poll_metric_count(), before + 1);
     }
 
     #[test]
-    fn test_normal_prewrite_observes_only_finished_poll() {
+    fn test_normal_prewrite_observes_finished_poll() {
         let _guard = lock_write_event_metric_test();
-        let before = write_poll_metric_counts();
-        let (tx, mut rx) = WriteResFeed::pair(PREWRITE_FINISHED_POLL_PHASE);
+        let before = write_finished_poll_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(true);
         tx.notify(Ok(()));
         assert!(matches!(
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        assert_eq!(
-            write_poll_metric_counts(),
-            WritePollMetricCounts {
-                committed: before.committed,
-                finished: before.finished + 1,
-            }
-        );
-        let timing = &rx.core.prewrite_response;
-        assert_eq!(timing.pending_poll_phases.load(Ordering::Relaxed), 0);
-        assert!(timing.finished_notified_at_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(write_finished_poll_metric_count(), before + 1);
     }
 
     #[test]
-    fn test_async_apply_prewrite_early_error_observes_only_finished_poll() {
+    fn test_prewrite_early_error_observes_finished_poll() {
         let _guard = lock_write_event_metric_test();
-        let before = write_poll_metric_counts();
-        let (tx, mut rx) =
-            WriteResFeed::pair(PREWRITE_COMMITTED_POLL_PHASE | PREWRITE_FINISHED_POLL_PHASE);
+        let before = write_finished_poll_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(true);
         tx.notify(Err(Error::InvalidRequest("early error".to_string()).into()));
         assert!(matches!(
             poll_write_event(&mut rx),
             WriteEvent::Finished(Err(_))
         ));
-        assert_eq!(
-            write_poll_metric_counts(),
-            WritePollMetricCounts {
-                committed: before.committed,
-                finished: before.finished + 1,
-            }
-        );
+        assert_eq!(write_finished_poll_metric_count(), before + 1);
     }
 
     #[test]
     fn test_dropped_applied_callback_observes_finished_poll() {
         let _guard = lock_write_event_metric_test();
-        let before = write_poll_metric_counts();
-        let (tx, mut rx) = WriteResFeed::pair(PREWRITE_FINISHED_POLL_PHASE);
+        let before = write_finished_poll_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(true);
         let callback = must_call(
             move |_resp: WriteResponse| {
                 tx.notify(Err(kv::Error::from(Error::Undetermined(
@@ -1608,39 +1486,26 @@ mod tests {
             poll_write_event(&mut rx),
             WriteEvent::Finished(Err(_))
         ));
-        assert_eq!(
-            write_poll_metric_counts(),
-            WritePollMetricCounts {
-                committed: before.committed,
-                finished: before.finished + 1,
-            }
-        );
+        assert_eq!(write_finished_poll_metric_count(), before + 1);
     }
 
     #[test]
     fn test_dropped_prewrite_consumer_does_not_observe_poll_metrics() {
         let _guard = lock_write_event_metric_test();
-        let before = write_poll_metric_counts();
-        let (tx, rx) =
-            WriteResFeed::pair(PREWRITE_COMMITTED_POLL_PHASE | PREWRITE_FINISHED_POLL_PHASE);
+        let before = write_finished_poll_metric_count();
+        let (tx, rx) = WriteResFeed::pair(true);
         drop(rx);
         tx.notify_committed();
         tx.notify(Ok(()));
-        assert_eq!(write_poll_metric_counts(), before);
+        assert_eq!(write_finished_poll_metric_count(), before);
     }
 
     #[test]
     fn test_non_prewrite_write_event_does_not_record_response_timing() {
         let _guard = lock_write_event_metric_test();
-        let before = write_poll_metric_counts();
-        let (tx, mut rx) = WriteResFeed::pair(0);
-        assert_eq!(
-            rx.core
-                .prewrite_response
-                .pending_poll_phases
-                .load(Ordering::Relaxed),
-            0
-        );
+        let before = write_finished_poll_metric_count();
+        let (tx, mut rx) = WriteResFeed::pair(false);
+        assert!(!rx.core.prewrite_finished_poll.track_finished_poll);
         tx.notify_committed();
         assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
         tx.notify(Ok(()));
@@ -1648,14 +1513,7 @@ mod tests {
             poll_write_event(&mut rx),
             WriteEvent::Finished(Ok(()))
         ));
-        assert_eq!(
-            rx.core
-                .prewrite_response
-                .pending_poll_phases
-                .load(Ordering::Relaxed),
-            0
-        );
-        assert_eq!(write_poll_metric_counts(), before);
+        assert_eq!(write_finished_poll_metric_count(), before);
     }
 
     #[test]
