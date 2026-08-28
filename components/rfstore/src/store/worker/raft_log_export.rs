@@ -91,26 +91,6 @@ impl Display for RaftLogExportTask {
     }
 }
 
-/// Returns the object prefix for one cluster's committed-log stream.
-pub fn segment_object_prefix(cluster_id: u64) -> String {
-    format!("{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX}{cluster_id:016x}/")
-}
-
-/// Returns the immutable object key for a cluster's `segment_id`.
-pub fn segment_key(prefix: &str, cluster_id: u64, segment_id: u64) -> String {
-    let segment_path = format!(
-        "{}{segment_id:016x}.{}",
-        segment_object_prefix(cluster_id),
-        FileType::RaftLogSegment.suffix()
-    );
-    let prefix = prefix.trim_end_matches('/');
-    if prefix.is_empty() {
-        segment_path
-    } else {
-        format!("{prefix}/{segment_path}")
-    }
-}
-
 fn encode_segment(segment: &mut RaftEntrySegment) -> Result<Bytes> {
     segment.checksum = 0;
     let mut checksum_writer = crc32c::Crc32cWriter::new(io::sink());
@@ -749,7 +729,6 @@ struct RaftLogExportResources {
     raft: rfengine::RfEngine,
     dfs: Arc<dyn Dfs>,
     pd: Arc<dyn PdClient>,
-    cluster_id: u64,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     master_key: cloud_encryption::MasterKey,
 }
@@ -847,7 +826,6 @@ impl RaftLogExportRunner {
                 raft,
                 dfs,
                 pd,
-                cluster_id,
                 encryption_key_manager,
                 master_key,
             },
@@ -1174,11 +1152,7 @@ async fn publish_staged_segment(
             staged_segment.segment.segment_id = resources.pd.get_tso().await?.into_inner();
         }
         let segment_id = staged_segment.segment.segment_id;
-        let key = segment_key(
-            &resources.dfs.get_prefix(),
-            resources.cluster_id,
-            segment_id,
-        );
+        let key = resources.dfs.file_key(segment_id, FileType::RaftLogSegment);
         let data = encode_segment(&mut staged_segment.segment)?;
         let physical_size = data.len();
         resources
@@ -1284,14 +1258,11 @@ mod tests {
     }
 
     #[test]
-    fn test_segment_key() {
+    fn test_segment_object_key_has_no_cluster_id_prefix() {
+        let dfs = InMemFs::new();
         assert_eq!(
-            segment_key("", 7, 42),
-            "raft_log/segments/0000000000000007/000000000000002a.segment"
-        );
-        assert_eq!(
-            segment_key("backup/root/", 7, 42),
-            "backup/root/raft_log/segments/0000000000000007/000000000000002a.segment"
+            dfs.file_key(42, FileType::RaftLogSegment),
+            "in_mem_fs/raft_log/segments/000000000000002a.segment"
         );
     }
 
@@ -1521,7 +1492,7 @@ mod tests {
         assert_eq!(state.exported_index, RAFT_INIT_LOG_INDEX);
         assert_ne!(state.base_segment_id, 0);
         assert_eq!(state.end_segment_id, state.base_segment_id);
-        let key = segment_key(&dfs.get_prefix(), 1, state.base_segment_id);
+        let key = dfs.file_key(state.base_segment_id, FileType::RaftLogSegment);
         let data = dfs.object(&key).unwrap();
         let segment = decode_segment(&data).unwrap();
         assert_eq!(segment.baselines.len(), 1);
@@ -1629,7 +1600,7 @@ mod tests {
         );
         assert_eq!(replaced_state.exported_index, flush_index);
         assert_eq!(replaced_state.estimated_entry_bytes_since_baseline, 0);
-        let key = segment_key(&dfs.get_prefix(), 1, replaced_state.base_segment_id);
+        let key = dfs.file_key(replaced_state.base_segment_id, FileType::RaftLogSegment);
         let segment = decode_segment(&dfs.object(&key).unwrap()).unwrap();
         assert_eq!(segment.baselines.len(), 1);
         assert_eq!(segment.baselines[0].index, flush_index);
@@ -1697,7 +1668,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(state.base_segment_id, 0);
-        let key = segment_key(&dfs.get_prefix(), 1, state.base_segment_id);
+        let key = dfs.file_key(state.base_segment_id, FileType::RaftLogSegment);
         assert!(dfs.object(&key).is_some());
         worker.stop();
     }

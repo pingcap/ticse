@@ -5585,7 +5585,6 @@ impl ::protobuf::reflect::ProtobufValue for RaftEntrySegment {
 pub struct CommittedLogBackupMeta {
     // message fields
     pub cluster_meta: ::protobuf::SingularPtrField<ClusterBackupMeta>,
-    pub keyspace_id: u32,
     pub regions: ::protobuf::RepeatedField<RegionExportState>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -5636,22 +5635,7 @@ impl CommittedLogBackupMeta {
         self.cluster_meta.take().unwrap_or_else(|| ClusterBackupMeta::new())
     }
 
-    // uint32 keyspace_id = 2;
-
-
-    pub fn get_keyspace_id(&self) -> u32 {
-        self.keyspace_id
-    }
-    pub fn clear_keyspace_id(&mut self) {
-        self.keyspace_id = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_keyspace_id(&mut self, v: u32) {
-        self.keyspace_id = v;
-    }
-
-    // repeated .rfpb.RegionExportState regions = 3;
+    // repeated .rfpb.RegionExportState regions = 2;
 
 
     pub fn get_regions(&self) -> &[RegionExportState] {
@@ -5700,13 +5684,6 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.cluster_meta)?;
                 },
                 2 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint32()?;
-                    self.keyspace_id = tmp;
-                },
-                3 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.regions)?;
                 },
                 _ => {
@@ -5725,9 +5702,6 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
-        if self.keyspace_id != 0 {
-            my_size += ::protobuf::rt::value_size(2, self.keyspace_id, ::protobuf::wire_format::WireTypeVarint);
-        }
         for value in &self.regions {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
@@ -5743,11 +5717,8 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if self.keyspace_id != 0 {
-            os.write_uint32(2, self.keyspace_id)?;
-        }
         for v in &self.regions {
-            os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
@@ -5798,11 +5769,6 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
                     |m: &CommittedLogBackupMeta| { &m.cluster_meta },
                     |m: &mut CommittedLogBackupMeta| { &mut m.cluster_meta },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
-                    "keyspace_id",
-                    |m: &CommittedLogBackupMeta| { &m.keyspace_id },
-                    |m: &mut CommittedLogBackupMeta| { &mut m.keyspace_id },
-                ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExportState>>(
                     "regions",
                     |m: &CommittedLogBackupMeta| { &m.regions },
@@ -5831,7 +5797,6 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
 impl ::protobuf::Clear for CommittedLogBackupMeta {
     fn clear(&mut self) {
         self.cluster_meta.clear();
-        self.keyspace_id = 0;
         self.regions.clear();
         self.unknown_fields.clear();
     }
@@ -5843,7 +5808,6 @@ impl ::protobuf::PbPrint for CommittedLogBackupMeta {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.cluster_meta, "cluster_meta", buf);
-        ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", buf);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", buf);
         if old_len < buf.len() {
           buf.push(' ');
@@ -5856,7 +5820,6 @@ impl ::std::fmt::Debug for CommittedLogBackupMeta {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.cluster_meta, "cluster_meta", &mut s);
-        ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", &mut s);
         write!(f, "{}", s)
     }
@@ -5938,10 +5901,10 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x18\x02\x20\x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfp\
     b.RaftLogBaselineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.Ra\
     ftEntryRecordB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\n\
-    cluster_id\x18\x06\x20\x01(\x04B\0:\0\"\x8e\x01\n\x16CommittedLogBackupM\
-    eta\x12/\n\x0ccluster_meta\x18\x01\x20\x01(\x0b2\x17.rfpb.ClusterBackupM\
-    etaB\0\x12\x15\n\x0bkeyspace_id\x18\x02\x20\x01(\rB\0\x12*\n\x07regions\
-    \x18\x03\x20\x03(\x0b2\x17.rfpb.RegionExportStateB\0:\0B\0b\x06proto3\
+    cluster_id\x18\x06\x20\x01(\x04B\0:\0\"w\n\x16CommittedLogBackupMeta\x12\
+    /\n\x0ccluster_meta\x18\x01\x20\x01(\x0b2\x17.rfpb.ClusterBackupMetaB\0\
+    \x12*\n\x07regions\x18\x02\x20\x03(\x0b2\x17.rfpb.RegionExportStateB\0:\
+    \0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

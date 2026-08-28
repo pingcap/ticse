@@ -1309,8 +1309,7 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
-    /// Selects the keyspace for periodic committed-log backup instead of
-    /// lightweight cluster backup.
+    /// Temporary configuration that must be removed before production rollout.
     pub backup_committed_log_keyspace_id: Option<u32>,
     /// Interval for periodic committed-log backup. `None` disables it.
     ///

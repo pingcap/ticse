@@ -119,7 +119,7 @@ cloud backup worker 是 cluster 级的备份协调者。它汇总各 stores 返�
 
 ## 恢复
 
-恢复首先读取一份 `CommittedLogBackupMeta`，校验其内嵌的 cluster metadata 和 region tree。按 `key_range` 排序后，相邻 ranges 首尾相接，整体覆盖目标 keyspace。这一全局校验通过后，每个 region 便可以独立加载 baseline、读取增量日志并回放数据操作。
+恢复首先读取一份 `CommittedLogBackupMeta`, 校验其内嵌的 cluster metadata 和 region tree. 按 `key_range` 排序后, 相邻 ranges 必须首尾相接, 但 manifest 不记录或校验目标 keyspace 身份和完整边界. 结构校验通过后, 每个 region 便可以独立加载 baseline, 读取增量日志并回放数据操作.
 
 ### 加载 baseline 与日志
 

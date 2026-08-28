@@ -162,9 +162,6 @@ pub struct RfEngineCore {
     pub(crate) last_rotate_time: Arc<AtomicI64>,
     pub(crate) force_rotation_interval: Option<Duration>,
 
-    /// Maximum estimated exported entry bytes between Region baselines.
-    pub(crate) raft_log_export_max_bytes_per_baseline: Option<u64>,
-
     _lock: fslock::LockFile, // hold lock to avoid release
 
     #[cfg(any(test, feature = "testexport"))]
@@ -207,15 +204,6 @@ impl RfEngineCore {
         if cfg.compaction_batch_size == 0 {
             return Err(Error::Other(
                 "invalid config: compaction_batch_size must be non-zero".to_owned(),
-            ));
-        }
-        if cfg
-            .raft_log_export_max_bytes_per_baseline
-            .is_some_and(|size| size.0 == 0)
-        {
-            return Err(Error::Other(
-                "invalid config: raft_log_export_max_bytes_per_baseline must be non-zero"
-                    .to_owned(),
             ));
         }
         if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
@@ -296,9 +284,6 @@ impl RfEngineCore {
             dfs_statistics: Arc::default(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
             force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
-            raft_log_export_max_bytes_per_baseline: cfg
-                .raft_log_export_max_bytes_per_baseline
-                .map(|size| size.0),
             _lock: lock,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop: compact_force_stop.clone(),
@@ -612,12 +597,6 @@ impl RfEngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
-    }
-
-    /// Returns the configured maximum estimated exported entry bytes between
-    /// baselines for one Region.
-    pub fn raft_log_export_max_bytes_per_baseline(&self) -> Option<u64> {
-        self.raft_log_export_max_bytes_per_baseline
     }
 
     // Upload latest wal chunk to object storage

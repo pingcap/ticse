@@ -757,6 +757,12 @@ pub struct Config {
     #[online_config(skip)]
     pub raft_log_export_segment_size: ReadableSize,
 
+    /// Maximum estimated serialized Raft-entry bytes exported for one Region
+    /// after its baseline before a newer baseline is generated. `None` disables
+    /// proactive baseline generation.
+    #[online_config(skip)]
+    pub raft_log_export_max_bytes_per_baseline: Option<ReadableSize>,
+
     pub peer_idle_duration: ReadableDuration,
 
     // Deprecated! This configuration no longer has any effect.
@@ -931,6 +937,7 @@ impl Default for Config {
             raft_log_gc_no_kv_count: 4,
             enable_raft_log_export: false,
             raft_log_export_segment_size: ReadableSize::mb(256),
+            raft_log_export_max_bytes_per_baseline: None,
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -1145,6 +1152,14 @@ impl Config {
         {
             return Err(box_err!(
                 "raftstore.raft-log-export-segment-size must fit in usize and be greater than 0"
+            ));
+        }
+        if self
+            .raft_log_export_max_bytes_per_baseline
+            .is_some_and(|size| size.0 == 0)
+        {
+            return Err(box_err!(
+                "raftstore.raft-log-export-max-bytes-per-baseline must be greater than 0"
             ));
         }
 
@@ -1592,6 +1607,7 @@ mod tests {
         ### extra config
         raft-log-gc-no-kv-count = 55
         raft-log-export-segment-size = "512MiB"
+        raft-log-export-max-bytes-per-baseline = "128MiB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1626,6 +1642,10 @@ mod tests {
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
         assert_eq!(cfg.raft_log_export_segment_size, ReadableSize::mb(512));
+        assert_eq!(
+            cfg.raft_log_export_max_bytes_per_baseline,
+            Some(ReadableSize::mb(128))
+        );
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
@@ -1812,6 +1832,28 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("raftstore.txn-file-lock-active-resolve.concurrency should be >= 1")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_raft_log_export_max_bytes_per_baseline() {
+        let mut cfg = Config::new();
+        assert_eq!(cfg.raft_log_export_max_bytes_per_baseline, None);
+        cfg.raft_log_export_max_bytes_per_baseline = Some(ReadableSize(0));
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "raftstore.raft-log-export-max-bytes-per-baseline must be greater than 0"
+            )
         );
     }
 

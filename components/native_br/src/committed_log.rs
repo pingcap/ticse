@@ -27,7 +27,7 @@ use rfenginepb::{
 use rfstore::store::{
     TERM_KEY,
     peer_storage::decode_snap_data,
-    worker::raft_log_export::{decode_segment, restore_entry, segment_key, segment_object_prefix},
+    worker::raft_log_export::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, restore_entry},
     write_synthetic_recovery_peer,
 };
 use tempfile::Builder as TempDirBuilder;
@@ -114,7 +114,7 @@ fn select_region_tree(
 }
 
 async fn read_segment(dfs: &dyn Dfs, cluster_id: u64, segment_id: u64) -> Result<RaftEntrySegment> {
-    let key = segment_key(&dfs.get_prefix(), cluster_id, segment_id);
+    let key = dfs.file_key(segment_id, FileType::RaftLogSegment);
     let data = dfs
         .get_object(key.clone(), key, GetObjectOptions::default())
         .await?;
@@ -148,14 +148,7 @@ fn decode_region_bound(key: &[u8]) -> Result<Vec<u8>> {
         .map_err(|err| committed_log_error(format!("invalid encoded region boundary: {err}")))
 }
 
-fn validate_region_tree(meta: &CommittedLogBackupMeta, keyspace_id: u32) -> Result<()> {
-    if meta.keyspace_id != keyspace_id {
-        return Err(committed_log_error(format!(
-            "manifest keyspace {} does not match requested keyspace {keyspace_id}",
-            meta.keyspace_id
-        )));
-    }
-    let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
+fn validate_region_tree(meta: &CommittedLogBackupMeta) -> Result<()> {
     let mut regions = meta.regions.iter().collect::<Vec<_>>();
     regions.sort_by(|left, right| {
         left.start_key
@@ -168,7 +161,7 @@ fn validate_region_tree(meta: &CommittedLogBackupMeta, keyspace_id: u32) -> Resu
     }
 
     let mut seen_regions = HashSet::with_capacity(regions.len());
-    let mut expected_start = keyspace_start.as_slice();
+    let mut previous_end = None;
     for region in regions {
         if region.region_id == 0 || !seen_regions.insert(region.region_id) {
             return Err(committed_log_error(format!(
@@ -188,33 +181,27 @@ fn validate_region_tree(meta: &CommittedLogBackupMeta, keyspace_id: u32) -> Resu
                 region.region_id, region.base_segment_id, region.end_segment_id
             )));
         }
-        if region.start_key.as_slice() != expected_start || region.start_key >= region.end_key {
+        if region.start_key >= region.end_key
+            || previous_end.is_some_and(|end| region.start_key.as_slice() != end)
+        {
             return Err(committed_log_error(format!(
                 "region {} does not continue the keyspace region tree",
                 region.region_id
             )));
         }
-        expected_start = &region.end_key;
-    }
-    if expected_start != keyspace_end.as_slice() {
-        return Err(committed_log_error(format!(
-            "region tree does not completely cover keyspace {keyspace_id}"
-        )));
+        previous_end = Some(region.end_key.as_slice());
     }
     Ok(())
 }
 
-/// Validates a self-contained committed-log backup meta for `keyspace_id`.
-pub fn validate_committed_log_backup_meta(
-    meta: &CommittedLogBackupMeta,
-    keyspace_id: u32,
-) -> Result<()> {
+/// Validates a self-contained committed-log backup meta.
+pub fn validate_committed_log_backup_meta(meta: &CommittedLogBackupMeta) -> Result<()> {
     if !meta.has_cluster_meta() || meta.get_cluster_meta().cluster_id == 0 {
         return Err(committed_log_error(
             "manifest has no valid cluster metadata",
         ));
     }
-    validate_region_tree(meta, keyspace_id)
+    validate_region_tree(meta)
 }
 
 struct ReplayRegion {
@@ -553,7 +540,6 @@ fn replay_listed_segments(
         .map(|region| region.end_segment_id)
         .collect::<HashSet<_>>();
     let mut replay = SegmentReplay::new(meta);
-    let segment_prefix = segment_object_prefix(cluster_id);
     let mut start_after = format!(
         "{:016x}.{}",
         minimum_segment_id - 1,
@@ -563,7 +549,7 @@ fn replay_listed_segments(
 
     loop {
         let (mut objects, next_start_after) = dfs
-            .list_objects(&start_after, Some(&segment_prefix), None)
+            .list_objects(&start_after, Some(RAFT_ENTRY_SEGMENT_OBJECT_PREFIX), None)
             .map_err(|err| committed_log_error(format!("failed to list segments: {err}")))?;
         objects.sort_by(|left, right| left.key.cmp(&right.key));
         for object in objects {
@@ -633,7 +619,7 @@ pub fn materialize_raft_log_engine(
     meta: &CommittedLogBackupMeta,
     engine_path: &Path,
 ) -> Result<rfengine::RfEngine> {
-    validate_region_tree(meta, meta.keyspace_id)?;
+    validate_region_tree(meta)?;
     fs::create_dir_all(engine_path).map_err(|err| Error::Other(Box::new(err)))?;
     let engine = rfengine::RfEngine::open(
         engine_path,
@@ -702,7 +688,6 @@ pub(crate) async fn build_committed_log_backup_meta(
         })?;
 
     let mut meta = CommittedLogBackupMeta::new();
-    meta.keyspace_id = keyspace_id;
     for state in selected {
         meta.regions.push(state);
     }
@@ -796,7 +781,7 @@ pub fn restore_keyspace_from_committed_log(
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let mut backup_meta = load_committed_log_backup_meta(dfs.as_ref(), backup_name)?;
-    validate_committed_log_backup_meta(&backup_meta, keyspace_id)?;
+    validate_committed_log_backup_meta(&backup_meta)?;
     let backup_ts = backup_meta.get_cluster_meta().backup_ts;
 
     let engine_dir = TempDirBuilder::new()
@@ -980,7 +965,6 @@ mod tests {
         cluster_meta.cluster_id = 1;
         let mut backup_meta = CommittedLogBackupMeta::new();
         backup_meta.set_cluster_meta(cluster_meta);
-        backup_meta.keyspace_id = keyspace_id;
         backup_meta.regions.push(region_state);
         (backup_meta, baseline)
     }

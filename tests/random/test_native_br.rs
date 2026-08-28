@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use cloud_worker::native_br::{
     RestoreProgressResponse, RestoreState, test_utils::NativeBrSvcClient,
 };
@@ -118,9 +119,7 @@ pub(crate) fn create_periodic_committed_log_backups(
                     continue;
                 }
                 if let Ok(meta) = committed_log::load_committed_log_backup_meta(dfs, name) {
-                    if meta.keyspace_id == keyspace_id {
-                        backups.insert(name.clone(), meta);
-                    }
+                    backups.insert(name.clone(), meta);
                 }
             }
         }
@@ -156,6 +155,7 @@ pub(crate) fn spawn_committed_log_restore(
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     dfs: Arc<dyn Dfs>,
+    enable_cmek: bool,
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -187,6 +187,7 @@ pub(crate) fn spawn_committed_log_restore(
                 .ref_stores()
                 .all_keyspace_ids()
                 .into_iter()
+                .filter(|keyspace_id| !ApiV2::is_default_keyspace(*keyspace_id))
                 .filter(|keyspace_id| !restored_keyspaces.contains(keyspace_id))
                 .filter(|keyspace_id| {
                     keyspace_manager
@@ -239,10 +240,21 @@ pub(crate) fn spawn_committed_log_restore(
             let mut expected = keyspace_manager
                 .backup_keyspace(keyspace_id, last_backup.get_cluster_meta().backup_ts);
             expected.backup_name = Some(backup_name.clone());
+            let (target_keyspace_id, target_lock_guard) = runtime.block_on(create_new_keyspace(
+                &pd_client,
+                &keyspace_manager,
+                dfs.as_ref(),
+                0,
+                0.0,
+                enable_cmek,
+                true,
+            ));
+            let _target_lock_guard = target_lock_guard.unwrap();
+            assert_ne!(target_keyspace_id, keyspace_id);
 
             let restored = committed_log::restore_keyspace_from_committed_log(
                 keyspace_id,
-                keyspace_id,
+                target_keyspace_id,
                 &backup_name,
                 None,
                 dfs.clone(),
@@ -257,15 +269,16 @@ pub(crate) fn spawn_committed_log_restore(
             )
             .unwrap();
             assert_eq!(restored.keyspace_id, keyspace_id);
-            assert_eq!(restored.target_keyspace_id, keyspace_id);
+            assert_eq!(restored.target_keyspace_id, target_keyspace_id);
 
-            let tag = format!("committed-log[{keyspace_id}][{backup_name}]");
-            keyspace_manager.restore_keyspace(&tag, expected, keyspace_id);
+            let tag = format!("committed-log[{keyspace_id}->{target_keyspace_id}][{backup_name}]");
+            keyspace_manager.restore_keyspace(&tag, expected, target_keyspace_id);
             // TiDB skips dropped ranges; scanning them causes false positives.
             let verify_res = try_wait_result(
                 || {
-                    let verify_res = runtime
-                        .block_on(client.verify_keyspace_and_skip_destroyed_ranges(keyspace_id));
+                    let verify_res = runtime.block_on(
+                        client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace_id),
+                    );
                     if verify_res.is_err() {
                         warn!(
                             "{} verify_keyspace_with_ref_store failed (after restore): {:?}",
@@ -285,10 +298,12 @@ pub(crate) fn spawn_committed_log_restore(
             let verified_records = verify_res.unwrap();
             assert_eq!(verified_records, source_records);
             restored_keyspaces.insert(keyspace_id);
+            restored_keyspaces.insert(target_keyspace_id);
             COMMITTED_LOG_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
             info!(
                 "committed-log restore success";
-                "keyspace" => keyspace_id,
+                "source_keyspace" => keyspace_id,
+                "target_keyspace" => target_keyspace_id,
                 "backup_count" => backups.len(),
                 "records" => verified_records,
                 "key_bytes" => source_key_bytes,

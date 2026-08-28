@@ -154,6 +154,5 @@ message RaftEntrySegment {
 
 message CommittedLogBackupMeta {
     ClusterBackupMeta cluster_meta = 1;
-    uint32 keyspace_id = 2;
-    repeated RegionExportState regions = 3;
+    repeated RegionExportState regions = 2;
 }

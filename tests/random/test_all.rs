@@ -285,6 +285,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
                 restore_config.clone(),
                 keyspace_manager.clone(),
                 s3fs.clone(),
+                switches.enable_cmek,
                 TIMEOUT,
             ));
         }
