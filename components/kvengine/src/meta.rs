@@ -15,7 +15,9 @@ use bytes::{Buf, Bytes};
 use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::{
-    SchemaMeta, TxnFileRef, VectorIndex, fts::TableIndexId, get_any_snap_from_changeset,
+    SchemaMeta, TxnFileRef, VectorIndex,
+    fts::{FtsFieldLayout, FtsTrackedIndexMeta, TableIndexId},
+    get_any_snap_from_changeset,
 };
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
@@ -25,7 +27,10 @@ use util::TxnFileRefExt as _;
 use super::*;
 use crate::{
     dfs::FileType,
-    table::{BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion},
+    table::{
+        BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
+        fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
+    },
     table_id::{
         get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
     },
@@ -172,6 +177,8 @@ pub struct ShardMeta {
     /// Currently tracked FTS indexes. We use this list to determine whether
     /// it is incremental update or index add.
     pub fts_indexes: HashSet<(i64 /* table_id */, i64 /* index_id */)>,
+    /// Explicit tracked FTS metadata keyed by `(table_id, index_id)`.
+    pub fts_index_metas: TrackedFtsIndexMap,
     /// FTS Level 0 files (order is not guaranteed).
     pub fts_l0_files: Vec<kvenginepb::FtsPackedFileInfo>,
     /// FTS Level 1 packed partitions (order is not guaranteed).
@@ -274,9 +281,20 @@ impl ShardMeta {
                 );
             }
         }
+        for tracked_meta in snap.get_fts_index_metas() {
+            meta.insert_fts_index_meta(tracked_meta.clone());
+        }
         for tbl_idx_id in snap.get_fts_indexes() {
-            meta.fts_indexes
-                .insert((tbl_idx_id.table_id, tbl_idx_id.index_id));
+            if meta
+                .fts_indexes
+                .contains(&(tbl_idx_id.table_id, tbl_idx_id.index_id))
+            {
+                continue;
+            }
+            meta.insert_fts_index_meta(new_legacy_tracked_index_meta(
+                tbl_idx_id.table_id,
+                tbl_idx_id.index_id,
+            ));
         }
         for fts_l0_file in snap.get_fts_l0_files() {
             meta.fts_l0_files.push(fts_l0_file.clone());
@@ -290,6 +308,47 @@ impl ShardMeta {
         meta.fts_pending_l0_ids = snap.get_fts_pending_l0_ids().to_vec();
         meta.fts_l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         meta
+    }
+
+    fn insert_fts_index_meta(&mut self, meta: FtsTrackedIndexMeta) {
+        let table_id = meta.get_table_id();
+        let index_id = meta.get_index_id();
+        self.fts_indexes.insert((table_id, index_id));
+
+        let indexes = self.fts_index_metas.entry(table_id).or_default();
+        match indexes.get_mut(&index_id) {
+            Some(existing) => {
+                if existing.get_field_layout() == FtsFieldLayout::FtsFieldLayoutUnspecified
+                    || (existing.get_index_fields().is_empty()
+                        && !meta.get_index_fields().is_empty())
+                {
+                    existing.set_field_layout(meta.get_field_layout());
+                }
+                if existing.get_index_fields().is_empty() && !meta.get_index_fields().is_empty() {
+                    existing.set_index_fields(meta.get_index_fields().to_vec().into());
+                } else if existing != &meta {
+                    debug_assert!(
+                        false,
+                        "tracked FTS metadata changed in place for ({}, {}): {:?} -> {:?}",
+                        table_id, index_id, existing, meta,
+                    );
+                    *existing = meta;
+                }
+            }
+            None => {
+                indexes.insert(index_id, meta);
+            }
+        }
+    }
+
+    fn remove_fts_index(&mut self, table_id: i64, index_id: i64) {
+        self.fts_indexes.remove(&(table_id, index_id));
+        if let Some(indexes) = self.fts_index_metas.get_mut(&table_id) {
+            indexes.remove(&index_id);
+            if indexes.is_empty() {
+                self.fts_index_metas.remove(&table_id);
+            }
+        }
     }
 
     pub fn rebuild_txn_file_locks_from_properties(&mut self) {
@@ -1301,7 +1360,13 @@ impl ShardMeta {
         new_shard.fts_l0_snap_version = old_shard.fts_l0_snap_version;
         for &(table_id, index_id) in &old_shard.fts_indexes {
             if new_shard.columnar_table_ids.contains(&table_id) {
-                new_shard.fts_indexes.insert((table_id, index_id));
+                let meta = old_shard
+                    .fts_index_metas
+                    .get(&table_id)
+                    .and_then(|indexes| indexes.get(&index_id))
+                    .cloned()
+                    .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id));
+                new_shard.insert_fts_index_meta(meta);
             }
         }
         let new_shard_bound = new_shard.range.data_bound();
@@ -1467,6 +1532,7 @@ impl ShardMeta {
     pub fn apply_fts_update(&mut self, update: &pb::FtsUpdate) {
         if update.get_clear_all() {
             self.fts_indexes.clear();
+            self.fts_index_metas.clear();
             self.fts_l0_files.clear();
             self.fts_l1_files.clear();
             self.fts_l2_files.clear();
@@ -1475,12 +1541,21 @@ impl ShardMeta {
             return;
         }
         for tbl_idx_id in update.get_remove_tracked_indexes() {
-            self.fts_indexes
-                .remove(&(tbl_idx_id.table_id, tbl_idx_id.index_id));
+            self.remove_fts_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+        }
+        for meta in update.get_add_tracked_index_metas() {
+            self.insert_fts_index_meta(meta.clone());
         }
         for tbl_idx_id in update.get_add_tracked_indexes() {
-            self.fts_indexes
-                .insert((tbl_idx_id.table_id, tbl_idx_id.index_id));
+            if !self
+                .fts_indexes
+                .contains(&(tbl_idx_id.table_id, tbl_idx_id.index_id))
+            {
+                self.insert_fts_index_meta(new_legacy_tracked_index_meta(
+                    tbl_idx_id.table_id,
+                    tbl_idx_id.index_id,
+                ));
+            }
         }
         if self.fts_indexes.is_empty() {
             self.fts_pending_l0_ids.clear();
@@ -1610,6 +1685,13 @@ impl ShardMeta {
                     tbl_idx_id
                 })
                 .collect(),
+        );
+        snap.set_fts_index_metas(
+            self.fts_index_metas
+                .values()
+                .flat_map(|indexes| indexes.values().cloned())
+                .collect::<Vec<_>>()
+                .into(),
         );
         snap.set_fts_l0_snap_version(self.fts_l0_snap_version.into_inner());
         snap.set_fts_l0_files(self.fts_l0_files.clone().into());
@@ -1923,7 +2005,13 @@ impl ShardMeta {
 
     fn merge_fts(&mut self, source: &ShardMeta) {
         for &(table_id, index_id) in &source.fts_indexes {
-            self.fts_indexes.insert((table_id, index_id));
+            let meta = source
+                .fts_index_metas
+                .get(&table_id)
+                .and_then(|indexes| indexes.get(&index_id))
+                .cloned()
+                .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id));
+            self.insert_fts_index_meta(meta);
         }
         Self::extend_unique_fts_files(&mut self.fts_l0_files, &source.fts_l0_files, |f| f.get_id());
         Self::extend_unique_fts_files(&mut self.fts_l1_files, &source.fts_l1_files, |f| f.get_id());
@@ -1965,6 +2053,7 @@ impl ShardMeta {
 
     fn clear_fts(&mut self) {
         self.fts_indexes.clear();
+        self.fts_index_metas.clear();
         self.fts_l0_files.clear();
         self.fts_l1_files.clear();
         self.fts_l2_files.clear();
@@ -1975,6 +2064,8 @@ impl ShardMeta {
     fn retain_fts(&mut self, columnar_table_ids: &[i64]) {
         self.fts_indexes
             .retain(|(table_id, _)| columnar_table_ids.contains(table_id));
+        self.fts_index_metas
+            .retain(|table_id, _| columnar_table_ids.contains(table_id));
         self.fts_l0_files.retain(|fts_l0_file| {
             let data_bound = DataBound::new(
                 InnerKey::from_inner_buf(&fts_l0_file.smallest),
@@ -2512,6 +2603,7 @@ mod tests {
         sync::Arc,
     };
 
+    use kvenginepb::fts::FullTextIndexFieldDef;
     use tidb_query_datatype::codec::table::encode_row_key;
 
     use super::*;
@@ -2522,10 +2614,17 @@ mod tests {
         table::{
             ChecksumType, Value,
             file::InMemFile,
+            fts::new_tracked_index_meta,
             memtable::MemTableImplementation,
             sstable::{BlockCache, L0Builder, L0Table},
         },
     };
+
+    fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field
+    }
 
     // Helper to create a ShardMeta with files for testing.
     // files: (id, cf, level, smallest, biggest)
@@ -2618,6 +2717,156 @@ mod tests {
         assert!(
             meta.fts_pending_l0_ids.is_empty(),
             "pending ids should be cleared when no indexes are tracked"
+        );
+    }
+
+    #[test]
+    fn test_fts_update_add_tracked_index_meta() {
+        let mut meta = ShardMeta::default();
+
+        let mut update = pb::FtsUpdate::new();
+        update
+            .mut_add_tracked_index_metas()
+            .push(new_tracked_index_meta(
+                10,
+                3,
+                vec![tracked_field(1001)],
+                pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            ));
+
+        meta.apply_fts_update(&update);
+
+        assert!(meta.fts_indexes.contains(&(10, 3)));
+        let tracked_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&3))
+            .unwrap();
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_fts_update_applies_meta_before_legacy_ids() {
+        let mut meta = ShardMeta::default();
+
+        let mut update = pb::FtsUpdate::new();
+        let mut duplicated_legacy_idx = TableIndexId::new();
+        duplicated_legacy_idx.set_table_id(10);
+        duplicated_legacy_idx.set_index_id(3);
+        update.mut_add_tracked_indexes().push(duplicated_legacy_idx);
+        let mut legacy_idx = TableIndexId::new();
+        legacy_idx.set_table_id(10);
+        legacy_idx.set_index_id(4);
+        update.mut_add_tracked_indexes().push(legacy_idx);
+        update
+            .mut_add_tracked_index_metas()
+            .push(new_tracked_index_meta(
+                10,
+                3,
+                vec![tracked_field(1001), tracked_field(1002)],
+                pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+            ));
+
+        meta.apply_fts_update(&update);
+
+        assert!(meta.fts_indexes.contains(&(10, 3)));
+        assert!(meta.fts_indexes.contains(&(10, 4)));
+        let tracked_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&3))
+            .unwrap();
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
+        assert_eq!(tracked_meta.get_index_fields()[1].get_col_id(), 1002);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        );
+        let legacy_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&4))
+            .unwrap();
+        assert!(legacy_meta.get_index_fields().is_empty());
+        assert_eq!(
+            legacy_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_insert_fts_index_meta_upgrades_placeholder_to_ordinal_layout() {
+        let mut meta = ShardMeta::default();
+
+        meta.insert_fts_index_meta(new_legacy_tracked_index_meta(10, 3));
+        meta.insert_fts_index_meta(new_tracked_index_meta(
+            10,
+            3,
+            vec![tracked_field(1001), tracked_field(1002)],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        ));
+
+        let tracked_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&3))
+            .unwrap();
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
+        assert_eq!(tracked_meta.get_index_fields()[1].get_col_id(), 1002);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        );
+    }
+
+    #[test]
+    fn test_legacy_snapshot_fts_indexes_materialize_as_legacy_meta() {
+        let mut cs = new_change_set(11, 1);
+        let snap = cs.mut_snapshot();
+        snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+        let mut tbl_idx_id = TableIndexId::new();
+        tbl_idx_id.set_table_id(10);
+        tbl_idx_id.set_index_id(7);
+        snap.mut_fts_indexes().push(tbl_idx_id);
+
+        let meta = ShardMeta::new(1, &cs);
+        let tracked_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&7))
+            .unwrap();
+        assert!(tracked_meta.get_index_fields().is_empty());
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_snapshot_serializes_fts_index_metas() {
+        let mut meta = new_shard_meta_for_range(1, 70, 0, 20, 5);
+        meta.insert_fts_index_meta(new_tracked_index_meta(
+            70,
+            9,
+            vec![tracked_field(42)],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        ));
+
+        let snap = meta.new_snapshop_pb();
+
+        assert_eq!(snap.get_fts_indexes().len(), 1);
+        assert_eq!(snap.get_fts_index_metas().len(), 1);
+        let tracked_meta = &snap.get_fts_index_metas()[0];
+        assert_eq!(tracked_meta.get_table_id(), 70);
+        assert_eq!(tracked_meta.get_index_id(), 9);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 42);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
     }
 
