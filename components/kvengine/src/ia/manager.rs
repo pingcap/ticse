@@ -1011,8 +1011,8 @@ impl IaManagerCore {
         total_disk_capacity: u64,
     ) -> Result<bool> {
         let mut state = self.cache_capacity_state.lock();
-        state.last_disk_total_capacity = Some(total_disk_capacity);
         let Some(AbsoluteOrPercentSize::Percent(percent)) = state.configured_disk_cap else {
+            state.last_disk_total_capacity = Some(total_disk_capacity);
             return Ok(false);
         };
         let main_queue_max_cap = Self::cache_cap_to_i64(
@@ -1021,11 +1021,13 @@ impl IaManagerCore {
         )?;
         let old_main_queue_max_cap = self.main_queue_max_cap.load(Ordering::Relaxed);
         if old_main_queue_max_cap == main_queue_max_cap {
+            state.last_disk_total_capacity = Some(total_disk_capacity);
             return Ok(false);
         }
 
         let small_queue_max_cap = self.small_queue_max_cap.load(Ordering::Relaxed);
         self.update_queue_cap_limits_locked(small_queue_max_cap, main_queue_max_cap)?;
+        state.last_disk_total_capacity = Some(total_disk_capacity);
         Ok(true)
     }
 
@@ -2367,6 +2369,22 @@ pub mod tests {
                 .refresh_disk_cache_capacity_with_total_size(1000)
                 .unwrap()
         );
+
+        // A sample that cannot produce a valid cap must not replace the last
+        // successfully applied disk total or effective queue limit.
+        for invalid_total in [0, u64::MAX] {
+            mgr.core
+                .refresh_disk_cache_capacity_with_total_size(invalid_total)
+                .unwrap_err();
+            assert_eq!(
+                mgr.core
+                    .cache_capacity_state
+                    .lock()
+                    .last_disk_total_capacity,
+                Some(1000)
+            );
+            assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 500);
+        }
     }
 
     #[test]
