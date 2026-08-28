@@ -2,10 +2,7 @@
 
 //! Utilities for handling TiDB (not SST) table IDs.
 
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Deref,
-};
+use std::{collections::HashSet, ops::Deref};
 
 use bytes::BufMut;
 use tidb_query_datatype::codec::table::{
@@ -13,7 +10,7 @@ use tidb_query_datatype::codec::table::{
 };
 use tikv_util::codec::number::NumberEncoder;
 
-use crate::table::{DataBound, InnerKey, OwnedInnerKey};
+use crate::table::{DataBound, InnerKey, OwnedInnerKey, fts::TrackedFtsIndexMap};
 
 pub fn merge_columnar_table_ids(
     source_table_ids: &[i64],
@@ -53,8 +50,8 @@ pub fn merge_columnar_table_ids(
 }
 
 pub fn has_consistent_tracked_fts_indexes(
-    source_indexes: &HashMap<i64, HashSet<i64>>,
-    target_indexes: &HashMap<i64, HashSet<i64>>,
+    source_indexes: &TrackedFtsIndexMap,
+    target_indexes: &TrackedFtsIndexMap,
     source_bound: DataBound<'_>,
     target_bound: DataBound<'_>,
 ) -> bool {
@@ -166,10 +163,10 @@ pub fn get_table_id_from_ingest_files(ingest_files: &kvenginepb::IngestFiles) ->
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use super::*;
-    use crate::table::InnerKey;
+    use crate::table::{InnerKey, fts::new_legacy_tracked_index_meta};
 
     #[test]
     fn test_keys_belong_to_same_table() {
@@ -221,10 +218,16 @@ mod tests {
 
     #[test]
     fn test_has_consistent_tracked_fts_indexes() {
-        fn to_index_map(entries: &[(i64, &[i64])]) -> HashMap<i64, HashSet<i64>> {
-            let mut map = HashMap::new();
+        fn to_index_map(entries: &[(i64, &[i64])]) -> TrackedFtsIndexMap {
+            let mut map: TrackedFtsIndexMap = HashMap::new();
             for &(table_id, index_ids) in entries {
-                map.insert(table_id, index_ids.iter().copied().collect());
+                let indexes = map.entry(table_id).or_default();
+                for index_id in index_ids {
+                    indexes.insert(
+                        *index_id,
+                        new_legacy_tracked_index_meta(table_id, *index_id),
+                    );
+                }
             }
             map
         }

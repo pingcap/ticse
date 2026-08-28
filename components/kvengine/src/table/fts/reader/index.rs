@@ -23,6 +23,7 @@ pub struct FtsIndexReader<Pk: PkType> {
     levels: Arc<FtsLevels>,
     table_id: i64,
     read_ts: u64,
+    index_layout: clara_fts::IndexLayout,
 
     start_pk: Option<Bytes>, // Inclusive
     end_pk: Option<Bytes>,   // Exclusive
@@ -42,11 +43,32 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         end_pk: Option<Bytes>,
         query: Query,
     ) -> Self {
+        Self::new_with_layout(
+            levels,
+            table_id,
+            read_ts,
+            start_pk,
+            end_pk,
+            query,
+            clara_fts::IndexLayout::legacy_body(),
+        )
+    }
+
+    pub fn new_with_layout(
+        levels: Arc<FtsLevels>,
+        table_id: i64,
+        read_ts: u64,
+        start_pk: Option<Bytes>,
+        end_pk: Option<Bytes>,
+        query: Query,
+        index_layout: clara_fts::IndexLayout,
+    ) -> Self {
         Self {
             lp_key: lp_key(table_id, query.info().get_index_id()),
             levels,
             table_id,
             read_ts,
+            index_layout,
             start_pk,
             end_pk,
             query,
@@ -64,6 +86,10 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     pub async fn search(&self, delta_sources: &[FtsDeltaSource]) -> Result<Vec<Hit>> {
         let mut sources = self.collect_stable_sources().await?;
         for delta in delta_sources {
+            delta
+                .entry
+                .index_reader()
+                .validate_index_layout(&self.index_layout)?;
             let lp = delta.entry.lp().as_pk::<Pk>()?.clone();
             sources.push(SearchSource {
                 reader: Arc::clone(delta.entry.index_reader()),
@@ -81,7 +107,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         // indexes are on the same scale and can be compared directly.
         if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
             && self.query.prepared_bm25().is_none()
-            && !self.query.query_tokens().is_empty()
+            && !self.query.bm25_terms().is_empty()
         {
             let mut stats = clara_fts::Bm25Stats::empty(&self.query);
             for src in &sources {
@@ -156,7 +182,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         let futures: FuturesUnordered<_> = l0
             .chain(l1)
             .chain(l2)
-            .map(|task| Self::collect_source(task, lp_key))
+            .map(|task| Self::collect_source(task, lp_key, self.index_layout.clone()))
             .collect();
         let sources: Vec<_> = futures
             .try_filter_map(|maybe_source| async move { Ok(maybe_source) })
@@ -165,14 +191,20 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         Ok(sources)
     }
 
-    async fn collect_source(task: Source, lp_key: &[u8]) -> Result<Option<SearchSource<Pk>>> {
+    async fn collect_source(
+        task: Source,
+        lp_key: &[u8],
+        index_layout: clara_fts::IndexLayout,
+    ) -> Result<Option<SearchSource<Pk>>> {
         match task {
             Source::L0(file) => {
                 let Some(lp) = Self::load_packed_lp(&file, lp_key).await? else {
                     return Ok(None);
                 };
+                let reader = lp.cached_read_index()?;
+                reader.validate_index_layout(&index_layout)?;
                 Ok(Some(SearchSource {
-                    reader: lp.cached_read_index()?,
+                    reader,
                     lp: SourceLp::Packed(lp),
                     level: 0,
                     seq: file.props().get_snap_version(),
@@ -182,8 +214,10 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 let Some(lp) = Self::load_packed_lp(&file, lp_key).await? else {
                     return Ok(None);
                 };
+                let reader = lp.cached_read_index()?;
+                reader.validate_index_layout(&index_layout)?;
                 Ok(Some(SearchSource {
-                    reader: lp.cached_read_index()?,
+                    reader,
                     lp: SourceLp::Packed(lp),
                     level: 1,
                     seq: file.id(),
@@ -191,8 +225,10 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             }
             Source::L2(file) => {
                 let handle = SourceLp::Dedicated(file.as_pk::<Pk>()?.clone());
+                let reader = file.cached_read_index().await?;
+                reader.validate_index_layout(&index_layout)?;
                 Ok(Some(SearchSource {
-                    reader: file.cached_read_index().await?,
+                    reader,
                     lp: handle,
                     level: 2,
                     seq: file.props().get_snap_version(),
