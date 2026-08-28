@@ -1152,6 +1152,12 @@ impl Shard {
             .collect()
     }
 
+    /// Returns all immutable DFS files referenced by this shard, including
+    /// their physical file types.
+    pub fn get_all_files_with_type(&self) -> Vec<(FileType, u64)> {
+        self.get_data().get_all_files_with_type()
+    }
+
     pub fn get_all_sst_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_sst_files()

@@ -5,18 +5,34 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use bytes::Bytes;
 use kvengine::{Shard, ShardMeta, dfs::FileType};
+use protobuf::Message;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum RowFileType {
     Sst,
     Blob,
+    Txn,
+    Schema,
+    Columnar,
+    VectorIndex,
+    FtsPacked,
+    FtsDedicated,
+    EncryptionDict,
 }
 impl RowFileType {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Sst => "sst",
             Self::Blob => "blob",
+            Self::Txn => "txn",
+            Self::Schema => "schema",
+            Self::Columnar => "col",
+            Self::VectorIndex => "vec",
+            Self::FtsPacked => "ftspack",
+            Self::FtsDedicated => "ftsded",
+            Self::EncryptionDict => "encdict",
         }
     }
 }
@@ -82,26 +98,62 @@ impl RowFileOwnership {
         match file_type {
             FileType::Sst => Some(RowFileId::new(RowFileType::Sst, file_id)),
             FileType::Blob => Some(RowFileId::new(RowFileType::Blob, file_id)),
-            _ => None,
+            FileType::TxnChunk => Some(RowFileId::new(RowFileType::Txn, file_id)),
+            FileType::Schema => Some(RowFileId::new(RowFileType::Schema, file_id)),
+            FileType::Columnar => Some(RowFileId::new(RowFileType::Columnar, file_id)),
+            FileType::VectorIndex => Some(RowFileId::new(RowFileType::VectorIndex, file_id)),
+            FileType::FtsPackedFile => Some(RowFileId::new(RowFileType::FtsPacked, file_id)),
+            FileType::FtsDedicatedFile => Some(RowFileId::new(RowFileType::FtsDedicated, file_id)),
+            FileType::EncryptionDict => Some(RowFileId::new(RowFileType::EncryptionDict, file_id)),
         }
+    }
+    fn encryption_dict_file(properties: Option<Bytes>) -> Option<RowFileId> {
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.merge_from_bytes(&properties?).ok()?;
+        let file_id = meta.get_current().get_file_id();
+        (file_id > 0).then(|| RowFileId::new(RowFileType::EncryptionDict, file_id))
     }
     pub(crate) fn files_from_shard(shard: &Shard) -> BTreeSet<RowFileId> {
         shard
-            .get_all_sst_files()
+            .get_all_files_with_type()
             .into_iter()
-            .map(|id| RowFileId::new(RowFileType::Sst, id))
-            .chain(
-                shard
-                    .get_all_blob_files()
-                    .into_iter()
-                    .map(|id| RowFileId::new(RowFileType::Blob, id)),
-            )
+            .filter_map(|(ty, id)| Self::row_file(ty, id))
+            .chain(Self::encryption_dict_file(
+                shard.get_property(kvengine::shard::ENCRYPTION_META_KEY),
+            ))
             .collect()
     }
     fn files_from_meta(meta: &ShardMeta) -> BTreeSet<RowFileId> {
         meta.all_files()
             .iter()
             .filter_map(|(&id, file)| Self::row_file(file.file_type, id))
+            .chain(
+                (meta.schema.file_id() > 0)
+                    .then(|| RowFileId::new(RowFileType::Schema, meta.schema.file_id())),
+            )
+            .chain(
+                meta.fts_l0_files
+                    .iter()
+                    .map(|file| RowFileId::new(RowFileType::FtsPacked, file.get_id())),
+            )
+            .chain(
+                meta.fts_l1_files
+                    .iter()
+                    .map(|file| RowFileId::new(RowFileType::FtsPacked, file.get_id())),
+            )
+            .chain(
+                meta.fts_l2_files
+                    .iter()
+                    .map(|file| RowFileId::new(RowFileType::FtsDedicated, file.get_id())),
+            )
+            .chain(
+                meta.all_txn_chunk_ids()
+                    .into_iter()
+                    .map(|id| RowFileId::new(RowFileType::Txn, id)),
+            )
+            .chain(Self::encryption_dict_file(
+                meta.get_property(kvengine::shard::ENCRYPTION_META_KEY),
+            ))
             .collect()
     }
     pub(crate) fn from_kv(kv: &kvengine::Engine) -> kvengine::Result<Arc<Self>> {
@@ -279,6 +331,60 @@ impl RowFileOwnership {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metadata(
+        id: u64,
+        keyspace: u32,
+        files: &[(u64, FileType)],
+        txn_chunks: &[u64],
+        encryption_file: Option<u64>,
+    ) -> ShardMeta {
+        let mut meta = ShardMeta::default();
+        meta.id = id;
+        meta.range.keyspace_id = keyspace;
+        for &(file_id, file_type) in files {
+            match file_type {
+                FileType::Schema => meta.schema.update_by_restore(file_id, 0, 0),
+                FileType::FtsPackedFile => {
+                    let mut file = kvenginepb::FtsPackedFileInfo::new();
+                    file.set_id(file_id);
+                    meta.fts_l0_files.push(file);
+                }
+                FileType::FtsDedicatedFile => {
+                    let mut file = kvenginepb::FtsDedFileInfo::new();
+                    file.set_id(file_id);
+                    meta.fts_l2_files.push(file);
+                }
+                FileType::TxnChunk | FileType::EncryptionDict => {}
+                _ => meta.add_file(
+                    file_id,
+                    kvengine::FileMeta {
+                        file_type,
+                        ..Default::default()
+                    },
+                ),
+            }
+        }
+        if !txn_chunks.is_empty() {
+            let mut refs = kvenginepb::TxnFileRefs::new();
+            let mut txn = kvenginepb::TxnFileRef::new();
+            txn.set_chunk_ids(txn_chunks.to_vec());
+            refs.mut_txn_file_refs().push(txn);
+            meta.set_property(
+                kvengine::shard::TXN_FILE_REF,
+                &refs.write_to_bytes().unwrap(),
+            );
+        }
+        if let Some(file_id) = encryption_file {
+            let mut encryption = kvenginepb::EncryptionMeta::default();
+            encryption.mut_current().set_file_id(file_id);
+            meta.set_property(
+                kvengine::shard::ENCRYPTION_META_KEY,
+                &encryption.write_to_bytes().unwrap(),
+            );
+        }
+        meta
+    }
     fn file(id: u64) -> RowFileId {
         RowFileId::new(RowFileType::Sst, id)
     }
@@ -354,5 +460,181 @@ mod tests {
             after_restart.attribution(file(12)),
             Some(Attribution::Owned(7, RowFileState::Live))
         );
+    }
+
+    #[test]
+    fn maps_all_dfs_file_types_to_distinct_identities() {
+        let types = [
+            FileType::Sst,
+            FileType::Blob,
+            FileType::TxnChunk,
+            FileType::Schema,
+            FileType::Columnar,
+            FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+            FileType::EncryptionDict,
+        ];
+        let ids: BTreeSet<_> = types
+            .iter()
+            .copied()
+            .filter_map(|ty| RowFileOwnership::row_file(ty, 42))
+            .collect();
+        assert_eq!(ids.len(), types.len());
+    }
+
+    #[test]
+    fn maps_encryption_meta_to_dictionary_file() {
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.mut_current().set_file_id(77);
+        let bytes = Bytes::from(meta.write_to_bytes().unwrap());
+        assert_eq!(
+            RowFileOwnership::encryption_dict_file(Some(bytes)),
+            Some(RowFileId::new(RowFileType::EncryptionDict, 77))
+        );
+    }
+
+    #[test]
+    fn metadata_files_include_encryption_dictionary_owner() {
+        let mut meta = ShardMeta::default();
+        let mut encryption = kvenginepb::EncryptionMeta::default();
+        encryption.mut_current().set_file_id(88);
+        meta.set_property(
+            kvengine::shard::ENCRYPTION_META_KEY,
+            &encryption.write_to_bytes().unwrap(),
+        );
+        let files = RowFileOwnership::files_from_meta(&meta);
+        assert!(files.contains(&RowFileId::new(RowFileType::EncryptionDict, 88)));
+    }
+
+    #[test]
+    fn metadata_files_include_real_metadata_file_types_and_txn_chunks() {
+        let file_types = [
+            FileType::Sst,
+            FileType::Blob,
+            FileType::TxnChunk,
+            FileType::Schema,
+            FileType::Columnar,
+            FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+            FileType::EncryptionDict,
+        ];
+        let files = metadata(
+            1,
+            7,
+            &file_types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| (i as u64 + 1, *ty))
+                .collect::<Vec<_>>(),
+            &[21, 22, 21],
+            Some(33),
+        );
+        let actual = RowFileOwnership::files_from_meta(&files);
+        assert_eq!(actual.len(), 10);
+        for (i, ty) in file_types.iter().enumerate() {
+            if !matches!(ty, FileType::TxnChunk | FileType::EncryptionDict) {
+                assert!(actual.contains(&RowFileOwnership::row_file(*ty, i as u64 + 1).unwrap()));
+            }
+        }
+        assert!(actual.contains(&RowFileId::new(RowFileType::Schema, 4)));
+        assert!(actual.contains(&RowFileId::new(RowFileType::FtsPacked, 7)));
+        assert!(actual.contains(&RowFileId::new(RowFileType::FtsDedicated, 8)));
+        assert!(actual.contains(&RowFileId::new(RowFileType::Txn, 21)));
+        assert!(actual.contains(&RowFileId::new(RowFileType::Txn, 22)));
+        assert!(actual.contains(&RowFileId::new(RowFileType::EncryptionDict, 33)));
+    }
+
+    #[test]
+    fn update_shard_meta_tracks_replaced_files_as_pending() {
+        let ownership = RowFileOwnership::empty();
+        let first = metadata(9, 7, &[(11, FileType::Sst)], &[21], Some(33));
+        ownership.update_shard_meta(&first);
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::Sst, 11)),
+            Some(Attribution::Owned(7, RowFileState::Live))
+        );
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::Txn, 21)),
+            Some(Attribution::Owned(7, RowFileState::Live))
+        );
+
+        let second = metadata(9, 8, &[(12, FileType::Blob)], &[], Some(44));
+        ownership.update_shard_meta(&second);
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::Sst, 11)),
+            Some(Attribution::Owned(7, RowFileState::PendingGc))
+        );
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::Txn, 21)),
+            Some(Attribution::Owned(7, RowFileState::PendingGc))
+        );
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::EncryptionDict, 33)),
+            Some(Attribution::Owned(7, RowFileState::PendingGc))
+        );
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::Blob, 12)),
+            Some(Attribution::Owned(8, RowFileState::Live))
+        );
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::EncryptionDict, 44)),
+            Some(Attribution::Owned(8, RowFileState::Live))
+        );
+
+        let restored = metadata(9, 8, &[(11, FileType::Sst)], &[21], Some(33));
+        ownership.update_shard_meta(&restored);
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::Sst, 11)),
+            Some(Attribution::Owned(8, RowFileState::Live))
+        );
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::Txn, 21)),
+            Some(Attribution::Owned(8, RowFileState::Live))
+        );
+        assert_eq!(
+            ownership.attribution(RowFileId::new(RowFileType::EncryptionDict, 33)),
+            Some(Attribution::Owned(8, RowFileState::Live))
+        );
+    }
+
+    #[test]
+    fn update_shard_meta_tracks_schema_and_fts_lifecycle() {
+        let ownership = RowFileOwnership::empty();
+        let first = metadata(
+            10,
+            7,
+            &[
+                (41, FileType::Schema),
+                (42, FileType::FtsPackedFile),
+                (43, FileType::FtsDedicatedFile),
+            ],
+            &[],
+            None,
+        );
+        ownership.update_shard_meta(&first);
+        for (ty, id) in [
+            (RowFileType::Schema, 41),
+            (RowFileType::FtsPacked, 42),
+            (RowFileType::FtsDedicated, 43),
+        ] {
+            assert_eq!(
+                ownership.attribution(RowFileId::new(ty, id)),
+                Some(Attribution::Owned(7, RowFileState::Live))
+            );
+        }
+        let second = metadata(10, 7, &[], &[], None);
+        ownership.update_shard_meta(&second);
+        for (ty, id) in [
+            (RowFileType::Schema, 41),
+            (RowFileType::FtsPacked, 42),
+            (RowFileType::FtsDedicated, 43),
+        ] {
+            assert_eq!(
+                ownership.attribution(RowFileId::new(ty, id)),
+                Some(Attribution::Owned(7, RowFileState::PendingGc))
+            );
+        }
     }
 }

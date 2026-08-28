@@ -39,14 +39,19 @@ lazy_static! {
     .unwrap();
     pub static ref KEYSPACE_LOCAL_ROW_FILE_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "tikv_keyspace_local_row_file_bytes",
-        "Allocated local SST and Blob bytes.",
+        "Allocated local DFS file bytes by keyspace.",
         &["keyspace_id", "component", "state"]
     )
     .unwrap();
     pub static ref KEYSPACE_LOCAL_ROW_FILE_COMPLETE: IntGaugeVec = register_int_gauge_vec!(
         "tikv_keyspace_local_row_file_complete",
-        "Whether row-file accounting is complete.",
+        "Whether local DFS file accounting is complete.",
         &["keyspace_id"]
+    )
+    .unwrap();
+    pub static ref STORE_LOCAL_SHARED_BYTES: IntGauge = register_int_gauge!(
+        "tikv_store_local_shared_bytes",
+        "Allocated local bytes without a unique keyspace owner.",
     )
     .unwrap();
 }

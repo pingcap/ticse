@@ -1056,14 +1056,17 @@ rfstore manages local file cleanup via the GC worker.
 GC worker behavior.
 - It scans local directories for orphaned files.
 - It compares file ids against shard metadata and blacklist.
-- It derives live SST/Blob ownership from ShardMeta and keeps pending-GC
+- It derives ownership for DFS files (SST, Blob, TxnChunk, Schema, Columnar,
+  Vector, FTS, and EncryptionDict) from ShardMeta and keeps pending-GC
   ownership in memory until physical deletion. Startup rebuilds only live
   ownership from recovered kvengine shards; pre-restart pending files remain
-  unattributed until a successful GC removes them, so completeness is zero
-  during that window.
+  unattributed and are counted as shared until a successful GC removes them.
 - GC measures allocated blocks, deduplicates `(file_type, file_id)`, and
-  publishes keyspace/component/state gauges. Conflicts or collection errors
-  set the keyspace completeness gauge to zero.
+  publishes keyspace/component/state gauges plus store-level shared bytes.
+  It accounts kvengine data files and recursively scans rfengine db/WAL,
+  Importer, and IA metadata/segment files as shared. Files without a unique
+  owner are shared; conflicts or collection errors set the keyspace
+  completeness gauge to zero.
 - It retries shard snapshot collection up to 20 times; if shard versions keep
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
@@ -1297,10 +1300,12 @@ Why some defaults differ from upstream raftstore.
 rfstore uses metrics to capture performance and health.
 
 Key rfstore specific metrics.
-- `tikv_keyspace_local_row_file_bytes` reports allocated local SST/Blob bytes
+- `tikv_keyspace_local_row_file_bytes` reports allocated local DFS file bytes
   by keyspace, component, and lifecycle state.
 - `tikv_keyspace_local_row_file_complete` marks whether that accounting is
   complete.
+- `tikv_store_local_shared_bytes` reports local bytes without a unique
+  keyspace owner.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.

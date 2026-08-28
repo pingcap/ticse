@@ -2,20 +2,24 @@
 
 ## Scope
 
-rfstore reports allocated local disk bytes for SST and Blob files by keyspace.
+rfstore reports allocated local disk bytes for DFS files by keyspace. The
+current implementation covers SST, Blob, TxnChunk, Schema, Columnar, Vector,
+FTS packed/dedicated, and EncryptionDict files.
 The values are produced independently by each store, so replicas on different
 stores are counted separately. This accounting does not reuse the existing
 logical KV size metrics.
 
 ## Accounting
 
-The local file-GC scan parses SST and Blob file IDs from the data directories
-and reads file-system metadata. On Unix, allocated bytes are
+The local file-GC scan parses known file IDs from kvengine data directories and
+accounts every file in those directories plus rfengine db/WAL, Importer, and
+IA metadata/segment directories. It reads file-system metadata; on Unix,
+allocated bytes are
 `MetadataExt::blocks() * 512`; other platforms use file length.
 
 Files are deduplicated by `(file_type, file_id)` before aggregation. A file with
 one keyspace owner contributes to that keyspace and is classified as `live` or
-`pending_gc`.
+`pending_gc`; files without a unique owner are counted as shared bytes.
 
 ## Ownership Lifecycle
 
@@ -26,19 +30,21 @@ physical file.
 
 Ownership state is not persisted. After a restart, live ownership is rebuilt
 from current shards, while files that entered `pending_gc` before the restart
-have no owner. Such files are omitted from keyspace byte totals and make the
-completeness metric zero until file-GC removes them.
+have no owner and are counted as shared bytes. Shared bytes do not by
+themselves make the completeness metric zero.
 
-Conflicting owners also make the affected keyspaces incomplete and the file is
-not included in byte totals.
+Conflicting owners also make the affected keyspaces incomplete; the file is
+excluded from attributed totals and included in shared bytes.
 
 ## Metrics
 
 - `tikv_keyspace_local_row_file_bytes{keyspace_id,component,state}` reports
-  allocated bytes. `component` is `sst` or `blob`; `state` is `live` or
-  `pending_gc`.
-- `tikv_keyspace_local_row_file_complete{keyspace_id}` is `1` when every local
-  SST and Blob observed by the scan has an unambiguous owner, otherwise `0`.
+  allocated bytes for uniquely owned files. `component` is the DFS suffix and
+  `state` is `live` or `pending_gc`.
+- `tikv_store_local_shared_bytes` reports allocated bytes without a unique
+  keyspace owner, including unknown files and owner conflicts.
+- `tikv_keyspace_local_row_file_complete{keyspace_id}` is `1` when collection
+  succeeds without owner conflicts; shared bytes are still fully accounted.
 
 ## Code Map
 
