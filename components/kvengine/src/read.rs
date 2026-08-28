@@ -4294,6 +4294,12 @@ pub struct CloudColumnarReader {
     lm_scan_ctx: TableScanCtx,
     lm_start_ts: u64,
     lm_eligible: bool,
+    /// Early projection used to construct `hybrid_reader`. Set when the hybrid
+    /// graph is first built so later LM calls can reject a mismatched projection.
+    hybrid_early_column_ids: Option<HashSet<i64>>,
+    /// True after the hybrid reader has seeked the first key range and segment
+    /// stats have been recorded. Distinct from `hybrid_reader.is_some()`: capability
+    /// checks may construct the reader without initializing the read cursor.
     hybrid_inited: bool,
 }
 
@@ -4488,6 +4494,7 @@ impl CloudColumnarReader {
             lm_scan_ctx: scan_ctx.clone(),
             lm_start_ts: start_ts,
             lm_eligible,
+            hybrid_early_column_ids: None,
             hybrid_inited: false,
         };
         // Do not call init here to avoid blocking the dispatch thread.
@@ -4540,28 +4547,10 @@ impl CloudColumnarReader {
         Ok(())
     }
 
-    fn init_hybrid_late_materialization(
-        &mut self,
-        early_column_ids: &HashSet<i64>,
-    ) -> Result<bool> {
+    /// Builds the hybrid LM reader graph when possible, without seeking ranges
+    /// or mutating scan stats. Safe for capability probes (`is_supported`).
+    fn ensure_hybrid_reader(&mut self, early_column_ids: &HashSet<i64>) -> Result<bool> {
         if !self.lm_eligible {
-            return Ok(false);
-        }
-        if self.hybrid_reader.is_none() {
-            self.hybrid_ranges = self.ranges.clone();
-            self.hybrid_reader = self.lm_snap_access.new_hybrid_columnar_mvcc_reader(
-                self.schema.table_id,
-                &self.lm_columns,
-                early_column_ids,
-                Some(&self.lm_scan_ctx),
-                self.lm_start_ts,
-            )?;
-        }
-        if self.hybrid_reader.is_none() {
-            info!(
-                "{} late materialization unavailable: reason=hybrid_reader_unavailable table_id={}",
-                self.tag, self.schema.table_id
-            );
             return Ok(false);
         }
         if self.inited {
@@ -4571,8 +4560,59 @@ impl CloudColumnarReader {
                     .into(),
             ));
         }
+        if let Some(existing) = self.hybrid_early_column_ids.as_ref() {
+            if existing != early_column_ids {
+                return Err(crate::Error::Other(
+                    "late-materialization early projection changed after hybrid reader construction"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            return Ok(self.hybrid_reader.is_some());
+        }
+        self.hybrid_reader = self.lm_snap_access.new_hybrid_columnar_mvcc_reader(
+            self.schema.table_id,
+            &self.lm_columns,
+            early_column_ids,
+            Some(&self.lm_scan_ctx),
+            self.lm_start_ts,
+        )?;
+        if self.hybrid_reader.is_none() {
+            info!(
+                "{} late materialization unavailable: reason=hybrid_reader_unavailable table_id={}",
+                self.tag, self.schema.table_id
+            );
+            return Ok(false);
+        }
+        self.hybrid_early_column_ids = Some(early_column_ids.clone());
+        Ok(true)
+    }
+
+    /// Seeks the first hybrid key range and records segment stats. Call only
+    /// from the LM read path after [`ensure_hybrid_reader`] returned true.
+    fn init_hybrid_for_read(&mut self) -> Result<bool> {
         if self.hybrid_inited {
             return Ok(true);
+        }
+        if self.hybrid_reader.is_none() {
+            return Ok(false);
+        }
+        if self.inited {
+            return Err(crate::Error::Other(
+                "cannot switch an initialized legacy reader to late materialization"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.hybrid_ranges.is_empty() {
+            self.hybrid_ranges = self.ranges.clone();
+        }
+        if self.hybrid_ranges.is_empty() {
+            info!(
+                "{} late materialization unavailable: reason=no_hybrid_ranges table_id={}",
+                self.tag, self.schema.table_id
+            );
+            return Ok(false);
         }
         let (remote_segments, total_segments) = self
             .hybrid_reader
@@ -4587,13 +4627,6 @@ impl CloudColumnarReader {
             .runtime_stats
             .total_segments
             .saturating_add(total_segments as u64);
-        if self.hybrid_ranges.is_empty() {
-            info!(
-                "{} late materialization unavailable: reason=no_hybrid_ranges table_id={}",
-                self.tag, self.schema.table_id
-            );
-            return Ok(false);
-        }
         self.runtime
             .clone()
             .block_on(self.update_hybrid_range_handle())?;
@@ -4724,7 +4757,7 @@ impl CloudColumnarReader {
             early_column_ids.insert(self.schema.handle_column.get_column_id());
         }
         self.validate_lm_projection(&early_column_ids)?;
-        if self.init_hybrid_late_materialization(&early_column_ids)? {
+        if self.ensure_hybrid_reader(&early_column_ids)? && self.init_hybrid_for_read()? {
             let hybrid = self
                 .hybrid_reader
                 .as_ref()
@@ -4817,6 +4850,9 @@ impl CloudColumnarReader {
         Ok(Some((batch_id, row_count, self.physical_table_id())))
     }
 
+    /// Reports whether this reader can use L2 late materialization for the given
+    /// early projection. This is a capability probe: it may construct the hybrid
+    /// reader graph, but must not seek key ranges or record segment stats.
     pub fn ffi_is_late_materialization_supported(
         &mut self,
         early_column_ids: &[i64],
@@ -4833,7 +4869,22 @@ impl CloudColumnarReader {
             early_column_ids.insert(self.schema.handle_column.get_column_id());
         }
         self.validate_lm_projection(&early_column_ids)?;
-        self.init_hybrid_late_materialization(&early_column_ids)
+        self.ensure_hybrid_reader(&early_column_ids)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_inited_for_test(&self) -> bool {
+        self.hybrid_inited
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_ranges_len_for_test(&self) -> usize {
+        self.hybrid_ranges.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ranges_len_for_test(&self) -> usize {
+        self.ranges.len()
     }
 
     pub fn ffi_read_early_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
