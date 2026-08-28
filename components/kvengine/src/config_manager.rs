@@ -134,7 +134,7 @@ impl KvEngineConfigManager {
         match &self.ia_ctx {
             IaCtx::Enabled(ia_mgr, _) => {
                 if let Some(update) = &side_effects.cache_capacity {
-                    ia_mgr.update_cache_capacity(update.mem_cap, update.disk_cap)?;
+                    ia_mgr.update_cache_capacity_partial(update.mem_cap, update.disk_cap)?;
                 }
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
                     ia_mgr.update_remote_read_rate_limit(max_throughput);

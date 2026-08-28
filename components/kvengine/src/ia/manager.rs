@@ -377,15 +377,22 @@ impl IaManager {
     /// This refreshes the S3-FIFO cache queue caps. Remote-read memory
     /// admission grows with the configured memory cap, but remains at its
     /// high-water mark after a shrink so in-use permits do not break
-    /// accounting. A `None` input leaves that capacity unchanged. Percentage
-    /// disk caps use the latest capacity sampled by
+    /// accounting. Percentage disk caps use the latest capacity sampled by
     /// `refresh_disk_cache_capacity`; this method does not access the disk.
     pub fn update_cache_capacity(
+        &self,
+        mem_cap: AbsoluteOrPercentSize,
+        disk_cap: AbsoluteOrPercentSize,
+    ) -> Result<()> {
+        self.core.update_cache_capacity(mem_cap, disk_cap)
+    }
+
+    pub(crate) fn update_cache_capacity_partial(
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
     ) -> Result<()> {
-        self.core.update_cache_capacity(mem_cap, disk_cap)
+        self.core.update_cache_capacity_partial(mem_cap, disk_cap)
     }
 
     /// Sample the current local disk capacity. Percentage limits are
@@ -944,6 +951,14 @@ impl IaManagerCore {
     /// higher limits take effect on the next total-data-size notification.
     /// Percentage disk limits are resolved only from the latest refresh sample.
     pub fn update_cache_capacity(
+        &self,
+        mem_cap: AbsoluteOrPercentSize,
+        disk_cap: AbsoluteOrPercentSize,
+    ) -> Result<()> {
+        self.update_cache_capacity_partial(Some(mem_cap), Some(disk_cap))
+    }
+
+    fn update_cache_capacity_partial(
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
@@ -2337,7 +2352,8 @@ pub mod tests {
 
         // Switching to an absolute limit with the same resolved size must
         // disable later automatic refreshes.
-        mgr.update_cache_capacity(None, Some(2000.into())).unwrap();
+        mgr.update_cache_capacity_partial(None, Some(2000.into()))
+            .unwrap();
         assert!(
             !mgr.core
                 .refresh_disk_cache_capacity_with_total_size(1000)
@@ -2347,7 +2363,7 @@ pub mod tests {
 
         // A failed update must not replace the last valid absolute config.
         assert!(
-            mgr.update_cache_capacity(None, Some(AbsoluteOrPercentSize::Percent(0.0)))
+            mgr.update_cache_capacity_partial(None, Some(AbsoluteOrPercentSize::Percent(0.0)))
                 .is_err()
         );
         assert!(
@@ -2360,7 +2376,7 @@ pub mod tests {
         // Switching back to a percentage uses the last successful refresh
         // sample instead of reading the paths during the online update.
         dir.close().unwrap();
-        mgr.update_cache_capacity(None, Some(AbsoluteOrPercentSize::Percent(50.0)))
+        mgr.update_cache_capacity_partial(None, Some(AbsoluteOrPercentSize::Percent(50.0)))
             .unwrap();
         assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 500);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 500);
@@ -2412,7 +2428,7 @@ pub mod tests {
         mgr.core
             .refresh_disk_cache_capacity_with_total_size(1000)
             .unwrap();
-        mgr.update_cache_capacity(None, Some(AbsoluteOrPercentSize::Percent(75.0)))
+        mgr.update_cache_capacity_partial(None, Some(AbsoluteOrPercentSize::Percent(75.0)))
             .unwrap();
         assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 750);
 
@@ -2428,13 +2444,14 @@ pub mod tests {
 
         // The opposite ordering also converges: an online update consumes the
         // most recently completed refresh sample.
-        mgr.update_cache_capacity(None, Some(AbsoluteOrPercentSize::Percent(25.0)))
+        mgr.update_cache_capacity_partial(None, Some(AbsoluteOrPercentSize::Percent(25.0)))
             .unwrap();
         assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 500);
 
         // A mem-only update changes only the small queue and never re-resolves
         // or replaces the disk configuration.
-        mgr.update_cache_capacity(Some(200.into()), None).unwrap();
+        mgr.update_cache_capacity_partial(Some(200.into()), None)
+            .unwrap();
         assert_eq!(mgr.core.small_queue_max_cap.load(Ordering::Relaxed), 200);
         assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 500);
         assert!(matches!(
@@ -2475,7 +2492,8 @@ pub mod tests {
                 .last_disk_total_capacity
                 .is_none()
         );
-        mgr.update_cache_capacity(Some(200.into()), None).unwrap();
+        mgr.update_cache_capacity_partial(Some(200.into()), None)
+            .unwrap();
         assert_eq!(mgr.core.small_queue_max_cap.load(Ordering::Relaxed), 200);
         assert!(
             mgr.core
@@ -2486,7 +2504,7 @@ pub mod tests {
         );
 
         let err = mgr
-            .update_cache_capacity(None, Some(AbsoluteOrPercentSize::Percent(50.0)))
+            .update_cache_capacity_partial(None, Some(AbsoluteOrPercentSize::Percent(50.0)))
             .unwrap_err();
         assert!(err.to_string().contains("has not been refreshed"));
         assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 1000);
@@ -2502,7 +2520,7 @@ pub mod tests {
             .last_disk_total_capacity
             .unwrap();
         dir.close().unwrap();
-        mgr.update_cache_capacity(None, Some(AbsoluteOrPercentSize::Percent(50.0)))
+        mgr.update_cache_capacity_partial(None, Some(AbsoluteOrPercentSize::Percent(50.0)))
             .unwrap();
         assert_eq!(
             mgr.core.main_queue_max_cap.load(Ordering::Relaxed),
@@ -2545,7 +2563,9 @@ pub mod tests {
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
 
-        mgr.core.update_queue_cap_limits(30, 300).unwrap();
+        // Keep the public two-value API source compatible for existing
+        // callers; ConfigManager uses the partial internal entry point.
+        mgr.update_cache_capacity(30.into(), 300.into()).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 30);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 300);
 
