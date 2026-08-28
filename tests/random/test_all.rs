@@ -217,6 +217,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 object_cache.clone(),
                 limiter.clone(),
                 TIMEOUT,
+                running.clone(),
                 rfengine_cache.clone(),
                 cluster.tikv_worker_endpoints(),
                 pd_client.get_security_mgr(),

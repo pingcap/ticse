@@ -41,7 +41,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
-    ONLINE_SNAPSHOT_RESTORE_COUNTER, RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER,
+    ONLINE_SNAPSHOT_RESTORE_COUNTER, RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER, Running,
     create_new_keyspace, remaining_timeout,
 };
 
@@ -643,6 +643,26 @@ impl Drop for SourceRestoreGuard {
     }
 }
 
+fn remaining_online_snapshot_retry_time(
+    workload_start: Instant,
+    timeout: Duration,
+    workload_running: &Running,
+    drain_start: &mut Option<Instant>,
+) -> Option<Duration> {
+    if let Some(remaining) = remaining_timeout(workload_start, timeout) {
+        return Some(remaining);
+    }
+
+    // The main random loop may still be completing a node restart after the
+    // workload deadline. Wait until it has restored the node before retrying a
+    // failed attempt, then bound retries with a separate drain window.
+    while workload_running.get() {
+        sleep(ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL);
+    }
+    let drain_start = *drain_start.get_or_insert_with(Instant::now);
+    remaining_timeout(drain_start, timeout)
+}
+
 pub(crate) fn spawn_restore_keyspace(
     pd_client: Arc<TestPdClient>,
     pd_control: Option<PdControl>,
@@ -654,6 +674,7 @@ pub(crate) fn spawn_restore_keyspace(
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
     timeout: Duration,
+    workload_running: Running,
     rfengine_cache: Option<RfEngineCache>,
     tikv_worker_endpoints: Vec<String>,
     security_manager: Arc<SecurityManager>,
@@ -760,9 +781,28 @@ pub(crate) fn spawn_restore_keyspace(
                 .then(|| ONLINE_SNAPSHOT_RESTORE_TASK_ID.fetch_add(1, Ordering::Relaxed));
 
             let mut restored_keyspace = None;
+            let mut online_snapshot_drain_start = None;
+            let mut last_online_snapshot_error = None;
             'inner_retry: for retry in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
                 if remaining_timeout(start_time, timeout).is_none() {
-                    break 'next_restore;
+                    if last_online_snapshot_error.is_none() {
+                        break 'next_restore;
+                    }
+                    if remaining_online_snapshot_retry_time(
+                        start_time,
+                        timeout,
+                        &workload_running,
+                        &mut online_snapshot_drain_start,
+                    )
+                    .is_none()
+                    {
+                        panic!(
+                            "{} online snapshot restore {} failed after the post-workload retry window: {}",
+                            tag,
+                            online_restore_id.unwrap(),
+                            last_online_snapshot_error.as_deref().unwrap(),
+                        );
+                    }
                 }
                 let _guard = target_keyspace_lock_guard.is_none().then(|| {
                     let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
@@ -809,6 +849,7 @@ pub(crate) fn spawn_restore_keyspace(
                             keyspace_manager.restore_keyspace(&tag, expected, target_keyspace);
                         }
                         Err(err) => {
+                            last_online_snapshot_error = Some(format!("{err:?}"));
                             warn!(
                                 "online snapshot attempt failed, retry from the beginning";
                                 "tag" => &tag,
@@ -816,9 +857,14 @@ pub(crate) fn spawn_restore_keyspace(
                                 "retry" => retry,
                                 "err" => ?err,
                             );
-                            let Some(remaining) = remaining_timeout(start_time, timeout) else {
+                            let Some(remaining) = remaining_online_snapshot_retry_time(
+                                start_time,
+                                timeout,
+                                &workload_running,
+                                &mut online_snapshot_drain_start,
+                            ) else {
                                 panic!(
-                                    "{} online snapshot restore {} attempt failed after workload timeout: {:?}",
+                                    "{} online snapshot restore {} failed after the post-workload retry window: {:?}",
                                     tag, restore_id, err
                                 );
                             };
