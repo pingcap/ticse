@@ -903,6 +903,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref SHARED_LOCK_HOLDER_COUNT_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_shared_lock_holder_count",
+        "Holder count observed when writing a non-empty shared-lock wrapper",
+        exponential_buckets(1.0, 2.0, 16).unwrap()
+    )
+    .unwrap();
+
     pub static ref LOCK_WAIT_QUEUE_LENGTH_HISTOGRAM: Histogram = register_histogram!(
         "tikv_lock_wait_queue_length",
         "Statistics of length of queues counted when enqueueing",
