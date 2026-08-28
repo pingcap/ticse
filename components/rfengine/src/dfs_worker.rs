@@ -648,9 +648,17 @@ impl ObjectStorageWorker {
 
     fn request_snapshot(&mut self) {
         let request_token = SnapshotRequestToken::new_v4();
-        self.compact_worker_tx
+        if self
+            .compact_worker_tx
             .send(CompactTask::PrepareSnapshot(request_token))
-            .unwrap();
+            .is_err()
+        {
+            warn!("snapshot request canceled";
+                "engine_id" => self.get_engine_id(),
+                "request_token" => ?request_token,
+            );
+            return;
+        }
         self.snapshot_state = SnapshotState::Preparing(request_token);
     }
 
