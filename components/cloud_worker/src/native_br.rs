@@ -739,6 +739,7 @@ impl RestoreProgressReporter {
             RestoreStep::CaptureOnlineSnapshot => (10, "capture online snapshot"),
             RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
             RestoreStep::LoadBackupMeta => (35, "load backup meta"),
+            RestoreStep::ReplayCommittedLog => (35, "replay committed log"),
             RestoreStep::ExtractBackupShards => (40, "extract backup shards"),
             RestoreStep::ResolveLocks => (48, "resolve locks"),
             RestoreStep::FlushShards => (50, "flush shards"),
@@ -1728,6 +1729,7 @@ pub mod v1x {
     use native_br::{
         archive::get_latest_archive_date,
         backup::{IncrementalBackupFile, backup_file_full_path},
+        committed_log,
         common::{
             INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups, send_request_to_store,
         },
@@ -1737,7 +1739,7 @@ pub mod v1x {
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
             UnpackStep, offline_pd::OfflinePd,
         },
-        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
+        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep, RestoreStepProgress},
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -2050,6 +2052,11 @@ pub mod v1x {
         pub backup_name: String,
     }
 
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct CreateCommittedLogBackupResponse {
+        pub backup_name: String,
+    }
+
     #[derive(Serialize, Deserialize, Clone, Debug)]
     #[serde(tag = "state")]
     pub enum TaskState {
@@ -2155,6 +2162,7 @@ pub mod v1x {
     pub enum TaskRequest {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
+        RestoreCommittedLog(CreateRestoreCommittedLogRequest),
         CopyPacked(CreateCopyBackupRequest),
     }
 
@@ -2163,6 +2171,7 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
+                TaskRequest::RestoreCommittedLog(r) => r.id,
                 TaskRequest::CopyPacked(r) => r.id,
             }
         }
@@ -2171,6 +2180,7 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(_) => "pack_backup",
                 TaskRequest::RestorePacked(_) => "restore_packed",
+                TaskRequest::RestoreCommittedLog(_) => "restore_committed_log",
                 TaskRequest::CopyPacked(_) => "copy_packed",
             }
         }
@@ -2182,8 +2192,24 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
+                TaskRequest::RestoreCommittedLog(req) => {
+                    Self::run_restore_committed_log(br_mgr, req).await
+                }
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
             }
+        }
+
+        async fn instant_backup_before_restore(
+            br_cx: &BrContext,
+            timeout: std::time::Duration,
+            reporter: &dyn ReportRestoreStepTrait,
+        ) -> Result<()> {
+            reporter.report_step(RestoreStep::InstantBackup);
+            br_cx
+                .backup_worker
+                .instant_backup_with_retry(timeout)
+                .await?;
+            Ok(())
         }
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
@@ -2267,11 +2293,12 @@ pub mod v1x {
                 let br_cx = br_cx.clone();
                 let dfs = Arc::clone(&*dfs);
 
-                ReportRestoreStepTrait::report_step(reporter.as_ref(), RestoreStep::InstantBackup);
-                br_cx
-                    .backup_worker
-                    .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
-                    .await?;
+                Self::instant_backup_before_restore(
+                    br_cx.as_ref(),
+                    cfg.native_br.instant_backup_timeout.0,
+                    reporter.as_ref(),
+                )
+                .await?;
                 let restored = spawn_blocking(move || {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
@@ -2305,6 +2332,78 @@ pub mod v1x {
                 };
 
                 Result::Ok(user_view)
+            };
+
+            br_cx.finish_task(req.id, exec.await);
+        }
+
+        async fn run_restore_committed_log(
+            br: Arc<NativeBrManager>,
+            req: CreateRestoreCommittedLogRequest,
+        ) {
+            let cfg = br.config.rl().clone();
+            let br_cx = &br.context;
+            let dfs = br.overridden_storage(None);
+            let pd_cli = br_cx.pd_client.clone();
+
+            let exec = async {
+                let reporter = Arc::new(ApiV1xReporter {
+                    cx: br_cx.clone(),
+                    id: req.id,
+                });
+                let restore_cfg = cfg.to_restore_config();
+                let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
+                let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
+                let target_keyspace_id = target_keyspace.id;
+                let source_keyspace_id = req.source_keyspace_id;
+                let target_cluster_id = req.cluster_id;
+                let target_keyspace_name = req.keyspace.clone();
+                let limiter = br_cx.make_throughput_limiter(
+                    &cfg.native_br.restore_rate_limit,
+                    req.max_throughput,
+                    req.id,
+                );
+
+                Self::instant_backup_before_restore(
+                    br_cx,
+                    cfg.native_br.instant_backup_timeout.0,
+                    reporter.as_ref(),
+                )
+                .await?;
+
+                let working_path = br_cx.working_path(req.id);
+                let br_cx = br_cx.clone();
+                let dfs = Arc::clone(&*dfs);
+                let backup_name = req.backup_name.clone();
+                let restored = spawn_blocking(move || {
+                    committed_log::restore_keyspace_from_committed_log(
+                        source_keyspace_id,
+                        target_keyspace_id,
+                        &backup_name,
+                        Some(working_path),
+                        dfs,
+                        restore_cfg,
+                        pd_cli,
+                        Some(pd_control),
+                        &br_cx.runtime,
+                        Some(br_cx.master_key.clone()),
+                        reporter,
+                        br_cx.object_cache.clone(),
+                        limiter,
+                    )
+                })
+                .await
+                .unwrap()?;
+
+                Result::Ok(RestoredCommittedLogView {
+                    source_keyspace_id: restored.keyspace_id,
+                    target_cluster_id,
+                    target_keyspace_id: restored.target_keyspace_id,
+                    target_keyspace_name,
+                    point_in_time: ts_to_datetime(restored.ts),
+                    restore_bytes: restored.restore_bytes,
+                    tolerated_err: restored.tolerated_err,
+                })
             };
 
             br_cx.finish_task(req.id, exec.await);
@@ -2459,6 +2558,26 @@ pub mod v1x {
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct CreateRestoreCommittedLogRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        cluster_id: u64,
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        source_keyspace_id: u32,
+        backup_name: String,
+        keyspace: String,
+        /// Max throughput for the restore process, e.g. "500MiB".
+        ///
+        /// - `0` (default): follow the global shared `restore_rate_limit`
+        ///   config (if enabled).
+        /// - `>0`: use an independent token bucket for this request (does not
+        ///   consume the global bucket).
+        #[serde(default)]
+        max_throughput: ReadableSize,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateCopyBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -2509,6 +2628,19 @@ pub mod v1x {
         pub origin_cluster_id: u64,
         pub origin_keyspace_name: String,
         pub target_cluster_id: u64,
+        pub target_keyspace_name: String,
+
+        pub point_in_time: DateTime<Utc>,
+        pub restore_bytes: u64,
+
+        pub tolerated_err: usize,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct RestoredCommittedLogView {
+        pub source_keyspace_id: u32,
+        pub target_cluster_id: u64,
+        pub target_keyspace_id: u32,
         pub target_keyspace_name: String,
 
         pub point_in_time: DateTime<Utc>,
@@ -2761,6 +2893,12 @@ pub mod v1x {
                 task.with_mut_state(|s| s.running(format!("{step:?}")))
             })
         }
+
+        fn report_step_progress(&self, step: RestoreStep, progress: RestoreStepProgress) {
+            self.cx.with_task(self.id, |task| {
+                task.with_mut_state(|s| s.running_info(format!("{step:?}"), progress))
+            })
+        }
     }
 
     impl ReportUnpackStepTrait for ApiV1xReporter {
@@ -2915,6 +3053,18 @@ pub mod v1x {
                     _ => method_not_allowed(&ctx),
                 }
             }
+            [.., "task", "restore_committed_log", id] => {
+                ctx.request_params.insert("id".to_string(), id.to_string());
+                match method {
+                    Method::PUT => {
+                        let res = handle_restore_committed_log(ctx)
+                            .await
+                            .json_with_status(StatusCode::CREATED);
+                        (res, "x_restore_committed_log_backup")
+                    }
+                    _ => method_not_allowed(&ctx),
+                }
+            }
             [.., "task", id] => {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
@@ -2980,6 +3130,15 @@ pub mod v1x {
                         .await
                         .json_with_status(StatusCode::OK),
                     "x_create_lightweight_backup",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "cluster", "committed_log_backup"] => match method {
+                Method::POST => (
+                    handle_create_committed_log_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_create_committed_log_backup",
                 ),
                 _ => method_not_allowed(&ctx),
             },
@@ -3083,6 +3242,22 @@ pub mod v1x {
         }
 
         let task = ctx.br.spawn_task(TaskRequest::RestorePacked(req.clone()))?;
+        Ok(task)
+    }
+
+    async fn handle_restore_committed_log(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreateRestoreCommittedLogRequest = ctx.query_params()?;
+        if req.cluster_id != ctx.br.get_cluster_id()? {
+            Err(Error::CheckError(format!(
+                "our cluster is {} but you want to restore {}",
+                ctx.br.get_cluster_id()?,
+                req.cluster_id
+            )))?
+        }
+
+        let task = ctx
+            .br
+            .spawn_task(TaskRequest::RestoreCommittedLog(req.clone()))?;
         Ok(task)
     }
 
@@ -3349,6 +3524,28 @@ pub mod v1x {
         })
     }
 
+    #[derive(Deserialize)]
+    struct CreateCommittedLogBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        keyspace_id: u32,
+    }
+
+    async fn handle_create_committed_log_backup(
+        cx: HttpRequestContext,
+    ) -> HttpResult<CreateCommittedLogBackupResponse> {
+        let req: CreateCommittedLogBackupRequest = cx.query_params()?;
+        let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
+        let backup = cx
+            .br
+            .context
+            .backup_worker
+            .instant_committed_log_backup_with_retry(req.keyspace_id, timeout)
+            .await?;
+        Ok(CreateCommittedLogBackupResponse {
+            backup_name: backup.backup_file.name().to_owned(),
+        })
+    }
+
     async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {
         flush_all_wal(&cx.br.context.pd_client).await?;
         Ok(FlushResult::default())
@@ -3558,6 +3755,22 @@ pub mod v1x {
                 )
             );
 
+            let restore_committed_log_req: CreateRestoreCommittedLogRequest = parse_query(
+                "id=44&cluster_id=9527&source_keyspace_id=42\
+                &backup_name=20260828.meta&keyspace=ks-restore",
+            )?;
+            assert_eq!(restore_committed_log_req.id, 44);
+            assert_eq!(restore_committed_log_req.cluster_id, 9527);
+            assert_eq!(restore_committed_log_req.source_keyspace_id, 42);
+            assert_eq!(restore_committed_log_req.backup_name, "20260828.meta");
+            assert_eq!(restore_committed_log_req.keyspace, "ks-restore");
+            let request =
+                serde_json::to_value(TaskRequest::RestoreCommittedLog(restore_committed_log_req))
+                    .unwrap();
+            assert_eq!(request["type"], "RestoreCommittedLog");
+            assert_eq!(request["source_keyspace_id"], "42");
+            assert_eq!(request["backup_name"], "20260828.meta");
+
             let query_req: QueryExoticBackupRequest = parse_query(
                 "exotic_backup=src/backup.meta\
                 &exotic_backup_endpoint=https://account2.blob.core.windows.net",
@@ -3569,6 +3782,29 @@ pub mod v1x {
             );
 
             Ok(())
+        }
+
+        #[test]
+        fn test_restore_region_progress_uses_v1x_running_info() {
+            let mut state = TaskState::Pending;
+            state.running_info(
+                format!("{:?}", RestoreStep::ReplayCommittedLog),
+                RestoreStepProgress::Regions {
+                    total: 120,
+                    finished: 35,
+                },
+            );
+
+            let state = serde_json::to_value(state).unwrap();
+            assert_eq!(state["state"], "Running");
+            assert_eq!(state["step"], "ReplayCommittedLog");
+            assert_eq!(
+                state["info"],
+                json!({
+                    "total": 120,
+                    "finished": 35
+                })
+            );
         }
 
         // ── apply_as_local_override() behavioral tests ──
@@ -3828,7 +4064,7 @@ pub mod test_utils {
 
     use crate::native_br::{
         BackupItem, JSON_TIME_FORMAT, ListBackupResponse, RestoreProgressResponse,
-        v1x::{CreateLightweightBackupResponse, FlushResult},
+        v1x::{CreateCommittedLogBackupResponse, CreateLightweightBackupResponse, FlushResult},
     };
 
     #[derive(Default, Serialize, Deserialize, Debug)]
@@ -4010,6 +4246,29 @@ pub mod test_utils {
                 self.inner
                     .put(
                         format!("api/v1/x/task/restore_packed/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn restore_committed_log_backup(
+            &self,
+            id: u64,
+            backup_name: &str,
+            source_keyspace_id: u32,
+            keyspace_name: &str,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("cluster_id", &self.cluster_id.to_string());
+            ser.append_pair("backup_name", backup_name);
+            ser.append_pair("source_keyspace_id", &source_keyspace_id.to_string());
+            ser.append_pair("keyspace", keyspace_name);
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/restore_committed_log/{id}?{query}"),
                         &DummyRequest {}
                     )
                     .await
@@ -4209,6 +4468,25 @@ pub mod test_utils {
                 Ok(box_try!(
                     self.inner
                         .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
+                        .await
+                ))
+            })
+        }
+
+        pub fn create_committed_log_backup(
+            &self,
+            keyspace_id: u32,
+        ) -> HttpResult<CreateCommittedLogBackupResponse> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("keyspace_id", &keyspace_id.to_string())
+                .finish();
+            futures::executor::block_on(async {
+                Ok(box_try!(
+                    self.inner
+                        .post(
+                            format!("api/v1/x/cluster/committed_log_backup?{query}"),
+                            &DummyRequest {}
+                        )
                         .await
                 ))
             })

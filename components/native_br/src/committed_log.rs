@@ -373,6 +373,11 @@ impl SegmentReplay {
         }
     }
 
+    fn region_progress(&self) -> (u64, u64) {
+        let total = self.regions.len() as u64;
+        (total - self.remaining as u64, total)
+    }
+
     fn replay_segment(
         &mut self,
         engine: &rfengine::RfEngine,
@@ -520,6 +525,7 @@ fn replay_listed_segments(
     dfs: &dyn Dfs,
     engine: &rfengine::RfEngine,
     meta: &CommittedLogBackupMeta,
+    mut report_progress: impl FnMut(u64, u64),
 ) -> Result<()> {
     let cluster_id = meta.get_cluster_meta().cluster_id;
     let minimum_segment_id = meta
@@ -540,6 +546,8 @@ fn replay_listed_segments(
         .map(|region| region.end_segment_id)
         .collect::<HashSet<_>>();
     let mut replay = SegmentReplay::new(meta);
+    let (mut completed_regions, total_regions) = replay.region_progress();
+    report_progress(completed_regions, total_regions);
     let mut start_after = format!(
         "{:016x}.{}",
         minimum_segment_id - 1,
@@ -587,6 +595,11 @@ fn replay_listed_segments(
                 )));
             }
             replay.replay_segment(engine, &segment)?;
+            let (current_completed, _) = replay.region_progress();
+            if current_completed != completed_regions {
+                completed_regions = current_completed;
+                report_progress(completed_regions, total_regions);
+            }
             required_end_segments.remove(&segment_id);
             previous_segment_id = segment_id;
             if segment_id == maximum_segment_id {
@@ -619,6 +632,15 @@ pub fn materialize_raft_log_engine(
     meta: &CommittedLogBackupMeta,
     engine_path: &Path,
 ) -> Result<rfengine::RfEngine> {
+    materialize_raft_log_engine_with_progress(dfs, meta, engine_path, |_, _| {})
+}
+
+fn materialize_raft_log_engine_with_progress(
+    dfs: &dyn Dfs,
+    meta: &CommittedLogBackupMeta,
+    engine_path: &Path,
+    report_progress: impl FnMut(u64, u64),
+) -> Result<rfengine::RfEngine> {
     validate_region_tree(meta)?;
     fs::create_dir_all(engine_path).map_err(|err| Error::Other(Box::new(err)))?;
     let engine = rfengine::RfEngine::open(
@@ -628,7 +650,7 @@ pub fn materialize_raft_log_engine(
         None,
     )?;
     engine.set_engine_id(COMMITTED_LOG_RESTORE_STORE_ID);
-    replay_listed_segments(dfs, &engine, meta)?;
+    replay_listed_segments(dfs, &engine, meta, report_progress)?;
     Ok(engine)
 }
 
@@ -788,7 +810,18 @@ pub fn restore_keyspace_from_committed_log(
         .prefix("committed-log-rfengine")
         .tempdir_in(&working_path)
         .map_err(|err| Error::Other(Box::new(err)))?;
-    let raft_engine = materialize_raft_log_engine(dfs.as_ref(), &backup_meta, engine_dir.path())?;
+    reporter.report_step(RestoreStep::ReplayCommittedLog);
+    let raft_engine = materialize_raft_log_engine_with_progress(
+        dfs.as_ref(),
+        &backup_meta,
+        engine_dir.path(),
+        |finished, total| {
+            reporter.report_step_progress(
+                RestoreStep::ReplayCommittedLog,
+                crate::restore_keyspace::RestoreStepProgress::Regions { total, finished },
+            );
+        },
+    )?;
     let mut raft_engines = TiKvHashMap::default();
     raft_engines.insert(COMMITTED_LOG_RESTORE_STORE_ID, raft_engine);
     let prebuilt_txn_chunk_ids = backup_meta
@@ -1007,11 +1040,13 @@ mod tests {
         let (meta, baseline) = replay_fixture(8);
         let (_dir, engine) = open_replay_engine();
         let mut replay = SegmentReplay::new(&meta);
+        assert_eq!(replay.region_progress(), (0, 1));
 
         let mut baseline_segment = RaftEntrySegment::new();
         baseline_segment.segment_id = 10;
         baseline_segment.baselines.push(baseline);
         replay.replay_segment(&engine, &baseline_segment).unwrap();
+        assert_eq!(replay.region_progress(), (0, 1));
 
         let entry6 = entry(6, b"six");
         let entry7 = entry(7, b"seven");
@@ -1020,6 +1055,7 @@ mod tests {
         first_entries.entries.push(record_entry(7, &entry6));
         first_entries.entries.push(record_entry(7, &entry7));
         replay.replay_segment(&engine, &first_entries).unwrap();
+        assert_eq!(replay.region_progress(), (0, 1));
 
         let entry8 = entry(8, b"eight");
         let mut overlapping_entries = RaftEntrySegment::new();
@@ -1030,6 +1066,7 @@ mod tests {
         replay
             .replay_segment(&engine, &overlapping_entries)
             .unwrap();
+        assert_eq!(replay.region_progress(), (1, 1));
         replay.finish(&engine).unwrap();
 
         assert_eq!(engine.get_raft_entry(7, 6).unwrap(), entry6);

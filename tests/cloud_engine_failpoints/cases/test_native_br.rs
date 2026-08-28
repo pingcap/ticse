@@ -15,7 +15,10 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
+    v1x::{
+        Backup, BackupStatusResponse, PackedBackupView, RestoredCommittedLogView, S3Override,
+        TaskState,
+    },
 };
 use collections::HashMap;
 use futures::executor::block_on;
@@ -810,6 +813,119 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
+}
+
+#[test]
+fn test_api_v1_x_committed_log_backup_and_restore() {
+    native_br::common::step_to_stdout();
+
+    const SOURCE_KEYSPACE_ID: u32 = 1;
+    const TARGET_KEYSPACE_ID: u32 = 2;
+    const DATA_LEN: usize = 100;
+    const VALUE_SIZE: usize = 64;
+
+    let mock_get_keyspace_fp = "pd_ctl::mock_get_keyspace_by_name";
+    fail::cfg(mock_get_keyspace_fp, "return").unwrap();
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("t_");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.raft_store.enable_inner_key_offset = true;
+        conf.raft_store.enable_raft_log_export = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    let tikv_worker_id = alloc_node_id();
+    cluster.start_tikv_workers(
+        vec![tikv_worker_id],
+        TikvWorkerOptions {
+            backup_skip_keyspace_meta: true,
+            restore_timeout_pd_control: Duration::from_secs(3),
+            ..Default::default()
+        },
+    );
+    cluster.wait_region_replicated(&[], 3);
+
+    let pd_client = cluster.get_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        SOURCE_KEYSPACE_ID,
+        format!("ks{SOURCE_KEYSPACE_ID}"),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        TARGET_KEYSPACE_ID,
+        format!("ks{TARGET_KEYSPACE_ID}"),
+        &Default::default(),
+        false,
+    ));
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(SOURCE_KEYSPACE_ID);
+    client.split_keyspace(TARGET_KEYSPACE_ID);
+    let source_key = i_to_keyspace_key(SOURCE_KEYSPACE_ID);
+    client.put_kv(0..DATA_LEN, &source_key, random_value::<VALUE_SIZE>);
+    client.verify_data_with_ref_store();
+    let mut expected = client.dump_ref_store();
+    expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
+
+    let br_cli = NativeBrSvcClient::new(
+        cluster_id,
+        cluster.tikv_worker_endpoints(),
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+    let backup = br_cli
+        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .unwrap();
+    assert!(!backup.backup_name.is_empty());
+
+    block_on(br_cli.restore_committed_log_backup(
+        1,
+        &backup.backup_name,
+        SOURCE_KEYSPACE_ID,
+        &format!("ks{TARGET_KEYSPACE_ID}"),
+    ))
+    .unwrap();
+
+    TryWaiter::timeout(100).interval(1).must_wait(
+        || {
+            let task = block_on(br_cli.get_task_status(1)).unwrap();
+            match task.state() {
+                TaskState::Done { .. } => true,
+                TaskState::Error { error } => {
+                    panic!("committed-log restore failed: {}", error)
+                }
+                _ => false,
+            }
+        },
+        || "committed-log restore task did not finish".to_owned(),
+    );
+
+    let task = block_on(br_cli.get_task_status(1)).unwrap();
+    let TaskState::Done { info } = task.state() else {
+        unreachable!();
+    };
+    let restored = serde_json::from_value::<RestoredCommittedLogView>(info.clone()).unwrap();
+    assert_eq!(restored.source_keyspace_id, SOURCE_KEYSPACE_ID);
+    assert_eq!(restored.target_cluster_id, cluster_id);
+    assert_eq!(restored.target_keyspace_id, TARGET_KEYSPACE_ID);
+    assert_eq!(restored.target_keyspace_name, "ks2");
+    assert_eq!(restored.tolerated_err, 0);
+
+    let (existed, deleted) = client
+        .verify_data_with_given_ref_store(&expected, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(existed, DATA_LEN);
+    assert_eq!(deleted, 0);
+
+    fail::remove(mock_get_keyspace_fp);
 }
 
 #[test]

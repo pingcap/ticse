@@ -177,6 +177,7 @@ pub enum RestoreStep {
     CaptureOnlineSnapshot,
     RemoveTiFlashReplicas,
     LoadBackupMeta,
+    ReplayCommittedLog,
     ExtractBackupShards,
     ResolveLocks,
     FlushShards,
@@ -189,8 +190,18 @@ pub enum RestoreStep {
     Finalize,
 }
 
+/// Business progress for a restore step exposed by task-oriented reporters.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum RestoreStepProgress {
+    Regions { total: u64, finished: u64 },
+}
+
 pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_step(&self, step: RestoreStep);
+
+    /// Reports business progress for a restore step with a finite workload.
+    fn report_step_progress(&self, _step: RestoreStep, _progress: RestoreStepProgress) {}
 
     fn report_pending_restore_data_size(&self, _data_size: i64) {}
 }
