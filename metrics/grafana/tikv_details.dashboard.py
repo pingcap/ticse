@@ -3808,39 +3808,6 @@ def SchedulerCommands() -> RowPanel:
 
 
 def Scheduler() -> RowPanel:
-    def prewrite_tail_observation_targets(bucket: str):
-        return [
-            target(
-                expr=expr_operator(
-                    expr_sum_increase(
-                        "tikv_scheduler_command_duration_seconds_count",
-                        label_selectors=['type="prewrite"'],
-                    ),
-                    "-",
-                    expr_sum_increase(
-                        "tikv_scheduler_command_duration_seconds_bucket",
-                        label_selectors=['type="prewrite"', f'le="{bucket}"'],
-                    ),
-                ),
-                legend_format="full-{{instance}}",
-            ),
-            target(
-                expr=expr_operator(
-                    expr_sum_increase(
-                        "tikv_scheduler_prewrite_phase_duration_seconds_count",
-                        by_labels=["instance", "phase"],
-                    ),
-                    "-",
-                    expr_sum_increase(
-                        "tikv_scheduler_prewrite_phase_duration_seconds_bucket",
-                        label_selectors=[f'le="{bucket}"'],
-                        by_labels=["instance", "phase"],
-                    ),
-                ),
-                legend_format="{{phase}}-{{instance}}",
-            ),
-        ]
-
     layout = Layout(title="Scheduler")
     layout.row(
         [
@@ -3977,30 +3944,6 @@ def Scheduler() -> RowPanel:
                         legend_format="p99-{{instance}}-{{phase}}",
                     ),
                 ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Prewrite observations above 327.68 ms",
-                description=(
-                    "Same-window full-command and phase histogram counts above "
-                    "327.68 ms. Phase observations are independent and can overlap; "
-                    "they are not correlated per command."
-                ),
-                yaxes=yaxes(left_format=UNITS.SHORT),
-                targets=prewrite_tail_observation_targets("0.32768"),
-            ),
-            graph_panel(
-                title="Prewrite observations above 655.36 ms",
-                description=(
-                    "Same-window full-command and phase histogram counts above "
-                    "655.36 ms. Phase observations are independent and can overlap; "
-                    "they are not correlated per command."
-                ),
-                yaxes=yaxes(left_format=UNITS.SHORT),
-                targets=prewrite_tail_observation_targets("0.65536"),
             ),
         ]
     )
