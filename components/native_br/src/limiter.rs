@@ -359,7 +359,25 @@ impl From<&pb::BlobCreate> for FileWithSize {
 mod tests {
     use std::sync::Arc;
 
+    use security::GetSecurityManager;
+
     use super::*;
+
+    struct MockPdClient;
+
+    impl PdClient for MockPdClient {}
+
+    impl GetSecurityManager for MockPdClient {}
+
+    fn new_test_throughput_limiter() -> ThroughputLimiter {
+        ThroughputLimiter::with_byte_limiter(
+            ByteLimiter::new(100 * 1024 * 1024, "test", 0),
+            &RateLimitConfig::default(),
+            Arc::new(MockPdClient),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap()
+    }
 
     #[tokio::test]
     async fn test_byte_limiter_concurrent_consume() {
@@ -392,6 +410,33 @@ mod tests {
         // total_consumed still reflects consumed amount (unconsume only returns
         // tokens).
         assert_eq!(limiter.total_consumed.load(Ordering::Relaxed), 1000);
+    }
+
+    #[tokio::test]
+    async fn test_restore_size_charge_refunds_when_dropped() {
+        // Given a limiter with a pending restore-size charge.
+        let limiter = new_test_throughput_limiter();
+        let charge = limiter.consume_restore_size(1000).await;
+        assert_eq!(limiter.bytes.limiter.total_bytes_consumed(), 1000);
+
+        // When the restore attempt ends without committing the charge.
+        drop(charge);
+
+        // Then the limiter tokens are refunded for a retry.
+        assert_eq!(limiter.bytes.limiter.total_bytes_consumed(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_restore_size_charge_keeps_charge_when_committed() {
+        // Given a limiter with a pending restore-size charge.
+        let limiter = new_test_throughput_limiter();
+        let charge = limiter.consume_restore_size(1000).await;
+
+        // When the successful restore commits the charge.
+        charge.commit();
+
+        // Then the limiter keeps the consumed tokens.
+        assert_eq!(limiter.bytes.limiter.total_bytes_consumed(), 1000);
     }
 
     #[test]
