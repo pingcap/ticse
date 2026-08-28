@@ -10,7 +10,7 @@ use cloud_encryption::{MasterKey, MasterKeyConfig};
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
-use native_br::packed_reader::PackedBackupReader;
+use native_br::packed_reader::{DEFAULT_PACKED_SCAN_CONCURRENCY, PackedBackupReader};
 use protobuf::Message;
 use url::Url;
 
@@ -43,6 +43,11 @@ pub struct DumperArgs {
     /// configuration.
     #[clap(long)]
     pub legacy_encryption: bool,
+
+    /// Maximum number of packed shards scanned concurrently. Each active
+    /// shard owns one snapshot, so lower this value to reduce peak memory.
+    #[clap(long, default_value_t = DEFAULT_PACKED_SCAN_CONCURRENCY)]
+    pub scan_concurrency: usize,
 }
 
 struct PackedSource {
@@ -62,6 +67,13 @@ pub fn execute_dumper(args: DumperArgs) -> Result<()> {
 }
 
 fn execute_dumper_inner(args: &DumperArgs, perf: &mut DumperPerfContext) -> Result<()> {
+    if args.scan_concurrency == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--scan-concurrency must be greater than zero",
+        )
+        .into());
+    }
     let (start_key, end_key) = decode_range(&args.start_key_hex, &args.end_key_hex)?;
     let source = parse_source(&args.metadata_url)?;
 
@@ -90,11 +102,14 @@ fn execute_dumper_inner(args: &DumperArgs, perf: &mut DumperPerfContext) -> Resu
         DumperObservedWriter::new(stdout.lock(), perf.started()),
     );
     let scan_result = perf.measure(DumperPerfStep::Scan, || {
-        metadata_dfs.get_runtime().block_on(reader.scan_range(
-            &start_key,
-            &end_key,
-            |key, value| write_row(&mut output, key, value),
-        ))
+        metadata_dfs
+            .get_runtime()
+            .block_on(reader.scan_range_with_concurrency(
+                &start_key,
+                &end_key,
+                args.scan_concurrency,
+                |key, value| write_row(&mut output, key, value),
+            ))
     });
     perf.record_output(output.get_ref());
     scan_result?;
@@ -344,9 +359,23 @@ mod tests {
             start_key_hex: String::new(),
             end_key_hex: "01".to_owned(),
             legacy_encryption: false,
+            scan_concurrency: DEFAULT_PACKED_SCAN_CONCURRENCY,
         })
         .unwrap_err();
         assert!(err.to_string().contains("range keys must not be empty"));
+
+        let err = execute_dumper(DumperArgs {
+            metadata_url: "s3://bucket/backup.meta".to_owned(),
+            start_key_hex: "01".to_owned(),
+            end_key_hex: "02".to_owned(),
+            legacy_encryption: false,
+            scan_concurrency: 0,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--scan-concurrency must be greater than zero")
+        );
         assert_eq!(format!("{}", log_wrappers::Value::key(b"sensitive")), "?");
         log_wrappers::set_redact_info_log(false);
     }

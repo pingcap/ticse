@@ -7,8 +7,9 @@
 //! remain owned by `kvengine`.
 
 use std::{
-    collections::HashMap,
-    io,
+    collections::{HashMap, VecDeque},
+    io, mem,
+    ops::Range,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -31,9 +32,16 @@ use kvengine::{
 };
 use kvenginepb::PackedBackup;
 use log_wrappers::Value as LogValue;
+use tikv_util::worker_pool::WorkerPool;
 use txn_types::TimeStamp;
 
 use crate::error::{Error, Result};
+
+/// Default maximum number of packed shards scanned concurrently.
+pub const DEFAULT_PACKED_SCAN_CONCURRENCY: usize = 4;
+
+const PACKED_SCAN_BATCH_TARGET_BYTES: usize = 256 * 1024;
+const PACKED_SCAN_OUTPUT_CHANNEL_CAPACITY: usize = 1;
 
 /// A read-only view of the snapshot described by one packed backup manifest.
 #[derive(Clone)]
@@ -42,8 +50,8 @@ pub struct PackedBackupReader {
     read_ts: TimeStamp,
     keyspace_prefix: Vec<u8>,
     io: Arc<PackedContentDfs>,
-    shard_metas: Vec<ShardMeta>,
-    observation: PackedReaderObservation,
+    shard_metas: Arc<[ShardMeta]>,
+    observation: Arc<PackedReaderObservation>,
 }
 
 #[path = "packed_reader_observability.rs"]
@@ -126,8 +134,8 @@ impl PackedBackupReader {
                 file_keys,
                 legacy_master_key,
             )),
-            shard_metas,
-            observation: PackedReaderObservation::new(packed),
+            shard_metas: shard_metas.into(),
+            observation: Arc::new(PackedReaderObservation::new(packed)),
         })
     }
 
@@ -138,11 +146,29 @@ impl PackedBackupReader {
 
     /// Stream visible raw key-value pairs in `[start_inner, end_inner)`. Range
     /// keys and keys passed to `emit` omit the API V2 keyspace prefix.
-    /// Prometheus metrics record successful work for this serial scan.
-    pub async fn scan_range<F>(
+    /// Prometheus metrics record successful work for this scan. At most
+    /// [`DEFAULT_PACKED_SCAN_CONCURRENCY`] shard snapshots are live at once.
+    pub async fn scan_range<F>(&self, start_inner: &[u8], end_inner: &[u8], emit: F) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> io::Result<()>,
+    {
+        self.scan_range_with_concurrency(
+            start_inner,
+            end_inner,
+            DEFAULT_PACKED_SCAN_CONCURRENCY,
+            emit,
+        )
+        .await
+    }
+
+    /// Stream visible raw key-value pairs in `[start_inner, end_inner)` using
+    /// at most `concurrency` shard scans. Tasks are emitted in key order, and
+    /// each task creates its snapshot only after entering the bounded pool.
+    pub async fn scan_range_with_concurrency<F>(
         &self,
         start_inner: &[u8],
         end_inner: &[u8],
+        concurrency: usize,
         mut emit: F,
     ) -> Result<()>
     where
@@ -156,115 +182,309 @@ impl PackedBackupReader {
                 "packed scan start key must be less than end key",
             ));
         }
+        if concurrency == 0 {
+            return Err(invalid_data(
+                "packed scan concurrency must be greater than zero",
+            ));
+        }
         let mut start = self.keyspace_prefix.clone();
         start.extend_from_slice(start_inner);
         let mut end = self.keyspace_prefix.clone();
         end.extend_from_slice(end_inner);
-        self.for_each_visible_kv(&start, &end, |key, value| {
-            let inner_key = key
-                .strip_prefix(self.keyspace_prefix.as_slice())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "packed row key {} is outside keyspace {}",
-                            LogValue::key(key),
-                            self.keyspace_id
-                        ),
-                    )
-                })?;
-            emit(inner_key, value)
-        })
-        .await
+        let tasks = self.plan_scan_tasks(&start, &end)?;
+        PackedScanPool::new(self.clone(), concurrency)?
+            .scan(tasks, &mut emit)
+            .await
     }
 
-    async fn for_each_visible_kv<F>(&self, start: &[u8], end: &[u8], mut emit: F) -> Result<()>
-    where
-        F: FnMut(&[u8], &[u8]) -> io::Result<()>,
-    {
-        let mut covered_until = start.to_vec();
-        // Keep each snapshot in this scope so one shard's files are dropped
-        // before the next shard is loaded.
-        for meta in &self.shard_metas {
-            if covered_until.as_slice() == end {
+    fn plan_scan_tasks(&self, start: &[u8], end: &[u8]) -> Result<VecDeque<PackedScanTask>> {
+        let mut tasks = VecDeque::new();
+        let mut covered_until = Bytes::copy_from_slice(start);
+        let end = Bytes::copy_from_slice(end);
+        for (shard_index, meta) in self.shard_metas.iter().enumerate() {
+            if covered_until == end {
                 break;
             }
             let shard_start = meta.range.outer_start.chunk();
             let shard_end = meta.range.outer_end.chunk();
-            if shard_end <= covered_until.as_slice() {
+            if shard_end <= covered_until.as_ref() {
                 continue;
             }
-            if shard_start > covered_until.as_slice() {
+            if shard_start > covered_until.as_ref() {
                 return Err(invalid_data(format!(
                     "packed backup does not cover key range [{}, {})",
                     LogValue::key(&covered_until),
                     LogValue::key(shard_start)
                 )));
             }
-            let range_end = end.min(shard_end);
-
-            {
-                let mut shard_observation = self.observation.start_shard(meta);
-
-                let change_set = meta.to_change_set_with_sst_range_hint(&covered_until, range_end);
-                shard_observation.record_retained_ssts(&change_set);
-
-                let tag = format!("packed_dumper_{}", meta.tag());
-                shard_observation.start_phase();
-                let snap = SnapAccess::from_change_set(
-                    &tag,
-                    &self.io.snapshot_context(),
-                    change_set,
-                    true,
-                )
-                .await
-                .map_err(|source| {
-                    invalid_data(format!("load packed shard {}: {source}", meta.id))
-                })?;
-                shard_observation.finish_snapshot();
-
-                let mut iter = snap
-                    .new_iterator_async(
-                        WRITE_CF,
-                        false,
-                        false,
-                        Some(self.read_ts.into_inner()),
-                        false,
-                    )
-                    .await;
-
-                let mut key_buffer = Vec::new();
-                shard_observation.start_phase();
-                iter.seek_async(&covered_until).await;
-                while iter.valid() && iter.key() < range_end {
-                    key_buffer.clear();
-                    key_buffer.extend_from_slice(iter.key());
-                    let value = iter.val();
-                    if !value.is_empty() {
-                        emit(&key_buffer, value)
-                            .map_err(|source| Error::Other(Box::new(source)))?;
-                        shard_observation.record_kv(
-                            key_buffer.len().saturating_sub(self.keyspace_prefix.len()),
-                            value.len(),
-                        );
-                    }
-                    iter.next_async().await;
-                }
-                shard_observation.finish_iterate();
-                shard_observation.record();
-                covered_until.clear();
-                covered_until.extend_from_slice(range_end);
-            }
+            let range_end = if end.as_ref() < shard_end {
+                end.clone()
+            } else {
+                meta.range.outer_end.clone()
+            };
+            tasks.push_back(PackedScanTask {
+                shard_index,
+                start: covered_until,
+                end: range_end.clone(),
+            });
+            covered_until = range_end;
         }
-        if covered_until.as_slice() == end {
-            return Ok(());
+        if covered_until == end {
+            return Ok(tasks);
         }
         Err(invalid_data(format!(
             "packed backup does not cover key range [{}, {})",
             LogValue::key(&covered_until),
-            LogValue::key(end)
+            LogValue::key(&end)
         )))
     }
+
+    async fn execute_scan_task(
+        &self,
+        task: PackedScanTask,
+        output: tokio::sync::mpsc::Sender<PackedScanBatch>,
+    ) -> Result<()> {
+        let meta = &self.shard_metas[task.shard_index];
+        let mut shard_observation = self.observation.start_shard(meta);
+
+        let change_set = meta.to_change_set_with_sst_range_hint(&task.start, &task.end);
+        shard_observation.record_retained_ssts(&change_set);
+
+        // Snapshot creation belongs to task execution rather than planning.
+        // The pool therefore bounds live SnapAccess instances by concurrency.
+        let tag = format!("packed_dumper_{}", meta.tag());
+        shard_observation.start_phase();
+        let snap = SnapAccess::from_change_set(&tag, &self.io.snapshot_context(), change_set, true)
+            .await
+            .map_err(|source| invalid_data(format!("load packed shard {}: {source}", meta.id)))?;
+        shard_observation.finish_snapshot();
+
+        let mut iter = snap
+            .new_iterator_async(
+                WRITE_CF,
+                false,
+                false,
+                Some(self.read_ts.into_inner()),
+                false,
+            )
+            .await;
+        let mut batch = PackedScanBatch::default();
+        let mut key_buffer = Vec::new();
+        shard_observation.start_phase();
+        iter.seek_async(&task.start).await;
+        while iter.valid() && iter.key() < task.end.as_ref() {
+            key_buffer.clear();
+            key_buffer.extend_from_slice(iter.key());
+            let value = iter.val();
+            if !value.is_empty() {
+                let inner_key = key_buffer
+                    .as_slice()
+                    .strip_prefix(self.keyspace_prefix.as_slice())
+                    .ok_or_else(|| {
+                        invalid_data(format!(
+                            "packed row key {} is outside keyspace {}",
+                            LogValue::key(&key_buffer),
+                            self.keyspace_id
+                        ))
+                    })?;
+                shard_observation.record_kv(inner_key.len(), value.len());
+                batch.push(inner_key, value);
+                if batch.memory_bytes() >= PACKED_SCAN_BATCH_TARGET_BYTES {
+                    output
+                        .send(mem::take(&mut batch))
+                        .await
+                        .map_err(|_| Error::Dropped)?;
+                }
+            }
+            iter.next_async().await;
+        }
+        if !batch.is_empty() {
+            output.send(batch).await.map_err(|_| Error::Dropped)?;
+        }
+        shard_observation.finish_iterate();
+        shard_observation.record();
+        Ok(())
+    }
+}
+
+struct PackedScanTask {
+    shard_index: usize,
+    start: Bytes,
+    end: Bytes,
+}
+
+struct PackedScanPool {
+    reader: PackedBackupReader,
+    concurrency: usize,
+    workers: WorkerPool,
+}
+
+impl PackedScanPool {
+    fn new(reader: PackedBackupReader, concurrency: usize) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(concurrency)
+            .thread_name("packed-scan")
+            .enable_all()
+            .build()
+            .map_err(|source| Error::Other(Box::new(source)))?;
+        Ok(Self {
+            reader,
+            concurrency,
+            workers: WorkerPool::from(runtime),
+        })
+    }
+
+    async fn scan<F>(&self, mut tasks: VecDeque<PackedScanTask>, emit: &mut F) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> io::Result<()>,
+    {
+        let mut running = VecDeque::with_capacity(self.concurrency.min(tasks.len()));
+        while running.len() < self.concurrency {
+            let Some(task) = tasks.pop_front() else {
+                break;
+            };
+            running.push_back(self.start_task(task));
+        }
+
+        while let Some(mut current) = running.pop_front() {
+            if let Err(error) = current.emit_all(emit).await {
+                Self::cancel_all(current, &mut running).await;
+                return Err(error);
+            }
+            if let Err(error) = current.finish().await {
+                Self::cancel_running(&mut running).await;
+                return Err(error);
+            }
+            if let Some(task) = tasks.pop_front() {
+                running.push_back(self.start_task(task));
+            }
+        }
+        Ok(())
+    }
+
+    fn start_task(&self, task: PackedScanTask) -> RunningPackedScanTask {
+        let (output, receiver) = tokio::sync::mpsc::channel(PACKED_SCAN_OUTPUT_CHANNEL_CAPACITY);
+        let reader = self.reader.clone();
+        let worker = self
+            .workers
+            .spawn(async move { reader.execute_scan_task(task, output).await });
+        RunningPackedScanTask {
+            receiver,
+            worker: Some(worker),
+        }
+    }
+
+    async fn cancel_all(
+        mut current: RunningPackedScanTask,
+        running: &mut VecDeque<RunningPackedScanTask>,
+    ) {
+        current.abort();
+        for task in running.iter_mut() {
+            task.abort();
+        }
+        current.wait().await;
+        while let Some(task) = running.pop_front() {
+            task.wait().await;
+        }
+    }
+
+    async fn cancel_running(running: &mut VecDeque<RunningPackedScanTask>) {
+        for task in running.iter_mut() {
+            task.abort();
+        }
+        while let Some(task) = running.pop_front() {
+            task.wait().await;
+        }
+    }
+}
+
+struct RunningPackedScanTask {
+    receiver: tokio::sync::mpsc::Receiver<PackedScanBatch>,
+    worker: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl RunningPackedScanTask {
+    async fn emit_all<F>(&mut self, emit: &mut F) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> io::Result<()>,
+    {
+        while let Some(batch) = self.receiver.recv().await {
+            batch
+                .emit(emit)
+                .map_err(|source| Error::Other(Box::new(source)))?;
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        let worker = self.worker.take().expect("packed scan worker is missing");
+        worker
+            .await
+            .map_err(|source| Error::Other(Box::new(source)))?
+    }
+
+    fn abort(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
+    }
+
+    async fn wait(mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.await;
+        }
+    }
+}
+
+impl Drop for RunningPackedScanTask {
+    fn drop(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+struct PackedScanBatch {
+    data: Vec<u8>,
+    rows: Vec<PackedScanRow>,
+}
+
+impl PackedScanBatch {
+    fn push(&mut self, key: &[u8], value: &[u8]) {
+        let key_start = self.data.len();
+        self.data.extend_from_slice(key);
+        let key_end = self.data.len();
+        self.data.extend_from_slice(value);
+        let value_end = self.data.len();
+        self.rows.push(PackedScanRow {
+            key: key_start..key_end,
+            value: key_end..value_end,
+        });
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.data.len() + self.rows.len() * mem::size_of::<PackedScanRow>()
+    }
+
+    fn emit<F>(&self, emit: &mut F) -> io::Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> io::Result<()>,
+    {
+        for row in &self.rows {
+            emit(&self.data[row.key.clone()], &self.data[row.value.clone()])?;
+        }
+        Ok(())
+    }
+}
+
+struct PackedScanRow {
+    key: Range<usize>,
+    value: Range<usize>,
 }
 
 struct PackedContentDfs {
@@ -403,6 +623,7 @@ mod tests {
         table::{ChecksumType, InnerKey, SnapVersion, Value, sstable::L0Builder},
     };
     use kvenginepb::{ChangeSet, FileRef, L0Create};
+    use tokio::sync::Barrier;
 
     use super::*;
     use crate::metrics::{
@@ -439,6 +660,8 @@ mod tests {
         runtime: InMemFs,
         objects: HashMap<String, Vec<u8>>,
         tracker: Arc<FileLoadTracker>,
+        read_barrier: Option<Arc<Barrier>>,
+        barrier_reads: usize,
     }
 
     #[async_trait]
@@ -484,9 +707,14 @@ mod tests {
                 .get(&key)
                 .ok_or_else(|| dfs::Error::Other(format!("missing test object {key}")))?
                 .clone();
-            self.tracker.reads.fetch_add(1, Ordering::SeqCst);
+            let read_index = self.tracker.reads.fetch_add(1, Ordering::SeqCst);
             let live = self.tracker.live.fetch_add(1, Ordering::SeqCst) + 1;
             self.tracker.max_live.fetch_max(live, Ordering::SeqCst);
+            if read_index < self.barrier_reads {
+                if let Some(read_barrier) = &self.read_barrier {
+                    read_barrier.wait().await;
+                }
+            }
             Ok(Bytes::from_owner(TrackedFile {
                 data,
                 tracker: self.tracker.clone(),
@@ -592,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_range_loads_only_overlapping_files_and_releases_each_shard() {
+    fn scan_pool_preserves_order_and_bounds_live_snapshots() {
         let scanned_shards_before = NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL.get();
         let emitted_kv_before = NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL.get();
         let emitted_kv_bytes_before = NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL.get();
@@ -622,26 +850,38 @@ mod tests {
             &[(b"c3", b"three")],
             None,
         );
+        let (shard_3, file_3, key_3, data_3) = packed_shard(
+            3,
+            103,
+            keyspace_prefix.len(),
+            outer_range(&keyspace_prefix, b"d", b"e"),
+            &[(b"d4", b"four")],
+            None,
+        );
         let mut packed = PackedBackup::default();
         packed.keyspace_id = keyspace_id;
         packed.backup_ts = 10;
-        packed.shards = vec![shard_2, shard_1].into();
-        packed.content_file_refs = vec![file_1, file_2].into();
+        packed.shards = vec![shard_3, shard_2, shard_1].into();
+        packed.content_file_refs = vec![file_1, file_2, file_3].into();
 
         let tracker = Arc::new(FileLoadTracker::default());
         let object_dfs = Arc::new(TrackingObjectDfs {
             runtime: InMemFs::new(),
-            objects: HashMap::from([(key_1, data_1), (key_2, data_2)]),
+            objects: HashMap::from([(key_1, data_1), (key_2, data_2), (key_3, data_3)]),
             tracker: tracker.clone(),
+            read_barrier: Some(Arc::new(Barrier::new(2))),
+            barrier_reads: 2,
         });
         let reader = PackedBackupReader::new(&packed, object_dfs.clone(), master_key).unwrap();
         let mut rows = Vec::new();
         object_dfs
             .get_runtime()
-            .block_on(reader.scan_range(b"a", b"d", |key, value| {
-                rows.push((key.to_vec(), value.to_vec()));
-                Ok(())
-            }))
+            .block_on(
+                reader.scan_range_with_concurrency(b"a", b"e", 2, |key, value| {
+                    rows.push((key.to_vec(), value.to_vec()));
+                    Ok(())
+                }),
+            )
             .unwrap();
 
         assert_eq!(
@@ -650,10 +890,11 @@ mod tests {
                 (b"a1".to_vec(), b"one".to_vec()),
                 (b"b2".to_vec(), b"two".to_vec()),
                 (b"c3".to_vec(), b"three".to_vec()),
+                (b"d4".to_vec(), b"four".to_vec()),
             ]
         );
-        assert_eq!(tracker.reads.load(Ordering::SeqCst), 2);
-        assert_eq!(tracker.max_live.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(tracker.max_live.load(Ordering::SeqCst), 2);
         assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
         let (mut shard, target_ref, target_key, target_data) = packed_shard(
             3,
@@ -704,6 +945,8 @@ mod tests {
             runtime: InMemFs::new(),
             objects: HashMap::from([(target_key, target_data), (left_key, left_data)]),
             tracker: tracker.clone(),
+            read_barrier: None,
+            barrier_reads: 0,
         });
         let reader =
             PackedBackupReader::new(&packed, object_dfs.clone(), MasterKey::new(&[])).unwrap();
@@ -728,27 +971,27 @@ mod tests {
         );
         assert_eq!(
             NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL.get(),
-            scanned_shards_before + 3
+            scanned_shards_before + 4
         );
         assert_eq!(
             NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL.get(),
-            emitted_kv_before + 5
+            emitted_kv_before + 6
         );
         assert_eq!(
             NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL.get(),
-            emitted_kv_bytes_before + 27
+            emitted_kv_bytes_before + 33
         );
         assert_eq!(
             NATIVE_BR_PACKED_READER_SSTS_TOTAL
                 .with_label_values(&["candidate"])
                 .get(),
-            candidate_ssts_before + 5
+            candidate_ssts_before + 6
         );
         assert_eq!(
             NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS
                 .with_label_values(&["snapshot"])
                 .get_sample_count(),
-            snapshot_observations_before + 3
+            snapshot_observations_before + 4
         );
     }
 
@@ -809,6 +1052,15 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
         assert!(err.to_string().contains("[?, ?)"));
+
+        let err = dfs
+            .get_runtime()
+            .block_on(reader.scan_range_with_concurrency(b"a", b"b", 0, |_, _| Ok(())))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("concurrency must be greater than zero")
+        );
 
         let mut packed = manifest_covering_range(b"a", b"b");
         packed.shards[0].mut_snapshot().l0_creates.push(L0Create {

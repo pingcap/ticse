@@ -159,8 +159,13 @@ through `SnapAccess`, so file lookup, decompression, checksums, and MVCC
 visibility stay in kvengine. Snapshot construction receives the current
 shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
 missing bounds are retained conservatively. Finally, each shard snapshot stays
-in a local scope and is dropped before the next shard is loaded; this bounds
-live packed file memory for scans spanning many shards.
+inside one scan task. A dedicated bounded worker pool creates `SnapAccess`
+only when a task starts, never while ranges are being planned. The coordinator
+keeps at most the configured number of tasks active, consumes their bounded
+result channels in key order, and starts a replacement only after the oldest
+task finishes. The concurrency setting therefore caps both live shard
+snapshots and buffered output batches; lowering it trades scan throughput for
+lower packed-file memory usage.
 
 Packed-reader Prometheus counters report scanned shards, emitted KV, SST
 selection and object reads. Histograms report snapshot, object-read and
