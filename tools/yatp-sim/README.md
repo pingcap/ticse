@@ -227,6 +227,34 @@ by a refinement at `2960,2970,2980,2990`; every point had two repeats. These
 configs and commands reproduce the synthetic workload contract, not the
 published host's exact capacity or latency.
 
+### Production-like coprocessor task model (follow-up)
+
+A future `kind = "coprocessor-dag"` task model can close part of the gap
+between the synthetic cooperative model and a real TiKV request. It should not
+be represented by a fixed scan hidden behind the existing task fields. A useful
+model needs an explicit, reproducible contract:
+
+- prepare each configured dataset once before workload generation, then share
+  its immutable store or snapshots across requests;
+- build a fresh DAG handler for every request through
+  `coprocessor::dag::DagHandlerBuilder`, because the underlying
+  `BatchExecutorsRunner` and executor tree are stateful;
+- run `RequestHandler::handle_request().await` inside the YATP task future so
+  production executor and scanner checkpoints determine the actual poll and
+  reschedule cadence;
+- configure data size, column types and distributions, DAG executor shape,
+  scan ranges, batch row limit, paging, response limit, and request selection
+  independently of arrival rate and concurrency; and
+- validate response rows/ranges and report executor/storage work so a malformed
+  or empty request cannot be mistaken for a low-cost successful point.
+
+Such a model would exercise the real batch executor, in-memory storage,
+decode/encode, cooperative checkpoint, and YATP scheduling paths. It would
+still omit Endpoint parsing/admission, RPC, Raft, production Region snapshots,
+KVEngine/cloud-reader behavior, object storage, and block-device I/O. It is a
+separate follow-up: the frozen profiles above preserve a completed synthetic
+study, and none of its published results came from a coprocessor task model.
+
 ## Configuration
 
 Pass a TOML file through `--config`. Durations use strings such as `100ms`,
