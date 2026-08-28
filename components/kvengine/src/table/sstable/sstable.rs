@@ -1794,20 +1794,10 @@ mod tests {
         footer.unmarshal(&valid_data[valid_footer_offset..]);
         let properties_offset = footer.properties_offset as usize;
 
-        let malformed_properties = [
-            vec![0],
-            vec![1, 0],
-            vec![1, 0, b'k'],
-            vec![1, 0, b'k', 1, 0, 0],
-            vec![1, 0, b'k', 2, 0, 0, 0, b'v'],
-            encode_test_property(PROP_KEY_ENTRIES, &[0; 3]),
-            encode_test_property(PROP_KEY_MAX_TS, &[0; 7]),
-        ];
-
-        for malformed in malformed_properties {
+        let build_sst_with_properties = |properties: &[u8]| {
             let mut data = valid_data[..properties_offset].to_vec();
             data.extend_from_slice(&[0; 4]);
-            data.extend_from_slice(&malformed);
+            data.extend_from_slice(properties);
             footer.marshal(&mut data);
             let footer_offset = data.len() - FOOTER_SIZE;
             rewrite_test_checksum(
@@ -1817,7 +1807,20 @@ mod tests {
                 footer.checksum_type,
             );
             validate_checksum(file_id, &data[properties_offset..footer_offset], &footer).unwrap();
+            data
+        };
 
+        let malformed_for_both_readers = [
+            vec![0],
+            vec![1, 0],
+            vec![1, 0, b'k'],
+            vec![1, 0, b'k', 1, 0, 0],
+            vec![1, 0, b'k', 2, 0, 0, 0, b'v'],
+            encode_test_property(PROP_KEY_MAX_TS, &[0; 7]),
+        ];
+
+        for malformed in malformed_for_both_readers {
+            let data = build_sst_with_properties(&malformed);
             let file = Arc::new(file::InMemFile::new(file_id, data.clone().into()).await);
             assert!(matches!(
                 SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
@@ -1831,6 +1834,17 @@ mod tests {
                 Err(crate::table::Error::InvalidFileSize)
             ));
         }
+
+        // The MAX_TS extractor validates property framing and MAX_TS itself.
+        // Fixed-width values of unrelated properties are owned by the full
+        // SST parser.
+        let malformed_entries = encode_test_property(PROP_KEY_ENTRIES, &[0; 3]);
+        let data = build_sst_with_properties(&malformed_entries);
+        let file = Arc::new(file::InMemFile::new(file_id, data.into()).await);
+        assert!(matches!(
+            SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
     }
 
     #[maybe_async::test]
