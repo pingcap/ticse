@@ -1,0 +1,122 @@
+# Synthetic local scheduler/worker-occupancy mechanism bench only.
+# No KVEngine, block cache, SST, device, IA, DFS, or object-store I/O occurs.
+#
+# This is the frozen workload used by the 2026-08-26 Plaud-like local study.
+# Its rates are host-specific experiment inputs, not portable capacity targets.
+duration = "80s"
+warmup-duration = "0s"
+stats-print-interval = "1s"
+random-seed = 20260826
+drain-on-stop = true
+cooldown-duration = "2s"
+report-path = "target/yatp-sim/readpool-lab/plaud-fanout-io-delay.html"
+summary-path = "target/yatp-sim/readpool-lab/plaud-fanout-io-delay.json"
+
+[read-pool]
+workers = 3
+
+# The checked-in posture is double-OFF. Change both switches together for the
+# combined-ON comparison used by the study.
+[read-pool.keyspace-fairness]
+enabled = false
+use-wall-time = true
+slice-precharge-us = 0
+max-time-slice-us = 1000
+
+[read-pool.fair-global-cpu-admission]
+enabled = false
+max-cpu-cores = 2.52
+refill-interval = "1ms"
+admit-interval-us = 1000
+request-timeout = "1h"
+
+[[keyspace-groups]]
+name = "workspace"
+count = 1
+
+[[keyspace-groups.tasks]]
+name = "victim"
+arrival-mode = "open-loop"
+qps = 1098.69985144
+concurrency = 131072
+priority = "normal"
+start-time = "0s"
+duration = "80s"
+slow-threshold = "0s"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 100
+cpu-quantum-us = 50
+
+[[keyspace-groups]]
+name = "membership"
+count = 1
+
+[[keyspace-groups.tasks]]
+name = "victim"
+arrival-mode = "open-loop"
+qps = 147.68570096
+concurrency = 16384
+priority = "normal"
+start-time = "0s"
+duration = "80s"
+slow-threshold = "0s"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 100
+cpu-quantum-us = 50
+
+[[keyspace-groups]]
+name = "offender"
+count = 1
+
+[[keyspace-groups.tasks]]
+name = "index"
+arrival-mode = "open-loop"
+qps = 7.03167905
+concurrency = 1024
+priority = "high"
+start-time = "20s"
+duration = "40s"
+slow-threshold = "0s"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 15000
+cpu-quantum-us = 100
+
+[[keyspace-groups.tasks]]
+name = "table-hit"
+arrival-mode = "open-loop"
+qps = 1519.8991128684
+concurrency = 65536
+priority = "high"
+start-time = "20s"
+duration = "40s"
+slow-threshold = "0s"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 1000
+cpu-quantum-us = 50
+
+[[keyspace-groups.tasks]]
+name = "table-miss"
+arrival-mode = "open-loop"
+qps = 15.3525162916
+concurrency = 4096
+priority = "high"
+start-time = "20s"
+duration = "40s"
+slow-threshold = "0s"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 1000
+cpu-quantum-us = 50
+sync-wait-us = 0
+sync-wait-every-quanta = 0
+async-wait-us = 0
+async-wait-every-quanta = 0

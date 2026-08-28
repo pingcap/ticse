@@ -27,7 +27,8 @@ It supports:
 - optional per-task slow thresholds with per-poll scheduling and execution
   timelines in file reports;
 - a standard-library sweep runner that executes one parameter point per
-  process, preserves repeats, and records resumable manifests and checksums.
+  process, preserves paired repeat seeds and compound fixed overrides, and
+  records resumable manifests, checksums, and optional identity/arrival gates.
 
 ## Quick start
 
@@ -163,6 +164,68 @@ Calibrate the rates on the target Linux machine before treating a comparison
 as evidence. These waits are synthetic scheduling fingerprints: this tool does
 not call KVEngine, cloud readers, object storage, or a block device, so it
 cannot establish actual CSE I/O latency or reproduce a production deployment.
+
+### Frozen Plaud-like local study profiles
+
+Two configs preserve the workload definitions used by the 2026-08-26 local
+study after calibration on its Linux host:
+
+- `plaud-fanout-io-delay.toml` keeps two victims active, adds a three-class
+  offender for 40 seconds, and splits its table stream into 99% HIT requests
+  and a controlled 1% synthetic-miss stream. The miss fraction is an experiment
+  control, not a production cache-miss estimate.
+- `no-io-capacity-knee.toml` is the separate three-worker, one-keyspace,
+  fixed-1000us-CPU control with no injected wait.
+
+The accepted delay study used the following matrix. Its 32-point HIT and
+qualification sequence was globally randomized with sequence seed `20260826`;
+repeats with the same index used the same simulator seed across paired
+postures. The 12 critical repeats were later run as individually selected
+one-point sequences against the same frozen source and simulator seed.
+
+| Profile | Postures | Delay per miss | Repeats per point |
+| --- | --- | --- | --- |
+| HIT | double-OFF, combined-ON | 0 | 2 |
+| sync qualification | double-OFF, combined-ON | 250us, 1ms, 5ms, 20ms, 50ms, 100ms, 250ms | 1 |
+| async qualification | double-OFF, combined-ON | 250us, 1ms, 5ms, 20ms, 50ms, 100ms, 250ms | 1 |
+| sync critical repeats | double-OFF, combined-ON | 50ms, 100ms, 250ms | 2 additional |
+
+For example, this runs the seven double-OFF synchronous qualification points
+with the same compound wait shape and execution gates. Replace `<commit>` with
+the clean commit being tested; rates must be recalibrated before using this on
+another host.
+
+```bash
+cargo build -p yatp-sim --release
+python3 tools/yatp-sim/scripts/sweep.py \
+  --binary target/release/yatp-sim \
+  --config tools/yatp-sim/configs/readpool-lab/plaud-fanout-io-delay.toml \
+  --set-task offender table-miss model.sync-wait-every-quanta=11 \
+  --axis offender/table-miss:model.sync-wait-us=250,1000,5000,20000,50000,100000,250000 \
+  --repeat 1 \
+  --repeat-seed-base 20260826 \
+  --random-seed 20260826 \
+  --cpuset 0,2,4,6 \
+  --require-clean-source \
+  --expected-source-commit <commit> \
+  --require-zero-suppression \
+  --output target/yatp-sim/readpool-lab/plaud-sync-double-off
+```
+
+For the combined-ON partner, add both fixed posture overrides:
+
+```bash
+--set read-pool.keyspace-fairness.enabled=true \
+--set read-pool.fair-global-cpu-admission.enabled=true
+```
+
+For an async profile, replace the two sync options with
+`model.async-wait-every-quanta=11` and an axis on
+`model.async-wait-us`. The HIT anchor omits all wait overrides and axes. The
+no-I/O study used QPS `1500,2100,2550,2700,2820,2880,2940,3000,3150`, followed
+by a refinement at `2960,2970,2980,2990`; every point had two repeats. These
+configs and commands reproduce the synthetic workload contract, not the
+published host's exact capacity or latency.
 
 ## Configuration
 
@@ -940,11 +1003,27 @@ python3 tools/yatp-sim/scripts/sweep.py \
   --output target/yatp-sim/readpool-lab/e2-sweep
 ```
 
+Use `--set`, `--set-keyspace`, and `--set-task` for compound settings that stay
+fixed across every point; axis overrides are applied afterward. This is useful
+when a valid wait model needs both a duration axis and a fixed non-zero cadence,
+or when fairness and global admission must move together. `--repeat-seed-base`
+sets each point's simulator `random-seed` to `BASE + repeat - 1`, so paired
+sweeps can use matching seeds without giving every repeat the same input seed.
+
+On Linux, `--cpuset` runs every point through `taskset -c` and verifies the
+schema-v2 report's effective affinity. `--require-clean-source`,
+`--expected-source-commit`, and `--require-zero-suppression` turn the
+corresponding report fields into point blockers. The fixed overrides, repeat
+seed, and normalized CPU set participate in the point key, so resuming one
+profile cannot silently reuse another profile's output. Add `--dry-run` to
+inspect the randomized commands without creating output or starting a point.
+
 Global axes use `FIELD=values`, keyspace axes use `GROUP:FIELD=values`, and task
 axes use `GROUP/TASK:FIELD=values`. A successful point is skipped on resume only
-when its manifest and JSON checksum agree. Timeout or invalid partial output is
-kept but excluded from successful aggregate rows. Hostname, cpuset, or cgroup
-quota drift marks later points non-comparable instead of silently merging them.
+when its manifest, binary/config hashes, and JSON checksum agree. Timeout or
+invalid partial output is kept but excluded from successful aggregate rows.
+Hostname, cpuset, or cgroup quota drift marks later points non-comparable
+instead of silently merging them.
 
 The configs under `configs/readpool-lab/` provide smoke, I/O-delay isolation,
 and E0–E6 starting points. Rates are hypotheses for calibration, not universal

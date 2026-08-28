@@ -1434,6 +1434,8 @@ cpu-quantum-us = 100"#,
             include_str!("../configs/readpool-lab/e5-worker-scaling.toml"),
             include_str!("../configs/readpool-lab/e6-fairness.toml"),
             include_str!("../configs/readpool-lab/io-delay-isolation.toml"),
+            include_str!("../configs/readpool-lab/plaud-fanout-io-delay.toml"),
+            include_str!("../configs/readpool-lab/no-io-capacity-knee.toml"),
         ] {
             SimulatorConfig::parse(source).unwrap();
         }
