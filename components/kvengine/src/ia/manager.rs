@@ -51,6 +51,10 @@ use crate::{
 
 const MANIFEST_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
 const CACHE_CAPACITY_GRANULARITY: i64 = GIB as i64;
+// Normalize the decimal config value before integer arithmetic. Fifteen
+// decimal places preserve meaningful f64 precision while preventing values
+// such as 0.7 from landing one byte below an exact GiB boundary.
+const CACHE_CAPACITY_RATIO_SCALE: u128 = 1_000_000_000_000_000;
 
 pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
@@ -979,8 +983,11 @@ impl IaManagerCore {
 
     #[inline]
     fn desired_main_queue_cap(total_data_size: u64, ratio: f64) -> i64 {
-        let desired_cap = (total_data_size as f64 * ratio) as i64;
-        desired_cap / CACHE_CAPACITY_GRANULARITY * CACHE_CAPACITY_GRANULARITY
+        let ratio_units = (ratio * CACHE_CAPACITY_RATIO_SCALE as f64).round() as u128;
+        let desired_gib = u128::from(total_data_size).saturating_mul(ratio_units)
+            / (GIB as u128 * CACHE_CAPACITY_RATIO_SCALE);
+        let desired_gib = desired_gib.min(i64::MAX as u128 / CACHE_CAPACITY_GRANULARITY as u128);
+        (desired_gib * CACHE_CAPACITY_GRANULARITY as u128) as i64
     }
 
     fn cache_cap_to_i64(name: &str, cap: u64) -> Result<i64> {
@@ -2443,6 +2450,14 @@ pub mod tests {
         );
         assert_eq!(IaManagerCore::desired_main_queue_cap(GIB - 1, 1.0), 0);
         assert_eq!(IaManagerCore::desired_main_queue_cap(u64::MAX, 0.0), 0);
+        assert_eq!(
+            IaManagerCore::desired_main_queue_cap(90 * GIB, 0.7),
+            63 * GIB as i64
+        );
+        assert_eq!(
+            IaManagerCore::desired_main_queue_cap(u64::MAX, f64::MAX),
+            i64::MAX / CACHE_CAPACITY_GRANULARITY * CACHE_CAPACITY_GRANULARITY
+        );
     }
 
     #[test]
