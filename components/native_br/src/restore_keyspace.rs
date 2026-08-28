@@ -5772,6 +5772,7 @@ fn can_retry_restore_snapshot_batch(err: &Error) -> bool {
         err,
         Error::StoreDiskFull(_)
             | Error::RegionVerNotMatch { .. }
+            | Error::RegionConfChangePending(_)
             | Error::RegionNotFoundOrNoLeader(_)
             | Error::PdError(_)
     )
@@ -6156,6 +6157,11 @@ async fn request_restore_snapshot(
                             expected: shard_ver,
                             actual: actual_version,
                         });
+                    }
+                    if let Some(limiter) = limiter.as_ref() {
+                        if estimated_restore_size > 0 {
+                            limiter.unconsume(estimated_restore_size);
+                        }
                     }
                     return Err(Error::RegionConfChangePending(cs.get_shard_id()));
                 } else if err.has_not_leader() && err.get_not_leader().has_leader() {
