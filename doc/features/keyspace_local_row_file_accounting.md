@@ -46,6 +46,27 @@ excluded from attributed totals and included in shared bytes.
 - `tikv_keyspace_local_row_file_complete{keyspace_id}` is `1` when collection
   succeeds without owner conflicts; shared bytes are still fully accounted.
 
+## External Query
+
+External consumers query these metrics from each TiKV Store's Prometheus
+endpoint. To get the local usage of keyspace 42 on a Store, sum all
+components and lifecycle states:
+
+```promql
+sum(tikv_keyspace_local_row_file_bytes{keyspace_id="42"})
+```
+
+Summing across Stores counts each replica and represents the cluster's
+physical usage. Filter by the Store label to inspect one replica. Also check
+`tikv_keyspace_local_row_file_complete` when consuming the result.
+
+Do not assign `tikv_store_local_shared_bytes` directly to a keyspace. It
+includes Importer, rfengine WAL, IA files, unknown files, and files with
+conflicting owners. Pending-GC files from before a restart may also be
+temporarily shared, and cannot be attributed from these metrics. Values are
+updated by the GC cycle; wait for the next successful collection after file
+changes.
+
 ## Code Map
 
 - Ownership tracking: `components/rfstore/src/store/row_file.rs`
