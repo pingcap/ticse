@@ -300,6 +300,7 @@ impl IaManager {
         meta_fd_cache: Option<FdCache>,
         runtime: WorkerPool,
     ) -> Result<Self> {
+        validate_cache_capacity_ratio(opts.cache_cap_to_total_data_size_ratio)?;
         assert!(
             opts.small_queue.paths.is_empty(),
             "small queue must be in memory"
@@ -422,8 +423,8 @@ pub struct IaManagerCore {
     table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
 
     // The ratio is independent of the capacity-update lock. An in-flight data-
-    // size notification may use the previous value and delay the update by one
-    // reporting interval, which is acceptable for this control-plane setting.
+    // size notification may use the previous value and delay the update until
+    // the next successful notification, which is acceptable here.
     cache_capacity_ratio_bits: AtomicU64,
 
     // Serializes the data-size sample and all queue-capacity update writers.
@@ -2375,15 +2376,45 @@ pub mod tests {
         // the new value.
         let capacity_guard = mgr.core.cache_capacity_state.lock();
         let mgr_for_update = mgr.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (updated_tx, updated_rx) = std::sync::mpsc::channel();
         let update_handle = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
             mgr_for_update.update_cache_capacity_ratio(0.5).unwrap();
             updated_tx.send(()).unwrap();
         });
-        let update_result = updated_rx.recv_timeout(Duration::from_secs(1));
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ratio update thread should reach the call boundary");
+        let update_result = updated_rx.recv_timeout(Duration::from_secs(5));
         drop(capacity_guard);
         update_handle.join().unwrap();
         update_result.expect("ratio update should not wait for the capacity lock");
+    }
+
+    #[test]
+    fn test_new_rejects_invalid_cache_capacity_ratio() {
+        for invalid_ratio in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut options = IaManagerOptionsBuilder::default().build().unwrap();
+            options.cache_cap_to_total_data_size_ratio = invalid_ratio;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into());
+            let err = match result {
+                Ok(_) => panic!("invalid ratio {} should be rejected", invalid_ratio),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string()
+                    .contains("cache-cap-to-total-data-size-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
     }
 
     #[test]
