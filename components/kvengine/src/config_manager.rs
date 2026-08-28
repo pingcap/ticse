@@ -459,10 +459,10 @@ mod tests {
 
         // The runtime ratio and max caps remain unchanged after validation
         // fails.
-        ia_mgr.notify_total_data_size(8 * GIB);
+        ia_mgr.notify_total_data_size(10 * GIB);
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
-            (80 * MIB as i64, 8 * GIB as i64)
+            (100 * MIB as i64, 10 * GIB as i64)
         );
     }
 
