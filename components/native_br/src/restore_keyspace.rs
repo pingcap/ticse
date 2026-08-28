@@ -6086,13 +6086,15 @@ async fn request_restore_snapshot(
                 }
             }
         }
-        if limiter.is_none() || estimated_restore_size > 0 {
+        if estimated_restore_size > 0 {
             reporter.report_pending_restore_data_size(estimated_restore_size as i64);
             NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
         }
         tikv_util::defer!({
-            reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
-            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            if estimated_restore_size > 0 {
+                reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
+                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            }
         });
         let restore_size_charge = match limiter.as_ref() {
             Some(limiter) if estimated_restore_size > 0 => {
