@@ -533,8 +533,10 @@ make_auto_flush_static_metric! {
         scheduler_first_poll_wait,
         // Starts when the RaftKv snapshot callback has produced its result.
         snapshot_callback_to_scheduler_poll,
-        // Starts when the write event is notified and ends when the scheduler observes it.
-        write_event_to_scheduler_poll,
+        // Starts when Committed is notified and ends when the scheduler observes it.
+        write_committed_to_scheduler_poll,
+        // Starts when Finished is notified and ends when the scheduler observes it.
+        write_finished_to_scheduler_poll,
     }
 
     pub struct AsyncRequestsCounterVec: LocalIntCounter {
