@@ -30,7 +30,7 @@ use crate::{
     context::IaCtx,
     dfs,
     dfs::FileType,
-    read::CloudColumnarReader,
+    read::{CloudColumnarReader, CloudColumnarReaders, TableCtx},
     shard::{ShardCf, ShardDataBuilder},
     table,
     table::{
@@ -1857,5 +1857,126 @@ fn test_lm_is_supported_does_not_advance_hybrid_cursor() {
         reader.hybrid_ranges_len_for_test(),
         1,
         "first early read should consume exactly one hybrid range"
+    );
+}
+
+#[test]
+fn test_lm_read_early_hard_rejects_sequential_multi_table() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id_a = 42;
+    let table_id_b = 43;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    // prepare_table_region returns a shard covering table_id_a; add schema/files for both tables.
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id_a);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema_a = new_schema(table_id_a, false);
+    let schema_b = new_schema(table_id_b, false);
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(
+        keyspace_id,
+        schema_version,
+        vec![schema_a.clone(), schema_b.clone()],
+        0,
+    );
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+
+    let (l2_a, _) = build_table(allocate_id(), &schema_a, 0, 16, 100);
+    let (l2_b, _) = build_table(allocate_id(), &schema_b, 0, 16, 100);
+    for file in [&l2_a, &l2_b] {
+        fs.get_runtime()
+            .block_on(fs.create(
+                file.id(),
+                file.read(0, file.size() as usize).unwrap(),
+                dfs::Options::default().with_type(FileType::Columnar),
+            ))
+            .unwrap();
+    }
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_a, None, ColumnarMetaCache::default()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_b, None, ColumnarMetaCache::default()).unwrap(),
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id_a, table_id_b]);
+    shard.set_data(builder.build());
+
+    let make_range = |table_id: i64| {
+        let mut range = tipb::KeyRange::default();
+        let mut low = keyspace_prefix(keyspace_id);
+        low.extend_from_slice(&encode_row_key(table_id, i64::MIN));
+        let mut high = keyspace_prefix(keyspace_id);
+        high.extend_from_slice(&encode_row_key(table_id, i64::MAX));
+        range.set_low(low);
+        range.set_high(high);
+        range
+    };
+
+    let mut tbl_scan = tipb::TableScan::default();
+    tbl_scan.set_table_id(table_id_a);
+    let mut executor = tipb::Executor::default();
+    executor.set_tbl_scan(tbl_scan);
+    let scan_ctx = TableScanCtx::new(executor, vec![]);
+
+    let mut readers = CloudColumnarReaders::new(
+        engine.fs.get_runtime().handle().clone(),
+        shard.new_snap_access(),
+        vec![
+            TableCtx {
+                table_id: table_id_a,
+                ranges: vec![make_range(table_id_a)],
+            },
+            TableCtx {
+                table_id: table_id_b,
+                ranges: vec![make_range(table_id_b)],
+            },
+        ],
+        schema_a.columns.clone(),
+        scan_ctx,
+        None,
+        None,
+        IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+        200,
+        0, // sequential multi-table (no worker aggregation)
+    )
+    .unwrap();
+
+    let early_column_ids = [HANDLE_COL_ID as i64, VERSION_COL_ID as i64, 1i64];
+    assert!(
+        !readers
+            .ffi_is_late_materialization_supported(&early_column_ids)
+            .unwrap(),
+        "capability probe should soft-reject sequential multi-table"
+    );
+
+    let err = readers
+        .ffi_read_early_block(64, &early_column_ids)
+        .expect_err("early read must hard-reject sequential multi-table");
+    assert!(
+        err.to_string()
+            .contains("sequential multi-table readers"),
+        "unexpected error: {}",
+        err
     );
 }

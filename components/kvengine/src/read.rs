@@ -3730,6 +3730,34 @@ impl CloudColumnarReaders {
         self.concurrency > 0
     }
 
+    /// Number of tables still owned by this coordinator: the active sequential
+    /// reader (if any) plus queued table contexts.
+    fn lm_table_count(&self) -> usize {
+        self.tables.len() + usize::from(self.reader.is_some())
+    }
+
+    /// Hard gate for all LM entry points. Sequential multi-table iteration and
+    /// worker aggregation both break the single pending-batch LM protocol.
+    fn ensure_lm_single_table(&self) -> Result<()> {
+        if self.need_concurrency() {
+            return Err(crate::Error::Other(
+                "late materialization does not support multi-table worker aggregation"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.lm_table_count() > 1 {
+            return Err(crate::Error::Other(
+                format!(
+                    "late materialization does not support sequential multi-table readers, table_count={}",
+                    self.lm_table_count()
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn runtime_stats(&self) -> ColumnarRuntimeStats {
         let mut stats = self.runtime_stats;
         if let Some(reader) = self.reader.as_ref() {
@@ -3796,13 +3824,7 @@ impl CloudColumnarReaders {
         read_limit: usize,
         early_column_ids: &[i64],
     ) -> Result<Option<(u64, usize, i64)>> {
-        if self.need_concurrency() {
-            return Err(crate::Error::Other(
-                "late materialization does not support multi-table worker aggregation"
-                    .to_string()
-                    .into(),
-            ));
-        }
+        self.ensure_lm_single_table()?;
         if read_limit == 0 {
             return Ok(None);
         }
@@ -3841,16 +3863,16 @@ impl CloudColumnarReaders {
             info!(
                 "{} late materialization unavailable: reason=reader_concurrency table_count={} concurrency={}",
                 self.snap_access.core.tag,
-                self.tables.len(),
+                self.lm_table_count(),
                 self.concurrency
             );
             return Ok(false);
         }
-        if self.tables.len() > 1 {
+        if self.lm_table_count() > 1 {
             info!(
                 "{} late materialization unavailable: reason=multiple_tables table_count={}",
                 self.snap_access.core.tag,
-                self.tables.len()
+                self.lm_table_count()
             );
             return Ok(false);
         }
@@ -4162,13 +4184,7 @@ impl CloudColumnarReaders {
     }
 
     fn lm_reader_mut(&mut self) -> Result<&mut CloudColumnarReader> {
-        if self.need_concurrency() {
-            return Err(crate::Error::Other(
-                "late materialization does not support multi-table worker aggregation"
-                    .to_string()
-                    .into(),
-            ));
-        }
+        self.ensure_lm_single_table()?;
         self.reader.as_mut().ok_or_else(|| {
             crate::Error::Other(
                 "no late-materialization batch is pending"
