@@ -1379,6 +1379,7 @@ fn test_shared_lock_upgrade_fast_path_and_first_retry() {
         let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
         client.split_keyspace(keyspace_id);
 
+        // Verify that a sole shared-lock holder upgrades without waiting.
         let key_fast = i_to_key(40);
         let pk_fast = i_to_key(41);
         let start_ts_fast = client.get_ts();
@@ -1457,6 +1458,8 @@ fn test_shared_lock_upgrade_fast_path_and_first_retry() {
         assert_eq!(upgraded_lock.get_lock_type(), Op::PessimisticLock);
         assert_eq!(upgraded_lock.get_shared_lock_infos().len(), 0);
 
+        // Verify that a multi-holder upgrade returns PessimisticRetry and leaves no
+        // lock-wait entry behind.
         let key_retry = i_to_key(42);
         let pk_retry_1 = i_to_key(43);
         let pk_retry_2 = i_to_key(44);
