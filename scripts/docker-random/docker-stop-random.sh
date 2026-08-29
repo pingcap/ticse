@@ -33,8 +33,15 @@ done
 stop() {
 	if ! docker stop "$1"; then
 		echo "docker stop failed for $1; waiting for the delayed exit event" >&2
-		if ! timeout "${EXIT_WAIT_TIMEOUT}s" docker wait "$1" >/dev/null; then
-			echo "container $1 did not exit within ${EXIT_WAIT_TIMEOUT}s" >&2
+		if timeout "${EXIT_WAIT_TIMEOUT}s" docker wait "$1" >/dev/null; then
+			:
+		else
+			wait_status=$?
+			if [ "$wait_status" -eq 124 ]; then
+				echo "container $1 did not exit within ${EXIT_WAIT_TIMEOUT}s" >&2
+			else
+				echo "docker wait failed for $1 with status $wait_status" >&2
+			fi
 			return 1
 		fi
 	fi
