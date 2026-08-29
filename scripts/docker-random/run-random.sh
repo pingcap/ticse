@@ -2,12 +2,28 @@
 
 set -eu
 
+SHUTDOWN_GRACE_PERIOD=10
+TEST_PID=""
+
 terminate() {
     local signal=$1
     local exit_code=$2
+    local kill_timer_pid
 
     trap - TERM INT
-    kill -s "$signal" 0 2>/dev/null || true
+    if [ -n "$TEST_PID" ] && kill -0 "$TEST_PID" 2>/dev/null; then
+        kill -s "$signal" -- "-$TEST_PID" 2>/dev/null || true
+        (
+            sleep "$SHUTDOWN_GRACE_PERIOD"
+            kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+        ) &
+        kill_timer_pid=$!
+
+        wait "$TEST_PID" 2>/dev/null || true
+        kill "$kill_timer_pid" 2>/dev/null || true
+        wait "$kill_timer_pid" 2>/dev/null || true
+        kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+    fi
     exit "$exit_code"
 }
 
@@ -255,9 +271,14 @@ for i in $(seq -w 1 100000); do
     # Random test get logs file path from env variable "LOG_FILE"
     export LOG_FILE="$CLUSTER_LOGS"/tikv.log
     export TEST_ID="$i"
+    # Job control gives the workload an owned process group so PID 1 can signal
+    # and reap it without broadcasting to unrelated container processes.
+    set -m
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 &
     TEST_PID=$!
+    set +m
     wait "$TEST_PID" || true
+    TEST_PID=""
 
     if [[ "$TESTNAME" =~ ^(with_tidb|upgrade|replication|cdc|pd_meta_watch_cache)$ ]]; then
         pkill -9 -f "/tidb-server" || true
