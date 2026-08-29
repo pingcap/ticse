@@ -2,6 +2,18 @@
 
 set -eu
 
+terminate() {
+    local signal=$1
+    local exit_code=$2
+
+    trap - TERM INT
+    kill -s "$signal" 0 2>/dev/null || true
+    exit "$exit_code"
+}
+
+trap 'terminate TERM 143' TERM
+trap 'terminate INT 130' INT
+
 DOCKER_ID=$1
 TESTNAME=$2
 shift 2
@@ -243,7 +255,9 @@ for i in $(seq -w 1 100000); do
     # Random test get logs file path from env variable "LOG_FILE"
     export LOG_FILE="$CLUSTER_LOGS"/tikv.log
     export TEST_ID="$i"
-    /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
+    /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 &
+    TEST_PID=$!
+    wait "$TEST_PID" || true
 
     if [[ "$TESTNAME" =~ ^(with_tidb|upgrade|replication|cdc|pd_meta_watch_cache)$ ]]; then
         pkill -9 -f "/tidb-server" || true
