@@ -30,20 +30,27 @@ run_signal_test() {
     mkdir -p "$workdir/tmp"
     cat >"$workdir/random-bin" <<'EOF'
 #!/bin/bash
-on_term() {
+child_term() {
     printf 'TERM\n' >>/random/events
     sleep 1
     printf 'DONE\n' >>/random/events
     exit 0
 }
-on_int() {
+child_int() {
     printf 'INT\n' >>/random/events
     sleep 1
     printf 'DONE\n' >>/random/events
     exit 0
 }
-trap on_term TERM
-trap on_int INT
+(
+    trap child_term TERM
+    trap child_int INT
+    while true; do
+        sleep 1
+    done
+) &
+trap 'exit 0' TERM
+trap 'exit 0' INT
 printf 'START\n' >>/random/events
 while true; do
     sleep 1
