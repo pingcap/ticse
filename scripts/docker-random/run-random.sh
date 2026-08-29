@@ -12,7 +12,9 @@ terminate() {
 
     # Drop the traps so a repeated signal during cleanup cannot re-enter the handler.
     trap - TERM INT
-    if [ -n "$TEST_PID" ] && kill -0 "$TEST_PID" 2>/dev/null; then
+    # Gate on the owned process group, not the leader alone: the leader may
+    # already be reaped while same-group cluster processes are still running.
+    if [ -n "$TEST_PID" ] && kill -0 -- "-$TEST_PID" 2>/dev/null; then
         # Forward the signal to the test's whole process group (leading '-') so the
         # test binary and the cluster processes it spawned shut down gracefully.
         kill -s "$signal" -- "-$TEST_PID" 2>/dev/null || true
