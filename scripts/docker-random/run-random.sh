@@ -10,28 +10,39 @@ terminate() {
     local exit_code=$2
     local kill_timer_pid
 
+    # Drop the traps so a repeated signal during cleanup cannot re-enter the handler.
     trap - TERM INT
     if [ -n "$TEST_PID" ] && kill -0 "$TEST_PID" 2>/dev/null; then
+        # Forward the signal to the test's whole process group (leading '-') so the
+        # test binary and the cluster processes it spawned shut down gracefully.
         kill -s "$signal" -- "-$TEST_PID" 2>/dev/null || true
+        # Arm a dead-man's switch: SIGKILL the process group if it is still alive
+        # after the grace period.
         (
             sleep "$SHUTDOWN_GRACE_PERIOD"
             kill -KILL -- "-$TEST_PID" 2>/dev/null || true
         ) &
         kill_timer_pid=$!
 
+        # Wait for the main test binary to exit.
         wait "$TEST_PID" 2>/dev/null || true
+        # Cluster children may outlive the test binary; poll until the whole
+        # process group is gone or the kill timer above has fired.
         while kill -0 -- "-$TEST_PID" 2>/dev/null; do
             if ! kill -0 "$kill_timer_pid" 2>/dev/null; then
                 break
             fi
             sleep 0.1
         done
+        # Disarm the kill timer so it cannot fire a stray SIGKILL later.
         kill "$kill_timer_pid" 2>/dev/null || true
         wait "$kill_timer_pid" 2>/dev/null || true
+        # Last resort if anything in the group survived the timer's SIGKILL.
         if kill -0 -- "-$TEST_PID" 2>/dev/null; then
             kill -KILL -- "-$TEST_PID" 2>/dev/null || true
         fi
     fi
+    # Exit with the conventional 128+signal code (143=TERM, 130=INT).
     exit "$exit_code"
 }
 
