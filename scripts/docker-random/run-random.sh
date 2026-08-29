@@ -20,9 +20,17 @@ terminate() {
         kill_timer_pid=$!
 
         wait "$TEST_PID" 2>/dev/null || true
+        while kill -0 -- "-$TEST_PID" 2>/dev/null; do
+            if ! kill -0 "$kill_timer_pid" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
         kill "$kill_timer_pid" 2>/dev/null || true
         wait "$kill_timer_pid" 2>/dev/null || true
-        kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+        if kill -0 -- "-$TEST_PID" 2>/dev/null; then
+            kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+        fi
     fi
     exit "$exit_code"
 }
