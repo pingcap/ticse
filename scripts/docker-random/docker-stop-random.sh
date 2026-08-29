@@ -3,6 +3,7 @@
 set -euo pipefail
 
 TESTNAME="all"
+EXIT_WAIT_TIMEOUT=30
 
 show_help() {
 	echo "Usage: $0 [OPTIONS]"
@@ -30,13 +31,30 @@ while [[ $# -gt 0 ]]; do
 done
 
 stop() {
-	docker stop "$1" && docker rm "$1"
+	if ! docker stop "$1"; then
+		echo "docker stop failed for $1; waiting for the delayed exit event" >&2
+		if ! timeout "${EXIT_WAIT_TIMEOUT}s" docker wait "$1" >/dev/null; then
+			echo "container $1 did not exit within ${EXIT_WAIT_TIMEOUT}s" >&2
+			return 1
+		fi
+	fi
+
+	docker rm "$1"
 }
 
 CONTAINERS=$(docker ps -aq --filter name=\^random-"$TESTNAME"-)
 
+declare -a STOP_PIDS=()
 for container in $CONTAINERS; do
 	stop "$container" &
+	STOP_PIDS+=("$!")
 done
 
-wait
+STATUS=0
+for pid in "${STOP_PIDS[@]}"; do
+	if ! wait "$pid"; then
+		STATUS=1
+	fi
+done
+
+exit "$STATUS"
