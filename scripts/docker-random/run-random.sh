@@ -2,8 +2,23 @@
 
 set -eu
 
-SHUTDOWN_GRACE_PERIOD=10
+DOCKER_STOP_TIMEOUT=${DOCKER_STOP_TIMEOUT:-10}
+SHUTDOWN_EXIT_MARGIN=2
+if [ "$DOCKER_STOP_TIMEOUT" -le "$SHUTDOWN_EXIT_MARGIN" ]; then
+    echo "DOCKER_STOP_TIMEOUT must be greater than $SHUTDOWN_EXIT_MARGIN seconds" >&2
+    exit 1
+fi
+SHUTDOWN_GRACE_PERIOD=$((DOCKER_STOP_TIMEOUT - SHUTDOWN_EXIT_MARGIN))
 TEST_PID=""
+PENDING_SIGNAL=""
+PENDING_EXIT_CODE=""
+
+defer_terminate() {
+    if [ -z "$PENDING_SIGNAL" ]; then
+        PENDING_SIGNAL=$1
+        PENDING_EXIT_CODE=$2
+    fi
+}
 
 terminate() {
     local signal=$1
@@ -324,10 +339,19 @@ for i in $(seq -w 1 100000); do
     export TEST_ID="$i"
     # Job control gives the workload an owned process group so PID 1 can signal
     # and reap it without broadcasting to unrelated container processes.
+    PENDING_SIGNAL=""
+    PENDING_EXIT_CODE=""
+    trap 'defer_terminate TERM 143' TERM
+    trap 'defer_terminate INT 130' INT
     set -m
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 &
     TEST_PID=$!
+    trap 'terminate TERM 143' TERM
+    trap 'terminate INT 130' INT
     set +m
+    if [ -n "$PENDING_SIGNAL" ]; then
+        terminate "$PENDING_SIGNAL" "$PENDING_EXIT_CODE"
+    fi
     wait "$TEST_PID" || true
     TEST_PID=""
 
