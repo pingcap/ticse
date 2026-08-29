@@ -9,7 +9,8 @@ TMP=$(mktemp -d)
 CONTAINER_PREFIX="docker-random-shutdown-test-$$"
 
 cleanup() {
-    docker rm -f "$CONTAINER_PREFIX-term" "$CONTAINER_PREFIX-int" >/dev/null 2>&1 || true
+    docker rm -f "$CONTAINER_PREFIX-term" "$CONTAINER_PREFIX-int" \
+        "$CONTAINER_PREFIX-force" "$CONTAINER_PREFIX-launch" >/dev/null 2>&1 || true
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -87,5 +88,91 @@ EOF
     docker rm "$container" >/dev/null
 }
 
+run_forced_escalation_test() {
+    local container="$CONTAINER_PREFIX-force"
+    local workdir="$TMP/force"
+    local exit_code
+
+    mkdir -p "$workdir/tmp"
+    cat >"$workdir/random-bin" <<'EOF'
+#!/bin/bash
+trap '' TERM INT
+printf 'START\n' >>/random/events
+while true; do
+    sleep 1
+done
+EOF
+    chmod +x "$workdir/random-bin"
+
+    docker run --name "$container" --user "$(id -u):$(id -g)" -d \
+        --stop-timeout 5 \
+        --env DOCKER_STOP_TIMEOUT=5 \
+        -v "$RUN_SCRIPT:/run-random.sh:ro" \
+        -v "$workdir:/random" \
+        -v "$workdir/tmp:/random-tmp" \
+        "$TEST_IMAGE" \
+        /bin/bash /run-random.sh 0 all --log-path /random >/dev/null
+
+    for _ in $(seq 1 50); do
+        if grep -q START "$workdir/events" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    grep -q START "$workdir/events" || fail "forced-escalation workload did not start"
+
+    docker stop "$container" >/dev/null
+    exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$container")
+    [ "$exit_code" -eq 143 ] ||
+        fail "forced escalation exited with $exit_code instead of completing before Docker's deadline"
+    docker rm "$container" >/dev/null
+}
+
+run_launch_signal_test() {
+    local container="$CONTAINER_PREFIX-launch"
+    local workdir="$TMP/launch"
+    local exit_code
+
+    mkdir -p "$workdir/tmp"
+    cat >"$workdir/random-bin" <<'EOF'
+#!/bin/bash
+trap 'printf "TERM\n" >>/random/events; exit 0' TERM
+printf 'READY\n' >>/random/events
+while true; do
+    sleep 1
+done
+EOF
+    cat >"$workdir/bash-env" <<'EOF'
+trap '
+    if [ "$BASH_COMMAND" = "TEST_PID=\$!" ]; then
+        trap - DEBUG
+        while ! grep -q READY /random/events 2>/dev/null; do
+            sleep 0.01
+        done
+        kill -TERM "$$"
+    fi
+' DEBUG
+EOF
+    chmod +x "$workdir/random-bin"
+
+    docker run --name "$container" --user "$(id -u):$(id -g)" -d \
+        --env BASH_ENV=/random/bash-env \
+        -v "$RUN_SCRIPT:/run-random.sh:ro" \
+        -v "$workdir:/random" \
+        -v "$workdir/tmp:/random-tmp" \
+        "$TEST_IMAGE" \
+        /bin/bash /run-random.sh 0 all --log-path /random >/dev/null
+
+    timeout 10s docker wait "$container" >/dev/null ||
+        fail "launch-time TERM did not stop the container"
+    exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$container")
+    [ "$exit_code" -eq 143 ] || fail "launch-time TERM exited with $exit_code"
+    grep -qx TERM "$workdir/events" ||
+        fail "TERM arriving before TEST_PID publication was not forwarded"
+    docker rm "$container" >/dev/null
+}
+
 run_signal_test TERM 143 term
 run_signal_test INT 130 int
+run_launch_signal_test
+run_forced_escalation_test
