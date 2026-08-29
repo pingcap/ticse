@@ -25,6 +25,7 @@ shift
 printf '%s %s\n' "$command" "$*" >>"$MOCK_LOG"
 case "$command" in
 ps)
+    [ "$*" = '-aq --filter name=^random-shutdown-test-' ] || exit 3
     for container in $MOCK_CONTAINERS; do
         printf '%s\n' "$container"
     done
@@ -61,6 +62,8 @@ esac
 EOF
 cat >"$TMP/bin/timeout" <<'EOF'
 #!/bin/bash
+[ "$1" = '30s' ] || exit 3
+printf 'timeout %s\n' "$*" >>"$MOCK_LOG"
 shift
 if [ "${!#}" = "stuck" ]; then
     exit 124
