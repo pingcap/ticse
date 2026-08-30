@@ -32,13 +32,19 @@ pub struct KvEngineConfigManager {
 
 #[derive(Default)]
 struct IaSideEffects {
-    cache_capacity: Option<(AbsoluteOrPercentSize, AbsoluteOrPercentSize)>,
-    cache_capacity_ratio: Option<f64>,
+    cache_capacity: Option<CacheCapacityUpdate>,
     remote_read_max_throughput: Option<ReadableSize>,
     local_write_max_throughput: Option<ReadableSize>,
     transition_max_throughput: Option<ReadableSize>,
     transition_max_regions: Option<usize>,
     transition_wait_timeout: Option<ReadableDuration>,
+}
+
+#[derive(Clone, Copy)]
+struct CacheCapacityUpdate {
+    mem_cap: Option<AbsoluteOrPercentSize>,
+    disk_cap: Option<AbsoluteOrPercentSize>,
+    ratio: Option<f64>,
 }
 
 impl KvEngineConfigManager {
@@ -122,10 +128,16 @@ impl KvEngineConfigManager {
             )
             .into());
         }
+        let cache_capacity = (mem_cap_changed
+            || disk_cap_changed
+            || cache_capacity_ratio.is_some())
+        .then_some(CacheCapacityUpdate {
+            mem_cap: mem_cap_changed.then_some(new_config.ia.mem_cap),
+            disk_cap: disk_cap_changed.then_some(new_config.ia.disk_cap),
+            ratio: cache_capacity_ratio,
+        });
         Ok(Some(IaSideEffects {
-            cache_capacity: (mem_cap_changed || disk_cap_changed)
-                .then_some((new_config.ia.mem_cap, new_config.ia.disk_cap)),
-            cache_capacity_ratio,
+            cache_capacity,
             remote_read_max_throughput,
             local_write_max_throughput,
             transition_max_throughput,
@@ -137,11 +149,12 @@ impl KvEngineConfigManager {
     fn apply_ia_side_effects(&self, side_effects: IaSideEffects) -> CfgResult<()> {
         match &self.ia_ctx {
             IaCtx::Enabled(ia_mgr, _) => {
-                if let Some((mem_cap, disk_cap)) = side_effects.cache_capacity {
-                    ia_mgr.update_cache_capacity(mem_cap, disk_cap)?;
-                }
-                if let Some(ratio) = side_effects.cache_capacity_ratio {
-                    ia_mgr.update_cache_capacity_ratio(ratio)?;
+                if let Some(update) = side_effects.cache_capacity {
+                    ia_mgr.update_cache_capacity_config(
+                        update.mem_cap,
+                        update.disk_cap,
+                        update.ratio,
+                    )?;
                 }
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
                     ia_mgr.update_remote_read_rate_limit(max_throughput);
@@ -151,9 +164,7 @@ impl KvEngineConfigManager {
                 }
             }
             IaCtx::Disabled(_) => {
-                if side_effects.cache_capacity.is_some()
-                    || side_effects.cache_capacity_ratio.is_some()
-                {
+                if side_effects.cache_capacity.is_some() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "IA cache capacity can not be updated because IA is disabled",
@@ -372,6 +383,7 @@ mod tests {
         manager.dispatch(cfg.diff(&disk_only)).unwrap();
         assert_eq!(track.value().ia.mem_cap, 32_u64.into());
         assert_eq!(track.value().ia.disk_cap, 200_u64.into());
+        assert_eq!(ia_mgr.cache_queue_capacities(), (32, 100));
 
         let snapshot_before = track.value().clone();
         let mut below_floor = snapshot_before.clone();
@@ -387,8 +399,10 @@ mod tests {
         manager.dispatch(snapshot_before.diff(&at_floor)).unwrap();
         assert_eq!(track.value().ia.mem_cap, 64_u64.into());
         assert_eq!(track.value().ia.disk_cap, 200_u64.into());
+        assert_eq!(ia_mgr.cache_queue_capacities(), (32, 100));
 
         ia_mgr.notify_total_data_size(10_000);
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 200));
         let ia_mgr_for_read = ia_mgr.clone();
         let err = ia_mgr
             .runtime_handle()
@@ -402,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_defers_cache_capacity_ratio_until_next_size_notification() {
+    fn test_dispatch_defers_cache_capacity_snapshot_until_next_size_notification() {
         let mut cfg = KvEngineConfig::default();
         cfg.ia.segment_size = MIB as i64;
         cfg.ia.mem_cap = (100 * MIB).into();
@@ -413,11 +427,15 @@ mod tests {
             new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
 
         ia_mgr.notify_total_data_size(4 * GIB);
-        let mut reduced = cfg.clone();
-        reduced.ia.cache_cap_to_total_data_size_ratio = 0.5;
-        manager.dispatch(cfg.diff(&reduced)).unwrap();
+        let mut updated = cfg.clone();
+        updated.ia.mem_cap = (80 * MIB).into();
+        updated.ia.disk_cap = (3 * GIB).into();
+        updated.ia.cache_cap_to_total_data_size_ratio = 0.75;
+        manager.dispatch(cfg.diff(&updated)).unwrap();
 
-        assert_eq!(track.value().ia.cache_cap_to_total_data_size_ratio, 0.5);
+        assert_eq!(track.value().ia.mem_cap, (80 * MIB).into());
+        assert_eq!(track.value().ia.disk_cap, (3 * GIB).into());
+        assert_eq!(track.value().ia.cache_cap_to_total_data_size_ratio, 0.75);
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
             (64 * MIB as i64, 4 * GIB as i64)
@@ -426,7 +444,7 @@ mod tests {
         ia_mgr.notify_total_data_size(4 * GIB);
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
-            (64 * MIB as i64, 2 * GIB as i64)
+            (80 * MIB as i64, 3 * GIB as i64)
         );
     }
 
