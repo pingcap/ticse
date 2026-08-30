@@ -356,9 +356,16 @@ for i in $(seq -w 1 100000); do
     # The test leader can exit while cluster processes in its group are still
     # running. Kill and drain the group before starting the next iteration.
     kill -KILL -- "-$TEST_PID" 2>/dev/null || true
-    while kill -0 -- "-$TEST_PID" 2>/dev/null; do
+    for ((drain_attempt = 0; drain_attempt < SHUTDOWN_GRACE_PERIOD * 10; drain_attempt++)); do
+        if ! kill -0 -- "-$TEST_PID" 2>/dev/null; then
+            break
+        fi
         sleep 0.1
     done
+    if kill -0 -- "-$TEST_PID" 2>/dev/null; then
+        echo "process group $TEST_PID survived SIGKILL after ${SHUTDOWN_GRACE_PERIOD}s" >&2
+        exit 1
+    fi
     TEST_PID=""
 
     sync -d "$LOG"

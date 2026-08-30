@@ -11,7 +11,8 @@ CONTAINER_PREFIX="docker-random-shutdown-test-$$"
 cleanup() {
     docker rm -f "$CONTAINER_PREFIX-term" "$CONTAINER_PREFIX-int" \
         "$CONTAINER_PREFIX-force" "$CONTAINER_PREFIX-launch" \
-        "$CONTAINER_PREFIX-normal" >/dev/null 2>&1 || true
+        "$CONTAINER_PREFIX-normal" "$CONTAINER_PREFIX-stuck" \
+        >/dev/null 2>&1 || true
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -134,6 +135,48 @@ EOF
     docker rm "$container" >/dev/null
 }
 
+run_normal_surviving_group_test() {
+    local container="$CONTAINER_PREFIX-stuck"
+    local workdir="$TMP/stuck"
+    local exit_code
+
+    mkdir -p "$workdir/tmp"
+    cat >"$workdir/random-bin" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$TEST_ID" >>/random/iterations
+printf 'TEST SUCCEED\n'
+EOF
+    cat >"$workdir/bash-env" <<'EOF'
+kill() {
+    if [ "$#" -eq 3 ] && [ "$1" = "-0" ] && [ "$2" = "--" ] && [[ "$3" = -* ]]; then
+        return 0
+    fi
+    builtin kill "$@"
+}
+EOF
+    chmod +x "$workdir/random-bin"
+
+    docker run --name "$container" --user "$(id -u):$(id -g)" -d \
+        --env BASH_ENV=/random/bash-env \
+        --env DOCKER_STOP_TIMEOUT=3 \
+        -v "$RUN_SCRIPT:/run-random.sh:ro" \
+        -v "$workdir:/random" \
+        -v "$workdir/tmp:/random-tmp" \
+        "$TEST_IMAGE" \
+        /bin/bash /run-random.sh 0 all --log-path /random >/dev/null
+
+    timeout 5s docker wait "$container" >/dev/null ||
+        fail "normal cleanup did not stop after its process group survived SIGKILL"
+    exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$container")
+    [ "$exit_code" -eq 1 ] || fail "surviving process group exited with $exit_code"
+    docker logs "$container" >"$workdir/container.log" 2>&1
+    grep -Eq 'process group [0-9]+ survived SIGKILL' "$workdir/container.log" ||
+        fail "surviving process-group diagnostic did not include its PGID"
+    [ "$(wc -l <"$workdir/iterations")" -eq 1 ] ||
+        fail "another iteration started after process-group cleanup failed"
+    docker rm "$container" >/dev/null
+}
+
 run_forced_escalation_test() {
     local container="$CONTAINER_PREFIX-force"
     local workdir="$TMP/force"
@@ -221,5 +264,6 @@ EOF
 run_signal_test TERM 143 term
 run_signal_test INT 130 int
 run_normal_completion_test
+run_normal_surviving_group_test
 run_launch_signal_test
 run_forced_escalation_test
