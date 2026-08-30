@@ -323,19 +323,13 @@ for i in $(seq -w 1 100000); do
         terminate "$PENDING_SIGNAL" "$PENDING_EXIT_CODE"
     fi
     wait "$TEST_PID" || true
+    # The test leader can exit while cluster processes in its group are still
+    # running. Kill and drain the group before starting the next iteration.
+    kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+    while kill -0 -- "-$TEST_PID" 2>/dev/null; do
+        sleep 0.1
+    done
     TEST_PID=""
-
-    if [[ "$TESTNAME" =~ ^(with_tidb|upgrade|replication|cdc|pd_meta_watch_cache)$ ]]; then
-        pkill -9 -f "/tidb-server" || true
-        pkill -9 -f "/pd-server" || true
-        pkill -9 -f "/tikv-server" || true
-        pkill -9 -f "/tikv-worker" || true
-        pkill -9 -f "/tiflash/tiflash" || true
-        pkill -9 -f "/go-tpc" || true
-        pkill -9 -f "minio" || true
-        pkill -9 -f "/cdc" || true
-        pkill -9 -f "/rep-pd-server" || true
-    fi
 
     sync -d "$LOG"
     if grep -q 'TEST SUCCEED' "$LOG"; then

@@ -10,7 +10,8 @@ CONTAINER_PREFIX="docker-random-shutdown-test-$$"
 
 cleanup() {
     docker rm -f "$CONTAINER_PREFIX-term" "$CONTAINER_PREFIX-int" \
-        "$CONTAINER_PREFIX-force" "$CONTAINER_PREFIX-launch" >/dev/null 2>&1 || true
+        "$CONTAINER_PREFIX-force" "$CONTAINER_PREFIX-launch" \
+        "$CONTAINER_PREFIX-normal" >/dev/null 2>&1 || true
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -85,6 +86,51 @@ EOF
     [ "$exit_code" -eq "$expected_exit" ] || fail "$signal exited with $exit_code"
     grep -qx "$signal" "$workdir/events" || fail "$signal was not forwarded"
     grep -qx DONE "$workdir/events" || fail "$signal cleanup did not finish before PID 1 exited"
+    docker rm "$container" >/dev/null
+}
+
+run_normal_completion_test() {
+    local container="$CONTAINER_PREFIX-normal"
+    local workdir="$TMP/normal"
+
+    mkdir -p "$workdir/tmp"
+    cat >"$workdir/random-bin" <<'EOF'
+#!/bin/bash
+if [ "$TEST_ID" = "000001" ]; then
+    sleep 300 &
+    printf '%s\n' "$!" >/random/lingering-pid
+    printf 'TEST SUCCEED\n'
+    exit 0
+fi
+if kill -0 "$(cat /random/lingering-pid)" 2>/dev/null; then
+    printf 'LEAKED\n' >>/random/events
+else
+    printf 'CLEANED\n' >>/random/events
+fi
+trap 'exit 0' TERM INT
+while true; do
+    sleep 1
+done
+EOF
+    chmod +x "$workdir/random-bin"
+
+    docker run --name "$container" --user "$(id -u):$(id -g)" -d \
+        -v "$RUN_SCRIPT:/run-random.sh:ro" \
+        -v "$workdir:/random" \
+        -v "$workdir/tmp:/random-tmp" \
+        "$TEST_IMAGE" \
+        /bin/bash /run-random.sh 0 all --log-path /random >/dev/null
+
+    for _ in $(seq 1 100); do
+        if grep -Eq 'CLEANED|LEAKED' "$workdir/events" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    grep -qx CLEANED "$workdir/events" 2>/dev/null ||
+        fail "normal completion left a process-group descendant running"
+
+    docker stop "$container" >/dev/null
     docker rm "$container" >/dev/null
 }
 
@@ -174,5 +220,6 @@ EOF
 
 run_signal_test TERM 143 term
 run_signal_test INT 130 int
+run_normal_completion_test
 run_launch_signal_test
 run_forced_escalation_test
