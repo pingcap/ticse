@@ -604,6 +604,7 @@ test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
 		--test cloud_engine \
 		--test cloud_engine_failpoints \
+		--test resource_metering_kvengine \
 		--test-threads=4
 
 coverage-report: pre-coverage-report test-with-coverage post-coverage-report
@@ -625,7 +626,7 @@ collect-unit-coverage-data:
 
 collect-integration-coverage-data:
 	cargo llvm-cov nextest -P coverage -p tests \
-		--test cloud_engine --test cloud_engine_failpoints \
+		--test cloud_engine --test cloud_engine_failpoints --test resource_metering_kvengine \
 		--test-threads=4 \
 		--no-report
 
@@ -640,4 +641,8 @@ post-coverage-report:
 	cargo llvm-cov report --html --output-dir $(COVERAGE_OUTPUT_DIR)/
 	cargo llvm-cov report --lcov --output-path $(COVERAGE_OUTPUT_DIR)/lcov.info
 test-cloud-engine-integration-with-nextest:
-	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints -j 2
+	cargo nextest run -P ci -p tests \
+		--test cloud_engine \
+		--test cloud_engine_failpoints \
+		--test resource_metering_kvengine \
+		-j 2
