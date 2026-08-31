@@ -12,10 +12,13 @@ use tipb::ColumnInfo;
 
 use crate::table::{
     ChecksumType, LZ4_COMPRESSION, SnapVersion, add_property,
-    columnar::columnar::{
-        Block, COLUMNAR_MAGIC, ColumnBuffer, ColumnMeta, ColumnarFileFooter, HANDLE_COL_ID,
-        PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_PACK_MVCC_STATS, PackMvccStats,
-        VERSION_COL_ID, compress_pack, get_unsigned,
+    columnar::{
+        columnar::{
+            Block, COLUMNAR_MAGIC, ColumnBuffer, ColumnMeta, ColumnarFileFooter, HANDLE_COL_ID,
+            MinMaxIndex, PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_PACK_MVCC_STATS,
+            PackMvccStats, VERSION_COL_ID, can_build_min_max, compress_pack, get_unsigned,
+        },
+        trim_minmax::{TrimMinMaxIndex, is_supported_temporal_type, pack_mark},
     },
     schema_file::Schema,
     sstable::PROP_KEY_ENCRYPTION_VER,
@@ -134,6 +137,7 @@ pub struct ColumnarTableBuildOptions {
     pub max_columnar_table_size: usize,
     pub pack_max_row_count: usize,
     pub pack_max_size: usize,
+    pub enable_trim_minmax: bool,
 }
 
 impl Default for ColumnarTableBuildOptions {
@@ -144,6 +148,7 @@ impl Default for ColumnarTableBuildOptions {
             max_columnar_table_size: 32 * 1024 * 1024,
             pack_max_row_count: 8192,
             pack_max_size: 256 * 1024,
+            enable_trim_minmax: false,
         }
     }
 }
@@ -378,16 +383,23 @@ impl ColumnarTableBuilder {
                 pack_max_row_count,
                 pack_max_size,
                 need_min_max,
+                opts.enable_trim_minmax,
             );
             column_builders.push(col_builder);
         }
         let handle_col_info = schema.handle_column.clone();
-        let handle_builder =
-            ColumnarColumnBuilder::new(handle_col_info, pack_max_row_count, pack_max_size, false);
+        let handle_builder = ColumnarColumnBuilder::new(
+            handle_col_info,
+            pack_max_row_count,
+            pack_max_size,
+            false,
+            false,
+        );
         let version_builder = ColumnarColumnBuilder::new(
             new_version_column_info(),
             pack_max_row_count,
             pack_max_size,
+            false,
             false,
         );
         Self {
@@ -622,9 +634,10 @@ impl ColumnarColumnBuilder {
         pack_max_row_count: usize,
         pack_max_size: usize,
         need_min_max: bool,
+        enable_trim_minmax: bool,
     ) -> Self {
         let col_id = col_info.get_column_id() as i32;
-        let col_meta = ColumnMeta::new(col_info, need_min_max);
+        let col_meta = ColumnMeta::new(col_info, need_min_max, enable_trim_minmax);
         let buffer = ColumnBuffer::new(col_id, col_meta.fixed_size, col_meta.nullable);
         let is_handle = col_id == HANDLE_COL_ID || col_meta.col_info.get_pk_handle();
         Self {
@@ -743,11 +756,37 @@ impl ColumnarColumnBuilder {
         let (total_len, offset) = self.col_meta.pack_offsets.end_offset();
         if let Some(mut min_max) = self.col_meta.min_max.take() {
             let del_marks = &del_marks.unwrap()[offset as usize..self.row_count as usize];
-            // If there is any null value and not deleted, we should set has_null to true.
             let has_null = self.pack_buffer.nullable
                 && (0..current_length).any(|i| self.pack_buffer.is_null(i) && del_marks[i] == 0);
             min_max.push_has_null(has_null);
-            if let Some((min, max)) = self.compute_min_max(del_marks) {
+
+            if let Some(trim) = self.col_meta.trim_min_max.as_ref() {
+                let lower_bound = trim.lower_bound;
+                let upper_bound = trim.upper_bound;
+                let (ordinary, trim_values, trim_pack_mark) =
+                    self.compute_ordinary_and_trim(del_marks, lower_bound, upper_bound);
+                if let Some(trim) = self.col_meta.trim_min_max.as_mut() {
+                    if let Some((min, max)) = trim_values {
+                        trim.push_value(&min);
+                        trim.push_value(&max);
+                    } else {
+                        trim.push_null();
+                        trim.push_null();
+                    }
+                    trim.push_pack_mark(
+                        trim_pack_mark | if has_null { pack_mark::NULL } else { 0 },
+                    );
+                }
+                if let Some((min, max)) = ordinary {
+                    min_max.push_value(&min);
+                    min_max.push_value(&max);
+                    min_max.push_has_value(true);
+                } else {
+                    min_max.push_null();
+                    min_max.push_null();
+                    min_max.push_has_value(false);
+                }
+            } else if let Some((min, max)) = self.compute_min_max(del_marks) {
                 min_max.push_value(&min);
                 min_max.push_value(&max);
                 min_max.push_has_value(true);
@@ -789,9 +828,74 @@ impl ColumnarColumnBuilder {
     fn finish_min_max_pack(&mut self) {
         if let Some(min_max) = self.col_meta.min_max.take() {
             min_max.write_to(&mut self.uncompressed_buf);
+            if let Some(trim) = self.col_meta.trim_min_max.as_ref() {
+                if trim.has_any_trimmed_value() {
+                    trim.write_trailer_to(&mut self.uncompressed_buf);
+                }
+            }
             let compressed_buf = self.compress_pack();
             self.col_meta.compressed_min_max_pack = compressed_buf;
         }
+    }
+
+    fn compute_ordinary_and_trim(
+        &self,
+        del_marks: &[u8],
+        lower_bound: u64,
+        upper_bound: u64,
+    ) -> (Option<(Vec<u8>, Vec<u8>)>, Option<(Vec<u8>, Vec<u8>)>, u8) {
+        let ordinary = self.compute_min_max(del_marks);
+        let mut trim_min: Option<Vec<u8>> = None;
+        let mut trim_max: Option<Vec<u8>> = None;
+        let mut trim_pack_mark = 0u8;
+
+        for i in 0..self.pack_buffer.length() {
+            if del_marks[i] == 1 {
+                continue;
+            }
+            if self.pack_buffer.nullable && self.pack_buffer.is_null(i) {
+                continue;
+            }
+            let val_bytes = self.pack_buffer.get_not_null_value(i);
+            let mut cursor = val_bytes;
+            let val = cursor.get_u64_le();
+            if val >= lower_bound && val < upper_bound {
+                trim_pack_mark |= pack_mark::HAS_VALUE;
+                match (&trim_min, &trim_max) {
+                    (None, None) => {
+                        trim_min = Some(val_bytes.to_vec());
+                        trim_max = Some(val_bytes.to_vec());
+                    }
+                    (Some(min_bytes), Some(max_bytes)) => {
+                        let min_val = {
+                            let mut b = min_bytes.as_slice();
+                            b.get_u64_le()
+                        };
+                        let max_val = {
+                            let mut b = max_bytes.as_slice();
+                            b.get_u64_le()
+                        };
+                        if val < min_val {
+                            trim_min = Some(val_bytes.to_vec());
+                        }
+                        if val > max_val {
+                            trim_max = Some(val_bytes.to_vec());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            } else if val < lower_bound {
+                trim_pack_mark |= pack_mark::TRIMMED_LOW;
+            } else {
+                trim_pack_mark |= pack_mark::TRIMMED_HIGH;
+            }
+        }
+
+        let trim_values = match (trim_min, trim_max) {
+            (Some(min), Some(max)) => Some((min, max)),
+            _ => None,
+        };
+        (ordinary, trim_values, trim_pack_mark)
     }
 
     fn compute_min_max(&self, del_marks: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
