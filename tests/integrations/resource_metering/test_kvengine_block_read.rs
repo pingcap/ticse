@@ -24,7 +24,7 @@ use kvproto::{
 };
 use resource_metering::{
     Config, DataSink, ResourceTagFactory, error::Result, init_recorder, init_reporter,
-    record_logical_read_bytes,
+    io_collection_config, record_logical_read_bytes,
 };
 use tikv_util::config::ReadableDuration;
 
@@ -126,13 +126,11 @@ fn new_resource_tag(
 
 #[test]
 fn test_kv_engine_block_cache_miss_is_reported_by_resource_tag() {
-    // Start the recorder and reporter with detailed I/O attribution enabled.
+    // Start the recorder and reporter with the default I/O collection settings.
     let config = Config {
         report_receiver_interval: ReadableDuration::millis(REPORT_INTERVAL_MS),
         max_resource_groups: 10,
         precision: ReadableDuration::millis(PRECISION_MS),
-        enable_network_io_collection: true,
-        enable_detailed_io_collection: true,
         ..Default::default()
     };
     let (_, collector_reg_handle, resource_tag_factory, mut recorder_worker) = init_recorder(
@@ -140,6 +138,9 @@ fn test_kv_engine_block_cache_miss_is_reported_by_resource_tag() {
         config.enable_network_io_collection,
         config.enable_detailed_io_collection,
     );
+    let io_config = io_collection_config();
+    assert!(io_config.network_io_collection_enabled());
+    assert!(io_config.detailed_io_collection_enabled());
     let (_, data_sink_reg_handle, mut reporter_worker) =
         init_reporter(config, collector_reg_handle);
     let (record_sender, record_receiver) = mpsc::channel();
