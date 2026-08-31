@@ -145,7 +145,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         None,
         true,
         None,
-        None,
     )
     .unwrap();
     let master_key = cluster.get_master_key();

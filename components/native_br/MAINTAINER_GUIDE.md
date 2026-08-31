@@ -139,9 +139,6 @@ This is the only "map" section; details are elsewhere.
   Lock resolution and transaction status reconstruction for correctness.
 - `limiter.rs` and `tikv.rs`:
   Throughput limiter and store file existence cache.
-- `rfengine_cache.rs`:
-  Cache of pre-built raft engines for fast keyspace restore.
-
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
 
@@ -884,23 +881,6 @@ Columnar files are special:
 - If columnar or vector index files are missing, restore resets
   columnar metadata to avoid inconsistent state.
 
-## rfengine cache for repeated restores
-
-`RfEngineCache` accelerates repeated keyspace restores.
-It caches per-store rfengine instances preloaded with backup data.
-
-Key behaviors:
-- Cache is only used when `truncate_ts` is within a conservative
-  range `[max(backup_ts - 8min, safe_ts), backup_ts]`.
-- Keyspaces must be registered before cache fill.
-- Cache is rebuilt on newer backups; incremental updates are not
-  supported yet.
-
-Why use a conservative safe_ts?
-- The safe_ts in backup meta may not reflect keyspace-level GC rules.
-- Using `backup_ts - 8min` (and the recorded safe_ts if larger)
-  reduces the risk of replaying data that has been GC'ed.
-
 ## Throughput limiter and store file cache
 
 Throttling is optional but useful for large restores.
@@ -948,14 +928,11 @@ Restore:
 - `native_br_restore_pending_data_size`: throttler queue size.
 - `native_br_restored_data_size`, `native_br_restored_kv_size`.
 
-WAL and caching:
+WAL:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.
-- `native_br_rfengine_cache_hit`, `native_br_rfengine_cache_miss`.
 
 Interpretation hints:
 - A rising WAL epoch overwritten count usually means DFS is lagging.
-- A high cache miss rate suggests keyspace IDs are not registered
-  before cache fill, or truncate_ts is out of range.
 
 ## Operational guidance and failure modes
 
