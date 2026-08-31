@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, sync::Arc, time::Instant};
 
 use super::{
     arena::Arena,
@@ -8,7 +8,7 @@ use super::{
     skl::{self as arena_skl, Hint, WriteBatch},
 };
 use crate::{
-    SnapAccess,
+    SnapAccess, metrics,
     table::{InnerKey, table::Value},
 };
 
@@ -29,6 +29,13 @@ impl MemTableImplementation {
             Self::Crossbeam
         } else {
             Self::Arena
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Arena => "arena",
+            Self::Crossbeam => "crossbeam",
         }
     }
 }
@@ -125,10 +132,33 @@ impl SkipList {
     }
 
     pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+        let rows = batch.len() as u64;
+        // Avoid walking the batch just for diagnostics. The backing buffers are
+        // a close approximation of submitted key/value bytes and are O(1) for
+        // the common case without oversized values.
+        let bytes = batch.buffered_data_size() as u64;
+        let start = Instant::now();
         match &self.inner {
             SkipListInner::Arena(list) => list.put_batch(batch, snap, cf),
             SkipListInner::Crossbeam(list) => list.put_batch(batch, snap, cf),
         }
+        let implementation = match &self.inner {
+            SkipListInner::Arena(_) => metrics::MemtableImplementationLabel::arena,
+            SkipListInner::Crossbeam(_) => metrics::MemtableImplementationLabel::crossbeam,
+        };
+        let cf = metrics::memtable_cf_label(cf);
+        metrics::ENGINE_MEMTABLE_WRITE_DURATION_STATIC
+            .get(implementation)
+            .get(cf)
+            .observe(start.elapsed().as_secs_f64());
+        metrics::ENGINE_MEMTABLE_WRITTEN_ROWS_STATIC
+            .get(implementation)
+            .get(cf)
+            .inc_by(rows);
+        metrics::ENGINE_MEMTABLE_WRITTEN_BYTES_STATIC
+            .get(implementation)
+            .get(cf)
+            .inc_by(bytes);
     }
 
     /// Inserts a remotely reconstructed batch without eliding tombstones.

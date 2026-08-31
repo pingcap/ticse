@@ -12,8 +12,9 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, black_box};
 use kvengine::{
     LOCK_CF, WRITE_CF,
     table::{
-        BIT_DELETE, InnerKey,
+        BIT_DELETE, ChecksumType, InnerKey, SnapVersion,
         memtable::{CfTable, WriteBatch},
+        sstable::L0Builder,
     },
 };
 
@@ -120,6 +121,25 @@ fn versioned_table(
     let mut batch = versioned_batch(keys, value_size, versions_per_key);
     table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
     table
+}
+
+fn build_l0(table: &CfTable) -> bytes::Bytes {
+    let mut builder = L0Builder::new(
+        1,
+        16 * 1024,
+        SnapVersion::new(1, 1),
+        ChecksumType::Crc32c,
+        None,
+    );
+    let mut iterator = table.get_cf(WRITE_CF).new_iterator(false);
+    iterator.rewind();
+    while iterator.valid() {
+        let key = iterator.key();
+        let value = iterator.value();
+        builder.add(WRITE_CF, key, &value, None).unwrap();
+        iterator.next_all_version();
+    }
+    builder.finish().unwrap().1
 }
 
 #[derive(Clone, Copy)]
@@ -441,6 +461,39 @@ fn run_deep_chain_profile(backend: Backend) {
     }
 }
 
+fn run_flush_build_profile(backend: Backend) {
+    let entry_count = env_usize("MEMTABLE_PROFILE_ENTRIES", 250_000);
+    let key_size = env_usize("MEMTABLE_PROFILE_KEY_SIZE", 32);
+    let value_size = env_usize("MEMTABLE_PROFILE_VALUE_SIZE", 256);
+    let batch_entries = env_usize("MEMTABLE_PROFILE_BATCH_ENTRIES", 1_024);
+    let repeats = env_usize("MEMTABLE_PROFILE_REPEATS", 5);
+    assert!(batch_entries > 0);
+    println!(
+        "CONFIG,mode=flush-build,backend={},entries={entry_count},key_size={key_size},value_size={value_size},batch_entries={batch_entries},repeats={repeats}",
+        backend.name(),
+    );
+
+    for repeat in 1..=repeats {
+        let table = backend.new_table();
+        let mut write_ns = 0;
+        for first_id in (0..entry_count).step_by(batch_entries) {
+            let chunk_entries = batch_entries.min(entry_count - first_id);
+            let mut batch = memory_overhead_batch(first_id, chunk_entries, key_size, value_size, 1);
+            let start = Instant::now();
+            table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
+            write_ns += elapsed_ns(start);
+        }
+
+        let start = Instant::now();
+        let l0 = build_l0(&table);
+        let build_ns = elapsed_ns(start);
+        println!(
+            "FLUSH_BUILD,repeat={repeat},write_ns={write_ns},build_ns={build_ns},output_bytes={}",
+            l0.len(),
+        );
+    }
+}
+
 fn main() {
     let mode = std::env::args().find_map(|argument| match argument.as_str() {
         "memory-profile-arena" => Some(("memory-profile", Backend::Arena)),
@@ -449,6 +502,8 @@ fn main() {
         "memory-overhead-crossbeam" => Some(("memory-overhead", Backend::Crossbeam)),
         "deep-chain-arena" => Some(("deep-chain", Backend::Arena)),
         "deep-chain-crossbeam" => Some(("deep-chain", Backend::Crossbeam)),
+        "flush-build-arena" => Some(("flush-build", Backend::Arena)),
+        "flush-build-crossbeam" => Some(("flush-build", Backend::Crossbeam)),
         _ => None,
     });
     if let Some((mode, backend)) = mode {
@@ -456,6 +511,7 @@ fn main() {
             "memory-profile" => run_memory_profile(backend),
             "memory-overhead" => run_memory_overhead(backend),
             "deep-chain" => run_deep_chain_profile(backend),
+            "flush-build" => run_flush_build_profile(backend),
             _ => unreachable!(),
         }
         return;
@@ -668,6 +724,16 @@ fn main() {
                 });
             },
         );
+    }
+    group.finish();
+
+    let mut group = criterion.benchmark_group("memtable/flush_build/16");
+    group.throughput(Throughput::Elements(SCAN_ENTRY_COUNT as u64));
+    for backend in [Backend::Arena, Backend::Crossbeam] {
+        let table = populated_table(backend, &scan_keys, 16);
+        group.bench_function(backend.name(), |bencher| {
+            bencher.iter_with_large_drop(|| build_l0(&table));
+        });
     }
     group.finish();
 

@@ -363,8 +363,11 @@ Memtable storage invariants:
 - Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
   above 16 MiB are accepted only when the Crossbeam backend is enabled.
 - In the Crossbeam backend, versions for one key form an immutable newest-first
-  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
-  allocations stay stable.
+  chain. Its atomic pointer owns the published head's `Arc`; each replacement
+  owns the preceding head before publication. This keeps reads lock-free without
+  `ArcSwap`'s deferred-reference cleanup on the serialized writer. `store_head`
+  must remain protected by the per-skiplist write mutex, and readers must acquire
+  an owning `Arc` through `load_head`.
 - Crossbeam writes to one skiplist are serialized; reads and iterators remain
   concurrent. Point reads and iterators own the value nodes backing their raw
   `Value` views, so a removed chain can be reclaimed after its active readers

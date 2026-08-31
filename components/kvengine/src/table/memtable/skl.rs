@@ -9,13 +9,14 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::*},
     },
+    time::Instant,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::arena::*;
 use crate::{
-    SnapAccess,
+    SnapAccess, metrics,
     table::{
         InnerKey, is_deleted,
         table::{Iterator, VALUE_VERSION_LEN, VALUE_VERSION_OFF, Value},
@@ -377,6 +378,7 @@ impl SkipListCore {
         preserve_tombstones: bool,
     ) {
         let mut hint = self.hint.lock().unwrap();
+        let mut operations = metrics::MemtableBatchOperations::default();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
         for i in 0..batch.entries.len() {
@@ -388,23 +390,38 @@ impl SkipListCore {
                 if preserve_tombstones
                     || snap
                         .map(|snap| {
-                            !snap.is_cf_sync(cf)
-                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                            if !snap.is_cf_sync(cf) {
+                                return true;
+                            }
+                            let lookup_start = Instant::now();
+                            let contains =
+                                snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf);
+                            operations.record_older_lookup(lookup_start.elapsed().as_secs_f64());
+                            contains
                         })
                         .unwrap_or_default()
                 {
                     batch_max_ts = batch_max_ts.max(entry.version);
-                    self.put_with_hint(&batch.buf, entry, &mut hint);
+                    operations.record_tombstone(self.put_with_hint(&batch.buf, entry, &mut hint));
                 } else {
-                    self.delete_with_hint(key, &mut hint);
+                    operations.record_remove(self.delete_with_hint(key, &mut hint));
                 }
             } else {
                 if batch_max_ts < entry.version {
                     batch_max_ts = entry.version;
                 }
-                self.put_with_hint(&batch.buf, entry, &mut hint);
+                operations.record_put(self.put_with_hint(&batch.buf, entry, &mut hint));
             }
         }
+        let hint_state = if hint.hit_height == 0 {
+            metrics::ArenaHintStateLabel::no_recompute
+        } else {
+            metrics::ArenaHintStateLabel::recompute
+        };
+        metrics::ENGINE_MEMTABLE_ARENA_HINT_BATCHES_STATIC
+            .get(metrics::memtable_cf_label(cf))
+            .get(hint_state)
+            .inc();
         let data_size = batch.buf.len() + batch.entries.len() * AVG_NODE_SIZE;
         let entries = batch.entries.len();
         // NOTE: user_data_size is not accurate when there are delete entries. So there
@@ -415,15 +432,17 @@ impl SkipListCore {
         if batch_max_ts > data_max_ts {
             self.data_max_ts.store(batch_max_ts, Ordering::Release);
         }
+        drop(hint);
+        operations.observe(metrics::MemtableImplementationLabel::arena, cf);
     }
 
     #[allow(dead_code)]
     fn put(&self, buf: &[u8], entry: &WriteBatchEntry) {
         let h = &mut Hint::new();
-        self.put_with_hint(buf, entry, h)
+        self.put_with_hint(buf, entry, h);
     }
 
-    fn put_with_hint(&self, buf: &[u8], entry: &WriteBatchEntry, h: &mut Hint) {
+    fn put_with_hint(&self, buf: &[u8], entry: &WriteBatchEntry, h: &mut Hint) -> bool {
         // Since we allow overwrite, we may not need to create a new node. We might not
         // even need to increase the height. Let's defer these actions.
         let mut list_height = self.get_height();
@@ -452,7 +471,7 @@ impl SkipListCore {
                         h.next[j - 1] = h.next[j];
                         j -= 1;
                     }
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -462,7 +481,7 @@ impl SkipListCore {
                 let node = deref(self.arena.get_node(h.next[0]));
                 if self.arena.get_key(node).eq(key) {
                     self.set_value(node, buf, entry);
-                    return;
+                    return false;
                 }
             }
         }
@@ -501,6 +520,7 @@ impl SkipListCore {
         } else {
             h.height = 0;
         }
+        true
     }
 
     fn set_value(&self, node: &mut Node, buf: &[u8], entry: &WriteBatchEntry) {

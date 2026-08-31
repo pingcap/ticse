@@ -5432,7 +5432,6 @@ dependencies = [
  "aliyun",
  "anyhow",
  "api_version",
- "arc-swap 1.7.1",
  "arrow-buffer",
  "async-once-cell",
  "async-recursion 1.1.1",

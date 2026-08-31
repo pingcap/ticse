@@ -521,6 +521,10 @@ impl EngineCore {
         }
         if cs.has_flush() {
             self.apply_flush(&shard, cs);
+            self.send_flush_msg(FlushMsg::Applied((
+                IdVer::new(shard.id, shard.ver),
+                change_set_snap_version(cs),
+            )));
         } else if cs.has_compaction()
             || cs.has_destroy_range()
             || cs.has_truncate_ts()
@@ -560,6 +564,10 @@ impl EngineCore {
         } else if cs.has_initial_flush() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.initial_flush.inc();
             self.apply_initial_flush(&shard, cs);
+            self.send_flush_msg(FlushMsg::Applied((
+                IdVer::new(shard.id, shard.ver),
+                change_set_snap_version(cs),
+            )));
         } else if cs.has_ingest_files() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.ingest_files.inc();
             self.apply_ingest_files(&shard, cs)?;

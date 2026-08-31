@@ -6,7 +6,7 @@ use std::{
     iter::Iterator as StdIterator,
     mem,
     ops::Deref,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
@@ -46,6 +46,7 @@ pub(crate) struct FlushTask {
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
     pub(crate) encryption_state: EncryptionState,
+    queued_at: Instant,
 }
 
 impl FlushTask {
@@ -61,7 +62,14 @@ impl FlushTask {
             normal,
             initial,
             encryption_state,
+            queued_at: Instant::now(),
         }
+    }
+
+    fn normal_implementation(&self) -> Option<&'static str> {
+        self.normal
+            .as_ref()
+            .map(|memtable| memtable.implementation().as_str())
     }
 
     pub(crate) fn inner_start(&self) -> InnerKey<'_> {
@@ -170,6 +178,8 @@ impl Engine {
 
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let m = task.normal.as_ref().unwrap();
+        let implementation = m.implementation().as_str();
+        let total_start = Instant::now();
         let snap_version = m.get_snap_version();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         let max_ts = m.data_max_ts();
@@ -199,9 +209,17 @@ impl Engine {
         }
         let results = self.build_l0_tables(m, &task).await?;
         if results.is_empty() {
+            metrics::ENGINE_FLUSH_DURATION_SECONDS
+                .with_label_values(&["total", implementation])
+                .observe(total_start.elapsed().as_secs_f64());
             return Ok(cs);
         }
+        let output_bytes = results.iter().map(|(_, data)| data.len() as u64).sum();
+        metrics::ENGINE_FLUSH_OUTPUT_BYTES_TOTAL
+            .with_label_values(&[implementation])
+            .inc_by(output_bytes);
         let num_l0s = results.len();
+        let persist_start = Instant::now();
         let (tx, mut rx) = unbounded_channel();
         for (l0_create, data) in results {
             self.persist_table(l0_create, data, tx.clone(), task.id_ver);
@@ -221,10 +239,16 @@ impl Engine {
                 }
             }
         }
+        metrics::ENGINE_FLUSH_DURATION_SECONDS
+            .with_label_values(&["persist", implementation])
+            .observe(persist_start.elapsed().as_secs_f64());
         if !errs.is_empty() {
             error!("{} flush mem-tables failed {:?}", tag, errs);
             return Err(errs.pop().unwrap());
         }
+        metrics::ENGINE_FLUSH_DURATION_SECONDS
+            .with_label_values(&["total", implementation])
+            .observe(total_start.elapsed().as_secs_f64());
         Ok(cs)
     }
 
@@ -459,6 +483,7 @@ impl Engine {
         m: &CfTable,
         task: &FlushTask,
     ) -> Result<Vec<(L0Create, Bytes)>> {
+        let implementation = m.implementation().as_str();
         let encryption_key = task.encryption_key_for_builder()?;
         let start = task.inner_start();
         let end = task.inner_end();
@@ -473,7 +498,12 @@ impl Engine {
             };
         let checksum_type = self.comp_client.checksum_type;
         let mut l0s = vec![];
+        let allocate_start = Instant::now();
         let mut fids = self.id_allocator.alloc_id_async(fid_count as usize).await?;
+        metrics::ENGINE_FLUSH_DURATION_SECONDS
+            .with_label_values(&["allocate_file_ids", implementation])
+            .observe(allocate_start.elapsed().as_secs_f64());
+        let build_start = Instant::now();
         let l0_fid = fids.pop().unwrap();
         if l0_builder_start_cf == LOCK_CF {
             let mut write_cf_builder = Builder::new(
@@ -486,6 +516,10 @@ impl Engine {
             );
             write_cf_builder.set_snap_version(m.get_snap_version());
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
+            let cf_start = Instant::now();
+            let mut scanned_rows = 0;
+            let mut scanned_bytes = 0;
+            let mut emitted_rows = 0;
             it.seek(start);
             let mut last_key = vec![];
             while it.valid() {
@@ -493,6 +527,9 @@ impl Engine {
                 if key >= end {
                     break;
                 }
+                let v = it.value();
+                scanned_rows += 1;
+                scanned_bytes += (key.len() + v.encoded_size()) as u64;
                 let is_new_key = key.deref() != last_key.as_slice();
                 if is_new_key {
                     last_key.truncate(0);
@@ -509,10 +546,18 @@ impl Engine {
                     };
                     write_cf_builder.reset(next_fid);
                 }
-                let v = it.value();
                 write_cf_builder.add(key, &v, None)?;
+                emitted_rows += 1;
                 it.next_all_version();
             }
+            Self::observe_flush_cf_build(
+                implementation,
+                WRITE_CF,
+                cf_start,
+                scanned_rows,
+                scanned_bytes,
+                emitted_rows,
+            );
             if !write_cf_builder.is_empty() {
                 l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder)?);
             }
@@ -530,6 +575,10 @@ impl Engine {
                 continue;
             }
             let mut it = skl.new_iterator(false);
+            let cf_start = Instant::now();
+            let mut scanned_rows = 0;
+            let mut scanned_bytes = 0;
+            let mut emitted_rows = 0;
             // If CF is not managed, we only need to keep the latest version.
             let rc = !CF_MANAGED[cf];
             let mut prev_key = BytesMut::new();
@@ -539,12 +588,18 @@ impl Engine {
                 if key >= end {
                     break;
                 }
+                scanned_rows += 1;
                 if rc && prev_key == key.deref() {
                     // For read committed CF, we can discard all the old
                     // versions.
+                    // Count the key without decoding a value that the original
+                    // flush path would not have touched.
+                    scanned_bytes += key.len() as u64;
                 } else {
                     let v = it.value();
+                    scanned_bytes += (key.len() + v.encoded_size()) as u64;
                     l0_builder.add(cf, key, &v, None)?;
+                    emitted_rows += 1;
                     if rc {
                         prev_key.truncate(0);
                         prev_key.extend_from_slice(key.deref());
@@ -552,15 +607,53 @@ impl Engine {
                 }
                 it.next_all_version();
             }
+            Self::observe_flush_cf_build(
+                implementation,
+                cf,
+                cf_start,
+                scanned_rows,
+                scanned_bytes,
+                emitted_rows,
+            );
         }
+        let finish_start = Instant::now();
         if !l0_builder.is_empty() {
             l0s.push(l0_builder.finish()?);
         }
+        metrics::ENGINE_FLUSH_DURATION_SECONDS
+            .with_label_values(&["finish_builders", implementation])
+            .observe(finish_start.elapsed().as_secs_f64());
         if l0s.len() > 1 {
             let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
             info!("{} flush split to {} files", tag, l0s.len());
         }
+        metrics::ENGINE_FLUSH_DURATION_SECONDS
+            .with_label_values(&["build", implementation])
+            .observe(build_start.elapsed().as_secs_f64());
         Ok(l0s)
+    }
+
+    fn observe_flush_cf_build(
+        implementation: &str,
+        cf: usize,
+        start: Instant,
+        scanned_rows: u64,
+        scanned_bytes: u64,
+        emitted_rows: u64,
+    ) {
+        let labels = &[implementation, CF_NAMES[cf]];
+        metrics::ENGINE_FLUSH_CF_BUILD_DURATION_SECONDS
+            .with_label_values(labels)
+            .observe(start.elapsed().as_secs_f64());
+        metrics::ENGINE_FLUSH_SCANNED_ROWS_TOTAL
+            .with_label_values(labels)
+            .inc_by(scanned_rows);
+        metrics::ENGINE_FLUSH_SCANNED_BYTES_TOTAL
+            .with_label_values(labels)
+            .inc_by(scanned_bytes);
+        metrics::ENGINE_FLUSH_EMITTED_ROWS_TOTAL
+            .with_label_values(labels)
+            .inc_by(emitted_rows);
     }
 
     fn finish_builder_for_l0(builder: &mut Builder) -> Result<(L0Create, Bytes)> {
@@ -617,6 +710,9 @@ pub(crate) enum FlushMsg {
     /// so we can notify the next finished task.
     Committed((IdVer, SnapVersion)),
 
+    /// Applied is sent when the flush change set is installed in KvEngine.
+    Applied((IdVer, SnapVersion)),
+
     /// Clear message is sent when a shard changed its version or set to
     /// inactive. Then all the previous tasks will be discarded.
     /// This simplifies the logic, avoid race condition.
@@ -669,6 +765,11 @@ impl FlushWorker {
                         self.engine.meta_change_listener.on_change_set(finished);
                     }
                 }
+                FlushMsg::Applied((id_ver, snap_version)) => {
+                    if let Some(task_manager) = self.shards.get_mut(&id_ver.id) {
+                        task_manager.handle_applied(id_ver, snap_version);
+                    }
+                }
                 FlushMsg::Clear(shard_id) => {
                     self.shards.remove(&shard_id);
                 }
@@ -692,6 +793,11 @@ impl FlushWorker {
     fn spawn_flush_task(&mut self, mut task: FlushTask, term: u64) {
         let engine = self.engine.clone();
         self.pool.spawn(tikv_util::init_task_local(async move {
+            if let Some(implementation) = task.normal_implementation() {
+                metrics::ENGINE_FLUSH_DURATION_SECONDS
+                    .with_label_values(&["queue_wait", implementation])
+                    .observe(task.queued_at.elapsed().as_secs_f64());
+            }
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
             tikv_util::set_current_region(id_ver.id);
@@ -732,6 +838,8 @@ pub(crate) struct ShardTaskManager {
     finished: HashMap<SnapVersion, kvenginepb::ChangeSet>,
     /// The flush notified the meta listener but not yet committed.
     notified: Option<kvenginepb::ChangeSet>,
+    /// Notification time and implementation, retained until local apply.
+    pending_applies: HashMap<(IdVer, SnapVersion), (Instant, &'static str)>,
     /// committed_snap_version is updated when the notified change set is
     /// committed in the raft group.
     committed_snap_version: SnapVersion,
@@ -795,12 +903,13 @@ impl ShardTaskManager {
                     "{} flush task failed, snap version {}, error {:?}, retrying",
                     tag, res.snap_version, err
                 );
-                let task = self
+                let mut task = self
                     .task_queue
                     .iter()
                     .find(|task| task.snap_version() == snap_version)
                     .expect("failed task should exist")
                     .clone();
+                task.queued_at = Instant::now();
                 Either::Right(task)
             }
         }
@@ -823,12 +932,28 @@ impl ShardTaskManager {
     fn take_finished_task_for_notify(&mut self) -> Option<kvenginepb::ChangeSet> {
         if let Some(task) = self.task_queue.front() {
             if let Some(cs) = self.finished.remove(&task.snap_version()) {
+                if let Some(implementation) = task.normal_implementation() {
+                    self.pending_applies.insert(
+                        (task.id_ver, task.snap_version()),
+                        (Instant::now(), implementation),
+                    );
+                }
                 self.task_queue.pop_front();
                 self.notified = Some(cs.clone());
                 return Some(cs);
             }
         }
         None
+    }
+
+    fn handle_applied(&mut self, id_ver: IdVer, snap_version: SnapVersion) {
+        if let Some((notified_at, implementation)) =
+            self.pending_applies.remove(&(id_ver, snap_version))
+        {
+            metrics::ENGINE_FLUSH_DURATION_SECONDS
+                .with_label_values(&["notify_to_apply", implementation])
+                .observe(notified_at.elapsed().as_secs_f64());
+        }
     }
 }
 
@@ -887,6 +1012,7 @@ mod tests {
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
+            queued_at: Instant::now(),
         };
 
         let mut task_manager = ShardTaskManager::new();

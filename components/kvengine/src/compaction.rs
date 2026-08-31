@@ -64,8 +64,9 @@ use crate::{
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
     metrics::{
-        ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
-        ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
+        ENGINE_COMPACTION_PHASE_DURATION_SECONDS, ENGINE_COMPACTION_PROCESS_BYTES_TOTAL,
+        ENGINE_COMPACTION_PROCESS_ROWS_TOTAL, ENGINE_COMPACTION_RESULT_COUNTER,
+        ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
     },
     shard::DeletePrefixes,
@@ -92,6 +93,7 @@ use crate::{
             tracked_index_meta_from_index_def,
         },
         get_local_dir,
+        memtable::MemTableImplementation,
         schema_file::SchemaFile,
         sstable::{self, BlockCache, L0Builder, SsTable, builder::TableBuilderOptions},
         vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
@@ -8560,6 +8562,7 @@ pub(crate) enum CompactMsg {
 struct RunningCompaction {
     task_id: u64,
     obsolete: bool,
+    started_at: Instant,
 }
 
 pub(crate) struct CompactRunner {
@@ -8578,10 +8581,12 @@ pub(crate) struct CompactRunner {
     running: HashMap<IdVer, RunningCompaction>,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
-    notified: HashSet<IdVer>,
+    notified: HashMap<IdVer, Instant>,
     /// `pending` contains shards that want to do compaction but the job queue
     /// is full now.
     pending: HashSet<IdVer>,
+    /// First time a shard waited for an available compactor slot.
+    pending_since: HashMap<IdVer, Instant>,
     /// `paused_seq` is used to indicate that compaction should be paused until
     /// `Shard::meta_seq >= paused_seq`.
     paused_seq: HashMap<IdVer, u64>,
@@ -8611,6 +8616,7 @@ impl CompactRunner {
             running: Default::default(),
             notified: Default::default(),
             pending: Default::default(),
+            pending_since: Default::default(),
             paused_seq: Default::default(),
             blocked: Default::default(),
             thread_pool,
@@ -8666,14 +8672,25 @@ impl CompactRunner {
             return;
         }
         if self.is_full() {
-            self.pending.insert(id_ver);
+            if self.pending.insert(id_ver) {
+                self.pending_since.insert(id_ver, Instant::now());
+            }
             return;
+        }
+        if let Some(pending_since) = self.pending_since.remove(&id_ver) {
+            let implementation = MemTableImplementation::from_crossbeam_enabled(
+                self.engine.opts.enable_crossbeam_memtable,
+            );
+            ENGINE_COMPACTION_PHASE_DURATION_SECONDS
+                .with_label_values(&["queue_wait", implementation.as_str()])
+                .observe(pending_since.saturating_elapsed().as_secs_f64());
         }
 
         let shard = match self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
             Ok(shard) => shard,
             Err(_) => {
                 self.pending.remove(&id_ver);
+                self.pending_since.remove(&id_ver);
                 return;
             }
         };
@@ -8697,6 +8714,7 @@ impl CompactRunner {
             RunningCompaction {
                 task_id,
                 obsolete: false,
+                started_at: Instant::now(),
             },
         );
         self.pending.remove(&id_ver); // Remove from pending if it's there.
@@ -8720,8 +8738,8 @@ impl CompactRunner {
         result: Option<Result<pb::ChangeSet>>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
-        let obsolete = match self.running.get(&id_ver) {
-            Some(running) if running.task_id == task_id => running.obsolete,
+        let (obsolete, started_at) = match self.running.get(&id_ver) {
+            Some(running) if running.task_id == task_id => (running.obsolete, running.started_at),
             _ => {
                 info!(
                     "shard {} discard old term compaction result {:?}",
@@ -8731,6 +8749,12 @@ impl CompactRunner {
             }
         };
         self.running.remove(&id_ver);
+        let implementation = MemTableImplementation::from_crossbeam_enabled(
+            self.engine.opts.enable_crossbeam_memtable,
+        );
+        ENGINE_COMPACTION_PHASE_DURATION_SECONDS
+            .with_label_values(&["execute", implementation.as_str()])
+            .observe(started_at.saturating_elapsed().as_secs_f64());
         if obsolete {
             info!(
                 "shard {} discard obsolete compaction result {:?}",
@@ -8745,8 +8769,8 @@ impl CompactRunner {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
+                self.notified.insert(id_ver, Instant::now());
                 self.engine.handle_compact_response(resp);
-                self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
                 false
             }
@@ -8817,7 +8841,14 @@ impl CompactRunner {
         // new leader spawns another one. However, it's possible the new compaction is
         // finished and not yet applied, it can result in duplicated compaction
         // but no exceeding compaction jobs.
-        self.notified.remove(&id_ver);
+        if let Some(notified_at) = self.notified.remove(&id_ver) {
+            let implementation = MemTableImplementation::from_crossbeam_enabled(
+                self.engine.opts.enable_crossbeam_memtable,
+            );
+            ENGINE_COMPACTION_PHASE_DURATION_SECONDS
+                .with_label_values(&["notify_to_apply", implementation.as_str()])
+                .observe(notified_at.saturating_elapsed().as_secs_f64());
+        }
     }
 
     fn clear(&mut self, id_ver: IdVer) {
@@ -8826,6 +8857,7 @@ impl CompactRunner {
         }
         self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
+        self.pending_since.remove(&id_ver);
         self.schedule_pending_compaction()
     }
 
@@ -8843,6 +8875,9 @@ impl CompactRunner {
         let engine = self.engine.clone();
         self.pending
             .retain(|id_ver| engine.get_shard_with_ver(id_ver.id, id_ver.ver).is_ok());
+        let pending = &self.pending;
+        self.pending_since
+            .retain(|id_ver, _| pending.contains(id_ver));
 
         // Find the shard with highest compaction priority.
         self.pending
@@ -8861,7 +8896,7 @@ impl CompactRunner {
     }
 
     fn is_compacting(&self, id_ver: IdVer) -> bool {
-        self.running.contains_key(&id_ver) || self.notified.contains(&id_ver)
+        self.running.contains_key(&id_ver) || self.notified.contains_key(&id_ver)
     }
 
     fn is_paused(&mut self, id_ver: IdVer, meta_seq: u64) -> bool {
@@ -9136,6 +9171,7 @@ mod tests {
             RunningCompaction {
                 task_id: 1,
                 obsolete: false,
+                started_at: Instant::now(),
             },
         );
         assert!(runner.is_full());
@@ -9147,7 +9183,7 @@ mod tests {
         runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
-        assert!(!runner.notified.contains(&id_ver));
+        assert!(!runner.notified.contains_key(&id_ver));
     }
 
     #[test]

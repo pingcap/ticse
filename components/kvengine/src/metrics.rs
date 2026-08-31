@@ -180,6 +180,155 @@ make_auto_flush_static_metric! {
     pub struct SSTCryptDurationVec: LocalHistogram {
         "type" => SSTCryptType,
     }
+
+    pub label_enum MemtableImplementationLabel {
+        arena,
+        crossbeam,
+    }
+
+    pub label_enum MemtableCfLabel {
+        write,
+        lock,
+        extra,
+    }
+
+    pub label_enum ArenaHintStateLabel {
+        no_recompute,
+        recompute,
+    }
+
+    pub label_enum MemtableOperationLabel {
+        put_new,
+        put_existing,
+        delete_older_lookup,
+        delete_tombstone_new,
+        delete_tombstone_existing,
+        delete_remove_hit,
+        delete_remove_miss,
+    }
+
+    pub struct MemtableWriteDurationVec: LocalHistogram {
+        "implementation" => MemtableImplementationLabel,
+        "cf" => MemtableCfLabel,
+    }
+
+    pub struct MemtableWrittenRowsVec: LocalIntCounter {
+        "implementation" => MemtableImplementationLabel,
+        "cf" => MemtableCfLabel,
+    }
+
+    pub struct MemtableWrittenBytesVec: LocalIntCounter {
+        "implementation" => MemtableImplementationLabel,
+        "cf" => MemtableCfLabel,
+    }
+
+    pub struct MemtableOperationsVec: LocalIntCounter {
+        "implementation" => MemtableImplementationLabel,
+        "cf" => MemtableCfLabel,
+        "operation" => MemtableOperationLabel,
+    }
+
+    pub struct MemtableOlderLookupDurationVec: LocalCounter {
+        "implementation" => MemtableImplementationLabel,
+        "cf" => MemtableCfLabel,
+    }
+
+    pub struct MemtableArenaHintBatchesVec: LocalIntCounter {
+        "cf" => MemtableCfLabel,
+        "final_state" => ArenaHintStateLabel,
+    }
+}
+
+pub(crate) fn memtable_cf_label(cf: usize) -> MemtableCfLabel {
+    match cf {
+        0 => MemtableCfLabel::write,
+        1 => MemtableCfLabel::lock,
+        2 => MemtableCfLabel::extra,
+        _ => unreachable!("invalid memtable CF index {}", cf),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MemtableBatchOperations {
+    put_new: u64,
+    put_existing: u64,
+    delete_older_lookup: u64,
+    delete_tombstone_new: u64,
+    delete_tombstone_existing: u64,
+    delete_remove_hit: u64,
+    delete_remove_miss: u64,
+    older_lookup_seconds: f64,
+}
+
+impl MemtableBatchOperations {
+    pub(crate) fn record_put(&mut self, inserted: bool) {
+        if inserted {
+            self.put_new += 1;
+        } else {
+            self.put_existing += 1;
+        }
+    }
+
+    pub(crate) fn record_older_lookup(&mut self, elapsed_seconds: f64) {
+        self.delete_older_lookup += 1;
+        self.older_lookup_seconds += elapsed_seconds;
+    }
+
+    pub(crate) fn record_tombstone(&mut self, inserted: bool) {
+        if inserted {
+            self.delete_tombstone_new += 1;
+        } else {
+            self.delete_tombstone_existing += 1;
+        }
+    }
+
+    pub(crate) fn record_remove(&mut self, removed: bool) {
+        if removed {
+            self.delete_remove_hit += 1;
+        } else {
+            self.delete_remove_miss += 1;
+        }
+    }
+
+    pub(crate) fn observe(self, implementation: MemtableImplementationLabel, cf: usize) {
+        let operation_metrics = ENGINE_MEMTABLE_OPERATIONS_STATIC
+            .get(implementation)
+            .get(memtable_cf_label(cf));
+        for (count, operation) in [
+            (self.put_new, MemtableOperationLabel::put_new),
+            (self.put_existing, MemtableOperationLabel::put_existing),
+            (
+                self.delete_older_lookup,
+                MemtableOperationLabel::delete_older_lookup,
+            ),
+            (
+                self.delete_tombstone_new,
+                MemtableOperationLabel::delete_tombstone_new,
+            ),
+            (
+                self.delete_tombstone_existing,
+                MemtableOperationLabel::delete_tombstone_existing,
+            ),
+            (
+                self.delete_remove_hit,
+                MemtableOperationLabel::delete_remove_hit,
+            ),
+            (
+                self.delete_remove_miss,
+                MemtableOperationLabel::delete_remove_miss,
+            ),
+        ] {
+            if count > 0 {
+                operation_metrics.get(operation).inc_by(count);
+            }
+        }
+        if self.older_lookup_seconds > 0.0 {
+            ENGINE_MEMTABLE_OLDER_LOOKUP_DURATION_STATIC
+                .get(implementation)
+                .get(memtable_cf_label(cf))
+                .inc_by(self.older_lookup_seconds);
+        }
+    }
 }
 
 lazy_static! {
@@ -644,9 +793,133 @@ lazy_static! {
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
 }
 
+// Keep flush metrics in a separate block to avoid increasing the recursion
+// depth of the larger metric registration blocks above. Labels are bounded by
+// the two memtable implementations, the fixed flush stages, and the three CFs.
+lazy_static! {
+    pub static ref ENGINE_FLUSH_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "kv_engine_flush_duration_seconds",
+        "KV Engine flush duration by stage and memtable implementation",
+        &["stage", "implementation"],
+        exponential_buckets(0.0001, 2.0, 23).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_FLUSH_CF_BUILD_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "kv_engine_flush_cf_build_duration_seconds",
+        "Time spent iterating a memtable CF and adding its rows to an L0 builder",
+        &["implementation", "cf"],
+        exponential_buckets(0.0001, 2.0, 23).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_FLUSH_SCANNED_ROWS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_flush_scanned_rows_total",
+        "Total memtable rows visited while building L0 tables",
+        &["implementation", "cf"]
+    )
+    .unwrap();
+    pub static ref ENGINE_FLUSH_SCANNED_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_flush_scanned_bytes_total",
+        "Total memtable key bytes visited plus encoded value bytes materialized while building L0 tables",
+        &["implementation", "cf"]
+    )
+    .unwrap();
+    pub static ref ENGINE_FLUSH_EMITTED_ROWS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_flush_emitted_rows_total",
+        "Total memtable rows emitted to L0 builders",
+        &["implementation", "cf"]
+    )
+    .unwrap();
+    pub static ref ENGINE_FLUSH_OUTPUT_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_flush_output_bytes_total",
+        "Total encoded L0 bytes produced by memtable flushes",
+        &["implementation"]
+    )
+    .unwrap();
+    pub static ref ENGINE_MEMTABLE_WRITE_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "kv_engine_memtable_write_duration_seconds",
+        "Time spent applying write batches to the selected memtable implementation",
+        &["implementation", "cf"],
+        exponential_buckets(0.000001, 2.0, 24).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_MEMTABLE_WRITTEN_ROWS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_memtable_written_rows_total",
+        "Total rows submitted to memtables",
+        &["implementation", "cf"]
+    )
+    .unwrap();
+    pub static ref ENGINE_MEMTABLE_WRITTEN_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_memtable_written_bytes_total",
+        "Total encoded bytes submitted to memtables",
+        &["implementation", "cf"]
+    )
+    .unwrap();
+}
+
+lazy_static! {
+    pub static ref ENGINE_MEMTABLE_WRITE_DURATION_STATIC: MemtableWriteDurationVec =
+        auto_flush_from!(
+            ENGINE_MEMTABLE_WRITE_DURATION_SECONDS,
+            MemtableWriteDurationVec
+        );
+    pub static ref ENGINE_MEMTABLE_WRITTEN_ROWS_STATIC: MemtableWrittenRowsVec =
+        auto_flush_from!(
+            ENGINE_MEMTABLE_WRITTEN_ROWS_TOTAL,
+            MemtableWrittenRowsVec
+        );
+    pub static ref ENGINE_MEMTABLE_WRITTEN_BYTES_STATIC: MemtableWrittenBytesVec =
+        auto_flush_from!(
+            ENGINE_MEMTABLE_WRITTEN_BYTES_TOTAL,
+            MemtableWrittenBytesVec
+        );
+    pub static ref ENGINE_MEMTABLE_OPERATIONS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_memtable_operations_total",
+            "Memtable write-path events by implementation, operation, and column family",
+            &["implementation", "cf", "operation"]
+        )
+        .unwrap();
+    pub static ref ENGINE_MEMTABLE_OPERATIONS_STATIC: MemtableOperationsVec = auto_flush_from!(
+        ENGINE_MEMTABLE_OPERATIONS_TOTAL,
+        MemtableOperationsVec
+    );
+    pub static ref ENGINE_MEMTABLE_OLDER_LOOKUP_DURATION_SECONDS: CounterVec =
+        register_counter_vec!(
+            "kv_engine_memtable_older_lookup_duration_seconds",
+            "Cumulative time spent checking older tables for memtable deletes",
+            &["implementation", "cf"]
+        )
+        .unwrap();
+    pub static ref ENGINE_MEMTABLE_OLDER_LOOKUP_DURATION_STATIC:
+        MemtableOlderLookupDurationVec = auto_flush_from!(
+        ENGINE_MEMTABLE_OLDER_LOOKUP_DURATION_SECONDS,
+        MemtableOlderLookupDurationVec
+    );
+    pub static ref ENGINE_MEMTABLE_ARENA_HINT_BATCHES_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_memtable_arena_hint_batches_total",
+            "Arena memtable write batches by whether the final row reused the level-0 hint without recomputation",
+            &["cf", "final_state"]
+        )
+        .unwrap();
+    pub static ref ENGINE_MEMTABLE_ARENA_HINT_BATCHES_STATIC: MemtableArenaHintBatchesVec =
+        auto_flush_from!(
+            ENGINE_MEMTABLE_ARENA_HINT_BATCHES_TOTAL,
+            MemtableArenaHintBatchesVec
+        );
+}
+
 // Keep compaction metrics in their own `lazy_static!` block to keep the
 // TT-muncher recursion depth within the default limit.
 lazy_static! {
+    pub static ref ENGINE_COMPACTION_PHASE_DURATION_SECONDS: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_phase_duration_seconds",
+            "KV Engine compaction duration by queue, execution, apply-wait phase, and memtable implementation",
+            &["phase", "implementation"],
+            exponential_buckets(0.0001, 2.0, 23).unwrap()
+        )
+        .unwrap();
     pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_compaction_trigger_counter",
         "Total number of kvengine compaction with a label of compaction type triggered",
