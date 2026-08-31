@@ -9,6 +9,7 @@ CONCURRENCY="${CONCURRENCY:-8}"
 # Tend to use less CPU to generate more process context switches.
 CPU="${CPU:-4}"
 MEMORY="${MEMORY:-5g}"
+DOCKER_STOP_TIMEOUT="${DOCKER_STOP_TIMEOUT:-10}"
 
 TMP_PATH=""
 LOG_PATH=""
@@ -288,6 +289,8 @@ for ((i = 0; i < "$CONCURRENCY"; i++)); do
 	fi
 
 	docker run --name random-"$TESTNAME"-"$i" --cpus="$CPU" --memory="$MEMORY" \
+		--stop-timeout="$DOCKER_STOP_TIMEOUT" \
+		--env "DOCKER_STOP_TIMEOUT=$DOCKER_STOP_TIMEOUT" \
 		-itd \
 		-v "$PWD":/random \
 		"${TMP_VOLUME_ARGS[@]}" \
