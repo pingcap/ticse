@@ -30,6 +30,7 @@ procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229
 
 [dev-dependencies]
 rand = { workspace = true }
+toml = { workspace = true }
 
 [[test]]
 name = "test-recorder"

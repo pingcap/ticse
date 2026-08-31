@@ -266,6 +266,21 @@ mod tests {
     }
 
     #[test]
+    fn test_io_collection_defaults_when_deserializing_legacy_config() {
+        for (input, network, detailed, effective_detailed) in [
+            ("", true, true, true),
+            ("enable-network-io-collection = false", false, true, false),
+            ("enable-network-io-collection = true", true, true, true),
+            ("enable-detailed-io-collection = false", true, false, false),
+        ] {
+            let cfg: Config = toml::from_str(input).unwrap();
+            assert_eq!(cfg.enable_network_io_collection, network);
+            assert_eq!(cfg.enable_detailed_io_collection, detailed);
+            assert_eq!(cfg.detailed_io_collection_enabled(), effective_detailed);
+        }
+    }
+
+    #[test]
     fn test_detailed_io_collection_enabled() {
         for (network, detailed, expected) in [
             (false, false, false),

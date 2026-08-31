@@ -8351,6 +8351,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
+ "toml",
  "tracker",
  "workspace-hack",
 ]
