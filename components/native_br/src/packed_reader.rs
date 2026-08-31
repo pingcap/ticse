@@ -322,18 +322,14 @@ impl PackedScanPool {
     ) -> Result<PackedScan> {
         let tasks = reader.plan_scan_tasks(start_inner, end_inner)?;
         let (output, receiver) = tokio::sync::mpsc::channel(PACKED_SCAN_OUTPUT_CHANNEL_CAPACITY);
-        let (cancel, cancel_receiver) = tokio::sync::oneshot::channel();
         let pool = self.clone();
         let reader = reader.clone();
         let coordinator = self.inner.workers.spawn(async move {
-            let result = pool
-                .scan_tasks(reader, tasks, &output, cancel_receiver)
-                .await;
+            let result = pool.scan_tasks(reader, tasks, &output).await;
             let _ = output.send(PackedScanEvent::Finished(result)).await;
         });
         Ok(PackedScan {
             receiver,
-            cancel: Some(cancel),
             coordinator: Some(coordinator),
             finished: false,
         })
@@ -348,7 +344,6 @@ impl PackedScanPool {
         reader: PackedBackupReader,
         mut tasks: VecDeque<PackedScanTask>,
         output: &tokio::sync::mpsc::Sender<PackedScanEvent>,
-        mut cancel: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<()> {
         let mut running = VecDeque::with_capacity(self.concurrency().min(tasks.len()));
         while running.len() < self.concurrency() {
@@ -359,25 +354,8 @@ impl PackedScanPool {
         }
 
         while let Some(mut current) = running.pop_front() {
-            let forward_result = tokio::select! {
-                result = current.forward_all(output) => Some(result),
-                _ = &mut cancel => None,
-            };
-            match forward_result {
-                Some(Ok(())) => {}
-                Some(Err(error)) => {
-                    Self::cancel_all(current, &mut running).await;
-                    return Err(error);
-                }
-                None => {
-                    Self::cancel_all(current, &mut running).await;
-                    return Err(Error::Dropped);
-                }
-            }
-            if let Err(error) = current.finish().await {
-                Self::cancel_running(&mut running).await;
-                return Err(error);
-            }
+            current.forward_all(output).await?;
+            current.finish().await?;
             if let Some(task) = tasks.pop_front() {
                 running.push_back(self.start_task(reader.clone(), task));
             }
@@ -401,29 +379,6 @@ impl PackedScanPool {
             worker: Some(worker),
         }
     }
-
-    async fn cancel_all(
-        mut current: RunningPackedScanTask,
-        running: &mut VecDeque<RunningPackedScanTask>,
-    ) {
-        current.abort();
-        for task in running.iter_mut() {
-            task.abort();
-        }
-        current.wait().await;
-        while let Some(task) = running.pop_front() {
-            task.wait().await;
-        }
-    }
-
-    async fn cancel_running(running: &mut VecDeque<RunningPackedScanTask>) {
-        for task in running.iter_mut() {
-            task.abort();
-        }
-        while let Some(task) = running.pop_front() {
-            task.wait().await;
-        }
-    }
 }
 
 enum PackedScanEvent {
@@ -432,9 +387,10 @@ enum PackedScanEvent {
 }
 
 /// An ordered stream of packed raw-KV batches.
+///
+/// Dropping the stream aborts its coordinator without waiting for cleanup.
 pub struct PackedScan {
     receiver: tokio::sync::mpsc::Receiver<PackedScanEvent>,
-    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     coordinator: Option<tokio::task::JoinHandle<()>>,
     finished: bool,
 }
@@ -449,44 +405,23 @@ impl PackedScan {
             Some(PackedScanEvent::Batch(batch)) => Ok(Some(batch)),
             Some(PackedScanEvent::Finished(result)) => {
                 self.finished = true;
-                self.cancel.take();
-                self.wait_for_coordinator().await?;
+                self.coordinator.take();
                 result.map(|_| None)
             }
             None => {
                 self.finished = true;
-                self.cancel.take();
-                self.wait_for_coordinator().await?;
+                self.coordinator.take();
                 Err(Error::Dropped)
             }
         }
-    }
-
-    /// Cancel this scan and wait until its coordinator has stopped.
-    pub async fn cancel(mut self) {
-        self.receiver.close();
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
-        let _ = self.wait_for_coordinator().await;
-        self.finished = true;
-    }
-
-    async fn wait_for_coordinator(&mut self) -> Result<()> {
-        let Some(coordinator) = self.coordinator.take() else {
-            return Ok(());
-        };
-        coordinator
-            .await
-            .map_err(|source| Error::Other(Box::new(source)))
     }
 }
 
 impl Drop for PackedScan {
     fn drop(&mut self) {
         self.receiver.close();
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
+        if let Some(coordinator) = self.coordinator.take() {
+            coordinator.abort();
         }
     }
 }
@@ -515,18 +450,6 @@ impl RunningPackedScanTask {
         worker
             .await
             .map_err(|source| Error::Other(Box::new(source)))?
-    }
-
-    fn abort(&mut self) {
-        if let Some(worker) = &self.worker {
-            worker.abort();
-        }
-    }
-
-    async fn wait(mut self) {
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.await;
-        }
     }
 }
 

@@ -166,10 +166,18 @@ concurrency limit. Each request coordinator consumes bounded task result
 channels in key order and starts a replacement only after the oldest task
 finishes. Waiting tasks do not own snapshots. The concurrency setting therefore
 caps live shard snapshots across all requests; lowering it trades scan
-throughput for lower packed-file memory usage.
+throughput for lower packed-file memory usage. Dropping a scan handle closes its
+output and aborts its coordinator. Task-owned RAII guards then abort shard
+workers as their handles are dropped; cancellation never waits for cleanup.
 
-`cse-ctl dumper` loads one fixed metadata URL, manifest, legacy master key, and
-reader before listening on its configured Unix socket. This keeps the reader's
+`cse-ctl dumper` loads one fixed metadata path, manifest, legacy master key, and
+reader before listening on its configured Unix socket. The metadata path uses
+the same `<bucket-or-container>/<meta-object-key>` format as cloud_worker's
+copy-packed and restore-packed APIs. Its storage name must match the DFS
+environment configuration; the object key includes any DFS prefix. The DFS
+backend, bucket or container, endpoint, credentials, region, and prefix come
+from `DFS_*` environment variables. The same read-only DFS instance loads the
+manifest and its content objects. This keeps the reader's
 `EncryptionKeyManager` and its CMEK data-key cache alive across range requests.
 An existing path is a bind error, regardless of whether its listener is live.
 An inode-checked guard makes a best-effort attempt to remove the socket created

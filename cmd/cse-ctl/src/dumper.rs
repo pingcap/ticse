@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{self, Write},
     os::unix::fs::{FileTypeExt, MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -28,7 +28,6 @@ use native_br::packed_reader::{
 };
 use protobuf::Message;
 use tokio::net::UnixListener;
-use url::Url;
 
 #[path = "dumper_observability.rs"]
 mod observability;
@@ -40,8 +39,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 #[derive(Args)]
 /// Serve raw KV scans from one packed backup over an HTTP/2 Unix socket.
 pub struct DumperArgs {
-    /// Exact packed backup metadata URL. S3 URLs accept endpoint, access-key,
-    /// secret-access-key, and region query parameters.
+    /// Packed backup metadata path as
+    /// `<bucket-or-container>/<meta-object-key>`. Configure DFS through the
+    /// DFS_* environment variables.
     #[clap(long)]
     pub metadata_url: String,
 
@@ -60,11 +60,6 @@ pub struct DumperArgs {
     pub scan_concurrency: usize,
 }
 
-struct PackedSource {
-    config: DFSConfig,
-    metadata_key: String,
-}
-
 #[derive(Deserialize)]
 struct PackedScanRequest {
     start_key_hex: String,
@@ -72,9 +67,23 @@ struct PackedScanRequest {
 }
 
 #[derive(Clone)]
-struct DumperService {
+/// An HTTP/2 service that scans one packed backup over a Unix socket.
+pub struct DumperService {
     reader: PackedBackupReader,
     scan_pool: PackedScanPool,
+}
+
+impl DumperService {
+    /// Create a service backed by an initialized packed reader and scan pool.
+    pub fn new(reader: PackedBackupReader, scan_pool: PackedScanPool) -> Self {
+        Self { reader, scan_pool }
+    }
+
+    /// Bind `socket_path` and serve requests until the returned future stops.
+    pub async fn serve_unix_socket(self: Arc<Self>, socket_path: PathBuf) -> Result<()> {
+        let (listener, _socket_path_guard) = bind_unix_socket(&socket_path)?;
+        serve_listener(listener, self).await
+    }
 }
 
 const SCAN_PATH: &str = "/scan";
@@ -99,7 +108,7 @@ pub fn execute_dumper(args: DumperArgs) -> Result<()> {
         .build()?;
     runtime.block_on(async {
         tokio::select! {
-            result = serve_unix_socket(&args.unix_socket, service.clone()) => result,
+            result = service.clone().serve_unix_socket(args.unix_socket.clone()) => result,
             result = shutdown_signal() => result.map_err(Into::into),
         }
     })
@@ -122,33 +131,25 @@ fn initialize_service(args: &DumperArgs, perf: &mut DumperPerfContext) -> Result
         )
         .into());
     }
-    let source = parse_source(&args.metadata_url)?;
-
-    let metadata_dfs = new_dfs_from_config(source.config.clone());
+    let mut config = DFSConfig::default();
+    config.override_from_env();
+    config.read_only = true;
+    let dfs = new_dfs_from_config(config);
+    let metadata_key = metadata_object_key(&args.metadata_url, &dfs.get_storage_name())?;
     let (packed, manifest_bytes) = perf.measure(DumperPerfStep::Manifest, || {
-        load_manifest(metadata_dfs.as_ref(), &source.metadata_key)
+        load_manifest(dfs.as_ref(), metadata_key)
     })?;
     perf.record_manifest(manifest_bytes);
 
     let legacy_master_key = perf.measure(DumperPerfStep::LegacyKey, || {
-        load_legacy_master_key(metadata_dfs.as_ref(), args.legacy_encryption)
+        load_legacy_master_key(dfs.as_ref(), args.legacy_encryption)
     })?;
 
-    let mut content_config = source.config;
-    if !packed.content_bucket.is_empty() {
-        content_config.s3_bucket.clone_from(&packed.content_bucket);
-    }
-    let content_dfs = new_dfs_from_config(content_config);
     let reader = perf.measure(DumperPerfStep::Reader, || {
-        PackedBackupReader::new(&packed, content_dfs, legacy_master_key)
+        PackedBackupReader::new(&packed, dfs, legacy_master_key)
     })?;
     let scan_pool = PackedScanPool::new(args.scan_concurrency)?;
-    Ok(DumperService { reader, scan_pool })
-}
-
-async fn serve_unix_socket(socket_path: &Path, service: Arc<DumperService>) -> Result<()> {
-    let (listener, _socket_path_guard) = bind_unix_socket(socket_path)?;
-    serve_listener(listener, service).await
+    Ok(DumperService::new(reader, scan_pool))
 }
 
 fn bind_unix_socket(socket_path: &Path) -> io::Result<(UnixListener, UnixSocketPathGuard)> {
@@ -256,12 +257,11 @@ async fn stream_scan(mut scan: PackedScan, mut sender: hyper::body::Sender) {
             Ok(Some(batch)) => match encode_batch(&batch) {
                 Ok(data) => {
                     if sender.send_data(data).await.is_err() {
-                        scan.cancel().await;
                         return;
                     }
                 }
                 Err(error) => {
-                    scan.cancel().await;
+                    drop(scan);
                     send_failed_trailers(&mut sender, &error.to_string()).await;
                     return;
                 }
@@ -400,102 +400,49 @@ fn write_u32(output: &mut impl Write, value: u32) -> io::Result<()> {
     output.write_all(&value.to_le_bytes())
 }
 
-fn parse_source(raw: &str) -> Result<PackedSource> {
-    let url = Url::parse(raw).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid packed backup metadata URL: {err}"),
-        )
-    })?;
-    let mut config = DFSConfig::default();
-    config.override_from_env();
-    config.read_only = true;
-
-    let metadata_key = match url.scheme() {
-        "s3" => {
-            config.s3_bucket = required_host(&url, "S3 bucket")?.to_owned();
-            trimmed_path(&url)?
-        }
-        "http" | "https" => {
-            config.s3_endpoint = format!(
-                "{}://{}",
-                url.scheme(),
-                required_host_with_port(&url, "object-store endpoint")?
-            );
-            let path = trimmed_path(&url)?;
-            let (bucket, key) = path.split_once('/').ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "HTTP packed backup URL must include /<bucket>/<metadata-key>",
-                )
-            })?;
-            config.s3_bucket = bucket.to_owned();
-            key.to_owned()
-        }
-        scheme => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported packed backup URL scheme {scheme:?}"),
-            )
-            .into());
-        }
-    };
-
-    if !url.username().is_empty() {
-        config.s3_key_id = url.username().to_owned();
-    }
-    if let Some(password) = url.password() {
-        config.s3_secret_key = password.to_owned();
-    }
-    for (name, value) in url.query_pairs() {
-        match name.as_ref() {
-            "endpoint" => config.s3_endpoint = value.into_owned(),
-            "access-key" => config.s3_key_id = value.into_owned(),
-            "secret-access-key" => config.s3_secret_key = value.into_owned(),
-            "region" => config.s3_region = value.into_owned(),
-            // Accepted for compatibility with TiDB object-store URLs. CSE
-            // infers path style from endpoints with an explicit port.
-            "force-path-style" => {}
-            _ => {}
-        }
-    }
-    if config.s3_region.is_empty() {
-        config.s3_region = "us-east-1".to_owned();
-    }
-    Ok(PackedSource {
-        config,
-        metadata_key,
-    })
-}
-
-fn required_host<'a>(url: &'a Url, description: &str) -> Result<&'a str> {
-    url.host_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("packed backup URL has no {description}"),
-        )
-        .into()
-    })
-}
-
-fn required_host_with_port(url: &Url, description: &str) -> Result<String> {
-    let host = required_host(url, description)?;
-    Ok(match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    })
-}
-
-fn trimmed_path(url: &Url) -> Result<String> {
-    let path = url.path().trim_matches('/');
-    if path.is_empty() {
+fn metadata_object_key<'a>(metadata_path: &'a str, storage_name: &str) -> Result<&'a str> {
+    let is_relative_path = !metadata_path.is_empty()
+        && !metadata_path.contains("://")
+        && !metadata_path.contains('?')
+        && !metadata_path.contains('#')
+        && Path::new(metadata_path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    if !is_relative_path {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "packed backup URL does not name a metadata object",
+            "--metadata-url must use the relative path format \
+             <bucket-or-container>/<meta-object-key>",
         )
         .into());
     }
-    Ok(path.to_owned())
+
+    let Some((path_storage_name, object_key)) = metadata_path.split_once('/') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--metadata-url must use the relative path format \
+             <bucket-or-container>/<meta-object-key>",
+        )
+        .into());
+    };
+    if object_key.is_empty() || object_key.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--metadata-url must contain a non-empty relative metadata object key",
+        )
+        .into());
+    }
+    if path_storage_name != storage_name {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--metadata-url storage {path_storage_name:?} does not match configured DFS \
+                 storage {storage_name:?}"
+            ),
+        )
+        .into());
+    }
+    Ok(object_key)
 }
 
 #[cfg(test)]
@@ -539,10 +486,7 @@ mod tests {
         let reader =
             PackedBackupReader::new(&packed, Arc::new(InMemFs::new()), MasterKey::new(&[]))
                 .unwrap();
-        Arc::new(DumperService {
-            reader,
-            scan_pool: PackedScanPool::new(2).unwrap(),
-        })
+        Arc::new(DumperService::new(reader, PackedScanPool::new(2).unwrap()))
     }
 
     fn scan_request() -> Request<Body> {
@@ -563,36 +507,41 @@ mod tests {
     }
 
     #[test]
-    fn metadata_urls_map_to_read_only_dfs_sources() {
-        let cases = [
+    fn metadata_url_uses_cloud_worker_exotic_path_format() {
+        for (path, expected_key) in [
+            ("bucket/backup.meta", "backup.meta"),
             (
-                "s3://bucket/path/to/meta?endpoint=http%3A%2F%2Flocalhost%3A9000&access-key=user&secret-access-key=pass&region=test",
-                "bucket",
-                "path/to/meta",
-                "http://localhost:9000",
-                "user",
-                "pass",
+                "bucket/prefix/packed_backup/backup.meta",
+                "prefix/packed_backup/backup.meta",
             ),
-            (
-                "http://user:pass@localhost:9000/bucket/path/to/meta",
-                "bucket",
-                "path/to/meta",
-                "http://localhost:9000",
-                "user",
-                "pass",
-            ),
-        ];
-        for (raw, bucket, key, endpoint, access_key, secret_key) in cases {
-            let source = parse_source(raw).unwrap();
-            assert!(source.config.read_only);
-            assert_eq!(source.config.s3_bucket, bucket);
-            assert_eq!(source.metadata_key, key);
-            assert_eq!(source.config.s3_endpoint, endpoint);
-            assert_eq!(source.config.s3_key_id, access_key);
-            assert_eq!(source.config.s3_secret_key, secret_key);
+        ] {
+            assert_eq!(metadata_object_key(path, "bucket").unwrap(), expected_key);
         }
-        assert!(parse_source("file:///tmp/packed.meta").is_err());
-        assert!(parse_source("http://localhost:9000/bucket").is_err());
+        for path in [
+            "",
+            "backup.meta",
+            "/bucket/backup.meta",
+            "bucket/",
+            "bucket//backup.meta",
+            "./bucket/backup.meta",
+            "../bucket/backup.meta",
+            "bucket/packed/../backup.meta",
+            "s3://bucket/backup.meta",
+            "https://localhost/bucket/backup.meta",
+            "bucket/backup.meta?region=test",
+            "bucket/backup.meta#fragment",
+        ] {
+            assert!(
+                metadata_object_key(path, "bucket").is_err(),
+                "accepted {path:?}"
+            );
+        }
+        let error = metadata_object_key("other/backup.meta", "bucket").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match configured DFS storage")
+        );
     }
 
     #[test]
@@ -612,7 +561,7 @@ mod tests {
         }
 
         let err = execute_dumper(DumperArgs {
-            metadata_url: "s3://bucket/backup.meta".to_owned(),
+            metadata_url: "bucket/backup.meta".to_owned(),
             unix_socket: PathBuf::from("/tmp/cse-packed-test.sock"),
             legacy_encryption: false,
             scan_concurrency: 0,

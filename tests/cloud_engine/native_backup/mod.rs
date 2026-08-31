@@ -7,6 +7,7 @@ use native_br::{
 use rand::Rng;
 
 mod backup;
+mod dumper;
 mod limiter;
 mod restore_keyspace;
 

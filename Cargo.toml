@@ -337,6 +337,7 @@ builtin_dfs = { path = "components/builtin_dfs" }
 case_macros = { path = "components/case_macros" }
 causal_ts = { path = "components/causal_ts" }
 check_table = { path = "components/check_table" }
+cse-ctl = { path = "cmd/cse-ctl" }
 cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
 cloud_encryption = { path = "components/cloud_encryption" }

@@ -10,7 +10,6 @@ mod check_table;
 mod columnar;
 mod common;
 mod dfsgc;
-mod dumper;
 mod encryption;
 mod fts;
 mod http;
@@ -34,6 +33,7 @@ use std::{env, fs::OpenOptions, io, sync::LazyLock};
 
 use backup::{ShowBackupListArgs, execute_show_backup_list};
 use clap::{Args, Parser, Subcommand};
+use cse_ctl::dumper::{DumperArgs, execute_dumper};
 use encryption::{EncryptionCommand, execute_encryption_command};
 use native_br::common::step_to_stdout;
 use region::{RegionCommand, execute_region_command};
@@ -47,7 +47,6 @@ use crate::{
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
     dfsgc::{DfsGcArgs, execute_dfsgc},
-    dumper::{DumperArgs, execute_dumper},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     materialize_config::{MaterializeConfigArgs, execute_materialize_config},
