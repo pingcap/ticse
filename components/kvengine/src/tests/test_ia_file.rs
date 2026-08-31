@@ -15,7 +15,7 @@ use crate::{
     next, next_async,
     table::{
         file::{File, InMemFile},
-        sstable::{BlockCache, NewSsTableCtx, SsTable},
+        sstable::{BlockCache, Footer, NewSsTableCtx, SsTable},
         tiny_meta::SstTinyMeta,
     },
     tests::{new_table, new_test_engine_opt},
@@ -184,6 +184,41 @@ fn test_open_for_sst_with_tiny_meta_matches() {
     let segment_offsets_u64: Vec<u64> = segment_offsets.iter().copied().map(u64::from).collect();
     assert_eq!(ia_file.segment_offsets, segment_offsets_u64);
     assert_eq!(ia_file.segment_offsets, ia_with_tiny.segment_offsets);
+}
+
+#[test]
+fn test_open_for_sst_rejects_footer_outside_table() {
+    init_log_for_test();
+
+    let file_id = 1;
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let table = new_table(&engine, file_id, 0, 100, 1000, false, &mut saved_vals);
+    let manager = engine.new_ia_manager(IaManagerOptionsBuilder::default().build().unwrap());
+
+    let mut meta_data = table
+        .file()
+        .read(
+            table.meta_offset() as u64,
+            table.size() as usize - table.meta_offset() as usize,
+        )
+        .unwrap()
+        .to_vec();
+    let footer_offset = meta_data.len() - SsTable::footer_size();
+    let mut footer = Footer::default();
+    footer.unmarshal(&meta_data[footer_offset..]);
+    let table_size = footer.meta_offset() as usize + meta_data.len();
+    // Keep the offsets ordered but move properties one byte into the footer.
+    footer.properties_offset = (table_size - SsTable::footer_size() + 1) as u32;
+    let mut footer_data = Vec::with_capacity(SsTable::footer_size());
+    footer.marshal(&mut footer_data);
+    meta_data[footer_offset..].copy_from_slice(&footer_data);
+
+    let meta_file = Arc::new(InMemFile::new(file_id, meta_data.into()));
+    assert!(matches!(
+        IaFile::open_for_sst(file_id, meta_file, manager, None, true),
+        Err(crate::table::Error::InvalidFileSize)
+    ));
 }
 
 #[test]

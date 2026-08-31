@@ -183,6 +183,12 @@ pub fn memory_usage_throttling_level() -> u64 {
     MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire)
 }
 
+/// Returns whether the latest process memory usage plus `additional_bytes`
+/// would reach the registered throttling level.
+pub fn memory_usage_would_reach_throttling_level(additional_bytes: u64) -> bool {
+    get_global_memory_usage().saturating_add(additional_bytes) >= memory_usage_throttling_level()
+}
+
 /// Returns the memory usage over the throttling level and the throttling level.
 pub fn memory_usage_over_throttling_level()
 -> Option<(u64 /* overshoot */, u64 /* throttling level */)> {

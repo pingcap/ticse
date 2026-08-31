@@ -26,9 +26,9 @@ pub use lock::{
 use thiserror::Error;
 pub use timestamp::{TSO_PHYSICAL_SHIFT_BITS, TimeStamp, TsSet};
 pub use types::{
-    Key, KvPair, Mutation, MutationType, OldValue, OldValues, ReqType, SHORT_VALUE_MAX_LEN,
-    SHORT_VALUE_PREFIX, TxnExtra, TxnExtraScheduler, Value, WriteBatchFlags,
-    insert_old_value_if_resolved, is_short_value,
+    Key, KvPair, KvPairEntry, Mutation, MutationType, OldValue, OldValues, ReqType,
+    SHORT_VALUE_MAX_LEN, SHORT_VALUE_PREFIX, TxnExtra, TxnExtraScheduler, Value, ValueEntry,
+    WriteBatchFlags, insert_old_value_if_resolved, is_short_value,
 };
 pub use write::{Write, WriteRef, WriteType};
 
