@@ -954,7 +954,8 @@ impl EngineCore {
         let tmp_file_name = Self::tmp_file_path(file_path);
         let _io_type_guard = WithIoType::new(io_type);
         if use_direct_io {
-            let mut writer = file_system::DirectWriter::new(self.rate_limiter.clone(), io_type);
+            let mut writer =
+                file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
             writer
                 .write_to_file(data.chunk(), &tmp_file_name)
                 .table_ctx(id, "write_local_file.direct_write_tmp")?;
@@ -965,7 +966,7 @@ impl EngineCore {
                 &mut file,
                 data.chunk(),
                 &self.rate_limiter,
-                io_type,
+                IoType::Compaction,
                 256 * 1024,
             )
             .table_ctx(id, "write_local_file.write_tmp")?;
