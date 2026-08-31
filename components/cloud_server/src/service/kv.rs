@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    str,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -72,6 +73,7 @@ use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
+const BATCH_CONN_IDX_METADATA_KEY: &str = "tikv-batch-conn-index";
 const UNIMPLEMENTED_MSG: &str = "not implemented";
 
 fn unix_timestamp_nanos(now: SystemTime) -> u64 {
@@ -895,10 +897,19 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut sink: DuplexSink<BatchCommandsResponse>,
     ) {
         forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
+        let peer = ctx.peer();
+        let conn = ctx.request_headers().iter().find_map(|(key, value)| {
+            (key == BATCH_CONN_IDX_METADATA_KEY)
+                .then(|| str::from_utf8(value).unwrap_or_default())
+                .filter(|conn| !conn.is_empty())
+        });
+        let counter_labels = conn.map(|conn| (peer.clone(), conn.to_owned()));
+        let incoming_req_counter = counter_labels.as_ref().map(|(peer, conn)| {
+            GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC.with_label_values(&[peer, conn])
+        });
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
-        let peer = ctx.peer();
         let storage = self.storage.clone();
         let copr = self.copr.clone();
         let pool_size = storage.get_normal_pool_size();
@@ -919,6 +930,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             }
             let request_ids = req.take_request_ids();
             let requests: Vec<_> = req.take_requests().into();
+            if let Some(counter) = incoming_req_counter.as_ref() {
+                counter.inc_by(requests.len() as u64);
+            }
             let queue = storage.get_readpool_queue_per_worker();
             let mut batcher = batch_builder.build(queue, request_ids.len());
             GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
@@ -943,22 +957,32 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             collect_batch_resp,
         );
 
+        let cleanup_counter_labels = counter_labels;
         let send_task = async move {
-            while let Some(mut item) = response_retriever.next().await {
-                handle_measures_for_batch_commands(&mut item);
-                let mut response = item.batch_resp;
-                GRPC_RESP_BATCH_COMMANDS_SIZE.observe(response.request_ids.len() as f64);
-                response.set_transport_layer_load(grpc_thread_load.total_load() as u64);
-                health_feedback_attacher.attach_if_needed(&mut response);
-                let post_send_begin = Instant::now_coarse();
-                sink.send((response, WriteFlags::default().buffer_hint(false)))
-                    .await?;
-                GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC
-                    .post_send
-                    .observe(post_send_begin.saturating_elapsed_secs());
+            let result = async {
+                while let Some(mut item) = response_retriever.next().await {
+                    handle_measures_for_batch_commands(&mut item);
+                    let mut response = item.batch_resp;
+                    GRPC_RESP_BATCH_COMMANDS_SIZE.observe(response.request_ids.len() as f64);
+                    response.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+                    health_feedback_attacher.attach_if_needed(&mut response);
+                    let post_send_begin = Instant::now_coarse();
+                    sink.send((response, WriteFlags::default().buffer_hint(false)))
+                        .await?;
+                    GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC
+                        .post_send
+                        .observe(post_send_begin.saturating_elapsed_secs());
+                }
+                sink.close().await?;
+                GrpcResult::Ok(())
             }
-            sink.close().await?;
-            GrpcResult::Ok(())
+            .await;
+
+            if let Some((peer, conn)) = cleanup_counter_labels.as_ref() {
+                let _ = GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC
+                    .remove_label_values(&[peer, conn]);
+            }
+            result
         }
         .map_err(|e: grpcio::Error| {
             debug!("kv rpc failed";

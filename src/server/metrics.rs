@@ -258,6 +258,12 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
+    pub static ref GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_grpc_batch_commands_incoming_request_total",
+        "Total number of incoming inner requests in batch commands.",
+        &["source", "conn"]
+    )
+    .unwrap();
     pub static ref GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_grpc_batch_commands_duration_seconds",
         "Bucketed histogram of grpc server batch commands durations, partitioned by timing type",

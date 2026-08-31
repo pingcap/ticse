@@ -1363,6 +1363,20 @@ def gRPC() -> RowPanel:
                 ],
             ),
             graph_panel(
+                title="gRPC batch commands request count",
+                description="The incoming logical request rate of gRPC batch commands",
+                yaxes=yaxes(left_format=UNITS.REQUESTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_grpc_batch_commands_incoming_request_total",
+                        ),
+                        legend_format="incoming",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="gRPC batch size",
                 description=r"The "
                 + OPTIONAL_QUANTILE_INPUT
