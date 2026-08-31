@@ -3796,6 +3796,7 @@ dependencies = [
 name = "file_system"
 version = "0.1.0"
 dependencies = [
+ "arc-swap 1.7.1",
  "bcc",
  "collections",
  "crc32fast",

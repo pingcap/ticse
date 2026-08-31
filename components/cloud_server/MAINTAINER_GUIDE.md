@@ -449,11 +449,18 @@ Paths and semantics.
 
 ### IO rate limiter and store limiter
 Two layers of IO control are initialized.
-- `IoRateLimiter` enforces global bytes per second limit.
+- `IoRateLimiter` retains the manually configured global bytes-per-second
+  fallback and owns dynamically activated per-device IOPS/throughput slots.
 - `StoreLimiter` enforces storage flow control (write throttling).
 
 Why two layers.
-- The IO rate limiter is a global budget shared across operations.
+- Complete cloud capacity observations activate device slots shared by local
+  reads and writes. Incomplete observations retain the last complete in-memory
+  budget for up to 30 minutes; expiry deactivates the slots so already-open
+  files immediately return to the manual limiter.
+- Device slots are keyed by `st_dev`, so DATA and RAFT paths on one physical
+  device share one budget. They are stable handles because engine files may be
+  opened before the first cloud-capacity observation succeeds.
 - The store limiter is a dynamic throttle based on memory usage feedback.
 
 IO metrics flusher.

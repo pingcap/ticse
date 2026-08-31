@@ -14,6 +14,7 @@ extern crate tikv_alloc;
 
 mod direct;
 mod file;
+mod io_limiter;
 mod io_stats;
 mod metrics;
 mod metrics_manager;
@@ -36,6 +37,8 @@ use std::{
 
 pub use direct::{DirectWriter, open_direct_file};
 pub use file::{File, OpenOptions};
+pub use io_limiter::IoBudget;
+pub(crate) use io_limiter::{DeviceIoLimiter, LowIoSession};
 pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
 pub use metrics_manager::{BytesFetcher, MetricsManager};
 use online_config::ConfigValue;
@@ -74,6 +77,8 @@ pub enum IoType {
     Gc = 8,
     Import = 9,
     Export = 10,
+    /// Materialization of a Raft snapshot into a previously uninitialized peer.
+    NewPeerSnapshot = 11,
 }
 
 impl IoType {
@@ -86,6 +91,7 @@ impl IoType {
             IoType::LevelZeroCompaction => "level_zero_compaction",
             IoType::Compaction => "compaction",
             IoType::Replication => "replication",
+            IoType::NewPeerSnapshot => "new_peer_snapshot",
             IoType::LoadBalance => "load_balance",
             IoType::Gc => "gc",
             IoType::Import => "import",

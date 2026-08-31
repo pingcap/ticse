@@ -2352,6 +2352,7 @@ impl Applier {
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
+        io_type: IoType,
     ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
@@ -2375,7 +2376,7 @@ impl Applier {
                 cs,
                 PrepareOpts {
                     use_direct_io: !is_leader,
-                    io_type: IoType::Replication,
+                    io_type,
                     prepare_type,
                     reload_snap,
                     encryption_state,
@@ -2814,6 +2815,7 @@ impl Applier {
                 encryption_state,
                 reload_snap,
                 prepare_type,
+                io_type,
             } => {
                 self.handle_prepare_change_set(
                     ctx,
@@ -2821,6 +2823,7 @@ impl Applier {
                     encryption_state,
                     reload_snap,
                     prepare_type,
+                    io_type,
                 );
             }
             ApplyMsg::ApplyChangeSet(cs) => {

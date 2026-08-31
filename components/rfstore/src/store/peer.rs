@@ -20,8 +20,9 @@ use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
-    STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, IoType,
+    LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, STORAGE_CLASS_KEY, ShardMeta,
+    encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -2467,10 +2468,12 @@ impl Peer {
             .get_store()
             .restored_snapshot
             .as_ref()
-            .map(|(_, number)| *number == ready_number)
+            .map(|snapshot| snapshot.ready_number == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
-            let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
+            let restored_snapshot = self.mut_store().restored_snapshot.take().unwrap();
+            let io_type =
+                snapshot_materialization_io_type(restored_snapshot.target_was_initialized);
             self.apply_generation = self
                 .apply_generation
                 .checked_add(1)
@@ -2478,12 +2481,13 @@ impl Peer {
             let reg = MsgRegistration::new(self);
             ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
-                cs: change_set,
+                cs: restored_snapshot.change_set,
                 encryption_state: self.encryption_state.clone(),
                 reload_snap: None,
                 prepare_type: FilePrepareType::Local {
                     transit_from_ia: false,
                 }, // reset by snapshot
+                io_type,
             });
         }
     }
@@ -2610,6 +2614,14 @@ impl Peer {
         };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
+    }
+}
+
+fn snapshot_materialization_io_type(target_was_initialized: bool) -> IoType {
+    if target_was_initialized {
+        IoType::Replication
+    } else {
+        IoType::NewPeerSnapshot
     }
 }
 
@@ -2995,6 +3007,7 @@ impl PreprocessRef<'_> {
             encryption_state: self.encryption_state.clone(),
             reload_snap,
             prepare_type,
+            io_type: IoType::Replication,
         });
         PreprocessResult::Ok
     }
@@ -5922,6 +5935,15 @@ mod tests {
         let err =
             check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap_err();
         assert!(matches!(err, Error::KeyNotInRegion(_, _)));
+    }
+
+    #[test]
+    fn test_only_new_peer_snapshot_gets_explicit_materialization_type() {
+        assert_eq!(
+            snapshot_materialization_io_type(false),
+            IoType::NewPeerSnapshot
+        );
+        assert_eq!(snapshot_materialization_io_type(true), IoType::Replication);
     }
 
     #[test]

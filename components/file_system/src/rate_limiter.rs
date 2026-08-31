@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    collections::{HashMap, hash_map::Entry},
     fs::File,
     io,
     io::Write,
@@ -14,13 +15,13 @@ use std::{
 };
 
 use crossbeam_utils::CachePadded;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use strum::EnumCount;
 use tikv_util::time::Instant;
 
 use super::{
-    IoOp, IoPriority, IoType,
+    DeviceIoLimiter, IoBudget, IoOp, IoPriority, IoType,
     metrics::{RATE_LIMITER_MAX_BYTES_PER_SEC, tls_collect_rate_limiter_request_wait},
 };
 
@@ -452,6 +453,7 @@ pub struct IoRateLimiter {
     mode: IoRateLimitMode,
     priority_map: [CachePadded<AtomicU32>; IoType::COUNT],
     throughput_limiter: Arc<PriorityBasedIoRateLimiter>,
+    device_limiters: RwLock<HashMap<u64, Arc<DeviceIoLimiter>>>,
     stats: Option<Arc<IoRateLimiterStatistics>>,
 }
 
@@ -465,6 +467,7 @@ impl IoRateLimiter {
             mode,
             priority_map,
             throughput_limiter: Arc::new(PriorityBasedIoRateLimiter::new(strict)),
+            device_limiters: RwLock::new(HashMap::new()),
             stats: if enable_statistics {
                 Some(Arc::new(IoRateLimiterStatistics::new()))
             } else {
@@ -495,6 +498,40 @@ impl IoRateLimiter {
 
     pub fn set_io_priority(&self, io_type: IoType, io_priority: IoPriority) {
         self.priority_map[io_type as usize].store(io_priority as u32, Ordering::Relaxed);
+    }
+
+    /// Installs or updates the composite budget for one physical device.
+    ///
+    /// Device-aware admission covers both reads and writes. Files cache the
+    /// returned limiter handle, so updates modify the existing handle in place.
+    pub fn set_device_io_budget(&self, st_dev: u64, budget: IoBudget) -> bool {
+        self.device_limiter(st_dev).activate(budget)
+    }
+
+    /// Deactivates automatic admission for one device. Existing file handles
+    /// immediately fall back to the legacy manually configured limiter.
+    pub fn clear_device_io_budget(&self, st_dev: u64) {
+        if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
+            limiter.deactivate();
+        }
+    }
+
+    pub(crate) fn device_limiter(&self, st_dev: u64) -> Arc<DeviceIoLimiter> {
+        if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
+            return limiter;
+        }
+
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        match self.device_limiters.write().entry(st_dev) {
+            Entry::Vacant(entry) => entry.insert(limiter).clone(),
+            Entry::Occupied(entry) => entry.get().clone(),
+        }
+    }
+
+    pub(crate) fn record_device_io(&self, io_type: IoType, io_op: IoOp, bytes: usize) {
+        if let Some(stats) = &self.stats {
+            stats.record(io_type, io_op, bytes);
+        }
     }
 
     pub fn set_low_priority_io_adjustor_if_needed(

@@ -880,13 +880,18 @@ Snapshot generation in `PeerStorage`.
 
 Snapshot restore flow.
 - `PeerStorage::restore_snapshot` decodes region and change set.
+- It captures whether the target was initialized before clearing or replacing
+  local metadata. Only an uninitialized target carries the receiver-local
+  `NewPeerSnapshot` materialization class into apply.
 - It clears old metadata and writes new peer state.
 - It updates raft state and applied state to snapshot index.
 - It sets `snap_state` to `Applying` and stores `restored_snapshot`.
 
 After persistence.
 - `Peer::on_persist_ready` detects restored snapshots.
-- It schedules `ApplyMsg::Registration` and `ApplyMsg::PrepareChangeSet`.
+- It schedules `ApplyMsg::Registration` and `ApplyMsg::PrepareChangeSet`, with
+  the receiver-local materialization class kept in memory rather than in the
+  replicated snapshot payload.
 - Apply then ingests the snapshot change set into kvengine.
 
 Why snapshots are separated.

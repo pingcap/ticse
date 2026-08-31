@@ -134,6 +134,13 @@ pub struct RestoreSnapResult {
     pub snap_last_index: u64,
 }
 
+pub(crate) struct RestoredSnapshot {
+    pub(crate) change_set: kvenginepb::ChangeSet,
+    pub(crate) ready_number: u64,
+    /// Receiver-local fact captured before snapshot restore replaces metadata.
+    pub(crate) target_was_initialized: bool,
+}
+
 /// Statistics for tracking different types of async fetch operations
 #[derive(Default)]
 struct AsyncFetchStats {
@@ -185,7 +192,7 @@ pub(crate) struct PeerStorage {
     pub(crate) snap_state: SnapState,
 
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
-    pub(crate) restored_snapshot: Option<(kvenginepb::ChangeSet, u64)>,
+    pub(crate) restored_snapshot: Option<RestoredSnapshot>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
     /// !initial_flushed peer can't generate snapshot until initial_flush change
     /// set is committed. If majority followers are created by raft msg
@@ -807,7 +814,8 @@ impl PeerStorage {
         if let Some(parent_id) = self.parent_id() {
             ctx.remove_dependent(parent_id, self.get_region_id());
         }
-        if self.is_initialized() {
+        let target_was_initialized = self.is_initialized();
+        if target_was_initialized {
             // we can only delete the old data when the peer is initialized.
             self.clear_meta(&mut ctx.raft_wb, false);
         }
@@ -833,7 +841,11 @@ impl PeerStorage {
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
-        self.restored_snapshot = Some((change_set, ready.number()));
+        self.restored_snapshot = Some(RestoredSnapshot {
+            change_set,
+            ready_number: ready.number(),
+            target_was_initialized,
+        });
         Ok(())
     }
 

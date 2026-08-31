@@ -458,6 +458,7 @@ impl TikvServer {
             config.storage.io_capacity.enabled,
             io_capacity_data_paths,
             io_capacity_raft_paths,
+            io_rate_limiter.clone(),
         );
         if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
             let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;

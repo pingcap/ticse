@@ -14,7 +14,7 @@ use std::{
 use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
-    FilePrepareType,
+    FilePrepareType, IoType,
     table::{TxnFile, schema_file::SchemaFile},
 };
 use kvenginepb::TxnFileRef;
@@ -204,6 +204,8 @@ pub(crate) enum ApplyMsg {
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
+        /// Explicit receiver-local materialization class for actual file I/O.
+        io_type: IoType,
     },
     PrepareMerge,
     PrepareCommitMerge {

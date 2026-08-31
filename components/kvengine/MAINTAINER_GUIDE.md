@@ -707,6 +707,10 @@ Why:
 - Transaction-chunk local persistence uses the same I/O type for OS I/O
   accounting. It does not request tokens from the shared `IoRateLimiter`;
   enabling throttling is a separate policy change.
+- Raft snapshot restore classifies only a previously uninitialized receiver as
+  `NewPeerSnapshot`. The receiver captures this fact before replacing local
+  metadata and passes it through the in-memory apply message; it is not encoded
+  into the replicated snapshot and must not be inferred from `Replication`.
 
 Why:
 

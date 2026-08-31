@@ -15,6 +15,7 @@ make_static_metric! {
         compaction,
         level_zero_compaction,
         replication,
+        new_peer_snapshot,
         load_balance,
         gc,
         import,
