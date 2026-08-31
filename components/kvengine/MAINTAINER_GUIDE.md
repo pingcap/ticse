@@ -639,10 +639,7 @@ multiple keyspaces are skipped because inner keys do not retain their source
 keyspace.
 The index load is cache-neutral on a miss and validates the footer section order
 against the current SST segment before allocating. SST indexes also require
-strictly increasing block keys and block addresses before binary search. Every
-block address must be inside its current or old-version data section. Current
-indexes must be non-empty; an old-version index may be empty only when its data
-section is empty. Related unloaded SSTs,
+strictly increasing block keys before binary search. Related unloaded SSTs,
 including multi-CF L0 files whose CF is not recorded separately, index errors,
 or a range without an internal boundary produce no candidate; row data is never
 scanned. Auto-IA validates the same footer bounds before reading a property from
