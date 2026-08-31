@@ -441,12 +441,12 @@ pub(crate) fn take_lightweight_backup(
         backup::BackupConfig {
             dfs: dfs_config.clone(),
             skip_keyspace_meta: true,
-            backup_delay: ReadableDuration::secs(1),
+            backup_delay: ReadableDuration::millis(1),
             ..Default::default()
         },
         pd_client,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::ZERO,
+        Duration::from_secs(1),
     );
     runtime.block_on(backup_worker.instant_backup()).unwrap();
 }

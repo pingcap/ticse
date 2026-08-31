@@ -206,6 +206,8 @@ fn test_backup_and_import() {
     // Wait split applied and PD notified. Otherwise the backup can race with the
     // split.
     cluster2.wait_pd_region_count(2);
+    cluster2.wait_region_replicated(&[], 1);
+    cluster2.wait_region_replicated(b"t_key", 1);
 
     // Backup file should have same contents.
     let resps2 = backup(

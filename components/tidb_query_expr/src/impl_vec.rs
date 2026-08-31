@@ -60,8 +60,11 @@ mod tests {
     use super::*;
     use crate::types::test_util::RpnFnScalarEvaluator;
 
-    // Test cases are ported from pgvector: https://github.com/pgvector/pgvector/blob/master/test/expected/functions.out
-    // Copyright (c) 1996-2023, PostgreSQL Global Development Group
+    // Test cases are adapted from pgvector:
+    // https://github.com/pgvector/pgvector/blob/2716a223a60751a01df602a4d849000366060b83/test/sql/functions.sql
+    // https://github.com/pgvector/pgvector/blob/2716a223a60751a01df602a4d849000366060b83/test/expected/functions.out
+    // Portions Copyright (c) 1996-2023, PostgreSQL Global Development Group
+    // Portions Copyright (c) 1994, The Regents of the University of California
 
     #[test]
     fn test_dims() {

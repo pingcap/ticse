@@ -450,7 +450,12 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_USAGE: IntGauge = register_int_gauge!(
         "kv_engine_dfs_load_memory_usage_bytes",
-        "kv engine dfs load memory usage in bytes",
+        "Required DFS load memory reservations in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_waiting_required_loads",
+        "Number of required DFS loads waiting for memory admission",
     )
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
@@ -845,6 +850,12 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_half_split_tables",
+        "Number of overlapping non-empty loaded WRITE SSTables examined for a half split",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
 }

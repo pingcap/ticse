@@ -300,6 +300,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                         .collect(),
                     scan_backward_in_range: false,
                     is_key_only: true,
+                    load_commit_ts: false,
                     reschedule: self.reschedule,
                 });
                 let res = AnalyzeContext::<_, F>::handle_index(

@@ -365,10 +365,9 @@ impl CompactWorker {
                 CompactTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
-                    require_snapshot,
-                } => self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot),
-                CompactTask::PrepareSnapshot => {
-                    self.handle_prepare_snapshot_backup();
+                } => self.handle_rotate(epoch_id, cache_wb_for_compact),
+                CompactTask::PrepareSnapshot(request_token) => {
+                    self.handle_prepare_snapshot_backup(request_token);
                 }
                 CompactTask::Close => return,
             }
@@ -434,7 +433,7 @@ impl CompactWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool) {
         try_force_stop!(self);
         if self.current_batch.epoch_id != 0 {
             assert_eq!(self.current_batch.epoch_id, epoch_id);
@@ -470,9 +469,6 @@ impl CompactWorker {
             );
             self.handle_compact_with_backoff(compact_epoch, delay_epoches);
             info!("handle compact {} success after retry", compact_epoch);
-        }
-        if require_snapshot {
-            self.handle_prepare_snapshot_backup();
         }
     }
 
@@ -731,7 +727,7 @@ impl CompactWorker {
         Ok((file, is_cached))
     }
 
-    fn handle_prepare_snapshot_backup(&mut self) {
+    fn handle_prepare_snapshot_backup(&mut self, request_token: SnapshotRequestToken) {
         let engine_id = self.manifest.get_engine_id();
         let timer = Instant::now_coarse();
         let epoch_id = self.manifest.epoch_id;
@@ -747,9 +743,10 @@ impl CompactWorker {
                 "{}: create snapshot rlog file failed {:?}",
                 engine_id, rlog_obj_err
             );
-            let _ = self
-                .snap_tx
-                .send(ObjectStorageTask::Snapshot(Err(rlog_obj_err)));
+            let _ = self.snap_tx.send(ObjectStorageTask::Snapshot {
+                request_token,
+                result: Err(rlog_obj_err),
+            });
             return;
         }
         let rlog_obj = rlog_obj_res.unwrap();
@@ -779,9 +776,10 @@ impl CompactWorker {
             store_meta: backup_meta,
             rlog_obj,
         };
-        let _ = self
-            .snap_tx
-            .send(ObjectStorageTask::Snapshot(Ok(prepared_snap)));
+        let _ = self.snap_tx.send(ObjectStorageTask::Snapshot {
+            request_token,
+            result: Ok(prepared_snap),
+        });
     }
 
     fn get_keyspace_id_from_peer(store_id: u64, peer_meta: &rfenginepb::PeerMeta) -> u32 {
@@ -1041,14 +1039,12 @@ pub(crate) enum CompactTask {
     Rotate {
         epoch_id: u32,
         cache_wb_for_compact: bool,
-        // Force taking and uploading a snapshot immediately.
-        require_snapshot: bool,
     },
     // async write batch used for compaction.
     Write {
         wb: Arc<Vec<PeerBatch>>,
     },
-    PrepareSnapshot,
+    PrepareSnapshot(SnapshotRequestToken),
     Close,
 }
 
@@ -1307,8 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rlog_cache_distinguish_last_index() {
-        let mut cache = RlogCache::new(1024, 64);
+    fn test_rlog_cache() {
         let peer_id = 7;
 
         let mut file1 = RaftLogFile::default();
@@ -1319,6 +1314,12 @@ mod tests {
         file2.first_index = 1;
         file2.last_index = 20;
 
+        let mut disabled_cache = RlogCache::new(0, 0);
+        assert!(!disabled_cache.add_rlog(peer_id, &file1, b"a"));
+        assert_eq!(disabled_cache.cache_size(), 0);
+        assert_eq!(disabled_cache.get_rlog_data(peer_id, &file1), None);
+
+        let mut cache = RlogCache::new(1024, 64);
         assert!(cache.add_rlog(peer_id, &file1, b"a"));
         assert!(cache.add_rlog(peer_id, &file2, b"b"));
 
@@ -1358,7 +1359,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1372,7 +1373,7 @@ mod tests {
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
         } else {
-            RlogCache::none()
+            RlogCache::new(0, 0)
         }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
@@ -1492,7 +1493,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1566,7 +1567,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             1,
             2,
@@ -1665,7 +1666,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1679,7 +1680,7 @@ mod tests {
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
         } else {
-            RlogCache::none()
+            RlogCache::new(0, 0)
         }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
@@ -1864,7 +1865,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -1932,7 +1933,7 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
-            Arc::new(RwLock::from(RlogCache::none())),
+            Arc::new(RwLock::from(RlogCache::new(0, 0))),
             CompressionType::NoCompression,
             0,
             DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,

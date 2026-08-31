@@ -28,7 +28,7 @@ use slog_global::*;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::HandyRwLock;
 use tikv_util::{box_err, box_try, time::Instant};
-use txn_types::TimeStamp;
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
@@ -37,7 +37,7 @@ use crate::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
     limiter::RegionLimiter,
-    metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
+    metrics::{ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_TABLES_HISTOGRAM},
     prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
@@ -107,6 +107,14 @@ pub enum PendingFileType {
 pub struct PendingFileInfo {
     pub file_type: PendingFileType,
     pub file_ids: Vec<u64>,
+}
+
+/// A half-split key selected from loaded WRITE SST metadata.
+pub enum ApproxSplitKey {
+    /// The key is the first key of an SST.
+    Sst(Key),
+    /// The key is the first key of a data block in one SST.
+    Block(Key),
 }
 
 pub struct Shard {
@@ -1098,6 +1106,117 @@ impl Shard {
         }
         split_keys.dedup();
         Some(split_keys)
+    }
+
+    /// Finds an approximate half-split key in the raw outer-key range
+    /// `[start_key, end_key)` without scanning rows.
+    ///
+    /// SST start keys are preferred because splitting there avoids sharing that
+    /// SST between both child shards. If no SST starts strictly inside the
+    /// effective range, this reads the current index of the largest overlapping
+    /// loaded WRITE SST and returns its middle block start key. A related
+    /// unloaded WRITE SST makes the result incomplete, so this returns no key.
+    /// A range whose cached keyspace ID disagrees with its outer start, or that
+    /// spans more than one keyspace, also returns no key because an inner key
+    /// cannot be converted back to an unambiguous outer key.
+    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
+        // `keyspace_id` is cached when the range is created, but range bounds
+        // can be replaced by merge/recovery code. Re-derive the ID before
+        // using `to_outer_key`, and reject ranges whose exclusive end belongs
+        // to another keyspace.
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default();
+        if keyspace_id != self.keyspace_id || keyspace_id != self.range.get_end_keyspace_id() {
+            return Ok(None);
+        }
+
+        let data = self.get_data();
+
+        let range_start = if start_key.is_empty() {
+            data.outer_start.as_ref()
+        } else if data.outer_start.is_empty() {
+            start_key
+        } else {
+            cmp::max(start_key, data.outer_start.as_ref())
+        };
+        let range_end = if end_key.is_empty() {
+            data.outer_end.as_ref()
+        } else if data.outer_end.is_empty() {
+            end_key
+        } else {
+            cmp::min(end_key, data.outer_end.as_ref())
+        };
+        if !range_end.is_empty() && range_start >= range_end {
+            return Ok(None);
+        }
+
+        let range = DataBound::new(
+            InnerKey::from_outer_key(range_start),
+            InnerKey::from_outer_end_key(range_end),
+            false,
+        );
+        if range.lower_bound >= range.upper_bound {
+            return Ok(None);
+        }
+
+        let mut tables = Vec::new();
+        let mut add_table = |table: &SsTable| {
+            if table.entries > 0 && table.overlap_bound(range) {
+                tables.push(table.clone());
+            }
+        };
+        for l0 in &data.l0_tbls {
+            if let Some(table) = l0.get_cf(WRITE_CF) {
+                add_table(table);
+            }
+        }
+        for level in &data.get_cf(WRITE_CF).levels {
+            for table in level.tables.iter() {
+                add_table(table);
+            }
+        }
+        HALF_SPLIT_TABLES_HISTOGRAM.observe(tables.len() as f64);
+
+        if data.unloaded_tbls.values().any(|table| {
+            table.is_sst_file()
+                && (table.level == 0 || table.cf == WRITE_CF as i8)
+                && table.overlap_bound(range)
+        }) {
+            return Ok(None);
+        }
+
+        let mut sst_start_keys: Vec<_> = tables
+            .iter()
+            .filter(|table| range.exclusive_overlap_key(table.smallest()))
+            .map(|table| OwnedInnerKey::new(table.clone_smallest()))
+            .collect();
+        sst_start_keys.sort_unstable_by(|a, b| a.as_ref().cmp(&b.as_ref()));
+        sst_start_keys.dedup_by(|a, b| a.as_ref() == b.as_ref());
+        if !sst_start_keys.is_empty() {
+            let split_key = sst_start_keys[sst_start_keys.len() / 2].as_ref();
+            let outer_key = self.to_outer_key(split_key);
+            return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
+        }
+
+        let Some(mut representative) = tables.first() else {
+            return Ok(None);
+        };
+        for table in tables.iter().skip(1) {
+            if table.kv_size > representative.kv_size
+                || table.kv_size == representative.kv_size && table.id() < representative.id()
+            {
+                representative = table;
+            }
+        }
+
+        let index = representative.try_load_index(false)?;
+        let first = index.seek_block(range.lower_bound);
+        let last = index.seek_block_bigger_or_equal(range.upper_bound);
+        if first >= last {
+            return Ok(None);
+        }
+        let block_key = index.clone_block_key(first + (last - first) / 2);
+        let outer_key = self.to_outer_key(block_key.as_ref());
+        Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))))
     }
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {

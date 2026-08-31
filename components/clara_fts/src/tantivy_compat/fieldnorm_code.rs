@@ -1,20 +1,12 @@
-// Copyright 2025 PingCAP, Inc.
+// Copyright (c) 2018 by the project authors, as listed in the upstream AUTHORS
+// file.
+// Modifications Copyright 2025 PingCAP, Inc.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// The incorporated Tantivy material is licensed under the MIT License. See
+// ThirdPartyNotices.txt for the license text.
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-//
-// Copyright (c) by the Tantivy project authors.
-
-// Comes from Tantivy: src/fieldnorm/code.rs
+// Adapted from:
+// https://github.com/quickwit-oss/tantivy/blob/2ef142ece3e5ff0e40d92b865c8232ee41961541/src/fieldnorm/code.rs
 
 #[inline]
 pub fn fieldnorm_to_id(fieldnorm: u32) -> u8 {

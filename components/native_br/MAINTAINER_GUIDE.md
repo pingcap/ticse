@@ -29,7 +29,8 @@ object storage via HTTP and gRPC entrypoints.
         | (cluster meta)  |         | (rfengine, kv)   |
         +--------+--------+         +--------+---------+
                  |                           |
-                 | lightweight backup RPC    | /rfengine/backup
+                 | lightweight backup RPC    | /rfengine/backup + flush
+                 |                            | runtime DFS worker control
                  | (meta, GC safepoint)      |
                  v                           v
             +----+-------------------------------+
@@ -102,7 +103,14 @@ The interfaces and failure modes shape many design choices.
   - Used for restoring PD state in a fresh cluster.
 
 - **Store status HTTP**
-  - `/rfengine/backup`: trigger store-side lightweight backup.
+  - `/config`: enable or disable lightweight backup with the
+    `rfengine.lightweight-backup` field.
+  - `GET /rfengine/dfs_worker`: poll the normal DFS worker.
+  - There is no cloud-worker cluster proxy for these two store APIs; external
+    control planes fan out and aggregate them directly.
+  - `/rfengine/backup`: capture a store-local lightweight-backup WAL boundary.
+  - `/rfengine/flush_wal`: make prior captured WAL boundaries durable before
+    cluster metadata publication.
   - `/rfengine/wal_chunk`: fetch online WAL chunk (tail of epoch).
   - `/restore-shard`: restore snapshot data to a region.
   - `/kvengine/files_with_type`: list file IDs by type for throttling.
@@ -131,11 +139,21 @@ This is the only "map" section; details are elsewhere.
   Lock resolution and transaction status reconstruction for correctness.
 - `limiter.rs` and `tikv.rs`:
   Throughput limiter and store file existence cache.
-- `rfengine_cache.rs`:
-  Cache of pre-built raft engines for fast keyspace restore.
-
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
+
+### Backup request ownership invariant
+
+The current deployment routes cluster backup requests to one designated cloud
+worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
+Temporary DFS-worker enablement still uses the ordinary instant-backup path and
+therefore enters the same `BackupRunner` queue; there is no separate on-demand
+backup entry point.
+
+The worker protects second-based backup names within that owner. If backup
+routing is changed to allow multiple owners, equivalent cluster-wide
+coordination is required first.
+
 ## Lightweight backup: correctness and operational behavior
 
 Lightweight backup is the "source of truth" for restore flows in this crate.
@@ -145,17 +163,21 @@ silent data loss.
 ### High-level sequence
 
 ```
-backup_worker -> backup_cluster -> backup_stores -> /rfengine/backup
+backup entry -> backup_stores -> /rfengine/backup
              \-> backup_pd_keyspace_meta (etcd)
              \-> write ClusterBackupMeta to S3
-             \-> update GC service safe point
 ```
 
 Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
-- **GC safe point update after success**: The safe point is only moved
-  after the backup completes, so failed backups do not block GC.
+- **GC protection follows the entry point**:
+  - `backup_cluster` advances the shared native-BR service safepoint only after
+    a successful backup.
+  - A periodic `BackupWorker` attempts to pin that shared service at
+    initialization and advances it after successful batches. When periodic
+    backup is disabled, instant requests do not manage the shared service
+    safepoint.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -163,9 +185,6 @@ Key design choices:
 
 `backup_cluster` drives the core flow and writes the meta file.
 Important logic that often surprises maintainers:
-- **Service safe point update** happens after a successful backup.
-  This means the first backup is not immediately usable for restore,
-  because the safe point was not set before it.
 - **Tolerated store errors** are allowed to a configured limit.
   The backup meta records tolerated stores to inform later restore logic.
 - **Missing stores are detected after fan-out** by comparing PD store
@@ -182,6 +201,11 @@ Why tolerate store errors at all?
 - A single store can be transiently unavailable.
 - It is better to succeed with metadata that declares partial coverage
   than to fail and block all backup progress.
+
+A caller that temporarily enables DFS workers uses the same ordinary instant
+backup and `/rfengine/backup` fan-out. The cloud-worker instant-backup endpoint
+issues the existing cluster WAL Flush before returning; native_br has no
+dedicated on-demand path or per-store flush mode.
 
 ### backup_pd_keyspace_meta and etcd behavior
 
@@ -225,19 +249,19 @@ Why use several explicit PD paths?
 ### Backup naming and conflict avoidance
 
 Incremental backup files are named by UTC second.
-Two subtle safeguards exist:
-- `backup_worker` enforces `MIN_BACKUP_INTERVAL` to avoid same-second names.
-- Batches are merged so requests within the same window share the same backup.
+`BackupWorker` serializes periodic and instant requests and retries a batch when
+its name matches the last successful backup. Client-composed temporary
+enablement uses this same queue.
 
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
 ### Backup worker batching and delay
 
-The worker exists because callers need a cheap "instant backup" API.
-Its behavior is more nuanced than it looks:
+The worker coordinates instant and periodic requests:
 - **batch_interval** controls when a batch is collected.
-- **backup_delay** defers execution to allow WAL flush to complete.
+- **backup_delay** defers instant and periodic batch execution to allow WAL
+  flush to complete.
 - **periodic_backup_interval** injects periodic requests into the queue.
 
 Why introduce a delay at all?
@@ -348,6 +372,12 @@ and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
 
+Source and target names are resolved with `PdClient::load_keyspace`, which
+rejects returned metadata with a different name before its ID is exposed. This
+keeps restore independent of the PD HTTP control endpoint; `PdControl` remains
+responsible for operations that only have a REST control-plane API, such as
+region and placement changes.
+
 For metadata-based CMEK, restore outside the same-cluster in-place path
 republishes the source encryption meta under a new file ID allocated by the
 target PD before sending snapshots.
@@ -369,6 +399,15 @@ synchronizes the target CMEK config from the republished metadata.
 
 Important invariants:
 - `sorted_shards` must cover the keyspace range without gaps.
+- Full-range reconstruction excludes only peers whose persisted
+  `RegionLocalState` is `Tombstone`; transitional states remain eligible so
+  split and merge preprocessing can recover a continuous view.
+- If persisted full-range peers are observed but tombstone filtering removes
+  every eligible peer across all stores, reconstruction fails with an integrity
+  error rather than treating the backup as a genuinely empty cluster.
+- Full-range coverage verification returns a structured integrity error.
+  Endpoint mismatches, gaps, or overlaps must abort reconstruction rather than
+  publishing a partial view.
 - `raw_metas` is consumed when initializing kvengine and must be
   reconstructed if the keyspace changes.
 - `shards_need_flush` and `shards_need_truncate` are computed only
@@ -503,9 +542,21 @@ that are needed to resolve committed transactions.
 
 `online_snapshot.rs` supplies a live-source adapter for near-current branches.
 It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
-the selected `branch_ts`, prepares only current leader Stores with the existing
-backup-ts barrier, and captures every source Region from its leader. A leader
-transfer lazily prepares another initially fenced Store before retrying capture.
+the selected `branch_ts`, and holds a source-keyspace `schedule=deny` lease
+while it discovers the source topology, prepares the empty target, and captures
+every source Region from its leader. Installing the rule does not
+cancel operators that PD already accepted: the adapter snapshots active
+operators before its first Region scan, waits only for merge or peer-movement
+operators whose Region IDs occur in that scan, and then rescans the source
+keyspace. Unrelated-keyspace, leader-only, and split operators do not block
+capture. After that stable scan, the target's `schedule=deny` lease is installed
+before a lightweight plan splits and places the empty target once under both
+scheduling guards. Only then does the adapter prepare current leader Stores
+with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
+another initially fenced Store before retrying capture. A Region split discards
+the partial capture and re-captures the refined Region set at the same
+`branch_ts`; a disappeared old boundary, range-crossing merge, or other
+non-split epoch change fails the attempt.
 Fence acquisition records all TiKV Store IDs known to PD, including tombstones.
 If a new Store ID appears before capture completes or before final retention
 completes, the attempt fails and retries from scratch. The fenced Store set is
@@ -527,9 +578,11 @@ unresolved txn-file locks, while committed txn files attached to WRITE_CF
 memtables remain in the V3 memtable payload. Captured memtables are installed
 directly in KVEngine shards; their shard metadata remains owned by
 `MetaApplier` until the shared flush completes. From `LockResolver` onward, the
-normal flush, truncation, target alignment, `RestoreShard`, and retain pipeline
-is reused. One in-memory hard deadline covers capture through final retention;
-it is never persisted.
+normal flush, truncation, final target reconciliation, `RestoreShard`, and
+retain pipeline is reused. The final reconciliation is normally a no-op, but it
+splits and replaces descendants if the source topology refined during capture.
+One in-memory hard deadline covers pre-capture target preparation through final
+retention; it is never persisted.
 The online adapter does not clear or rebuild schema, vector, or FTS metadata;
 timestamp correctness for those structures remains in the restore path shared
 with PITR.
@@ -539,10 +592,34 @@ target files remain readable with the restored shard properties. In-place
 Normal/PITR restore keeps its established behavior of patching the target only
 for exported metadata encryption.
 
+Before capture, online restore installs the target scheduling guard and then
+attempts once to align target voters with source voter Stores under both guards,
+tolerating a configured number of unaligned voters. Before the first
+`RestoreShard`, it reconciles capture-time source splits under the target guard.
+Region metadata checks and placement submissions use bounded concurrency;
+`online-snapshot-placement-concurrency` defaults to 64. Each placement round
+shares one active-operator snapshot and retains per-Region submission backoff.
+The observed voter Store set alone defines convergence; while it does not match,
+any active operator suppresses a conflicting submission. Preferred leader
+placement remains best effort. A target-keyspace
+`schedule=deny` lease is held from the pre-capture reconciliation
+through the last successful `RestoreShard`. A transient renewal failure is tolerated only until the last
+conservatively acknowledged TTL expires; crossing that deadline is terminal for
+the attempt. Each online `RestoreShard` also fences the target Region's
+`conf_ver` at the leader and rejects an already pending configuration change.
+Version-only changes are reconciled only when the current topology is a
+split-only refinement of the failed request range; merges and configuration
+changes fail the attempt. Disk-full retries keep placement unchanged instead of
+scattering Regions under this fence.
+
 After target restore, a second metadata-only source dump enumerates current
 typed file references, including txn chunks from `TXN_FILE_REF`. The retain
 filter processes only `R_target - S_source`; any dump or coverage validation
-error safely falls back to all of `R_target`.
+error safely falls back to all of `R_target`. Final retain also skips files
+whose TSO-based file IDs are less than fifteen minutes old. Production DFS GC
+enforces a thirty-minute minimum start-time safety interval, leaving another
+fifteen minutes for clock drift and operational delay. Test-only DFS GC profiles
+may use a shorter interval.
 
 ### Region pre-splitting and scatter
 
@@ -558,6 +635,9 @@ The logic uses two levels:
 
 Scatter is best-effort:
 - Failure to scatter is not fatal but may lead to temporary hotspots.
+- Online snapshot restore disables this coarse scatter because each split pass
+  is followed by exact source-voter placement; scatter operators would only
+  conflict with and delay that placement.
 
 ### Alignment of backup shards to target regions
 
@@ -615,6 +695,11 @@ Each snapshot is sent to the **current leader** of the region:
 
 Concurrency is controlled by a semaphore to limit in-flight requests.
 This prevents excessive memory and network usage.
+If one request returns a terminal error, the batch prevents queued requests
+from starting but does not abort requests that may already have reached a
+Store. It keeps the scheduling lease active and drains every spawned task
+before returning the error, so a persisted terminal restore state means no
+local batch task from the failed attempt is still running.
 
 ### Throughput throttling (optional)
 
@@ -741,11 +826,12 @@ Empty archive input is a no-op, not an archive failure:
 - An archive candidate is considered to have cluster data only when its
   collected file map is non-empty. Empty candidates are kept as scan state
   but never write archive packages or indexes.
-- A full-range candidate that returns `RejectReplayRestore` is skipped at the
-  calendar-date level. The last usable backup remains the comparison base, no
-  archive package or index is written for the rejected candidate, and the
-  existing next-backup lookup selects a later date. All other candidate errors
-  remain fatal.
+- A full-range candidate that returns `RejectReplayRestore` or
+  `ShardRangeIntegrityError` is skipped at the calendar-date level. The last
+  usable backup remains the comparison base, no archive package or index is
+  written for the rejected candidate, and the existing next-backup lookup
+  selects a later date. All other candidate errors remain fatal and do not
+  advance archive scan state.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.
@@ -795,23 +881,6 @@ Columnar files are special:
 - If columnar or vector index files are missing, restore resets
   columnar metadata to avoid inconsistent state.
 
-## rfengine cache for repeated restores
-
-`RfEngineCache` accelerates repeated keyspace restores.
-It caches per-store rfengine instances preloaded with backup data.
-
-Key behaviors:
-- Cache is only used when `truncate_ts` is within a conservative
-  range `[max(backup_ts - 8min, safe_ts), backup_ts]`.
-- Keyspaces must be registered before cache fill.
-- Cache is rebuilt on newer backups; incremental updates are not
-  supported yet.
-
-Why use a conservative safe_ts?
-- The safe_ts in backup meta may not reflect keyspace-level GC rules.
-- Using `backup_ts - 8min` (and the recorded safe_ts if larger)
-  reduces the risk of replaying data that has been GC'ed.
-
 ## Throughput limiter and store file cache
 
 Throttling is optional but useful for large restores.
@@ -850,19 +919,20 @@ Backup:
 - `native_br_backup_missing_commit_record`: backup consistency warning.
 - `native_br_backup_batch_size`: batch sizes in backup worker.
 
+Archive:
+- `native_br_archive_candidate_skipped_total{reason=...}`: candidates skipped
+  after reconstruction proves they are unsafe to use as an archive boundary.
+
 Restore:
 - `native_br_restore_error{type=...}`: categorized restore failures.
 - `native_br_restore_pending_data_size`: throttler queue size.
 - `native_br_restored_data_size`, `native_br_restored_kv_size`.
 
-WAL and caching:
+WAL:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.
-- `native_br_rfengine_cache_hit`, `native_br_rfengine_cache_miss`.
 
 Interpretation hints:
 - A rising WAL epoch overwritten count usually means DFS is lagging.
-- A high cache miss rate suggests keyspace IDs are not registered
-  before cache fill, or truncate_ts is out of range.
 
 ## Operational guidance and failure modes
 
@@ -907,6 +977,8 @@ Use higher values for large keyspaces to avoid split storms.
 In-place keyspace restore removes TiFlash replicas first:
 - TiFlash may lag or keep stale data.
 - The restore waits for TiFlash to acknowledge removal before proceeding.
+- If PD reports no TiFlash stores, restore skips TiFlash placement-rule HTTP
+  calls entirely.
 
 If this step times out, investigate TiFlash availability and
 placement rule configurations.
