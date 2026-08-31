@@ -2,6 +2,7 @@
 
 use std::{rc::Rc, sync::Arc, time::Duration};
 
+use byteorder::{ByteOrder, LittleEndian};
 use futures::executor::block_on;
 use test_util::init_log_for_test;
 use tikv_util::{deadline::Deadline, time::Instant};
@@ -14,6 +15,7 @@ use crate::{
     ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
     next, next_async,
     table::{
+        ChecksumType,
         file::{File, InMemFile},
         sstable::{BlockCache, Footer, NewSsTableCtx, SsTable},
         tiny_meta::SstTinyMeta,
@@ -132,6 +134,11 @@ pub(crate) fn convert_local_sst_to_ia(t: &SsTable, mgr: IaManager) -> SsTable {
     .unwrap()
 }
 
+fn rewrite_index_checksum(data: &mut [u8], start: usize, end: usize, checksum_type: u8) {
+    let checksum = ChecksumType::from(checksum_type).checksum(&data[start + 4..end]);
+    LittleEndian::write_u32(&mut data[start..start + 4], checksum);
+}
+
 #[test]
 fn test_open_for_sst_with_tiny_meta_matches() {
     init_log_for_test();
@@ -213,6 +220,44 @@ fn test_open_for_sst_rejects_footer_outside_table() {
     let mut footer_data = Vec::with_capacity(SsTable::footer_size());
     footer.marshal(&mut footer_data);
     meta_data[footer_offset..].copy_from_slice(&footer_data);
+
+    let meta_file = Arc::new(InMemFile::new(file_id, meta_data.into()));
+    assert!(matches!(
+        IaFile::open_for_sst(file_id, meta_file, manager, None, true),
+        Err(crate::table::Error::InvalidFileSize)
+    ));
+}
+
+#[test]
+fn test_open_for_sst_rejects_current_block_outside_data() {
+    init_log_for_test();
+
+    let file_id = 1;
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let table = new_table(&engine, file_id, 0, 100, 1000, false, &mut saved_vals);
+    let manager = engine.new_ia_manager(IaManagerOptionsBuilder::default().build().unwrap());
+
+    let mut meta_data = table
+        .file()
+        .read(
+            table.meta_offset() as u64,
+            table.size() as usize - table.meta_offset() as usize,
+        )
+        .unwrap()
+        .to_vec();
+    let footer_offset = meta_data.len() - SsTable::footer_size();
+    let mut footer = Footer::default();
+    footer.unmarshal(&meta_data[footer_offset..]);
+    let meta_offset = footer.meta_offset() as usize;
+    let index_start = footer.index_offset as usize - meta_offset;
+    let index_end = footer.old_index_offset as usize - meta_offset;
+    let num_blocks = LittleEndian::read_u32(&meta_data[index_start + 8..]) as usize;
+    assert!(num_blocks > 0);
+    let block_addrs_start = index_start + 12 + num_blocks * 4;
+    let curr_off_pos = block_addrs_start + 12;
+    LittleEndian::write_u32(&mut meta_data[curr_off_pos..], footer.old_data_offset);
+    rewrite_index_checksum(&mut meta_data, index_start, index_end, footer.checksum_type);
 
     let meta_file = Arc::new(InMemFile::new(file_id, meta_data.into()));
     assert!(matches!(

@@ -198,7 +198,7 @@ impl IaFile {
             self.table_meta_file.as_ref(),
             &EncryptionState::Disabled,
         )?;
-        let idx = sstable::Index::new(idx_data)?;
+        let idx = sstable::Index::new_current(idx_data, 0, u64::from(footer.old_data_offset))?;
         builder.push_from_sstable_idx(&idx);
         builder.push_boundary(footer.data_len() as u64);
 
@@ -212,7 +212,11 @@ impl IaFile {
                 self.table_meta_file.as_ref(),
                 &EncryptionState::Disabled,
             )?;
-            let old_idx = sstable::Index::new(old_idx_data)?;
+            let old_idx = sstable::Index::new_old(
+                old_idx_data,
+                u64::from(footer.old_data_offset),
+                u64::from(footer.index_offset),
+            )?;
             builder.push_from_sstable_idx(&old_idx);
             builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
         }

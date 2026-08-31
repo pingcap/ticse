@@ -547,7 +547,7 @@ impl SsTableCore {
         BlockCacheKey::new(self.id(), self.old_index_offset())
     }
 
-    pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
+    fn read_index_data(&self, offset: u32, length: usize) -> Result<Bytes> {
         let idx_data = self
             .file
             .read_table_meta(self.start_off + offset as u64, length)?;
@@ -557,12 +557,33 @@ impl SsTableCore {
         // A standalone allocation (e.g. a LocalFile pread) is already unique
         // and pins nothing, so keep it as-is. A shared slice is never unique,
         // so the pinning case always copies.
-        let idx_data = if idx_data.is_unique() {
+        Ok(if idx_data.is_unique() {
             idx_data
         } else {
             Bytes::copy_from_slice(idx_data.chunk())
-        };
-        Index::new(idx_data)
+        })
+    }
+
+    fn init_current_index(&self, offset: u32, length: usize) -> Result<Index> {
+        let idx_data = self.read_index_data(offset, length)?;
+        let data_end = self
+            .start_off
+            .checked_add(u64::from(self.footer.old_data_offset))
+            .ok_or(table::Error::InvalidFileSize)?;
+        Index::new_current(idx_data, self.start_off, data_end)
+    }
+
+    fn init_old_index(&self, offset: u32, length: usize) -> Result<Index> {
+        let idx_data = self.read_index_data(offset, length)?;
+        let data_start = self
+            .start_off
+            .checked_add(u64::from(self.footer.old_data_offset))
+            .ok_or(table::Error::InvalidFileSize)?;
+        let data_end = self
+            .start_off
+            .checked_add(u64::from(self.footer.index_offset))
+            .ok_or(table::Error::InvalidFileSize)?;
+        Index::new_old(idx_data, data_start, data_end)
     }
 
     /// Loads the current-version block index.
@@ -580,12 +601,12 @@ impl SsTableCore {
         let key = self.index_cache_key();
         if fill_cache {
             self.cache
-                .try_get_index_with(key, || self.init_index(offset, length))
+                .try_get_index_with(key, || self.init_current_index(offset, length))
         } else if let Some(index) = self.cache.get_cached_index(&key) {
             Ok(index)
         } else {
             self.cache.report_cache_miss();
-            self.init_index(offset, length).map(Arc::new)
+            self.init_current_index(offset, length).map(Arc::new)
         }
     }
 
@@ -598,13 +619,13 @@ impl SsTableCore {
         let (offset, length) = (self.footer.old_index_offset, self.footer.old_index_len());
         if fill_cache {
             self.cache
-                .try_get_index_with(key, || self.init_index(offset, length))
+                .try_get_index_with(key, || self.init_old_index(offset, length))
                 .expect("load old index")
         } else if let Some(index) = self.cache.get_cached_index(&key) {
             index
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load old index"))
+            Arc::new(self.init_old_index(offset, length).expect("load old index"))
         }
     }
 
@@ -950,9 +971,27 @@ pub struct Index {
 }
 
 impl Index {
-    pub(crate) fn new(data: Bytes) -> Result<Self> {
+    /// Parses a current-version SST index and validates its physical block
+    /// addresses against the current data section.
+    pub(crate) fn new_current(data: Bytes, data_start: u64, data_end: u64) -> Result<Self> {
+        Self::new_for_sstable(data, data_start, data_end, false)
+    }
+
+    /// Parses an old-version SST index. An empty index is valid only when the
+    /// corresponding old-version data section is empty.
+    pub(crate) fn new_old(data: Bytes, data_start: u64, data_end: u64) -> Result<Self> {
+        Self::new_for_sstable(data, data_start, data_end, true)
+    }
+
+    fn new_for_sstable(
+        data: Bytes,
+        data_start: u64,
+        data_end: u64,
+        allow_empty: bool,
+    ) -> Result<Self> {
         let index = Self::new_with_opts(data, BLOCK_ADDR_SIZE)?;
         index.validate_block_key_order()?;
+        index.validate_block_addresses(data_start, data_end, allow_empty)?;
         Ok(index)
     }
 
@@ -1026,6 +1065,37 @@ impl Index {
             if self.block_diff_key(i - 1) >= self.block_diff_key(i) {
                 return Err(table::Error::InvalidFileSize);
             }
+        }
+        Ok(())
+    }
+
+    fn validate_block_addresses(
+        &self,
+        data_start: u64,
+        data_end: u64,
+        allow_empty: bool,
+    ) -> Result<()> {
+        if self.num_blocks() == 0 {
+            return if allow_empty && data_start == data_end {
+                Ok(())
+            } else {
+                Err(table::Error::InvalidFileSize)
+            };
+        }
+        if data_start >= data_end {
+            return Err(table::Error::InvalidFileSize);
+        }
+
+        let mut previous_off = None;
+        for pos in 0..self.num_blocks() {
+            let curr_off = u64::from(self.get_block_addr(pos).curr_off);
+            if curr_off < data_start
+                || curr_off >= data_end
+                || previous_off.is_some_and(|off| off >= curr_off)
+            {
+                return Err(table::Error::InvalidFileSize);
+            }
+            previous_off = Some(curr_off);
         }
         Ok(())
     }
@@ -1751,10 +1821,31 @@ mod tests {
         LittleEndian::write_u32(&mut data[start..start + 4], checksum);
     }
 
+    fn encode_test_index(curr_offsets: &[u32]) -> Bytes {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&INDEX_FORMAT_V1.to_le_bytes());
+        data.extend_from_slice(&(curr_offsets.len() as u32).to_le_bytes());
+        for index in 0..curr_offsets.len() {
+            data.extend_from_slice(&(index as u32).to_le_bytes());
+        }
+        for &curr_off in curr_offsets {
+            data.extend_from_slice(&1u64.to_le_bytes());
+            data.extend_from_slice(&curr_off.to_le_bytes());
+            data.extend_from_slice(&curr_off.to_le_bytes());
+        }
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&(curr_offsets.len() as u32).to_le_bytes());
+        for index in 0..curr_offsets.len() {
+            data.push(b'a' + u8::try_from(index).unwrap());
+        }
+        data.into()
+    }
+
     #[test]
     fn test_index_rejects_malformed_encoding() {
         assert!(matches!(
-            Index::new(Bytes::new()),
+            Index::new_current(Bytes::new(), 0, 1),
             Err(crate::table::Error::InvalidFileSize)
         ));
 
@@ -1762,15 +1853,39 @@ mod tests {
         LittleEndian::write_u32(&mut data[4..8], INDEX_FORMAT_V1);
         LittleEndian::write_u32(&mut data[8..12], 1);
         assert!(matches!(
-            Index::new(data.into()),
+            Index::new_current(data.into(), 0, 1),
             Err(crate::table::Error::InvalidFileSize)
         ));
 
         let mut data = vec![0; 12];
         LittleEndian::write_u32(&mut data[4..8], INDEX_FORMAT_V1 + 1);
         assert!(matches!(
-            Index::new(data.into()),
+            Index::new_current(data.into(), 0, 1),
             Err(crate::table::Error::Other(_))
+        ));
+    }
+
+    #[test]
+    fn test_index_validates_sstable_block_addresses() {
+        Index::new_current(encode_test_index(&[10, 20]), 10, 30).unwrap();
+
+        for curr_offsets in [
+            vec![],
+            vec![10, 10],
+            vec![20, 10],
+            vec![9, 20],
+            vec![10, 30],
+        ] {
+            assert!(matches!(
+                Index::new_current(encode_test_index(&curr_offsets), 10, 30),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+        }
+
+        Index::new_old(encode_test_index(&[]), 10, 10).unwrap();
+        assert!(matches!(
+            Index::new_old(encode_test_index(&[]), 10, 20),
+            Err(crate::table::Error::InvalidFileSize)
         ));
     }
 
@@ -1848,7 +1963,7 @@ mod tests {
     }
 
     #[maybe_async::test]
-    async fn test_sstable_index_requires_strictly_increasing_block_keys() {
+    async fn test_sstable_index_requires_valid_keys_and_block_addresses() {
         let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut builder =
             Builder::new(file_id, 1, NO_COMPRESSION, 0, ChecksumType::default(), None);
@@ -1903,7 +2018,41 @@ mod tests {
         let mut reversed = valid_data.clone();
         reversed.swap(block_keys_start, block_keys_start + 1);
 
-        for mut data in [duplicate, reversed] {
+        let mut empty_current = valid_data.clone();
+        LittleEndian::write_u32(&mut empty_current[index_start + 8..], 0);
+        LittleEndian::write_u16(&mut empty_current[index_start + 12..], 0);
+        LittleEndian::write_u32(
+            &mut empty_current[index_start + 14..],
+            (index_end - index_start - 18) as u32,
+        );
+
+        let curr_off_pos = |index| block_addrs_start + index * BLOCK_ADDR_SIZE + 12;
+        let first_curr_off = LittleEndian::read_u32(&valid_data[curr_off_pos(0)..]);
+        let second_curr_off = LittleEndian::read_u32(&valid_data[curr_off_pos(1)..]);
+        let third_curr_off = LittleEndian::read_u32(&valid_data[curr_off_pos(2)..]);
+        assert!(first_curr_off < second_curr_off && second_curr_off < third_curr_off);
+
+        let mut duplicate_addr = valid_data.clone();
+        LittleEndian::write_u32(&mut duplicate_addr[curr_off_pos(1)..], first_curr_off);
+
+        let mut reversed_addr = valid_data.clone();
+        LittleEndian::write_u32(&mut reversed_addr[curr_off_pos(1)..], third_curr_off);
+        LittleEndian::write_u32(&mut reversed_addr[curr_off_pos(2)..], second_curr_off);
+
+        let mut outside_data = valid_data.clone();
+        LittleEndian::write_u32(
+            &mut outside_data[curr_off_pos(num_blocks - 1)..],
+            footer.old_data_offset,
+        );
+
+        for mut data in [
+            duplicate,
+            reversed,
+            empty_current,
+            duplicate_addr,
+            reversed_addr,
+            outside_data,
+        ] {
             rewrite_test_checksum(&mut data, index_start, index_end, footer.checksum_type);
             validate_checksum(file_id, &data[index_start..index_end], &footer).unwrap();
 

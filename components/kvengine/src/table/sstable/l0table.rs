@@ -519,6 +519,11 @@ mod tests {
         ));
     }
 
+    fn rewrite_index_checksum(data: &mut [u8], start: usize, end: usize, checksum_type: u8) {
+        let checksum = ChecksumType::from(checksum_type).checksum(&data[start + 4..end]);
+        LittleEndian::write_u32(&mut data[start..start + 4], checksum);
+    }
+
     #[test]
     fn test_l0_builder_basic() {
         // Test the creation of a new L0Builder instance
@@ -573,6 +578,42 @@ mod tests {
         let file = Arc::new(InMemFile::new(1, data.into()));
         assert!(matches!(
             L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled),
+            Err(Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
+    fn test_l0_cf_index_rejects_block_before_segment() {
+        let mut data = build_multi_cf_l0();
+        let offsets_offset = cf_offsets_offset(&data);
+        let cf = crate::LOCK_CF;
+        let cf_start = LittleEndian::read_u32(&data[offsets_offset + cf * 4..]) as usize;
+        let cf_end = LittleEndian::read_u32(&data[offsets_offset + (cf + 1) * 4..]) as usize;
+        assert!(cf_start > 0);
+
+        let footer_offset = cf_end - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&data[footer_offset..cf_end]);
+        let index_start = cf_start + footer.index_offset as usize;
+        let index_end = cf_start + footer.old_index_offset as usize;
+        let num_blocks = LittleEndian::read_u32(&data[index_start + 8..]) as usize;
+        assert_eq!(num_blocks, 1);
+        let block_addrs_start = index_start + 12 + num_blocks * 4;
+        let curr_off_pos = block_addrs_start + 12;
+        assert_eq!(
+            LittleEndian::read_u32(&data[curr_off_pos..]) as usize,
+            cf_start
+        );
+
+        LittleEndian::write_u32(&mut data[curr_off_pos..], (cf_start - 1) as u32);
+        rewrite_index_checksum(&mut data, index_start, index_end, footer.checksum_type);
+
+        let file = Arc::new(InMemFile::new(1, data.into()));
+        let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            l0.get_cf(cf).as_ref().unwrap().try_load_index(false),
             Err(Error::InvalidFileSize)
         ));
     }
