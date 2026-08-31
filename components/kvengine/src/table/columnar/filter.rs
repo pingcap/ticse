@@ -7,7 +7,10 @@ use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use super::TableMeta;
-use crate::table::columnar::is_unsigned;
+use crate::table::columnar::{
+    is_unsigned,
+    trim_minmax::{TrimMinMaxIndex, TrimPredicateClass, decode_u64_le, is_supported_temporal_type},
+};
 
 #[derive(Debug, Default, Copy, Clone)]
 pub enum FilterType {
@@ -152,7 +155,7 @@ fn is_filter_support_type(field_type: FieldTypeTp) -> bool {
 #[derive(Debug, Default, Clone)]
 struct ParseCtx {
     columns: Vec<ColumnInfo>,
-    // TODO: timezone info
+    enable_trim_minmax: bool,
 }
 
 #[derive(PartialEq)]
@@ -250,6 +253,7 @@ fn parse_compare_expr(
     }
     let compare = CompareOperator::new(col_id.unwrap(), values);
     FilterOperator::new_compare(filter_type_with_direction, compare)
+        .with_enable_trim_minmax(ctx.enable_trim_minmax)
 }
 
 fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
@@ -275,9 +279,11 @@ fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
                 return op_unsupported;
             }
             FilterOperator::new(FilterType::Not, vec![parse_ti_expr(child, ctx)])
+                .with_enable_trim_minmax(ctx.enable_trim_minmax)
         }
         FilterType::And | FilterType::Or => {
             FilterOperator::new(filter_type, parse_children(expr, ctx))
+                .with_enable_trim_minmax(ctx.enable_trim_minmax)
         }
         FilterType::Equal
         | FilterType::NotEqual
@@ -311,6 +317,7 @@ fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
             }
             let compare = CompareOperator::new(get_column_id(child, ctx), vec![]);
             FilterOperator::new_compare(FilterType::IsNull, compare)
+                .with_enable_trim_minmax(ctx.enable_trim_minmax)
         }
         FilterType::Like | FilterType::NotLike | FilterType::Unsupported => op_unsupported,
     }
@@ -422,11 +429,23 @@ fn decode_literal_value(expr: &tipb::Expr) -> Option<Vec<u8>> {
     Some(res)
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct FilterOperator {
     op: FilterType,
     children: Vec<FilterOperator>,
     compare: Option<CompareOperator>,
+    enable_trim_minmax: bool,
+}
+
+impl Default for FilterOperator {
+    fn default() -> Self {
+        Self {
+            op: FilterType::Unsupported,
+            children: vec![],
+            compare: None,
+            enable_trim_minmax: false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -488,10 +507,15 @@ pub type FilterOpResults = Vec<FilterOpResult>;
 
 impl FilterOperator {
     pub fn new(op: FilterType, children: Vec<FilterOperator>) -> Self {
+        let enable_trim_minmax = children
+            .first()
+            .map(|child| child.enable_trim_minmax)
+            .unwrap_or(false);
         FilterOperator {
             op,
             children,
             compare: None,
+            enable_trim_minmax,
         }
     }
 
@@ -500,6 +524,50 @@ impl FilterOperator {
             op,
             children: vec![],
             compare: Some(compare),
+            enable_trim_minmax: false,
+        }
+    }
+
+    pub fn with_enable_trim_minmax(mut self, enabled: bool) -> Self {
+        self.enable_trim_minmax = enabled;
+        self
+    }
+
+    fn trim_predicate_class(&self) -> Option<TrimPredicateClass> {
+        match self.op {
+            FilterType::Equal | FilterType::In => Some(TrimPredicateClass::EqualityOrInOrBounded),
+            FilterType::Greater | FilterType::GreaterEqual => {
+                Some(TrimPredicateClass::LowerBounded)
+            }
+            FilterType::Less | FilterType::LessEqual => Some(TrimPredicateClass::UpperBounded),
+            _ => None,
+        }
+    }
+
+    fn trim_check(
+        &self,
+        trim: &TrimMinMaxIndex,
+        pack_idx: usize,
+        field_type: FieldTypeTp,
+        is_unsigned_col: bool,
+        values: &[Vec<u8>],
+    ) -> bool {
+        match self.op {
+            FilterType::Equal => {
+                trim.check_equal(pack_idx, &values[0], field_type, is_unsigned_col)
+            }
+            FilterType::Less => trim.check_less(pack_idx, &values[0], field_type, is_unsigned_col),
+            FilterType::LessEqual => {
+                trim.check_less_equal(pack_idx, &values[0], field_type, is_unsigned_col)
+            }
+            FilterType::Greater => {
+                trim.check_greater(pack_idx, &values[0], field_type, is_unsigned_col)
+            }
+            FilterType::GreaterEqual => {
+                trim.check_greater_equal(pack_idx, &values[0], field_type, is_unsigned_col)
+            }
+            FilterType::In => trim.check_in(pack_idx, values, field_type, is_unsigned_col),
+            _ => false,
         }
     }
 
@@ -559,7 +627,7 @@ impl FilterOperator {
     }
 
     fn transform_not_op(&self) -> FilterOperator {
-        match self.op {
+        let mut op = match self.op {
             FilterType::And => FilterOperator::new(
                 FilterType::Or,
                 self.children
@@ -622,7 +690,9 @@ impl FilterOperator {
                 self.compare.as_ref().unwrap().clone(),
             ),
             _ => FilterOperator::default(),
-        }
+        };
+        op.enable_trim_minmax = self.enable_trim_minmax;
+        op
     }
 
     fn handle_comparison(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
@@ -631,9 +701,44 @@ impl FilterOperator {
             .as_ref()
             .expect("operator must have compare data");
         let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {
-            // If the column is not exists in the table, we treat it as no min-max index.
             return FilterOpResult::Some;
         };
+
+        let field_type = FieldTypeTp::from_i32(col_meta.col_info.get_tp()).unwrap();
+        let is_unsigned_col = is_unsigned(&col_meta.col_info);
+
+        if self.enable_trim_minmax
+            && is_supported_temporal_type(field_type)
+            && self.trim_predicate_class().is_some()
+        {
+            if let Some(trim) = &col_meta.trim_min_max {
+                let packed_values: Vec<u64> = compare
+                    .values
+                    .iter()
+                    .filter_map(|v| decode_u64_le(v))
+                    .collect();
+                if packed_values.len() == compare.values.len() {
+                    if let Some(predicate_class) = self.trim_predicate_class() {
+                        if trim.is_trim_eligible_values(&packed_values) {
+                            let raw = self.trim_check(
+                                trim,
+                                pack_idx,
+                                field_type,
+                                is_unsigned_col,
+                                &compare.values,
+                            );
+                            if raw {
+                                return FilterOpResult::Some;
+                            }
+                            if trim.apply_none_correction(pack_idx, predicate_class) {
+                                return FilterOpResult::Some;
+                            }
+                            return FilterOpResult::None;
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(min_max) = &col_meta.min_max {
             let result = match self.op {
@@ -641,49 +746,49 @@ impl FilterOperator {
                     pack_idx,
                     &compare.values[0],
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::NotEqual => min_max.check_not_equal(
                     pack_idx,
                     &compare.values[0],
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::Less => min_max.check_less(
                     pack_idx,
                     &compare.values[0],
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::LessEqual => min_max.check_less_equal(
                     pack_idx,
                     &compare.values[0],
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::Greater => min_max.check_greater(
                     pack_idx,
                     &compare.values[0],
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::GreaterEqual => min_max.check_greater_equal(
                     pack_idx,
                     &compare.values[0],
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::In => min_max.check_in(
                     pack_idx,
                     &compare.values,
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::NotIn => min_max.check_not_in(
                     pack_idx,
                     &compare.values,
                     col_meta.col_info.tp(),
-                    is_unsigned(&col_meta.col_info),
+                    is_unsigned_col,
                 ),
                 FilterType::IsNull => min_max.check_is_null(pack_idx),
                 _ => unreachable!("Invalid filter type for comparison"),
@@ -695,7 +800,6 @@ impl FilterOperator {
                 FilterOpResult::None
             }
         } else {
-            // load pack if has no min-max
             FilterOpResult::Some
         }
     }
@@ -705,6 +809,7 @@ impl FilterOperator {
 pub struct TableScanCtx {
     table_scan: tipb::Executor,
     filter_conditions: Vec<tipb::Expr>,
+    enable_trim_minmax: bool,
 }
 
 impl TableScanCtx {
@@ -712,7 +817,13 @@ impl TableScanCtx {
         TableScanCtx {
             table_scan,
             filter_conditions,
+            enable_trim_minmax: false,
         }
+    }
+
+    pub fn with_enable_trim_minmax(mut self, enabled: bool) -> Self {
+        self.enable_trim_minmax = enabled;
+        self
     }
 
     pub fn is_empty_filter(&self) -> bool {
@@ -738,6 +849,7 @@ impl TableScanCtx {
         };
         let ctx = ParseCtx {
             columns: columns.to_vec(),
+            enable_trim_minmax: self.enable_trim_minmax,
         };
         let mut children = vec![];
         for expr in &self.filter_conditions {
@@ -765,5 +877,6 @@ impl TableScanCtx {
         }
         debug!("to_filter_operator children: {:?}", children);
         FilterOperator::new(FilterType::And, children)
+            .with_enable_trim_minmax(self.enable_trim_minmax)
     }
 }
