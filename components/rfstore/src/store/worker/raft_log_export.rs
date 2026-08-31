@@ -793,7 +793,24 @@ pub(crate) enum PublishOutcome {
 
 struct PublishLifecycle {
     callbacks: Vec<Callback<Result<()>>>,
+    // Advances can stage another buffer while this lifecycle publishes its frozen
+    // segment. These callbacks must wait for that buffer to publish so Flush remains
+    // a barrier for every Advance handled before it.
+    next_flush_callbacks: Vec<Callback<Result<()>>>,
     retry: Option<StagedSegmentState>,
+}
+
+fn finish_flush_callbacks(
+    callbacks: impl IntoIterator<Item = Callback<Result<()>>>,
+    error: Option<&str>,
+) {
+    for callback in callbacks {
+        if let Some(error) = error {
+            callback(Err(box_err!("{}", error)));
+        } else {
+            callback(Ok(()));
+        }
+    }
 }
 
 pub(crate) struct RaftLogExportRunner {
@@ -968,6 +985,7 @@ impl RaftLogExportRunner {
         let staged_segment = self.progress_buffer.freeze();
         self.publish = Some(PublishLifecycle {
             callbacks,
+            next_flush_callbacks: Vec::new(),
             retry: None,
         });
         self.spawn_publish(staged_segment);
@@ -991,44 +1009,8 @@ impl RaftLogExportRunner {
             .publish
             .take()
             .expect("raft log export publish lifecycle is missing");
-        match outcome {
-            PublishOutcome::Published(completed) => {
-                let result = RegionExportProgress::save(&self.resources.raft, &completed);
-                let callback_error = match result {
-                    Ok(applied) => {
-                        for (completed, applied) in completed.iter().zip(applied) {
-                            if !applied {
-                                self.cancel(completed.state.region_id, completed.peer_id);
-                                continue;
-                            }
-                            self.router.send_casual_msg(
-                                completed.state.region_id,
-                                CasualMessage::RaftLogExportState(completed.state.clone()),
-                            );
-                        }
-                        None
-                    }
-                    Err(error) => {
-                        let error_message = error.to_string();
-                        error!("failed to apply published raft log export state";
-                            "err" => %error_message);
-                        for completed in &completed {
-                            self.cancel(completed.state.region_id, completed.peer_id);
-                        }
-                        Some(error_message)
-                    }
-                };
-                for callback in publish.callbacks {
-                    if let Some(error) = &callback_error {
-                        callback(Err(box_err!("{}", error)));
-                    } else {
-                        callback(Ok(()));
-                    }
-                }
-                if self.progress_buffer.is_full(self.segment_target_size) {
-                    self.start_publish(Vec::new());
-                }
-            }
+        let completed = match outcome {
+            PublishOutcome::Published(completed) => completed,
             PublishOutcome::Failed {
                 staged_segment,
                 error,
@@ -1036,13 +1018,62 @@ impl RaftLogExportRunner {
                 let error_message = error.to_string();
                 error!("raft log export publish job failed"; "err" => %error_message);
                 let callbacks = std::mem::take(&mut publish.callbacks);
+                let next_flush_callbacks = std::mem::take(&mut publish.next_flush_callbacks);
                 publish.retry = Some(staged_segment);
                 self.publish = Some(publish);
-                for callback in callbacks {
-                    callback(Err(box_err!("{}", error_message)));
-                }
+                finish_flush_callbacks(
+                    callbacks.into_iter().chain(next_flush_callbacks),
+                    Some(&error_message),
+                );
+                return;
             }
+        };
+
+        let save_error = match RegionExportProgress::save(&self.resources.raft, &completed) {
+            Ok(applied) => {
+                for (completed, applied) in completed.iter().zip(applied) {
+                    if !applied {
+                        self.cancel(completed.state.region_id, completed.peer_id);
+                        continue;
+                    }
+                    self.router.send_casual_msg(
+                        completed.state.region_id,
+                        CasualMessage::RaftLogExportState(completed.state.clone()),
+                    );
+                }
+                None
+            }
+            Err(error) => {
+                let error_message = error.to_string();
+                error!("failed to apply published raft log export state";
+                    "err" => %error_message);
+                for completed in &completed {
+                    self.cancel(completed.state.region_id, completed.peer_id);
+                }
+                Some(error_message)
+            }
+        };
+        finish_flush_callbacks(publish.callbacks, save_error.as_deref());
+
+        let next_flush_callbacks = publish.next_flush_callbacks;
+        if let Some(error) = &save_error {
+            finish_flush_callbacks(next_flush_callbacks, Some(error.as_str()));
+            if self.progress_buffer.is_full(self.segment_target_size) {
+                self.start_publish(Vec::new());
+            }
+            return;
         }
+        if next_flush_callbacks.is_empty() {
+            if self.progress_buffer.is_full(self.segment_target_size) {
+                self.start_publish(Vec::new());
+            }
+            return;
+        }
+        if self.progress_buffer.is_empty() {
+            finish_flush_callbacks(next_flush_callbacks, None);
+            return;
+        }
+        self.start_publish(next_flush_callbacks);
     }
 }
 
@@ -1062,7 +1093,11 @@ impl Runnable for RaftLogExportRunner {
             }
             RaftLogExportTask::Flush(callback) => {
                 if let Some(publish) = &mut self.publish {
-                    publish.callbacks.push(callback);
+                    if self.progress_buffer.is_empty() {
+                        publish.callbacks.push(callback);
+                    } else {
+                        publish.next_flush_callbacks.push(callback);
+                    }
                 } else if self.progress_buffer.is_empty() {
                     callback(Ok(()));
                 } else {
@@ -1074,7 +1109,11 @@ impl Runnable for RaftLogExportRunner {
 
     fn shutdown(&mut self) {
         if let Some(publish) = self.publish.take() {
-            for callback in publish.callbacks {
+            for callback in publish
+                .callbacks
+                .into_iter()
+                .chain(publish.next_flush_callbacks)
+            {
                 callback(Err(box_err!("raft log export worker stopped")));
             }
         }
@@ -1177,9 +1216,13 @@ async fn publish_staged_segment(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender},
+    };
 
-    use kvengine::dfs::InMemFs;
+    use async_trait::async_trait;
+    use kvengine::dfs::{self, InMemFs, Options};
     use kvenginepb::ChangeSet;
     use kvproto::metapb::{Region, RegionEpoch};
     use test_pd_client::TestPdClient;
@@ -1196,6 +1239,76 @@ mod tests {
             crate::raft_router_peer_channel(0).0,
             tikv_util::mpsc::unbounded().0,
         )
+    }
+
+    enum PublishEvent {
+        PutStarted,
+        FlushFinished(Result<()>),
+    }
+
+    struct ControlledPutDfs {
+        inner: InMemFs,
+        events: Sender<PublishEvent>,
+        put_permits: Mutex<Receiver<()>>,
+    }
+
+    impl ControlledPutDfs {
+        fn new(events: Sender<PublishEvent>) -> (Self, Sender<()>) {
+            let (put_permits_tx, put_permits_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    inner: InMemFs::new(),
+                    events,
+                    put_permits: Mutex::new(put_permits_rx),
+                },
+                put_permits_tx,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Dfs for ControlledPutDfs {
+        async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
+            self.inner.exists(file_id, opts).await
+        }
+
+        async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
+            self.inner.size(file_id, opts).await
+        }
+
+        async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
+            self.inner.read_file(file_id, opts).await
+        }
+
+        async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
+            self.inner.create(file_id, data, opts).await
+        }
+
+        async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
+            self.inner.remove(file_id, file_len, opts).await;
+        }
+
+        async fn permanently_remove(&self, file_id: u64, opts: Options) -> dfs::Result<()> {
+            self.inner.permanently_remove(file_id, opts).await
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            self.inner.get_runtime()
+        }
+
+        fn get_prefix(&self) -> String {
+            self.inner.get_prefix()
+        }
+
+        async fn put_object(&self, key: String, data: Bytes, file_name: String) -> dfs::Result<()> {
+            let _ = self.events.send(PublishEvent::PutStarted);
+            self.put_permits
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|err| dfs::Error::Other(format!("timed out waiting for PUT: {err}")))?;
+            self.inner.put_object(key, data, file_name).await
+        }
     }
 
     fn test_dependency(file_type: FileType, file_id: u64) -> FileDependency {
@@ -1510,6 +1623,98 @@ mod tests {
             NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS.get_sample_count()
                 > rfengine_write_count
         );
+        worker.stop();
+    }
+
+    #[test]
+    fn test_flush_waits_for_staged_advances_behind_active_publish() {
+        let (engines, _dir) = new_test_engines();
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (dfs, put_permits) = ControlledPutDfs::new(event_tx.clone());
+        let mut worker = tikv_util::worker::LazyWorker::new("test-flush-publish-barrier-worker");
+        let scheduler = worker.scheduler();
+        let runner = RaftLogExportRunner::new(
+            engines.raft.clone(),
+            engines.kv.clone(),
+            Arc::new(dfs),
+            pd,
+            1,
+            256 * 1024 * 1024,
+            None,
+            scheduler.clone(),
+            test_router(),
+        );
+        assert!(worker.start_with_timer(runner));
+        let mut advance = ExportAdvance {
+            region_id: 1,
+            peer_id: 1,
+            durable_commit_index: RAFT_INIT_LOG_INDEX,
+        };
+
+        // Start publishing the initial baseline and hold its DFS PUT active.
+        scheduler
+            .schedule_force(RaftLogExportTask::Advance(advance))
+            .unwrap();
+        let (initial_flush_tx, initial_flush_rx) = std::sync::mpsc::channel();
+        scheduler
+            .schedule_force(RaftLogExportTask::Flush(Box::new(move |result| {
+                initial_flush_tx.send(result).unwrap();
+            })))
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PublishEvent::PutStarted
+        ));
+
+        // Stage a later entry behind the active PUT, then request another flush.
+        let next_index = RAFT_INIT_LOG_INDEX + 1;
+        let mut entry = Entry::default();
+        entry.index = next_index;
+        entry.term = 1;
+        entry.data = b"staged behind active publication".to_vec().into();
+        let mut wb = rfengine::WriteBatch::new();
+        wb.append_raft_log(advance.peer_id, advance.region_id, 0, &entry);
+        engines.raft.write(wb).unwrap();
+        advance.durable_commit_index = next_index;
+        scheduler
+            .schedule_force(RaftLogExportTask::Advance(advance))
+            .unwrap();
+        scheduler
+            .schedule_force(RaftLogExportTask::Flush(Box::new(move |result| {
+                event_tx.send(PublishEvent::FlushFinished(result)).unwrap();
+            })))
+            .unwrap();
+
+        // Completing the first PUT must start a second PUT before the flush returns.
+        put_permits.send(()).unwrap();
+        initial_flush_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            PublishEvent::PutStarted => {}
+            PublishEvent::FlushFinished(result) => {
+                panic!(
+                    "flush completed before publishing staged advances: {:?}",
+                    result
+                );
+            }
+        }
+        assert!(matches!(
+            event_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        put_permits.send(()).unwrap();
+        match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            PublishEvent::FlushFinished(result) => result.unwrap(),
+            PublishEvent::PutStarted => panic!("unexpected third segment publication"),
+        }
+        let state = load_export_state(&engines.raft, advance.peer_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.exported_index, next_index);
         worker.stop();
     }
 

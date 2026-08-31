@@ -496,6 +496,10 @@ Optional committed-log export.
   multi-Region segment. A publish freezes only that segment while later
   `Advance` tasks stage the next one. A full segment publishes automatically;
   committed-log backup explicitly flushes the current partial segment.
+- `Flush` is a barrier for every `Advance` the export worker handled before
+  it. If a publish is already active and later advances have staged another
+  partial segment, the callback waits for that segment to be published and
+  made visible in rfengine as well.
 - Region preparation runs serially on the export worker. Segment PUT runs as
   an async DFS job, so neither path blocks the Raft loop.
 - Segment objects are garbage-collected by an external service. The exporter
