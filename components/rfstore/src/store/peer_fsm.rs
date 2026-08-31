@@ -732,7 +732,11 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_delete_prefix(region_version, prefix, callback),
             CasualMessage::IngestFiles { cs, callback } => self.on_ingest_files(cs, callback),
-            CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
+            CasualMessage::RestoreShard {
+                cs,
+                expected_conf_ver,
+                callback,
+            } => self.on_restore_shard(cs, expected_conf_ver, callback),
             CasualMessage::TriggerTrimOverBound(parameter) => {
                 self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter)
             }
@@ -3937,7 +3941,12 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    pub(crate) fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_restore_shard(
+        &mut self,
+        mut cs: kvenginepb::ChangeSet,
+        expected_conf_ver: Option<u64>,
+        callback: Callback,
+    ) {
         let tag = self.peer.tag();
         let region = self.peer.get_preprocessed_region();
 
@@ -3977,6 +3986,18 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.clone()],
             )));
             return;
+        }
+        if let Some(expected_conf_ver) = expected_conf_ver {
+            let actual_conf_ver = region.get_region_epoch().get_conf_ver();
+            if actual_conf_ver != expected_conf_ver
+                || self.fsm.peer.raft_group.raft.has_pending_conf()
+            {
+                callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                    "restore_shard conf version fence".to_owned(),
+                    vec![region.clone()],
+                )));
+                return;
+            }
         }
 
         let shard = match self.ctx.global.engines.kv.get_shard(self.region_id()) {
