@@ -146,9 +146,14 @@ impl IaFile {
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.meta_offset() as u64;
+        let table_size = table_meta_off
+            .checked_add(meta_size)
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or(Error::InvalidFileSize)?;
+        footer.validate_offsets(table_size)?;
         let mut f = Self {
             id,
-            size: table_meta_off + meta_size,
+            size: table_size as u64,
             ftype: FileType::Sst,
             table_meta_off,
             segment_offsets: vec![],

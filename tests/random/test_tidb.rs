@@ -119,6 +119,8 @@ pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE
 pub(crate) const ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY: &str = "ENABLE_COLUMNAR_VECTOR_WORKLOAD";
 pub(crate) const ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY: &str =
     "ENABLE_COLUMNAR_FULLTEXT_WORKLOAD";
+pub(crate) const ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY: &str =
+    "ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD";
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -446,6 +448,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
         conf.kvengine.build_fts_index = true;
+        // The random-test switch enables the new multi-column workload, while
+        // the kvengine knob keeps the legacy field layout when set to true.
+        conf.kvengine.fts_new_index_use_legacy_field_layout =
+            !switches.enable_columnar_multi_column_fulltext_workload;
         conf.kvengine.fts_build_options.l0_file_max_size = ReadableSize::kb(512);
         conf.kvengine.fts_build_options.l1_file_max_size = ReadableSize::kb(512);
         conf.kvengine.fts_build_options.min_l2_lp_size = ReadableSize::kb(256);
@@ -618,6 +624,7 @@ pub(crate) fn prepare_workloads(
             switches.vector_common_handle,
             switches.enable_columnar_vector_workload,
             switches.enable_columnar_fulltext_workload,
+            switches.enable_columnar_multi_column_fulltext_workload,
         )));
     }
     runtime
@@ -1153,6 +1160,7 @@ pub(crate) struct Switches {
     pub enable_columnar_partition_workload: bool,
     pub enable_columnar_vector_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
+    pub enable_columnar_multi_column_fulltext_workload: bool,
     pub enable_blob: bool,
     pub enable_tikv_cdc: bool,
 
@@ -1198,6 +1206,8 @@ impl Switches {
         let enable_columnar_vector_workload = env_switch(ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY);
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
+        let enable_columnar_multi_column_fulltext_workload =
+            env_switch_opt(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY, 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
 
@@ -1236,6 +1246,7 @@ impl Switches {
             enable_columnar_partition_workload,
             enable_columnar_vector_workload,
             enable_columnar_fulltext_workload,
+            enable_columnar_multi_column_fulltext_workload,
             enable_blob,
             enable_tikv_cdc,
             rep_log_level,

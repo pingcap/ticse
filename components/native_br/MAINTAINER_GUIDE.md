@@ -545,9 +545,21 @@ that are needed to resolve committed transactions.
 
 `online_snapshot.rs` supplies a live-source adapter for near-current branches.
 It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
-the selected `branch_ts`, prepares only current leader Stores with the existing
-backup-ts barrier, and captures every source Region from its leader. A leader
-transfer lazily prepares another initially fenced Store before retrying capture.
+the selected `branch_ts`, and holds a source-keyspace `schedule=deny` lease
+while it discovers the source topology, prepares the empty target, and captures
+every source Region from its leader. Installing the rule does not
+cancel operators that PD already accepted: the adapter snapshots active
+operators before its first Region scan, waits only for merge or peer-movement
+operators whose Region IDs occur in that scan, and then rescans the source
+keyspace. Unrelated-keyspace, leader-only, and split operators do not block
+capture. After that stable scan, the target's `schedule=deny` lease is installed
+before a lightweight plan splits and places the empty target once under both
+scheduling guards. Only then does the adapter prepare current leader Stores
+with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
+another initially fenced Store before retrying capture. A Region split discards
+the partial capture and re-captures the refined Region set at the same
+`branch_ts`; a disappeared old boundary, range-crossing merge, or other
+non-split epoch change fails the attempt.
 Fence acquisition records all TiKV Store IDs known to PD, including tombstones.
 If a new Store ID appears before capture completes or before final retention
 completes, the attempt fails and retries from scratch. The fenced Store set is
@@ -569,9 +581,11 @@ unresolved txn-file locks, while committed txn files attached to WRITE_CF
 memtables remain in the V3 memtable payload. Captured memtables are installed
 directly in KVEngine shards; their shard metadata remains owned by
 `MetaApplier` until the shared flush completes. From `LockResolver` onward, the
-normal flush, truncation, target alignment, `RestoreShard`, and retain pipeline
-is reused. One in-memory hard deadline covers capture through final retention;
-it is never persisted.
+normal flush, truncation, final target reconciliation, `RestoreShard`, and
+retain pipeline is reused. The final reconciliation is normally a no-op, but it
+splits and replaces descendants if the source topology refined during capture.
+One in-memory hard deadline covers pre-capture target preparation through final
+retention; it is never persisted.
 The online adapter does not clear or rebuild schema, vector, or FTS metadata;
 timestamp correctness for those structures remains in the restore path shared
 with PITR.
@@ -581,10 +595,34 @@ target files remain readable with the restored shard properties. In-place
 Normal/PITR restore keeps its established behavior of patching the target only
 for exported metadata encryption.
 
+Before capture, online restore installs the target scheduling guard and then
+attempts once to align target voters with source voter Stores under both guards,
+tolerating a configured number of unaligned voters. Before the first
+`RestoreShard`, it reconciles capture-time source splits under the target guard.
+Region metadata checks and placement submissions use bounded concurrency;
+`online-snapshot-placement-concurrency` defaults to 64. Each placement round
+shares one active-operator snapshot and retains per-Region submission backoff.
+The observed voter Store set alone defines convergence; while it does not match,
+any active operator suppresses a conflicting submission. Preferred leader
+placement remains best effort. A target-keyspace
+`schedule=deny` lease is held from the pre-capture reconciliation
+through the last successful `RestoreShard`. A transient renewal failure is tolerated only until the last
+conservatively acknowledged TTL expires; crossing that deadline is terminal for
+the attempt. Each online `RestoreShard` also fences the target Region's
+`conf_ver` at the leader and rejects an already pending configuration change.
+Version-only changes are reconciled only when the current topology is a
+split-only refinement of the failed request range; merges and configuration
+changes fail the attempt. Disk-full retries keep placement unchanged instead of
+scattering Regions under this fence.
+
 After target restore, a second metadata-only source dump enumerates current
 typed file references, including txn chunks from `TXN_FILE_REF`. The retain
 filter processes only `R_target - S_source`; any dump or coverage validation
-error safely falls back to all of `R_target`.
+error safely falls back to all of `R_target`. Final retain also skips files
+whose TSO-based file IDs are less than fifteen minutes old. Production DFS GC
+enforces a thirty-minute minimum start-time safety interval, leaving another
+fifteen minutes for clock drift and operational delay. Test-only DFS GC profiles
+may use a shorter interval.
 
 ### Region pre-splitting and scatter
 
@@ -600,6 +638,9 @@ The logic uses two levels:
 
 Scatter is best-effort:
 - Failure to scatter is not fatal but may lead to temporary hotspots.
+- Online snapshot restore disables this coarse scatter because each split pass
+  is followed by exact source-voter placement; scatter operators would only
+  conflict with and delay that placement.
 
 ### Alignment of backup shards to target regions
 
@@ -657,6 +698,11 @@ Each snapshot is sent to the **current leader** of the region:
 
 Concurrency is controlled by a semaphore to limit in-flight requests.
 This prevents excessive memory and network usage.
+If one request returns a terminal error, the batch prevents queued requests
+from starting but does not abort requests that may already have reached a
+Store. It keeps the scheduling lease active and drains every spawned task
+before returning the error, so a persisted terminal restore state means no
+local batch task from the failed attempt is still running.
 
 ### Throughput throttling (optional)
 
