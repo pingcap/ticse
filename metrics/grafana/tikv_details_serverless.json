@@ -68808,7 +68808,7 @@
           },
           "gridPos": {
             "h": 7,
-            "w": 12,
+            "w": 8,
             "x": 0,
             "y": 0
           },
@@ -68941,8 +68941,8 @@
           },
           "gridPos": {
             "h": 7,
-            "w": 12,
-            "x": 12,
+            "w": 8,
+            "x": 8,
             "y": 0
           },
           "height": null,
@@ -69070,6 +69070,139 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The CPU soft limit selected by backup auto throttling",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 16,
+            "y": 0
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 500,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((\n    tikv_backup_softlimit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}}",
+              "metric": "",
+              "query": "((\n    tikv_backup_softlimit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Backup Auto Throttle Limit",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "percentunit",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
           "description": null,
           "editable": true,
           "error": false,
@@ -69097,7 +69230,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 500,
+          "id": 501,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69230,7 +69363,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 501,
+          "id": 502,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69370,7 +69503,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 502,
+          "id": 503,
           "interval": null,
           "legend": {
             "show": false
@@ -69475,7 +69608,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 503,
+          "id": 504,
           "interval": null,
           "legend": {
             "show": false
@@ -69573,7 +69706,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 504,
+          "id": 505,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69728,7 +69861,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 505,
+          "id": 506,
           "interval": null,
           "legend": {
             "show": false
@@ -69833,7 +69966,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 506,
+          "id": 507,
           "interval": null,
           "legend": {
             "show": false
@@ -69938,7 +70071,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 507,
+          "id": 508,
           "interval": null,
           "legend": {
             "show": false
@@ -70036,7 +70169,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 508,
+          "id": 509,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70206,7 +70339,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 509,
+          "id": 510,
           "interval": null,
           "legend": {
             "show": false
@@ -70304,7 +70437,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 510,
+          "id": 511,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70505,7 +70638,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 511,
+          "id": 512,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70706,7 +70839,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 512,
+          "id": 513,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70839,7 +70972,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 513,
+          "id": 514,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70972,7 +71105,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 514,
+          "id": 515,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71122,7 +71255,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 515,
+          "id": 516,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71255,7 +71388,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 516,
+          "id": 517,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71388,7 +71521,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 517,
+          "id": 518,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71589,7 +71722,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 518,
+          "id": 519,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71722,7 +71855,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 519,
+          "id": 520,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71862,7 +71995,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 520,
+          "id": 521,
           "interval": null,
           "legend": {
             "show": false
@@ -71967,7 +72100,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 521,
+          "id": 522,
           "interval": null,
           "legend": {
             "show": false
@@ -72072,7 +72205,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 522,
+          "id": 523,
           "interval": null,
           "legend": {
             "show": false
@@ -72177,7 +72310,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 523,
+          "id": 524,
           "interval": null,
           "legend": {
             "show": false
@@ -72282,7 +72415,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 524,
+          "id": 525,
           "interval": null,
           "legend": {
             "show": false
@@ -72387,7 +72520,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 525,
+          "id": 526,
           "interval": null,
           "legend": {
             "show": false
@@ -72492,7 +72625,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 526,
+          "id": 527,
           "interval": null,
           "legend": {
             "show": false
@@ -72590,7 +72723,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 527,
+          "id": 528,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72738,7 +72871,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 528,
+          "id": 529,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72871,7 +73004,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 529,
+          "id": 530,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73004,7 +73137,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 530,
+          "id": 531,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73152,7 +73285,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 531,
+          "id": 532,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73288,7 +73421,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 532,
+      "id": 533,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -73340,7 +73473,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 533,
+          "id": 534,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73437,7 +73570,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 534,
+          "id": 535,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73513,7 +73646,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 535,
+          "id": 536,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73589,7 +73722,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 536,
+          "id": 537,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73665,7 +73798,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 537,
+          "id": 538,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73741,7 +73874,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 538,
+          "id": 539,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73817,7 +73950,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 539,
+          "id": 540,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73893,7 +74026,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 540,
+          "id": 541,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -73972,7 +74105,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 541,
+          "id": 542,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74122,7 +74255,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 542,
+          "id": 543,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74255,7 +74388,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 543,
+          "id": 544,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74388,7 +74521,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 544,
+          "id": 545,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74521,7 +74654,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 545,
+          "id": 546,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74654,7 +74787,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 546,
+          "id": 547,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74802,7 +74935,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 547,
+          "id": 548,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74935,7 +75068,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 548,
+          "id": 549,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75068,7 +75201,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 549,
+          "id": 550,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75234,7 +75367,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 550,
+          "id": 551,
           "interval": null,
           "legend": {
             "show": false
@@ -75339,7 +75472,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 551,
+          "id": 552,
           "interval": null,
           "legend": {
             "show": false
@@ -75444,7 +75577,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 552,
+          "id": 553,
           "interval": null,
           "legend": {
             "show": false
@@ -75549,7 +75682,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 553,
+          "id": 554,
           "interval": null,
           "legend": {
             "show": false
@@ -75654,7 +75787,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 554,
+          "id": 555,
           "interval": null,
           "legend": {
             "show": false
@@ -75759,7 +75892,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 555,
+          "id": 556,
           "interval": null,
           "legend": {
             "show": false
@@ -75864,7 +75997,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 556,
+          "id": 557,
           "interval": null,
           "legend": {
             "show": false
@@ -75969,7 +76102,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 557,
+          "id": 558,
           "interval": null,
           "legend": {
             "show": false
@@ -76067,7 +76200,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 558,
+          "id": 559,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76200,7 +76333,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 559,
+          "id": 560,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76333,7 +76466,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 560,
+          "id": 561,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76466,7 +76599,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 561,
+          "id": 562,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76599,7 +76732,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 562,
+          "id": 563,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76732,7 +76865,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 563,
+          "id": 564,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76865,7 +76998,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 564,
+          "id": 565,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76998,7 +77131,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 565,
+          "id": 566,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77138,7 +77271,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 566,
+          "id": 567,
           "interval": null,
           "legend": {
             "show": false
@@ -77243,7 +77376,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 567,
+          "id": 568,
           "interval": null,
           "legend": {
             "show": false
@@ -77341,7 +77474,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 568,
+          "id": 569,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77474,7 +77607,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 569,
+          "id": 570,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77607,7 +77740,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 570,
+          "id": 571,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77740,7 +77873,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 571,
+          "id": 572,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77873,7 +78006,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 572,
+          "id": 573,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78006,7 +78139,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 573,
+          "id": 574,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78142,7 +78275,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 574,
+      "id": 575,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -78181,7 +78314,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 575,
+          "id": 576,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78329,7 +78462,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 576,
+          "id": 577,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78462,7 +78595,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 577,
+          "id": 578,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78595,7 +78728,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 578,
+          "id": 579,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78731,7 +78864,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 579,
+      "id": 580,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -78770,7 +78903,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 580,
+          "id": 581,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78903,7 +79036,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 581,
+          "id": 582,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79036,7 +79169,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 582,
+          "id": 583,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79169,7 +79302,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 583,
+          "id": 584,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79302,7 +79435,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 584,
+          "id": 585,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79435,7 +79568,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 585,
+          "id": 586,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79568,7 +79701,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 586,
+          "id": 587,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79704,7 +79837,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 587,
+      "id": 588,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -79743,7 +79876,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 588,
+          "id": 589,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79876,7 +80009,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 589,
+          "id": 590,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80009,7 +80142,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 590,
+          "id": 591,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80157,7 +80290,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 591,
+          "id": 592,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80290,7 +80423,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 592,
+          "id": 593,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80423,7 +80556,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 593,
+          "id": 594,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80556,7 +80689,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 594,
+          "id": 595,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80689,7 +80822,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 595,
+          "id": 596,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80822,7 +80955,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 596,
+          "id": 597,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80955,7 +81088,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 597,
+          "id": 598,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81088,7 +81221,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 598,
+          "id": 599,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81221,7 +81354,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 599,
+          "id": 600,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81354,7 +81487,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 600,
+          "id": 601,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81487,7 +81620,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 601,
+          "id": 602,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81635,7 +81768,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 602,
+          "id": 603,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81783,7 +81916,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 603,
+          "id": 604,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81931,7 +82064,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 604,
+          "id": 605,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82079,7 +82212,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 605,
+          "id": 606,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82212,7 +82345,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 606,
+          "id": 607,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82360,7 +82493,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 607,
+          "id": 608,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82493,7 +82626,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 608,
+          "id": 609,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82626,7 +82759,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 609,
+          "id": 610,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82759,7 +82892,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 610,
+          "id": 611,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82907,7 +83040,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 611,
+          "id": 612,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83055,7 +83188,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 612,
+          "id": 613,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83203,7 +83336,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 613,
+          "id": 614,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83351,7 +83484,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 614,
+          "id": 615,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83484,7 +83617,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 615,
+          "id": 616,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83620,7 +83753,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 616,
+      "id": 617,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -83659,7 +83792,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 617,
+          "id": 618,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83792,7 +83925,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 618,
+          "id": 619,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83925,7 +84058,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 619,
+          "id": 620,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84058,7 +84191,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 620,
+          "id": 621,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84191,7 +84324,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 621,
+          "id": 622,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84327,7 +84460,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 622,
+      "id": 623,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -84366,7 +84499,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 623,
+          "id": 624,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84567,7 +84700,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 624,
+          "id": 625,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84703,7 +84836,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 625,
+      "id": 626,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -84742,7 +84875,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 626,
+          "id": 627,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84875,7 +85008,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 627,
+          "id": 628,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85017,7 +85150,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 628,
+          "id": 629,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85189,7 +85322,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 629,
+          "id": 630,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85390,7 +85523,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 630,
+          "id": 631,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85591,7 +85724,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 631,
+          "id": 632,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85792,7 +85925,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 632,
+          "id": 633,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85993,7 +86126,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 633,
+          "id": 634,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86129,7 +86262,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 634,
+      "id": 635,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -86168,7 +86301,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 635,
+          "id": 636,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86301,7 +86434,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 636,
+          "id": 637,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86434,7 +86567,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 637,
+          "id": 638,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86567,7 +86700,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 638,
+          "id": 639,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86700,7 +86833,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 639,
+          "id": 640,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86898,7 +87031,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 640,
+          "id": 641,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,

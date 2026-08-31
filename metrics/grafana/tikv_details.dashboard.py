@@ -8605,6 +8605,19 @@ def BackupImport() -> RowPanel:
             label_selector='name=~"(b.*k.*w.*k.*|backup_io)"',
             by_labels=["instance", "name"],
         )
+        + [
+            graph_panel(
+                title="Backup Auto Throttle Limit",
+                description="The CPU soft limit selected by backup auto throttling",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_backup_softlimit"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            )
+        ]
     )
     layout.row(
         [
