@@ -1087,6 +1087,7 @@ fn flush_idle_raft_write_batch(
     raft_wb: &mut WriteBatch,
     raft_wb_entry_trackers: &mut Vec<Vec<TimeTracker>>,
     metrics: &mut StoreWriteMetrics,
+    last_raft_append_success_at_millis: &AtomicU64,
 ) {
     let mut trackers = mem::take(raft_wb_entry_trackers);
     if !raft_wb.is_empty() {
@@ -1094,6 +1095,7 @@ fn flush_idle_raft_write_batch(
         observe_before_write(&mut trackers, metrics, StdInstant::now());
         let wb = mem::take(raft_wb);
         engine.write(wb).unwrap();
+        last_raft_append_success_at_millis.fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
         observe_write_end(&mut trackers, metrics, StdInstant::now());
     }
     metrics.flush();
@@ -1568,6 +1570,7 @@ impl RaftIdleWorker {
                 &mut self.ctx.raft_wb,
                 &mut self.ctx.raft_wb_entry_trackers,
                 &mut self.metrics,
+                &self.ctx.global.last_raft_append_success_at_millis,
             );
             let process_duration = loop_start.saturating_elapsed();
             if self.ctx.global.trans_idle.need_flush() {
@@ -1660,11 +1663,19 @@ mod tests {
         let mut raft_wb = WriteBatch::new();
         let mut trackers = vec![vec![], vec![]];
         let mut metrics = StoreWriteMetrics::new(false);
+        let last_success_at = AtomicU64::new(0);
 
-        flush_idle_raft_write_batch(&engine, &mut raft_wb, &mut trackers, &mut metrics);
+        flush_idle_raft_write_batch(
+            &engine,
+            &mut raft_wb,
+            &mut trackers,
+            &mut metrics,
+            &last_success_at,
+        );
 
         assert!(raft_wb.is_empty());
         assert!(trackers.is_empty());
+        assert_eq!(last_success_at.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1683,11 +1694,19 @@ mod tests {
         );
         let mut trackers = vec![vec![TimeTracker::default()]];
         let mut metrics = StoreWriteMetrics::new(true);
+        let last_success_at = AtomicU64::new(0);
 
-        flush_idle_raft_write_batch(&engine, &mut raft_wb, &mut trackers, &mut metrics);
+        flush_idle_raft_write_batch(
+            &engine,
+            &mut raft_wb,
+            &mut trackers,
+            &mut metrics,
+            &last_success_at,
+        );
 
         assert!(raft_wb.is_empty());
         assert!(trackers.is_empty());
+        assert_ne!(last_success_at.load(Ordering::Relaxed), 0);
         assert_eq!(engine.get_raft_entry(1, 1).unwrap().index, 1);
     }
 

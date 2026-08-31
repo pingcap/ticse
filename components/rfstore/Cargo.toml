@@ -31,7 +31,6 @@ encryption = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
-file_system = { workspace = true }
 fs2 = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
@@ -85,6 +84,7 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 yatp = { workspace = true }
 
 [dev-dependencies]
+file_system = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 rstest = { workspace = true }
 security = { workspace = true }

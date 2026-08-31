@@ -283,6 +283,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            last_raft_append_success_at_millis,
             busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
@@ -413,7 +414,7 @@ impl RaftBatchSystem {
             .map(|dir| {
                 FailFastTarget::raft_wal(
                     dir.to_path_buf(),
-                    last_raft_append_success_at_millis.clone(),
+                    ctx.last_raft_append_success_at_millis.clone(),
                 )
             })
             .collect::<Vec<_>>();
@@ -452,7 +453,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
             ctx.cfg.value().waterfall_metrics,
-            last_raft_append_success_at_millis,
+            ctx.last_raft_append_success_at_millis.clone(),
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -1193,6 +1194,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) last_raft_append_success_at_millis: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
 }
 

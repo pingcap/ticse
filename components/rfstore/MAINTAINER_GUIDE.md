@@ -1176,16 +1176,16 @@ Why drops are explicit.
   condition.
 - Without a secondary WAL, all fail-fast targets share one probe thread. With
   a secondary WAL, both sync WAL dirs are probed serially on one WAL thread,
-  while raft-data and kv targets share a second thread. Successful
-  `rfengine.persist` progress vetoes either WAL probe because either writer can
-  preserve availability.
+  while raft-data and kv targets share a second thread. Successful sync-WAL
+  persistence from either the main or idle Raft worker vetoes either WAL probe
+  because either writer can preserve availability.
 - When kvengine local dirs live on mounts independent from rfengine, rfstore
   also probes those kv dirs separately with a write+sync pattern, and only
   accepts recent same-dir local publish progress as a veto.
 - Fail-fast target wiring is intentionally symmetric at the monitor boundary:
   each target carries a probe kind, probe dir, and an optional recent-progress
   veto timestamp. The timestamp source itself is still target-specific:
-  raft WAL uses successful `rfengine.persist`, kv uses same-dir local
+  raft WAL uses successful main/idle Raft persistence, kv uses same-dir local
   temp-file publish progress, and raft data uses successful async WAL sync.
 - A target cannot trigger fail-fast until its synthetic probe has succeeded at
   least once. Disabling and re-enabling the monitor clears that eligibility, so
