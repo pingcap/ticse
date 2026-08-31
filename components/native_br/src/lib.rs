@@ -16,7 +16,6 @@ pub mod packing;
 pub mod pd_meta;
 pub mod restore;
 pub mod restore_keyspace;
-pub mod rfengine_cache;
 mod tiflash;
 mod tikv;
 pub mod wal;
