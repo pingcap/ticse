@@ -907,6 +907,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let incoming_req_counter = counter_labels.as_ref().map(|(peer, conn)| {
             GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC.with_label_values(&[peer, conn])
         });
+        let outgoing_req_counter = counter_labels.as_ref().map(|(peer, conn)| {
+            GRPC_BATCH_COMMANDS_OUTGOING_REQUEST_COUNTER_VEC.with_label_values(&[peer, conn])
+        });
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
@@ -963,7 +966,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 while let Some(mut item) = response_retriever.next().await {
                     handle_measures_for_batch_commands(&mut item);
                     let mut response = item.batch_resp;
-                    GRPC_RESP_BATCH_COMMANDS_SIZE.observe(response.request_ids.len() as f64);
+                    let response_count = response.request_ids.len() as u64;
+                    GRPC_RESP_BATCH_COMMANDS_SIZE.observe(response_count as f64);
                     response.set_transport_layer_load(grpc_thread_load.total_load() as u64);
                     health_feedback_attacher.attach_if_needed(&mut response);
                     let post_send_begin = Instant::now_coarse();
@@ -972,6 +976,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC
                         .post_send
                         .observe(post_send_begin.saturating_elapsed_secs());
+                    if let Some(counter) = outgoing_req_counter.as_ref() {
+                        counter.inc_by(response_count);
+                    }
                 }
                 sink.close().await?;
                 GrpcResult::Ok(())
@@ -980,6 +987,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
             if let Some((peer, conn)) = cleanup_counter_labels.as_ref() {
                 let _ = GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC
+                    .remove_label_values(&[peer, conn]);
+                let _ = GRPC_BATCH_COMMANDS_OUTGOING_REQUEST_COUNTER_VEC
                     .remove_label_values(&[peer, conn]);
             }
             result

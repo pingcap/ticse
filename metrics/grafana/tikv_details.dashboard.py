@@ -1364,7 +1364,7 @@ def gRPC() -> RowPanel:
             ),
             graph_panel(
                 title="gRPC batch commands request count",
-                description="The incoming logical request rate of gRPC batch commands",
+                description="The incoming/outgoing logical request rate of gRPC batch commands",
                 yaxes=yaxes(left_format=UNITS.REQUESTS_PER_SEC),
                 targets=[
                     target(
@@ -1372,6 +1372,13 @@ def gRPC() -> RowPanel:
                             "tikv_grpc_batch_commands_incoming_request_total",
                         ),
                         legend_format="incoming",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_grpc_batch_commands_outgoing_request_total",
+                        ),
+                        legend_format="outgoing",
                         additional_groupby=True,
                     ),
                 ],
