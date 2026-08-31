@@ -46,6 +46,10 @@ use crate::{
     },
 };
 
+mod stats;
+
+pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
+
 /// Store ID used by the temporary rfengine built for committed-log restore.
 pub const COMMITTED_LOG_RESTORE_STORE_ID: u64 = 1;
 
@@ -753,8 +757,12 @@ pub fn load_committed_log_backup_meta(
         key,
         GetObjectOptions::default(),
     ))?;
+    decode_committed_log_backup_meta(&data)
+}
+
+fn decode_committed_log_backup_meta(data: &[u8]) -> Result<CommittedLogBackupMeta> {
     let mut meta = CommittedLogBackupMeta::new();
-    meta.merge_from_bytes(&data)
+    meta.merge_from_bytes(data)
         .map_err(|err| committed_log_error(format!("invalid manifest: {err}")))?;
     Ok(meta)
 }

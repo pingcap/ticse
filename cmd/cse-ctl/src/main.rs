@@ -8,6 +8,7 @@ mod backup;
 mod check_columnar;
 mod check_table;
 mod columnar;
+mod committed_log_stats;
 mod common;
 mod dfsgc;
 mod encryption;
@@ -45,6 +46,7 @@ use crate::{
     check_columnar::{CheckColumnarArgs, execute_check_columnar},
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
+    committed_log_stats::{CommittedLogStatsArgs, execute_committed_log_stats},
     dfsgc::{DfsGcArgs, execute_dfsgc},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
@@ -97,6 +99,9 @@ fn main() {
         }
         Stats(stats_arg) => {
             execute_stats(stats_arg);
+        }
+        CommittedLogStats(args) => {
+            execute_committed_log_stats(args);
         }
         ResolveLock(arg) => {
             execute_resolve_lock(arg);
@@ -239,6 +244,8 @@ pub enum Commands {
     UnpackBackup(UnpackBackupArgs),
     /// Stats s3 objects.
     Stats(StatsArgs),
+    /// Report committed-log backup and export segment storage statistics.
+    CommittedLogStats(CommittedLogStatsArgs),
     /// Resolve lock
     ResolveLock(ResolveLockArgs),
     /// CheckTable check data consistency on each table.
@@ -362,6 +369,13 @@ mod tests {
             cli.tls_override_values().unwrap_err(),
             "--ca-path, --cert-path, and --key-path must be set together"
         );
+    }
+
+    #[test]
+    fn test_cli_parses_committed_log_stats() {
+        let cli = Cli::parse_from(["cse-ctl", "committed-log-stats", "--concurrency", "2"]);
+
+        assert!(matches!(cli.command, Commands::CommittedLogStats(_)));
     }
 
     #[test]

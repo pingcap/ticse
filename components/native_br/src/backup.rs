@@ -34,6 +34,7 @@ use crate::{
 };
 
 const BACKUP_GC_SERVICE_NAME: &str = "native_br";
+pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
 // `BACKUP_SERVICE_SAFEPOINT_TTL` should not be too long, as failure of backup
 // will block GC.
 const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60); // 12 hour.
@@ -63,7 +64,7 @@ pub(crate) fn committed_log_backup_file_full_path(
     name: String,
     backup_ts: Option<u64>,
 ) -> String {
-    backup_file_full_path_in(prefix, "committed_log_backup", name, backup_ts)
+    backup_file_full_path_in(prefix, COMMITTED_LOG_BACKUP_DIR, name, backup_ts)
 }
 
 fn backup_file_full_path_in(

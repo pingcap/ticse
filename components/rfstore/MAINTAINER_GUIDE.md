@@ -498,6 +498,8 @@ Optional committed-log export.
   committed-log backup explicitly flushes the current partial segment.
 - Region preparation runs serially on the export worker. Segment PUT runs as
   an async DFS job, so neither path blocks the Raft loop.
+- Segment objects are garbage-collected by an external service. The exporter
+  does not own their GC lifecycle.
 - `raft_log_export_segment_size` is restart-only and defaults to 256 MiB.
   After the immutable PUT succeeds, all included `RegionExportState` records
   become visible in rfengine memory without issuing a standalone WAL sync.
@@ -518,10 +520,17 @@ Optional committed-log export.
 - Published export state is propagated to followers. Planned leader transfer
   also carries it in the pre-transfer request, and the target applies it before
   acknowledging the transfer.
-- Dependency metadata retains the original cluster file IDs. Raft-log GC is
-  fenced at the exported index and writes the current export state in the same
-  raft write batch as truncation, so persisted truncation never outruns it.
-  Export-state delivery retries truncation that was waiting on this fence.
+- The complete dependency set is the union of `dependency_objects` and the
+  snapshot objects directly referenced by the baseline. These two sources
+  generally should not overlap. Dependency metadata retains the original
+  cluster file IDs.
+- Dependencies will be exposed to the external GC service through an interface
+  that is not yet defined. The exporter may only record dependencies and must
+  never proactively archive any of these objects itself.
+- Raft-log GC is fenced at the exported index and writes the current export
+  state in the same raft write batch as truncation, so persisted truncation
+  never outruns it. Export-state delivery retries truncation that was waiting
+  on this fence.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
