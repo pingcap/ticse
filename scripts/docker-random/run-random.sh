@@ -2,6 +2,70 @@
 
 set -eu
 
+DOCKER_STOP_TIMEOUT=${DOCKER_STOP_TIMEOUT:-10}
+SHUTDOWN_EXIT_MARGIN=2
+if [ "$DOCKER_STOP_TIMEOUT" -le "$SHUTDOWN_EXIT_MARGIN" ]; then
+    echo "DOCKER_STOP_TIMEOUT must be greater than $SHUTDOWN_EXIT_MARGIN seconds" >&2
+    exit 1
+fi
+SHUTDOWN_GRACE_PERIOD=$((DOCKER_STOP_TIMEOUT - SHUTDOWN_EXIT_MARGIN))
+TEST_PID=""
+PENDING_SIGNAL=""
+PENDING_EXIT_CODE=""
+
+defer_terminate() {
+    if [ -z "$PENDING_SIGNAL" ]; then
+        PENDING_SIGNAL=$1
+        PENDING_EXIT_CODE=$2
+    fi
+}
+
+terminate() {
+    local signal=$1
+    local exit_code=$2
+    local kill_timer_pid
+
+    # Drop the traps so a repeated signal during cleanup cannot re-enter the handler.
+    trap - TERM INT
+    # Gate on the owned process group, not the leader alone: the leader may
+    # already be reaped while same-group cluster processes are still running.
+    if [ -n "$TEST_PID" ] && kill -0 -- "-$TEST_PID" 2>/dev/null; then
+        # Forward the signal to the test's whole process group (leading '-') so the
+        # test binary and the cluster processes it spawned shut down gracefully.
+        kill -s "$signal" -- "-$TEST_PID" 2>/dev/null || true
+        # Arm a dead-man's switch: SIGKILL the process group if it is still alive
+        # after the grace period.
+        (
+            sleep "$SHUTDOWN_GRACE_PERIOD"
+            kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+        ) &
+        kill_timer_pid=$!
+
+        # Wait for the main test binary to exit.
+        wait "$TEST_PID" 2>/dev/null || true
+        # Cluster children may outlive the test binary; poll until the whole
+        # process group is gone or the kill timer above has fired.
+        while kill -0 -- "-$TEST_PID" 2>/dev/null; do
+            if ! kill -0 "$kill_timer_pid" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
+        # Disarm the kill timer so it cannot fire a stray SIGKILL later.
+        kill "$kill_timer_pid" 2>/dev/null || true
+        wait "$kill_timer_pid" 2>/dev/null || true
+        # Last resort if anything in the group survived the timer's SIGKILL.
+        if kill -0 -- "-$TEST_PID" 2>/dev/null; then
+            kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+        fi
+    fi
+    # Exit with the conventional 128+signal code (143=TERM, 130=INT).
+    exit "$exit_code"
+}
+
+trap 'terminate TERM 143' TERM
+trap 'terminate INT 130' INT
+
 DOCKER_ID=$1
 TESTNAME=$2
 shift 2
@@ -54,6 +118,7 @@ ENABLE_COLUMNAR_DYNAMIC_WORKLOAD=1
 ENABLE_COLUMNAR_PARTITION_WORKLOAD=1
 ENABLE_COLUMNAR_VECTOR_WORKLOAD=1
 ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=1
+ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING="${ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD:--1}"
 ENABLE_BLOB=0
 ENABLE_CMEK=1
 
@@ -162,6 +227,12 @@ while [ $# -gt 0 ]; do
     --disable-columnar-fulltext-workload)
         ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=0
         ;;
+    --enable-columnar-multi-column-fulltext-workload)
+        ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING=1
+        ;;
+    --disable-columnar-multi-column-fulltext-workload)
+        ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING=0
+        ;;
     --enable-blob)
         ENABLE_BLOB=1
         ;;
@@ -249,6 +320,11 @@ export CDC_KEYSPACE_COUNT
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
     export TMPDIR="/random-tmp/$i"
+    if [ "$ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING" -lt 0 ]; then
+        export ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD=$((10#$i % 2))
+    else
+        export ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD="$ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING"
+    fi
     mkdir -p "$TMPDIR"
 
     if [ "$MEMORY_PROFILE" -eq 1 ]; then
@@ -261,19 +337,36 @@ for i in $(seq -w 1 100000); do
     # Random test get logs file path from env variable "LOG_FILE"
     export LOG_FILE="$CLUSTER_LOGS"/tikv.log
     export TEST_ID="$i"
-    /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
-
-    if [[ "$TESTNAME" =~ ^(with_tidb|upgrade|replication|cdc|pd_meta_watch_cache)$ ]]; then
-        pkill -9 -f "/tidb-server" || true
-        pkill -9 -f "/pd-server" || true
-        pkill -9 -f "/tikv-server" || true
-        pkill -9 -f "/tikv-worker" || true
-        pkill -9 -f "/tiflash/tiflash" || true
-        pkill -9 -f "/go-tpc" || true
-        pkill -9 -f "minio" || true
-        pkill -9 -f "/cdc" || true
-        pkill -9 -f "/rep-pd-server" || true
+    # Job control gives the workload an owned process group so PID 1 can signal
+    # and reap it without broadcasting to unrelated container processes.
+    PENDING_SIGNAL=""
+    PENDING_EXIT_CODE=""
+    trap 'defer_terminate TERM 143' TERM
+    trap 'defer_terminate INT 130' INT
+    set -m
+    /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 &
+    TEST_PID=$!
+    trap 'terminate TERM 143' TERM
+    trap 'terminate INT 130' INT
+    set +m
+    if [ -n "$PENDING_SIGNAL" ]; then
+        terminate "$PENDING_SIGNAL" "$PENDING_EXIT_CODE"
     fi
+    wait "$TEST_PID" || true
+    # The test leader can exit while cluster processes in its group are still
+    # running. Kill and drain the group before starting the next iteration.
+    kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+    for ((drain_attempt = 0; drain_attempt < SHUTDOWN_GRACE_PERIOD * 10; drain_attempt++)); do
+        if ! kill -0 -- "-$TEST_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    if kill -0 -- "-$TEST_PID" 2>/dev/null; then
+        echo "process group $TEST_PID survived SIGKILL after ${SHUTDOWN_GRACE_PERIOD}s" >&2
+        exit 1
+    fi
+    TEST_PID=""
 
     sync -d "$LOG"
     if grep -q 'TEST SUCCEED' "$LOG"; then

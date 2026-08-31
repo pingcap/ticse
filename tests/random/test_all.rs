@@ -21,7 +21,7 @@ use kvengine::{
     },
 };
 use load_data::task::LoadDataConfig;
-use native_br::{backup, restore::RestoreConfig, rfengine_cache::RfEngineCache};
+use native_br::{backup, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
@@ -108,7 +108,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     info!("switches: {:?}", switches);
 
     // Prepare.
-    let (temp_dir, oss, dfs_config) = if use_builtin_dfs {
+    let (_temp_dir, oss, dfs_config) = if use_builtin_dfs {
         prepare_builtin_dfs("builtin_")
     } else {
         prepare_dfs("oss_")
@@ -195,17 +195,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         lower_memory: switches.restore_lower_memory,
         ..Default::default()
     };
-    let rfengine_cache_dir = temp_dir.path().join("rfengine_cache");
-    let rfengine_cache = if switches.enable_rfengine_cache {
-        Some(RfEngineCache::new(
-            rfengine_cache_dir,
-            restore_config.clone(),
-            s3fs.clone(),
-            pd_client.clone(),
-        ))
-    } else {
-        None
-    };
     if !use_builtin_dfs {
         let object_cache = cluster.create_object_cache_randomly();
         let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
@@ -223,7 +212,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 limiter.clone(),
                 switches.enable_cmek,
                 TIMEOUT,
-                rfengine_cache.clone(),
                 cluster.tikv_worker_endpoints(),
                 pd_client.get_security_mgr(),
                 switches.online_snapshot_restore_ratio,
@@ -554,15 +542,16 @@ fn prepare_cluster(
         .pd(pd_wrapper)
         .build();
     let keyspace_manager = cluster.keyspace_manager().clone();
-    let pd_control_server = TestPdControlServer::start(runtime, move |keyspace_name| {
-        keyspace_manager
-            .get_all_keyspaces()
-            .into_iter()
-            .find_map(|keyspace_id| {
-                let keyspace = keyspace_manager.get_keyspace_meta(keyspace_id)?;
-                (keyspace.name() == keyspace_name).then_some(keyspace_id)
-            })
-    });
+    let pd_control_server =
+        TestPdControlServer::start(runtime, cluster.get_pd_client(), move |keyspace_name| {
+            keyspace_manager
+                .get_all_keyspaces()
+                .into_iter()
+                .find_map(|keyspace_id| {
+                    let keyspace = keyspace_manager.get_keyspace_meta(keyspace_id)?;
+                    (keyspace.name() == keyspace_name).then_some(keyspace_id)
+                })
+        });
     if !use_builtin_dfs {
         let worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT);
         cluster.start_tikv_workers(
@@ -774,7 +763,6 @@ pub(crate) struct Switches {
     pub enable_oss_chaos: bool,
     pub txn_check_backup_ts: bool,
     pub enable_value_cache: bool,
-    pub enable_rfengine_cache: bool,
     pub enable_blob: bool,
     pub enable_cmek: bool,
     pub restore_lower_memory: bool,
@@ -790,7 +778,6 @@ impl Switches {
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
-        let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_cmek = env_switch("ENABLE_CMEK");
         let lower_memory = rng.gen_bool(0.5);
@@ -812,7 +799,6 @@ impl Switches {
             enable_oss_chaos,
             txn_check_backup_ts,
             enable_value_cache,
-            enable_rfengine_cache,
             enable_blob,
             enable_cmek,
             restore_lower_memory: lower_memory,

@@ -32,7 +32,6 @@ use native_br::{
         ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
         restore_keyspace_with_cfg,
     },
-    rfengine_cache::RfEngineCache,
 };
 use pd_client::{PdClient, pd_control::PdControl};
 use serde::Deserialize;
@@ -802,7 +801,6 @@ pub(crate) struct BrContext {
     ///
     /// Speed is set to `f64::INFINITY` when disabled (zero overhead).
     global_limiter: Limiter,
-    rfengine_cache: Option<RfEngineCache>,
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
 }
 
@@ -1025,10 +1023,6 @@ impl BrContext {
             )?);
         }
 
-        // We need to register rfengine cache first, so when the instant backup is done
-        // and we fill the cache, the registered keyspace id can be used to load
-        // related rfengines to the cache.
-        self.register_rfengine_cache(keyspace_name, &restore_source)?;
         // Preserve the current data for PiTR while DFS workers maintain a continuous
         // recovery chain. When every worker is disabled, that guarantee is already
         // unavailable, so an instant backup would provide no additional protection.
@@ -1076,19 +1070,6 @@ impl BrContext {
             }
             RestoreSource::OnlineSnapshot => unreachable!("handled before instant backup"),
         };
-        let rfengine_cache = match (truncate_ts, instant_backup.as_deref()) {
-            (Some(ts), Some(instant_backup))
-                if instant_backup.safe_ts <= ts && ts <= instant_backup.backup_ts =>
-            {
-                self.fill_rfengine_cache(
-                    instant_backup.backup_file.name(),
-                    instant_backup.backup_ts,
-                );
-                self.rfengine_cache.clone()
-            }
-            _ => None,
-        };
-
         let restore_config = config.to_restore_config();
         Ok(restore_keyspace_with_cfg(
             restore_config,
@@ -1104,37 +1085,7 @@ impl BrContext {
             progress_reporter,
             self.object_cache.clone(),
             limiter,
-            rfengine_cache,
         )?)
-    }
-
-    fn register_rfengine_cache(
-        &self,
-        keyspace_name: &str,
-        restore_source: &RestoreSource,
-    ) -> Result<()> {
-        let Some(rfengine_cache) = self.rfengine_cache.as_ref() else {
-            return Ok(());
-        };
-        let utc_time = match restore_source {
-            RestoreSource::Pitr { point_in_time, .. } => point_in_time,
-            RestoreSource::Normal(_) | RestoreSource::OnlineSnapshot => return Ok(()),
-        };
-        let truncate_ts = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0).into_inner();
-        let keyspace = self.pd_client.load_keyspace(keyspace_name.to_owned())?;
-        rfengine_cache.register_keyspace(keyspace.get_id(), truncate_ts);
-        Ok(())
-    }
-
-    fn fill_rfengine_cache(&self, backup_name: &str, backup_ts: u64) {
-        let Some(rfengine_cache) = self.rfengine_cache.as_ref() else {
-            return;
-        };
-        if let Err(err) =
-            rfengine_cache.fill_cache(backup_name, backup_ts, self.object_cache.clone())
-        {
-            warn!("fail to fill rfengine cache: {:?}", err; "backup_name" => backup_name);
-        }
     }
 
     fn restore_keyspace(
@@ -1341,10 +1292,14 @@ pub struct NativeBrConfig {
     /// restore snapshots.
     pub restore_max_retry: usize,
     pub restore_coarse_split_regions_factor: usize,
+    pub online_snapshot_max_unaligned_voter_peers: usize,
     pub online_snapshot_attempt_timeout: ReadableDuration,
     /// Maximum number of source Regions captured concurrently by an online
     /// snapshot branch attempt.
     pub online_snapshot_capture_concurrency: usize,
+    /// Maximum number of target Regions aligned concurrently by an online
+    /// snapshot branch attempt.
+    pub online_snapshot_placement_concurrency: usize,
 
     /// The timeout for instant backup.
     pub instant_backup_timeout: ReadableDuration,
@@ -1370,9 +1325,6 @@ pub struct NativeBrConfig {
     pub restore_tolerate_err: bool,
     /// Whether restore may tolerate only explicitly supported transient errors.
     pub restore_strict_tolerate: bool,
-    /// Whether to use rfengine cache on restore.
-    pub retore_use_rfengine_cache: bool,
-
     pub restore_store_concurrency: usize,
     pub restore_concurrency_per_core: f64,
     pub restore_object_cache_capacity: AbsoluteOrPercentSize,
@@ -1404,9 +1356,13 @@ impl Default for NativeBrConfig {
             restore_timeout_pd_control: restore::DEFAULT_TIMEOUT_PD_CONTROL,
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             restore_coarse_split_regions_factor: 64,
+            online_snapshot_max_unaligned_voter_peers:
+                restore::DEFAULT_ONLINE_SNAPSHOT_MAX_UNALIGNED_VOTER_PEERS,
             online_snapshot_attempt_timeout: restore::DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT,
             online_snapshot_capture_concurrency:
                 restore::DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
+            online_snapshot_placement_concurrency:
+                restore::DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
             backup_batch_interval: ReadableDuration::secs(15),
@@ -1420,7 +1376,6 @@ impl Default for NativeBrConfig {
             backup_tolerate_err: false,
             restore_tolerate_err: false,
             restore_strict_tolerate: false,
-            retore_use_rfengine_cache: false,
             restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
             restore_concurrency_per_core: 1.0,
             restore_object_cache_capacity: 0.into(),
@@ -1497,17 +1452,6 @@ impl NativeBrManager {
                 .refill(Duration::from_millis(10))
                 .build()
         };
-        let rfengine_cache_dir = data_dir.join("rfengine_cache");
-        let rfengine_cache = if config.native_br.retore_use_rfengine_cache {
-            Some(RfEngineCache::new(
-                rfengine_cache_dir,
-                config.to_restore_config(),
-                dfs.clone(),
-                pd_client.clone(),
-            ))
-        } else {
-            None
-        };
         let mut context = BrContext {
             pd_client,
             dfs,
@@ -1520,7 +1464,6 @@ impl NativeBrManager {
             restore_concurrency,
             object_cache,
             global_limiter,
-            rfengine_cache,
             v1x_tasks: Default::default(),
         };
         if let Err(err) = context.init() {
@@ -2317,7 +2260,6 @@ pub mod v1x {
                         reporter,
                         br_cx.object_cache.clone(),
                         limiter,
-                        br_cx.rfengine_cache.clone(),
                     )
                 })
                 .await

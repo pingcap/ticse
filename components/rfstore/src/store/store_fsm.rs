@@ -87,12 +87,14 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
+const SPLIT_CHECK_PENDING_CAPACITY: usize = 1;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
@@ -248,11 +250,23 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let split_check_worker = Builder::new("split-check")
+            .thread_count(1)
+            .pending_capacity(SPLIT_CHECK_PENDING_CAPACITY)
+            .create();
+        let split_check_scheduler = SplitCheckScheduler::start(
+            &split_check_worker,
+            "split-check",
+            engines.kv.clone(),
+            self.router.clone(),
+        );
+
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
             read_worker,
+            split_check_worker,
             disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
@@ -270,6 +284,7 @@ impl RaftBatchSystem {
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
+            split_check_scheduler,
             read_scheduler,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
@@ -470,6 +485,7 @@ impl RaftBatchSystem {
         }
         self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
+        workers.split_check_worker.stop();
         // Wait all workers finish.
         workers.gc_worker.stop();
         workers.pd_worker.stop();
@@ -1129,6 +1145,7 @@ pub(crate) struct GlobalContext {
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
+    pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,

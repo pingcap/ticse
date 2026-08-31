@@ -2329,7 +2329,6 @@ dependencies = [
  "rand 0.8.5",
  "replication_worker",
  "resource_metering",
- "rfengine",
  "rfenginepb",
  "rfstore",
  "schema",
@@ -5549,7 +5548,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=059694ae4472276644613acccefa24cbc89d959f#059694ae4472276644613acccefa24cbc89d959f"
+source = "git+https://github.com/pingcap/kvproto.git?rev=9327469#9327469bb3ce7bec31507d3090b39d2127f019d3"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10502,6 +10501,7 @@ dependencies = [
  "pd_client",
  "raft",
  "security",
+ "serde",
  "serde_json",
  "slog",
  "slog-global",
@@ -11044,7 +11044,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "8.5.4"
+version = "26.3.99"
 dependencies = [
  "anyhow",
  "api_version",
@@ -12050,7 +12050,7 @@ version = "1.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
- "cfg-if 1.0.0",
+ "cfg-if 0.1.10",
  "rand 0.8.5",
  "static_assertions",
 ]

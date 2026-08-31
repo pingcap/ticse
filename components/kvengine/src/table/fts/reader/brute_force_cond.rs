@@ -320,6 +320,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[inline]
     fn debug_assert_scores_non_null(&self) {
         let score_col = &self.inner_block.columns[self.score_column_idx];

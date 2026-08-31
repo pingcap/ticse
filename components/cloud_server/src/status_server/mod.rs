@@ -3783,6 +3783,7 @@ impl StatusServer {
 
     async fn get_restore_shard_request(
         raw_req: Request<Body>,
+        expected_conf_ver: Option<u64>,
     ) -> hyper::Result<RestoreShardRequest> {
         let mut body = Vec::new();
         raw_req
@@ -3794,7 +3795,10 @@ impl StatusServer {
             .await?;
         let mut cs = kvenginepb::ChangeSet::default();
         cs.merge_from_bytes(&body).unwrap();
-        Ok(RestoreShardRequest { cs })
+        Ok(RestoreShardRequest {
+            cs,
+            expected_conf_ver,
+        })
     }
 
     async fn restore_shard(
@@ -3802,7 +3806,13 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let accept_pb = req.headers().is_accept_protobuf();
-        let req = Self::get_restore_shard_request(req).await?;
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let expected_conf_ver = match get_optional_uint_param(&query_pairs, "expected_conf_ver") {
+            Ok(value) => value,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+        let req = Self::get_restore_shard_request(req, expected_conf_ver).await?;
         let tag = tag_from_cs(&ctx.kvengine, &req.cs);
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", tag, req);
@@ -3848,6 +3858,7 @@ impl StatusServer {
             req.cs.get_shard_id(),
             CasualMessage::RestoreShard {
                 cs: req.cs,
+                expected_conf_ver: req.expected_conf_ver,
                 callback,
             },
         );
@@ -4410,6 +4421,18 @@ fn get_last_path_segment(path: &str) -> &str {
 
 fn get_uint_param(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>, key: &str) -> Option<u64> {
     query_pairs.get(key).and_then(|v| u64::from_str(v).ok())
+}
+
+fn get_optional_uint_param(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    key: &str,
+) -> std::result::Result<Option<u64>, String> {
+    query_pairs
+        .get(key)
+        .map(|value| {
+            u64::from_str(value).map_err(|_| format!("invalid {key}: expected an unsigned integer"))
+        })
+        .transpose()
 }
 
 fn get_online_snapshot_branch_ts(
@@ -5144,9 +5167,10 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
     }
 }
 
-// check if the client allow return response with gzip compression
-// the following logic is port from prometheus's golang:
-// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
+// Reports whether the client accepts gzip compression. Adapted from Prometheus:
+// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L367-L378
+// Copyright 2016 The Prometheus Authors
+// Modifications Copyright 2022 PingCAP, Inc.
 fn client_accept_gzip(req: &Request<Body>) -> bool {
     let encoding = req
         .headers()
@@ -5513,6 +5537,7 @@ impl StoresInfo {
 #[derive(Debug)]
 struct RestoreShardRequest {
     pub cs: kvenginepb::ChangeSet,
+    pub expected_conf_ver: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
@@ -5629,7 +5654,7 @@ mod tests {
         ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES, ONLINE_SNAPSHOT_MAX_TTL,
         ONLINE_SNAPSHOT_MEMORY_PERMITS, ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES,
         RestoreShardFenceRegistry, get_bounded_duration_param, get_first_path_segment,
-        online_snapshot_dump_concurrency, online_snapshot_memory_permits,
+        get_optional_uint_param, online_snapshot_dump_concurrency, online_snapshot_memory_permits,
         restore_shard_keyspace_id,
     };
     use crate::StatusServer;
@@ -5658,6 +5683,16 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(get_first_path_segment(input), expected);
         }
+    }
+
+    #[test]
+    fn test_get_optional_uint_param_rejects_malformed_value() {
+        let query_pairs = url::form_urlencoded::parse(b"expected_conf_ver=abc").collect();
+        let err = get_optional_uint_param(&query_pairs, "expected_conf_ver").unwrap_err();
+        assert_eq!(
+            err,
+            "invalid expected_conf_ver: expected an unsigned integer"
+        );
     }
 
     #[test]
