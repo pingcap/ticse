@@ -74,6 +74,20 @@ const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
 const UNIMPLEMENTED_MSG: &str = "not implemented";
 
+fn unix_timestamp_nanos(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
+}
+
+fn batch_commands_receive_delay_secs(client_send_time_ns: u64, now: SystemTime) -> Option<f64> {
+    if client_send_time_ns == 0 {
+        return None;
+    }
+
+    Some(nanos_to_secs(
+        unix_timestamp_nanos(now).saturating_sub(client_send_time_ns),
+    ))
+}
+
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
         if $snap.is_sync() {
@@ -896,6 +910,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             self.health_feedback_interval,
         );
         let request_handler = stream.try_for_each(move |mut req| {
+            if let Some(elapsed) =
+                batch_commands_receive_delay_secs(req.get_client_send_time_ns(), SystemTime::now())
+            {
+                GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC
+                    .receive_delay
+                    .observe(elapsed);
+            }
             let request_ids = req.take_request_ids();
             let requests: Vec<_> = req.take_requests().into();
             let queue = storage.get_readpool_queue_per_worker();
@@ -915,29 +936,29 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(request_handler.unwrap_or_else(|e| error!("batch_commands error"; "err" => %e)));
 
         let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
-        let response_retriever = BatchReceiver::new(
+        let mut response_retriever = BatchReceiver::new(
             rx,
             GRPC_MSG_MAX_BATCH_SIZE,
             MeasuredBatchResponse::default,
             collect_batch_resp,
         );
 
-        let mut response_retriever = response_retriever.map(move |mut item| {
-            handle_measures_for_batch_commands(&mut item);
-            let mut r = item.batch_resp;
-            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
-            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
-            health_feedback_attacher.attach_if_needed(&mut r);
-            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
-                r,
-                WriteFlags::default().buffer_hint(false),
-            ))
-        });
-
         let send_task = async move {
-            sink.send_all(&mut response_retriever).await?;
+            while let Some(mut item) = response_retriever.next().await {
+                handle_measures_for_batch_commands(&mut item);
+                let mut response = item.batch_resp;
+                GRPC_RESP_BATCH_COMMANDS_SIZE.observe(response.request_ids.len() as f64);
+                response.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+                health_feedback_attacher.attach_if_needed(&mut response);
+                let post_send_begin = Instant::now_coarse();
+                sink.send((response, WriteFlags::default().buffer_hint(false)))
+                    .await?;
+                GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC
+                    .post_send
+                    .observe(post_send_begin.saturating_elapsed_secs());
+            }
             sink.close().await?;
-            Ok(())
+            GrpcResult::Ok(())
         }
         .map_err(|e: grpcio::Error| {
             debug!("kv rpc failed";
@@ -2521,6 +2542,21 @@ mod tests {
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
+
+    #[test]
+    fn test_batch_commands_receive_delay_skips_missing_send_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(42);
+        assert_eq!(batch_commands_receive_delay_secs(0, now), None);
+    }
+
+    #[test]
+    fn test_batch_commands_receive_delay_uses_send_time() {
+        let send_time = Duration::from_secs(7).as_nanos() as u64;
+        let now = UNIX_EPOCH + Duration::from_secs(12);
+        let elapsed = batch_commands_receive_delay_secs(send_time, now).unwrap();
+
+        assert!((elapsed - 5.0).abs() < f64::EPSILON);
+    }
 
     #[test]
     fn test_poll_future_notify_with_slow_source() {
