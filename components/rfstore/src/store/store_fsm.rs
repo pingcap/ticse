@@ -1713,6 +1713,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     pub(crate) fn handle_msg(&mut self, msg: StoreMsg) -> Option<u64> {
+        let event_started_at = Instant::now_coarse();
         if let Some(region_id) = self.need_wake_up_idle(&msg) {
             // For idle regions, we can not handle the message directly.
             // By sending PeerMsg::StoreMsgForWakeup to the idle worker, the region
@@ -1723,6 +1724,11 @@ impl<'a> StoreMsgHandler<'a> {
             idle_sender
                 .send((region_id, Box::new(wake_up_msg)))
                 .unwrap();
+            self.ctx
+                .raft_metrics
+                .event_time
+                .store_msg
+                .observe(duration_to_sec(event_started_at.saturating_elapsed()));
             return None;
         }
         let mut apply_region = None;
@@ -1863,6 +1869,11 @@ impl<'a> StoreMsgHandler<'a> {
                 self.on_pd_heartbeat_tick();
             }
         }
+        self.ctx
+            .raft_metrics
+            .event_time
+            .store_msg
+            .observe(duration_to_sec(event_started_at.saturating_elapsed()));
         apply_region
     }
 
@@ -1882,17 +1893,35 @@ impl<'a> StoreMsgHandler<'a> {
         self.store.ticker.update_store_ticker(&self.ctx.cfg);
         self.store.ticker.tick_clock();
         if self.store.ticker.is_on_store_tick(STORE_TICK_PD_HEARTBEAT) {
+            let started_at = Instant::now_coarse();
             self.on_pd_heartbeat_tick();
+            self.ctx
+                .raft_metrics
+                .event_time
+                .pd_store_heartbeat
+                .observe(duration_to_sec(started_at.saturating_elapsed()));
         }
         if self
             .store
             .ticker
             .is_on_store_tick(STORE_TICK_UPDATE_GC_SAFE_POINT)
         {
+            let started_at = Instant::now_coarse();
             self.on_update_gc_safe_point();
+            self.ctx
+                .raft_metrics
+                .event_time
+                .update_gc_safe_point
+                .observe(duration_to_sec(started_at.saturating_elapsed()));
         }
         if self.store.ticker.is_on_store_tick(STORE_TICK_LOCAL_FILE_GC) {
+            let started_at = Instant::now_coarse();
             self.on_local_file_gc();
+            self.ctx
+                .raft_metrics
+                .event_time
+                .local_file_gc
+                .observe(duration_to_sec(started_at.saturating_elapsed()));
         }
         if self.ctx.cfg.aux_worker_count > 0 {
             let _ = self

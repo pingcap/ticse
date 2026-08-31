@@ -698,6 +698,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     #[allow(clippy::vec_box)]
     pub fn handle_msgs(&mut self, msgs: &mut Vec<Box<PeerMsg>>) {
+        let event_started_at = StdInstant::now();
         for m in msgs.drain(..) {
             match *m {
                 PeerMsg::RaftMessage(msg) => {
@@ -778,6 +779,11 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         }
+        self.ctx
+            .raft_metrics
+            .event_time
+            .peer_msg
+            .observe(event_started_at.elapsed().as_secs_f64());
     }
 
     fn on_casual_msg(&mut self, msg: CasualMessage) {
