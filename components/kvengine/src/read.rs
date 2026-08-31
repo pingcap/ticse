@@ -5506,7 +5506,7 @@ mod tests {
     use crate::{
         ChangeSet, DEL_PREFIXES_KEY, DeletePrefixes, ENCRYPTION_META_KEY, EXTRA_CF,
         GLOBAL_SHARD_END_KEY, IoType, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange,
-        TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
+        SnapAccess, TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, FileType, InMemFs},
