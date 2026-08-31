@@ -84,6 +84,10 @@ pub struct ColumnarRuntimeStats {
     pub rough_check_unknown_packs: u64,
     pub remote_segments: u64,
     pub total_segments: u64,
+    /// Late packs actually loaded while gathering selected L2 rows.
+    pub lm_late_packs_loaded: u64,
+    /// Selected L2 rows gathered from late packs (excludes eager sidecar rows).
+    pub lm_late_rows_gathered: u64,
 }
 
 impl ColumnarRuntimeStats {
@@ -109,6 +113,12 @@ impl ColumnarRuntimeStats {
             .saturating_add(other.rough_check_unknown_packs);
         self.remote_segments = self.remote_segments.saturating_add(other.remote_segments);
         self.total_segments = self.total_segments.saturating_add(other.total_segments);
+        self.lm_late_packs_loaded = self
+            .lm_late_packs_loaded
+            .saturating_add(other.lm_late_packs_loaded);
+        self.lm_late_rows_gathered = self
+            .lm_late_rows_gathered
+            .saturating_add(other.lm_late_rows_gathered);
     }
 
     fn clear_rough_check(&mut self) {
@@ -695,6 +705,13 @@ pub struct LateColumnReadStats {
     pub rows_gathered: u64,
 }
 
+impl LateColumnReadStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.packs_loaded = self.packs_loaded.saturating_add(other.packs_loaded);
+        self.rows_gathered = self.rows_gathered.saturating_add(other.rows_gathered);
+    }
+}
+
 /// Stable identity for an L2 row. `file_index` indexes the concat reader's
 /// snapshot-pinned file list, not its mutable current cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -895,6 +912,9 @@ impl HybridBatch {
     /// Materializes one late output column after TiFlash has evaluated the
     /// exact predicate over `early`. `l2_files` is indexed by stable
     /// `l2_reader_id`, then by the concat reader's stable `file_index`.
+    ///
+    /// Returned stats cover L2 deferred gathers only (eager sidecar rows are
+    /// not counted in `rows_gathered`).
     pub async fn materialize_selected_late_column(
         &self,
         plan: &HybridMaterializationPlan,
@@ -903,7 +923,7 @@ impl HybridBatch {
         schema: &Schema,
         l2_files: &[Vec<ColumnarFile>],
         encryption_key: Option<EncryptionKey>,
-    ) -> crate::table::Result<ColumnBuffer> {
+    ) -> crate::table::Result<(ColumnBuffer, LateColumnReadStats)> {
         self.validate()?;
         let col_info = schema.find_column_by_id(late_column_id).ok_or_else(|| {
             table::Error::Other(format!(
@@ -931,6 +951,7 @@ impl HybridBatch {
             values[selected_output_idx] = Some(value);
         }
 
+        let mut late_stats = LateColumnReadStats::default();
         for ((l2_reader_id, file_index), selected_slots) in &plan.deferred {
             let files = l2_files.get(*l2_reader_id as usize).ok_or_else(|| {
                 table::Error::Other("unknown L2 reader ID in materialization ref".to_string())
@@ -940,9 +961,10 @@ impl HybridBatch {
             })?;
             let mut accessor =
                 LateColumnAccessor::new(file, schema, late_column_id, encryption_key.clone())?;
-            accessor
+            let file_stats = accessor
                 .read_slots_into(selected_slots, &mut values)
                 .await?;
+            late_stats.merge(&file_stats);
         }
 
         let mut output = ColumnBuffer::new_from_col_info(col_info);
@@ -954,7 +976,7 @@ impl HybridBatch {
             })?;
             output.append(&value, 0, 1);
         }
-        Ok(output)
+        Ok((output, late_stats))
     }
 }
 
@@ -6606,7 +6628,7 @@ pub mod tests {
         );
 
         let plan = batch.build_materialization_plan(&[1; 8]).unwrap();
-        let late = block_on(batch.materialize_selected_late_column(
+        let (late, late_stats) = block_on(batch.materialize_selected_late_column(
             &plan,
             0,
             2,
@@ -6615,6 +6637,8 @@ pub mod tests {
             None,
         ))
         .unwrap();
+        assert!(late_stats.packs_loaded > 0);
+        assert_eq!(late_stats.rows_gathered, 8);
         for i in 0..8 {
             assert_eq!(late.get_value(i), Some(format!("v{i}").as_bytes()));
         }
@@ -6822,7 +6846,7 @@ pub mod tests {
         ];
 
         let plan = batch.build_materialization_plan(&[1, 1]).unwrap();
-        let output = block_on(batch.materialize_selected_late_column(
+        let (output, late_stats) = block_on(batch.materialize_selected_late_column(
             &plan,
             0,
             2,
@@ -6831,11 +6855,13 @@ pub mod tests {
             None,
         ))
         .unwrap();
+        assert!(late_stats.packs_loaded > 0);
+        assert_eq!(late_stats.rows_gathered, 2);
         assert_eq!(output.get_value(0), full.columns[1].get_value(1));
         assert_eq!(output.get_value(1), full.columns[1].get_value(9));
 
         let plan = batch.build_materialization_plan(&[1, 0]).unwrap();
-        let output = block_on(batch.materialize_selected_late_column(
+        let (output, late_stats) = block_on(batch.materialize_selected_late_column(
             &plan,
             0,
             2,
@@ -6844,6 +6870,8 @@ pub mod tests {
             None,
         ))
         .unwrap();
+        assert!(late_stats.packs_loaded > 0);
+        assert_eq!(late_stats.rows_gathered, 1);
         assert_eq!(output.get_value(0), full.columns[1].get_value(1));
     }
 

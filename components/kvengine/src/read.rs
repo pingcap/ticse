@@ -5044,10 +5044,10 @@ impl CloudColumnarReader {
                 let files = &files;
                 let key = key.clone();
                 async move {
-                    let column = hybrid
+                    let (column, late_stats) = hybrid
                         .materialize_selected_late_column(plan, idx, id, schema, files, key)
                         .await?;
-                    Ok::<_, crate::Error>((id, column))
+                    Ok::<_, crate::Error>((id, column, late_stats))
                 }
             }))
             // Limit fan-out so a wide projection does not exhaust the runtime or remote IO slots.
@@ -5056,7 +5056,15 @@ impl CloudColumnarReader {
             .await
         })?;
         let mut output = HashMap::new();
-        for (id, column) in result {
+        for (id, column, late_stats) in result {
+            self.runtime_stats.lm_late_packs_loaded = self
+                .runtime_stats
+                .lm_late_packs_loaded
+                .saturating_add(late_stats.packs_loaded);
+            self.runtime_stats.lm_late_rows_gathered = self
+                .runtime_stats
+                .lm_late_rows_gathered
+                .saturating_add(late_stats.rows_gathered);
             output.insert(
                 id,
                 Self::serialize_column_for_tiflash(
@@ -5124,7 +5132,7 @@ impl CloudColumnarReader {
                         )
                     })?;
             let column_info = schema.find_column_by_id(column_id).unwrap();
-            let column = runtime.block_on(hybrid.materialize_selected_late_column(
+            let (column, late_stats) = runtime.block_on(hybrid.materialize_selected_late_column(
                 materialization_plan,
                 late_column_idx,
                 column_id,
@@ -5132,6 +5140,14 @@ impl CloudColumnarReader {
                 &pending.l2_files,
                 encryption_key,
             ))?;
+            self.runtime_stats.lm_late_packs_loaded = self
+                .runtime_stats
+                .lm_late_packs_loaded
+                .saturating_add(late_stats.packs_loaded);
+            self.runtime_stats.lm_late_rows_gathered = self
+                .runtime_stats
+                .lm_late_rows_gathered
+                .saturating_add(late_stats.rows_gathered);
             pending.late_columns_taken.insert(column_id);
             return Ok(Self::serialize_column_for_tiflash(&column, column_info));
         }
