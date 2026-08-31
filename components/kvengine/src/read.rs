@@ -4311,11 +4311,13 @@ pub struct CloudColumnarReader {
     lm_start_ts: u64,
     lm_eligible: bool,
     /// Early projection used to construct `hybrid_reader`. Set when the hybrid
-    /// graph is first built so later LM calls can reject a mismatched projection.
+    /// graph is first built so later LM calls can reject a mismatched
+    /// projection.
     hybrid_early_column_ids: Option<HashSet<i64>>,
     /// True after the hybrid reader has seeked the first key range and segment
-    /// stats have been recorded. Distinct from `hybrid_reader.is_some()`: capability
-    /// checks may construct the reader without initializing the read cursor.
+    /// stats have been recorded. Distinct from `hybrid_reader.is_some()`:
+    /// capability checks may construct the reader without initializing the
+    /// read cursor.
     hybrid_inited: bool,
 }
 
@@ -4563,8 +4565,31 @@ impl CloudColumnarReader {
         Ok(())
     }
 
-    /// Builds the hybrid LM reader graph when possible, without seeking ranges
-    /// or mutating scan stats. Safe for capability probes (`is_supported`).
+    /// Side-effect-free LM eligibility check for capability probes. Does not
+    /// construct or pin a hybrid reader; the first [`ensure_hybrid_reader`] on
+    /// the read path owns graph construction and early projection pinning.
+    fn check_hybrid_lm_eligible(&self, early_column_ids: &HashSet<i64>) -> Result<bool> {
+        if !self.lm_eligible {
+            return Ok(false);
+        }
+        if self.inited {
+            return Ok(false);
+        }
+        Ok(self
+            .lm_snap_access
+            .new_hybrid_columnar_mvcc_reader(
+                self.schema.table_id,
+                &self.lm_columns,
+                early_column_ids,
+                Some(&self.lm_scan_ctx),
+                self.lm_start_ts,
+            )?
+            .is_some())
+    }
+
+    /// Builds and pins the hybrid LM reader graph for the read path. Does not
+    /// seek key ranges or record segment stats; call [`init_hybrid_for_read`]
+    /// after this returns true. Must not be used for capability probes.
     fn ensure_hybrid_reader(&mut self, early_column_ids: &HashSet<i64>) -> Result<bool> {
         if !self.lm_eligible {
             return Ok(false);
@@ -4866,9 +4891,10 @@ impl CloudColumnarReader {
         Ok(Some((batch_id, row_count, self.physical_table_id())))
     }
 
-    /// Reports whether this reader can use L2 late materialization for the given
-    /// early projection. This is a capability probe: it may construct the hybrid
-    /// reader graph, but must not seek key ranges or record segment stats.
+    /// Reports whether this reader can use L2 late materialization for the
+    /// given early projection. This is a side-effect-free capability probe: it
+    /// must not seek key ranges, record segment stats, or pin an early
+    /// projection. The first [`ffi_read_early_block`] owns hybrid construction.
     pub fn ffi_is_late_materialization_supported(
         &mut self,
         early_column_ids: &[i64],
@@ -4885,12 +4911,22 @@ impl CloudColumnarReader {
             early_column_ids.insert(self.schema.handle_column.get_column_id());
         }
         self.validate_lm_projection(&early_column_ids)?;
-        self.ensure_hybrid_reader(&early_column_ids)
+        self.check_hybrid_lm_eligible(&early_column_ids)
     }
 
     #[cfg(test)]
     pub(crate) fn hybrid_inited_for_test(&self) -> bool {
         self.hybrid_inited
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_reader_is_some_for_test(&self) -> bool {
+        self.hybrid_reader.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_early_column_ids_is_some_for_test(&self) -> bool {
+        self.hybrid_early_column_ids.is_some()
     }
 
     #[cfg(test)]
@@ -5132,14 +5168,15 @@ impl CloudColumnarReader {
                         )
                     })?;
             let column_info = schema.find_column_by_id(column_id).unwrap();
-            let (column, late_stats) = runtime.block_on(hybrid.materialize_selected_late_column(
-                materialization_plan,
-                late_column_idx,
-                column_id,
-                &schema,
-                &pending.l2_files,
-                encryption_key,
-            ))?;
+            let (column, late_stats) =
+                runtime.block_on(hybrid.materialize_selected_late_column(
+                    materialization_plan,
+                    late_column_idx,
+                    column_id,
+                    &schema,
+                    &pending.l2_files,
+                    encryption_key,
+                ))?;
             self.runtime_stats.lm_late_packs_loaded = self
                 .runtime_stats
                 .lm_late_packs_loaded

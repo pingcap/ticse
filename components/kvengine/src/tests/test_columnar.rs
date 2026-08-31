@@ -37,9 +37,9 @@ use crate::{
         ChecksumType, SnapVersion,
         columnar::{
             Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarMetaCache,
-            ColumnarReader, ColumnarRowTableReader, HANDLE_COL_ID, MinMaxIndex,
-            VERSION_COL_ID, filter::TableScanCtx, new_int_handle_column_info,
-            new_version_column_info,
+            ColumnarReader, ColumnarRowTableReader, HANDLE_COL_ID, MinMaxIndex, VERSION_COL_ID,
+            filter::TableScanCtx,
+            new_int_handle_column_info, new_version_column_info,
             tests::{
                 build_table, i_to_common_handle, merge_refs, new_schema, new_schema_with_nullable,
                 verify_with_ref_rows,
@@ -1828,6 +1828,14 @@ fn test_lm_is_supported_does_not_advance_hybrid_cursor() {
             .unwrap()
     );
     assert!(
+        !reader.hybrid_reader_is_some_for_test(),
+        "is_supported must not construct a hybrid reader"
+    );
+    assert!(
+        !reader.hybrid_early_column_ids_is_some_for_test(),
+        "is_supported must not pin the early projection"
+    );
+    assert!(
         !reader.hybrid_inited_for_test(),
         "is_supported must not seek the hybrid cursor"
     );
@@ -1861,6 +1869,104 @@ fn test_lm_is_supported_does_not_advance_hybrid_cursor() {
 }
 
 #[test]
+fn test_lm_is_supported_does_not_pin_early_projection() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 42;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, vec![schema.clone()], 0);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+
+    let (l2_file, _) = build_table(allocate_id(), &schema, 0, 32, 100);
+    fs.get_runtime()
+        .block_on(fs.create(
+            l2_file.id(),
+            l2_file.read(0, l2_file.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Columnar),
+        ))
+        .unwrap();
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_file, None, ColumnarMetaCache::default()).unwrap(),
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    shard.set_data(builder.build());
+
+    let mut range = tipb::KeyRange::default();
+    let mut low = keyspace_prefix(keyspace_id);
+    low.extend_from_slice(&encode_row_key(table_id, i64::MIN));
+    let mut high = keyspace_prefix(keyspace_id);
+    high.extend_from_slice(&encode_row_key(table_id, i64::MAX));
+    range.set_low(low);
+    range.set_high(high);
+
+    let mut tbl_scan = tipb::TableScan::default();
+    tbl_scan.set_table_id(table_id);
+    let mut executor = tipb::Executor::default();
+    executor.set_tbl_scan(tbl_scan);
+    let scan_ctx = TableScanCtx::new(executor, vec![]);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("test-lm-probe-projection")
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let mut reader = CloudColumnarReader::new(
+        runtime.handle().clone(),
+        shard.new_snap_access(),
+        IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+        table_id,
+        vec![range],
+        &schema.columns,
+        &scan_ctx,
+        None,
+        None,
+        200,
+    )
+    .unwrap();
+
+    let probe_early = [HANDLE_COL_ID as i64, VERSION_COL_ID as i64, 1i64];
+    let read_early = [HANDLE_COL_ID as i64, VERSION_COL_ID as i64, 2i64];
+    assert!(
+        reader
+            .ffi_is_late_materialization_supported(&probe_early)
+            .unwrap()
+    );
+    assert!(!reader.hybrid_reader_is_some_for_test());
+
+    let early = reader
+        .ffi_read_early_block(64, &read_early)
+        .unwrap()
+        .expect("read with a different early projection should succeed");
+    assert!(early.1 > 0);
+    assert!(reader.hybrid_reader_is_some_for_test());
+}
+
+#[test]
 fn test_lm_read_early_hard_rejects_sequential_multi_table() {
     ::test_util::init_log_for_test();
     let keyspace_id = 1;
@@ -1868,7 +1974,8 @@ fn test_lm_read_early_hard_rejects_sequential_multi_table() {
     let table_id_b = 43;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
     let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
-    // prepare_table_region returns a shard covering table_id_a; add schema/files for both tables.
+    // prepare_table_region returns a shard covering table_id_a; add schema/files
+    // for both tables.
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id_a);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema_a = new_schema(table_id_a, false);
@@ -1974,8 +2081,7 @@ fn test_lm_read_early_hard_rejects_sequential_multi_table() {
         .ffi_read_early_block(64, &early_column_ids)
         .expect_err("early read must hard-reject sequential multi-table");
     assert!(
-        err.to_string()
-            .contains("sequential multi-table readers"),
+        err.to_string().contains("sequential multi-table readers"),
         "unexpected error: {}",
         err
     );
