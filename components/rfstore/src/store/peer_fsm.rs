@@ -89,7 +89,7 @@ use crate::{
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
-        write_engine_meta, write_engine_meta_diff,
+        write_engine_meta_diff_with_ownership, write_engine_meta_with_ownership,
     },
 };
 
@@ -3592,16 +3592,22 @@ impl<'a> PeerMsgHandler<'a> {
                     shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
-                        write_engine_meta_diff(
+                        write_engine_meta_diff_with_ownership(
                             &self.ctx.global.engines.raft,
                             &mut self.ctx.raft_wb,
                             peer_id,
                             &shard_meta,
                             None,
                             self.ctx.cfg.kv_engine_meta_diff_rewrite_percent,
+                            Some(&self.ctx.global.row_file_ownership),
                         );
                     } else {
-                        write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
+                        write_engine_meta_with_ownership(
+                            &mut self.ctx.raft_wb,
+                            peer_id,
+                            &shard_meta,
+                            Some(&self.ctx.global.row_file_ownership),
+                        );
                     }
                     self.peer.mut_store().shard_meta = Some(shard_meta);
                     persisted_log_idx = to_truncate_idx;

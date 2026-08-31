@@ -3130,6 +3130,7 @@ fn test_preprocess_restore_shard_respects_scene() {
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,
+            row_file_ownership: None,
             scene,
         };
         assert_eq!(ctx.kv().is_some(), case_name == "online", "{case_name}");
@@ -3287,6 +3288,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,
+            row_file_ownership: None,
             scene,
         };
 

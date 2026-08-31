@@ -3881,6 +3881,7 @@ impl BackupCluster {
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
+            row_file_ownership: None,
             scene: PreprocessScene::Restore,
         };
 

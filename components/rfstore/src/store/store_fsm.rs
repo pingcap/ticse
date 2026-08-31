@@ -219,12 +219,15 @@ impl RaftBatchSystem {
             .registry
             .register_admin_observer(100, BoxAdminObserver::new(SplitObserver));
 
+        let row_file_ownership = RowFileOwnership::from_kv(&engines.kv)?;
         let mut gc_worker = LazyWorker::new("gc-worker");
-        let gc_runner = GcRunner::new_with_tracker(
+        let gc_runner = GcRunner::new_with_row_file_tracker(
             engines.kv.clone(),
             Some(importer.clone()),
             self.conf.value().local_file_gc_timeout.0,
             self.conf.clone().tracker("gc-runner".into()),
+            engines.raft.clone(),
+            row_file_ownership.clone(),
         );
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
@@ -261,6 +264,7 @@ impl RaftBatchSystem {
         let ctx = GlobalContext {
             cfg: cfg.clone(),
             engines: engines.clone(),
+            row_file_ownership,
             store: meta,
             readers: store_meta.lock().unwrap().readers.clone(),
             router: self.router.clone(),
@@ -1120,6 +1124,7 @@ impl ColdStoreLiveness {
 pub(crate) struct GlobalContext {
     pub(crate) cfg: Arc<VersionTrack<Config>>,
     pub(crate) engines: Engines,
+    pub(crate) row_file_ownership: Arc<RowFileOwnership>,
     pub(crate) store: metapb::Store,
     pub(crate) readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     pub(crate) router: RaftRouter,

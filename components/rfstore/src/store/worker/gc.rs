@@ -1,7 +1,10 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::{Display, Formatter, Write},
     fs,
@@ -28,7 +31,11 @@ use tikv_util::{
     worker::{Runnable, RunnableWithTimer},
 };
 
-use crate::store::{Config, worker::metrics::*};
+use crate::store::{
+    Config,
+    row_file::{Attribution, RowFileId, RowFileOwnership, RowFileState, RowFileType},
+    worker::metrics::*,
+};
 pub struct GcTask {}
 
 impl Display for GcTask {
@@ -37,6 +44,7 @@ impl Display for GcTask {
     }
 }
 
+#[derive(Clone, Copy)]
 enum LocalFileType {
     Sst,
     Blob,
@@ -79,6 +87,7 @@ impl LocalFileType {
 pub struct CollectFsFiles {
     pub normal_files: Vec<PathBuf>,
     pub txn_files: Vec<PathBuf>,
+    pub accounting_files: Vec<PathBuf>,
 }
 
 /// Collect file ids that should be gc.
@@ -101,6 +110,8 @@ pub struct CollectFileIds {
 /// resources.
 pub struct GcRunner {
     kv: kvengine::Engine,
+    raft: Option<rfengine::RfEngine>,
+    ownership: Arc<RowFileOwnership>,
     ia_gc_runner: Option<IaGcRunner>,
     importer: Option<Arc<SstImporter>>,
     timeout: Duration,
@@ -120,17 +131,18 @@ impl Runnable for GcRunner {
             }
         }
 
-        if let Err(err) = self.gc_kv_files() {
-            LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
-            error!("local file gc kv files failed {:?}", err);
-
-            fail_point!("gc_kv_files_failed", |_| {});
-        }
         if let Err(err) = self.gc_importer_files() {
             LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
             error!("local file gc importer files failed {:?}", err);
 
             fail_point!("gc_importer_files_failed", |_| {});
+        }
+        if let Err(err) = self.gc_kv_files() {
+            self.publish_incomplete();
+            LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
+            error!("local file gc kv files failed {:?}", err);
+
+            fail_point!("gc_kv_files_failed", |_| {});
         }
     }
 }
@@ -153,7 +165,7 @@ impl GcRunner {
         importer: Option<Arc<SstImporter>>,
         timeout: Duration,
     ) -> Self {
-        Self::new_impl(kv, importer, timeout, None)
+        Self::new_impl(kv, importer, timeout, None, None, RowFileOwnership::empty())
     }
 
     pub fn new_with_tracker(
@@ -162,7 +174,32 @@ impl GcRunner {
         timeout: Duration,
         cfg_tracker: Tracker<Config>,
     ) -> Self {
-        Self::new_impl(kv, importer, timeout, Some(cfg_tracker))
+        Self::new_impl(
+            kv,
+            importer,
+            timeout,
+            Some(cfg_tracker),
+            None,
+            RowFileOwnership::empty(),
+        )
+    }
+
+    pub(crate) fn new_with_row_file_tracker(
+        kv: kvengine::Engine,
+        importer: Option<Arc<SstImporter>>,
+        timeout: Duration,
+        cfg_tracker: Tracker<Config>,
+        raft: rfengine::RfEngine,
+        ownership: Arc<RowFileOwnership>,
+    ) -> Self {
+        Self::new_impl(
+            kv,
+            importer,
+            timeout,
+            Some(cfg_tracker),
+            Some(raft),
+            ownership,
+        )
     }
 
     fn new_impl(
@@ -170,6 +207,8 @@ impl GcRunner {
         importer: Option<Arc<SstImporter>>,
         timeout: Duration,
         cfg_tracker: Option<Tracker<Config>>,
+        raft: Option<rfengine::RfEngine>,
+        ownership: Arc<RowFileOwnership>,
     ) -> Self {
         let ia_gc_runner = match kv.ia_ctx() {
             IaCtx::Enabled(ia_mgr, meta_paths) => {
@@ -181,6 +220,8 @@ impl GcRunner {
         info!("{} start gc runner", kv.get_engine_id(); "timeout" => ?timeout);
         Self {
             kv,
+            raft,
+            ownership,
             ia_gc_runner,
             importer,
             timeout,
@@ -189,12 +230,23 @@ impl GcRunner {
     }
 
     fn gc_kv_files(&mut self) -> kvengine::Result<()> {
+        let pending_before_scan = self.ownership.pending_files();
         // Take a snapshot of the filesystem at the beginning of GC process.
         let collect_fs_files = self.collect_files_from_dir()?;
-        LOCAL_FILES
-            .set((collect_fs_files.normal_files.len() + collect_fs_files.txn_files.len()) as i64);
+        LOCAL_FILES.set(collect_fs_files.accounting_files.len() as i64);
 
         let collect_file_ids = self.collect_file_ids()?;
+        let present = self.collect_present_row_files(
+            collect_fs_files
+                .normal_files
+                .iter()
+                .chain(&collect_fs_files.txn_files)
+                .cloned()
+                .collect::<Vec<_>>()
+                .as_slice(),
+        )?;
+        self.ownership
+            .remove_absent_pending(&pending_before_scan, &present);
         LOCAL_ALIVE_FILES
             .with_label_values(&[LocalFileType::Sst.label()])
             .set(collect_file_ids.sst_file_ids.len() as i64);
@@ -238,6 +290,7 @@ impl GcRunner {
             &collect_file_ids.skip_gc_file_ids,
         )?;
         LOCAL_PENDING_GC_FILES.set(pending_gc_count);
+        self.publish_row_file_metrics(&collect_fs_files.accounting_files)?;
         Ok(())
     }
 
@@ -264,16 +317,73 @@ impl GcRunner {
                 }
             }
         }
+        let mut extra_dirs = Vec::new();
+        if let Some(raft) = &self.raft {
+            extra_dirs.extend(
+                IntoIterator::into_iter([raft.db_dir(), raft.wal_dir(), raft.wal_secondary_dir()])
+                    .flatten()
+                    .map(Path::to_path_buf),
+            );
+        }
+        if let Some(importer) = &self.importer {
+            extra_dirs.push(importer.get_root_dir().to_path_buf());
+        }
+        if let kvengine::context::IaCtx::Enabled(ia_mgr, meta_paths) = self.kv.ia_ctx() {
+            extra_dirs.extend(meta_paths.iter().cloned());
+            extra_dirs.extend(ia_mgr.main_store_paths().iter().cloned());
+        }
+        collect_files.accounting_files = Self::collect_accounting_files(
+            &collect_files.normal_files,
+            &collect_files.txn_files,
+            extra_dirs,
+        )?;
         Ok(collect_files)
+    }
+
+    fn collect_accounting_files(
+        normal_files: &[PathBuf],
+        txn_files: &[PathBuf],
+        extra_dirs: impl IntoIterator<Item = PathBuf>,
+    ) -> kvengine::Result<Vec<PathBuf>> {
+        let mut files = normal_files.iter().chain(txn_files).cloned().collect();
+        for dir in extra_dirs {
+            Self::collect_files_recursively(&dir, &mut files)?;
+        }
+        files.sort_unstable();
+        files.dedup();
+        Ok(files)
+    }
+
+    fn collect_files_recursively(dir: &Path, files: &mut Vec<PathBuf>) -> kvengine::Result<()> {
+        for entry in fs::read_dir(dir).with_ctx(|| format!("gc.accounting.read_dir: {dir:?}"))? {
+            let path = entry.ctx("gc.accounting.entry")?.path();
+            if path.is_file() {
+                files.push(path);
+            } else if path.is_dir() {
+                Self::collect_files_recursively(&path, files)?;
+            }
+        }
+        Ok(())
     }
 
     fn collect_file_ids(&self) -> kvengine::Result<CollectFileIds> {
         let mut collect_file_ids = CollectFileIds::default();
         let shards = self.kv.safe_collect_all_shards()?;
+        let mut ownership_shards = BTreeMap::new();
+        let known = self.raft.as_ref().map_or_else(BTreeSet::new, |raft| {
+            raft.get_region_peer_map().into_keys().collect()
+        });
         // Start with existing blacklist files
         let mut skip_gc_files = (*self.kv.get_files_in_blacklist()).clone();
 
         for shard in shards.into_values() {
+            ownership_shards.insert(
+                shard.id,
+                (
+                    shard.range.keyspace_id,
+                    RowFileOwnership::files_from_shard(&shard),
+                ),
+            );
             let (sst_files, ia_files) = shard.get_local_sst_files();
             let (blob_file_ids, blob_ia_file_ids) = shard.get_local_blob_files();
             collect_file_ids
@@ -303,8 +413,145 @@ impl GcRunner {
             skip_gc_files.extend(unapplied_pending_files);
         }
 
+        self.ownership.reconcile_shards(ownership_shards, &known);
+
         collect_file_ids.skip_gc_file_ids = skip_gc_files;
         Ok(collect_file_ids)
+    }
+
+    fn parse_row_file(path: &Path) -> kvengine::Result<Option<RowFileId>> {
+        let name = path.to_str().unwrap_or_default();
+        if name.ends_with(SST_FILE_SUFFIX) {
+            return Ok(sstable::parse_file_id(path)
+                .ok()
+                .map(|id| RowFileId::new(RowFileType::Sst, id)));
+        }
+        if name.ends_with(BLOB_FILE_SUFFIX) {
+            return Ok(Self::parse_file_id(path, BLOB_FILE_SUFFIX.len())
+                .ok()
+                .map(|id| RowFileId::new(RowFileType::Blob, id)));
+        }
+        for (suffix, ty) in [
+            (".txn", RowFileType::Txn),
+            (".col", RowFileType::Columnar),
+            (".schema", RowFileType::Schema),
+            (".vec", RowFileType::VectorIndex),
+            (".ftspack", RowFileType::FtsPacked),
+            (".ftsded", RowFileType::FtsDedicated),
+            (".encdict", RowFileType::EncryptionDict),
+        ] {
+            if name.ends_with(suffix) {
+                return Ok(Self::parse_file_id(path, suffix.len())
+                    .ok()
+                    .map(|id| RowFileId::new(ty, id)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn collect_present_row_files(
+        &self,
+        paths: &[PathBuf],
+    ) -> kvengine::Result<BTreeSet<RowFileId>> {
+        let mut result = BTreeSet::new();
+        for path in paths {
+            if let Some(file) = Self::parse_row_file(path)? {
+                result.insert(file);
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(unix)]
+    fn allocated_bytes(meta: &Metadata) -> u64 {
+        meta.blocks().saturating_mul(512)
+    }
+
+    #[cfg(not(unix))]
+    fn allocated_bytes(meta: &Metadata) -> u64 {
+        meta.len()
+    }
+
+    fn publish_row_file_metrics(&self, paths: &[PathBuf]) -> kvengine::Result<()> {
+        let mut files = Vec::new();
+        for path in paths {
+            let metadata =
+                match fs::metadata(path).with_ctx(|| format!("row-file.metadata:{path:?}")) {
+                    Ok(metadata) => metadata,
+                    Err(err) if Self::not_found_ctx(&err).is_some() => continue,
+                    Err(err) => return Err(err),
+                };
+            files.push((
+                Self::parse_row_file(path)?,
+                Self::allocated_bytes(&metadata),
+            ));
+        }
+        let (totals, complete, shared) = Self::aggregate_row_file_metrics(&self.ownership, files);
+        KEYSPACE_LOCAL_ROW_FILE_BYTES.reset();
+        for ((key, ty, state), bytes) in totals {
+            KEYSPACE_LOCAL_ROW_FILE_BYTES
+                .with_label_values(&[&key.to_string(), ty.label(), state.label()])
+                .set(bytes.min(i64::MAX as u64) as i64);
+        }
+        KEYSPACE_LOCAL_ROW_FILE_COMPLETE.reset();
+        for (key, ok) in complete {
+            KEYSPACE_LOCAL_ROW_FILE_COMPLETE
+                .with_label_values(&[&key.to_string()])
+                .set(i64::from(ok));
+        }
+        STORE_LOCAL_SHARED_BYTES.set(shared.min(i64::MAX as u64) as i64);
+        Ok(())
+    }
+
+    fn aggregate_row_file_metrics(
+        ownership: &RowFileOwnership,
+        files: impl IntoIterator<Item = (Option<RowFileId>, u64)>,
+    ) -> (
+        BTreeMap<(u32, RowFileType, RowFileState), u64>,
+        BTreeMap<u32, bool>,
+        u64,
+    ) {
+        let mut totals = BTreeMap::new();
+        let mut complete: BTreeMap<u32, bool> = ownership
+            .keyspaces()
+            .into_iter()
+            .map(|k| (k, true))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut shared = 0;
+        for (file, bytes) in files {
+            let Some(file) = file else {
+                shared += bytes;
+                continue;
+            };
+            if !seen.insert(file) {
+                continue;
+            }
+            match ownership.attribution(file) {
+                Some(Attribution::Conflict(keys)) => {
+                    shared += bytes;
+                    for key in keys {
+                        complete.insert(key, false);
+                    }
+                }
+                Some(Attribution::Owned(key, state)) => {
+                    *totals.entry((key, file.file_type, state)).or_insert(0) += bytes;
+                }
+                None => {
+                    shared += bytes;
+                }
+            }
+        }
+        (totals, complete, shared)
+    }
+
+    fn publish_incomplete(&self) {
+        KEYSPACE_LOCAL_ROW_FILE_COMPLETE.reset();
+        for key in self.ownership.keyspaces() {
+            KEYSPACE_LOCAL_ROW_FILE_COMPLETE
+                .with_label_values(&[&key.to_string()])
+                .set(0);
+        }
     }
 
     /// Parse file id from file name. filename is like
@@ -536,6 +783,18 @@ impl GcRunner {
         }
         cleanup_before_remove(self, id);
         Self::remove_file(store_id, path, file_type).table_ctx(id, remove_ctx)?;
+        let row_type = match file_type {
+            LocalFileType::Sst => Some(RowFileType::Sst),
+            LocalFileType::Blob => Some(RowFileType::Blob),
+            LocalFileType::Col => Some(RowFileType::Columnar),
+            LocalFileType::Schema => Some(RowFileType::Schema),
+            LocalFileType::VecIdx => Some(RowFileType::VectorIndex),
+            _ => None,
+        };
+        if let Some(row_type) = row_type {
+            self.ownership
+                .remove_physical_file(RowFileId::new(row_type, id));
+        }
         Ok(0)
     }
 
@@ -709,6 +968,8 @@ impl GcRunner {
             LOCAL_FILE_GC
                 .with_label_values(&[LocalFileType::Txn.label()])
                 .inc();
+            self.ownership
+                .remove_physical_file(RowFileId::new(RowFileType::Txn, id));
             return Ok(0);
         } else {
             warn!("unexpected file {:?}", path);
@@ -769,7 +1030,7 @@ fn ia_gc_config_for_timeout(timeout: Duration) -> IaGcConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, time::Duration};
+    use std::{fs, io, time::Duration};
 
     use super::*;
 
@@ -809,5 +1070,234 @@ mod tests {
             ctx: "gc.tmp.metadata".to_string(),
         };
         assert_eq!(GcRunner::not_found_ctx(&err), None);
+    }
+
+    #[test]
+    fn parse_all_accounted_file_suffixes() {
+        for (suffix, ty) in [
+            ("sst", RowFileType::Sst),
+            ("blob", RowFileType::Blob),
+            ("txn", RowFileType::Txn),
+            ("col", RowFileType::Columnar),
+            ("schema", RowFileType::Schema),
+            ("vec", RowFileType::VectorIndex),
+            ("ftspack", RowFileType::FtsPacked),
+            ("ftsded", RowFileType::FtsDedicated),
+            ("encdict", RowFileType::EncryptionDict),
+        ] {
+            let path = std::path::PathBuf::from(format!("0000000000000001.{suffix}"));
+            assert_eq!(
+                GcRunner::parse_row_file(&path).unwrap(),
+                Some(RowFileId::new(ty, 1))
+            );
+        }
+    }
+
+    #[test]
+    fn importer_sst_name_is_shared() {
+        let path = std::path::PathBuf::from("uuid_region_conf_ver_cf.sst");
+        assert_eq!(GcRunner::parse_row_file(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn recursively_collects_accounting_files() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        let importer_temp = root.path().join(".temp");
+        let importer_clone = root.path().join(".clone");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(&importer_temp).unwrap();
+        fs::create_dir(&importer_clone).unwrap();
+        fs::write(root.path().join("root"), b"root").unwrap();
+        fs::write(nested.join("child"), b"child").unwrap();
+        fs::write(importer_temp.join("pending.sst"), b"temp").unwrap();
+        fs::write(importer_clone.join("clone.sst"), b"clone").unwrap();
+        let mut files = Vec::new();
+        GcRunner::collect_files_recursively(root.path(), &mut files).unwrap();
+        files.sort();
+        assert_eq!(files.len(), 4);
+        assert!(files.iter().any(|p| p.ends_with("root")));
+        assert!(files.iter().any(|p| p.ends_with("child")));
+        assert!(files.iter().any(|p| p.ends_with("pending.sst")));
+        assert!(files.iter().any(|p| p.ends_with("clone.sst")));
+    }
+
+    #[test]
+    fn collect_files_from_dir_includes_local_and_txn_files() {
+        let (test_engine, _) = kvengine::test_engine::new_test_engine();
+        let local_dir = test_engine.db_dirs()[0].clone();
+        fs::write(local_dir.join("local.sst"), b"local").unwrap();
+        fs::create_dir_all(local_dir.join("txn")).unwrap();
+        fs::write(local_dir.join("txn/chunk"), b"txn").unwrap();
+        let extra_root = tempfile::tempdir().unwrap();
+        let secondary_wal = extra_root.path().join("wal-secondary");
+        let mut raft_cfg = rfengine::RfEngineConfig::default();
+        raft_cfg.wal_secondary_dir = secondary_wal.to_string_lossy().into_owned();
+        let raft = rfengine::RfEngine::open(
+            &extra_root.path().join("raft"),
+            &raft_cfg,
+            Some(extra_root.path()),
+            None,
+        )
+        .unwrap();
+        fs::write(raft.db_dir().unwrap().join("db-file"), b"raft").unwrap();
+        fs::write(raft.wal_dir().unwrap().join("wal-file"), b"wal").unwrap();
+        fs::write(secondary_wal.join("secondary-file"), b"secondary").unwrap();
+        let importer_root = tempfile::tempdir().unwrap();
+        let importer = Arc::new(
+            SstImporter::new(
+                &sst_importer::Config::default(),
+                importer_root.path(),
+                None,
+                kvproto::kvrpcpb::ApiVersion::V2,
+            )
+            .unwrap(),
+        );
+        fs::write(importer.get_root_dir().join("import-file"), b"import").unwrap();
+        let runner = GcRunner::new_impl(
+            test_engine.engine.clone(),
+            Some(importer),
+            Duration::from_secs(1),
+            None,
+            Some(raft),
+            RowFileOwnership::empty(),
+        );
+
+        let files = runner.collect_files_from_dir().unwrap();
+        assert!(
+            files
+                .accounting_files
+                .iter()
+                .any(|p| p.ends_with("local.sst"))
+        );
+        assert!(
+            files
+                .accounting_files
+                .iter()
+                .any(|p| p.ends_with("txn/chunk"))
+        );
+        assert!(
+            files
+                .accounting_files
+                .iter()
+                .any(|p| p.ends_with("db-file"))
+        );
+        assert!(
+            files
+                .accounting_files
+                .iter()
+                .any(|p| p.ends_with("wal-file"))
+        );
+        assert!(
+            files
+                .accounting_files
+                .iter()
+                .any(|p| p.ends_with("secondary-file"))
+        );
+        assert!(
+            files
+                .accounting_files
+                .iter()
+                .any(|p| p.ends_with("import-file"))
+        );
+    }
+
+    #[test]
+    fn collect_accounting_files_includes_extra_storage_roots() {
+        let roots = (0..4)
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect::<Vec<_>>();
+        let names = ["raft", "importer", "ia-meta", "ia-segment"];
+        for (root, name) in roots.iter().zip(names) {
+            fs::write(root.path().join(name), b"file").unwrap();
+        }
+        let files = GcRunner::collect_accounting_files(
+            &[],
+            &[],
+            roots.iter().map(|root| root.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(files.len(), names.len());
+        for (root, name) in roots.iter().zip(names) {
+            assert!(files.iter().any(|p| p == &root.path().join(name)));
+        }
+    }
+
+    #[test]
+    fn row_file_metrics_deduplicate_and_count_unknown_files_as_shared() {
+        let ownership = RowFileOwnership::empty();
+        ownership.reconcile_shards(
+            std::iter::once((
+                1,
+                (
+                    7,
+                    BTreeSet::from([
+                        RowFileId::new(RowFileType::Sst, 11),
+                        RowFileId::new(RowFileType::Sst, 12),
+                    ]),
+                ),
+            ))
+            .collect(),
+            &BTreeSet::new(),
+        );
+        let files = [
+            (Some(RowFileId::new(RowFileType::Sst, 11)), 10),
+            (Some(RowFileId::new(RowFileType::Sst, 11)), 10),
+            (Some(RowFileId::new(RowFileType::Sst, 12)), 20),
+            (Some(RowFileId::new(RowFileType::Sst, 99)), 30),
+        ];
+        let (totals, complete, shared) = GcRunner::aggregate_row_file_metrics(&ownership, files);
+        assert_eq!(
+            totals.get(&(7, RowFileType::Sst, RowFileState::Live)),
+            Some(&30)
+        );
+        assert_eq!(complete.get(&7), Some(&true));
+        assert_eq!(shared, 30);
+    }
+
+    #[test]
+    fn row_file_metrics_mark_conflicting_owners_incomplete() {
+        let ownership = RowFileOwnership::empty();
+        let file = RowFileId::new(RowFileType::Sst, 11);
+        ownership.reconcile_shards(
+            std::iter::once((1, (7, BTreeSet::from([file]))))
+                .chain(std::iter::once((2, (8, BTreeSet::from([file])))))
+                .collect(),
+            &BTreeSet::new(),
+        );
+        let (totals, complete, shared) =
+            GcRunner::aggregate_row_file_metrics(&ownership, [(Some(file), 10)]);
+        assert!(totals.is_empty());
+        assert_eq!(complete.get(&7), Some(&false));
+        assert_eq!(complete.get(&8), Some(&false));
+        assert_eq!(shared, 10);
+    }
+
+    #[test]
+    fn row_file_metrics_reconcile_attributed_and_shared_bytes() {
+        let ownership = RowFileOwnership::empty();
+        let files = [
+            (Some(RowFileId::new(RowFileType::Columnar, 1)), 11),
+            (Some(RowFileId::new(RowFileType::FtsPacked, 2)), 13),
+            (None, 17),
+        ];
+        ownership.reconcile_shards(
+            std::iter::once((
+                1,
+                (
+                    7,
+                    BTreeSet::from([
+                        RowFileId::new(RowFileType::Columnar, 1),
+                        RowFileId::new(RowFileType::FtsPacked, 2),
+                    ]),
+                ),
+            ))
+            .collect(),
+            &BTreeSet::new(),
+        );
+        let (totals, complete, shared) = GcRunner::aggregate_row_file_metrics(&ownership, files);
+        let attributed: u64 = totals.values().sum();
+        assert_eq!(attributed + shared, 41);
+        assert_eq!(complete.get(&7), Some(&true));
     }
 }

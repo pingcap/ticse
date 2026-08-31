@@ -140,6 +140,11 @@ impl SstImporter {
         })
     }
 
+    /// Returns the local root directory used by the importer.
+    pub fn get_root_dir(&self) -> &Path {
+        self.dir.get_root_dir().as_path()
+    }
+
     pub fn set_compression_type(
         &mut self,
         cf_name: CfName,

@@ -2946,16 +2946,22 @@ impl PreprocessRef<'_> {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
             if ctx.cfg.enable_kv_engine_meta_diff {
-                write_engine_meta_diff(
+                write_engine_meta_diff_with_ownership(
                     ctx.raft,
                     ctx.raft_wb,
                     peer_id,
                     shard_meta,
                     Some(&cs),
                     ctx.cfg.kv_engine_meta_diff_rewrite_percent,
+                    ctx.row_file_ownership,
                 );
             } else {
-                write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+                write_engine_meta_with_ownership(
+                    ctx.raft_wb,
+                    peer_id,
+                    shard_meta,
+                    ctx.row_file_ownership,
+                );
             }
             (reload_snap, prepare_type)
         };
@@ -3180,7 +3186,12 @@ impl PreprocessRef<'_> {
                     PeerState::Normal,
                     None,
                 );
-                write_engine_meta(ctx.raft_wb, new_peer_id, new_meta);
+                write_engine_meta_with_ownership(
+                    ctx.raft_wb,
+                    new_peer_id,
+                    new_meta,
+                    ctx.row_file_ownership,
+                );
                 let region_version = new_region.get_region_epoch().get_version();
                 let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
                     .unwrap_or_default();
@@ -3224,7 +3235,12 @@ impl PreprocessRef<'_> {
             merge_state,
         );
         // NOTE: We write the whole meta here in case of corner case.
-        write_engine_meta(ctx.raft_wb, self.peer_id(), new_meta);
+        write_engine_meta_with_ownership(
+            ctx.raft_wb,
+            self.peer_id(),
+            new_meta,
+            ctx.row_file_ownership,
+        );
         // The raft state key changed when region version change, we need to set it
         // here. We handle committed entries before update peer storage's raft
         // state, so the peer storage's raft state may not be update to date, we
@@ -5754,6 +5770,7 @@ pub struct PreprocessContext<'a> {
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
+    pub row_file_ownership: Option<&'a RowFileOwnership>,
     pub scene: PreprocessScene<'a>,
 }
 
@@ -5767,6 +5784,7 @@ impl<'a> PreprocessContext<'a> {
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
+            row_file_ownership: Some(&raft_ctx.global.row_file_ownership),
             scene: PreprocessScene::Online {
                 kv: &raft_ctx.global.engines.kv,
                 router: &raft_ctx.global.router,
@@ -5942,6 +5960,7 @@ mod tests {
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,
+            row_file_ownership: None,
             scene: PreprocessScene::MergedEngine { router: None },
         };
         ctx.build_prepared_msg_for_replication(Box::new(PeerMsg::PrepareTxnFileResult {
