@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use tidb_query_common::storage::{
-    IntervalRange, OwnedKvPair, PointRange, Result as QeResult, Storage,
+    IntervalRange, OwnedKvPairEntry, PointRange, Result as QeResult, Storage,
 };
 use txn_types::Key;
 
@@ -47,6 +47,7 @@ impl<S: Store> Storage for TikvStorage<S> {
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
+        load_commit_ts: bool,
         range: IntervalRange,
     ) -> QeResult<()> {
         let lower = Some(Key::from_raw(&range.lower_inclusive));
@@ -58,7 +59,12 @@ impl<S: Store> Storage for TikvStorage<S> {
                 self.met_newer_ts_data_backlog = NewerTsCheckState::Met;
             }
             if scanner
-                .reset_range(is_backward_scan, lower.clone(), upper.clone())
+                .reset_range(
+                    is_backward_scan,
+                    load_commit_ts,
+                    lower.clone(),
+                    upper.clone(),
+                )
                 .map_err(Error::from)?
             {
                 return Ok(());
@@ -71,6 +77,7 @@ impl<S: Store> Storage for TikvStorage<S> {
                     is_backward_scan,
                     is_key_only,
                     self.met_newer_ts_data_backlog == NewerTsCheckState::NotMetYet,
+                    load_commit_ts,
                     lower,
                     upper,
                 )
@@ -83,49 +90,64 @@ impl<S: Store> Storage for TikvStorage<S> {
     }
 
     #[maybe_async]
-    async fn scan_next(&mut self) -> QeResult<Option<OwnedKvPair>> {
-        // Unwrap is fine because we must have called `reset_range` before calling
-        // `scan_next`.
-        let kv = self
+    async fn scan_next_entry(&mut self) -> QeResult<Option<OwnedKvPairEntry>> {
+        // Unwrap is fine because `begin_scan` always initializes the scanner.
+        let entry = self
             .scanner
             .as_mut()
             .unwrap()
-            .next()
+            .next_entry()
             .await
             .map_err(Error::from)?;
-        let kv = kv.map(|(k, v)| (k.into_raw().unwrap(), v));
-        if let Some((ref key, ref value)) = kv.as_ref() {
+        let entry = match entry {
+            Some((key, entry)) => {
+                let key = key
+                    .into_raw()
+                    .map_err(|err| Error::Other(format!("failed to decode scanned key: {err}")))?;
+                Some(OwnedKvPairEntry {
+                    key,
+                    value: entry.value,
+                    commit_ts: entry.commit_ts.map(|ts| ts.into_inner()),
+                })
+            }
+            None => None,
+        };
+        if let Some(entry) = entry.as_ref() {
             let read_ts = self.store.get_read_ts();
             let snap_info = self
                 .get_kvengine_snap()
                 .map(|snap| (snap.get_keyspace_id(), snap.get_id()));
             txn_debug!(trace_event::types::Category::ReadDetails,
-                "TikvStorage::scan_next";
+                "TikvStorage::scan_next_entry";
                 "read_ts" => read_ts,
                 "keyspace_id" => snap_info.map(|(keyspace, _)| keyspace),
                 "region_id" => snap_info.map(|(_, region)| region),
-                "key" => log_wrappers::Value::key(key.as_slice()),
-                "value" => log_wrappers::Value::value(value.as_slice()),
+                "key" => log_wrappers::Value::key(entry.key.as_slice()),
+                "value" => log_wrappers::Value::value(entry.value.as_slice()),
+                "commit_ts" => ?entry.commit_ts,
             );
         }
-        Ok(kv)
+        Ok(entry)
     }
 
     #[maybe_async]
-    async fn get(
+    async fn get_entry(
         &mut self,
         _is_key_only: bool,
+        load_commit_ts: bool,
         range: PointRange,
-    ) -> QeResult<Option<OwnedKvPair>> {
-        // TODO: Default CF does not need to be accessed if KeyOnly.
-        // TODO: No need to check newer ts data if self.scanner has met newer ts data.
+    ) -> QeResult<Option<OwnedKvPairEntry>> {
         let key = range.0;
-        let value = self
+        let entry = self
             .store
-            .incremental_get(&Key::from_raw(&key))
+            .incremental_get_entry(&Key::from_raw(&key), load_commit_ts)
             .await
             .map_err(Error::from)?;
-        Ok(value.map(move |v| (key, v)))
+        Ok(entry.map(move |entry| OwnedKvPairEntry {
+            key,
+            value: entry.value,
+            commit_ts: entry.commit_ts.map(|ts| ts.into_inner()),
+        }))
     }
 
     #[inline]

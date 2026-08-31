@@ -70,6 +70,7 @@ nom = { version = "7.1.0", default-features = false, features = ["std"] }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
+overload_protector = { workspace = true }
 papaya = { workspace = true }
 paste = { workspace = true }
 pd_client = { workspace = true }
@@ -90,6 +91,7 @@ rev_lines = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+schema = { workspace = true }
 seahash = { workspace = true }
 security = { workspace = true }
 serde = { workspace = true }

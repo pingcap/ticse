@@ -109,14 +109,16 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             if key_str.contains("/keyspaces/meta/") {
                 let mut keyspace_meta = KeyspaceMeta::default();
                 let res = keyspace_meta.merge_from_bytes(v);
-                if res.is_ok()
-                    && keyspace_meta.state == KeyspaceState::Enabled
-                    && !skip_keyspace_ids.contains(&keyspace_meta.id)
-                    && params
-                        .starts_from_keyspace_id
-                        .is_none_or(|id| keyspace_meta.id >= id)
-                {
-                    all_keyspace_ids.push(keyspace_meta.id);
+                if res.is_ok() {
+                    let keyspace_id = keyspace_meta.get_id();
+                    if keyspace_meta.state == KeyspaceState::Enabled
+                        && !skip_keyspace_ids.contains(&keyspace_id)
+                        && params
+                            .starts_from_keyspace_id
+                            .is_none_or(|id| keyspace_id >= id)
+                    {
+                        all_keyspace_ids.push(keyspace_id);
+                    }
                 }
             }
         }
@@ -142,7 +144,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         false,
         None,
         true,
-        None,
         None,
     )
     .unwrap();

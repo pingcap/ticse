@@ -493,6 +493,10 @@ make_auto_flush_static_metric! {
         "result" => CheckMemLockResult,
     }
 
+    pub struct TxnCommandThrottleTimeCounterVec: LocalIntCounter {
+        "type" => CommandKind,
+    }
+
     pub struct InMemoryPessimisticLockingCounter: LocalIntCounter {
         "result" => InMemoryPessimisticLockingResult,
     }
@@ -553,6 +557,13 @@ impl From<ServerGcKeysDetail> for GcKeysDetail {
 }
 
 make_static_metric! {
+    pub struct LockUpgradeConflictCounter: IntCounter {
+        "reason" => {
+            duplicate_in_flight,
+            second_upgrader,
+        },
+    }
+
     pub struct LockWaitQueueEntriesGauge: IntGauge {
         "type" => {
             waiters,
@@ -857,6 +868,16 @@ lazy_static! {
     pub static ref CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC: CheckMemLockHistogramVec =
         auto_flush_from!(CHECK_MEM_LOCK_DURATION_HISTOGRAM, CheckMemLockHistogramVec);
 
+    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_txn_command_throttle_time_total",
+        "Total throttle time (microsecond) of txn commands.",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC: TxnCommandThrottleTimeCounterVec =
+        auto_flush_from!(TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC, TxnCommandThrottleTimeCounterVec);
+
     pub static ref IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_in_memory_pessimistic_locking",
         "Count of different types of in-memory pessimistic locking",
@@ -871,6 +892,21 @@ lazy_static! {
         "tikv_lock_wait_queue_entries_gauge_vec",
         "Statistics of the lock wait queue's state",
         &["type"]
+    )
+    .unwrap();
+
+    pub static ref LOCK_UPGRADE_CONFLICT_COUNTER_VEC: LockUpgradeConflictCounter = register_static_int_counter_vec!(
+        LockUpgradeConflictCounter,
+        "tikv_lock_upgrade_conflict_total",
+        "Total number of shared-lock upgrade conflicts by reason",
+        &["reason"]
+    )
+    .unwrap();
+
+    pub static ref SHARED_LOCK_HOLDER_COUNT_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_shared_lock_holder_count",
+        "Holder count observed when writing a non-empty shared-lock wrapper",
+        exponential_buckets(1.0, 2.0, 16).unwrap()
     )
     .unwrap();
 
