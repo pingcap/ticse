@@ -7825,6 +7825,33 @@ def PessimisticLocking() -> RowPanel:
     layout.row(
         [
             heatmap_panel(
+                title="Shared lock holder count",
+                description=(
+                    "Distribution of holder counts observed when writing non-empty "
+                    "shared-lock wrappers. Each observation represents one wrapper "
+                    "write, not the current live wrapper population."
+                ),
+                y_axis=yaxis(format=UNITS.SHORT, decimals=0),
+                metric="tikv_shared_lock_holder_count_bucket",
+            ),
+            graph_panel(
+                title="Shared lock upgrade conflicts",
+                description="The rate of shared-lock upgrade conflicts by reason.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_lock_upgrade_conflict_total", by_labels=["reason"]
+                        ),
+                        additional_groupby=True,
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            heatmap_panel(
                 title="Lengths of lock wait queues when transaction enqueues",
                 description="The length includes the entering transaction itself",
                 y_axis=yaxis(format=UNITS.SHORT, decimals=1),
