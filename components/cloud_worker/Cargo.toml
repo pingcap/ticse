@@ -46,7 +46,6 @@ quick_cache = { workspace = true }
 rand = { workspace = true }
 replication_worker = { workspace = true }
 resource_metering = { workspace = true }
-rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
 schema = { workspace = true }
