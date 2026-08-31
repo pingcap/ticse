@@ -19,8 +19,8 @@ const MIN_PRECISION: ReadableDuration = ReadableDuration::millis(100);
 const MAX_PRECISION: ReadableDuration = ReadableDuration::hours(1);
 const MAX_MAX_RESOURCE_GROUPS: usize = 5_000;
 const MIN_REPORT_RECEIVER_INTERVAL: ReadableDuration = ReadableDuration::millis(500);
-const DEFAULT_ENABLE_NETWORK_IO_COLLECTION: bool = false;
-const DEFAULT_ENABLE_DETAILED_IO_COLLECTION: bool = false;
+const DEFAULT_ENABLE_NETWORK_IO_COLLECTION: bool = true;
+const DEFAULT_ENABLE_DETAILED_IO_COLLECTION: bool = true;
 const NETWORK_IO_COLLECTION_ENABLED: u8 = 1 << 0;
 const DETAILED_IO_COLLECTION_ENABLED: u8 = 1 << 1;
 
@@ -102,7 +102,7 @@ pub struct Config {
     /// Sampling window. (only for cpu module)
     pub precision: ReadableDuration,
 
-    /// Whether to collect network traffic and logical I/O.
+    /// Whether to collect network traffic and logical I/O. Enabled by default.
     pub enable_network_io_collection: bool,
 
     /// Whether to collect and attribute detailed I/O for `read_iops` analysis.
@@ -110,7 +110,7 @@ pub struct Config {
     /// This controls KV engine backing block-read attribution and separate
     /// Top-N selection for logical reads, logical writes, and block reads.
     /// It is effective only when `enable_network_io_collection` is also
-    /// enabled.
+    /// enabled. Enabled by default.
     pub enable_detailed_io_collection: bool,
 }
 
@@ -255,6 +255,14 @@ mod tests {
             enable_detailed_io_collection: false,
         };
         cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_io_collection_enabled_by_default() {
+        let cfg = Config::default();
+        assert!(cfg.enable_network_io_collection);
+        assert!(cfg.enable_detailed_io_collection);
+        assert!(cfg.detailed_io_collection_enabled());
     }
 
     #[test]
