@@ -1060,6 +1060,7 @@ pub struct BackupConfig {
     pub backup_ts: Option<u64>,
     pub backup_ts_wait_secs: Option<u64>,
     pub backup_ts_ttl_secs: Option<u64>,
+    pub force_backup_ts_barrier: bool,
 }
 
 // Ref `BACKUP_TS_WAIT_TIMEOUT_DEFAULT` & `BACKUP_TS_TTL_DEFAULT` in

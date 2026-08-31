@@ -6,10 +6,13 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::Args;
 use kvengine::dfs::{DFSConfig, new_dfs_from_config};
 use native_br::{
-    backup::{BackupConfig, execute_lightweight_backup},
+    backup::{
+        BackupConfig, execute_lightweight_backup, execute_lightweight_backup_after_target_ts,
+    },
     common::get_all_incremental_backups,
 };
 use rfengine::parse_delayed_to_epoch_from_snapshot_key;
+use tikv::storage::mvcc::TimeStamp;
 use tikv_util::info;
 const BACKUP_INTERVAL: u64 = 30; // seconds.
 
@@ -25,6 +28,11 @@ pub struct BackupArgs {
     /// Backup interval, interval set to 0 means only backup once.
     #[clap(long, default_value_t = BACKUP_INTERVAL)]
     pub interval: u64,
+    /// Run one base lightweight backup after this physical time.
+    ///
+    /// Accepts RFC3339, or UTC time in the format `YYYY-MM-DD HH:MM:SS`.
+    #[clap(long, default_value_t = String::new())]
+    pub backup_at: String,
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
@@ -45,6 +53,17 @@ pub struct BackupArgs {
 pub fn execute_backup(args: BackupArgs) {
     let config: BackupConfig = get_backup_config_from_args(&args);
     info!("Begin backup with config {:?}", config);
+    if !args.backup_at.is_empty() {
+        let target_ts = parse_backup_at(&args.backup_at)
+            .unwrap_or_else(|err| panic!("failed to parse backup-at: {err}"));
+        if let Err(e) = execute_lightweight_backup_after_target_ts(config, args.name, target_ts) {
+            panic!(
+                "failed to execute one-time lightweight backup after physical time, err {:?}",
+                e
+            )
+        }
+        return;
+    }
     if let Err(e) =
         execute_lightweight_backup(config, args.name, Duration::from_secs(args.interval))
     {
@@ -77,6 +96,42 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
     config.dfs.override_from_env();
     config.security.override_from_env();
     config
+}
+
+fn parse_backup_at(value: &str) -> Result<u64, String> {
+    let target_time = if let Ok(time) = DateTime::parse_from_rfc3339(value) {
+        time.with_timezone(&Utc)
+    } else {
+        NaiveDateTime::parse_from_str(value, START_TIME_FORMAT)
+            .map(|time| DateTime::<Utc>::from_naive_utc_and_offset(time, Utc))
+            .map_err(|err| {
+                format!("{err}; expected RFC3339 or UTC time with format {START_TIME_FORMAT:?}")
+            })?
+    };
+
+    let target_secs = target_time.timestamp();
+    if target_secs < 0 {
+        return Err(format!(
+            "backup target physical time must be after Unix epoch, got {target_time}"
+        ));
+    }
+    let target_millis = (target_secs as u64)
+        .checked_mul(1000)
+        .and_then(|millis| {
+            millis.checked_add(u64::from(target_time.timestamp_subsec_nanos()).div_ceil(1_000_000))
+        })
+        .ok_or_else(|| format!("backup target physical time is too large, got {target_time}"))?;
+    if target_millis == 0 {
+        return Err(format!(
+            "backup target physical time must be after Unix epoch, got {target_time}"
+        ));
+    }
+    if target_millis > TimeStamp::max().physical() {
+        return Err(format!(
+            "backup target physical time is too large, got {target_time}"
+        ));
+    }
+    Ok(TimeStamp::compose(target_millis, 0).into_inner())
 }
 
 #[derive(Args)]
@@ -260,4 +315,51 @@ pub fn execute_show_backup_list(args: ShowBackupListArgs) {
         println!("  {}", f.name());
     }
     println!("has_more: {}", has_more);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_backup_at_rfc3339() {
+        let parsed = parse_backup_at("2023-03-21T19:22:33+08:00").unwrap();
+        let expected =
+            NaiveDateTime::parse_from_str("2023-03-21 11:22:33", START_TIME_FORMAT).unwrap();
+        let expected = DateTime::<Utc>::from_naive_utc_and_offset(expected, Utc);
+        let ts = TimeStamp::from(parsed);
+        assert_eq!(ts.physical(), expected.timestamp_millis() as u64);
+        assert_eq!(ts.logical(), 0);
+    }
+
+    #[test]
+    fn test_parse_backup_at_utc_time() {
+        let parsed = parse_backup_at("2023-03-21 11:22:33").unwrap();
+        let expected =
+            NaiveDateTime::parse_from_str("2023-03-21 11:22:33", START_TIME_FORMAT).unwrap();
+        let expected = DateTime::<Utc>::from_naive_utc_and_offset(expected, Utc);
+        let ts = TimeStamp::from(parsed);
+        assert_eq!(ts.physical(), expected.timestamp_millis() as u64);
+        assert_eq!(ts.logical(), 0);
+    }
+
+    #[test]
+    fn test_parse_backup_at_ceil_to_millis() {
+        let parsed = parse_backup_at("2023-03-21T11:22:33.001001Z").unwrap();
+        let ts = TimeStamp::from(parsed);
+        assert_eq!(ts.physical(), 1_679_397_753_002);
+        assert_eq!(ts.logical(), 0);
+    }
+
+    #[test]
+    fn test_parse_backup_at_rejects_invalid_time() {
+        let err = parse_backup_at("2023/03/21 11:22:33").unwrap_err();
+        assert!(err.contains("expected RFC3339"));
+    }
+
+    #[test]
+    fn test_parse_backup_at_rejects_pre_epoch_time() {
+        let err = parse_backup_at("1969-12-31T23:59:59Z").unwrap_err();
+        assert!(err.contains("must be after Unix epoch"));
+    }
 }
