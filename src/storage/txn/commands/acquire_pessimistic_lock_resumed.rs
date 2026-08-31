@@ -194,8 +194,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         }
 
         let mut new_acquired_locks = vec![];
+        let mut shared_lock_upgrade_hints = vec![];
         if let Some(mut txn) = txn {
             new_acquired_locks = txn.take_new_locks();
+            shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
             shared_lock_lifecycle |= txn.has_shared_lock_lifecycle();
             if !txn.is_empty() {
                 modifies.extend(txn.into_modifies());
@@ -217,6 +219,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],
@@ -372,6 +375,7 @@ mod tests {
             parameters,
             should_not_exist: false,
             is_shared_lock: false,
+            is_lock_upgrade: false,
             lock_wait_token: token,
             legacy_wake_up_index: Some(0),
             req_states,

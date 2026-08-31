@@ -211,6 +211,14 @@ Schema worker thread.
   inflight entries are removed. The runner's timer is only a low-frequency
   stuck-transition guard.
 
+Split-check worker thread.
+- CPU-range fallback uses a dedicated single-thread worker so synchronous SST
+  metadata and index reads cannot occupy the shared background pool.
+- The scheduler admits at most one task per Store. A busy worker drops new
+  best-effort fallback attempts instead of queuing them.
+- A task resolves the current active kvengine Shard by Region ID and version
+  when it starts, so queued work does not retain or inspect a replaced Shard.
+
 Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
 - Apply is CPU heavy and is parallelized across multiple threads.
@@ -1141,11 +1149,18 @@ Flow stats reporting.
   to Region encoding, intersects it with the current Region, and first uses a
   current bucket boundary strictly inside that range. A non-point range without
   an internal bucket boundary uses the middle boundary from the current Region.
-  A range outside the current Region and bucket metadata without an internal
-  boundary produce no candidate. Analyze and checksum requests carry no ranges
-  in their resource-metering tags, and the load-split CPU collector ignores
-  records without ranges. Dispatch failures before candidate selection are
-  counted separately from final Raft split failures.
+  If the current Region has no usable internal bucket boundary, a background
+  split-check worker checks current WRITE SST start keys across the whole
+  Region and, only when needed, one SST's current block index. The worker
+  resolves the current active Shard by Region ID and version before this work,
+  and its store-wide single-flight scheduler drops new attempts while one is
+  pending or running. The result returns through the current peer FSM for
+  leader, epoch, Region-bound, and split-precondition validation. A recorded
+  range that no longer overlaps the current Region, incomplete SST metadata,
+  and index errors produce no candidate. Analyze and checksum requests carry no
+  ranges in their resource-metering tags, and the load-split CPU collector
+  ignores records without ranges. Dispatch failures before current-Peer split
+  validation are counted separately from final Raft split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

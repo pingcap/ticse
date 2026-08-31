@@ -254,6 +254,7 @@ impl LockManagerTrait for LockManager {
         start_ts: TimeStamp,
         wait_info: KeyLockWaitInfo,
         is_first_lock: bool,
+        is_lock_upgrade: bool,
         timeout: Option<WaitTimeout>,
         cancel_callback: CancellationCallback,
         diag_ctx: DiagnosticContext,
@@ -270,6 +271,11 @@ impl LockManagerTrait for LockManager {
         // but the waiter_mgr haven't processed it, subsequent WakeUp msgs may be lost.
         self.waiter_count.fetch_add(1, Ordering::SeqCst);
 
+        // Complete maintenance of an upgrade waiter's dynamic shared-holder graph is
+        // outside the version-1 scope. Keep it in the waiter manager for progress and
+        // diagnostics, but omit detector registration to avoid self and stale edges.
+        let should_detect_deadlock = !is_first_lock && !is_lock_upgrade;
+
         self.waiter_mgr_scheduler.wait_for(
             token,
             region_id,
@@ -277,14 +283,13 @@ impl LockManagerTrait for LockManager {
             term,
             start_ts,
             wait_info.clone(),
+            should_detect_deadlock,
             timeout,
             cancel_callback,
             diag_ctx.clone(),
         );
 
-        // If it is the first lock the transaction tries to lock, it won't cause
-        // deadlock.
-        if !is_first_lock {
+        if should_detect_deadlock {
             self.detector_scheduler
                 .detect(start_ts, wait_info, diag_ctx);
         }
@@ -377,6 +382,95 @@ mod tests {
         }
     }
 
+    fn wait_for_detector(lock_mgr: &LockManager) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        lock_mgr
+            .detector_scheduler
+            .validate(Box::new(move |_| tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    fn wait_for_waiter_manager(lock_mgr: &LockManager) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        lock_mgr
+            .waiter_mgr_scheduler
+            .validate(Box::new(move |_| tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    fn new_shared_test_waiter(waiter_ts: TimeStamp, holder_tss: &[u64], key: &[u8]) -> WaiterCtx {
+        let (mut waiter, mut wrapper, future) =
+            new_test_waiter_with_key(waiter_ts, TimeStamp::zero(), key);
+        wrapper.set_lock_type(kvproto::kvrpcpb::Op::SharedLock);
+        wrapper.set_shared_lock_infos(
+            holder_tss
+                .iter()
+                .map(|holder_ts| {
+                    let mut holder = kvproto::kvrpcpb::LockInfo::default();
+                    holder.set_key(key.to_vec());
+                    holder.set_primary_lock(key.to_vec());
+                    holder.set_lock_version(*holder_ts);
+                    holder.set_lock_type(kvproto::kvrpcpb::Op::PessimisticLock);
+                    holder
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        waiter.wait_info.lock_info = wrapper.clone();
+        (waiter, wrapper, future)
+    }
+
+    fn assert_wait_edge_forms_cycle(
+        lock_mgr: &LockManager,
+        waiter_ts: TimeStamp,
+        holder_ts: TimeStamp,
+        edge_key: &[u8],
+    ) {
+        let reverse_key = b"reverse-edge";
+        let (reverse_waiter, reverse_lock_info, mut reverse_future) =
+            new_test_waiter_with_key(holder_ts, waiter_ts, reverse_key);
+        lock_mgr.wait_for(
+            lock_mgr.allocate_token(),
+            1,
+            RegionEpoch::default(),
+            1,
+            reverse_waiter.start_ts,
+            reverse_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            reverse_waiter.cancel_callback,
+            diag_ctx(reverse_key, b"", INVALID_TRACKER_TOKEN),
+        );
+        wait_for_detector(lock_mgr);
+        wait_for_waiter_manager(lock_mgr);
+
+        let error = reverse_future
+            .try_recv()
+            .unwrap()
+            .expect("the reused wait edge should complete the cycle");
+        expect_deadlock(
+            error,
+            holder_ts,
+            reverse_lock_info,
+            Key::from_raw(edge_key).gen_hash(),
+            &[
+                (
+                    waiter_ts.into_inner(),
+                    holder_ts.into_inner(),
+                    edge_key,
+                    b"",
+                ),
+                (
+                    holder_ts.into_inner(),
+                    waiter_ts.into_inner(),
+                    reverse_key,
+                    b"",
+                ),
+            ],
+        );
+    }
+
     #[test]
     fn test_single_lock_manager() {
         let lock_mgr = start_lock_manager();
@@ -392,6 +486,7 @@ mod tests {
             waiter.start_ts,
             waiter.wait_info,
             true,
+            false,
             Some(WaitTimeout::Default),
             waiter.cancel_callback,
             DiagnosticContext::default(),
@@ -422,6 +517,7 @@ mod tests {
             waiter.start_ts,
             waiter.wait_info,
             true,
+            false,
             Some(WaitTimeout::Default),
             waiter.cancel_callback,
             DiagnosticContext::default(),
@@ -451,6 +547,7 @@ mod tests {
             waiter1.start_ts,
             waiter1.wait_info,
             false,
+            false,
             Some(WaitTimeout::Default),
             waiter1.cancel_callback,
             diag_ctx(b"k1", b"tag1", INVALID_TRACKER_TOKEN),
@@ -464,6 +561,7 @@ mod tests {
             1,
             waiter2.start_ts,
             waiter2.wait_info,
+            false,
             false,
             Some(WaitTimeout::Default),
             waiter2.cancel_callback,
@@ -510,6 +608,7 @@ mod tests {
             waiter1.start_ts,
             waiter1.wait_info,
             false,
+            false,
             Some(WaitTimeout::Default),
             waiter1.cancel_callback,
             diag_ctx(b"k1", b"tag1", INVALID_TRACKER_TOKEN),
@@ -525,6 +624,7 @@ mod tests {
                 waiter.start_ts,
                 waiter.wait_info,
                 *is_first_lock,
+                false,
                 Some(WaitTimeout::Default),
                 waiter.cancel_callback,
                 diag_ctx(b"k2", b"tag2", INVALID_TRACKER_TOKEN),
@@ -564,6 +664,7 @@ mod tests {
             waiter.start_ts,
             waiter.wait_info,
             false,
+            false,
             None,
             waiter.cancel_callback,
             DiagnosticContext::default(),
@@ -574,6 +675,224 @@ mod tests {
             500,
         );
         assert_eq!(TASK_COUNTER_METRICS.wait_for.get(), prev_wait_for,);
+    }
+
+    #[test]
+    fn test_lock_upgrade_skips_deadlock_detection() {
+        let lock_mgr = start_lock_manager();
+
+        let (holder_waiter, _, holder_future) =
+            new_test_waiter_with_key(20.into(), 10.into(), b"other-key");
+        let holder_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            holder_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            holder_waiter.start_ts,
+            holder_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            holder_waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+        wait_for_detector(&lock_mgr);
+
+        let (upgrade_waiter, _, mut upgrade_future) =
+            new_shared_test_waiter(10.into(), &[10, 20], b"shared-key");
+        let upgrade_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            upgrade_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            upgrade_waiter.start_ts,
+            upgrade_waiter.wait_info,
+            false,
+            true,
+            Some(WaitTimeout::Default),
+            upgrade_waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+        wait_for_detector(&lock_mgr);
+        wait_for_waiter_manager(&lock_mgr);
+        assert!(matches!(upgrade_future.try_recv(), Ok(None)));
+
+        lock_mgr.remove_lock_wait(upgrade_token);
+        block_on(upgrade_future).unwrap_err();
+
+        lock_mgr.remove_lock_wait(holder_token);
+        block_on(holder_future).unwrap_err();
+        assert!(!lock_mgr.has_waiter());
+    }
+
+    #[test]
+    fn test_removing_detector_inert_upgrade_preserves_later_edge() {
+        let lock_mgr = start_lock_manager();
+        let waiter_ts = TimeStamp::new(10);
+        let holder_ts = TimeStamp::new(20);
+        let edge_key = b"reused-removal-edge";
+
+        let (upgrade_waiter, _, mut upgrade_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        let upgrade_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            upgrade_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            upgrade_waiter.start_ts,
+            upgrade_waiter.wait_info,
+            false,
+            true,
+            Some(WaitTimeout::Default),
+            upgrade_waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+        wait_for_waiter_manager(&lock_mgr);
+        assert!(matches!(upgrade_future.try_recv(), Ok(None)));
+
+        let (later_waiter, _, later_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        let later_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            later_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            later_waiter.start_ts,
+            later_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            later_waiter.cancel_callback,
+            diag_ctx(edge_key, b"", INVALID_TRACKER_TOKEN),
+        );
+        wait_for_detector(&lock_mgr);
+        wait_for_waiter_manager(&lock_mgr);
+
+        lock_mgr.remove_lock_wait(upgrade_token);
+        block_on(upgrade_future).unwrap_err();
+        wait_for_waiter_manager(&lock_mgr);
+        wait_for_detector(&lock_mgr);
+
+        assert_wait_edge_forms_cycle(&lock_mgr, waiter_ts, holder_ts, edge_key);
+
+        lock_mgr.remove_lock_wait(later_token);
+        block_on(later_future).unwrap_err();
+        assert!(!lock_mgr.has_waiter());
+    }
+
+    #[test]
+    fn test_timing_out_detector_inert_upgrade_preserves_later_edge() {
+        let lock_mgr = start_lock_manager();
+        let waiter_ts = TimeStamp::new(10);
+        let holder_ts = TimeStamp::new(20);
+        let edge_key = b"reused-timeout-edge";
+
+        let (upgrade_waiter, upgrade_lock_info, mut upgrade_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        lock_mgr.wait_for(
+            lock_mgr.allocate_token(),
+            1,
+            RegionEpoch::default(),
+            1,
+            upgrade_waiter.start_ts,
+            upgrade_waiter.wait_info,
+            false,
+            true,
+            Some(WaitTimeout::Millis(1000)),
+            upgrade_waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+        wait_for_waiter_manager(&lock_mgr);
+
+        let (later_waiter, _, later_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        let later_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            later_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            later_waiter.start_ts,
+            later_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            later_waiter.cancel_callback,
+            diag_ctx(edge_key, b"", INVALID_TRACKER_TOKEN),
+        );
+        wait_for_detector(&lock_mgr);
+        wait_for_waiter_manager(&lock_mgr);
+        assert!(matches!(upgrade_future.try_recv(), Ok(None)));
+
+        expect_key_is_locked(block_on(upgrade_future).unwrap(), upgrade_lock_info);
+        wait_for_waiter_manager(&lock_mgr);
+        wait_for_detector(&lock_mgr);
+
+        assert_wait_edge_forms_cycle(&lock_mgr, waiter_ts, holder_ts, edge_key);
+
+        lock_mgr.remove_lock_wait(later_token);
+        block_on(later_future).unwrap_err();
+        assert!(!lock_mgr.has_waiter());
+    }
+
+    #[test]
+    fn test_removing_shared_waiter_cleans_all_original_holder_edges() {
+        let lock_mgr = start_lock_manager();
+
+        let (shared_waiter, _, shared_future) =
+            new_shared_test_waiter(30.into(), &[10, 20], b"shared-key");
+        let shared_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            shared_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            shared_waiter.start_ts,
+            shared_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            shared_waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+        wait_for_detector(&lock_mgr);
+
+        lock_mgr.remove_lock_wait(shared_token);
+        block_on(shared_future).unwrap_err();
+        wait_for_waiter_manager(&lock_mgr);
+        wait_for_detector(&lock_mgr);
+
+        for holder_ts in [10, 20] {
+            let (candidate, _, candidate_future) =
+                new_test_waiter_with_key(holder_ts.into(), 30.into(), b"cycle-probe");
+            let token = lock_mgr.allocate_token();
+            lock_mgr.wait_for(
+                token,
+                1,
+                RegionEpoch::default(),
+                1,
+                candidate.start_ts,
+                candidate.wait_info,
+                false,
+                false,
+                Some(WaitTimeout::Default),
+                candidate.cancel_callback,
+                DiagnosticContext::default(),
+            );
+            wait_for_detector(&lock_mgr);
+            wait_for_waiter_manager(&lock_mgr);
+
+            lock_mgr.remove_lock_wait(token);
+            block_on(candidate_future).unwrap_err();
+            wait_for_waiter_manager(&lock_mgr);
+            wait_for_detector(&lock_mgr);
+        }
+
+        assert!(!lock_mgr.has_waiter());
     }
 
     #[bench]
