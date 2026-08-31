@@ -54,6 +54,7 @@ ENABLE_COLUMNAR_DYNAMIC_WORKLOAD=1
 ENABLE_COLUMNAR_PARTITION_WORKLOAD=1
 ENABLE_COLUMNAR_VECTOR_WORKLOAD=1
 ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=1
+ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING="${ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD:--1}"
 ENABLE_BLOB=0
 ENABLE_CMEK=1
 
@@ -162,6 +163,12 @@ while [ $# -gt 0 ]; do
     --disable-columnar-fulltext-workload)
         ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=0
         ;;
+    --enable-columnar-multi-column-fulltext-workload)
+        ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING=1
+        ;;
+    --disable-columnar-multi-column-fulltext-workload)
+        ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING=0
+        ;;
     --enable-blob)
         ENABLE_BLOB=1
         ;;
@@ -249,6 +256,11 @@ export CDC_KEYSPACE_COUNT
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
     export TMPDIR="/random-tmp/$i"
+    if [ "$ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING" -lt 0 ]; then
+        export ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD=$((10#$i % 2))
+    else
+        export ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD="$ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING"
+    fi
     mkdir -p "$TMPDIR"
 
     if [ "$MEMORY_PROFILE" -eq 1 ]; then

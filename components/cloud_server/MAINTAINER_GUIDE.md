@@ -1154,7 +1154,8 @@ Design note.
 
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
-The DFS file read path uses a semaphore to bound concurrency.
+The DFS file read path combines a configurable in-flight request limit with
+kvengine's non-blocking cache-read memory admission.
 Online `capture` and `file_refs` dumps share a separate per-Store semaphore
 sized to half of the Store's CPU quota, rounded down with a minimum concurrency
 of one, and a 512 MiB response limit. Capture also uses a 1 GiB weighted memory
@@ -1181,6 +1182,9 @@ Online snapshot control endpoints:
   lease gap is therefore reported to the branch attempt instead of silently
   creating a new fence. Caller-controlled waits are capped at ten minutes and
   TTLs at one day; fence expiration uses checked timer arithmetic.
+- Online `POST /restore-shard` requests carry `expected_conf_ver`; the status
+  server preserves it when routing to the Region leader, while legacy restore
+  requests omit it and retain their existing version-only behavior.
 
 Successful prepare and fence control requests use the HTTP status as their
 complete acknowledgement and return an empty body. Capture responses likewise
@@ -1189,8 +1193,13 @@ payload and the V3 memtable format instead.
 
 Why.
 - DFS file reads can be large and block the runtime.
-- Limiting concurrency avoids memory spikes and IO starvation.
+- Request count bounds per-request overhead; byte admission bounds full source
+  buffers using spare process headroom without consuming required-load quota.
+- Larger cache reservations preserve the complete future required-load quota in
+  the process headroom check; rejected reads return HTTP 503 for fallback.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
+- Request and byte guards are acquired before allocating the source buffer and
+  stay with the response body until completion, cancellation, or drop.
 
 ### Store info cache
 Store stats are cached with a TTL.
