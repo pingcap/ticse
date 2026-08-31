@@ -1,3 +1,4 @@
+// Copyright 2017 PingCAP, Inc.
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
@@ -165,7 +166,7 @@ mod tests {
         }
     }
 
-    // This test was ported from tidb.
+    // This test was ported from https://github.com/pingcap/tidb/blob/a7bcc2b335a5b631a7a20a193709ec5a376ef8eb/statistics/fmsketch_test.go.
     #[test]
     fn test_sketch() {
         let max_size = 1000;
