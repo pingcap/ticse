@@ -160,19 +160,36 @@ visibility stay in kvengine. Snapshot construction receives the current
 shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
 missing bounds are retained conservatively. Finally, each shard snapshot stays
 inside one scan task. A dedicated bounded worker pool creates `SnapAccess`
-only when a task starts, never while ranges are being planned. The coordinator
-keeps at most the configured number of tasks active, consumes their bounded
-result channels in key order, and starts a replacement only after the oldest
-task finishes. The concurrency setting therefore caps both live shard
-snapshots and buffered output batches; lowering it trades scan throughput for
-lower packed-file memory usage.
+only after the task acquires a pool execution slot, never while ranges are
+being planned. The pool is reusable across scans and owns the aggregate
+concurrency limit. Each request coordinator consumes bounded task result
+channels in key order and starts a replacement only after the oldest task
+finishes. Waiting tasks do not own snapshots. The concurrency setting therefore
+caps live shard snapshots across all requests; lowering it trades scan
+throughput for lower packed-file memory usage.
+
+`cse-ctl dumper` loads one fixed metadata URL, manifest, legacy master key, and
+reader before listening on its configured Unix socket. This keeps the reader's
+`EncryptionKeyManager` and its CMEK data-key cache alive across range requests.
+An existing path is a bind error, regardless of whether its listener is live.
+An inode-checked guard makes a best-effort attempt to remove the socket created
+by this process when serving stops, including graceful SIGINT and SIGTERM
+shutdown.
+The socket accepts HTTP/2 only. `POST /scan` takes hexadecimal inner range keys
+in a JSON body and returns the same repeated
+`(u32_le key_len, u32_le value_len, key, value)` frames as the former stdout
+interface. A response is complete only when its HTTP trailer contains
+`x-cse-scan-status: complete`. Known scan failures use `failed` plus a
+percent-encoded UTF-8 message in `x-cse-scan-error`; a missing trailer is also
+incomplete. `GET /metrics` exposes the process-wide Prometheus registry on the
+same HTTP/2 connection.
 
 Packed-reader Prometheus counters report scanned shards, emitted KV, SST
 selection and object reads. Histograms report snapshot, object-read and
-iteration latency per operation. `cse-ctl dumper` also writes three compact
-`CSE packed perf` lines to stderr for coarse setup, scan and stdout timing.
-These observations stay inside the packed reader and dumper command; generic
-kvengine metadata and writer paths have no packed-export hooks.
+iteration latency per operation. `cse-ctl dumper` writes one compact
+`CSE packed perf` setup line to stderr. These observations stay inside the
+packed reader and dumper command; generic kvengine metadata and writer paths
+have no packed-export hooks.
 
 ## Lightweight backup: correctness and operational behavior
 

@@ -233,7 +233,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Stream one raw KV range from a packed backup, then exit.
+    /// Serve raw KV scans from one packed backup over an HTTP/2 Unix socket.
     Dumper(DumperArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
