@@ -21,6 +21,7 @@ use crate::{
                 PROP_KEY_ORIGIN_FID, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
             },
             columnar_meta_cache::ColumnarMetaCache,
+            trim_minmax::{TrimMinMaxIndex, is_supported_temporal_type},
         },
         file::File,
         parse_prop_data,
@@ -510,7 +511,7 @@ impl MinMaxIndex {
     }
 }
 
-fn field_cmp(
+pub(crate) fn field_cmp(
     mut a: &[u8],
     mut b: &[u8],
     field_type: FieldTypeTp,
@@ -570,22 +571,27 @@ pub struct ColumnMeta {
     pub(crate) pack_offsets: PackOffsets,
     // table level min-max, contains just two values, can be used to filter the whole file.
     pub(crate) min_max: Option<MinMaxIndex>,
+    pub(crate) trim_min_max: Option<TrimMinMaxIndex>,
     pub(crate) compressed_min_max_pack: Vec<u8>,
 }
 
 impl ColumnMeta {
-    pub(crate) fn new(col_info: ColumnInfo, need_min_max: bool) -> Self {
+    pub(crate) fn new(col_info: ColumnInfo, need_min_max: bool, enable_trim_minmax: bool) -> Self {
         let col_id = col_info.get_column_id() as i32;
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
+        let tp = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
         let min_max = (can_build_min_max(&col_info) && need_min_max)
             .then(|| MinMaxIndex::new(col_id, fixed_size, nullable));
+        let trim_min_max = (need_min_max && enable_trim_minmax && is_supported_temporal_type(tp))
+            .then(|| TrimMinMaxIndex::new(col_id, fixed_size, nullable, tp));
         Self {
             col_info,
             fixed_size,
             nullable,
             pack_offsets: PackOffsets::default(),
             min_max,
+            trim_min_max,
             compressed_min_max_pack: vec![],
         }
     }
@@ -602,16 +608,26 @@ impl ColumnMeta {
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
         let min_max_idx_len = buf.get_u32_le() as usize;
-        let min_max_opt = if min_max_idx_len > 0 {
+        let (min_max_opt, trim_min_max_opt) = if min_max_idx_len > 0 {
             let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
             buf = &buf[min_max_idx_len..];
             let mut uncompressed_min_max_buf = avec![];
             decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
             let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
-            min_max.parse(&uncompressed_min_max_buf);
-            Some(min_max)
+            let remaining = min_max.parse_prefix(&uncompressed_min_max_buf);
+            let expected_pack_count = min_max.has_null_marks.len();
+            let trim_min_max = TrimMinMaxIndex::try_parse_trailer(
+                remaining,
+                col_id,
+                fixed_size,
+                nullable,
+                expected_pack_count,
+            )
+            .ok()
+            .flatten();
+            (Some(min_max), trim_min_max)
         } else {
-            None
+            (None, None)
         };
         buf = &buf[4..]; // column props, currently not used.
         (
@@ -621,6 +637,7 @@ impl ColumnMeta {
                 nullable,
                 pack_offsets,
                 min_max: min_max_opt,
+                trim_min_max: trim_min_max_opt,
                 compressed_min_max_pack: vec![],
             },
             buf,

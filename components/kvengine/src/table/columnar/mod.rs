@@ -6,12 +6,14 @@ mod columnar;
 mod columnar_meta_cache;
 pub mod filter;
 mod reader;
+mod trim_minmax;
 
 pub use builder::*;
 pub use cache::*;
 pub use columnar::*;
 pub use columnar_meta_cache::*;
 pub use reader::*;
+pub use trim_minmax::*;
 
 /// Columnar readers treat int-handle range ends as exclusive.
 ///
