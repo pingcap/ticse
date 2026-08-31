@@ -50,12 +50,15 @@ pub use endpoint::{
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
+use protobuf::Message;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
+use resource_control::CpuTokenHandle;
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
 use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
+use tipb::ResourceGroupTag;
 use txn_types::TsSet;
 
 pub use self::{
@@ -70,6 +73,21 @@ pub const REQ_TYPE_CHECKSUM: i64 = 105;
 pub const REQ_TYPE_DB9_DAG: i64 = 10001;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
+
+/// Decodes the SQL digest embedded in a request's resource group tag.
+///
+/// Returns an empty string when the tag is absent or malformed.
+pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
+    if resource_group_tag.is_empty() {
+        return String::new();
+    }
+
+    let mut tag = ResourceGroupTag::new();
+    if tag.merge_from_bytes(resource_group_tag).is_err() {
+        return String::new();
+    }
+    hex::encode(tag.get_sql_digest())
+}
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
@@ -101,6 +119,14 @@ pub trait RequestHandler: Send {
     /// Returns true if the handler can enforce the budget.
     fn set_copr_runtime_budget(&mut self, _budget: Option<CoprRuntimeBudgetRef>) -> bool {
         false
+    }
+
+    /// Installs a one-shot hook for the CPU token allocated when a remote DAG
+    /// request falls back to local execution.
+    fn set_fallback_cpu_token_observer(
+        &mut self,
+        _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
+    ) {
     }
 
     /// Collects executor inputs for RUV2 billing.

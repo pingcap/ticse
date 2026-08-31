@@ -11,7 +11,8 @@ use txn_types::{
 use crate::storage::{
     Snapshot,
     mvcc::{
-        ErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
+        ErrorInner, MvccTxn, Result as MvccResult, SharedLockMutation, SharedLocksShrinkReason,
+        SnapshotReader,
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
     },
     txn::{
@@ -96,8 +97,10 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
 
     let mut val = None;
     let mut current_shared_locks = None;
+    let mut solo_holder_upgrade = false;
     if let Some(lock_or_shared) = reader.load_lock(&key)? {
         match lock_or_shared {
+            // Request hits an ordinary exclusive lock record.
             Either::Left(lock) => {
                 if is_shared_lock_req {
                     return Err(
@@ -121,16 +124,8 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                 )
                 .await;
             }
-            Either::Right(shared_locks) => {
-                if !is_shared_lock_req {
-                    if !shared_locks.is_shrink_only() {
-                        return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
-                    }
-                    return Err(ErrorInner::KeyIsLocked(
-                        shared_locks.into_lock_info(key.into_raw()?),
-                    )
-                    .into());
-                }
+            // Shared request hits the SharedLocks
+            Either::Right(shared_locks) if is_shared_lock_req => {
                 if shared_locks.contains_start_ts(reader.start_ts) {
                     return handle_existing_shared_lock(
                         txn,
@@ -155,6 +150,47 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                 }
                 current_shared_locks = Some(shared_locks);
             }
+            // Exclusive request hits the SharedLocks (non-upgrade)
+            Either::Right(shared_locks) if !shared_locks.contains_start_ts(reader.start_ts) => {
+                if shared_locks.is_shrink_only() {
+                    let lock_info = shared_locks.into_lock_info(key.into_raw()?);
+                    return Err(ErrorInner::KeyIsLocked(lock_info).into());
+                }
+                return Err(ErrorInner::SharedLocksNeedShrink {
+                    shared_locks,
+                    reason: SharedLocksShrinkReason::NonHolderExclusive,
+                }
+                .into());
+            }
+            // Upgrading request hits the sole-holder SharedLocks
+            Either::Right(mut shared_locks) if shared_locks.len() == 1 => {
+                let sub_lock = shared_locks
+                    .get_lock(&reader.start_ts)
+                    .map_err(crate::storage::mvcc::Error::from)?
+                    .expect("shared lock entry must exist for the current transaction");
+                if sub_lock.lock_type != LockType::Pessimistic {
+                    return Err(ErrorInner::LockTypeNotMatch {
+                        start_ts: reader.start_ts,
+                        key: key.into_raw()?,
+                        pessimistic: false,
+                        is_txn_file: false,
+                    }
+                    .into());
+                }
+                solo_holder_upgrade = true;
+            }
+            // Upgrading request hits the multi-holders SharedLocks
+            Either::Right(shared_locks) => {
+                if shared_locks.is_shrink_only() {
+                    let lock_info = shared_locks.into_lock_info(key.into_raw()?);
+                    return Err(ErrorInner::KeyIsLocked(lock_info).into());
+                }
+                return Err(ErrorInner::SharedLocksNeedShrink {
+                    shared_locks,
+                    reason: SharedLocksShrinkReason::MultiHolderUpgrade,
+                }
+                .into());
+            }
         }
     }
 
@@ -164,12 +200,12 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     let (prev_write_loaded, mut prev_write) = (true, None);
     let (mut last_change_ts, mut versions_to_last_change);
 
-    // Check EXTRA_CF using optimized single scan.
-    if let Some(user_meta) = reader.cloud_reader.find_extra_cf_conflict_record(
-        &key,
-        Some(reader.start_ts),
-        Some(for_update_ts),
-    )? {
+    // Check EXTRA_CF using CloudReader's rollout mode and strategy heuristic.
+    if let Some(user_meta) =
+        reader
+            .cloud_reader
+            .find_extra_cf_conflict_record(&key, reader.start_ts, for_update_ts)?
+    {
         if user_meta.is_rollback() {
             // Transaction was rolled back
             return Err(ErrorInner::PessimisticLockRolledBack {
@@ -336,14 +372,16 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // do it when val exists
     if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
-            let (mut shared_locks, is_new) = match current_shared_locks {
-                Some(l) => (l, false),
-                None => (SharedLocks::new(), true),
+            let (mut shared_locks, kind) = match current_shared_locks {
+                Some(l) => (l, SharedLockMutation::HolderUpserted),
+                None => (SharedLocks::new(), SharedLockMutation::NewWrapper),
             };
             shared_locks
                 .insert_lock(lock.into_lock())
                 .map_err(crate::storage::mvcc::Error::from)?;
-            txn.put_shared_locks(key, &shared_locks, is_new);
+            txn.put_shared_locks(key, shared_locks, kind);
+        } else if solo_holder_upgrade {
+            txn.put_pessimistic_lock_with_shared_lifecycle(key, lock);
         } else {
             txn.put_pessimistic_lock(key, lock);
         }
@@ -560,7 +598,7 @@ async fn handle_existing_shared_lock<S: Snapshot>(
         shared_locks
             .update_lock(lock.into_lock())
             .map_err(crate::storage::mvcc::Error::from)?;
-        txn.put_shared_locks(key, &shared_locks, false);
+        txn.put_shared_locks(key, shared_locks, SharedLockMutation::HolderUpserted);
     } else {
         MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock
@@ -574,6 +612,8 @@ async fn handle_existing_shared_lock<S: Snapshot>(
 }
 
 pub mod tests {
+    #[cfg(test)]
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
@@ -975,15 +1015,14 @@ pub mod tests {
         if shrink_only {
             shared_locks.set_shrink_only();
         }
-        write(
-            engine,
-            &Context::default(),
-            WriteData::from_modifies(vec![Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = WriteData::from_modifies(vec![Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[test]
@@ -1949,7 +1988,7 @@ pub mod tests {
 
     #[test]
     fn test_repeated_shared_lock_returns_value_and_existence() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         must_prewrite_put(&mut engine, b"k-value", b"v1", b"k-value", 5);
         must_commit(&mut engine, b"k-value", 5, 20);
@@ -2070,7 +2109,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_acquire_action_rejects_primary_key() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         let err = acquire_shared_pessimistic_lock_impl(
             &mut engine,
@@ -2315,8 +2354,82 @@ pub mod tests {
     }
 
     #[test]
+    fn test_non_holder_exclusive_requests_shared_locks_shrink() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = b"k-exclusive-non-shrink-only";
+        write_shared_locks(&engine, key, b"primary", &[(10, 15)], false);
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let start_ts: TimeStamp = 20.into();
+        let cm = ConcurrencyManager::new(start_ts);
+        let mut txn = MvccTxn::new(start_ts, cm);
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let err = acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            b"primary-2",
+            false,
+            3000,
+            20.into(),
+            false,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MvccError(box ErrorInner::SharedLocksNeedShrink {
+                reason: SharedLocksShrinkReason::NonHolderExclusive,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_multi_holder_upgrade_requests_shared_locks_shrink() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = b"k-multi-holder-upgrade";
+        write_shared_locks(&engine, key, b"primary", &[(10, 15), (20, 25)], false);
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let start_ts: TimeStamp = 10.into();
+        let cm = ConcurrencyManager::new(start_ts);
+        let mut txn = MvccTxn::new(start_ts, cm);
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let err = acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            b"primary",
+            false,
+            3000,
+            30.into(),
+            false,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MvccError(box ErrorInner::SharedLocksNeedShrink {
+                reason: SharedLocksShrinkReason::MultiHolderUpgrade,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn test_shared_lock_acquire_on_shrink_only_wrapper_returns_locked() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-shrink-only";
         write_shared_locks(&engine, key, b"primary", &[(10, 15)], true);
 

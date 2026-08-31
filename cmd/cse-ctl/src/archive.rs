@@ -5,6 +5,7 @@ use std::{path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 use chrono::NaiveDate;
 use clap::Args;
 use kvengine::{
+    EncryptionState,
     dfs::{DFSConfig, new_dfs_from_config},
     table::{
         blobtable::blobtable::BlobTable,
@@ -62,7 +63,7 @@ pub struct ArchiveArgs {
     /// Concurrency on number of TiKV stores when perform restoration.
     #[clap(long, default_value_t = 3)]
     pub store_concurrency: usize,
-    /// Skip days without cluster backup meta.
+    /// Deprecated and ignored.
     #[clap(long, default_value_t = 0)]
     pub skip_no_meta_days: usize,
     /// Skip abnormal shards, use `,` to separate multiple shard ids
@@ -186,7 +187,7 @@ pub fn execute_show_archive(args: ShowArchiveArgs) {
         let file = Arc::new(InMemFile::new(id, data));
         let level = args.file_level.unwrap_or(1);
         if level == 0 {
-            let l0 = L0Table::new(file, BlockCache::None, false, None)
+            let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             print_l0_table(&l0);
@@ -194,7 +195,7 @@ pub fn execute_show_archive(args: ShowArchiveArgs) {
             let blob = BlobTable::new(file).unwrap();
             print_blob_table(&blob);
         } else {
-            let ln = SsTable::new(file, BlockCache::None, None).unwrap();
+            let ln = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             println!("[SST {}, level {}]", ln.id(), level);
             print_sstable(&ln, 2);
         }

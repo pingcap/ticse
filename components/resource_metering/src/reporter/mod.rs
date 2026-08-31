@@ -309,7 +309,7 @@ mod tests {
                 store_id: 0,
                 region_id: 0,
                 peer_id: 0,
-                key_ranges: vec![],
+                raw_key_ranges: vec![],
                 extra_attachment: Arc::new(b"12345".to_vec()),
             }),
             RawRecord {
@@ -320,6 +320,7 @@ mod tests {
                 network_out_bytes: 5,
                 logical_read_bytes: 6,
                 logical_write_bytes: 7,
+                ..Default::default()
             },
         );
         r.run(Task::Records(Arc::new(RawRecords {
@@ -359,7 +360,7 @@ mod tests {
                 store_id: 0,
                 region_id: 0,
                 peer_id: 0,
-                key_ranges: vec![],
+                raw_key_ranges: vec![],
                 extra_attachment: Arc::new(b"12345".to_vec()),
             }),
             RawRecord {
@@ -370,6 +371,7 @@ mod tests {
                 network_out_bytes: 5,
                 logical_read_bytes: 6,
                 logical_write_bytes: 7,
+                ..Default::default()
             },
         );
 
@@ -427,7 +429,7 @@ mod tests {
                 store_id: 0,
                 region_id: 1,
                 peer_id: 0,
-                key_ranges: vec![],
+                raw_key_ranges: vec![],
                 extra_attachment: Arc::new(b"12345".to_vec()),
             }),
             RawRecord {
@@ -438,6 +440,7 @@ mod tests {
                 network_out_bytes: 5,
                 logical_read_bytes: 6,
                 logical_write_bytes: 7,
+                ..Default::default()
             },
         );
         r.run(Task::Records(Arc::new(RawRecords {

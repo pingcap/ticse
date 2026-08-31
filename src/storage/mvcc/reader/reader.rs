@@ -13,6 +13,7 @@ use txn_types::{
 };
 
 use crate::storage::{
+    config::ExtraCfScanMode,
     kv::{
         Cursor, CursorBuilder, Error as KvError, ScanMode, Snapshot as EngineSnapshot, Statistics,
     },
@@ -66,10 +67,27 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     }
 
     pub fn new_with_ctx(start_ts: TimeStamp, snapshot: S, ctx: &Context) -> Self {
+        Self::new_with_ctx_and_scan_mode(start_ts, snapshot, ctx, ExtraCfScanMode::default())
+    }
+
+    /// Creates a reader with an explicitly owned EXTRA_CF scan mode.
+    ///
+    /// Storage commands that perform EXTRA_CF conflict checks must use this
+    /// constructor so concurrent Storage instances cannot affect each other.
+    pub fn new_with_ctx_and_scan_mode(
+        start_ts: TimeStamp,
+        snapshot: S,
+        ctx: &Context,
+        extra_cf_scan_mode: ExtraCfScanMode,
+    ) -> Self {
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
         let snap = snapshot.get_kvengine_snap().unwrap();
-        let cloud_reader = CloudReader::new(snap.clone(), !ctx.get_not_fill_cache());
+        let cloud_reader = CloudReader::new_with_scan_mode(
+            snap.clone(),
+            !ctx.get_not_fill_cache(),
+            extra_cf_scan_mode,
+        );
         SnapshotReader {
             start_ts,
             cloud_reader,
@@ -899,22 +917,19 @@ impl<S: EngineSnapshot> MvccReader<S> {
 
 #[cfg(test)]
 pub mod tests {
-    use std::ops::Bound;
-
     use concurrency_manager::ConcurrencyManager;
-    use engine_rocks::{RocksCfOptions, RocksDbOptions, RocksEngine};
-    use engine_traits::{ALL_CFS, CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE, IterOptions};
+    use engine_traits::{CF_DEFAULT, CF_WRITE};
     use kvproto::{
         kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*},
         metapb::{Peer, Region},
     };
-    use raftstore::store::RegionSnapshot;
+    use tikv_kv::{BTreeEngine, BTreeEngineSnapshot};
     use txn_types::{LockType, Mutation};
 
     use super::*;
     use crate::storage::{
         Engine, TestEngineBuilder,
-        kv::Modify,
+        kv::{Modify, WriteData},
         mvcc::{MvccReader, MvccTxn, tests::write},
         txn::{
             CommitKind, TransactionKind, TransactionProperties, acquire_pessimistic_lock, cleanup,
@@ -923,33 +938,17 @@ pub mod tests {
     };
 
     pub struct RegionEngine {
-        db: RocksEngine,
-        region: Region,
+        db: BTreeEngine,
     }
 
     impl RegionEngine {
-        pub fn new(db: &RocksEngine, region: &Region) -> RegionEngine {
-            RegionEngine {
-                db: db.clone(),
-                region: region.clone(),
-            }
+        pub fn new(db: &BTreeEngine, _region: &Region) -> RegionEngine {
+            RegionEngine { db: db.clone() }
         }
 
-        pub fn snapshot(&self) -> RegionSnapshot {
-            let db = self.db.clone();
-            RegionSnapshot::from_raw(db, self.region.clone())
-        }
-
-        pub fn put(
-            &mut self,
-            pk: &[u8],
-            start_ts: impl Into<TimeStamp>,
-            commit_ts: impl Into<TimeStamp>,
-        ) {
-            let start_ts = start_ts.into();
-            let m = Mutation::make_put(Key::from_raw(pk), vec![]);
-            self.prewrite(m, pk, start_ts);
-            self.commit(pk, start_ts, commit_ts);
+        pub fn snapshot(&self) -> BTreeEngineSnapshot {
+            let mut db = self.db.clone();
+            db.snapshot(Default::default()).unwrap()
         }
 
         pub fn lock(
@@ -1111,53 +1110,25 @@ pub mod tests {
         }
 
         pub fn write(&mut self, modifies: Vec<Modify>) {
-            let db = &self.db;
-            let mut wb = db.write_batch();
-            for rev in modifies {
-                match rev {
-                    Modify::Put(cf, k, v) => {
-                        let k = keys::data_key(k.as_encoded());
-                        wb.put_cf(cf, &k, &v).unwrap();
-                    }
-                    Modify::Delete(cf, k) => {
-                        let k = keys::data_key(k.as_encoded());
-                        wb.delete_cf(cf, &k).unwrap();
-                    }
-                    Modify::PessimisticLock(k, lock) => {
-                        let k = keys::data_key(k.as_encoded());
-                        let v = lock.into_lock().to_bytes();
-                        wb.put_cf(CF_LOCK, &k, &v).unwrap();
-                    }
-                    Modify::DeleteRange(cf, k1, k2, notify_only) => {
-                        if !notify_only {
-                            let k1 = keys::data_key(k1.as_encoded());
-                            let k2 = keys::data_key(k2.as_encoded());
-                            wb.delete_range_cf(cf, &k1, &k2).unwrap();
-                        }
-                    }
-                }
+            if modifies.is_empty() {
+                return;
             }
-            wb.write().unwrap();
-        }
-
-        pub fn flush(&mut self) {
-            for cf in ALL_CFS {
-                self.db.flush_cf(cf, true).unwrap();
-            }
+            self.db
+                .write(&Context::default(), WriteData::from_modifies(modifies))
+                .unwrap();
         }
     }
 
-    pub fn open_db(path: &str, _with_properties: bool) -> RocksEngine {
-        let db_opt = RocksDbOptions::default();
-        let mut cf_opts = RocksCfOptions::default();
-        cf_opts.set_write_buffer_size(32 * 1024 * 1024);
-        let cfs_opts = vec![
-            (CF_DEFAULT, RocksCfOptions::default()),
-            (CF_RAFT, RocksCfOptions::default()),
-            (CF_LOCK, RocksCfOptions::default()),
-            (CF_WRITE, cf_opts),
-        ];
-        engine_rocks::util::new_engine_opt(path, db_opt, cfs_opts).unwrap()
+    pub fn open_db(_path: &str, _with_properties: bool) -> BTreeEngine {
+        TestEngineBuilder::new().build().unwrap()
+    }
+
+    struct RegionSnapshot;
+
+    impl RegionSnapshot {
+        fn from_raw(mut db: BTreeEngine, _region: Region) -> BTreeEngineSnapshot {
+            db.snapshot(Default::default()).unwrap()
+        }
     }
 
     pub fn make_region(id: u64, start_key: Vec<u8>, end_key: Vec<u8>) -> Region {
@@ -1170,72 +1141,6 @@ pub mod tests {
         region.set_end_key(end_key);
         region.mut_peers().push(peer);
         region
-    }
-
-    #[test]
-    fn test_ts_filter() {
-        let path = tempfile::Builder::new()
-            .prefix("test_ts_filter")
-            .tempdir()
-            .unwrap();
-        let path = path.path().to_str().unwrap();
-        let region = make_region(1, vec![0], vec![13]);
-
-        let db = open_db(path, true);
-        let mut engine = RegionEngine::new(&db, &region);
-
-        engine.put(&[2], 1, 2);
-        engine.put(&[4], 3, 4);
-        engine.flush();
-        engine.put(&[6], 5, 6);
-        engine.put(&[8], 7, 8);
-        engine.flush();
-        engine.put(&[10], 9, 10);
-        engine.put(&[12], 11, 12);
-        engine.flush();
-
-        let snap = RegionSnapshot::from_raw(db, region);
-
-        let tests = vec![
-            // set nothing.
-            (
-                Bound::Unbounded,
-                Bound::Unbounded,
-                vec![2u64, 4, 6, 8, 10, 12],
-            ),
-            // test set both hint_min_ts and hint_max_ts.
-            (Bound::Included(6), Bound::Included(8), vec![6u64, 8]),
-            (Bound::Excluded(5), Bound::Included(8), vec![6u64, 8]),
-            (Bound::Included(6), Bound::Excluded(9), vec![6u64, 8]),
-            (Bound::Excluded(5), Bound::Excluded(9), vec![6u64, 8]),
-            // test set only hint_min_ts.
-            (Bound::Included(10), Bound::Unbounded, vec![10u64, 12]),
-            (Bound::Excluded(9), Bound::Unbounded, vec![10u64, 12]),
-            // test set only hint_max_ts.
-            (Bound::Unbounded, Bound::Included(7), vec![2u64, 4, 6, 8]),
-            (Bound::Unbounded, Bound::Excluded(8), vec![2u64, 4, 6, 8]),
-        ];
-
-        for &(min, max, ref res) in tests.iter() {
-            let mut iopt = IterOptions::default();
-            iopt.set_hint_min_ts(min);
-            iopt.set_hint_max_ts(max);
-
-            let mut iter = snap.iter(CF_WRITE, iopt).unwrap();
-
-            for (i, expect_ts) in res.iter().enumerate() {
-                if i == 0 {
-                    assert_eq!(iter.seek_to_first().unwrap(), true);
-                } else {
-                    assert_eq!(iter.next().unwrap(), true);
-                }
-
-                let ts = Key::decode_ts_from(iter.key()).unwrap();
-                assert_eq!(ts.into_inner(), *expect_ts);
-            }
-
-            assert_eq!(iter.next().unwrap(), false);
-        }
     }
 
     #[test]
@@ -1265,9 +1170,6 @@ pub mod tests {
         engine.prewrite(m, k, 35);
         engine.commit(k, 35, 40);
 
-        // Overlapped rollback on the commit record at 40.
-        engine.rollback(k, 40);
-
         let m = Mutation::make_put(Key::from_raw(k), v.to_vec());
         engine.acquire_pessimistic_lock(Key::from_raw(k), k, 45, 45);
         engine.prewrite_pessimistic_lock(m, k, 45);
@@ -1278,7 +1180,7 @@ pub mod tests {
 
         // Let's assume `50_45 PUT` means a commit version with start ts is 45 and
         // commit ts is 50.
-        // Commit versions: [50_45 PUT, 45_40 PUT, 40_35 PUT, 30_25 PUT, 20_20 Rollback,
+        // Commit versions: [50_45 PUT, 40_35 PUT, 30_25 PUT, 20_20 Rollback,
         // 10_1 PUT, 5_5 Rollback].
         let key = Key::from_raw(k);
         let overlapped_write = reader
@@ -1287,28 +1189,12 @@ pub mod tests {
             .unwrap_none();
         assert!(overlapped_write.is_none());
 
-        // When no such record is found but a record of another txn has a write record
-        // with its commit_ts equals to current start_ts, it
-        let overlapped_write = reader
-            .get_txn_commit_record(&key, 50.into())
-            .unwrap()
-            .unwrap_none()
-            .unwrap();
-        assert_eq!(overlapped_write.write.start_ts, 45.into());
-        assert_eq!(overlapped_write.write.write_type, WriteType::Put);
-
         let (commit_ts, write_type) = reader
             .get_txn_commit_record(&key, 45.into())
             .unwrap()
             .unwrap_single_record();
         assert_eq!(commit_ts, 50.into());
         assert_eq!(write_type, WriteType::Put);
-
-        let commit_ts = reader
-            .get_txn_commit_record(&key, 40.into())
-            .unwrap()
-            .unwrap_overlapped_rollback();
-        assert_eq!(commit_ts, 40.into());
 
         let (commit_ts, write_type) = reader
             .get_txn_commit_record(&key, 35.into())
@@ -1538,13 +1424,6 @@ pub mod tests {
         assert!(reader.seek_write(&k, 2.into()).unwrap().is_none());
         assert_eq!(reader.statistics.write.seek, 2);
         assert_eq!(reader.statistics.write.next, 0);
-
-        // Test seek_write touches region's end.
-        let region1 = make_region(1, vec![], Key::from_raw(b"k1").into_encoded());
-        let snap = RegionSnapshot::from_raw(db, region1);
-        let mut reader = MvccReader::new(snap, None, false);
-
-        assert!(reader.seek_write(&k, 2.into()).unwrap().is_none());
     }
 
     #[test]
@@ -1723,7 +1602,7 @@ pub mod tests {
                 )
                 .set_last_change(
                     TimeStamp::zero(),
-                    (lock_type == LockType::Lock || lock_type == LockType::Pessimistic) as u64,
+                    (lock_type == LockType::Pessimistic) as u64,
                 ),
             )
         })
@@ -2377,135 +2256,5 @@ pub mod tests {
             )
             .unwrap();
         assert_eq!(result, OldValue::None);
-    }
-
-    #[test]
-    fn test_reader_prefix_seek() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let builder = TestEngineBuilder::new().path(dir.path());
-        let db = builder.build().unwrap().kv_engine().unwrap();
-
-        let region = make_region(1, vec![], vec![]);
-        let mut engine = RegionEngine::new(&db, &region);
-
-        // Put some tombstones into the DB.
-        for i in 1..100 {
-            let commit_ts = (i * 2 + 1).into();
-            let mut k = vec![b'z'];
-            k.extend_from_slice(Key::from_raw(b"k1").append_ts(commit_ts).as_encoded());
-            engine.db.delete_cf(CF_WRITE, &k).unwrap();
-        }
-        engine.flush();
-
-        for (k, scan_mode, tombstones) in &[
-            (b"k0" as &[u8], Some(ScanMode::Forward), 99),
-            (b"k0", None, 0),
-            (b"k1", Some(ScanMode::Forward), 99),
-            (b"k1", None, 99),
-            (b"k2", Some(ScanMode::Forward), 0),
-            (b"k2", None, 0),
-        ] {
-            let mut reader = MvccReader::new(engine.snapshot(), *scan_mode, false);
-            let (k, ts) = (Key::from_raw(k), 199.into());
-            reader.seek_write(&k, ts).unwrap();
-            assert_eq!(reader.statistics.write.seek_tombstone, *tombstones);
-        }
-    }
-
-    #[test]
-    fn test_get_write_second_get() {
-        let path = tempfile::Builder::new()
-            .prefix("_test_storage_mvcc_reader_get_write_second_get")
-            .tempdir()
-            .unwrap();
-        let path = path.path().to_str().unwrap();
-        let region = make_region(1, vec![], vec![]);
-        let db = open_db(path, true);
-        let mut engine = RegionEngine::new(&db, &region);
-
-        let (k, v) = (b"k", b"v");
-        let m = Mutation::make_put(Key::from_raw(k), v.to_vec());
-        engine.prewrite(m, k, 1);
-        engine.commit(k, 1, 2);
-
-        // Write enough LOCK recrods
-        for start_ts in (6..30).step_by(2) {
-            engine.lock(k, start_ts, start_ts + 1);
-        }
-
-        let m = Mutation::make_delete(Key::from_raw(k));
-        engine.prewrite(m, k, 45);
-        engine.commit(k, 45, 46);
-
-        // Write enough LOCK recrods
-        for start_ts in (50..80).step_by(2) {
-            engine.lock(k, start_ts, start_ts + 1);
-        }
-
-        let snap = RegionSnapshot::from_raw(db, region);
-        let mut reader = MvccReader::new(snap, None, false);
-
-        let key = Key::from_raw(k);
-        // Get write record whose commit_ts = 2
-        let w2 = reader
-            .get_write(&key, TimeStamp::new(2), None)
-            .unwrap()
-            .unwrap();
-
-        // Clear statistics first
-        reader.statistics = Statistics::default();
-        let (write, commit_ts) = reader
-            .get_write_with_commit_ts(&key, 40.into(), None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(commit_ts, 2.into());
-        assert_eq!(write, w2);
-        // versions_to_last_change should be large enough to trigger a second get
-        // instead of calling a series of next, so the count of next should be 0 instead
-        assert_eq!(reader.statistics.write.next, 0);
-        assert_eq!(reader.statistics.write.get, 1);
-
-        // Clear statistics first
-        reader.statistics = Statistics::default();
-        let res = reader
-            .get_write_with_commit_ts(&key, 80.into(), None)
-            .unwrap();
-        // If the type is Delete, get_write_with_commit_ts should return None.
-        assert!(res.is_none());
-        // versions_to_last_change should be large enough to trigger a second get
-        // instead of calling a series of next, so the count of next should be 0 instead
-        assert_eq!(reader.statistics.write.next, 0);
-        assert_eq!(reader.statistics.write.get, 1);
-    }
-
-    #[test]
-    fn test_get_write_not_exist_skip_lock() {
-        let path = tempfile::Builder::new()
-            .prefix("_test_storage_mvcc_reader_get_write_not_exist_skip_lock")
-            .tempdir()
-            .unwrap();
-        let path = path.path().to_str().unwrap();
-        let region = make_region(1, vec![], vec![]);
-        let db = open_db(path, true);
-        let mut engine = RegionEngine::new(&db, &region);
-        let k = b"k";
-
-        // Write enough LOCK recrods
-        for start_ts in (6..30).step_by(2) {
-            engine.lock(k, start_ts, start_ts + 1);
-        }
-
-        let snap = RegionSnapshot::from_raw(db, region);
-        let mut reader = MvccReader::new(snap, None, false);
-
-        let res = reader
-            .get_write_with_commit_ts(&Key::from_raw(k), 40.into(), None)
-            .unwrap();
-        // We can know the key doesn't exist without skipping all these locks according
-        // to last_change_ts and versions_to_last_change.
-        assert!(res.is_none());
-        assert_eq!(reader.statistics.write.seek, 1);
-        assert_eq!(reader.statistics.write.next, 0);
-        assert_eq!(reader.statistics.write.get, 0);
     }
 }

@@ -746,18 +746,17 @@ impl EncryptionConfChangeManager {
         target: PdEncryptionMetaState,
         extra_config: HashMap<String, Option<String>>,
     ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
-        // Updating PD keyspace config is not an atomic transaction, so we implement a
-        // best-effort compare-and-verify flow:
-        // 1) verify current PD state matches `expected`
-        // 2) patch config with `target` + `extra_config` (where `None` means clearing a
-        //    key)
-        // 3) reload and verify PD state matches `target`
+        // Patch PD keyspace config with server-side compare-and-swap semantics:
+        // 1) verify current PD state matches `expected`.
+        // 2) build `preconditions` pinned to PD's current raw values so the patch is
+        //    applied atomically only if PD state has not changed in between.
+        // 3) reload and verify PD state matches `target` as a defensive check (covers
+        //    older PD versions that ignore `preconditions`).
         let expected = validate_ids(expected)?;
         let target = validate_ids(target)?;
 
-        let current = self
-            .load_keyspace_encryption_status_from_pd(keyspace_id)?
-            .meta_state;
+        let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+        let current = parse_pd_meta_state(meta.get_config())?;
         if current != expected {
             return Err(EncryptionConfChangeError::failed(format!(
                 "PD encryption meta file ID state changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
@@ -767,13 +766,14 @@ impl EncryptionConfChangeManager {
                 current.next_file_id
             )));
         }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = build_ids_config(target);
         config.extend(extra_config);
 
         self.inner
             .pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
@@ -799,17 +799,18 @@ impl EncryptionConfChangeManager {
         &self,
         keyspace_id: u32,
     ) -> Result<kvproto::keyspacepb::KeyspaceMeta, EncryptionConfChangeError> {
-        let mut metas = self
+        let meta = self
             .inner
             .pd_client
-            .get_all_keyspaces(Some(keyspace_id), Some(1))
+            .load_keyspace_by_id(keyspace_id)
             .map_err(|e| {
-                EncryptionConfChangeError::failed(format!("get_all_keyspaces failed: {}", e))
+                if e.is_keyspace_not_found() {
+                    EncryptionConfChangeError::KeyspaceNotFound(keyspace_id)
+                } else {
+                    EncryptionConfChangeError::failed(format!("load_keyspace_by_id failed: {}", e))
+                }
             })?;
 
-        let meta = metas
-            .pop()
-            .ok_or(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id))?;
         if meta.get_id() != keyspace_id {
             return Err(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id));
         }
@@ -1256,16 +1257,22 @@ impl EncryptionConfChangeManager {
             return Err(EncryptionConfChangeError::Canceled);
         }
 
-        let final_check = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
-        if final_check.meta_state != meta_state {
+        let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+        let current = parse_pd_meta_state(meta.get_config())?;
+        let expected = PdEncryptionMetaState {
+            current_file_id,
+            next_file_id,
+        };
+        if current != expected {
             return Err(EncryptionConfChangeError::failed(format!(
                 "PD keyspace config changed concurrently before finalize: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-                meta_state.current_file_id,
-                meta_state.next_file_id,
-                final_check.meta_state.current_file_id,
-                final_check.meta_state.next_file_id
+                expected.current_file_id,
+                expected.next_file_id,
+                current.current_file_id,
+                current.next_file_id
             )));
         }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = HashMap::new();
         config.insert(
@@ -1282,7 +1289,7 @@ impl EncryptionConfChangeManager {
         );
 
         pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
@@ -1414,6 +1421,43 @@ fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, Option<Stri
         },
     );
     config
+}
+
+/// Builds keyspace-config preconditions for a server-side CAS update by
+/// pinning the current raw values of the encryption meta ID keys observed in
+/// PD. Callers are responsible for verifying that those raw values match the
+/// expected state before submitting the patch.
+fn build_ids_preconditions(config: &HashMap<String, String>) -> HashMap<String, Option<String>> {
+    let mut preconditions = HashMap::new();
+    preconditions.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)
+            .cloned(),
+    );
+    preconditions.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)
+            .cloned(),
+    );
+    preconditions
+}
+
+/// Parses encryption meta ID state from the raw PD keyspace config map.
+fn parse_pd_meta_state(
+    config: &HashMap<String, String>,
+) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
+    let current_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)?
+            .unwrap_or(0);
+    let next_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)?
+            .unwrap_or(0);
+    Ok(PdEncryptionMetaState {
+        current_file_id,
+        next_file_id,
+    })
 }
 
 fn parse_keyspace_config_u64(
@@ -1780,11 +1824,13 @@ mod tests {
     impl GetSecurityManager for KeyspaceMetaPdClient {}
 
     impl PdClient for KeyspaceMetaPdClient {
-        fn get_all_keyspaces(
+        fn load_keyspace_by_id(
             &self,
-            _start_id: Option<u32>,
-            _limit: Option<u32>,
-        ) -> pd_client::Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+            keyspace_id: u32,
+        ) -> pd_client::Result<kvproto::keyspacepb::KeyspaceMeta> {
+            if keyspace_id != self.keyspace_id {
+                return Err(pd_client::Error::KeyspaceNotFound(keyspace_id));
+            }
             let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
             meta.set_id(self.keyspace_id);
             meta.set_name(format!("test_{}", self.keyspace_id));
@@ -1808,7 +1854,7 @@ mod tests {
                     owner_store_id.to_string(),
                 );
             }
-            Ok(vec![meta])
+            Ok(meta)
         }
     }
 
@@ -1817,6 +1863,21 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn test_load_keyspace_encryption_status_classifies_missing_keyspace() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(KeyspaceMetaPdClient {
+            keyspace_id: 9,
+            current_file_id: 0,
+            next_file_id: 0,
+            encryption_config: None,
+            owner_store_id: None,
+        });
+        let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+        let err = mgr.load_keyspace_encryption_status_from_pd(10).unwrap_err();
+        assert!(err.is_keyspace_not_found(), "unexpected error: {}", err);
     }
 
     #[test]

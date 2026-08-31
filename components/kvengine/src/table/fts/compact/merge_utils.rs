@@ -389,8 +389,13 @@ pub fn rewrite_single_index(
     Ok(dir)
 }
 
-/// Ref:
-/// https://github.com/quickwit-oss/tantivy/blob/60225bdd459dd3fd68cd5b1f70abb77ef8f92d71/src/indexer/segment_updater.rs#L38C1-L53C2
+/// Adapted from:
+/// https://github.com/quickwit-oss/tantivy/blob/60225bdd459dd3fd68cd5b1f70abb77ef8f92d71/src/indexer/segment_updater.rs#L38-L53
+// Copyright (c) 2018 by the project authors, as listed in the upstream AUTHORS
+// file.
+// Modifications Copyright 2026 PingCAP, Inc.
+// The incorporated Tantivy material is licensed under the MIT License. See
+// ThirdPartyNotices.txt for the license text.
 fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) -> Result<()> {
     use std::io::Write;
     let mut buffer = serde_json::to_vec_pretty(metas)?;
@@ -432,7 +437,9 @@ mod tests {
     fn doc_texts(index: &tantivy::Index) -> Result<Vec<String>> {
         let reader = index.reader()?;
         let searcher = reader.searcher();
-        let field_body = index.schema().get_field("body")?;
+        let schema = index.schema();
+        clara_fts::validate_single_text_schema(&schema)?;
+        let field = schema.fields().next().unwrap().0;
         let segment_readers = searcher.segment_readers();
         if segment_readers.len() != 1 {
             bail!("expected 1 segment, got {}", segment_readers.len());
@@ -443,13 +450,13 @@ mod tests {
         //
         // Test convention here: each doc is a single unique token (e.g. "a0"),
         // so we can reconstruct "doc texts" by inverting term -> postings(doc_id).
-        let inv = segment_readers[0].inverted_index(field_body)?;
+        let inv = segment_readers[0].inverted_index(field)?;
         let mut out: Vec<Option<String>> = vec![None; searcher.num_docs() as usize];
         let mut term_stream = inv.terms().stream()?;
         while term_stream.advance() {
             let term_bytes = term_stream.key();
             let term_str = String::from_utf8_lossy(term_bytes).to_string();
-            let term = tantivy::Term::from_field_bytes(field_body, term_bytes);
+            let term = tantivy::Term::from_field_bytes(field, term_bytes);
             let Some(mut postings) =
                 inv.read_postings(&term, tantivy::schema::IndexRecordOption::Basic)?
             else {

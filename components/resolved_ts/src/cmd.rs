@@ -57,6 +57,7 @@ impl ChangeLog {
                     term: _,
                     mut request,
                     mut response,
+                    cdc_extra: _,
                 } = cmd;
                 if !response.get_header().has_error() {
                     if !request.has_admin_request() {
@@ -409,8 +410,8 @@ mod tests {
 
     #[test]
     fn test_cmd_encode() {
-        let rocks_engine = TestEngineBuilder::new().build().unwrap();
-        let mut engine = MockEngineBuilder::from_rocks_engine(rocks_engine).build();
+        let base_engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = MockEngineBuilder::from_engine(base_engine).build();
 
         let mut reqs = vec![Modify::Put("default", Key::from_raw(b"k1"), b"v1".to_vec()).into()];
         let mut req = Request::default();

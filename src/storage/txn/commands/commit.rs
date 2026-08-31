@@ -89,6 +89,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         let pr = ProcessResult::TxnStatus {
             txn_status: TxnStatus::committed(self.commit_ts),
         };
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let backup_ts_checked = txn.take_checked_backup_ts();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data =
@@ -116,6 +117,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![(self.lock_ts, self.commit_ts)],
@@ -184,6 +186,7 @@ mod tests {
                     lock_mgr: &lock_mgr,
                     concurrency_manager: ConcurrencyManager::new(lock_ts.into()),
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut statistics,
                     async_apply_prewrite: false,
                     txn_status_cache: &txn_status_cache,

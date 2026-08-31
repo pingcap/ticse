@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
+    compaction::CURRENT_COMPACTOR_VERSION,
     ia::util::IaConfig,
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
@@ -18,15 +19,27 @@ use crate::{
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
+/// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
+/// old_entries)` that triggers a file-level GC compaction.
+pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
+// Each level is 10x the size of the one above, so with uniformly distributed
+// keys an upper-level file overlaps about 10x its size in the level below.
+// That 10x is the write amplification a normal size-triggered compaction
+// already pays. We cap file-GC compaction at 15x, slightly above that
+// baseline, to keep reclaim work conservative and avoid high write
+// amplification from thin-spread reclaimable data.
+pub(crate) const DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO: f64 = 15.0;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
+/// Minimum interval between per-node file-level GC compaction triggers. `0`
+/// disables the rate limit.
+pub(crate) const DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS: u64 = 5;
 
-/// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
-/// to use up arena blocks and lead to panic.
-/// See `kvengine::table::memtable::arena::block_cap`.
+/// The maximum configured memtable target size. An individual write can exceed
+/// this target and will cause the memtable to be switched afterward.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 pub const DEFAULT_BASE_SIZE: u64 = 16 << 20; // 16MB
@@ -37,6 +50,7 @@ pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
 pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
+pub const DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS: u64 = 50_000;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 
@@ -86,10 +100,29 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_count: u64,
+    /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
+    /// old_entries)` that triggers a file-level GC compaction. Independent of
+    /// the shard-aggregate `compaction_tombs_ratio` /
+    /// `compaction_old_data_ratio`; more sensitive since any single file at
+    /// this ratio triggers.
+    pub file_gc_compaction_ratio: f64,
+    /// Skip a file-level GC candidate when its lower-level overlap exceeds this
+    /// multiple of its own size: thin-spread reclaimable data helps scans
+    /// little while the merge pulls in all that lower data. Set very large
+    /// to disable.
+    pub file_gc_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
     pub compaction_old_data_size: ReadableSize,
+    /// Minimum interval between file-level GC compaction triggers on a node.
+    /// `0` disables the rate limit.
+    pub file_gc_compaction_min_interval: ReadableDuration,
+    /// Allow file-level GC to run the last-level (L3) in-place rewrite. Off by
+    /// default for rolling-upgrade safety: a full drop emits an empty change
+    /// set that crashes peers whose `is_move_down` lacks the
+    /// empty-`top_deletes` guard. Flip on once no such peer remains.
+    pub file_gc_compaction_allow_l3: bool,
 
     /// The remote worker address to run analyze and checksum requests.
     pub remote_worker_addr: String,
@@ -109,6 +142,11 @@ pub struct Config {
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
     pub remote_coprocessor_min_process_duration: ReadableDuration,
+
+    /// Maximum non-partition TopN limit executed by the remote cop-worker.
+    /// Larger TopN operators receive `limit - 1` paging so the worker returns
+    /// resumable source rows instead. Zero disables the TiKV-side rewrite.
+    pub remote_coprocessor_topn_max_pushdown_rows: u64,
 
     /// If enabled, TiKV keeps coprocessor requests local when the load-aware
     /// signal is low, even if they match the existing remote offload rules.
@@ -146,6 +184,11 @@ pub struct Config {
     #[online_config(skip)]
     pub flush_split_l0: bool,
 
+    /// Use Crossbeam-backed memtables for serving shards. Set to false to use
+    /// Arena for those memtables. This is a startup-only rollout switch.
+    #[online_config(skip)]
+    pub enable_crossbeam_memtable: bool,
+
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
     #[online_config(skip)]
     pub ignore_columnar_table_load: bool,
@@ -155,6 +198,12 @@ pub struct Config {
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
+    /// Controls the field layout recorded for newly tracked FTS indexes.
+    /// When enabled, new tracked indexes keep the legacy single-field
+    /// `"body"` layout for rolling-upgrade compatibility. When disabled, new
+    /// tracked indexes use sorted `col_id.to_string()` Tantivy field names.
+    /// Existing tracked indexes keep the layout stored in metadata.
+    pub fts_new_index_use_legacy_field_layout: bool,
     /// Enable columnar table read. Default is false.
     #[online_config(skip)]
     pub read_columnar: bool,
@@ -195,8 +244,10 @@ pub struct Config {
     #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
-    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
-    /// memory limit for file loading based on system memory.
+    /// Memory ratio for required DFS file loading (0.0-1.0), used to
+    /// calculate its memory limit from system memory. Best-effort cache reads
+    /// use spare process-memory headroom, with their burst ceiling and bounded
+    /// unreserved allowance derived from this value.
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
@@ -251,8 +302,14 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
+            file_gc_compaction_max_overlap_ratio: DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
+            file_gc_compaction_min_interval: ReadableDuration::secs(
+                DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
+            ),
+            file_gc_compaction_allow_l3: false,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
             keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),
@@ -260,12 +317,15 @@ impl Default for Config {
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_topn_max_pushdown_rows:
+                DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
             remote_coprocessor_load_aware: false,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
+            enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
@@ -293,6 +353,7 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             build_fts_index: false,
+            fts_new_index_use_legacy_field_layout: true,
             read_columnar: false,
             gc_lock_extra_cf: true,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
@@ -371,6 +432,22 @@ impl Config {
         {
             return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
         }
+        // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
+        // or a silent no-op (`> 1.0`, infinity).
+        if !self.file_gc_compaction_ratio.is_finite()
+            || self.file_gc_compaction_ratio <= 0.0
+            || self.file_gc_compaction_ratio > 1.0
+        {
+            return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        // `0.0` would skip every candidate with any lower overlap; `NaN` /
+        // infinity would break the guard. No upper bound: very large
+        // effectively disables it.
+        if !self.file_gc_compaction_max_overlap_ratio.is_finite()
+            || self.file_gc_compaction_max_overlap_ratio <= 0.0
+        {
+            return Err("file-gc-compaction-max-overlap-ratio must be finite and > 0.0".into());
+        }
         Ok(())
     }
 
@@ -386,6 +463,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_remote_coprocessor_topn_max_pushdown_rows_default() {
+        assert_eq!(
+            Config::default().remote_coprocessor_topn_max_pushdown_rows,
+            DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS
+        );
+    }
 
     #[test]
     fn test_validate_remote_coprocessor_load_aware_thresholds() {
@@ -419,6 +504,22 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    #[test]
+    fn test_fts_new_index_field_layout_defaults_to_legacy_body() {
+        let cfg = Config::default();
+        assert!(cfg.fts_new_index_use_legacy_field_layout);
+    }
+
+    #[test]
+    fn test_crossbeam_memtable_is_enabled_and_startup_only() {
+        let cfg = Config::default();
+        assert!(cfg.enable_crossbeam_memtable);
+
+        let mut disabled = cfg.clone();
+        disabled.enable_crossbeam_memtable = false;
+        assert!(cfg.diff(&disabled).is_empty());
+    }
+
     // Lock the names of online-configurable fields. Renaming or removing
     // any listed field changes the diff key set and breaks the test.
     #[test]
@@ -431,8 +532,13 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.remote_coprocessor_topn_max_pushdown_rows =
+            cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
+        new_cfg.fts_new_index_use_legacy_field_layout = false;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
+        new_cfg.file_gc_compaction_ratio = 0.5;
+        new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
             "remote_worker_addr",
@@ -440,8 +546,12 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
+            "remote_coprocessor_topn_max_pushdown_rows",
+            "fts_new_index_use_legacy_field_layout",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
+            "file_gc_compaction_ratio",
+            "file_gc_compaction_max_overlap_ratio",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -479,6 +589,48 @@ mod tests {
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
             cfg.compaction_old_data_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_file_gc_compaction_ratio() {
+        for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.file_gc_compaction_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("file-gc-compaction-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
+            let mut cfg = Config::default();
+            cfg.file_gc_compaction_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_file_gc_compaction_max_overlap_ratio() {
+        for invalid_ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.file_gc_compaction_max_overlap_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("file-gc-compaction-max-overlap-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [f64::MIN_POSITIVE, 50.0, 1e12] {
+            let mut cfg = Config::default();
+            cfg.file_gc_compaction_max_overlap_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

@@ -1,15 +1,13 @@
 // Copyright 2024 PingCAP, Inc.
 
-#[cfg(any(test, feature = "testexport"))]
-use std::sync::atomic::AtomicBool;
 use std::{
     collections::{HashMap, VecDeque},
     fmt, fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
 };
@@ -25,11 +23,11 @@ use tikv_util::{
     mpsc::{Receiver, SendError, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
-    warn,
 };
 
 use crate::{
-    BackupTask, DfsMeter, Error, NotifyOnDrop, Result, RfEngineConfig,
+    BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
+    MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
@@ -45,17 +43,27 @@ pub(crate) struct ObjectStorageWorkerHandle {
 
 impl ObjectStorageWorkerHandle {
     fn try_send(&self, task: ObjectStorageTask) {
-        if let Err(SendError(t)) = self.task_sender.send(task) {
-            warn!("send task failed"; "task" => ?t);
-        }
+        // The DFS worker logs its exit; repeated send errors would cause a log storm.
+        let _ = self.task_sender.send(task);
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")] // Be uniform with status server interfaces.
 pub struct WalProgress {
     pub epoch: u32,
     pub offset: u64,
+}
+
+/// Runtime state of the DFS worker.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DfsWorkerStatus {
+    /// Whether the worker receives new WAL and snapshot work.
+    pub enabled: bool,
+    /// Whether the configured worker thread is running.
+    pub running: bool,
+    /// Whether DFS contains a continuous recovery chain.
+    pub healthy: bool,
 }
 
 pub(crate) enum ServiceTask {
@@ -67,6 +75,9 @@ pub(crate) enum ServiceTask {
     },
     GetProgress {
         callback: Box<dyn FnOnce(Result<WalProgress>) + Send>,
+    },
+    GetDfsWorkerStatus {
+        callback: tokio::sync::oneshot::Sender<Result<DfsWorkerStatus>>,
     },
     Rotate {
         epoch_id: u32,
@@ -81,6 +92,10 @@ pub(crate) enum ServiceTask {
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
     Upload(NotifyOnDrop),
+    SetLightweightBackup {
+        enabled: bool,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Close {
         force: bool,
     },
@@ -91,11 +106,17 @@ impl fmt::Debug for ServiceTask {
         match self {
             ServiceTask::Dump { .. } => write!(f, "ServiceTask::Dump"),
             ServiceTask::GetProgress { .. } => write!(f, "ServiceTask::GetProgress"),
+            ServiceTask::GetDfsWorkerStatus { .. } => {
+                write!(f, "ServiceTask::GetDfsWorkerStatus")
+            }
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
             ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
+            ServiceTask::SetLightweightBackup { enabled, .. } => {
+                write!(f, "ServiceTask::SetLightweightBackup({enabled})")
+            }
             ServiceTask::Close { force } => write!(f, "ServiceTask::Close({})", force),
         }
     }
@@ -114,7 +135,8 @@ pub(crate) struct ServiceWorker {
     compact_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
     dfs_worker_healthy: Healthy,
-    // Shared statistic across dfs worker and compact worker
+    lightweight: Arc<AtomicBool>,
+    // DFS upload statistics collected by the DFS worker.
     statistics: Arc<DfsMeter>,
 }
 
@@ -126,18 +148,46 @@ impl ServiceWorker {
         rx: Receiver<ServiceTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
-        lightweight_backup: Option<(LightweightBackupConfig, Arc<dyn Dfs>)>,
+        lightweight_backup: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)>,
+        lightweight: Arc<AtomicBool>,
         healthy: Healthy,
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
-        // Create a shared statistic object for both compact worker and dfs worker.
+        // Create a statistic object for the DFS worker.
         let statistic = Arc::new(DfsMeter::default());
         let engine_id = manifest.engine_id.clone();
         let epoch_id = manifest.epoch_id + 1;
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
         let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(
+            cfg.rlog_cache_capacity.0 as usize,
+            cfg.rlog_cache_size_threshold.0 as usize,
+        )));
+        let rlog_compression_type = lightweight_backup
+            .as_ref()
+            .map(|(config, ..)| config.rlog_compression_type)
+            .unwrap_or(CompressionType::NoCompression);
+        let snapshot_rlog_multipart_upload_threshold = lightweight_backup
+            .as_ref()
+            .map(|(config, ..)| config.snapshot_rlog_multipart_upload_threshold)
+            .unwrap_or_default();
+        let snapshot_rlog_multipart_upload_part_size = lightweight_backup
+            .as_ref()
+            .map(|(config, ..)| config.snapshot_rlog_multipart_upload_part_size)
+            .unwrap_or(DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE);
+        let snapshot_rlog_multipart_upload_concurrency = lightweight_backup
+            .as_ref()
+            .map(|(config, ..)| config.snapshot_rlog_multipart_upload_concurrency)
+            .unwrap_or(1);
+        let snapshot_rlog_max_object_size = lightweight_backup
+            .as_ref()
+            .map(|(config, ..)| config.snapshot_rlog_max_object_size)
+            .unwrap_or(MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize);
+        let snapshot_rlog_multipart_dfs = lightweight_backup
+            .as_ref()
+            .map(|(_, dfs, _)| Arc::clone(dfs));
         let mut compact_worker = CompactWorker::new(
             dir.clone(),
             cfg,
@@ -145,7 +195,13 @@ impl ServiceWorker {
             dfs_worker_tx.clone(),
             manifest,
             compacted_epoch.clone(),
-            lightweight_backup.as_ref(),
+            Arc::clone(&rlog_cache),
+            rlog_compression_type,
+            snapshot_rlog_multipart_upload_threshold,
+            snapshot_rlog_multipart_upload_part_size,
+            snapshot_rlog_multipart_upload_concurrency,
+            snapshot_rlog_max_object_size,
+            snapshot_rlog_multipart_dfs,
             compact_rate_limiter,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop,
@@ -162,10 +218,13 @@ impl ServiceWorker {
         let epoch_rotate_len = cfg.epoch_rotate_len;
 
         let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
-        let dfs_worker_handle = if let Some((cfg, s3fs)) = lightweight_backup {
+        let mut enabled = false;
+        let dfs_worker_handle = if let Some((cfg, s3fs, initially_enabled)) = lightweight_backup {
+            enabled = initially_enabled && async_wal_writer.is_some();
             let mut dfs_worker = ObjectStorageWorker::new(
                 cfg,
                 s3fs,
+                enabled,
                 epoch_id,
                 epoch_rotate_len,
                 engine_id.clone(),
@@ -186,6 +245,7 @@ impl ServiceWorker {
         } else {
             None
         };
+        lightweight.store(enabled, Ordering::SeqCst);
         ServiceWorker {
             engine_id,
             epoch_id: service_worker_epoch,
@@ -195,12 +255,13 @@ impl ServiceWorker {
             rx,
             compact_worker_handle,
             dfs_worker_healthy: healthy,
+            lightweight,
             statistics: statistic,
         }
     }
 
     pub(crate) fn dfs_statistic(&self) -> Option<Arc<DfsMeter>> {
-        if self.is_lightweight_enabled() {
+        if self.dfs_worker_handle.is_some() {
             Some(self.statistics.clone())
         } else {
             None
@@ -224,6 +285,9 @@ impl ServiceWorker {
                 ServiceTask::GetProgress { callback } => {
                     self.handle_get_progress(callback);
                 }
+                ServiceTask::GetDfsWorkerStatus { callback } => {
+                    let _ = callback.send(Ok(self.dfs_worker_status()));
+                }
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
                 }
@@ -238,6 +302,9 @@ impl ServiceWorker {
                 ServiceTask::Upload(sender) => {
                     self.handle_flush(sender);
                 }
+                ServiceTask::SetLightweightBackup { enabled, callback } => {
+                    self.handle_set_lightweight_backup(enabled, callback);
+                }
                 ServiceTask::Close { force } => {
                     self.handle_close(force);
                     break;
@@ -247,7 +314,20 @@ impl ServiceWorker {
     }
 
     fn is_lightweight_enabled(&self) -> bool {
-        self.dfs_worker_handle.is_some()
+        self.lightweight.load(Ordering::SeqCst)
+    }
+
+    fn dfs_worker_status(&self) -> DfsWorkerStatus {
+        let running = self.is_lightweight_enabled()
+            && self
+                .dfs_worker_handle
+                .as_ref()
+                .is_some_and(|handle| !handle.handle.is_finished());
+        DfsWorkerStatus {
+            enabled: self.is_lightweight_enabled(),
+            running,
+            healthy: self.dfs_worker_healthy.is_healthy(),
+        }
     }
 
     fn get_engine_id(&self) -> u64 {
@@ -394,9 +474,52 @@ impl ServiceWorker {
         }
     }
 
+    fn handle_set_lightweight_backup(
+        &mut self,
+        enabled: bool,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    ) {
+        if self.is_lightweight_enabled() == enabled {
+            let _ = callback.send(Ok(()));
+            return;
+        }
+
+        let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
+            let _ = callback.send(Err(Error::Backup("dfs worker is not set".to_string())));
+            return;
+        };
+        if enabled && self.async_wal_writer.is_none() {
+            let _ = callback.send(Err(Error::Backup(
+                "async wal writer is not set".to_string(),
+            )));
+            return;
+        }
+
+        self.lightweight.store(enabled, Ordering::SeqCst);
+        let task = ObjectStorageTask::SetEnabled { enabled, callback };
+        if let Err(SendError(ObjectStorageTask::SetEnabled { callback, .. })) =
+            dfs_worker_handle.task_sender.send(task)
+        {
+            self.lightweight.store(!enabled, Ordering::SeqCst);
+            let _ = callback.send(Err(Error::Backup("dfs worker is closed".to_string())));
+            return;
+        }
+
+        // Enable is only a state transition. Reuse the normal Sync message to
+        // catch the worker up even when no new write arrives afterwards.
+        if enabled {
+            let writer = self.async_wal_writer.as_ref().unwrap();
+            dfs_worker_handle.try_send(ObjectStorageTask::Sync {
+                epoch_id: writer.epoch_id,
+                file_off: writer.file_off,
+            });
+        }
+    }
+
     fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
         let prev_epoch_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
         assert_eq!(prev_epoch_id, epoch_id); // panic on unexpected to avoid data corruption.
+        let mut dfs_file_off = None;
         if let Some(writer) = self.async_wal_writer.as_mut() {
             assert!(
                 writer.epoch_id >= epoch_id,
@@ -405,19 +528,23 @@ impl ServiceWorker {
                 writer.epoch_id,
             );
             if writer.epoch_id == epoch_id {
-                let file_off = writer.file_off;
+                dfs_file_off = Some(writer.file_off);
                 writer.rotate().unwrap();
-                if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
-                    // Send rotate task to object storage worker.
-                    dfs_worker_handle.try_send(ObjectStorageTask::Rotate { epoch_id, file_off });
-                }
             }
         }
+
+        // Queue compaction before the DFS worker can request its snapshot.
         self.compact_worker_handle.try_send(CompactTask::Rotate {
             epoch_id,
             cache_wb_for_compact,
-            require_snapshot,
         });
+        if let (Some(dfs_worker_handle), Some(file_off)) = (&self.dfs_worker_handle, dfs_file_off) {
+            dfs_worker_handle.try_send(ObjectStorageTask::Rotate {
+                epoch_id,
+                file_off,
+                require_snapshot,
+            });
+        }
     }
 
     fn handle_close(&mut self, force: bool) {
@@ -440,7 +567,7 @@ impl ServiceWorker {
         if let Some(async_writer) = self.async_wal_writer.as_ref() {
             task.file_off = async_writer.file_off;
         }
-        if task.config.lightweight {
+        if task.config.lightweight && self.is_lightweight_enabled() {
             self.lightweight_backup(task);
         } else {
             (task.callback)(Err(Error::Backup("backup not enabled".into())));

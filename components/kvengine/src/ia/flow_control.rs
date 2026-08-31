@@ -181,7 +181,7 @@ impl IaIoRateLimiter {
         self.local_write.speed_limit()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn remote_read_total_bytes_consumed(&self) -> usize {
         self.remote_read.total_bytes_consumed()
     }

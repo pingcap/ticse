@@ -235,6 +235,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             rows = 1;
         }
         let pr = ProcessResult::SecondaryLocksStatus { status: result };
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::CheckSecondaryLocks);
@@ -248,6 +249,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: write_result_known_txn_status,
@@ -257,6 +259,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
 
 #[cfg(test)]
 pub mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     use tikv_util::deadline::Deadline;
@@ -299,15 +302,14 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
@@ -331,6 +333,7 @@ pub mod tests {
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm,
                 extra_op: Default::default(),
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut Default::default(),
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -364,6 +367,7 @@ pub mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: Default::default(),
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -384,7 +388,7 @@ pub mod tests {
 
     #[test]
     fn test_check_secondary_locks_rejects_target_shared_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-secondary";
         write_shared_locks(&engine, key, 10);
 
@@ -405,7 +409,7 @@ pub mod tests {
 
     #[test]
     fn test_check_secondary_locks_rejects_target_shared_pessimistic_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-pessimistic-secondary";
         write_shared_locks_with_type(&engine, key, 10, LockType::Pessimistic);
 
@@ -453,6 +457,7 @@ pub mod tests {
                         lock_mgr: &MockLockManager::new(),
                         concurrency_manager: cm.clone(),
                         extra_op: Default::default(),
+                        extra_cf_scan_mode: Default::default(),
                         statistics: &mut Default::default(),
                         async_apply_prewrite: false,
                         txn_status_cache: &TxnStatusCache::new_for_test(),

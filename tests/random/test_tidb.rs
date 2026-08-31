@@ -79,6 +79,7 @@ pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
+const PD_NEXT_GEN_BIN_ENV_KEY: &str = "PD_NEXT_GEN_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -110,16 +111,16 @@ pub(crate) const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
 pub(crate) const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
 pub(crate) const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
-pub(crate) const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 pub(crate) const UNIQUE_WORKLOAD_SWITCH_ENV_KEY: &str = "UNIQUE_WORKLOAD";
-pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
-pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE_NODE";
+pub(crate) const ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY: &str = "ENABLE_COLUMNAR_VECTOR_WORKLOAD";
 pub(crate) const ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY: &str =
     "ENABLE_COLUMNAR_FULLTEXT_WORKLOAD";
+pub(crate) const ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY: &str =
+    "ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD";
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -151,7 +152,7 @@ fn test_random_with_tidb() {
 
     let test_duration = Duration::from_secs(env_param("TEST_DURATION", TEST_DURATION));
 
-    let switches = Switches::from_env();
+    let switches = normalized_switches();
     info!("switches: {:?}", switches);
 
     // Prepare.
@@ -245,7 +246,12 @@ pub(crate) fn prepare_tidb_cluster(
     switches: &Switches,
     initial_keyspace_count: usize,
 ) -> TidbCluster {
-    let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
+    let pd_bin_env = if !switches.tidb_next_gen {
+        PD_BIN_ENV_KEY
+    } else {
+        PD_NEXT_GEN_BIN_ENV_KEY
+    };
+    let pd_bin = std::env::var(pd_bin_env).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(PD_PORT_DEFAULT);
@@ -336,7 +342,7 @@ pub(crate) fn prepare_cluster(
             ..Default::default()
         },
     );
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
@@ -442,6 +448,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
         conf.kvengine.build_fts_index = true;
+        // The random-test switch enables the new multi-column workload, while
+        // the kvengine knob keeps the legacy field layout when set to true.
+        conf.kvengine.fts_new_index_use_legacy_field_layout =
+            !switches.enable_columnar_multi_column_fulltext_workload;
         conf.kvengine.fts_build_options.l0_file_max_size = ReadableSize::kb(512);
         conf.kvengine.fts_build_options.l1_file_max_size = ReadableSize::kb(512);
         conf.kvengine.fts_build_options.min_l2_lp_size = ReadableSize::kb(256);
@@ -572,6 +582,9 @@ pub(crate) fn prepare_workloads(
 ) {
     runtime.block_on(prepare_tidb_variables(tc, keyspace_manager, switches));
 
+    let first_keyspace_id = keyspace_manager
+        .get_first_keyspace()
+        .expect("no workload keyspace");
     let mut prepare_tasks = vec![];
     if switches.tpc_switch_on {
         let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
@@ -591,7 +604,7 @@ pub(crate) fn prepare_workloads(
         prepare_tasks.push(runtime.spawn(prepare_jepsen_bank(
             tc.clone(),
             keyspace_manager.clone(),
-            JEPSEN_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.tiflash_switch_on.then_some(TIFLASH_SERVER_COUNT),
         )));
     }
@@ -599,7 +612,7 @@ pub(crate) fn prepare_workloads(
         prepare_tasks.push(runtime.spawn(prepare_unique_workload(
             tc.clone(),
             keyspace_manager.clone(),
-            UNIQUE_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
         )));
     }
     if switches.columnar_switch_on {
@@ -607,9 +620,11 @@ pub(crate) fn prepare_workloads(
         prepare_tasks.push(runtime.spawn(prepare_columnar(
             tc.clone(),
             keyspace_manager.clone(),
-            COLUMNAR_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.vector_common_handle,
+            switches.enable_columnar_vector_workload,
             switches.enable_columnar_fulltext_workload,
+            switches.enable_columnar_multi_column_fulltext_workload,
         )));
     }
     runtime
@@ -667,9 +682,9 @@ pub(crate) async fn collect_tables(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
 ) -> Vec<Arc<TableMeta>> {
-    if switches.ia_table_ratio <= 0.0 {
-        return vec![];
-    }
+    let first_keyspace_id = keyspace_manager
+        .get_first_keyspace()
+        .expect("no workload keyspace");
     let mut tables = vec![];
     let all_keyspaces = keyspace_manager.get_all_keyspaces();
 
@@ -693,7 +708,7 @@ pub(crate) async fn collect_tables(
             query_table_meta(
                 tc,
                 keyspace_manager,
-                JEPSEN_WORKLOAD_KEYSPACE,
+                first_keyspace_id,
                 BANK_DB_NAME,
                 ACCOUNTS_TABLE_NAME,
             )
@@ -707,7 +722,7 @@ pub(crate) async fn collect_tables(
             query_table_meta(
                 tc,
                 keyspace_manager,
-                UNIQUE_WORKLOAD_KEYSPACE,
+                first_keyspace_id,
                 UNIQUE_DB_NAME,
                 UNIQUE_TABLE_NAME,
             )
@@ -747,6 +762,9 @@ pub(crate) fn start_workloads(
     tables: &[Arc<TableMeta>],
     running: Running,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    let first_keyspace_id = keyspace_manager
+        .get_first_keyspace()
+        .expect("no workload keyspace");
     let mut async_handles = vec![];
     if switches.tpc_switch_on {
         let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).unwrap();
@@ -765,7 +783,7 @@ pub(crate) fn start_workloads(
         async_handles.push(runtime.spawn(run_jepsen_bank(
             tc.clone(),
             keyspace_manager.clone(),
-            JEPSEN_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.global_use_txn_file && switches.jepsen_use_txn_file,
             switches.tiflash_switch_on,
             running.clone(),
@@ -775,7 +793,7 @@ pub(crate) fn start_workloads(
         async_handles.push(runtime.spawn(run_unique_workload(
             tc.clone(),
             keyspace_manager.clone(),
-            UNIQUE_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.global_use_txn_file,
             switches.unique_ddl_switch_on,
             running.clone(),
@@ -786,12 +804,12 @@ pub(crate) fn start_workloads(
             tc.clone(),
             pd_client.clone(),
             keyspace_manager.clone(),
-            COLUMNAR_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             running.clone(),
             switches.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if switches.ia_table_enabled() && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),
@@ -903,7 +921,7 @@ pub(crate) async fn verify_cluster(
     switches: &Switches,
     tables: &[Arc<TableMeta>],
 ) {
-    if switches.ia_table_ratio > 0.0 {
+    if switches.ia_table_enabled() {
         check_storage_class(cluster, tables, Duration::from_secs(240));
     }
     assert_eq!(
@@ -1140,7 +1158,9 @@ pub(crate) struct Switches {
     pub enable_columnar_normal_workload: bool,
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
+    pub enable_columnar_vector_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
+    pub enable_columnar_multi_column_fulltext_workload: bool,
     pub enable_blob: bool,
     pub enable_tikv_cdc: bool,
 
@@ -1183,8 +1203,11 @@ impl Switches {
         let enable_columnar_normal_workload = env_switch("ENABLE_COLUMNAR_NORMAL_WORKLOAD");
         let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
+        let enable_columnar_vector_workload = env_switch(ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY);
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
+        let enable_columnar_multi_column_fulltext_workload =
+            env_switch_opt(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY, 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
 
@@ -1221,7 +1244,9 @@ impl Switches {
             enable_columnar_normal_workload,
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
+            enable_columnar_vector_workload,
             enable_columnar_fulltext_workload,
+            enable_columnar_multi_column_fulltext_workload,
             enable_blob,
             enable_tikv_cdc,
             rep_log_level,
@@ -1231,6 +1256,35 @@ impl Switches {
             cdc_keyspace_count,
         }
     }
+
+    pub fn ia_table_enabled(&self) -> bool {
+        self.ia_table_ratio > 0.0
+    }
+}
+
+pub(crate) fn normalized_switches() -> Switches {
+    let mut switches = Switches::from_env();
+    if switches.tidb_next_gen {
+        if switches.global_use_txn_file {
+            warn!(
+                "normalize switch";
+                "switch" => "global_use_txn_file",
+                "old" => true,
+                "new" => false,
+            );
+            switches.global_use_txn_file = false;
+        }
+        if switches.ia_table_enabled() {
+            warn!(
+                "normalize switch";
+                "switch" => "ia_table_ratio",
+                "old" => switches.ia_table_ratio,
+                "new" => 0.0,
+            );
+            switches.ia_table_ratio = 0.0;
+        }
+    }
+    switches
 }
 
 #[allow(dead_code)]

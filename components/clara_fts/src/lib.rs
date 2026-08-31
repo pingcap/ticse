@@ -29,6 +29,16 @@ pub use tantivy_compat::fieldnorm_code::fieldnorm_to_id;
 mod query;
 pub use query::*;
 
+mod field_layout;
+pub use field_layout::*;
+
+mod physical_index_analysis;
+mod physical_index_schema;
+pub use physical_index_schema::*;
+
+mod exact_value;
+pub use exact_value::{exact_physical_field_type, exact_value_from_column_buffer};
+
 mod directory;
 pub use directory::*;
 mod index_writer;
@@ -41,5 +51,5 @@ pub use tokenizer::*;
 mod brute_searcher;
 pub use brute_searcher::*;
 
-/// Body field. This is the only field we use.
-pub const FIELD_BODY: tantivy::schema::Field = tantivy::schema::Field::from_field_id(0);
+/// Legacy alias for the single text field id.
+pub const FIELD_BODY: tantivy::schema::Field = SINGLE_TEXT_FIELD;

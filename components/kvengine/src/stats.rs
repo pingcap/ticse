@@ -17,8 +17,9 @@ use crate::{
     CF_LEVELS, COLUMNAR_LEVELS, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, MajorCompactionType,
     NUM_CFS, WRITE_CF,
     metrics::{
-        ENGINE_OPEN_FILES, ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM,
-        ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
+        ENGINE_FILE_GC_OBSOLETE_OVERLAP, ENGINE_FILE_GC_OBSOLETE_RATIO,
+        ENGINE_FILE_GC_OBSOLETE_SIZE, ENGINE_OPEN_FILES,
+        ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM, ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
     },
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -55,8 +56,10 @@ pub struct EngineStats {
     pub old_entries: usize,
     pub tombs: usize,
     pub kv_size: u64,
-    /// Total size of all data, including SST files, blobs, columnar files,
-    /// vector indexes, and FTS files.
+    /// Total physical size across row SST (L0 + CF), columnar, FTS,
+    /// and vector index files. This is a diagnostic aggregate and is not the
+    /// store `used_size` / PD used input; that path uses
+    /// `StoreUsageStats.row_size` (row-only) plus raft.
     pub total_data_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
@@ -68,21 +71,119 @@ pub struct EngineStats {
 
 pub(crate) const MAX_CF_STATS_LEVELS: usize = CF_LEVELS[WRITE_CF];
 
+// File-GC obsolete-file distribution: bucket boundaries, labels, and the
+// per-shard count arrays. Single source of truth for the
+// `kv_engine_file_gc_obsolete_*` gauges.
+pub(crate) const SIZE_BUCKETS: [&str; 8] = [
+    "<1MB",
+    "1-4MB",
+    "4-16MB",
+    "16-64MB",
+    "64-256MB",
+    "256MB-1GB",
+    "1-4GB",
+    ">4GB",
+];
+pub(crate) const RATIO_BUCKETS: [&str; 10] = [
+    "0-0.1", "0.1-0.2", "0.2-0.3", "0.3-0.4", "0.4-0.5", "0.5-0.6", "0.6-0.7", "0.7-0.8",
+    "0.8-0.9", "0.9-1.0",
+];
+pub(crate) const OVERLAP_BUCKETS: [&str; 7] = [
+    "<5x", "5-10x", "10-15x", "15-20x", "20-30x", "30-50x", ">50x",
+];
+
+pub(crate) fn size_bucket(bytes: u64) -> usize {
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    if bytes < MB {
+        0
+    } else if bytes < 4 * MB {
+        1
+    } else if bytes < 16 * MB {
+        2
+    } else if bytes < 64 * MB {
+        3
+    } else if bytes < 256 * MB {
+        4
+    } else if bytes < GB {
+        5
+    } else if bytes < 4 * GB {
+        6
+    } else {
+        7
+    }
+}
+
+pub(crate) fn ratio_bucket(ratio: f64) -> usize {
+    ((ratio * 10.0) as usize).min(9)
+}
+
+pub(crate) fn overlap_bucket(overlap: f64) -> usize {
+    if overlap < 5.0 {
+        0
+    } else if overlap < 10.0 {
+        1
+    } else if overlap < 15.0 {
+        2
+    } else if overlap < 20.0 {
+        3
+    } else if overlap < 30.0 {
+        4
+    } else if overlap < 50.0 {
+        5
+    } else {
+        6
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct ObsoleteFileBuckets {
+    pub size: [u64; 8],
+    pub ratio: [u64; 10],
+    pub overlap: [u64; 7],
+}
+
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
-    pub total_data_size: u64,
+    /// Row-format physical size only (L0 + CF SST).
+    pub row_size: u64,
+    /// Physical size of columnar files.
+    pub columnar_size: u64,
+    /// Physical size of FTS files.
+    pub fts_size: u64,
+    /// Physical size of vector index files.
+    pub vector_size: u64,
     pub ia: StorageClassStats,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
+    pub obsolete_file_buckets: ObsoleteFileBuckets,
 }
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct StoreUsageStats {
     pub mem_tables_size: u64,
-    pub total_data_size: u64,
+    /// Estimated bytes charged to memtable memory limiters.
+    pub mem_tables_memory_usage: u64,
+    /// Row-format physical size (L0 + CF SST), summed over all peers on this
+    /// store. Store `used_size` / PD used is this value plus raft disk
+    /// size.
+    pub row_size: u64,
+    /// Row physical size summed over active (region leader) shards only.
+    /// Unique when summed across stores.
+    pub leader_row_size: u64,
+    /// Columnar physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_columnar_size: u64,
+    /// FTS physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_fts_size: u64,
+    /// Vector physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_vector_size: u64,
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
+    pub obsolete_file_buckets: ObsoleteFileBuckets,
 }
 
 impl EngineStats {
@@ -111,6 +212,17 @@ pub struct ColumnarStatusResp {
     // FTS index ready region count (tracked index).
     pub fts_index_ready: u64,
     // Total region count.
+    pub total: u64,
+}
+
+/// Storage class status for the local replicas of a physical table.
+#[derive(Default, Debug, Deserialize, Serialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct StorageClassStatusResp {
+    /// Local replicas whose applied storage class matches the requested target.
+    pub ready: u64,
+    /// Local replicas that overlap the physical table range.
     pub total: u64,
 }
 
@@ -262,15 +374,41 @@ impl super::Engine {
                 .iter()
                 .map(|mem_tbl| mem_tbl.size())
                 .sum::<u64>();
+            let mem_table_memory_usage = data
+                .mem_tbls
+                .iter()
+                .map(|mem_tbl| mem_tbl.memory_usage())
+                .sum::<u64>();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
-
             store_stats.mem_tables_size += mem_table_size;
-            store_stats.total_data_size += cached_stats.total_data_size;
+            store_stats.mem_tables_memory_usage += mem_table_memory_usage;
+            store_stats.row_size += cached_stats.row_size;
+            if shard.is_active() {
+                store_stats.leader_row_size += cached_stats.row_size;
+                store_stats.leader_columnar_size += cached_stats.columnar_size;
+                store_stats.leader_fts_size += cached_stats.fts_size;
+                store_stats.leader_vector_size += cached_stats.vector_size;
+            }
             store_stats.ia.merge(&cached_stats.ia);
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
                     store_stats.cf_level_sizes[cf][level] += cached_stats.cf_level_sizes[cf][level];
                 }
+            }
+            let store_obsolete = &mut store_stats.obsolete_file_buckets;
+            let shard_obsolete = &cached_stats.obsolete_file_buckets;
+            for (acc, c) in store_obsolete.size.iter_mut().zip(&shard_obsolete.size) {
+                *acc += c;
+            }
+            for (acc, c) in store_obsolete.ratio.iter_mut().zip(&shard_obsolete.ratio) {
+                *acc += c;
+            }
+            for (acc, c) in store_obsolete
+                .overlap
+                .iter_mut()
+                .zip(&shard_obsolete.overlap)
+            {
+                *acc += c;
             }
 
             let ready_to_destroy_range = {
@@ -299,6 +437,22 @@ impl super::Engine {
         if let Some(region_huge_l0_table_bytes) = region_huge_l0_table_bytes {
             region_huge_l0_table_bytes.flush();
         }
+        let obsolete = &store_stats.obsolete_file_buckets;
+        for (i, &label) in SIZE_BUCKETS.iter().enumerate() {
+            ENGINE_FILE_GC_OBSOLETE_SIZE
+                .with_label_values(&[label])
+                .set(obsolete.size[i] as i64);
+        }
+        for (i, &label) in RATIO_BUCKETS.iter().enumerate() {
+            ENGINE_FILE_GC_OBSOLETE_RATIO
+                .with_label_values(&[label])
+                .set(obsolete.ratio[i] as i64);
+        }
+        for (i, &label) in OVERLAP_BUCKETS.iter().enumerate() {
+            ENGINE_FILE_GC_OBSOLETE_OVERLAP
+                .with_label_values(&[label])
+                .set(obsolete.overlap[i] as i64);
+        }
         store_stats
     }
 
@@ -323,9 +477,13 @@ impl super::Engine {
         region_huge_l0_table_bytes.flush();
     }
 
-    fn append_table_record_prefix(prefix: &mut Vec<u8>, table_id: i64) {
+    fn append_table_prefix(prefix: &mut Vec<u8>, table_id: i64) {
         prefix.write_bytes(b"t").unwrap();
         prefix.write_i64(table_id).unwrap();
+    }
+
+    fn append_table_record_prefix(prefix: &mut Vec<u8>, table_id: i64) {
+        Self::append_table_prefix(prefix, table_id);
         prefix.write_bytes(b"_r").unwrap();
     }
 
@@ -374,6 +532,41 @@ impl super::Engine {
             fts_index_ready,
             total,
         }
+    }
+
+    /// Collects the storage class status of the given local replicas.
+    pub fn collect_storage_class_status(
+        &self,
+        keyspace_id: u32,
+        table_id: i64,
+        target: StorageClassSpec,
+        shard_ids: Vec<u64>,
+    ) -> StorageClassStatusResp {
+        let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut table_lower_key = prefix.clone();
+        Self::append_table_prefix(&mut table_lower_key, table_id);
+        let table_upper_key = keys::next_key(&table_lower_key);
+        let table_bound = DataBound::new(
+            InnerKey::from_outer_key(&table_lower_key),
+            InnerKey::from_outer_end_key(&table_upper_key),
+            false,
+        );
+        let mut resp = StorageClassStatusResp::default();
+        for shard_id in shard_ids {
+            if let Some(shard) = self.get_shard(shard_id) {
+                if !shard.is_active()
+                    || shard.keyspace_id != keyspace_id
+                    || !shard.overlap_bound(table_bound)
+                {
+                    continue;
+                }
+                resp.total += 1;
+                if shard.get_storage_class_spec() == target {
+                    resp.ready += 1;
+                }
+            }
+        }
+        resp
     }
 
     /// Returns the aggregated stats about columnar indexes for all shards.
@@ -628,7 +821,7 @@ impl ShardStats {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ShardStatsLite {
@@ -648,6 +841,24 @@ pub struct ShardStatsLite {
     )]
     pub storage_class_spec: StorageClassSpec,
     pub columnar_tables: usize,
+}
+
+impl std::fmt::Debug for ShardStatsLite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardStatsLite")
+            .field("id", &self.id)
+            .field("ver", &self.ver)
+            .field("start", &log_wrappers::Value::key(&self.start))
+            .field("end", &log_wrappers::Value::key(&self.end))
+            .field("inner_key_off", &self.inner_key_off)
+            .field("total_size", &self.total_size)
+            .field("schema_version", &self.schema_version)
+            .field("schema_restore_version", &self.schema_restore_version)
+            .field("write_sequence", &self.write_sequence)
+            .field("storage_class_spec", &self.storage_class_spec)
+            .field("columnar_tables", &self.columnar_tables)
+            .finish()
+    }
 }
 
 impl From<ShardStats> for ShardStatsLite {
@@ -729,6 +940,7 @@ pub struct LevelStatsLite {
     pub lv2plus_entries_write_cf: u64,
     pub lv2plus_data_size: u64,
     pub lv2plus_old_data_size: u64,
+    pub lv2plus_old_entries: u64,
     // The followings are for LOCK_CF & level 1+ only.
     pub lv1plus_min_max_lock_ts: u64,
     // The following are for EXTRA_CF & level 1 only.
@@ -754,6 +966,7 @@ impl LevelStatsLite {
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.lv2plus_data_size += other.lv2plus_data_size;
             self.lv2plus_old_data_size += other.lv2plus_old_data_size;
+            self.lv2plus_old_entries += other.lv2plus_old_entries;
             self.columnar_size += other.columnar_size;
             self.columnar_kv_size += other.columnar_kv_size;
         } else if cf == LOCK_CF {
@@ -1190,7 +1403,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LOCK_CF;
+    use crate::{
+        LOCK_CF, STORAGE_CLASS_KEY,
+        test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
+    };
 
     #[test]
     fn test_max_ts_by_cf() {
@@ -1222,6 +1438,7 @@ mod tests {
             lv2plus_entries_write_cf: 1500,
             lv2plus_data_size: 2500,
             lv2plus_old_data_size: 750,
+            lv2plus_old_entries: 600,
             lv1plus_min_max_lock_ts: 80,
             lv1_min_max_extra_ts: 30,
             max_ts: 100,
@@ -1247,6 +1464,7 @@ mod tests {
                 lv2plus_entries_write_cf: 3000,
                 lv2plus_data_size: 5000,
                 lv2plus_old_data_size: 1500,
+                lv2plus_old_entries: 1200,
                 lv1plus_min_max_lock_ts: 80,
                 lv1_min_max_extra_ts: 30,
                 max_ts: 110,
@@ -1273,6 +1491,7 @@ mod tests {
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
+                lv2plus_old_entries: 1200,      // unchanged
                 lv1plus_min_max_lock_ts: 60,    // unchanged
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 110,                    // unchanged
@@ -1297,6 +1516,7 @@ mod tests {
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
+                lv2plus_old_entries: 1200,      // unchanged
                 lv1plus_min_max_lock_ts: 60,    // unchanged
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,
@@ -1322,11 +1542,69 @@ mod tests {
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
+                lv2plus_old_entries: 1200,      // unchanged
                 lv1plus_min_max_lock_ts: 60,    // unchanged
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,                    // unchanged
                 columnar_size: 70000,
             }
         );
+    }
+
+    #[test]
+    fn test_collect_storage_class_status() {
+        let (engine, _) = new_test_engine_api_v2();
+        let table_id = 42;
+        let ia_target = StorageClassSpec::from(StorageClass::Ia);
+
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        let shard = engine.get_shard(1).unwrap();
+        shard.set_property(STORAGE_CLASS_KEY, &ia_target.marshal());
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        shard.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID + 1,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 0);
+
+        shard.set_active(false);
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 0);
     }
 }

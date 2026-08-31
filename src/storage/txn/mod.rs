@@ -26,7 +26,9 @@ use thiserror::Error;
 use txn_types::{Key, TimeStamp, Value};
 
 use self::async_batch_resolve_lock::AsyncResolveLockTask;
-pub(crate) use self::store::nextgen_scanned_bytes;
+#[cfg(test)]
+pub(crate) use self::store::batch_get_with_reschedule;
+pub(crate) use self::store::{nextgen_scanned_bytes, scan_with_reschedule};
 pub use self::{
     actions::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},

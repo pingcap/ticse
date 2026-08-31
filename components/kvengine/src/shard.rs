@@ -17,8 +17,8 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
-    current_data_key_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
+    encryption_state_from_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -28,15 +28,17 @@ use slog_global::*;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::HandyRwLock;
 use tikv_util::{box_err, box_try, time::Instant};
-use txn_types::TimeStamp;
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    dfs::FileType,
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
     limiter::RegionLimiter,
-    metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
+    metrics::{ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_TABLES_HISTOGRAM},
+    prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
         blobtable::blobtable::BlobTable,
@@ -44,7 +46,7 @@ use crate::{
         file::InMemFile,
         fts::FtsLevels,
         get_local_dir,
-        memtable::{self, CfTable},
+        memtable::{self, CfTable, MemTableImplementation},
         schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
@@ -107,6 +109,14 @@ pub struct PendingFileInfo {
     pub file_ids: Vec<u64>,
 }
 
+/// A half-split key selected from loaded WRITE SST metadata.
+pub enum ApproxSplitKey {
+    /// The key is the first key of an SST.
+    Sst(Key),
+    /// The key is the first key of a data block in one SST.
+    Block(Key),
+}
+
 pub struct Shard {
     pub engine_id: u64,
     pub id: u64,
@@ -129,9 +139,12 @@ pub struct Shard {
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
+    // Logical KV payload size of all row-format SSTables (L0 + CF levels).
     pub(crate) estimated_kv_size: AtomicU64,
     pub(crate) estimated_ia_kv_size: AtomicU64,
+    // Physical file size of all columnar files (L0/L1/L2).
     pub(crate) estimated_columnar_size: AtomicU64,
+    // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
@@ -143,6 +156,16 @@ pub struct Shard {
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
     pub(crate) lv2plus_data_size: AtomicU64,
     pub(crate) lv2plus_old_data_size: AtomicU64,
+    pub(crate) lv2plus_old_entries: AtomicU64, // number of old-version entries
+
+    // File-level GC wakeup hint. Min candidate `max_ts` among files passing the
+    // cheap static gates (ratio >= threshold and lower-level overlap within
+    // limit; L0 must be converted).
+    // `u64::MAX` = no candidate, or parked by a scan that found every matured
+    // candidate overlap-gated; either way the high-frequency leader tick skips
+    // the WRITE_CF metadata walk with an O(1) compare. A refresh recomputes it
+    // from the live layout, so a newly reclaimable file reopens the scan.
+    pub(crate) file_gc_candidate_min_max_ts: AtomicU64,
 
     // Used for gc lock cf files.
     pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
@@ -160,7 +183,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
+    pub(crate) encryption_state: RwLock<EncryptionState>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -259,6 +282,33 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
+fn is_same_pending_encryption_state(
+    current: &EncryptionState,
+    resolved_from: &EncryptionState,
+) -> bool {
+    match (current, resolved_from) {
+        (
+            EncryptionState::Pending {
+                keyspace_id: current_keyspace_id,
+                data_key_id: current_data_key_id,
+                encryption_meta: current_meta,
+                ..
+            },
+            EncryptionState::Pending {
+                keyspace_id,
+                data_key_id,
+                encryption_meta,
+                ..
+            },
+        ) => {
+            current_keyspace_id == keyspace_id
+                && current_data_key_id == data_key_id
+                && Arc::ptr_eq(current_meta, encryption_meta)
+        }
+        _ => false,
+    }
+}
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -278,20 +328,20 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = encryption_key_from_shard_properties(
+        let encryption_state = encryption_state_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
             Some(range.keyspace_id),
         );
-        if let Some(encryption_key) = &encryption_key {
-            let _ = encryption_key_manager
-                .register_current_key_for_shard(props.shard_id, encryption_key.clone());
-        }
+        let _ = encryption_key_manager
+            .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
         );
+        let memtable_implementation =
+            MemTableImplementation::from_crossbeam_enabled(opt.enable_crossbeam_memtable);
         let now = Instant::now_coarse();
         let shard = Self {
             engine_id,
@@ -300,7 +350,12 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
-            data: RwLock::new(ShardData::new_empty(range, inner_key_off, limiter)),
+            data: RwLock::new(ShardData::new_empty(
+                range,
+                inner_key_off,
+                limiter,
+                memtable_implementation,
+            )),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
@@ -321,12 +376,14 @@ impl Shard {
             lv2plus_entries_write_cf: Default::default(),
             lv2plus_data_size: Default::default(),
             lv2plus_old_data_size: Default::default(),
+            lv2plus_old_entries: Default::default(),
+            file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
             lv1plus_min_lock_file_max_ts: Default::default(),
             lv1_min_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_key: encryption_key.into(),
+            encryption_state: RwLock::new(encryption_state),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -442,6 +499,9 @@ impl Shard {
         ids
     }
 
+    /// Constructs a shard from a prepared change set without resolving pending
+    /// encryption keys. Use a key-ready snapshot entry point before accessing
+    /// encrypted data.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -455,36 +515,48 @@ impl Shard {
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
-        let encryption_key = if cs.has_snapshot() {
+        let mut shard_prepare_type = FilePrepareType::default();
+        let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
+            shard_prepare_type = FilePrepareType::from_snapshot(snap);
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            encryption_key_from_shard_properties(
+            encryption_state_from_shard_properties(
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
         } else {
-            None
+            EncryptionState::Disabled
         };
+        // Non-IA regions may still use IA prepare when worker IA is enabled,
+        // but only snapshots from IA/Auto-IA regions consume IA remote-read throttle.
+        let charge_ia_remote_read = shard_prepare_type.not_local();
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
-                let file = if fm.can_use_ia() {
+                let file = if fm.can_use_ia() && charge_ia_remote_read {
                     ctx.meta_file_cache.get(id)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
-                    ia_mgr.is_segment_cached(ident).then_some(
-                        ia_mgr
-                            .get_segment_handle(ident, fm.file_type, Some(ctx.dfs.deref()))
-                            .await?
-                            .into_inner(),
-                    )
+                    if ia_mgr.is_segment_cached(ident) {
+                        let handle = ia_mgr
+                            .get_segment_handle(
+                                ident,
+                                fm.file_type,
+                                Some(ctx.dfs.deref()),
+                                charge_ia_remote_read,
+                            )
+                            .await?;
+                        Some(handle.into_inner())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -497,7 +569,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        encryption_key.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -545,6 +617,7 @@ impl Shard {
                     meta_file_cache,
                     strict_file_memory_quota,
                     strict_file_memory_quota_wait_timeout,
+                    charge_ia_remote_read,
                 )
                 .await;
                 if let Err(err) = tx.send(res.map(|file| (id, fm, file))) {
@@ -565,7 +638,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        encryption_key.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -610,6 +683,7 @@ impl Shard {
             let shard_id = cs.shard_id;
             let shard_ver = cs.shard_ver;
             let txn_chunk_manager = ctx.txn_chunk_manager.clone();
+            let encryption_state = encryption_state.clone();
             cs.lock_txn_files = box_try!(
                 worker_pool
                     .spawn_blocking(move || {
@@ -617,7 +691,7 @@ impl Shard {
                             shard_id,
                             shard_ver,
                             &lock_txn_file_refs,
-                            encryption_key,
+                            encryption_state,
                         )
                     })
                     .await
@@ -663,6 +737,7 @@ impl Shard {
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
         strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
         strict_file_memory_quota_wait_timeout: std::time::Duration,
+        charge_ia_remote_read: bool,
     ) -> Result<Arc<dyn table::file::File>> {
         fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
             Err(Error::MemoryLimitExceeded(0))
@@ -693,29 +768,57 @@ impl Shard {
             }
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
-                    let file = meta_file_cache
-                        .get_or_insert_async(&id, async move {
-                            let data_dir = get_local_dir(data_dirs, id);
-                            let data = IaFile::prepare_table_meta(
-                                id,
-                                fm.file_type,
-                                fm.table_meta_off as u64,
-                                data_dir.as_path(),
-                                opts,
-                                ia_mgr,
-                                Some(fs),
-                            )
+                    if charge_ia_remote_read {
+                        let file = meta_file_cache
+                            .get_or_insert_async(&id, async move {
+                                let data_dir = get_local_dir(data_dirs, id);
+                                let data = IaFile::prepare_table_meta(
+                                    id,
+                                    fm.file_type,
+                                    fm.table_meta_off as u64,
+                                    data_dir.as_path(),
+                                    opts,
+                                    ia_mgr,
+                                    Some(fs),
+                                )
+                                .await?;
+                                Self::prepare_ia_file_with_meta_data(
+                                    id,
+                                    fm,
+                                    data,
+                                    ia_mgr,
+                                    charge_ia_remote_read,
+                                )
+                            })
                             .await?;
-                            Self::prepare_ia_file_with_meta_data(id, fm, data, ia_mgr)
-                        })
+                        Ok(file)
+                    } else {
+                        let data_dir = get_local_dir(data_dirs, id);
+                        let data = IaFile::prepare_table_meta(
+                            id,
+                            fm.file_type,
+                            fm.table_meta_off as u64,
+                            data_dir.as_path(),
+                            opts,
+                            ia_mgr,
+                            Some(fs),
+                        )
                         .await?;
-                    Ok(file)
+                        Self::prepare_ia_file_with_meta_data(
+                            id,
+                            fm,
+                            data,
+                            ia_mgr,
+                            charge_ia_remote_read,
+                        )
+                    }
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
-                    ia_mgr
-                        .get_segment_handle(ident, fm.file_type, Some(fs))
-                        .await
+                    let handle = ia_mgr
+                        .get_segment_handle(ident, fm.file_type, Some(fs), charge_ia_remote_read)
+                        .await;
+                    handle
                         .map(|handle| handle.into_inner())
                         .map_err(|err| err.into())
                 } else {
@@ -730,10 +833,17 @@ impl Shard {
         fm: &FileMeta,
         data: Bytes,
         ia_mgr: &IaManager,
+        charge_ia_remote_read: bool,
     ) -> Result<Arc<dyn table::file::File>> {
         debug_assert!(fm.can_use_ia(), "{}: {:?}", id, fm);
         let table_meta_file = Arc::new(InMemFile::new(id, data));
-        let file = IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?;
+        let file = IaFile::open(
+            id,
+            fm,
+            table_meta_file,
+            ia_mgr.clone(),
+            charge_ia_remote_read,
+        )?;
         Ok(Arc::new(file))
     }
 
@@ -835,25 +945,37 @@ impl Shard {
         );
         store_u64(&self.lv2plus_data_size, lv_stats.lv2plus_data_size);
         store_u64(&self.lv2plus_old_data_size, lv_stats.lv2plus_old_data_size);
+        store_u64(&self.lv2plus_old_entries, lv_stats.lv2plus_old_entries);
         store_u64(
             &self.lv1plus_min_lock_file_max_ts,
             lv_stats.lv1plus_min_max_lock_ts,
         );
         store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
-        store_usage_stats.total_data_size = l0_stats.data_size + lv_stats.columnar_size;
+        // Row-format catalog only (L0 + CF SST). Columnar / FTS / vector are
+        // excluded from store used_size and tracked in separate fields.
+        store_usage_stats.row_size = l0_stats.data_size;
         for cf in 0..NUM_CFS {
             for level in 0..CF_LEVELS[cf] {
-                store_usage_stats.total_data_size += store_usage_stats.cf_level_sizes[cf][level];
+                store_usage_stats.row_size += store_usage_stats.cf_level_sizes[cf][level];
             }
         }
-        store_usage_stats.total_data_size += vector_index_size + fts_size;
+        store_usage_stats.columnar_size = lv_stats.columnar_size;
+        store_usage_stats.fts_size = fts_size;
+        store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
+        self.classify_write_cf_obsolete(&mut store_usage_stats.obsolete_file_buckets);
         *self.store_usage_stats.write().unwrap() = store_usage_stats;
 
         data.refresh_for_limiter(&self.tag());
+
+        // Recompute the file-level GC wakeup hint from the just-stored stats and
+        // the current file layout, so the leader tick can skip its metadata walk
+        // until a candidate matures. Un-parks a hint parked at u64::MAX by an
+        // overlap-gated scan, so a newly visible candidate is picked up at once.
+        self.refresh_file_gc_candidate_hint(&data);
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
@@ -985,6 +1107,117 @@ impl Shard {
         Some(split_keys)
     }
 
+    /// Finds an approximate half-split key in the raw outer-key range
+    /// `[start_key, end_key)` without scanning rows.
+    ///
+    /// SST start keys are preferred because splitting there avoids sharing that
+    /// SST between both child shards. If no SST starts strictly inside the
+    /// effective range, this reads the current index of the largest overlapping
+    /// loaded WRITE SST and returns its middle block start key. A related
+    /// unloaded WRITE SST makes the result incomplete, so this returns no key.
+    /// A range whose cached keyspace ID disagrees with its outer start, or that
+    /// spans more than one keyspace, also returns no key because an inner key
+    /// cannot be converted back to an unambiguous outer key.
+    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
+        // `keyspace_id` is cached when the range is created, but range bounds
+        // can be replaced by merge/recovery code. Re-derive the ID before
+        // using `to_outer_key`, and reject ranges whose exclusive end belongs
+        // to another keyspace.
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default();
+        if keyspace_id != self.keyspace_id || keyspace_id != self.range.get_end_keyspace_id() {
+            return Ok(None);
+        }
+
+        let data = self.get_data();
+
+        let range_start = if start_key.is_empty() {
+            data.outer_start.as_ref()
+        } else if data.outer_start.is_empty() {
+            start_key
+        } else {
+            cmp::max(start_key, data.outer_start.as_ref())
+        };
+        let range_end = if end_key.is_empty() {
+            data.outer_end.as_ref()
+        } else if data.outer_end.is_empty() {
+            end_key
+        } else {
+            cmp::min(end_key, data.outer_end.as_ref())
+        };
+        if !range_end.is_empty() && range_start >= range_end {
+            return Ok(None);
+        }
+
+        let range = DataBound::new(
+            InnerKey::from_outer_key(range_start),
+            InnerKey::from_outer_end_key(range_end),
+            false,
+        );
+        if range.lower_bound >= range.upper_bound {
+            return Ok(None);
+        }
+
+        let mut tables = Vec::new();
+        let mut add_table = |table: &SsTable| {
+            if table.entries > 0 && table.overlap_bound(range) {
+                tables.push(table.clone());
+            }
+        };
+        for l0 in &data.l0_tbls {
+            if let Some(table) = l0.get_cf(WRITE_CF) {
+                add_table(table);
+            }
+        }
+        for level in &data.get_cf(WRITE_CF).levels {
+            for table in level.tables.iter() {
+                add_table(table);
+            }
+        }
+        HALF_SPLIT_TABLES_HISTOGRAM.observe(tables.len() as f64);
+
+        if data.unloaded_tbls.values().any(|table| {
+            table.is_sst_file()
+                && (table.level == 0 || table.cf == WRITE_CF as i8)
+                && table.overlap_bound(range)
+        }) {
+            return Ok(None);
+        }
+
+        let mut sst_start_keys: Vec<_> = tables
+            .iter()
+            .filter(|table| range.exclusive_overlap_key(table.smallest()))
+            .map(|table| OwnedInnerKey::new(table.clone_smallest()))
+            .collect();
+        sst_start_keys.sort_unstable_by(|a, b| a.as_ref().cmp(&b.as_ref()));
+        sst_start_keys.dedup_by(|a, b| a.as_ref() == b.as_ref());
+        if !sst_start_keys.is_empty() {
+            let split_key = sst_start_keys[sst_start_keys.len() / 2].as_ref();
+            let outer_key = self.to_outer_key(split_key);
+            return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
+        }
+
+        let Some(mut representative) = tables.first() else {
+            return Ok(None);
+        };
+        for table in tables.iter().skip(1) {
+            if table.kv_size > representative.kv_size
+                || table.kv_size == representative.kv_size && table.id() < representative.id()
+            {
+                representative = table;
+            }
+        }
+
+        let index = representative.try_load_index(false)?;
+        let first = index.seek_block(range.lower_bound);
+        let last = index.seek_block_bigger_or_equal(range.upper_bound);
+        if first >= last {
+            return Ok(None);
+        }
+        let block_key = index.clone_block_key(first + (last - first) / 2);
+        let outer_key = self.to_outer_key(block_key.as_ref());
+        Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))))
+    }
+
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
     }
@@ -1032,14 +1265,10 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut files = data.get_all_sst_files();
-        files.extend(data.get_all_blob_files());
-        files.extend(data.get_txn_chunks());
-        files.extend(data.get_all_col_files());
-        files.extend(data.get_all_vec_idx_files());
-        files.extend(data.get_all_fts_files());
-        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
-        files
+        data.get_all_files_with_type()
+            .into_iter()
+            .map(|(_, file_id)| file_id)
+            .collect()
     }
 
     pub fn get_all_sst_files(&self) -> Vec<u64> {
@@ -1121,7 +1350,7 @@ impl Shard {
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
-        let mut new_mem_tbls = vec![CfTable::new()];
+        let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
             if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
                 new_mem_tbls.push(old_mem_tbl.new_split());
@@ -1358,7 +1587,10 @@ impl Shard {
                 // set highest priority for newly split L0.
                 score += 2.0;
                 let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::L0 { score });
+                *lock = Some(CompactionPriority::L0 {
+                    score,
+                    file_candidate: None,
+                });
                 return;
             }
         }
@@ -1379,12 +1611,16 @@ impl Shard {
         }
         let priority = if score > 1.0 {
             let max_pri = if level_with_highest_score == 0 {
-                CompactionPriority::L0 { score }
+                CompactionPriority::L0 {
+                    score,
+                    file_candidate: None,
+                }
             } else {
                 CompactionPriority::L1Plus {
                     cf: cf_with_highest_score,
                     level: level_with_highest_score,
                     score,
+                    file_gc: false,
                 }
             };
             Some(max_pri)
@@ -1401,7 +1637,10 @@ impl Shard {
             let handle_priority_none = || -> Option<CompactionPriority> {
                 if !data.l0_tbls.is_empty() {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
-                        Some(CompactionPriority::L0 { score: 2.0 })
+                        Some(CompactionPriority::L0 {
+                            score: 2.0,
+                            file_candidate: None,
+                        })
                     });
                 }
                 None
@@ -1436,6 +1675,11 @@ impl Shard {
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 } else {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, wait for schema update.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
                     // Do nothing, give it a chance to update schema file.
                     return None;
                 }
@@ -1493,7 +1737,7 @@ impl Shard {
                 .fts_levels
                 .iter_tracked_indexes()
                 .flat_map(|(table_id, indexes)| {
-                    indexes.iter().map(move |index_id| (*table_id, *index_id))
+                    indexes.keys().map(move |index_id| (*table_id, *index_id))
                 })
                 .filter(|pair| !active_fts_indexes.contains(pair))
                 .collect();
@@ -1804,12 +2048,12 @@ impl Shard {
         // not consider them for incremental updates.
         let new_active_indexes = {
             let mut new_active_indexes = vec![];
-            for (table_id, index_ids) in data.fts_levels.iter_tracked_indexes() {
+            for (table_id, index_metas) in data.fts_levels.iter_tracked_indexes() {
                 let Some(full_schema) = schema_file.get_table(*table_id) else {
                     continue;
                 };
                 for fts_index in &full_schema.fulltext_indexes {
-                    if index_ids.contains(&fts_index.index_id) {
+                    if index_metas.contains_key(&fts_index.index_id) {
                         new_active_indexes.push((*table_id, fts_index.index_id));
                     }
                 }
@@ -1944,7 +2188,7 @@ impl Shard {
             .fts_levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
         if tracked_indexes.is_empty() {
@@ -2000,7 +2244,7 @@ impl Shard {
             .fts_levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
         if tracked_indexes.is_empty() {
@@ -2080,7 +2324,12 @@ impl Shard {
         self.compaction_priority.read().unwrap().clone()
     }
 
-    pub(crate) fn is_compacting(&self) -> bool {
+    /// Returns true if any compaction priority is currently set.
+    pub fn has_compaction_priority(&self) -> bool {
+        self.compaction_priority.read().unwrap().is_some()
+    }
+
+    pub fn is_compacting(&self) -> bool {
         load_bool(&self.compacting)
     }
 
@@ -2088,6 +2337,18 @@ impl Shard {
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
+    ///
+    /// Row-store (SST) obsolete data -- tombstones and old versions -- is
+    /// normally reclaimed per file by file-level GC compaction
+    /// (`find_file_gc_candidate_level` / `find_file_gc_candidate_l0`). So for
+    /// row-store this shard-aggregate major chiefly acts as the fallback for
+    /// what file-level GC leaves behind: a file whose lower-level overlap
+    /// exceeds `file_gc_compaction_max_overlap_ratio` (skipped to bound
+    /// write amplification), and bottommost-level data while
+    /// `file_gc_compaction_allow_l3` is off (usually only during a rolling
+    /// upgrade). Blob bytes, which file-level GC never reclaims, are also
+    /// freed by any major, but their trigger lives in
+    /// `refresh_compaction_priority`, not here.
     pub fn check_need_gc_compaction(&self, gc_safe_point: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
@@ -2167,6 +2428,353 @@ impl Shard {
         false
     }
 
+    /// Whether a file-GC candidate's overlap with `lower_tables` stays within
+    /// `file_gc_compaction_max_overlap_ratio`. Shared by
+    /// `find_file_gc_candidate_level`, `find_file_gc_candidate_l0`, and the
+    /// wakeup hint so all three apply the identical overlap gate; a mismatch
+    /// would wake a tick the candidate scan rejects, or hide a real candidate.
+    fn file_gc_overlap_within_limit(
+        &self,
+        bound: DataBound<'_>,
+        candidate_size: u64,
+        lower_tables: &[SsTable],
+    ) -> bool {
+        file_gc_overlap_ratio(bound, candidate_size, lower_tables)
+            <= self.opt.file_gc_compaction_max_overlap_ratio()
+    }
+
+    /// The reclaim ratio of an L1+ WRITE_CF file at `level` if it is a static
+    /// file-GC candidate: ratio passes and, above the bottommost level, its
+    /// lower-level overlap stays within the limit. Maturity
+    /// (`max_ts <= gc_safe_point`) and the bottommost-level allow_l3 gate are
+    /// the caller's. `find_file_gc_candidate_level` and the wakeup hint
+    /// share this so their per-file gates cannot drift.
+    fn evaluate_file_gc_l1plus_ratio(
+        &self,
+        scf: &ShardCf,
+        tbl: &SsTable,
+        level: usize,
+        bottommost_level: usize,
+    ) -> Option<f64> {
+        let ratio = file_gc_ratio(tbl)?;
+        if ratio < self.opt.file_gc_compaction_ratio() {
+            return None;
+        }
+        // The bottommost level rewrites in place with no lower-level input, so the
+        // overlap-bloat gate only applies above it.
+        if level < bottommost_level {
+            let lower = scf.get_level(level + 1);
+            if !self.file_gc_overlap_within_limit(tbl.data_bound(), tbl.size(), &lower.tables) {
+                return None;
+            }
+        }
+        Some(ratio)
+    }
+
+    /// The reclaim ratio of an L0 WRITE_CF file if it is a static file-GC
+    /// candidate: converted, ratio passes, and its L1 overlap stays within the
+    /// limit. Maturity is the caller's. Shared by `find_file_gc_candidate_l0`
+    /// and the wakeup hint.
+    fn evaluate_file_gc_l0_ratio(&self, data: &ShardData, l0: &L0Table) -> Option<f64> {
+        if data
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .any(|u| u.id() == l0.id())
+        {
+            return None;
+        }
+        let ratio = l0_file_gc_ratio(l0)?;
+        if ratio < self.opt.file_gc_compaction_ratio() {
+            return None;
+        }
+        let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
+        if !self.file_gc_overlap_within_limit(l0.data_bound(), l0.size(), l1_tables) {
+            return None;
+        }
+        Some(ratio)
+    }
+
+    /// Find a file-level GC candidate SST in WRITE_CF levels
+    /// `1..=bottommost_level`, deepest level first. Returns `(level,
+    /// max_ratio)`, or `None` on no hit. File-level gates: `max_ts <=
+    /// gc_safe_point`, ratio `>= file_gc_compaction_ratio`, and above the
+    /// bottommost level overlap `<= file_gc_compaction_max_overlap_ratio`
+    /// of its size.
+    pub fn find_file_gc_candidate_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
+        let data = self.get_data();
+        let scf = data.get_cf(WRITE_CF);
+        let bottommost_level = scf.levels.last()?.level;
+        // The lv2+ counters do not cover L1, so a zero combined counter only
+        // narrows the scan to L1 instead of skipping the tick.
+        let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
+            + self.lv2plus_old_entries.load(Ordering::Relaxed);
+        let deepest_scan_level = if lv2plus_counter == 0 {
+            1
+        } else {
+            bottommost_level
+        };
+        // Deeper levels rarely trigger size-driven compaction, so reclaimable
+        // data piles up there; scan deepest first.
+        for target_level in (1..=deepest_scan_level).rev() {
+            // A bottommost-level full drop emits an empty change set; peers whose
+            // is_move_down lacks the empty-top_deletes guard panic on it. Gate
+            // the whole L3 path until the cluster is fully upgraded.
+            if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
+                continue;
+            }
+            let lh = scf.get_level(target_level);
+            let mut max_ratio = 0.0_f64;
+            for tbl in lh.tables.iter() {
+                // Maturity is the only gate beyond the shared static gate.
+                if tbl.max_ts > gc_safe_point {
+                    continue;
+                }
+                let Some(ratio) =
+                    self.evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, bottommost_level)
+                else {
+                    continue;
+                };
+                if ratio > max_ratio {
+                    max_ratio = ratio;
+                }
+            }
+            if max_ratio > 0.0 {
+                return Some((target_level, max_ratio));
+            }
+        }
+        None
+    }
+
+    /// Set a file-level GC L1Plus priority if none is set. Returns true if set;
+    /// callers should `trigger_compact` only then.
+    pub fn try_set_file_gc_triggered_l1_plus_priority(&self, level: usize, ratio: f64) -> bool {
+        {
+            let mut priority = self.compaction_priority.write().unwrap();
+            if priority.is_some() {
+                return false;
+            }
+            *priority = Some(CompactionPriority::L1Plus {
+                cf: WRITE_CF as isize,
+                level,
+                score: file_gc_priority_score(ratio),
+                file_gc: true,
+            });
+        }
+        // Log outside the write lock.
+        info!(
+            "{} trigger file-level GC L1Plus",
+            self.tag();
+            "level" => level,
+            "ratio" => ratio,
+        );
+        true
+    }
+
+    /// L0 counterpart of `find_file_gc_candidate_level`. Returns `(file_id,
+    /// ratio)` of the highest-ratio qualifying L0Table, or `None`. The
+    /// L1-overlap gate skips files whose reclaimable data spreads thin over
+    /// lots of L1 data: little scan benefit for a large compaction. Unconverted
+    /// L0s never qualify; `pick_candidate_l0_input_indices` would bail on them
+    /// every tick until conversion finishes.
+    pub fn find_file_gc_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
+        let data = self.get_data();
+        let mut best: Option<(u64, f64)> = None;
+        for l0 in &data.l0_tbls {
+            // Maturity is the only gate beyond the shared static gate.
+            if l0.max_ts() > gc_safe_point {
+                continue;
+            }
+            let Some(ratio) = self.evaluate_file_gc_l0_ratio(&data, l0) else {
+                continue;
+            };
+            if best.is_none_or(|(_, r)| ratio > r) {
+                best = Some((l0.id(), ratio));
+            }
+        }
+        best
+    }
+
+    /// L0 counterpart of `try_set_file_gc_triggered_l1_plus_priority`,
+    /// carrying the candidate file's ID for `pick_candidate_l0_input_indices`.
+    pub fn try_set_file_gc_triggered_l0_priority(&self, candidate_id: u64, ratio: f64) -> bool {
+        {
+            let mut priority = self.compaction_priority.write().unwrap();
+            if priority.is_some() {
+                return false;
+            }
+            *priority = Some(CompactionPriority::L0 {
+                score: file_gc_priority_score(ratio),
+                file_candidate: Some(candidate_id),
+            });
+        }
+        info!(
+            "{} trigger file-level GC L0 compaction",
+            self.tag();
+            "candidate_id" => candidate_id,
+            "ratio" => ratio,
+        );
+        true
+    }
+
+    /// Count this shard's WRITE_CF obsolete files (delete tombstones + old
+    /// versions) into the size / ratio / overlap distributions, mirroring
+    /// `find_file_gc_candidate_level` / `find_file_gc_candidate_l0`. There is
+    /// no maturity gate: it counts all obsolete files, not just GC-eligible
+    /// ones, because this runs in a per-shard refresh with no GC safe
+    /// point. Overlap is counted only for ratio-passing files.
+    pub(crate) fn classify_write_cf_obsolete(&self, buckets: &mut ObsoleteFileBuckets) {
+        let ratio_threshold = self.opt.file_gc_compaction_ratio();
+        let data = self.get_data();
+        let scf = data.get_cf(WRITE_CF);
+        let Some(bottommost_level) = scf.levels.last().map(|lh| lh.level) else {
+            // WRITE_CF always has CF_LEVELS levels; this only guards a
+            // level-less shard, where the L0 path's get_level(1) would panic.
+            return;
+        };
+        // L1..=bottommost_level. The bottommost level rewrites in place (no overlap
+        // gate); the diagnostic walks it even when allow_l3 is off, since deep
+        // levels are where obsolete data piles up.
+        for level in 1..=bottommost_level {
+            let lh = scf.get_level(level);
+            for tbl in lh.tables.iter() {
+                if tbl.tombs == 0 && tbl.old_entries == 0 {
+                    continue; // clean file, cheap early-out
+                }
+                let Some(ratio) = file_gc_ratio(tbl) else {
+                    continue;
+                };
+                buckets.size[size_bucket(tbl.old_data_size())] += 1;
+                buckets.ratio[ratio_bucket(ratio)] += 1;
+                if ratio >= ratio_threshold {
+                    let overlap = if level < bottommost_level {
+                        let lower_level = scf.get_level(level + 1);
+                        file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), &lower_level.tables)
+                    } else {
+                        0.0
+                    };
+                    buckets.overlap[overlap_bucket(overlap)] += 1;
+                }
+            }
+        }
+        // L0: lower level is L1; skip unconverted L0s like
+        // `pick_candidate_l0_input_indices`.
+        let l1_tables = &scf.get_level(1).tables;
+        for l0 in &data.l0_tbls {
+            if l0.tombs() == 0 && l0.old_entries_write_cf() == 0 {
+                continue;
+            }
+            if data
+                .col_levels
+                .unconverted_l0s
+                .iter()
+                .any(|u| u.id() == l0.id())
+            {
+                continue;
+            }
+            let Some(ratio) = l0_file_gc_ratio(l0) else {
+                continue;
+            };
+            buckets.size[size_bucket(l0.old_data_size_write_cf())] += 1;
+            buckets.ratio[ratio_bucket(ratio)] += 1;
+            if ratio >= ratio_threshold {
+                let overlap = file_gc_overlap_ratio(l0.data_bound(), l0.size(), l1_tables);
+                buckets.overlap[overlap_bucket(overlap)] += 1;
+            }
+        }
+    }
+
+    /// The file-level GC wakeup hint: the min candidate `max_ts` among files
+    /// passing the cheap static gates, or `u64::MAX` when none qualify or the
+    /// hint was parked by an overlap-gated scan.
+    pub fn file_gc_candidate_min_max_ts(&self) -> u64 {
+        self.file_gc_candidate_min_max_ts.load(Ordering::Relaxed)
+    }
+
+    /// Unconditionally set the wakeup hint. Production parks via
+    /// `park_file_gc_candidate_hint`; this raw setter is for forcing the hint
+    /// in tests.
+    pub fn set_file_gc_candidate_min_max_ts(&self, max_ts: u64) {
+        self.file_gc_candidate_min_max_ts
+            .store(max_ts, Ordering::Relaxed);
+    }
+
+    /// Park the wakeup hint at `u64::MAX` after an empty scan, but only if it
+    /// still holds `observed` (read before the scan). A concurrent refresh may
+    /// have recomputed a fresh candidate `max_ts` in between; the
+    /// compare-exchange leaves that fresh value instead of clobbering it, so a
+    /// race cannot strand a real candidate until the next refresh.
+    pub fn park_file_gc_candidate_hint(&self, observed: u64) {
+        let _ = self.file_gc_candidate_min_max_ts.compare_exchange(
+            observed,
+            u64::MAX,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Recompute the candidate hint under the current config. Pub entry for the
+    /// leader tick after an online config change; the walk and `data` are
+    /// crate-private, so it cannot be inlined at the rfstore call site.
+    pub fn refresh_candidate_hint(&self) {
+        let guard = self.data.read().unwrap();
+        self.refresh_file_gc_candidate_hint(&guard);
+    }
+
+    /// Recompute the file-level GC wakeup hint: the min `max_ts` over WRITE_CF
+    /// files passing every static file-GC gate (ratio, overlap, allow_l3, and
+    /// for L0 already converted) via the same `evaluate_file_gc_*_ratio`
+    /// helpers `find_file_gc_candidate_level` and
+    /// `find_file_gc_candidate_l0` use, leaving out only maturity (`max_ts
+    /// <= gc_safe_point`, which the tick applies against the advancing safe
+    /// point). So the hint is the smallest safe point at which a scan will
+    /// find a trigger; `u64::MAX` means no file can ever trigger under the
+    /// current layout. Sharing the helpers keeps the hint and
+    /// `find_file_gc_candidate_level` / `find_file_gc_candidate_l0` from
+    /// drifting -- a stricter hint would drop a real trigger, a looser one
+    /// would park live candidates.
+    fn refresh_file_gc_candidate_hint(&self, data: &ShardData) {
+        let mut min_max_ts = u64::MAX;
+
+        let scf = data.get_cf(WRITE_CF);
+        if let Some(bottommost_level) = scf.levels.last().map(|lh| lh.level) {
+            // Mirror find_file_gc_candidate_level's narrowing: scan L2+ only
+            // when the lv2+ counters show reclaimable data there.
+            let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
+                + self.lv2plus_old_entries.load(Ordering::Relaxed);
+            let deepest_scan_level = if lv2plus_counter == 0 {
+                1
+            } else {
+                bottommost_level
+            };
+            for target_level in 1..=deepest_scan_level {
+                // Mirror `find_file_gc_candidate_level`'s bottommost-level allow_l3
+                // gate so a shard with only bottommost-level data is not woken for an
+                // always-empty scan.
+                if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
+                    continue;
+                }
+                for tbl in scf.get_level(target_level).tables.iter() {
+                    if self
+                        .evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, bottommost_level)
+                        .is_some()
+                    {
+                        min_max_ts = min_max_ts.min(tbl.max_ts);
+                    }
+                }
+            }
+        }
+
+        for l0 in &data.l0_tbls {
+            if self.evaluate_file_gc_l0_ratio(data, l0).is_some() {
+                min_max_ts = min_max_ts.min(l0.max_ts());
+            }
+        }
+
+        self.file_gc_candidate_min_max_ts
+            .store(min_max_ts, Ordering::Relaxed);
+    }
+
     fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {
         let lv1plus_max_lock_ts = self.lv1plus_min_lock_file_max_ts.load(Ordering::Relaxed);
         if lv1plus_max_lock_ts == 0 || lv1plus_max_lock_ts > safe_ts {
@@ -2229,8 +2837,28 @@ impl Shard {
         *guard = data
     }
 
+    /// Returns a snapshot after requiring its encryption key to be ready.
+    ///
+    /// This unchecked legacy API panics if the key cannot be made ready. New
+    /// callers should prefer [`Self::try_new_snap_access`] so they can
+    /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
+        self.ensure_encryption_key_ready().unwrap_or_else(|err| {
+            panic!(
+                "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
+                self.tag(),
+                err
+            )
+        });
         SnapAccess::new(self)
+    }
+
+    /// Returns a snapshot, reporting encryption-key readiness failures.
+    ///
+    /// This is the fallible counterpart of [`Self::new_snap_access`].
+    pub fn try_new_snap_access(&self) -> Result<SnapAccess> {
+        self.ensure_encryption_key_ready()?;
+        Ok(SnapAccess::new(self))
     }
 
     pub fn get_writable_mem_table_state(
@@ -2253,6 +2881,30 @@ impl Shard {
         guard.get_writable_mem_table().clone()
     }
 
+    /// Replaces memtables while constructing a restore-only engine from a
+    /// coherent remote snapshot.
+    ///
+    /// Callers must install memtables captured from the same `SnapAccess` as
+    /// this shard's snapshot metadata before making the engine observable.
+    pub fn install_memtables_for_restore(&self, mem_tbls: Vec<CfTable>) -> Result<()> {
+        if mem_tbls.is_empty() {
+            return Err(Error::Other(box_err!(
+                "{} cannot install an empty memtable list for restore",
+                self.tag()
+            )));
+        }
+        if !self.opt.for_restore {
+            return Err(Error::Other(box_err!(
+                "{} can install remote memtables only in a restore engine",
+                self.tag()
+            )));
+        }
+        let mut builder = ShardDataBuilder::new(self.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        self.set_data(builder.build());
+        Ok(())
+    }
+
     pub fn get_mem_table_max_version(&self) -> SnapVersion {
         let guard = self.data.read().unwrap();
         guard
@@ -2269,6 +2921,10 @@ impl Shard {
 
     pub fn get_trim_over_bound(&self) -> bool {
         self.pending_ops.read().unwrap().trim_over_bound
+    }
+
+    pub fn has_pending_manual_major_compaction(&self) -> bool {
+        self.pending_ops.read().unwrap().manual_major_compaction != MajorCompactionType::Disable
     }
 
     pub fn get_del_prefixes(&self) -> Arc<DeletePrefixes> {
@@ -2386,16 +3042,46 @@ impl Shard {
         data.vector_indexes.get(table_id, index_id, col_id).cloned()
     }
 
-    pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.read().unwrap().clone()
+    pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
+        let key_state = self.encryption_state.read().unwrap().clone();
+        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
+                self.range.keyspace_id,
+                self.tag()
+            ))
+        })?;
+        if matches!(key_state, EncryptionState::Pending { .. }) {
+            let Some(encryption_key) = &encryption_key else {
+                return Ok(None);
+            };
+            let mut guard = self.encryption_state.write().unwrap();
+            if is_same_pending_encryption_state(&guard, &key_state) {
+                *guard = EncryptionState::Ready(encryption_key.clone());
+            }
+        }
+        Ok(encryption_key)
     }
 
-    pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
-        *self.encryption_key.write().unwrap() = encryption_key;
+    /// Returns the shard's ready key or unresolved key state.
+    ///
+    /// This is for replay paths that may need to parse encrypted raft entries
+    /// but should not require KMS until decryption is actually needed.
+    pub fn get_encryption_state(&self) -> EncryptionState {
+        self.encryption_state.read().unwrap().clone()
+    }
+
+    pub fn set_encryption_state(&self, key_state: EncryptionState) {
+        *self.encryption_state.write().unwrap() = key_state;
+    }
+
+    /// Ensures the shard-held encryption key can decrypt data.
+    pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {
+        self.try_get_encryption_key().map(|_| ())
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.encryption_key.read().unwrap().is_some()
+        self.encryption_state.read().unwrap().is_encrypted()
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than
@@ -2408,7 +3094,7 @@ impl Shard {
         }
     }
 
-    pub(crate) fn ready_to_compact(&self) -> bool {
+    pub fn ready_to_compact(&self) -> bool {
         self.is_active() && self.get_initial_flushed()
     }
 
@@ -2535,20 +3221,39 @@ impl Shard {
     }
 }
 
-/// Returns the encryption key for a shard from its properties.
+/// Returns a ready encryption key from shard properties.
 /// - `ENCRYPTION_META_KEY` is the additive CMEK format.
 /// - `ENCRYPTION_KEY` is the legacy exported-key format.
 ///
+/// Unlike `encryption_state_from_shard_properties`, this contacts KMS
+/// for CMEK metadata and returns an error if the key cannot be resolved.
 /// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
-/// warn so the shard can keep running while operators investigate. This path
-/// does not treat the process latch as authoritative; it just prefers metadata
-/// first and otherwise falls back to the legacy key.
+/// warn so the shard can keep running while operators investigate.
 pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
-) -> Option<EncryptionKey> {
+) -> cloud_encryption::Result<Option<EncryptionKey>> {
+    encryption_state_from_shard_properties(
+        props,
+        encryption_key_manager,
+        legacy_master_key,
+        keyspace_id,
+    )
+    .resolve_ready_key()
+}
+
+/// Loads shard encryption properties without requiring KMS availability.
+///
+/// Legacy exported keys are returned as ready keys. CMEK metadata is only
+/// registered and returned as a pending `EncryptionState`.
+pub fn encryption_state_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
+) -> EncryptionState {
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
 
@@ -2561,20 +3266,23 @@ pub fn encryption_key_from_shard_properties(
         );
     }
 
-    let (mode, value) = encryption_meta
+    let Some((mode, value)) = encryption_meta
         .map(|value| (EncryptionMethod::Metadata, value))
-        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))?;
+        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))
+    else {
+        return EncryptionState::Disabled;
+    };
     encryption_key_manager.set_mode_if_unset(mode);
 
-    Some(match mode {
+    match mode {
         EncryptionMethod::Metadata => {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value, keyspace_id)
-                .expect("failed to get key from ENCRYPTION_META_KEY")
+            encryption_state_from_meta_bytes(encryption_key_manager, &value, keyspace_id)
         }
         EncryptionMethod::Legacy => legacy_master_key
             .decrypt_encryption_key(&value)
-            .expect("failed to get key from ENCRYPTION_KEY"),
-    })
+            .map(EncryptionState::Ready)
+            .unwrap_or_else(|err| EncryptionState::from_error(keyspace_id, err)),
+    }
 }
 
 impl BoundedDataSet for Shard {
@@ -2704,6 +3412,7 @@ impl ShardDataBuilder {
     }
 
     pub(crate) fn build(mut self) -> ShardData {
+        let should_sync_fts_layouts = self.schema.is_some() || self.fts_levels.is_some();
         let (schema_version, restore_version, schema_file) =
             self.schema.take().unwrap_or_else(|| {
                 (
@@ -2726,10 +3435,13 @@ impl ShardDataBuilder {
         for vec_idx in vector_indexes.get_mut_all() {
             vec_idx.update_extra_columnar_files(&col_levels);
         }
-        let fts_levels = self
+        let mut fts_levels = self
             .fts_levels
             .take()
             .unwrap_or_else(|| (*self.old.fts_levels).clone());
+        if should_sync_fts_layouts {
+            fts_levels.sync_tracked_index_layouts(schema_file.as_ref());
+        }
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),
@@ -2815,11 +3527,12 @@ impl ShardData {
         shard_range: ShardRange,
         inner_key_offset: usize,
         limiter: RegionLimiter,
+        memtable_implementation: MemTableImplementation,
     ) -> Self {
         Self::new(
             shard_range,
             inner_key_offset,
-            vec![CfTable::new()],
+            vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
@@ -2938,6 +3651,63 @@ impl ShardDataCore {
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let (files, ia_files) = self.get_local_sst_files(false);
         debug_assert!(ia_files.is_empty());
+        files
+    }
+
+    /// Returns the authoritative set of immutable DFS files referenced by this
+    /// coherent shard state.
+    ///
+    /// Keep GC reporting and metadata-only snapshot export on this single
+    /// enumeration path so a newly introduced file type cannot be protected by
+    /// one path but omitted by the other.
+    pub(crate) fn get_all_files_with_type(&self) -> Vec<(FileType, u64)> {
+        let mut files = Vec::new();
+        files.extend(
+            self.get_all_sst_files()
+                .into_iter()
+                .map(|id| (FileType::Sst, id)),
+        );
+        files.extend(
+            self.get_all_blob_files()
+                .into_iter()
+                .map(|id| (FileType::Blob, id)),
+        );
+        files.extend(
+            self.get_txn_chunks()
+                .into_iter()
+                .map(|id| (FileType::TxnChunk, id)),
+        );
+        files.extend(
+            self.get_all_col_files()
+                .into_iter()
+                .map(|id| (FileType::Columnar, id)),
+        );
+        files.extend(
+            self.get_all_vec_idx_files()
+                .into_iter()
+                .map(|id| (FileType::VectorIndex, id)),
+        );
+        files.extend(
+            self.fts_levels
+                .l0()
+                .iter()
+                .chain(self.fts_levels.l1())
+                .map(|file| (FileType::FtsPackedFile, file.id())),
+        );
+        files.extend(
+            self.fts_levels
+                .l2()
+                .values()
+                .flatten()
+                .map(|file| (FileType::FtsDedicatedFile, file.id())),
+        );
+        files.extend(
+            self.schema_file
+                .as_ref()
+                .map(|file| (FileType::Schema, file.get_file_id())),
+        );
+        files.sort_unstable();
+        files.dedup();
         files
     }
 
@@ -3144,6 +3914,10 @@ impl ShardDataCore {
         self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
+    fn get_mem_table_memory_usage(&self) -> u64 {
+        self.mem_tbls.iter().map(|t| t.memory_usage()).sum()
+    }
+
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
     }
@@ -3156,6 +3930,8 @@ impl ShardDataCore {
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
             } else {
+                // If the L0 table is not fully contained in the shard data bound, count half
+                // of its size, entries, and kv_size as a split-boundary estimate.
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
@@ -3185,6 +3961,7 @@ impl ShardDataCore {
                         stats.lv2plus_entries_write_cf += tbl.entries as u64 / 2;
                         stats.lv2plus_data_size += tbl.size() / 2;
                         stats.lv2plus_old_data_size += tbl.old_data_size() / 2;
+                        stats.lv2plus_old_entries += tbl.old_entries as u64 / 2;
                     }
                 }
             } else {
@@ -3199,6 +3976,7 @@ impl ShardDataCore {
                         stats.lv2plus_entries_write_cf += tbl.entries as u64;
                         stats.lv2plus_data_size += tbl.size();
                         stats.lv2plus_old_data_size += tbl.old_data_size();
+                        stats.lv2plus_old_entries += tbl.old_entries as u64;
                     }
                 } else if cf == LOCK_CF {
                     let max_lock_ts = tbl.get_max_lock_ts();
@@ -3345,11 +4123,11 @@ impl ShardDataCore {
     }
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
-        let mem_table_size = self.get_mem_table_size();
+        let mem_table_memory_usage = self.get_mem_table_memory_usage();
         let l0_table_size = self.get_l0_total_size();
         self.limiter.update_usage(
             tag,
-            mem_table_size,
+            mem_table_memory_usage,
             l0_table_size,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
@@ -4197,6 +4975,17 @@ impl ShardRange {
         }
     }
 
+    /// Returns the keyspace ID at the exclusive end, attributing an exact
+    /// non-zero keyspace boundary to the preceding keyspace.
+    pub fn get_end_keyspace_id(&self) -> u32 {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
+        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+            keyspace_id.saturating_sub(1)
+        } else {
+            keyspace_id
+        }
+    }
+
     pub(crate) fn from_snap(snap: &kvenginepb::Snapshot) -> Self {
         Self::new(snap.get_outer_start(), snap.get_outer_end())
     }
@@ -4412,7 +5201,8 @@ mod tests {
             &master_key,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .expect("metadata encryption property should resolve to a ready key");
         assert_eq!(
             encryption_key.get_type(),
             cloud_encryption::KEY_TYPE_AES_256_CTR
@@ -4561,8 +5351,12 @@ mod tests {
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
+        assert_eq!(range.get_end_keyspace_id(), 1);
+        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
+        assert_eq!(range.get_end_keyspace_id(), 2);
         range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.get_end_keyspace_id(), 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
     }

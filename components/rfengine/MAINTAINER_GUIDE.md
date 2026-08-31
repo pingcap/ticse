@@ -42,6 +42,9 @@ and the MANIFEST as the index tying everything together.
 - `engine.rs`:
   - Public engine entry points, write/apply/persist flow.
   - Lifecycle: open, load, close, and worker wiring.
+- `config.rs` and `config_manager.rs`:
+  - Static configuration and the deliberately narrow online adapter for
+    lightweight backup.
 - `writer.rs`:
   - WAL file format, alignment, rotation, and double-writer logic.
 - `iterator.rs`:
@@ -80,6 +83,16 @@ in the sections below.
 Invariant:
 - A peer's in-memory `keyspace_id` is updated by manifest or state keys.
 - Keyspace is used for snapshot grouping and restore filtering.
+
+### Versioned peer state
+
+- Raft state and region state keys encode the region version.
+- `collect_obsolete_state_versions` returns a bounded, deduplicated set of
+  versions older than the caller-provided current version, including versions
+  represented by only one of the two state-key types.
+- RfEngine only identifies candidates. The rfstore caller owns dependency and
+  lifecycle safety checks and persists paired empty-value tombstones through
+  the normal write path.
 
 ### Truncated index and tombstones
 
@@ -572,9 +585,11 @@ Tasks handled:
 - `Rotate` (trigger compaction and DFS rotation)
 - `Dump` (read WAL chunk for HTTP and tools)
 - `GetProgress` (async WAL progress)
+- `GetDfsWorkerStatus` (runtime enable and health state)
 - `Backup` (lightweight backup metadata)
 - `Truncates` (drop in-memory raft log blocks returned from `apply`)
 - `Upload` (manual WAL chunk flush)
+- `SetLightweightBackup` (runtime enable or disable)
 - `Close` (shutdown workers)
 
 ### Worker split
@@ -582,7 +597,8 @@ Tasks handled:
 - `engine.rs` spawns one `ServiceWorker` thread for ordering and coordination.
 - `ServiceWorker::new` spawns a dedicated `compact-wal-worker` thread that owns
   `CompactWorker`.
-- When lightweight backup is enabled, it also spawns the DFS worker thread.
+- When DFS is configured, it also spawns the DFS worker thread. The thread is
+  dormant while lightweight backup is disabled.
 - `CompactWorker` may further fan out one epoch into `sub-compact-wkr` tasks,
   but it still aggregates their results synchronously before touching MANIFEST.
 
@@ -601,14 +617,46 @@ Tasks handled:
 
 ## Lightweight backup and DFS worker
 
-Lightweight backup is enabled when:
+Lightweight backup can be enabled either by static configuration or at runtime.
+Runtime changes use TiKV's normal online-config path with
+`rfengine.lightweight-backup`. `RfEngineConfigManager` translates only that
+field to the existing engine state transition; all other rfengine fields remain
+restart-only. The online-config encoder still exposes the complete rfengine
+configuration so reads keep their existing shape.
+The DFS worker is available when:
 
-- `lightweight_backup = true`, and
 - DFS is configured with S3 access, and
 - The panic mark file is absent.
 
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
+
+Runtime enable carries no WAL generation or epoch. The DFS worker reads the
+current epoch from the service worker's shared progress, runs the same
+unhealthy-to-healthy initialization as static startup, and the service worker
+then sends the ordinary `Sync(epoch, offset)` message for the latest async WAL.
+Initialization reuses an existing snapshot and continuous WAL chain. It asks
+the compact worker for a snapshot only under the normal recovery conditions:
+initialization failure or excessive snapshot lag.
+
+Initialization deliberately does not inspect the open epoch, because async WAL
+may still be catching up during process startup. Runtime enable keeps the same
+path, so its first `Sync` may resend the open epoch from offset zero. WAL chunk
+assembly already supports overlapping chunks, and this extra upload is
+acceptable because temporary runtime enablement is expected to be infrequent.
+
+Runtime disable stops forwarding `Sync`, `Rotate`, and snapshot work and marks
+the worker unhealthy. It is not a durability barrier. A caller that needs a
+fixed backup boundary must first obtain `StoreBackupMeta`, then issue the
+ordered `Upload`/Flush request. Flush runs after prior Sync messages, uploads
+the buffered WAL tail, waits for in-flight uploads, and succeeds at the HTTP
+layer only while the worker remains healthy.
+
+The compact worker always creates and populates the rlog cache, independently
+of the current lightweight-backup state. This keeps the cache warm across
+runtime enable and disable transitions. Deployments that do not need
+lightweight backup can set `rlog_cache_capacity` to zero to disable the cache
+and avoid its memory usage.
 
 ### WAL chunk format
 
@@ -644,7 +692,7 @@ The helper `get_integral_wal_chunks` implements this greedy selection.
 The DFS worker is modeled as a small state machine:
 
 - `Idle`: no snapshot being processed.
-- `Preparing`: waiting for compaction worker to prepare a snapshot.
+- `Preparing(token)`: waiting for the matching compaction-worker snapshot request.
 - `WaitingWal`: snapshot prepared, waiting for WAL uploads to finish.
 - `Persisting`: snapshot upload in progress.
 
@@ -694,20 +742,32 @@ When a sync writer rotates:
 The snapshot is prepared by the compaction worker:
 
 - It uses the MANIFEST (excluding tombstones) to enumerate peers.
-- It aggregates rlog files by keyspace into one rlog object.
-- It appends a `StoreRaftLogBackupMeta` footer describing the object layout.
-- The rlog object is capped at ~4.5 GiB to stay below S3 object limits.
+- For inline snapshot rlog objects, it reads local rlog files, aggregates them
+  by keyspace into one in-memory object, and appends a
+  `StoreRaftLogBackupMeta` footer describing the object layout.
+- For multipart snapshot rlog objects, it reads local rlog files and uploads
+  multipart parts directly, then sends the unfinished multipart uploader to the
+  DFS worker.
 
 The DFS worker then:
 
 - Verifies all WAL chunks up to `delayed_to_epoch` are uploaded.
-- Uploads snapshot meta first and rlog object last.
+- Uploads snapshot meta first.
+- Uploads the inline rlog object or completes the multipart rlog object last.
 - Marks healthy only after a successful snapshot when all WAL uploads succeeded.
 
 Rationale:
 
 - Uploading rlog last makes the snapshot discoverable only when complete.
 - The delayed epoch ensures snapshots reference a consistent WAL prefix.
+- Multipart upload is intentionally scoped to large rlog objects; snapshot meta
+  and WAL chunks keep using regular object puts.
+- Multipart part upload intentionally runs in the compaction worker. If object
+  storage stalls, compaction can stall too; this bounds memory growth and keeps
+  the implementation simple.
+- `new_test_config` lowers the multipart threshold and part size with 50%
+  probability so random tests cover the multipart, multi-part, and concurrent
+  upload paths.
 
 ## Backup and restore flows
 
@@ -889,7 +949,9 @@ Operational guidance:
 
 - `cli_mode` skips durable sync on the sync writer to speed CLI tools.
 - `disable_compaction` disables background compaction (tests and debugging).
-- `max_batch_size` rejects unexpectedly large batches and tags the region.
+- `max_batch_size` rejects unexpectedly large batches and tags the region. Its
+  production value comes from the exported `WAL_BATCH_SIZE_LIMIT`, which lets
+  rfstore derive its lower data threshold without duplicating the WAL limit.
 
 These should not be enabled in production servers unless you understand the
 durability and retention implications.
@@ -900,13 +962,56 @@ durability and retention implications.
 - Larger chunks reduce the number of objects but increase retry cost.
 - Smaller chunks improve incremental recovery but increase object count.
 
-### `rlog_cache_capacity` and `rlog_cache_size_threshold`
+### `snapshot_rlog_multipart_upload_threshold`
 
 - Only used when lightweight backup is enabled.
+- The default is 128 MiB.
+- `0` disables multipart upload.
+- When non-zero, snapshot rlog objects at or above this threshold are uploaded
+  with DFS multipart upload while the compact worker builds the object; the DFS
+  worker only completes the prepared multipart upload after writing snapshot
+  meta.
+- Snapshot meta objects and WAL chunk objects are not affected by this knob.
+
+### `snapshot_rlog_multipart_upload_concurrency`
+
+- Only used when lightweight backup and snapshot rlog multipart upload are
+  enabled.
+- The default is 4.
+- Bounds the number of snapshot rlog parts uploading concurrently, limiting
+  memory used by part buffers during large snapshot backup.
+
+### `snapshot_rlog_multipart_upload_part_size`
+
+- Only used when lightweight backup and snapshot rlog multipart upload are
+  enabled.
+- The default is 64 MiB.
+- Configuration validation rejects zero and values above the 64 MiB local-buffer
+  limit. This is below S3's 5 GiB per-part protocol limit and keeps the
+  per-part allocation bounded.
+- Smaller values create more parts and increase request count; larger values
+  increase per-part retry cost and memory held by each in-flight upload.
+- The uploader allocates its initial bounded part buffer before creating the
+  remote multipart upload, avoiding an initial orphan-upload window.
+- Test configs may lower this value together with the multipart threshold to
+  exercise multi-part and concurrent uploads on small random-test snapshots.
+
+### `snapshot_rlog_max_object_size`
+
+- Only used when lightweight backup is enabled.
+- The default is 10 GiB.
+- Snapshot rlog backup fails with `SnapshotOversize` if the built rlog object
+  exceeds this configured upper limit.
+
+### `rlog_cache_capacity` and `rlog_cache_size_threshold`
+
+- The cache is created and populated regardless of whether lightweight backup
+  is enabled, so it is ready for runtime enable and disable transitions.
 - Cache capacity is a memory budget for snapshot acceleration.
 - The size threshold controls which rlog files are cached.
-- `rlog_cache_size_threshold` must be non-zero when lightweight backup is
-  enabled, otherwise engine open rejects the configuration.
+- Setting `rlog_cache_capacity` to zero disables the cache completely.
+- `rlog_cache_size_threshold` must be non-zero when the capacity is non-zero,
+  otherwise engine open rejects the configuration.
 
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`
 

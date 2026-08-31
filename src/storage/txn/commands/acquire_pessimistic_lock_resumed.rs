@@ -133,11 +133,14 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 }
                 // TODO: Is it possible to reuse the same reader but change the start_ts stored
                 // in it?
-                if let Some(mut prev_reader) = reader.replace(SnapshotReader::new_with_ctx(
-                    params.start_ts,
-                    snapshot.clone(),
-                    &self.ctx,
-                )) {
+                if let Some(mut prev_reader) =
+                    reader.replace(SnapshotReader::new_with_ctx_and_scan_mode(
+                        params.start_ts,
+                        snapshot.clone(),
+                        &self.ctx,
+                        context.extra_cf_scan_mode,
+                    ))
+                {
                     context.statistics.add(&prev_reader.take_statistics());
                 }
             }
@@ -191,8 +194,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         }
 
         let mut new_acquired_locks = vec![];
+        let mut shared_lock_upgrade_hints = vec![];
         if let Some(mut txn) = txn {
             new_acquired_locks = txn.take_new_locks();
+            shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
             shared_lock_lifecycle |= txn.has_shared_lock_lifecycle();
             if !txn.is_empty() {
                 modifies.extend(txn.into_modifies());
@@ -214,6 +219,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],
@@ -297,6 +303,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: Default::default(),
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -368,6 +375,7 @@ mod tests {
             parameters,
             should_not_exist: false,
             is_shared_lock: false,
+            is_lock_upgrade: false,
             lock_wait_token: token,
             legacy_wake_up_index: Some(0),
             req_states,
@@ -392,6 +400,7 @@ mod tests {
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm,
                 extra_op: Default::default(),
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut Default::default(),
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),

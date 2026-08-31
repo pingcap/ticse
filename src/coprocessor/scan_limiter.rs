@@ -100,3 +100,27 @@ impl Drop for ScanRateLimiter {
 
 /// Shared scan limiter handle.
 pub type ScanLimiterRef = Arc<dyn ScanLimiter>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_scan_limiter_consumes_one_request_and_all_batch_bytes() {
+        let limiter = KeyspaceReadLimiter::default();
+        let scan_limiter = ScanRateLimiter::new(
+            limiter.clone(),
+            Instant::now() + Duration::from_secs(1),
+            false,
+            false,
+            1,
+            2,
+            3,
+        );
+
+        scan_limiter.on_batch(11).await.unwrap();
+        scan_limiter.on_batch(31).await.unwrap();
+
+        assert_eq!(limiter.total_consumed(), (1, 42));
+    }
+}

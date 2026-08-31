@@ -30,11 +30,6 @@ path = "cloud_engine_failpoints/mod.rs"
 required-features = ["failpoints", "testexport"]
 
 [[bench]]
-name = "raftstore"
-harness = false
-path = "benches/raftstore/mod.rs"
-
-[[bench]]
 name = "coprocessor_executors"
 harness = false
 path = "benches/coprocessor_executors/mod.rs"
@@ -83,6 +78,7 @@ cloud-azure = ["external_storage_export/cloud-azure"]
 testexport = [
     "raftstore/testexport",
     "tikv/testexport",
+    "tikv_kv/testexport",
     "pd_client/testexport",
     "kvengine/testexport",
     "schema/testexport",
@@ -202,7 +198,6 @@ codec = { workspace = true }
 concurrency_manager = { workspace = true }
 criterion = "0.3"
 criterion-cpu-time = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 external_storage_export = { workspace = true }
 file_system = { workspace = true }

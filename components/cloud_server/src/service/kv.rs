@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::KvFormat;
+use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
     future::{self, Future, FutureExt, TryFutureExt},
@@ -37,7 +37,7 @@ use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
     router::RaftStoreRouter,
-    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag},
+    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag, RegionIdVer, SplitSource},
 };
 use tikv::{
     coprocessor::Endpoint,
@@ -429,12 +429,36 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 store_id, prefix, regions
             );
             let mut region_futures = vec![];
+            let set_snapshot_error =
+                |resp: &mut UnsafeDestroyRangeResponse, region: RegionIdVer, phase, err| {
+                    warn!(
+                        "{} unsafe_destroy_range: failed to check region snapshot {} delete prefix",
+                        store_id, phase;
+                        "region_id" => region.id(),
+                        "region_ver" => region.ver(),
+                        "err" => %err,
+                    );
+                    let mut errpb = kvproto::errorpb::Error::default();
+                    errpb.set_message(format!(
+                        "failed to check region {} snapshot {} delete range: {}",
+                        region.id(),
+                        phase,
+                        err
+                    ));
+                    resp.set_region_error(errpb);
+                };
             for region in &regions {
                 tikv_util::set_current_region(region.id());
-                if let Some(snap) = kv.get_snap_access(region.id()) {
-                    if !has_data_in_prefix!(snap, &prefix) {
-                        continue;
+                let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                    Ok(Some(snap)) => snap,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        set_snapshot_error(&mut resp, *region, "before", err);
+                        break;
                     }
+                };
+                if !has_data_in_prefix!(snap, &prefix) {
+                    continue;
                 }
 
                 let region = *region;
@@ -479,27 +503,40 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             }
 
             tikv_util::set_current_region(0);
-            if let Err(e) = futures::future::join_all(region_futures)
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()
-            {
-                resp.set_region_error(e);
-            } else {
+            if !resp.has_region_error() {
+                if let Err(e) = futures::future::join_all(region_futures)
+                    .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    resp.set_region_error(e);
+                }
+            }
+            if !resp.has_region_error() {
                 // Wait and check if all regions have applied delete prefix.
                 let mut regions_applied = false;
                 for i in 1..=5 {
                     let mut applied = true;
                     for region in &regions {
                         tikv_util::set_current_region(region.id());
-                        if let Some(snap) = kv.get_snap_access(region.id()) {
-                            if has_data_in_prefix!(snap, &prefix) {
+                        let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                            Ok(Some(snap)) => snap,
+                            Ok(None) => continue,
+                            Err(err) => {
+                                set_snapshot_error(&mut resp, *region, "after", err);
                                 applied = false;
                                 break;
                             }
+                        };
+                        if has_data_in_prefix!(snap, &prefix) {
+                            applied = false;
+                            break;
                         }
                     }
                     tikv_util::set_current_region(0);
+                    if resp.has_region_error() {
+                        break;
+                    }
                     if !applied {
                         let deadline = std::time::Instant::now() + Duration::from_secs(i);
                         let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
@@ -541,7 +578,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
         })
         .map(|_| ());
-        self.storage.get_scheduler().force_spawn(task, 0);
+        self.storage.get_scheduler().force_spawn(
+            task,
+            // `unsafe_destroy_range` is an administrative internal task, not
+            // tenant request work that should be charged to a specific
+            // keyspace by read-pool fairness.
+            DEFAULT_KEYSPACE_ID,
+            0,
+        );
     }
 
     fn coprocessor_stream(
@@ -693,7 +737,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             region_epoch: req.take_context().take_region_epoch(),
             split_keys,
             callback: Callback::write(cb),
-            source: ctx.peer().into(),
+            source: SplitSource::Peer(ctx.peer()),
         };
 
         self.ch.send_casual_msg(region_id, req);
@@ -1829,7 +1873,7 @@ fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
 ) -> impl Future<Output = ServerResult<GetResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -1879,6 +1923,12 @@ fn future_get<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
@@ -1909,7 +1959,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanRequest,
 ) -> impl Future<Output = ServerResult<ScanResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -1986,7 +2036,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: BatchGetRequest,
 ) -> impl Future<Output = ServerResult<BatchGetResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -2041,6 +2091,12 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2050,7 +2106,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanLockRequest,
 ) -> impl Future<Output = ServerResult<ScanLockResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -2089,6 +2145,12 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2104,7 +2166,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: DeleteRangeRequest,
 ) -> impl Future<Output = ServerResult<DeleteRangeResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -2142,7 +2204,7 @@ fn future_copr<E: Engine>(
     peer: Option<String>,
     req: Request,
 ) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();

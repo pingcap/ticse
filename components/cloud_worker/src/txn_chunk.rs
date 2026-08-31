@@ -228,6 +228,7 @@ impl TxnChunkHandler {
         keyspace_id: u32,
     ) -> Result<KeyspaceInfo> {
         let encryption_key = encryption::load_encryption_key_for_keyspace(
+            &ctx.keyspace_encryption_info_cache,
             keyspace_id,
             ctx.pd.clone(),
             ctx.dfs.clone(),
@@ -245,6 +246,7 @@ mod tests {
     use std::{convert::TryInto, ops::Deref, sync::Arc};
 
     use bytes::{Buf, BufMut};
+    use cloud_encryption::EncryptionState;
     use futures::{StreamExt, executor::block_on};
     use http::Method;
     use kvengine::{
@@ -331,7 +333,7 @@ mod tests {
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();
@@ -413,7 +415,7 @@ mod tests {
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();

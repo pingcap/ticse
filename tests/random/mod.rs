@@ -4,6 +4,7 @@
 mod sql_util;
 mod test_all;
 mod test_cdc;
+mod test_cold_region;
 mod test_columnar;
 mod test_drop_table;
 mod test_jepsen;
@@ -19,7 +20,7 @@ mod test_unique;
 mod test_upgrade;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     str::FromStr,
     sync::{
@@ -39,6 +40,7 @@ use futures::executor::block_on;
 use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::{
+    IdVer,
     dfs::{self, Dfs, FileType},
     table::{
         file::InMemFile,
@@ -50,7 +52,7 @@ use native_br::{common::send_request_to_store_with_retry, error::Error::HttpErro
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
-use rfengine::set_dfs_worker_failpoint_target_store_id;
+use rfengine::{PeerStats, set_dfs_worker_failpoint_target_store_id};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use test_cloud_server::{
     ServerCluster,
@@ -80,28 +82,29 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
     rng: &mut R,
-    enabled: bool,
+    enable_cmek: bool,
 ) -> KeyspaceEncryptionConfig {
-    if !enabled {
-        return KeyspaceEncryptionConfig::default();
-    }
-    if rng.gen() {
-        // Legacy mode keeps exercising the old exported-key path that stores
-        // `ENCRYPTION_KEY` in shard properties.
-        KeyspaceEncryptionConfig {
-            enabled: true,
-            bypass_mode_check: true,
-            ..Default::default()
+    match rng.gen_range(0..4) {
+        0 | 1 => KeyspaceEncryptionConfig::default(),
+        2 if enable_cmek => {
+            // Metadata mode exercises the per-keyspace CMEK path that stores
+            // `ENCRYPTION_META_KEY` and updates the key manager through metadata.
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                bypass_mode_check: true,
+                ..Default::default()
+            }
         }
-    } else {
-        // Metadata mode exercises the per-keyspace CMEK path that stores
-        // `ENCRYPTION_META_KEY` and updates the key manager through metadata.
-        KeyspaceEncryptionConfig {
-            enabled: true,
-            cmek_id: Some("random".into()),
-            vendor: Some("test".into()),
-            bypass_mode_check: true,
-            ..Default::default()
+        _ => {
+            // Legacy mode keeps exercising the old exported-key path that stores
+            // `ENCRYPTION_KEY` in shard properties.
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                bypass_mode_check: true,
+                ..Default::default()
+            }
         }
     }
 }
@@ -114,8 +117,10 @@ lazy_static::lazy_static! {
     pub static ref TRANSFER_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref NODE_RESTART_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref ON_DEMAND_BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BACKUP_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref ONLINE_SNAPSHOT_RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BROKEN_BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref LOAD_DATA_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -582,6 +587,7 @@ pub fn spawn_create_keyspace(
     fs: Arc<dyn Dfs>,
     initial_table_count: usize,
     schema_enable_ratio: f64,
+    enable_cmek: bool,
     timeout: Duration,
 ) -> JoinHandle<()> {
     let fs = fs.clone();
@@ -597,6 +603,7 @@ pub fn spawn_create_keyspace(
                 fs.as_ref(),
                 initial_table_count,
                 schema_enable_ratio,
+                enable_cmek,
                 false,
             ));
         }
@@ -610,18 +617,13 @@ async fn create_new_keyspace(
     fs: &dyn Dfs,
     initial_table_count: usize,
     schema_enable_ratio: f64,
+    enable_cmek: bool,
     locked: bool,
 ) -> (u32, Option<OwnedRwLockWriteGuard<()>>) {
-    let random = || -> (u32, bool) {
-        let mut rng = thread_rng();
-        let delta = rng.gen_range(1..=3);
-        let enable_encryption = rng.gen();
-        (delta, enable_encryption)
-    };
-    let (delta, enable_encryption) = random();
+    let delta = thread_rng().gen_range(1..=3);
 
     let new_keyspace = keyspace_manager.new_keyspace_id(delta);
-    must_split_region_for_keyspace(pd_client, new_keyspace, enable_encryption).await;
+    must_split_region_for_keyspace(pd_client, new_keyspace, enable_cmek).await;
     // `create_single_keyspace` do not shuffle keyspaces. Then we will have a few
     // big keyspaces.
     let lock = keyspace_manager
@@ -689,16 +691,14 @@ pub fn gen_row_val(ctx: &mut EvalContext, i: usize, ver: u64) -> Vec<u8> {
 async fn must_split_region_for_keyspace(
     pd_client: &TestPdClient,
     keyspace_id: u32,
-    enable_encryption: bool,
+    enable_cmek: bool,
 ) {
     let keys = [
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
-    if enable_encryption {
-        let cfg = random_keyspace_encryption_config(&mut thread_rng(), true);
-        pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
-    }
+    let cfg = random_keyspace_encryption_config(&mut thread_rng(), enable_cmek);
+    pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     let split_keys = keys
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())
@@ -919,25 +919,77 @@ pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
     }
 }
 
+fn check_rfengine_keyspace_snapshot(
+    region_peer_map: &HashMap<u64, u64>,
+    shards: &[(IdVer, u32)],
+    get_peer_stats: impl Fn(u64) -> PeerStats,
+    node_id: u16,
+    engine_id: u64,
+) -> std::result::Result<(), String> {
+    for (id_ver, keyspace_id) in shards {
+        let &peer_id = region_peer_map.get(&id_ver.id).ok_or_else(|| {
+            format!(
+                "region {} has no peer mapping on node {} engine {}",
+                id_ver.id, node_id, engine_id
+            )
+        })?;
+
+        let peer_stat = get_peer_stats(peer_id);
+        assert_eq!(
+            peer_stat.peer_id, peer_id,
+            "peer stats for peer {} vanished on node {} engine {} (got {:?})",
+            peer_id, node_id, engine_id, peer_stat
+        );
+        assert_eq!(
+            peer_stat.region_id, id_ver.id,
+            "peer {} region mismatch on node {} engine {} (expected {}, got {})",
+            peer_id, node_id, engine_id, id_ver.id, peer_stat.region_id
+        );
+        assert_eq!(
+            peer_stat.keyspace_id, *keyspace_id,
+            "region {} keyspace mismatch on node {} engine {} (shard {}, peer {})",
+            id_ver.id, node_id, engine_id, keyspace_id, peer_stat.keyspace_id
+        );
+    }
+    Ok(())
+}
+
+fn try_verify_rfengine_keyspace_id(
+    cluster: &ServerCluster,
+    node_id: u16,
+) -> std::result::Result<(), String> {
+    let raft = cluster.get_rfengine(node_id);
+    let engine_id = raft.get_engine_id();
+    let region_peer_map = raft.get_region_peer_map();
+    let kvengine = cluster.get_kvengine(node_id);
+    let id_vers = kvengine.get_all_shard_id_vers();
+    let mut shards = Vec::with_capacity(id_vers.len());
+    for id_ver in id_vers {
+        let shard = kvengine.get_shard(id_ver.id).ok_or_else(|| {
+            format!(
+                "shard {} not found on node {} engine {}",
+                id_ver, node_id, engine_id
+            )
+        })?;
+        shards.push((id_ver, shard.range.keyspace_id));
+    }
+    check_rfengine_keyspace_snapshot(
+        &region_peer_map,
+        &shards,
+        |peer_id| raft.get_peer_stats(peer_id),
+        node_id,
+        engine_id,
+    )
+}
+
 pub(crate) fn verify_rfengine_keyspace_id(cluster: &ServerCluster) {
     let nodes = cluster.get_nodes();
     for &node_id in &nodes {
-        let raft = cluster.get_rfengine(node_id);
-        let region_peer_map = raft.get_region_peer_map();
-        let kvengine = cluster.get_kvengine(node_id);
-        let id_vers = kvengine.get_all_shard_id_vers();
-        for id_ver in id_vers {
-            let shard = kvengine.get_shard(id_ver.id).unwrap();
-            let peer_id = region_peer_map.get(&id_ver.id).cloned().unwrap();
-            let peer_stat = raft.get_peer_stats(peer_id);
-            assert_eq!(
-                peer_stat.keyspace_id,
-                shard.keyspace_id,
-                "shard {}:{}",
-                raft.get_engine_id(),
-                id_ver
-            );
-        }
+        must_wait_result(
+            || try_verify_rfengine_keyspace_id(cluster, node_id),
+            30,
+            || format!("verify_rfengine_keyspace_id failed on node {}", node_id),
+        );
     }
 }
 
@@ -1015,7 +1067,35 @@ pub(crate) fn test_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::mock::StepRng;
+
     use super::*;
+
+    #[test]
+    fn test_random_keyspace_encryption_config() {
+        let mut rng = StepRng::new(0, 1 << 30);
+
+        for _ in 0..2 {
+            let config = random_keyspace_encryption_config(&mut rng, true);
+            assert!(!config.enabled);
+        }
+
+        let cmek_config = random_keyspace_encryption_config(&mut rng, true);
+        assert!(cmek_config.enabled);
+        assert_eq!(cmek_config.cmek_id.as_deref(), Some("random"));
+        assert_eq!(cmek_config.vendor.as_deref(), Some("test"));
+
+        let legacy_config = random_keyspace_encryption_config(&mut rng, true);
+        assert!(legacy_config.enabled);
+        assert!(legacy_config.cmek_id.is_none());
+        assert!(legacy_config.vendor.is_none());
+
+        let mut rng = StepRng::new(3 << 30, 0);
+        let legacy_config = random_keyspace_encryption_config(&mut rng, false);
+        assert!(legacy_config.enabled);
+        assert!(legacy_config.cmek_id.is_none());
+        assert!(legacy_config.vendor.is_none());
+    }
 
     #[test]
     fn test_get_log_level() {

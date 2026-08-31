@@ -10,7 +10,7 @@ use tidb_query_common::{
     Result,
     storage::{
         IntervalRange, Range, Storage,
-        scanner::{RangesScanner, RangesScannerOptions},
+        scanner::{RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
     },
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
@@ -38,6 +38,7 @@ pub trait ScanExecutorImpl: Send {
         key: &[u8],
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
+        commit_ts: Option<u64>,
     ) -> Result<()>;
 }
 
@@ -69,8 +70,10 @@ pub struct ScanExecutorOptions<S, I> {
     pub is_backward: bool,
     pub is_key_only: bool,
     pub accept_prefix_next_point: bool,
+    pub load_commit_ts: bool,
     /// Optional limiter applied after each scanned batch.
     pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
+    pub reschedule: ScanRescheduleOptions,
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -82,7 +85,9 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_backward,
             is_key_only,
             accept_prefix_next_point,
+            load_commit_ts,
             scan_limiter,
+            reschedule,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
     ) -> Result<Self> {
@@ -100,6 +105,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
+                load_commit_ts,
+                reschedule,
             }),
             columnar_scanner,
             is_ended: false,
@@ -125,7 +132,10 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 // Retrieved one row from point range or non-point range.
                 batch_bytes = batch_bytes.saturating_add(row.key().len() + row.value().len());
 
-                if let Err(e) = self.imp.process_kv_pair(row.key(), row.value(), columns) {
+                if let Err(e) =
+                    self.imp
+                        .process_kv_pair(row.key(), row.value(), columns, row.commit_ts())
+                {
                     // When there are errors in `process_kv_pair`, columns' length may not be
                     // identical. For example, the filling process may be partially done so that
                     // first several columns have N rows while the rest have N-1 rows. Since we do

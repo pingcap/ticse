@@ -15,8 +15,10 @@ extern crate tikv_alloc;
 extern crate serde_derive;
 
 mod config;
+mod config_manager;
 
-pub use config::Config as RfEngineConfig;
+pub use config::{Config as RfEngineConfig, WAL_BATCH_SIZE_LIMIT};
+pub use config_manager::RfEngineConfigManager;
 
 pub mod bg_service_worker;
 pub mod compact;
@@ -55,6 +57,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 type NotifyOnDrop = tokio::sync::oneshot::Sender<!>;
 
 pub const RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG: &str = "DFS worker unhealthy";
+/// Default threshold for uploading snapshot rlog objects with multipart upload.
+pub const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD: u64 = 128 * 1024 * 1024; // 128 MiB
+
+/// Maximum part size accepted for snapshot rlog multipart uploads.
+///
+/// This is also the default size. It bounds the local part buffer while
+/// remaining well below S3's 5 GiB per-part limit.
+pub const MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
+
+/// Default maximum snapshot rlog object size allowed before backup fails.
+pub const MAX_SNAPSHOT_RLOG_OBJECT_SIZE: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 
 /// Information about an async fetch request that needs to be handled by upper
 /// layer.

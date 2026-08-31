@@ -20,11 +20,9 @@ use tikv::{
     config::CoprReadPoolConfig,
     coprocessor::{Endpoint, readpool_impl},
     read_pool::ReadPool,
-    storage::RocksEngine,
+    storage::BTreeEngine,
 };
-use tikv_util::{
-    config::ReadableDuration, quota_limiter::QuotaLimiter, thread_group::GroupProperties,
-};
+use tikv_util::{config::ReadableDuration, thread_group::GroupProperties};
 use txn_types::{Key, TimeStamp};
 
 use crate::resource_metering::test_suite::TestSuite;
@@ -212,7 +210,7 @@ fn test_batch_get_command() {
     assert!(block_on(jh).unwrap());
 }
 
-fn setup_test_suite() -> (TestSuite, Store<RocksEngine>, Endpoint<RocksEngine>) {
+fn setup_test_suite() -> (TestSuite, Store<BTreeEngine>, Endpoint<BTreeEngine>) {
     let test_suite = TestSuite::new(resource_metering::Config {
         report_receiver_interval: ReadableDuration::secs(3),
         precision: ReadableDuration::secs(1),
@@ -231,17 +229,15 @@ fn setup_test_suite() -> (TestSuite, Store<RocksEngine>, Endpoint<RocksEngine>) 
         cm,
         None,
         test_suite.get_tag_factory(),
-        Arc::new(QuotaLimiter::default()),
-        None,
         Arc::new(SecurityManager::default()),
     );
     (test_suite, store, endpoint)
 }
 
 fn prepare_insert<'a>(
-    store: &'a mut Store<RocksEngine>,
+    store: &'a mut Store<BTreeEngine>,
     table: &'a ProductTable,
-) -> Insert<'a, RocksEngine> {
+) -> Insert<'a, BTreeEngine> {
     store.begin();
     store
         .insert_into(table)

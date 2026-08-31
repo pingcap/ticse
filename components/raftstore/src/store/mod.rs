@@ -12,7 +12,6 @@ pub mod transport;
 pub mod util;
 
 mod peer_storage;
-mod region_snapshot;
 mod replication_mode;
 pub mod snap;
 mod txn_ext;
@@ -28,14 +27,14 @@ pub use self::{
         StoreMsg, StoreTick, WriteCallback, WriteResponse,
     },
     peer_storage::{INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM},
-    region_snapshot::{RegionIterator, RegionSnapshot},
     replication_mode::{GlobalReplicationState, StoreGroup},
     snap::{SnapKey, Snapshot},
     transport::{CasualRouter, ProposalRouter, SignificantRouter, StoreRouter},
     txn_ext::{LocksStatus, PeerPessimisticLocks, PessimisticLockPair, TxnExt},
     util::{RegionReadProgress, RegionReadProgressRegistry},
     worker::{
-        FlowStatistics, FlowStatsReporter, ReadStats, SplitConfig, SplitConfigManager, WriteStats,
-        metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
+        FlowStatistics, FlowStatsReporter, REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats,
+        RegionInfo, SplitConfig, SplitConfigChange, SplitConfigManager, WriteStats, get_sample_num,
+        is_load_based_split_enabled, metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
     },
 };

@@ -119,10 +119,11 @@ lazy_static! {
             &["type"]
         )
         .unwrap();
-    pub static ref NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC: NonTxnCommandThrottleTimeCounterVec = auto_flush_from!(
-        NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC,
-        NonTxnCommandThrottleTimeCounterVec
-    );
+    pub static ref NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC:
+        NonTxnCommandThrottleTimeCounterVec = auto_flush_from!(
+            NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC,
+            NonTxnCommandThrottleTimeCounterVec
+        );
     pub static ref INSTANCE_BACKEND_CPU_QUOTA: IntGauge =
         register_int_gauge!("tikv_backend_cpu_quota", "cpu quota for backend request").unwrap();
 }

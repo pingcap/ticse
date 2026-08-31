@@ -34,11 +34,13 @@ use std::{
     time::Duration,
 };
 
+use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
-use crossbeam::utils::CachePadded;
+use crossbeam::{atomic::AtomicCell, utils::CachePadded};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
+use kvengine::ToEncryptionState;
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -81,7 +83,7 @@ use crate::{
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
         PessimisticLockKeyResult, PessimisticLockResults,
-        config::Config,
+        config::{Config, ExtraCfScanMode},
         errors::SharedError,
         get_priority_tag,
         kv::{
@@ -94,7 +96,9 @@ use crate::{
             lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
         },
         metrics::*,
-        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
+        mvcc::{
+            Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock, SharedLockUpgradeHint,
+        },
         txn::{
             Error, ProcessResult,
             async_batch_resolve_lock::{
@@ -102,7 +106,8 @@ use crate::{
             },
             commands::{
                 self, Command, ReleasedLocks, ResolveLockReadPhase, ResponsePolicy, WriteContext,
-                WriteResult, WriteResultLockInfo, txn_file, txn_file::TxnFileCommand,
+                WriteResult, WriteResultLockInfo, txn_file,
+                txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -143,12 +148,18 @@ pub enum SchedulerPool {
 }
 
 impl SchedulerPool {
-    pub fn spawn<F>(&self, future: F, priority: CommandPri, cid: u64) -> Result<(), ReadPoolError>
+    pub fn spawn<F>(
+        &self,
+        future: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        cid: u64,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         match self {
-            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
+            SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
             SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
         }
     }
@@ -365,6 +376,8 @@ struct SchedulerInner<L: LockManager> {
 
     concurrency_manager: ConcurrencyManager,
 
+    extra_cf_scan_mode: AtomicCell<ExtraCfScanMode>,
+
     pipelined_pessimistic_lock: Arc<AtomicBool>,
 
     in_memory_pessimistic_lock: Arc<AtomicBool>,
@@ -380,7 +393,7 @@ struct SchedulerInner<L: LockManager> {
 
     lock_wait_queues: LockWaitQueues<L>,
 
-    quota_limiter: Arc<QuotaLimiter>,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
 
     feature_gate: FeatureGate,
 
@@ -629,7 +642,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         flow_controller: Arc<FlowController>,
         _reporter: R,
         resource_tag_factory: ResourceTagFactory,
-        quota_limiter: Arc<QuotaLimiter>,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
         feature_gate: FeatureGate,
         scheduler_pool: SchedulerPool,
         region_info_accessor: Option<RegionInfoAccessor>,
@@ -682,6 +695,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             background_pool: Arc::new(background_pool.into()),
             lock_mgr,
             concurrency_manager,
+            extra_cf_scan_mode: AtomicCell::new(config.extra_cf_scan_mode()),
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
             in_memory_pessimistic_lock: dynamic_configs.in_memory_pessimistic_lock,
             enable_async_apply_prewrite: config.enable_async_apply_prewrite,
@@ -724,6 +738,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     pub fn scale_pool_size(&self, pool_size: usize) {
         self.inner.scale_pool_size(pool_size);
+    }
+
+    /// Returns the EXTRA_CF scan mode used by new commands on this scheduler.
+    pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
+        self.inner.extra_cf_scan_mode.load()
+    }
+
+    /// Updates the EXTRA_CF scan mode for new commands on this scheduler.
+    /// Commands already being processed keep the mode captured in their
+    /// `WriteContext`.
+    pub fn set_extra_cf_scan_mode(&self, mode: ExtraCfScanMode) {
+        self.inner.extra_cf_scan_mode.store(mode);
     }
 
     pub fn get_max_txn_file_locks_per_region(&self) -> usize {
@@ -828,7 +854,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 })
                 .flatten()
                 .unwrap_or(region.is_leader());
-                if is_leader {
+                // Let Snap trigger a cold-follower probe or campaign.
+                if is_leader || region.is_cold_peer {
                     return Ok(());
                 }
                 let mut not_leader_err = kvproto::errorpb::Error::default();
@@ -1000,6 +1027,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     },
+                    // This is an internal error completion task. It is not
+                    // associated with a request context that should affect
+                    // keyspace fairness.
+                    DEFAULT_KEYSPACE_ID,
                     cid,
                 );
             }
@@ -1061,24 +1092,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, cid: u64, tag: CommandKind)
+    fn try_spawn<F>(&self, f: F, priority: CommandPri, keyspace_id: u32, cid: u64, tag: CommandKind)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self.get_sched_pool().spawn(f, priority, keyspace_id, cid) {
             txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
     }
 
-    pub fn force_spawn<F>(&self, f: F, cid: u64)
+    pub fn force_spawn<F>(&self, f: F, keyspace_id: u32, cid: u64)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         // Spawn high priority task must succeed.
         self.get_sched_pool()
-            .spawn(f, CommandPri::High, cid)
+            .spawn(f, CommandPri::High, keyspace_id, cid)
             .unwrap()
     }
 
@@ -1093,6 +1124,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         let sched = self.clone();
         let pri = task.cmd.priority();
+        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
         self.try_spawn(TrackedFuture::new(
@@ -1158,6 +1190,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             }),
             pri,
+            keyspace_id,
             cid,
             tag,
         );
@@ -1311,6 +1344,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
         );
         drop(lock_guards);
+        let write_succeeded = result.is_ok();
 
         if result.is_ok() && !known_txn_status.is_empty() {
             // Update cache before calling the callback.
@@ -1323,7 +1357,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let tctx = self.inner.dequeue_task_context(cid);
-
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
         // guaranteed that the proposed or committed callback is surely invoked, which
@@ -1355,7 +1388,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             assert!(pipelined || async_apply_prewrite);
         }
 
-        self.on_acquired_locks_finished(new_acquired_locks);
+        if write_succeeded {
+            self.on_acquired_locks_finished(new_acquired_locks);
+        }
 
         if do_wake_up {
             let keyspace_id = tctx.lock.keyspace_id;
@@ -1405,6 +1440,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let lock_digest = lock_info.lock_digest;
         let start_ts = lock_info.parameters.start_ts;
         let is_first_lock = lock_info.parameters.is_first_lock;
+        let is_lock_upgrade = lock_info.is_lock_upgrade;
         let wait_timeout = lock_info.parameters.wait_timeout;
 
         txn_debug!(trace_event::types::Category::WriteDetails, "wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
@@ -1427,9 +1463,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // therefore will woken up, thus the canceling operation will be
         // skipped. So pushing the entry to the queue must be done before any
         // possible cancellation.
-        self.inner
+        if !self
+            .inner
             .lock_wait_queues
-            .push_lock_wait(lock_wait_entry, lock_info_pb.clone());
+            .push_lock_wait(lock_wait_entry, lock_info_pb.clone())
+        {
+            // The request never became a queued waiter: it was completed
+            // synchronously during enqueue (for example canceled before
+            // enqueueing, or rejected by immediate lock-upgrade conflict).
+            // The blocked-key callback has already consumed the request, so
+            // registering `wait_for(...)` here would create a stale waiter.
+            return;
+        }
 
         let wait_info = lock_manager::KeyLockWaitInfo {
             key,
@@ -1444,9 +1489,34 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             start_ts,
             wait_info,
             is_first_lock,
+            is_lock_upgrade,
             wait_timeout,
             lock_req_ctx.get_callback_for_cancellation(),
             diag_ctx,
+        );
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn shared_lock_upgrade_hints_are_latched(lock: &Lock, hints: &[SharedLockUpgradeHint]) -> bool {
+        lock.acquired()
+            && hints.iter().all(|hint| {
+                lock.required_hashes
+                    .binary_search(&Lock::hash(&hint.key))
+                    .is_ok()
+            })
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn debug_assert_shared_lock_upgrade_hints_latched(
+        &self,
+        cid: u64,
+        hints: &[SharedLockUpgradeHint],
+    ) {
+        let slot = self.inner.get_task_slot(cid);
+        let task = slot.get(&cid).expect("write task must remain registered");
+        debug_assert!(
+            Self::shared_lock_upgrade_hints_are_latched(&task.lock, hints),
+            "shared-lock upgrade hints must be covered by acquired same-key latches"
         );
     }
 
@@ -1511,6 +1581,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         resumable_wake_up_list
     }
 
+    fn on_shared_lock_upgrade_hints_and_release_locks(
+        &self,
+        hints: Vec<SharedLockUpgradeHint>,
+        released_locks: ReleasedLocks,
+    ) -> SVec<Box<LockWaitEntry>> {
+        self.inner
+            .lock_wait_queues
+            .consume_shared_lock_upgrade_hints(hints);
+        if released_locks.is_empty() {
+            smallvec![]
+        } else {
+            self.on_release_locks(released_locks)
+        }
+    }
+
     fn on_acquired_locks_finished(&self, new_acquired_locks: Vec<kvrpcpb::LockInfo>) {
         if new_acquired_locks.is_empty() || self.inner.lock_wait_queues.is_empty() {
             return;
@@ -1559,10 +1644,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 );
                             }
                         },
+                        // This is an internal delayed wakeup task. The resumed
+                        // lock, if any, will be rescheduled later with its own
+                        // command context.
+                        DEFAULT_KEYSPACE_ID,
                         0,
                     );
                 }
             },
+            // This legacy wakeup task only synthesizes callbacks and schedules
+            // follow-up work; it is not itself tenant request work.
+            DEFAULT_KEYSPACE_ID,
             0,
         );
     }
@@ -1685,13 +1777,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
         tikv_util::set_current_region(region_id);
-        let write_bytes = task.cmd.write_bytes();
+        let quota_limiter = self.inner.quota_limiter.clone();
+        let mut quota_sample = quota_limiter
+            .as_ref()
+            .map(|limiter| limiter.new_sample(true));
+        let write_bytes = quota_limiter.as_ref().map_or(0, |_| task.cmd.write_bytes());
         let tag = task.cmd.tag();
         let cid = task.cid;
         let tracker = task.tracker;
         let scheduler = self.clone();
-        let quota_limiter = self.inner.quota_limiter.clone();
-        let mut sample = quota_limiter.new_sample(true);
         let pessimistic_lock_mode = self.pessimistic_lock_mode();
         let pipelined =
             task.cmd.can_be_pipelined() && pessimistic_lock_mode == PessimisticLockMode::Pipelined;
@@ -1705,12 +1799,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_mgr: &self.inner.lock_mgr,
                 concurrency_manager,
                 extra_op: task.extra_op,
+                extra_cf_scan_mode: self.extra_cf_scan_mode(),
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
                 txn_status_cache: &self.inner.txn_status_cache,
             };
             let begin_instant = Instant::now();
-            let res = command_process_write!(task.cmd, snapshot, context, sample)
+            let res = command_process_write!(task.cmd, snapshot, context, quota_sample)
                 .map_err(StorageError::from);
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
@@ -1718,20 +1813,22 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             res
         };
 
-        if write_result.is_ok() {
-            // TODO: write bytes can be a bit inaccurate due to error requests or in-memory
-            // pessimistic locks.
-            sample.add_write_bytes(write_bytes);
-        }
-        let read_bytes = statistics.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
-            + statistics.cf_statistics(CF_LOCK).flow_stats.read_bytes
-            + statistics.cf_statistics(CF_WRITE).flow_stats.read_bytes;
-        sample.add_read_bytes(read_bytes);
-        let quota_delay = quota_limiter.consume_sample(sample, true).await;
-        if !quota_delay.is_zero() {
-            TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                .get(tag)
-                .inc_by(quota_delay.as_micros() as u64);
+        if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
+            if write_result.is_ok() {
+                // This is intentionally approximate for error requests and
+                // in-memory pessimistic locks, matching the legacy limiter.
+                sample.add_write_bytes(write_bytes);
+            }
+            let read_bytes = statistics.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
+                + statistics.cf_statistics(CF_LOCK).flow_stats.read_bytes
+                + statistics.cf_statistics(CF_WRITE).flow_stats.read_bytes;
+            sample.add_read_bytes(read_bytes);
+            let quota_delay = quota_limiter.consume_sample(sample, true).await;
+            if !quota_delay.is_zero() {
+                TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                    .get(tag)
+                    .inc_by(quota_delay.as_micros() as u64);
+            }
         }
 
         let WriteResult {
@@ -1742,6 +1839,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_info,
             released_locks,
             new_acquired_locks,
+            shared_lock_upgrade_hints,
             lock_guards,
             response_policy,
             known_txn_status,
@@ -1802,11 +1900,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
         }
 
-        let woken_up_resumable_entries = if !released_locks.is_empty() {
-            scheduler.on_release_locks(released_locks)
-        } else {
-            smallvec![]
-        };
+        // All lock-info handling is complete and the task still owns every command
+        // latch. Consume upgrade hints before ordinary releases so a same-batch final
+        // wrapper deletion cannot finish the pending upgrader's token first.
+        #[cfg(any(test, debug_assertions))]
+        scheduler.debug_assert_shared_lock_upgrade_hints_latched(cid, &shared_lock_upgrade_hints);
+        let woken_up_resumable_entries = scheduler.on_shared_lock_upgrade_hints_and_release_locks(
+            shared_lock_upgrade_hints,
+            released_locks,
+        );
 
         if !woken_up_resumable_entries.is_empty() {
             scheduler
@@ -2131,10 +2233,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             }
         }
-        // If it's not finished while the channel is closed, it means the write
-        // is undeterministic. in this case, we don't know whether the
-        // request is finished or not, so we should not release latch as
-        // it may break correctness.
+        // A closed stream without `Finished` leaves the write outcome unknown.
+        // Keep the task context and its latches in place so any speculative
+        // callback-triggered request remains serialized behind this write.
     }
 
     /// Returns whether it succeeds to write pessimistic locks to the in-memory
@@ -2247,6 +2348,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock,
+            is_lock_upgrade: lock_info.is_lock_upgrade,
             lock_wait_token,
             req_states: ctx.get_shared_states().clone(),
             legacy_wake_up_index: None,
@@ -2268,6 +2370,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock: false,
+            is_lock_upgrade: false,
             lock_wait_token: lock_info.lock_wait_token,
             // This must be called after an execution fo AcquirePessimisticLockResumed, in which
             // case there must be a valid req_state.
@@ -2372,6 +2475,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
+        let keyspace_id = cmd.ctx().get_keyspace_id();
         // Force spawn as we just re-enqueue the tasks. Besides, as the task has not
         // been inserted to task slot, `finish_with_err` will fail.
         sched.clone().force_spawn(
@@ -2412,7 +2516,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let encryption_key = snap.get_encryption_key();
+                            let encryption_state = snap.get_encryption_key().to_encryption_state();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
                             let prepare_res = worker_pool
@@ -2422,7 +2526,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
                                     manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key)?;
+                                        .prepare_txn_chunks(chunks_id.clone(), encryption_state)?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)
@@ -2450,11 +2554,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         }
 
+                        let txn_file_cmd_context = TxnFileCommandContext::new(
+                            sched.inner.region_info_accessor.clone(),
+                            max_txn_file_locks_per_region,
+                        );
                         let txn_file_cmd = match TxnFileCommand::try_from(
                             cmd,
                             snapshot,
                             manager,
-                            max_txn_file_locks_per_region,
+                            txn_file_cmd_context,
                         ) {
                             Ok(txn_file_cmd) => txn_file_cmd,
                             Err(err) => {
@@ -2466,6 +2574,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 return;
                             }
                         };
+                        fail::fail_point!("txn::before_schedule_txn_file_cmd");
                         txn_file_cmd.incr_cmd_metric();
                         sched.schedule_command(Some(cid), txn_file_cmd, callback, prepared_latches);
                     }
@@ -2480,6 +2589,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
             },
+            keyspace_id,
             cid,
         );
     }
@@ -2548,9 +2658,10 @@ enum PessimisticLockMode {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{pin::Pin, sync::mpsc as std_mpsc, thread};
 
     use api_version::ApiV2;
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
@@ -2562,12 +2673,15 @@ mod tests {
         config::UnifiedReadPoolConfig,
         read_pool::build_tokio_pool,
         storage::{
-            RocksEngine, TestEngineBuilder, TxnStatus,
+            BTreeEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
-            lock_manager::{MockLockManager, WaitTimeout},
-            mvcc::{self, Mutation},
+            lock_manager::{
+                MockLockManager, WaitTimeout, lock_wait_context::LockWaitContextSharedState,
+            },
+            mvcc::{self, Mutation, MvccTxn},
             test_util::latest_feature_gate,
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
+            types::PessimisticLockParameters,
         },
     };
 
@@ -2579,9 +2693,74 @@ mod tests {
         fn report_write_stats(&self, _write_stats: WriteStats) {}
     }
 
-    // TODO(cosven): use this in the following test cases to reduce duplicate code.
-    fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
-        let engine = TestEngineBuilder::new().build().unwrap();
+    #[derive(Clone)]
+    struct ScriptedWriteEngine {
+        inner: TestKvEngine,
+        finish_write: Arc<tokio::sync::Notify>,
+        write_started: Arc<AtomicBool>,
+    }
+
+    impl ScriptedWriteEngine {
+        fn new(inner: TestKvEngine) -> Self {
+            Self {
+                inner,
+                finish_write: Arc::new(tokio::sync::Notify::new()),
+                write_started: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl Engine for ScriptedWriteEngine {
+        type Snap = <TestKvEngine as Engine>::Snap;
+        type Local = <TestKvEngine as Engine>::Local;
+
+        fn kv_engine(&self) -> Option<Self::Local> {
+            self.inner.kv_engine()
+        }
+
+        fn modify_on_kv_engine(
+            &self,
+            _region_modifies: HashMap<u64, Vec<Modify>>,
+        ) -> EngineResult<()> {
+            unreachable!("scripted scheduler test does not write a local engine directly")
+        }
+
+        type SnapshotRes = <TestKvEngine as Engine>::SnapshotRes;
+
+        fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+            self.inner.async_snapshot(ctx)
+        }
+
+        type WriteRes = Pin<Box<dyn futures::Stream<Item = WriteEvent> + Send>>;
+
+        fn async_write(
+            &self,
+            _ctx: &Context,
+            _batch: WriteData,
+            _subscribed: u8,
+            _on_applied: Option<tikv_kv::OnAppliedCb>,
+            _tracker: Option<TrackerToken>,
+        ) -> Self::WriteRes {
+            self.write_started.store(true, Ordering::SeqCst);
+            let finish_write = self.finish_write.clone();
+            Box::pin(futures::stream::unfold(
+                (0, finish_write),
+                |(event_index, finish_write)| async move {
+                    match event_index {
+                        0 => Some((WriteEvent::Proposed, (1, finish_write))),
+                        1 => Some((WriteEvent::Committed, (2, finish_write))),
+                        2 => {
+                            finish_write.notified().await;
+                            Some((WriteEvent::Finished(Ok(())), (3, finish_write)))
+                        }
+                        _ => None,
+                    }
+                },
+            ))
+        }
+    }
+
+    fn new_test_scheduler_with_engine<E: Engine>(engine: E) -> Scheduler<E, MockLockManager> {
         let config = Config {
             scheduler_concurrency: 1024,
             scheduler_worker_pool_size: 1,
@@ -2589,35 +2768,92 @@ mod tests {
             enable_async_apply_prewrite: false,
             ..Default::default()
         };
-        (
-            Scheduler::new(
-                engine.clone(),
-                MockLockManager::new(),
-                ConcurrencyManager::new(1.into()),
-                &config,
-                DynamicConfigs {
-                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
-                    in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
-                    in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
-                },
-                Arc::new(FlowController::NoLimit),
-                DummyReporter,
-                ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
-                latest_feature_gate(),
-                SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
-                None,
-            ),
-            engine,
+        Scheduler::new(
+            engine.clone(),
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::NoLimit),
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            None,
+            latest_feature_gate(),
+            SchedulerPool::Merged(new_read_pool_handle(engine)),
+            None,
         )
+    }
+
+    // TODO(cosven): use this in the following test cases to reduce duplicate code.
+    fn new_test_scheduler() -> (Scheduler<BTreeEngine, MockLockManager>, BTreeEngine) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        (new_test_scheduler_with_engine(engine.clone()), engine)
+    }
+
+    fn push_test_waiter<E: Engine>(
+        scheduler: &Scheduler<E, MockLockManager>,
+        key: &Key,
+        start_ts: TimeStamp,
+        is_lock_upgrade: bool,
+        resumable: bool,
+    ) -> (
+        LockWaitToken,
+        std_mpsc::Receiver<Result<PessimisticLockKeyResult, crate::storage::errors::SharedError>>,
+    ) {
+        let token = scheduler.inner.lock_mgr.allocate_token();
+        let req_states = Arc::new(LockWaitContextSharedState::new_dummy(token, key.clone()));
+        let (result_tx, result_rx) = std_mpsc::channel();
+        let callback: PessimisticLockKeyCallback = Box::new(move |result, _| {
+            result_tx.send(result).unwrap();
+        });
+        let entry = Box::new(LockWaitEntry {
+            key: key.clone(),
+            lock_hash: key.gen_hash(),
+            parameters: PessimisticLockParameters {
+                primary: b"test-waiter-primary".to_vec(),
+                start_ts,
+                for_update_ts: start_ts,
+                wait_timeout: Some(WaitTimeout::Default),
+                allow_lock_with_conflict: resumable,
+                ..Default::default()
+            },
+            should_not_exist: false,
+            is_shared_lock: false,
+            is_lock_upgrade,
+            lock_wait_token: token,
+            req_states,
+            legacy_wake_up_index: None,
+            key_cb: Some(callback.into()),
+        });
+        let mut current_lock = kvrpcpb::LockInfo::default();
+        current_lock.set_key(key.to_raw().unwrap());
+        current_lock.set_lock_type(kvrpcpb::Op::SharedLock);
+        assert!(
+            scheduler
+                .inner
+                .lock_wait_queues
+                .push_lock_wait(entry, current_lock)
+        );
+        (token, result_rx)
+    }
+
+    fn scheduler_upgrade_hint(key: &Key, sole_holder_start_ts: TimeStamp) -> SharedLockUpgradeHint {
+        SharedLockUpgradeHint {
+            key: key.clone(),
+            sole_holder_start_ts,
+        }
     }
 
     fn new_test_scheduler_with_pending_write_threshold(
         threshold: usize,
         worker_pool_size: usize,
-    ) -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+    ) -> (Scheduler<BTreeEngine, MockLockManager>, BTreeEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
@@ -2642,7 +2878,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
@@ -2666,6 +2902,397 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_on_wait_for_lock_forwards_upgrade_classification() {
+        let (scheduler, _engine) = new_test_scheduler();
+        let key = Key::from_raw(b"upgrade-wait-classification");
+        let wait_key = key.clone();
+        let start_ts = TimeStamp::new(10);
+
+        let cid = scheduler.inner.gen_id();
+        let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
+        let tag = cmd.tag();
+        let mut tctx = scheduler.inner.new_task_context(
+            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::PessimisticLock(
+                Box::new(|_| ()),
+            )),
+            None,
+        );
+        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(cid)
+                .insert(cid, tctx)
+                .is_none()
+        );
+
+        let mut holder = kvrpcpb::LockInfo::default();
+        holder.set_key(key.to_raw().unwrap());
+        holder.set_lock_version(start_ts.into_inner());
+        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+
+        let mut wrapper = kvrpcpb::LockInfo::default();
+        wrapper.set_key(key.to_raw().unwrap());
+        wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
+        wrapper.set_shared_lock_infos(vec![holder].into());
+
+        let parameters = PessimisticLockParameters {
+            primary: b"upgrade-primary".to_vec(),
+            start_ts,
+            for_update_ts: 11.into(),
+            wait_timeout: Some(WaitTimeout::Default),
+            ..Default::default()
+        };
+        let lock_info = WriteResultLockInfo::new(wrapper, parameters, key, false, false);
+        assert!(lock_info.is_lock_upgrade);
+
+        scheduler.on_wait_for_lock(&Context::default(), cid, lock_info, TrackerToken::default());
+
+        let tokens = scheduler.inner.lock_mgr.get_all_tokens();
+        assert_eq!(tokens.len(), 1);
+        let token = *tokens.iter().next().unwrap();
+        assert_eq!(scheduler.inner.lock_mgr.is_lock_upgrade(token), Some(true));
+
+        // Complete the empty first write batch as the normal scheduler flow does
+        // before canceling the queued lock wait.
+        scheduler.on_write_finished(
+            cid,
+            Some(ProcessResult::Res),
+            Ok(()),
+            vec![],
+            false,
+            false,
+            vec![],
+            vec![],
+            tag,
+        );
+        drop(
+            scheduler
+                .inner
+                .lock_wait_queues
+                .remove_by_token(&wait_key, token),
+        );
+        scheduler.inner.lock_mgr.simulate_timeout_all();
+    }
+
+    #[test]
+    fn test_shared_lock_upgrade_hints_require_acquired_same_key_latches() {
+        let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
+        let latched_key = Key::from_raw(b"latched-upgrade-hint");
+        let missing_key = Key::from_raw(b"missing-upgrade-hint");
+        let cid = scheduler.inner.gen_id();
+        let cmd = commands::Pause::new(vec![latched_key], 0, Context::default()).cmd;
+        let mut lock = cmd.gen_lock();
+        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
+
+        let hints = vec![scheduler_upgrade_hint(&missing_key, 10.into())];
+        assert!(lock.acquired());
+        assert!(
+            !Scheduler::<BTreeEngine, MockLockManager>::shared_lock_upgrade_hints_are_latched(
+                &lock, &hints,
+            )
+        );
+        assert!(scheduler.inner.latches.release(&lock, cid, None).is_empty());
+    }
+
+    #[test]
+    fn test_shared_lock_upgrade_hints_run_before_released_locks() {
+        let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
+        let key = Key::from_raw(b"upgrade-hint-before-release");
+        let (pending_token, pending_rx) =
+            push_test_waiter(&scheduler, &key, 10.into(), true, false);
+        let (ordinary_token, _ordinary_rx) =
+            push_test_waiter(&scheduler, &key, 20.into(), false, true);
+        let mut released_locks = ReleasedLocks::new();
+        released_locks.push(Some(ReleasedLock::new(
+            30.into(),
+            TimeStamp::zero(),
+            key.clone(),
+            true,
+        )));
+
+        let woken = scheduler.on_shared_lock_upgrade_hints_and_release_locks(
+            vec![scheduler_upgrade_hint(&key, 10.into())],
+            released_locks,
+        );
+
+        let pending_err = pending_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("matching hint should consume the pending upgrader")
+            .unwrap_err();
+        assert!(format!("{pending_err:?}").contains("PessimisticRetry"));
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].lock_wait_token, ordinary_token);
+        assert_ne!(woken[0].lock_wait_token, pending_token);
+    }
+
+    #[test]
+    fn test_new_acquired_locks_publish_only_after_confirmed_write() {
+        enum WriteOutcome {
+            Success,
+            DeterminedError,
+            Undetermined,
+        }
+
+        for (outcome, should_publish) in [
+            (WriteOutcome::Success, true),
+            (WriteOutcome::DeterminedError, false),
+            (WriteOutcome::Undetermined, false),
+        ] {
+            let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
+            let key = Key::from_raw(b"new-acquired-lock-write-outcome");
+
+            let wait_token = scheduler.inner.lock_mgr.allocate_token();
+            let req_states = Arc::new(LockWaitContextSharedState::new_dummy(
+                wait_token,
+                key.clone(),
+            ));
+            let waiter_cb: PessimisticLockKeyCallback = Box::new(|_, _| {});
+            let entry = Box::new(LockWaitEntry {
+                key: key.clone(),
+                lock_hash: key.gen_hash(),
+                parameters: PessimisticLockParameters {
+                    primary: b"waiter-primary".to_vec(),
+                    start_ts: 20.into(),
+                    for_update_ts: 21.into(),
+                    wait_timeout: Some(WaitTimeout::Default),
+                    ..Default::default()
+                },
+                should_not_exist: false,
+                is_shared_lock: false,
+                is_lock_upgrade: false,
+                lock_wait_token: wait_token,
+                req_states,
+                legacy_wake_up_index: None,
+                key_cb: Some(waiter_cb.into()),
+            });
+            let mut current_lock = kvrpcpb::LockInfo::default();
+            current_lock.set_key(key.to_raw().unwrap());
+            current_lock.set_lock_version(10);
+            current_lock.set_lock_type(kvrpcpb::Op::PessimisticLock);
+            assert!(
+                scheduler
+                    .inner
+                    .lock_wait_queues
+                    .push_lock_wait(entry, current_lock)
+            );
+
+            let cid = scheduler.inner.gen_id();
+            let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
+            let tag = cmd.tag();
+            let (callback, callback_future) = paired_future_callback();
+            let mut tctx = scheduler.inner.new_task_context(
+                Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
+                SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(callback)),
+                None,
+            );
+            assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+            tctx.task.take();
+            assert!(
+                scheduler
+                    .inner
+                    .get_task_slot(cid)
+                    .insert(cid, tctx)
+                    .is_none()
+            );
+
+            let mut holder = kvrpcpb::LockInfo::default();
+            holder.set_key(key.to_raw().unwrap());
+            holder.set_lock_version(30);
+            holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+            let mut shared_wrapper = kvrpcpb::LockInfo::default();
+            shared_wrapper.set_key(key.to_raw().unwrap());
+            shared_wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
+            shared_wrapper.set_shared_lock_infos(vec![holder].into());
+
+            let write_result = match outcome {
+                WriteOutcome::Success => Ok(()),
+                WriteOutcome::DeterminedError => {
+                    let mut region_error = kvproto::errorpb::Error::default();
+                    region_error.mut_region_not_found().set_region_id(42);
+                    Err(tikv_kv::ErrorInner::Request(region_error).into())
+                }
+                WriteOutcome::Undetermined => Err(tikv_kv::ErrorInner::Undetermined(
+                    "test undetermined result".to_owned(),
+                )
+                .into()),
+            };
+
+            scheduler.on_write_finished(
+                cid,
+                Some(ProcessResult::Res),
+                write_result,
+                vec![],
+                false,
+                false,
+                vec![shared_wrapper],
+                vec![],
+                tag,
+            );
+
+            assert_eq!(block_on(callback_future).unwrap().is_ok(), should_publish);
+            assert_eq!(
+                scheduler.inner.lock_mgr.update_wait_for_event_count(),
+                usize::from(should_publish)
+            );
+            assert!(!scheduler.inner.get_task_slot(cid).contains_key(&cid));
+            assert!(
+                scheduler
+                    .inner
+                    .lock_wait_queues
+                    .remove_by_token(&key, wait_token)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn test_speculative_upgrade_hint_keeps_retry_behind_writer_latch() {
+        let key = Key::from_raw(b"speculative-hint-writer-latch");
+        let mut shared_locks = txn_types::SharedLocks::new();
+        for start_ts in [10, 20] {
+            shared_locks
+                .insert_lock(mvcc::Lock::new(
+                    mvcc::LockType::Pessimistic,
+                    b"shared-holder-primary".to_vec(),
+                    start_ts.into(),
+                    1000,
+                    None,
+                    start_ts.into(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+
+        let inner = TestKvEngine::new().unwrap();
+        let mut setup_txn = MvccTxn::new(
+            TimeStamp::zero(),
+            ConcurrencyManager::new(TimeStamp::zero()),
+        );
+        setup_txn.put_shared_locks(
+            key.clone(),
+            shared_locks,
+            mvcc::SharedLockMutation::NewWrapper,
+        );
+        let mut setup_write = WriteData::from_modifies(setup_txn.into_modifies());
+        setup_write.extra.req_type = txn_types::ReqType::PessimisticLock;
+        inner.write(&Context::default(), setup_write).unwrap();
+
+        let engine = ScriptedWriteEngine::new(inner);
+        let finish_write = engine.finish_write.clone();
+        let write_started = engine.write_started.clone();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let scheduler_pool = SchedulerPool::Separated(SchedPool::new_yatp(
+            engine.clone(),
+            1,
+            DummyReporter,
+            latest_feature_gate(),
+            "scripted-upgrade-hint",
+        ));
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::NoLimit),
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            None,
+            latest_feature_gate(),
+            scheduler_pool,
+            None,
+        );
+        let (_pending_token, pending_rx) =
+            push_test_waiter(&scheduler, &key, 10.into(), true, false);
+
+        let cid = scheduler.inner.gen_id();
+        let command = commands::PessimisticRollback::new(
+            vec![key.clone()],
+            20.into(),
+            20.into(),
+            None,
+            Context::default(),
+        )
+        .cmd;
+        let (write_tx, write_rx) = std_mpsc::channel();
+        let mut tctx = scheduler.inner.new_task_context(
+            Task::new(
+                cid,
+                TrackerToken::default(),
+                TraceContext::default(),
+                command,
+            ),
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Booleans(Box::new(
+                move |result| write_tx.send(result).unwrap(),
+            ))),
+            None,
+        );
+        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+        tctx.on_schedule();
+        let task = tctx.task.take().unwrap();
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(cid)
+                .insert(cid, tctx)
+                .is_none()
+        );
+        scheduler.execute(task);
+
+        let pending_err = pending_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "matching speculative hint should retry the pending upgrader: {err:?}; write_started={}, queue_entries={}, writer_result={:?}",
+                    write_started.load(Ordering::SeqCst),
+                    scheduler.inner.lock_wait_queues.entry_count(),
+                    write_rx.try_recv(),
+                )
+            })
+            .unwrap_err();
+        assert!(format!("{pending_err:?}").contains("PessimisticRetry"));
+
+        let (probe_tx, probe_rx) = std_mpsc::channel();
+        scheduler.schedule_command(
+            None,
+            commands::Pause::new(vec![key], 0, Context::default()).cmd,
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(Box::new(
+                move |result| probe_tx.send(result).unwrap(),
+            ))),
+            None,
+        );
+        assert!(matches!(
+            probe_rx.recv_timeout(Duration::from_millis(100)),
+            Err(std_mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        finish_write.notify_one();
+        write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer should finish after the scripted Finished event")
+            .unwrap();
+        probe_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("same-key probe should run after the writer releases its latch")
+            .unwrap();
     }
 
     #[test]
@@ -2727,7 +3354,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2798,7 +3425,7 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
+                None,
                 latest_feature_gate(),
                 SchedulerPool::Merged(read_pool),
                 None,
@@ -2981,7 +3608,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3091,7 +3718,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3105,6 +3732,7 @@ mod tests {
             .spawn(
                 async { thread::sleep(Duration::from_millis(500)) },
                 CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
                 1,
             )
             .unwrap();
@@ -3159,7 +3787,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3231,7 +3859,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3431,7 +4059,7 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,

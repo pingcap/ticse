@@ -54,7 +54,7 @@ where
 enum LimitationState<'a> {
     NotLimited,
     Acquiring,
-    Acuqired(SemaphorePermit<'a>),
+    Acquired(SemaphorePermit<'a>),
 }
 
 impl<'a, PF, F> ConcurrencyLimiter<'a, PF, F>
@@ -87,7 +87,7 @@ where
             LimitationState::NotLimited if this.execution_time > this.time_limit_without_permit => {
                 match this.permit_fut.poll(cx) {
                     Poll::Ready(permit) => {
-                        *this.state = LimitationState::Acuqired(permit);
+                        *this.state = LimitationState::Acquired(permit);
                         COPR_ACQUIRE_SEMAPHORE_TYPE.acquired.inc();
                     }
                     Poll::Pending => {
@@ -99,7 +99,7 @@ where
             }
             LimitationState::Acquiring => match this.permit_fut.poll(cx) {
                 Poll::Ready(permit) => {
-                    *this.state = LimitationState::Acuqired(permit);
+                    *this.state = LimitationState::Acquired(permit);
                     COPR_WAITING_FOR_SEMAPHORE.dec();
                     COPR_ACQUIRE_SEMAPHORE_TYPE.acquired.inc();
                 }
@@ -107,7 +107,7 @@ where
                     return Poll::Pending;
                 }
             },
-            LimitationState::Acuqired(permit) => {
+            LimitationState::Acquired(permit) => {
                 let _ = permit;
             }
             LimitationState::NotLimited => {}
@@ -132,73 +132,70 @@ where
 mod tests {
     use std::{sync::Arc, thread};
 
-    use futures::future::FutureExt;
-    use tokio::{
-        task::yield_now,
-        time::{sleep, timeout},
-    };
+    use tokio::{sync::oneshot, task::yield_now, time::timeout};
 
     use super::*;
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_limit_concurrency() {
-        async fn work(iter: i32) {
-            for i in 0..iter {
-                thread::sleep(Duration::from_millis(50));
-                if i < iter - 1 {
+        let no_permits = Semaphore::new(0);
+        let light_result =
+            limit_concurrency(async { 42 }, &no_permits, Duration::from_millis(500)).await;
+        assert_eq!(light_result, 42);
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (task1_admitted_tx, task1_admitted_rx) = oneshot::channel();
+        let (release_task1_tx, release_task1_rx) = oneshot::channel();
+        let semaphore1 = semaphore.clone();
+        let task1 = tokio::spawn(async move {
+            limit_concurrency(
+                async move {
+                    thread::sleep(Duration::from_millis(10));
                     yield_now().await;
-                }
-            }
-        }
-
-        let smp = Arc::new(Semaphore::new(0));
-
-        // Light tasks should run without any semaphore permit
-        let smp2 = smp.clone();
-        tokio::spawn(timeout(Duration::from_millis(250), async move {
-            limit_concurrency(work(2), &smp2, Duration::from_millis(500)).await
-        }))
-        .await
-        .unwrap()
-        .unwrap();
-
-        // Both t1 and t2 need a semaphore permit to finish. Although t2 is much shorter
-        // than t1, it starts with t1
-        smp.add_permits(1);
-        let smp2 = smp.clone();
-        let mut t1 =
-            tokio::spawn(
-                async move { limit_concurrency(work(8), &smp2, Duration::default()).await },
-            )
-            .fuse();
-
-        sleep(Duration::from_millis(100)).await;
-        let smp2 = smp.clone();
-        let mut t2 =
-            tokio::spawn(
-                async move { limit_concurrency(work(2), &smp2, Duration::default()).await },
-            )
-            .fuse();
-
-        let deadline = sleep(Duration::from_millis(1500)).fuse();
-        futures::pin_mut!(deadline);
-        let mut t1_finished = false;
-        loop {
-            futures_util::select! {
-                _ = t1 => {
-                    t1_finished = true;
+                    task1_admitted_tx.send(()).unwrap();
+                    release_task1_rx.await.unwrap();
                 },
-                _ = t2 => {
-                    if t1_finished {
-                        return;
-                    } else {
-                        panic!("t2 should finish later than t1");
-                    }
+                &semaphore1,
+                Duration::ZERO,
+            )
+            .await;
+        });
+        timeout(Duration::from_secs(1), task1_admitted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let (task2_admitted_tx, mut task2_admitted_rx) = oneshot::channel();
+        let semaphore2 = semaphore.clone();
+        let task2 = tokio::spawn(async move {
+            limit_concurrency(
+                async move {
+                    thread::sleep(Duration::from_millis(10));
+                    yield_now().await;
+                    task2_admitted_tx.send(()).unwrap();
                 },
-                _ = deadline => {
-                    panic!("test timeout");
-                }
-            }
-        }
+                &semaphore2,
+                Duration::ZERO,
+            )
+            .await;
+        });
+
+        timeout(Duration::from_millis(100), &mut task2_admitted_rx)
+            .await
+            .expect_err("task 2 must wait while task 1 holds the only permit");
+        release_task1_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), task1)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(1), task2_admitted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(1), task2)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

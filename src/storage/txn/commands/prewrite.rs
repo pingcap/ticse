@@ -549,7 +549,12 @@ impl<K: PrewriteKind> Prewriter<K> {
             MvccTxn::new(self.start_ts, context.concurrency_manager)
         };
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(self.start_ts, snapshot, &self.ctx),
+            SnapshotReader::new_with_ctx_and_scan_mode(
+                self.start_ts,
+                snapshot,
+                &self.ctx,
+                context.extra_cf_scan_mode,
+            ),
             context.statistics,
         );
         // Set extra op here for getting the write record when check write conflict in
@@ -789,6 +794,7 @@ impl<K: PrewriteKind> Prewriter<K> {
             // If an error (KeyIsLocked or WriteConflict) occurs before, these lock guards
             // are dropped along with `txn` automatically.
             let lock_guards = txn.take_guards();
+            let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
             let backup_ts_checked = txn.take_checked_backup_ts();
             let mut to_be_write = WriteData::new(txn.into_modifies(), extra, backup_ts_checked);
             to_be_write.set_disk_full_opt(self.ctx.get_disk_full_opt());
@@ -801,6 +807,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks,
                 new_acquired_locks: vec![],
+                shared_lock_upgrade_hints,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: if !one_pc_commit_ts.is_zero() {
@@ -826,6 +833,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks: ReleasedLocks::new(),
                 new_acquired_locks: vec![],
+                shared_lock_upgrade_hints: vec![],
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: vec![],
@@ -1018,6 +1026,7 @@ pub(in crate::storage::txn) fn fallback_1pc_locks(txn: &mut MvccTxn) {
 
 #[cfg(test)]
 mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::{Assertion, Context, ExtraOp};
@@ -1749,7 +1758,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_marks_shared_lock_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let cm = concurrency_manager::ConcurrencyManager::new(1.into());
         let mut statistics = Statistics::default();
         let key = b"shared-lifecycle";
@@ -1775,6 +1784,7 @@ mod tests {
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm.clone(),
                 extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut statistics,
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1812,6 +1822,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut statistics,
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1819,6 +1830,98 @@ mod tests {
             )
             .unwrap();
         assert!(ret.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_prewrite_skipped_write_emits_no_shared_lock_upgrade_hint() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
+        let mut statistics = Statistics::default();
+        let primary = b"primary";
+        let shared_key = b"shared";
+        let locked_key = b"locked";
+
+        let lock_result = AcquirePessimisticLock::new(
+            vec![(Key::from_raw(shared_key), false, true)],
+            primary.to_vec(),
+            10.into(),
+            1000,
+            false,
+            10.into(),
+            None,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            Context::default(),
+        )
+        .cmd
+        .process_write(
+            engine.snapshot(Default::default()).unwrap(),
+            WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm.clone(),
+                extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+            },
+        )
+        .unwrap();
+        engine
+            .write(&Context::default(), lock_result.to_be_write)
+            .unwrap();
+
+        must_prewrite_put(&mut engine, locked_key, b"value", locked_key, 20);
+
+        let cmd = super::PrewritePessimistic::new(
+            vec![
+                (
+                    Mutation::make_shared_lock(Key::from_raw(shared_key)),
+                    DoPessimisticCheck,
+                ),
+                (
+                    Mutation::make_put(Key::from_raw(locked_key), b"value".to_vec()),
+                    SkipPessimisticCheck,
+                ),
+            ],
+            primary.to_vec(),
+            10.into(),
+            0,
+            10.into(),
+            2,
+            TimeStamp::default(),
+            TimeStamp::default(),
+            None,
+            false,
+            AssertionLevel::Off,
+            vec![],
+            Context::default(),
+        );
+        let ret = cmd
+            .cmd
+            .process_write(
+                engine.snapshot(Default::default()).unwrap(),
+                WriteContext {
+                    lock_mgr: &MockLockManager::new(),
+                    concurrency_manager: cm,
+                    extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
+                    statistics: &mut statistics,
+                    async_apply_prewrite: false,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
+                },
+            )
+            .unwrap();
+
+        assert!(ret.to_be_write.modifies.is_empty());
+        assert!(ret.shared_lock_upgrade_hints.is_empty());
+        match ret.pr {
+            ProcessResult::PrewriteResult { result } => assert_eq!(result.locks.len(), 1),
+            result => panic!("unexpected result: {:?}", result),
+        }
     }
 
     #[test]
@@ -1837,6 +1940,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: ConcurrencyManager::new(10.into()),
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2015,6 +2119,7 @@ mod tests {
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm.clone(),
                 extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2126,6 +2231,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2154,6 +2260,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2237,6 +2344,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2269,6 +2377,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2540,6 +2649,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2564,6 +2674,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2771,6 +2882,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: ConcurrencyManager::new(20.into()),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),

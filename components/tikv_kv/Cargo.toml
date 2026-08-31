@@ -8,12 +8,12 @@ publish = false
 
 [features]
 failpoints = ["fail/failpoints"]
+testexport = ["kvengine/testexport"]
 
 [dependencies]
 backtrace = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
@@ -44,4 +44,5 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 keys = { workspace = true }
+kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }

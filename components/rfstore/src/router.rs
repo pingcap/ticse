@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam::channel::TrySendError;
 use kvproto::{
-    errorpb, metapb,
+    errorpb,
+    metapb::{self, RegionEpoch},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
     raft_serverpb::RaftMessage,
 };
@@ -18,12 +19,13 @@ use tikv_util::{
     warn,
 };
 use trace_event::types::TraceContext;
+use txn_types::Key;
 
 use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
+        SignificantMsg, SplitSource, StoreMsg, StoreRouter, cmd_resp::message_error,
         metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL,
     },
 };
@@ -112,6 +114,10 @@ impl RaftStoreRouter for LocalReader {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         RaftStoreRouter::significant_send(&self.router, region_id, msg)
     }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        RaftStoreRouter::broadcast_unreachable(&self.router, store_id)
+    }
 }
 
 #[derive(Clone)]
@@ -163,10 +169,33 @@ impl RaftRouter {
         }
     }
 
-    pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
+    pub(crate) fn try_send(&self, id: u64, msg: PeerMsg) -> bool {
         if let Err(err) = self.peer_sender.force_send((id, Box::new(msg))) {
-            warn!("send failed {:?}", err)
+            warn!("send failed {:?}", err);
+            return false;
         }
+        true
+    }
+
+    pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
+        self.try_send(id, msg);
+    }
+
+    /// Sends a peer message directly for integration tests.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn send_peer_msg_for_test(&self, id: u64, msg: PeerMsg) {
+        self.send(id, msg);
+    }
+
+    pub(crate) fn send_command_checked(
+        &self,
+        req: RaftCmdRequest,
+        trace_ctx: TraceContext,
+        cb: Callback,
+    ) -> bool {
+        let region_id = req.get_header().get_region_id();
+        let cmd = RaftCommand::new(req, trace_ctx, cb);
+        self.try_send(region_id, PeerMsg::RaftCommand(cmd))
     }
 
     pub(crate) fn send_engine_change_set(&self, id: u64, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -209,6 +238,26 @@ impl RaftRouter {
         let raft_msg = PeerMsg::RaftMessage(msg);
         self.send(region_id, raft_msg);
     }
+
+    /// Routes a load-split candidate through the current local peer so its
+    /// leadership and identity are validated at execution time. Returns false
+    /// if the peer channel is disconnected.
+    pub fn ask_load_split(
+        &self,
+        region_id: u64,
+        region_epoch: RegionEpoch,
+        split_key: Key,
+    ) -> bool {
+        self.try_send(
+            region_id,
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch,
+                split_keys: vec![split_key.into_encoded()],
+                callback: Callback::None,
+                source: SplitSource::Load,
+            }),
+        )
+    }
 }
 
 pub(crate) fn region_missing_response(region_id: u64, reason: &str) -> RaftCmdResponse {
@@ -238,6 +287,10 @@ impl RaftStoreRouter for RaftRouter {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         let msg = PeerMsg::SignificantMsg(msg);
         self.send(region_id, msg);
+    }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
     }
 }
 
@@ -397,5 +450,35 @@ mod tests {
             }
         }
         panic!("forced tick message should bypass the raft message bound");
+    }
+
+    #[test]
+    fn test_ask_load_split_reports_send_failure() {
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(1);
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let mut epoch = RegionEpoch::default();
+        epoch.set_version(7);
+
+        assert!(router.ask_load_split(42, epoch.clone(), Key::from_encoded(b"k".to_vec())));
+        let (region_id, msg) = peer_receiver.try_recv().unwrap();
+        assert_eq!(region_id, 42);
+        match *msg {
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch,
+                split_keys,
+                callback,
+                source,
+            }) => {
+                assert_eq!(region_epoch, epoch);
+                assert_eq!(split_keys, vec![b"k".to_vec()]);
+                assert!(matches!(callback, Callback::None));
+                assert_eq!(source, SplitSource::Load);
+            }
+            _ => panic!("unexpected peer message"),
+        }
+
+        drop(peer_receiver);
+        assert!(!router.ask_load_split(42, epoch, Key::from_encoded(b"k".to_vec())));
     }
 }

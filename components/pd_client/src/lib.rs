@@ -71,9 +71,12 @@ pub struct RegionStat {
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub last_report_ts: UnixSecs,
-    // cpu_usage is the CPU time usage of the leader region since the last heartbeat,
-    // which is calculated by cpu_time_delta/heartbeat_reported_interval.
+    // Deprecated in kvproto (`pdpb.RegionHeartbeatRequest.cpu_usage`).
+    // Keep this for backward compatibility while rolling upgrades are in progress.
     pub cpu_usage: u64,
+    // cpu_stats contains detailed CPU usage for the leader and is the preferred
+    // field for PD-side read CPU accounting.
+    pub cpu_stats: pdpb::CpuStats,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -794,7 +797,21 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Load exactly one keyspace by name from PD.
+    ///
+    /// The returned keyspace meta must have the requested name. Mismatched
+    /// names are returned as errors.
     fn load_keyspace(&self, _keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        unimplemented!();
+    }
+
+    /// Load exactly one keyspace by ID from PD.
+    ///
+    /// The returned keyspace meta must have the requested ID. Missing keyspaces
+    /// and mismatched IDs are returned as errors. Implementations may use
+    /// `get_all_keyspaces(start_id = keyspace_id, limit = 1)` as a
+    /// compatibility fallback, but must still verify the returned ID.
+    fn load_keyspace_by_id(&self, _keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
         unimplemented!();
     }
 
@@ -827,6 +844,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// - `Some(value)` sets / overwrites the config entry.
     /// - `None` deletes the config entry.
     ///
+    /// `preconditions` enables server-side compare-and-swap (CAS):
+    /// - `None` = no preconditions (compatible with older PD versions).
+    /// - `Some(map)` where `key → Some(v)` = key must equal v, `key → None` =
+    ///   key must not exist.
+    /// PD returns HTTP 409 if any precondition is not met; the implementation
+    /// maps that to `Error::Other` with a message prefixed by
+    /// `"keyspace config precondition failed: "`.
+    ///
     /// Note: In real PD, updating config is done via PD HTTP API. The default
     /// `RpcClient` implementation uses HTTP, while mock/test PD may implement
     /// this method in-memory.
@@ -834,6 +859,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         &self,
         _keyspace_id: u32,
         _config: HashMap<String, Option<String>>,
+        _preconditions: Option<HashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
         unimplemented!();
     }

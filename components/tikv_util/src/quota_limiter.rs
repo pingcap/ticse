@@ -1,24 +1,21 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     future::Future,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
 use cpu_time::ThreadTime;
 use futures::compat::Future01CompatExt;
 use online_config::{ConfigChange, ConfigManager};
-use pin_project::pin_project;
 
 use super::{
     config::{ReadableDuration, ReadableSize},
+    cpu_observe::CpuObserveFuture,
     time::Limiter,
     timer::GLOBAL_TIMER_HANDLE,
 };
@@ -119,12 +116,7 @@ impl<'a> Sample {
     /// that can track the cpu time used during the future's poll, caller
     /// should explicitly call `add_cpu_time` after the future is ready.
     pub fn observe_cpu_async<F: Future>(&self, f: F) -> CpuObserveFuture<F> {
-        CpuObserveFuture {
-            enabled: self.enable_cpu_limit,
-            total_duration: Duration::ZERO,
-            timer: None,
-            delegate: f,
-        }
+        CpuObserveFuture::new_with_enabled(f, self.enable_cpu_limit)
     }
 
     pub fn add_cpu_time(&mut self, time: Duration) {
@@ -150,72 +142,6 @@ impl Drop for CpuObserveGuard<'_> {
         if let Some(timer) = self.timer {
             self.sample.add_cpu_time(timer.elapsed());
         }
-    }
-}
-
-/// CpuObserveFuture is a future that used to track thread cpu time.
-#[pin_project]
-pub struct CpuObserveFuture<F> {
-    enabled: bool,
-    total_duration: Duration,
-    timer: Option<ThreadTime>,
-    #[pin]
-    delegate: F,
-}
-
-impl<F> CpuObserveFuture<F> {
-    /// Create a new CpuObserveFuture that always tracks CPU time.
-    ///
-    /// This constructor enables CPU tracking unconditionally, unlike
-    /// `Sample::observe_cpu_async` which only tracks when quota limiting is
-    /// configured.
-    pub fn new(delegate: F) -> Self {
-        CpuObserveFuture {
-            enabled: true,
-            total_duration: Duration::ZERO,
-            timer: None,
-            delegate,
-        }
-    }
-
-    /// Create a new CpuObserveFuture that tracks CPU time only when `enabled`
-    /// is true. When false, polling skips `ThreadTime` sampling entirely and
-    /// the observed duration stays zero, matching the zero-overhead default
-    /// path. Use this when CPU observation should be gated on configuration
-    /// (quota limit and/or runtime budget) rather than always on.
-    pub fn new_with_enabled(delegate: F, enabled: bool) -> Self {
-        CpuObserveFuture {
-            enabled,
-            total_duration: Duration::ZERO,
-            timer: None,
-            delegate,
-        }
-    }
-
-    /// Get total CPU time observed so far.
-    pub fn total_duration(&self) -> Duration {
-        self.total_duration
-    }
-}
-
-// `ThreadTime` is not Send, but is safe here because we only use it duration
-// each poll.
-unsafe impl<F: Future + Send> Send for CpuObserveFuture<F> {}
-
-impl<F: Future> Future for CpuObserveFuture<F> {
-    type Output = (Duration, F::Output);
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        if *this.enabled {
-            *this.timer = Some(ThreadTime::now());
-        }
-        let res = this.delegate.poll(cx);
-        if let Some(timer) = this.timer {
-            *this.total_duration += timer.elapsed();
-        }
-        let dur = *this.total_duration;
-        res.map(|r| (dur, r))
     }
 }
 

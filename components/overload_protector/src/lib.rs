@@ -1,4 +1,4 @@
-// Copyright 2023 PingCAP, Inc.
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 #[macro_use]
 extern crate serde_derive;
@@ -135,7 +135,12 @@ impl OverloadProtectorWorker {
                 }
                 WorkerMsg::UpdateConfig(config) => {
                     info!("overload protector worker update config {:?}", config);
-                    self.config = config
+                    if self.config.enable && !config.enable {
+                        self.cop_tasks.clear();
+                        self.overload_tasks.clear();
+                        self.protector.update(HashMap::new());
+                    }
+                    self.config = config;
                 }
                 WorkerMsg::Stop => {
                     info!("overload protector worker stopped");
@@ -292,9 +297,64 @@ impl ConfigManager for OverloadConfigManager {
         let mut new_config = self.config.clone();
         new_config.update(change)?;
         new_config.validate()?;
-        self.protector.update_config(new_config);
+        self.protector.update_config(new_config.clone());
+        self.config = new_config;
         Ok(())
     }
+}
+
+#[test]
+fn test_overload_config_manager_merges_online_changes() {
+    let initial_config = OverloadConfig::default();
+    let worker = OverloadProtectorWorker::new(initial_config.clone());
+    let protector = worker.get_protector();
+    let mut manager = OverloadConfigManager::new(protector, initial_config.clone());
+
+    let mut enabled_config = initial_config.clone();
+    enabled_config.enable = true;
+    manager
+        .dispatch(initial_config.diff(&enabled_config))
+        .unwrap();
+
+    let mut updated_config = enabled_config.clone();
+    updated_config.max_keys /= 2;
+    manager
+        .dispatch(enabled_config.diff(&updated_config))
+        .unwrap();
+
+    assert_eq!(manager.config, updated_config);
+}
+
+#[test]
+fn test_disabling_overload_protection_clears_state() {
+    let mut config = OverloadConfig {
+        enable: true,
+        ..OverloadConfig::default()
+    };
+    let mut worker = OverloadProtectorWorker::new(config.clone());
+    let task_id = 1;
+    let stats = CopTaskStats {
+        task_id,
+        ..CopTaskStats::default()
+    };
+    worker.cop_tasks.insert(task_id, stats);
+    worker.overload_tasks.insert(task_id, stats);
+    worker.protector.update(worker.overload_tasks.clone());
+    let protector = worker.get_protector();
+    assert!(protector.is_overloaded(task_id).is_some());
+
+    let handle = std::thread::spawn(move || {
+        worker.run();
+        worker
+    });
+    config.enable = false;
+    protector.update_config(config);
+    protector.stop();
+    let worker = handle.join().unwrap();
+
+    assert!(worker.cop_tasks.is_empty());
+    assert!(worker.overload_tasks.is_empty());
+    assert!(protector.is_overloaded(task_id).is_none());
 }
 
 #[test]

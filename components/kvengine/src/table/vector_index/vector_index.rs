@@ -101,7 +101,12 @@ impl VectorIndexes {
                 break;
             }
         }
-        self.indexes.retain(|index| !index.files.is_empty());
+    }
+
+    pub fn remove_index(&mut self, table_id: i64, index_id: i64, col_id: i64) {
+        self.indexes.retain(|index| {
+            index.table_id != table_id || index.index_id != index_id || index.col_id != col_id
+        });
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &VectorIndex> {
@@ -617,17 +622,29 @@ impl VectorIndexFile {
         if self.is_loaded() {
             return Ok(());
         }
-        self.load_data_inner().await?;
+        // Coordinate async initializers so concurrent readers share one loaded index.
+        self.core
+            .index_data
+            .get_or_try_init(|| async {
+                let index_data = self.load_data_inner().await?;
+                if let Some(vector_index_cache) = &self.core.vector_index_cache {
+                    let ident = FileSegmentIdent {
+                        file_id: self.file_id(),
+                        start_off: 0,
+                        end_off: self.meta_offset() as u64,
+                    };
+                    vector_index_cache.insert(self.file_id(), index_data.clone(), ident);
+                }
+                Ok::<Arc<IndexData>, Error>(index_data)
+            })
+            .await?;
         Ok(())
     }
 
-    async fn load_data_inner(&self) -> Result<()> {
+    async fn load_data_inner(&self) -> Result<Arc<IndexData>> {
         if let Some(vector_index_cache) = &self.core.vector_index_cache {
             if let Some(index_data) = vector_index_cache.get(self.file_id()) {
-                self.core.index_data.set(index_data.clone()).map_err(|_| {
-                    Error::Other("Failed to set vector index loaded data to cache".to_string())
-                })?;
-                return Ok(());
+                return Ok(index_data.clone());
             }
         }
         let file_data = if self.file.is_sync() {
@@ -676,20 +693,7 @@ impl VectorIndexFile {
             nulls_end: nulls_end as u32,
         });
 
-        self.core
-            .index_data
-            .set(index_data.clone())
-            .map_err(|_| Error::Other("Failed to set loaded data".to_string()))?;
-        if let Some(vector_index_cache) = &self.core.vector_index_cache {
-            let ident = FileSegmentIdent {
-                file_id: self.file_id(),
-                start_off: 0,
-                end_off: self.meta_offset() as u64,
-            };
-            vector_index_cache.insert(self.file_id(), index_data, ident);
-        }
-
-        Ok(())
+        Ok(index_data)
     }
 
     fn get_versions(&self) -> &[u64] {
@@ -1545,6 +1549,23 @@ mod tests {
         let index = indexes.get(1, 2, 3).unwrap();
         assert!(index.files.is_empty());
         assert_eq!(index.snap_version(), 42.into());
+    }
+
+    #[test]
+    fn test_remove_index_file_keeps_empty_watermarks() {
+        let mut indexes = super::VectorIndexes::default();
+        indexes.update_snap_version(1, 2, 3, 42.into());
+        indexes.update_snap_version(1, 2, 4, 84.into());
+
+        indexes.remove_index_file(1, 2, 3, &[10, 11]);
+
+        let first = indexes.get(1, 2, 3).unwrap();
+        assert!(first.files.is_empty());
+        assert_eq!(first.snap_version(), 42.into());
+
+        let second = indexes.get(1, 2, 4).unwrap();
+        assert!(second.files.is_empty());
+        assert_eq!(second.snap_version(), 84.into());
     }
 
     #[test]

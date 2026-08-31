@@ -85,10 +85,12 @@ source "$HOME/.cargo/env"
 
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
+source "$CWD/common.sh"
 
 if [ "$GIT_UPDATE" -eq 1 ]; then
-    git pull
-    git merge origin/cloud-engine --signoff --no-edit
+    if git_pull_retry; then
+        git merge origin/cloud-engine --signoff --no-edit
+    fi
 fi
 ./make-bin.sh "${MAKE_BIN_ARGS[@]}"
 
@@ -112,7 +114,6 @@ RUN_ARGS=(
     "--oss-chaos-ratio" "0.0"
     "--rep-cdc-newarch"
     "--ticdc-version" "master-nextgen"
-    "--no-txn-file" # Enable after CDC supports txn file
 )
 
 if [ "$MEMORY_PROFILE" -eq 1 ]; then

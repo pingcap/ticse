@@ -30,7 +30,8 @@ use rfstore::{
     router::{RaftRouter, RaftStoreRouter},
     store::{
         Callback, CasualMessage, Engines, INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, PENDING_MSG_CAP,
-        RaftBatchSystem, RegionSnapshot, StoreMeta, StoreMsg, WriteResponse, bootstrap_store,
+        RaftBatchSystem, RegionSnapshot, SplitSource, StoreMeta, StoreMsg, WriteResponse,
+        bootstrap_store,
         config_manager::RfstoreConfigManager,
         initial_region, load_apply_state, load_last_peer_state, load_last_raft_state,
         load_raft_truncated_state, prepare_bootstrap_cluster,
@@ -223,6 +224,7 @@ impl<T: Simulator> Cluster<T> {
     }
 
     pub fn pre_start_check(&mut self) -> result::Result<(), Box<dyn StdError>> {
+        self.cfg.adjust_cpu_limited_worker_counts();
         for path in &self.paths {
             self.cfg.storage.data_dir = path.path().to_str().unwrap().to_owned();
             self.cfg.validate()?
@@ -1405,7 +1407,7 @@ impl<T: Simulator> Cluster<T> {
                 region_epoch: region.get_region_epoch().clone(),
                 split_keys: vec![split_key],
                 callback: cb,
-                source: "test".into(),
+                source: SplitSource::Pd("test"),
             },
         );
     }
@@ -1478,6 +1480,7 @@ impl<T: Simulator> Cluster<T> {
                         if error.has_epoch_not_match()
                             || error.has_not_leader()
                             || error.has_stale_command()
+                            || error.has_server_is_busy()
                             || error
                                 .get_message()
                                 .contains("peer has not applied to current term")

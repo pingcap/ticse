@@ -107,6 +107,8 @@ pub enum Error {
     Other(#[from] Box<dyn error::Error + Sync + Send>),
     #[error("RocksDB error {0}")]
     Rocks(String),
+    #[error("Legacy SST error {0}")]
+    LegacySst(#[from] legacy_sst::Error),
     #[error("IO error {0}")]
     Io(#[from] IoError),
     #[error("Engine error {0}")]

@@ -576,6 +576,26 @@ impl Footer {
         table_size - self.properties_offset as usize - FOOTER_SIZE
     }
 
+    /// Validates that every section offset is ordered and inside the SST.
+    pub fn validate_offsets(&self, table_size: usize) -> Result<()> {
+        let max_offset = table_size
+            .checked_sub(FOOTER_SIZE)
+            .ok_or(Error::InvalidFileSize)?;
+        let offsets = [
+            self.old_data_offset,
+            self.index_offset,
+            self.old_index_offset,
+            self.aux_index_offset,
+            self.properties_offset,
+        ];
+        if offsets.windows(2).any(|pair| pair[0] > pair[1])
+            || self.properties_offset as usize > max_offset
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(())
+    }
+
     // Index is the first meta section after data sections.
     pub fn meta_offset(&self) -> u32 {
         self.index_offset
@@ -971,6 +991,7 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use cloud_encryption::EncryptionState;
     use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
 
     use super::*;
@@ -1484,7 +1505,7 @@ mod tests {
         let table = SsTable::new(
             std::sync::Arc::new(crate::table::file::InMemFile::new(123, buf.into())),
             BlockCache::new(BlockCacheType::None, 0, 4096),
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         assert_eq!(table.entries, 1);
