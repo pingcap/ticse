@@ -952,7 +952,10 @@ pub fn pd_keyspace_meta_prefixes_for_test(cluster_id: u64) -> Vec<Vec<u8>> {
 
 // Returns the exclusive upper bound for an etcd prefix range scan, matching
 // Go's clientv3.GetPrefixRangeEnd:
-// https://github.com/etcd-io/etcd/blob/e7b3bb6ccac840770f108ef9a0f013fa51b83256/client/v3/op.go#L368
+// https://github.com/etcd-io/etcd/blob/e7b3bb6ccac840770f108ef9a0f013fa51b83256/client/v3/op.go#L366-L384
+//
+// Copyright 2016 The etcd Authors
+// Modifications Copyright 2026 PingCAP, Inc.
 //
 // Increments the last non-0xFF byte and truncates the suffix. If every byte is
 // 0xFF (no valid successor exists), returns `[0x00]`, which etcd interprets as
