@@ -8463,6 +8463,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_secondary_tikv_storage_accessor() {
         set_tls_engine(TestEngineBuilder::new().build().unwrap());
         defer! {

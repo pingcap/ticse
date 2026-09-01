@@ -1029,6 +1029,9 @@ rfengine failures:
 - WAL corruption in non-last file implies storage corruption or mis-rotation.
 - Async WAL corruption is tolerated; sync WAL is authoritative.
 - Persistent compaction lag leads to WAL write throttling.
+- rfstore now self-terminates when a dedicated sync-WAL probe stays stuck past
+  `raftstore.disk-hang-timeout`; recent successful WAL persists veto that
+  signal to avoid killing a store that is still making sync-backed progress.
 
 kvengine failures:
 - ChangeSet apply errors usually indicate stale metadata or version mismatch.
@@ -1107,6 +1110,13 @@ Specific cautions:
   rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- A shared-holder removal emits a compact upgrade hint only when one holder
+  remains. The normal scheduler consumes hints before `ReleasedLocks` and
+  engine submission while holding every affected key latch: matching holders
+  retry, mismatches conservatively fence the pending upgrader, and
+  callback-triggered requests cannot re-read the key until write completion.
+  Ordinary waiter holder snapshots are not refreshed. Txn-file lacks per-key
+  latch coverage and must reject hints.
 - Non-prewrite txn-file commands compare the build-time optional txn-file
   snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
   When present, the command snapshot starts from live txn-file lock metadata:

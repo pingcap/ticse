@@ -818,4 +818,10 @@ lazy_static! {
         "Number of metas in meta packer",
     )
     .unwrap();
+    pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_half_split_tables",
+        "Number of overlapping non-empty loaded WRITE SSTables examined for a half split",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
 }

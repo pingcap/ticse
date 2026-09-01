@@ -363,8 +363,11 @@ Memtable storage invariants:
 - Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
   above 16 MiB are accepted only when the Crossbeam backend is enabled.
 - In the Crossbeam backend, versions for one key form an immutable newest-first
-  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
-  allocations stay stable.
+  chain. Its atomic pointer owns the published head's `Arc`; each replacement
+  owns the preceding head before publication. This keeps reads lock-free without
+  `ArcSwap`'s deferred-reference cleanup on the serialized writer. `store_head`
+  must remain protected by the per-skiplist write mutex, and readers must acquire
+  an owning `Arc` through `load_head`.
 - Crossbeam writes to one skiplist are serialized; reads and iterators remain
   concurrent. Point reads and iterators own the value nodes backing their raw
   `Value` views, so a removed chain can be reclaimed after its active readers
@@ -602,6 +605,9 @@ Why:
 - An L0 file can contain multiple CFs in a single physical file.
 - Special L0 format is used for "split L0" where only write CF is present.
 - L0 footer stores SnapVersion and CF offsets.
+- Opening a multi-CF L0 validates the minimum outer metadata size, CF count,
+  nondecreasing CF offsets, and each offset against the start of the outer
+  offset table before any SST segment length is computed.
 
 Why:
 
@@ -625,6 +631,22 @@ Why:
 
 - Separating old-version blocks reduces read amplification for latest reads;
 - Filter and block cache allow high QPS on read-heavy workloads.
+
+Approximate range half-split selection uses only current WRITE SST metadata.
+It first chooses the middle distinct SST start key strictly inside the requested
+range. If none exists, it reads the current index of the overlapping loaded SST
+with the largest `kv_size` and chooses the middle block start key in the range.
+The fallback revalidates the cached keyspace ID against both outer range bounds
+before converting an inner candidate back to an outer key; ranges spanning
+multiple keyspaces are skipped because inner keys do not retain their source
+keyspace.
+The index load is cache-neutral on a miss and validates the footer section order
+against the current SST segment before allocating. SST indexes also require
+strictly increasing block keys before binary search. Related unloaded SSTs,
+including multi-CF L0 files whose CF is not recorded separately, index errors,
+or a range without an internal boundary produce no candidate; row data is never
+scanned. Auto-IA validates the same footer bounds before reading a property from
+a standalone SST metadata file.
 
 ### 10.4 File Types
 
@@ -1097,16 +1119,16 @@ Why:
     tracked layout; an untracked index is not executable.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
   - New tracked indexes choose their field layout when tracked metadata is first
-    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
-    keeps the legacy single-field `"body"` layout for rolling-upgrade
-    compatibility. `false` records
-    `FtsFieldLayoutIndexFieldOrdinalString` with complete
-    `FullTextIndexFieldDef` entries in `FullTextIndexDef.index_fields` order.
-    This switch is online configurable because it only affects future
-    tracked-index metadata.
+    built from `FullTextIndexDef.initial_field_layout`. Schema conversion marks
+    TiDB's legacy `parser_type`-only definitions as
+    `FtsFieldLayoutLegacyBody`, while definitions with canonical
+    `index_fields` use `FtsFieldLayoutIndexFieldOrdinalString`, including a
+    single column with one parser. Both forms keep normalized
+    `FullTextIndexFieldDef` entries. Old schema files without an initial layout
+    safely default to legacy.
   - After tracked metadata is written, that recorded layout becomes the source
-    of truth for both read and write paths. Changing the config later only
-    affects future tracked indexes.
+    of truth for both read and write paths; the schema's initial layout no
+    longer affects that index.
   - Legacy tracked metadata may contain only the physical `"body"` layout and
     omit index-field definitions. Match-expression reads hydrate that missing
     logical field definition from the current table schema before resolving
@@ -1439,11 +1461,24 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
+- rfstore fail-fast tracks local-disk forward progress per registered local dir,
+  not as one global kvengine signal.
+- Only local temp-file publish completions are allowed to feed that signal
+  today, including `LocalFs::create` and temp-file publish flows used by
+  prepare and IA helpers after `rename`.
+- Publish progress from subdirectories is attributed to the longest registered
+  local-dir ancestor, so IA paths under `<local_dir>/ia/...` still refresh the
+  correct local-dir signal without masking sibling local dirs.
+- The signal intentionally represents "same-dir kvengine local temp-file
+  publish is still making forward progress", not "foreground WriteBatch apply
+  succeeded".
 
 Why:
 
 - Distribution across dirs reduces single-disk contention;
 - File locking avoids destructive concurrent usage.
+- Per-dir progress avoids letting writes on one mounted disk mask a hang on a
+  different kvengine-mounted disk.
 
 ### 24.3 File Caches
 
