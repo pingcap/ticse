@@ -12,8 +12,10 @@
 //! readers and Crossbeam epoch reclamation release them.
 
 use std::{
+    marker::PhantomData,
     mem::{self, size_of},
     ops::{Bound::Included, Deref},
+    ptr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
@@ -202,6 +204,16 @@ impl VersionChain {
         }
     }
 
+    /// Returns a raw pointer to the current immutable head.
+    ///
+    /// SAFETY: the caller must guarantee that this `VersionChain` is not being
+    /// concurrently written and that the owning map entry keeps the chain alive
+    /// for the duration of the borrow. This is used by the flush iterator on a
+    /// frozen memtable, where no new versions are published.
+    fn head_ptr(&self) -> *const ValueNode {
+        self.head.load(Ordering::Acquire)
+    }
+
     fn store_head(&self, head: Arc<ValueNode>) {
         // Writes to this chain are serialized by `SkipListCore::write_lock`.
         let head = Arc::into_raw(head).cast_mut();
@@ -350,6 +362,12 @@ impl SkipList {
             list: self.clone(),
             reversed,
         }
+    }
+
+    /// Creates a flush-only iterator that avoids per-key/version Arc refcount
+    /// operations. Only safe on a frozen memtable (no concurrent writers).
+    pub fn new_flush_iterator(&self) -> FlushIterator<'_> {
+        FlushIterator::new(&self.core)
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
@@ -671,6 +689,114 @@ impl Iterator for SkIterator {
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         "skl".to_string()
+    }
+}
+
+/// A flush-only iterator that avoids per-key/version Arc refcount operations.
+///
+/// SAFETY: this iterator borrows the `SkipMap` immutably and assumes the
+/// memtable is frozen (no concurrent writers). The `Entry` keeps the map node
+/// alive; the immutable `ValueNode` chain is never pruned, so raw pointers
+/// into the chain stay valid for the iterator lifetime.
+pub struct FlushIterator<'a> {
+    list: &'a SkipListCore,
+    entry: Option<Entry<'a, Bytes, VersionChain>>,
+    current: *const ValueNode,
+    _marker: PhantomData<&'a ValueNode>,
+}
+
+impl<'a> FlushIterator<'a> {
+    fn new(list: &'a SkipListCore) -> Self {
+        Self {
+            list,
+            entry: None,
+            current: ptr::null(),
+            _marker: PhantomData,
+        }
+    }
+
+    fn load_entry(&mut self, entry: Option<Entry<'a, Bytes, VersionChain>>) {
+        self.entry = entry;
+        self.current = self
+            .entry
+            .as_ref()
+            .map_or(ptr::null(), |e| e.value().head_ptr());
+    }
+
+    fn current_node(&self) -> Option<&'a ValueNode> {
+        unsafe { self.current.as_ref() }
+    }
+
+    fn seek_to_first(&mut self) {
+        let entry = self.list.data.front();
+        self.load_entry(entry);
+    }
+
+    fn seek_for_next(&mut self, key: &[u8]) {
+        let entry = self.list.data.lower_bound(Included(key));
+        self.load_entry(entry);
+    }
+
+    fn next_forward(&mut self) {
+        let Some(entry) = self.entry.as_mut() else {
+            return;
+        };
+        if !entry.move_next() {
+            self.entry = None;
+            self.current = ptr::null();
+            return;
+        }
+        self.current = entry.value().head_ptr();
+    }
+}
+
+impl Iterator for FlushIterator<'_> {
+    fn next(&mut self) {
+        self.next_forward();
+    }
+
+    fn next_version(&mut self) -> bool {
+        let Some(node) = self.current_node() else {
+            return false;
+        };
+        match &node.older {
+            Some(older) => {
+                self.current = &**older;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn rewind(&mut self) {
+        self.seek_to_first();
+    }
+
+    fn seek(&mut self, key: InnerKey<'_>) {
+        self.seek_for_next(key.deref());
+    }
+
+    fn key(&self) -> InnerKey<'_> {
+        let key = self
+            .entry
+            .as_ref()
+            .map_or(&[][..], |entry| entry.key().as_ref());
+        InnerKey::from_inner_buf(key)
+    }
+
+    fn value(&self) -> Value {
+        self.current_node()
+            .map(|node| node.value())
+            .unwrap_or_else(Value::new)
+    }
+
+    fn valid(&self) -> bool {
+        self.entry.is_some() && !self.current.is_null()
+    }
+
+    #[cfg(debug_assertions)]
+    fn tag(&self) -> String {
+        "skl-flush".to_string()
     }
 }
 

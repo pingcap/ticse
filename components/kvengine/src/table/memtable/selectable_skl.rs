@@ -117,6 +117,18 @@ impl SkipList {
         }
     }
 
+    /// Creates an iterator optimized for flushing a frozen memtable.
+    ///
+    /// The Crossbeam backend uses a specialized iterator that avoids atomic
+    /// Arc refcount operations per key/version. Arena reuses the normal
+    /// iterator because it already has no such overhead.
+    pub fn new_flush_iterator(&self) -> Box<dyn crate::table::Iterator> {
+        match &self.inner {
+            SkipListInner::Arena(list) => Box::new(list.new_iterator(false)),
+            SkipListInner::Crossbeam(list) => Box::new(list.new_flush_iterator()),
+        }
+    }
+
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         match &self.inner {
             SkipListInner::Arena(list) => list.has_over_bound_data(start, end),
