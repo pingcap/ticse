@@ -793,6 +793,41 @@ lazy_static! {
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
 }
 
+// Keep limiter diagnostics in a separate block to avoid increasing the
+// recursion depth of the larger metric registration block above. Labels are
+// bounded by the fixed limiter types and states.
+lazy_static! {
+    pub static ref ENGINE_LIMITER_UPDATE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_limiter_update_counter",
+        "Counter of limiter usage updates by the resulting state.",
+        &["limiter", "state"]
+    )
+    .unwrap();
+    pub static ref ENGINE_LIMITER_USAGE_BYTES: HistogramVec = register_histogram_vec!(
+        "kv_engine_limiter_usage_bytes",
+        "Resource usage supplied to KV Engine write limiters.",
+        &["limiter"],
+        exponential_buckets(1024.0 * 1024.0, 2.0, 21).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_LIMITER_SPEED_LIMIT_BYTES_PER_SECOND: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_limiter_speed_limit_bytes_per_second",
+            "Finite speed limits selected by KV Engine write limiters.",
+            &["limiter"],
+            exponential_buckets(1024.0 * 1024.0, 2.0, 12).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_LIMITER_THROTTLE_DURATION_SECONDS: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_limiter_throttle_duration_seconds",
+            "Write delay requested by each KV Engine limiter.",
+            &["limiter"],
+            exponential_buckets(0.000001, 2.0, 27).unwrap()
+        )
+        .unwrap();
+}
+
 // Keep flush metrics in a separate block to avoid increasing the recursion
 // depth of the larger metric registration blocks above. Labels are bounded by
 // the two memtable implementations, the fixed flush stages, and the three CFs.

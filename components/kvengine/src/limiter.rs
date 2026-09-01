@@ -21,7 +21,9 @@ use crate::{
     KvEngineConfig, Options, ShardTag,
     metrics::{
         ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS,
-        ENGINE_LIMITER_THROTTLE_ACTION_COUNTER, ENGINE_LIMITER_THROTTLE_COUNTER,
+        ENGINE_LIMITER_SPEED_LIMIT_BYTES_PER_SECOND, ENGINE_LIMITER_THROTTLE_ACTION_COUNTER,
+        ENGINE_LIMITER_THROTTLE_COUNTER, ENGINE_LIMITER_THROTTLE_DURATION_SECONDS,
+        ENGINE_LIMITER_UPDATE_COUNTER, ENGINE_LIMITER_USAGE_BYTES,
     },
 };
 
@@ -116,6 +118,9 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         let dur = self.limiter.consume_duration(bytes);
         if !dur.is_zero() {
             self.throttle_metric.inc();
+            ENGINE_LIMITER_THROTTLE_DURATION_SECONDS
+                .with_label_values(&[Ty::TAG])
+                .observe(dur.as_secs_f64());
         }
         dur
     }
@@ -267,6 +272,20 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             self.options.min_speed_limit,
             over_throttling_level,
         );
+        ENGINE_LIMITER_USAGE_BYTES
+            .with_label_values(&[Ty::TAG])
+            .observe(usage as f64);
+        let state = if throttle.is_finite() {
+            ENGINE_LIMITER_SPEED_LIMIT_BYTES_PER_SECOND
+                .with_label_values(&[Ty::TAG])
+                .observe(throttle);
+            "throttled"
+        } else {
+            "unlimited"
+        };
+        ENGINE_LIMITER_UPDATE_COUNTER
+            .with_label_values(&[Ty::TAG, state])
+            .inc();
         if !throttle.is_infinite() {
             debug!("{} {}: update_usage", tag, Ty::TAG;
                 "usage" => usage,
