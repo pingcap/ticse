@@ -935,8 +935,9 @@ Why a meta file:
 ### Main loop overview
 
 Each loop iteration:
-1. Get stores from PD and optionally filter by tier.
-2. Fetch shard stats from all stores.
+1. Get all TiKV stores from PD.
+2. Fetch shard stats from all TiKV stores with a shared HTTP client and bounded
+   concurrency. Keep successful responses when individual stores fail.
 3. Group shard stats by keyspace id.
 4. For each keyspace:
    - Validate whether it should be processed.
@@ -957,6 +958,13 @@ A keyspace is skipped if:
 - Its total size is zero (empty or tombstone).
 - The keyspace restore version is inconsistent across shards.
 - A single-shard keyspace has unchanged write sequence.
+
+Stats-dependent validation requires the latest observed leader shards to form
+an exact partition of the full transactional keyspace range. Duplicate shard
+IDs use the highest observed epoch; visible gaps, overlaps, and equal-epoch
+conflicts skip that keyspace. All-store stats support coverage and restore
+checks and decide rebroadcasts. Blacklist cleanup does not depend on stats
+coverage.
 
 Why these checks:
 - Avoids work for irrelevant keyspaces.
