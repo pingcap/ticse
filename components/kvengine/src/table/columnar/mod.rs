@@ -13,7 +13,6 @@ pub use cache::*;
 pub use columnar::*;
 pub use columnar_meta_cache::*;
 pub use reader::*;
-pub use trim_minmax::*;
 
 /// Columnar readers treat int-handle range ends as exclusive.
 ///

@@ -4835,9 +4835,9 @@ pub mod tests {
     use test_util::init_log_for_test;
     use tidb_query_datatype::{
         Collation::Utf8Mb4GeneralCi,
-        FieldTypeAccessor, FieldTypeTp,
+        FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
         codec::{
-            mysql::DecimalEncoder,
+            mysql::{DecimalEncoder, time::Time},
             row::v2::encoder_for_test::{Column, RowEncoder},
         },
         expr::EvalContext,
@@ -4848,7 +4848,7 @@ pub mod tests {
         UserMeta, WRITE_CF,
         table::{
             columnar::{
-                ColumnarMetaCache, PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION,
+                ColumnarMetaCache, MAX_COLUMNAR_LEVEL, PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION,
                 builder::{
                     ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
                     new_common_handle_column_info, new_int_handle_column_info,
@@ -5714,6 +5714,124 @@ pub mod tests {
 
         let stats_again = reader.runtime_stats();
         assert_eq!(stats_again, stats);
+    }
+
+    #[test]
+    fn test_pack_clean_reader_trim_minmax_rough_check_stats() {
+        init_log_for_test();
+
+        const DT_COL_ID: i64 = 1;
+        let mut col = tipb::ColumnInfo::new();
+        col.set_column_id(DT_COL_ID);
+        col.set_tp(FieldTypeTp::DateTime as i32);
+        col.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        let schema = Schema::new(SchemaBuf::new(
+            1,
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col],
+            vec![],
+            DT_COL_ID,
+            vec![],
+            vec![],
+            StorageClassSpec::default(),
+            None,
+        ));
+
+        let mut ctx = EvalContext::default();
+        let mut pack = |s: &str| -> u64 {
+            Time::parse_datetime(&mut ctx, s, 0, false)
+                .unwrap()
+                .to_packed_u64(&mut ctx)
+                .unwrap()
+        };
+        let clean_lo = pack("2020-01-01 00:00:00");
+        let clean_hi = pack("2024-06-15 12:00:00");
+        let mid = pack("2022-06-01 00:00:00");
+        let high_outlier = pack("2100-01-01 00:00:00");
+        let low_outlier = pack("1800-01-01 00:00:00");
+        let low_in_range = pack("2021-03-01 00:00:00");
+
+        let mut block = Block::new(&schema);
+        for (handle, ts) in [
+            (1_i64, clean_lo),
+            (2, clean_hi),
+            (3, mid),
+            (4, high_outlier),
+            (5, low_outlier),
+            (6, low_in_range),
+        ] {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(100, false);
+            block.columns[0].push_value(&ts.to_le_bytes());
+        }
+
+        let file =
+            build_columnar_file_from_block(22, &schema, &block, 2, MAX_COLUMNAR_LEVEL as u32);
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        assert!(
+            columnar_file
+                .get_table(schema.table_id)
+                .columns
+                .get(&(DT_COL_ID as i32))
+                .unwrap()
+                .trim_min_max
+                .is_some()
+        );
+
+        // Probe is inside E but outside every trim range; only ordinary inflation
+        // would keep pack1. With trim enabled pack1 is pruned too.
+        let probe = pack("2025-01-01 00:00:00");
+        let mut col_expr = tipb::Expr::default();
+        col_expr.set_tp(tipb::ExprType::ColumnRef);
+        col_expr.mut_val().write_i64(0).unwrap();
+        col_expr
+            .mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::DateTime);
+
+        let mut lit = tipb::Expr::default();
+        lit.set_tp(tipb::ExprType::MysqlTime);
+        let mut buf = Vec::with_capacity(8);
+        buf.write_u64(probe).unwrap();
+        lit.set_val(buf);
+        lit.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::DateTime);
+
+        let mut cond = tipb::Expr::default();
+        cond.set_tp(tipb::ExprType::ScalarFunc);
+        cond.set_sig(tipb::ScalarFuncSig::EqTime);
+        cond.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        cond.mut_children().push(col_expr);
+        cond.mut_children().push(lit);
+
+        let mut table_scan = tipb::Executor::default();
+        table_scan
+            .mut_tbl_scan()
+            .set_columns(schema.columns.clone().into());
+        let filter_op = TableScanCtx::new(table_scan, vec![cond])
+            .with_enable_trim_minmax(true)
+            .to_filter_operator();
+
+        let mut reader = ColumnarPackCleanReader::new(
+            &[columnar_file],
+            schema.clone(),
+            200,
+            None,
+            Some(filter_op),
+        );
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let out = block_on(reader.read_all());
+        assert_eq!(out.length(), 0);
+
+        let stats = reader.runtime_stats();
+        assert_eq!(stats.rough_check_total_packs, 3);
+        assert_eq!(stats.rough_check_selected_packs, 0);
+        assert_eq!(stats.rough_check_skipped_packs, 3);
+        assert_eq!(stats.rough_check_unknown_packs, 0);
     }
 
     #[test]

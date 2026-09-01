@@ -1,33 +1,72 @@
 // Copyright 2026 PingCAP, Inc.
 
+//! Trim min-max index for DATE / DATETIME / TIMESTAMP columns.
+//!
+//! Ordinary pack min-max is inflated by sparse sentinel / outlier timestamps
+//! (for example `2100-01-01`). A pack that is mostly recent data plus one
+//! far-future value ends up with a huge `[min, max]`, so narrow recent-time
+//! predicates cannot prune that pack.
+//!
+//! [`TrimMinMaxIndex`] fixes this by maintaining a second min/max over values
+//! inside a half-open effective range `E = [lower_bound, upper_bound)` (default
+//! roughly `[1900-01-01, 2099-12-01)`), and recording whether each pack has
+//! low/high outliers via [`pack_mark`]. Rough-check uses the tighter trim
+//! range when the predicate constants are themselves inside `E`; outliers are
+//! handled conservatively through [`TrimPredicateClass`] /
+//! [`TrimMinMaxIndex::apply_none_correction`].
+//!
+//! On disk the index is an optional `TRMM` trailer after the ordinary min-max
+//! payload inside `compressed_min_max_pack`.
+
 use std::sync::OnceLock;
 
 use bytes::{Buf, BufMut};
-use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeTp, codec::mysql::time::Time, expr::EvalContext,
-};
+use tidb_query_datatype::{FieldTypeTp, codec::mysql::time::Time, expr::EvalContext};
 
 use super::columnar::{ColumnBuffer, MinMaxIndex, field_cmp};
 
-pub const TRIM_MINMAX_MAGIC: u32 = 0x4D4D_5254; // 'TRMM'
-pub const TRIM_MINMAX_FORMAT_VERSION: u32 = 1;
+pub(crate) const TRIM_MINMAX_MAGIC: u32 = 0x4D4D_5254; // 'TRMM'
+pub(crate) const TRIM_MINMAX_FORMAT_VERSION: u32 = 1;
 
-pub mod pack_mark {
+/// Per-pack flags stored in the trim trailer (`pack_marks[i]`).
+///
+/// Bits 4..7 must be zero ([`RESERVED_MASK`]); non-zero reserved bits are a
+/// hard parse error.
+pub(crate) mod pack_mark {
     pub const NULL: u8 = 0x01;
+    /// Pack has at least one non-null value `< lower_bound`.
     pub const TRIMMED_LOW: u8 = 0x02;
+    /// Pack has at least one non-null value `>= upper_bound`.
     pub const TRIMMED_HIGH: u8 = 0x04;
+    /// Pack has at least one non-null value inside `[lower_bound,
+    /// upper_bound)`.
     pub const HAS_VALUE: u8 = 0x08;
     pub const RESERVED_MASK: u8 = 0xF0;
 }
 
+/// Classifies comparison predicates for trim rough-check and `None→Some`
+/// correction when outliers may still match after a raw trim miss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrimPredicateClass {
+pub(crate) enum TrimPredicateClass {
+    /// `=` / `IN` (and similar bounded predicates): never correct `None` via
+    /// outliers.
     EqualityOrInOrBounded,
+    /// `>` / `>=`: high-side outliers may still satisfy the predicate.
     LowerBounded,
+    /// `<` / `<=`: low-side outliers may still satisfy the predicate.
     UpperBounded,
 }
 
-pub struct TrimMinMaxIndex {
+/// Pack-level min/max over temporal values inside `[lower_bound, upper_bound)`.
+///
+/// Complements ordinary [`MinMaxIndex`]: ordinary covers all non-deleted
+/// non-null values (including sentinels), while trim excludes outliers so
+/// recent-time filters can prune packs that would otherwise look unbounded.
+///
+/// Layout inside the trailer payload: min/max [`ColumnBuffer`] (2 values per
+/// pack) followed by one [`pack_mark`] byte per pack. Bounds and pack count
+/// live in the trailer header.
+pub(crate) struct TrimMinMaxIndex {
     pub(crate) min_max: ColumnBuffer,
     pub(crate) pack_marks: Vec<u8>,
     pub(crate) lower_bound: u64,
@@ -36,7 +75,7 @@ pub struct TrimMinMaxIndex {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrimParseError {
+pub(crate) enum TrimParseError {
     TooShort,
     BadMagic,
     UnsupportedVersion,
@@ -50,7 +89,9 @@ impl std::fmt::Display for TrimParseError {
         match self {
             TrimParseError::TooShort => write!(f, "trim min-max trailer too short"),
             TrimParseError::BadMagic => write!(f, "trim min-max trailer bad magic"),
-            TrimParseError::UnsupportedVersion => write!(f, "unsupported trim min-max format version"),
+            TrimParseError::UnsupportedVersion => {
+                write!(f, "unsupported trim min-max format version")
+            }
             TrimParseError::InvalidBounds => write!(f, "invalid trim min-max bounds"),
             TrimParseError::PackCountMismatch => write!(f, "trim min-max pack count mismatch"),
             TrimParseError::InvalidPackMarks => write!(f, "invalid trim min-max pack marks"),
@@ -58,7 +99,7 @@ impl std::fmt::Display for TrimParseError {
     }
 }
 
-pub fn is_supported_temporal_type(tp: FieldTypeTp) -> bool {
+pub(crate) fn is_supported_temporal_type(tp: FieldTypeTp) -> bool {
     matches!(
         tp,
         FieldTypeTp::Date | FieldTypeTp::NewDate | FieldTypeTp::DateTime | FieldTypeTp::Timestamp
@@ -101,7 +142,7 @@ fn default_bounds() -> &'static DefaultBounds {
     })
 }
 
-pub fn default_lower_bound(tp: FieldTypeTp) -> u64 {
+pub(crate) fn default_lower_bound(tp: FieldTypeTp) -> u64 {
     let bounds = default_bounds();
     match tp {
         FieldTypeTp::Date | FieldTypeTp::NewDate => bounds.date_lower,
@@ -110,7 +151,7 @@ pub fn default_lower_bound(tp: FieldTypeTp) -> u64 {
     }
 }
 
-pub fn default_upper_bound(tp: FieldTypeTp) -> u64 {
+pub(crate) fn default_upper_bound(tp: FieldTypeTp) -> u64 {
     let bounds = default_bounds();
     match tp {
         FieldTypeTp::Date | FieldTypeTp::NewDate => bounds.date_upper,
@@ -119,7 +160,7 @@ pub fn default_upper_bound(tp: FieldTypeTp) -> u64 {
     }
 }
 
-pub fn in_half_open_range(value: u64, lower: u64, upper: u64) -> bool {
+pub(crate) fn in_half_open_range(value: u64, lower: u64, upper: u64) -> bool {
     value >= lower && value < upper
 }
 
@@ -218,13 +259,13 @@ impl TrimMinMaxIndex {
         self.write_payload_to(buf);
     }
 
-    pub fn try_parse_trailer<'a>(
-        buf: &'a [u8],
+    pub fn try_parse_trailer(
+        buf: &[u8],
         col_id: i32,
         fixed_size: usize,
         nullable: bool,
         expected_pack_count: usize,
-    ) -> Result<(&'a [u8], Option<Self>), TrimParseError> {
+    ) -> Result<(&[u8], Option<Self>), TrimParseError> {
         if buf.len() < 4 {
             return Ok((buf, None));
         }
@@ -256,7 +297,8 @@ impl TrimMinMaxIndex {
             upper_bound,
             format_version,
         };
-        let remaining = trim.parse_payload(cursor, col_id, fixed_size, nullable, expected_pack_count)?;
+        let remaining =
+            trim.parse_payload(cursor, col_id, fixed_size, nullable, expected_pack_count)?;
         Ok((remaining, Some(trim)))
     }
 
@@ -352,6 +394,12 @@ impl TrimMinMaxIndex {
             .any(|value| self.check_equal(pack_idx, value, field_type, is_unsigned))
     }
 
+    /// After a raw trim check returns false (`None`), decide whether outliers
+    /// may still match and force the result back to `Some`.
+    ///
+    /// - [`TrimPredicateClass::LowerBounded`]: `TRIMMED_HIGH` may match
+    /// - [`TrimPredicateClass::UpperBounded`]: `TRIMMED_LOW` may match
+    /// - [`TrimPredicateClass::EqualityOrInOrBounded`]: never correct
     pub fn apply_none_correction(
         &self,
         pack_idx: usize,
@@ -393,7 +441,7 @@ impl MinMaxIndex {
     }
 }
 
-pub fn decode_u64_le(value: &[u8]) -> Option<u64> {
+pub(crate) fn decode_u64_le(value: &[u8]) -> Option<u64> {
     if value.len() < 8 {
         return None;
     }
@@ -463,8 +511,7 @@ mod tests {
     #[test]
     fn test_trim_trailer_no_magic_returns_unchanged_buf() {
         let buf = b"not-a-trim-trailer-padding";
-        let (remaining, parsed) =
-            TrimMinMaxIndex::try_parse_trailer(buf, 1, 8, false, 1).unwrap();
+        let (remaining, parsed) = TrimMinMaxIndex::try_parse_trailer(buf, 1, 8, false, 1).unwrap();
         assert!(parsed.is_none());
         assert_eq!(remaining, buf);
     }

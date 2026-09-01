@@ -341,17 +341,6 @@ impl MinMaxIndex {
         self.has_value_marks[pack_idx] == 1
     }
 
-    pub(crate) fn parse(&mut self, mut buf: &[u8]) {
-        self.min_max.reset();
-        buf = self.min_max.parse(buf);
-        let length = self.min_max.length() / 2;
-        self.has_null_marks.clear();
-        self.has_null_marks.extend_from_slice(&buf[..length]);
-        buf = &buf[length..];
-        self.has_value_marks.clear();
-        self.has_value_marks.extend_from_slice(&buf[..length]);
-    }
-
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
         buf.clear();
         self.min_max.append_to(buf);
