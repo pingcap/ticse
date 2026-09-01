@@ -51,6 +51,7 @@ pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
 pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
 pub const DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS: u64 = 50_000;
+const MAX_DIRECT_WRITE_BATCH_SIZE: u64 = 16 * 1024 * 1024;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 
@@ -220,6 +221,10 @@ pub struct Config {
     /// Concurrency per request (e.g. prepare change set) for loading dfs files.
     #[online_config(skip)]
     pub dfs_load_concurrency_per_request: usize,
+    /// Batch size for direct-I/O writes while materializing prepared engine
+    /// files. This startup-only setting must be 4-KiB aligned.
+    #[online_config(skip)]
+    pub direct_write_batch_size: ReadableSize,
 
     /// the capacity of open fd cache.
     #[online_config(skip)]
@@ -330,6 +335,9 @@ impl Default for Config {
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
             dfs_load_concurrency_per_request: 16,
+            direct_write_batch_size: ReadableSize(
+                file_system::DEFAULT_DIRECT_WRITE_BATCH_SIZE as u64,
+            ),
             // Default memory ratio: 25% of system memory.
             dfs_load_memory_ratio: 0.25,
             fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
@@ -363,6 +371,17 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        let direct_write_batch_size = self.direct_write_batch_size.0;
+        if direct_write_batch_size == 0
+            || !direct_write_batch_size.is_multiple_of(file_system::DIRECT_WRITE_ALIGNMENT as u64)
+        {
+            return Err(
+                "kvengine.direct-write-batch-size must be a positive multiple of 4KiB".into(),
+            );
+        }
+        if direct_write_batch_size > MAX_DIRECT_WRITE_BATCH_SIZE {
+            return Err("kvengine.direct-write-batch-size must not exceed 16MiB".into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -486,6 +505,34 @@ mod tests {
         config.remote_coprocessor_load_aware_idle_threshold = 0.5;
         config.remote_coprocessor_load_aware_busy_threshold = 1.1;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_direct_write_batch_size() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.direct_write_batch_size.0,
+            file_system::DEFAULT_DIRECT_WRITE_BATCH_SIZE as u64
+        );
+        config.validate().unwrap();
+
+        let default_config = config.clone();
+        config.direct_write_batch_size = ReadableSize::mb(1);
+        config.validate().unwrap();
+        assert!(default_config.diff(&config).is_empty());
+
+        config.direct_write_batch_size = ReadableSize(0);
+        assert!(config.validate().is_err());
+
+        config.direct_write_batch_size = ReadableSize::kb(257);
+        assert!(config.validate().is_err());
+
+        config.direct_write_batch_size = ReadableSize::mb(17);
+        assert!(config.validate().is_err());
+
+        let parsed: Config = serde_json::from_str(r#"{"direct-write-batch-size":"2MiB"}"#).unwrap();
+        assert_eq!(parsed.direct_write_batch_size, ReadableSize::mb(2));
+        parsed.validate().unwrap();
     }
 
     #[test]

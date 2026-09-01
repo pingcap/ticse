@@ -1675,6 +1675,7 @@ impl TikvServer {
         kv_opts.for_restore = for_restore;
 
         kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;
+        kv_opts.direct_write_batch_size = conf.kvengine.direct_write_batch_size.0 as usize;
 
         let flow_control = &conf.storage.flow_control;
         kv_opts.flow_control.enable = flow_control.enable;
