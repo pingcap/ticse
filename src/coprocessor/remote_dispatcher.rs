@@ -44,7 +44,8 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result, metrics::*,
+        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result,
+        decode_query_digest, metrics::*,
     },
     storage::txn::check_locks,
 };
@@ -537,12 +538,15 @@ pub(crate) fn try_remote_dag_handler(
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
         lazy_remote_pattern,
         blocks_size,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
     let cop_req = build_remote_dag_request(dag, req_ctx, topn_max_pushdown_rows);
     if cop_req.get_paging_size() != u32::MAX as u64 {
@@ -965,7 +969,7 @@ impl RemoteDagDispatcher {
                         retry_state.retryable_errors,
                         retry_state.consecutive_remote_network_errors,
                         COP_WORKER_FAILSAFE_MAX_ATTEMPTS,
-                        dur_left,
+                        dur_left
                     );
                     if retry_state.should_fallback_to_local() {
                         return Err(err);
@@ -1291,7 +1295,7 @@ mod tests {
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tidb_query_executors::interface::CoprRuntimeBudget;
     use tikv_util::config::ReadableDuration;
-    use tipb::{Expr, ScalarFuncSig};
+    use tipb::{Expr, ResourceGroupTag, ScalarFuncSig};
 
     use super::*;
 
@@ -1660,6 +1664,19 @@ mod tests {
         assert_eq!(cop_req, "cop_req".as_bytes());
         assert_eq!(mem_data, "".as_bytes());
         assert_eq!(snap_data, "snap_data".as_bytes());
+    }
+
+    #[test]
+    fn test_decode_query_digest() {
+        let mut resource_group_tag = ResourceGroupTag::new();
+        resource_group_tag.set_sql_digest(vec![0x12, 0xab, 0x00]);
+
+        assert_eq!(
+            decode_query_digest(&resource_group_tag.write_to_bytes().unwrap()),
+            "12ab00"
+        );
+        assert_eq!(decode_query_digest(&[]), "");
+        assert_eq!(decode_query_digest(&[0x0a, 0x02, 0x01]), "");
     }
 
     #[test]
