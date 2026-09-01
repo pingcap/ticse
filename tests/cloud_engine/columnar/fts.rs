@@ -16,18 +16,19 @@ use kvengine::{
         schema_file::build_schema_file,
     },
 };
-use kvenginepb::fts::FullTextIndexDef;
+use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, must_wait, oss::prepare_dfs};
+use test_pd_client::PdClientExt;
 use tidb_query_datatype::{
     FieldTypeTp,
     codec::row::v2::encoder_for_test::{Column, RowEncoder},
     expr::EvalContext,
 };
-use tikv_util::codec::bytes::encode_bytes;
+use tikv_util::{codec::bytes::encode_bytes, store::find_peer};
 
 use crate::{
-    alloc_node_id,
+    alloc_node_id, alloc_node_id_vec,
     columnar::{create_keyspace_and_split_tables, gen_row_key, send_schema_file_request},
 };
 
@@ -383,6 +384,367 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
         vec![4, 6]
     );
     assert!(noscore_after.cols_eq(&expected_noscore_after, false, &[1, text_col_id]));
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+fn tracked_fts_field_layout(
+    engine: &kvengine::Engine,
+    shard_id: u64,
+    table_id: i64,
+    index_id: i64,
+) -> Option<FtsFieldLayout> {
+    engine
+        .get_shard(shard_id)?
+        .get_tracked_fts_field_layout(table_id, index_id)
+}
+
+fn publish_fts_schema(
+    dfs: &dyn kvengine::dfs::Dfs,
+    keyspace_id: u32,
+    table_id: i64,
+    index_id: i64,
+    schema_file_id: u64,
+    schema_version: i64,
+    layout: FtsFieldLayout,
+) {
+    let mut fulltext_index = FullTextIndexDef {
+        index_id,
+        col_id: 2,
+        parser_type: "STANDARD_V1".to_string(),
+        ..Default::default()
+    };
+    fulltext_index.set_initial_field_layout(layout);
+    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(fulltext_index)
+        .schema();
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, vec![table_schema], 0);
+    dfs.get_runtime()
+        .block_on(dfs.create(
+            schema_file_id,
+            schema_file_data.into(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+}
+
+/// Region leaders on different stores must derive the same tracked layout from
+/// the schema so the regions remain merge-compatible.
+#[test]
+fn test_schema_initial_layout_is_consistent_across_region_leaders() {
+    let node_ids = alloc_node_id_vec(3);
+    let left_node = node_ids[0];
+    let right_node = node_ids[1];
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_schema_initial_layout_is_consistent_across_region_leaders");
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+        conf.kvengine.build_fts_index = true;
+        conf.kvengine.fts_build_options.max_l0_files = 1;
+        conf.dfs = dfs_config.clone();
+    });
+
+    cluster.wait_region_replicated(&[], 3);
+
+    let dfs = cluster.get_dfs().unwrap();
+    let pd_client = cluster.get_pd_client();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = table_ids[1];
+    let index_id = 7i64;
+    let left_key = gen_row_key(keyspace_id, table_id, 0);
+    let split_key = gen_row_key(keyspace_id, table_id, 100);
+
+    cluster.wait_region_replicated(&left_key, 3);
+    pd_client.disable_default_operator();
+
+    let mut client = cluster.new_client();
+    let regions_count = pd_client.get_regions_number();
+    client.split(&split_key);
+    cluster.wait_pd_region_count(regions_count + 1);
+    cluster.wait_region_replicated(&left_key, 3);
+    cluster.wait_region_replicated(&split_key, 3);
+
+    let left_region = pd_client.get_region(&encode_bytes(&left_key)).unwrap();
+    let right_region = pd_client.get_region(&encode_bytes(&split_key)).unwrap();
+    let left_peer = find_peer(&left_region, cluster.get_store_id(left_node))
+        .expect("left region missing peer on left store")
+        .clone();
+    let right_peer = find_peer(&right_region, cluster.get_store_id(right_node))
+        .expect("right region missing peer on right store")
+        .clone();
+    cluster.transfer_leader(left_region.id, left_peer);
+    cluster.transfer_leader(right_region.id, right_peer);
+
+    let left_status = cluster.status_addr(left_node);
+    let right_status = cluster.status_addr(right_node);
+    let schema_file_id = 201;
+    publish_fts_schema(
+        dfs.as_ref(),
+        keyspace_id,
+        table_id,
+        index_id,
+        schema_file_id,
+        10,
+        FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+    );
+
+    // End-to-end schema request (CREATE INDEX equivalent) on both stores.
+    let left_engine = cluster.get_kvengine(left_node);
+    let right_engine = cluster.get_kvengine(right_node);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &left_status,
+                keyspace_id,
+                schema_file_id,
+            ));
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &right_status,
+                keyspace_id,
+                schema_file_id,
+            ));
+            left_engine
+                .get_shard(left_region.id)
+                .is_some_and(|shard| shard.get_schema_file().is_some())
+                && right_engine
+                    .get_shard(right_region.id)
+                    .is_some_and(|shard| shard.get_schema_file().is_some())
+        },
+        15,
+        || "failed to sync FTS schema to both region leaders".to_string(),
+    );
+
+    let eval_ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..50,
+        |i| gen_row_key(keyspace_id, table_id, i),
+        |i| encode_fts_row_val(&eval_ctx, i as i64, "leftalpha"),
+    );
+    client.put_kv(
+        100..150,
+        |i| gen_row_key(keyspace_id, table_id, i),
+        |i| encode_fts_row_val(&eval_ctx, i as i64, "rightalpha"),
+    );
+    cluster.flush_memtable(left_region.id).unwrap();
+    cluster.flush_memtable(right_region.id).unwrap();
+
+    must_wait(
+        || {
+            tracked_fts_field_layout(&left_engine, left_region.id, table_id, index_id)
+                == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
+                && tracked_fts_field_layout(&right_engine, right_region.id, table_id, index_id)
+                    == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
+        },
+        30,
+        || {
+            format!(
+                "ordinal layout not recorded consistently: left={:?} right={:?}",
+                tracked_fts_field_layout(&left_engine, left_region.id, table_id, index_id),
+                tracked_fts_field_layout(&right_engine, right_region.id, table_id, index_id)
+            )
+        },
+    );
+
+    // Identical schema-selected layouts keep the regions merge-compatible.
+    assert!(
+        client.try_merge_and_wait(&left_key, &split_key, 8),
+        "regions with identical FTS field layouts must merge"
+    );
+    assert_eq!(
+        pd_client.get_region(&encode_bytes(&left_key)).unwrap().id,
+        pd_client.get_region(&encode_bytes(&split_key)).unwrap().id
+    );
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+/// End-to-end request path: two adjacent leaders receive different
+/// `POST /schema_file` payloads (legacy vs ordinal `initial_field_layout`).
+/// The subsequent PD PrepareMerge request must be rejected.
+#[test]
+fn test_mixed_schema_layout_request_blocks_region_merge() {
+    let node_ids = alloc_node_id_vec(3);
+    let legacy_node = node_ids[0];
+    let ordinal_node = node_ids[1];
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_mixed_schema_layout_request_blocks_region_merge");
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+        conf.kvengine.build_fts_index = true;
+        conf.kvengine.fts_build_options.max_l0_files = 1;
+        conf.dfs = dfs_config.clone();
+    });
+
+    cluster.wait_region_replicated(&[], 3);
+
+    let dfs = cluster.get_dfs().unwrap();
+    let pd_client = cluster.get_pd_client();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = table_ids[1];
+    let index_id = 7i64;
+    let left_key = gen_row_key(keyspace_id, table_id, 0);
+    let split_key = gen_row_key(keyspace_id, table_id, 100);
+
+    cluster.wait_region_replicated(&left_key, 3);
+    pd_client.disable_default_operator();
+
+    let mut client = cluster.new_client();
+    let regions_count = pd_client.get_regions_number();
+    client.split(&split_key);
+    cluster.wait_pd_region_count(regions_count + 1);
+    cluster.wait_region_replicated(&left_key, 3);
+    cluster.wait_region_replicated(&split_key, 3);
+
+    let left_region = pd_client.get_region(&encode_bytes(&left_key)).unwrap();
+    let right_region = pd_client.get_region(&encode_bytes(&split_key)).unwrap();
+    let left_peer = find_peer(&left_region, cluster.get_store_id(legacy_node))
+        .expect("left region missing peer on legacy store")
+        .clone();
+    let right_peer = find_peer(&right_region, cluster.get_store_id(ordinal_node))
+        .expect("right region missing peer on ordinal store")
+        .clone();
+    cluster.transfer_leader(left_region.id, left_peer);
+    cluster.transfer_leader(right_region.id, right_peer);
+
+    let legacy_status = cluster.status_addr(legacy_node);
+    let ordinal_status = cluster.status_addr(ordinal_node);
+    let legacy_schema_file_id = 301;
+    let ordinal_schema_file_id = 302;
+    publish_fts_schema(
+        dfs.as_ref(),
+        keyspace_id,
+        table_id,
+        index_id,
+        legacy_schema_file_id,
+        10,
+        FtsFieldLayout::FtsFieldLayoutLegacyBody,
+    );
+    publish_fts_schema(
+        dfs.as_ref(),
+        keyspace_id,
+        table_id,
+        index_id,
+        ordinal_schema_file_id,
+        11,
+        FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+    );
+
+    // End-to-end schema requests: each leader loads a different layout.
+    let left_engine = cluster.get_kvengine(legacy_node);
+    let right_engine = cluster.get_kvengine(ordinal_node);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &legacy_status,
+                keyspace_id,
+                legacy_schema_file_id,
+            ));
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &ordinal_status,
+                keyspace_id,
+                ordinal_schema_file_id,
+            ));
+            left_engine
+                .get_shard(left_region.id)
+                .is_some_and(|shard| shard.get_schema_file().is_some())
+                && right_engine
+                    .get_shard(right_region.id)
+                    .is_some_and(|shard| shard.get_schema_file().is_some())
+        },
+        15,
+        || "failed to sync mixed FTS schemas to region leaders".to_string(),
+    );
+
+    let eval_ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..50,
+        |i| gen_row_key(keyspace_id, table_id, i),
+        |i| encode_fts_row_val(&eval_ctx, i as i64, "legacyalpha"),
+    );
+    client.put_kv(
+        100..150,
+        |i| gen_row_key(keyspace_id, table_id, i),
+        |i| encode_fts_row_val(&eval_ctx, i as i64, "ordinalalpha"),
+    );
+    cluster.flush_memtable(left_region.id).unwrap();
+    cluster.flush_memtable(right_region.id).unwrap();
+
+    must_wait(
+        || {
+            tracked_fts_field_layout(&left_engine, left_region.id, table_id, index_id)
+                == Some(FtsFieldLayout::FtsFieldLayoutLegacyBody)
+                && tracked_fts_field_layout(&right_engine, right_region.id, table_id, index_id)
+                    == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
+                && tracked_fts_field_layout(&left_engine, right_region.id, table_id, index_id)
+                    == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
+        },
+        30,
+        || {
+            format!(
+                "mixed layouts not recorded: left-leader={:?} right-leader={:?} left-follower={:?}",
+                tracked_fts_field_layout(&left_engine, left_region.id, table_id, index_id),
+                tracked_fts_field_layout(&right_engine, right_region.id, table_id, index_id),
+                tracked_fts_field_layout(&left_engine, right_region.id, table_id, index_id)
+            )
+        },
+    );
+
+    // End-to-end merge request: PD PrepareMerge must not succeed.
+    assert!(
+        !client.try_merge_and_wait(&left_key, &split_key, 8),
+        "regions with mixed FTS field layouts must not merge"
+    );
+    assert_ne!(
+        pd_client.get_region(&encode_bytes(&left_key)).unwrap().id,
+        pd_client.get_region(&encode_bytes(&split_key)).unwrap().id
+    );
+
+    let left_shard = left_engine
+        .get_shard(left_region.id)
+        .expect("left shard missing after mixed-layout schema request");
+    let right_shard = left_engine
+        .get_shard(right_region.id)
+        .expect("right follower shard missing on legacy store");
+    match left_engine.check_merge(
+        left_region.id,
+        left_shard.ver,
+        right_region.id,
+        right_shard.ver,
+    ) {
+        Err(kvengine::Error::CheckMerge(msg)) => {
+            assert!(
+                msg.contains("inconsistent FTS indexes"),
+                "unexpected check_merge error: {}",
+                msg
+            );
+        }
+        other => panic!(
+            "mixed schema layouts should fail check_merge, got {:?}",
+            other
+        ),
+    }
 
     cluster.stop();
     oss.shutdown();

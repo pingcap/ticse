@@ -12,8 +12,8 @@ use collections::HashSet;
 use kvenginepb::{
     SchemaMeta,
     fts::{
-        FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef, FullTextIndexFieldOption,
-        NgramOption, PathHierarchyOption,
+        FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+        FullTextIndexFieldOption, NgramOption, PathHierarchyOption,
     },
 };
 use protobuf::Message;
@@ -670,6 +670,11 @@ fn fulltext_indexes_from_table_info(
                     .iter()
                     .map(|index_column| columns[index_column.offset as usize].id)
                     .collect::<Vec<_>>();
+                let initial_field_layout = if fulltext_index.index_fields.is_empty() {
+                    FtsFieldLayout::FtsFieldLayoutLegacyBody
+                } else {
+                    FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+                };
                 let index_fields = if fulltext_index.index_fields.is_empty() {
                     build_legacy_fulltext_index_fields(index, fulltext_index, &column_ids)?
                 } else {
@@ -683,6 +688,7 @@ fn fulltext_indexes_from_table_info(
                     parser_type: legacy_parser_type,
                     ..Default::default()
                 };
+                definition.set_initial_field_layout(initial_field_layout);
                 for index_field in index_fields {
                     definition.mut_index_fields().push(index_field);
                 }
@@ -1309,6 +1315,68 @@ mod tests {
     }
 
     #[test]
+    fn test_fulltext_indexes_normalize_legacy_fields_and_mark_legacy_layout() {
+        let table_info = columnar_table_info(1);
+        let mut index = fulltext_index_info();
+        index.idx_cols = vec![IndexColumn {
+            name: CiStr {
+                o: "title".to_owned(),
+                l: "title".to_owned(),
+            },
+            offset: 0,
+            length: -1,
+        }];
+        index.full_text_index = Some(FullTextIndexInfo {
+            parser_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_owned(),
+            index_fields: Vec::new(),
+        });
+
+        let definitions =
+            fulltext_indexes_from_table_info(table_info.cols.as_ref().unwrap(), Some(&vec![index]))
+                .unwrap();
+
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].get_index_fields().len(), 1);
+        assert_eq!(definitions[0].get_index_fields()[0].get_col_id(), 1);
+        assert_eq!(
+            definitions[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_fulltext_indexes_mark_new_single_field_as_ordinal_layout() {
+        let table_info = columnar_table_info(1);
+        let mut index = fulltext_index_info();
+        index.idx_cols = vec![IndexColumn {
+            name: CiStr {
+                o: "title".to_owned(),
+                l: "title".to_owned(),
+            },
+            offset: 0,
+            length: -1,
+        }];
+        index.full_text_index = Some(FullTextIndexInfo {
+            parser_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_owned(),
+            index_fields: vec![FullTextIndexFieldInfo {
+                column_id: 1,
+                index_field_option: TiDbFullTextIndexFieldOption::StandardV1 { enable_bm25: true },
+            }],
+        });
+
+        let definitions =
+            fulltext_indexes_from_table_info(table_info.cols.as_ref().unwrap(), Some(&vec![index]))
+                .unwrap();
+
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].get_index_fields().len(), 1);
+        assert_eq!(
+            definitions[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        );
+    }
+
+    #[test]
     fn test_fulltext_legacy_fields_prefer_first_index_field() {
         let fulltext_index = FullTextIndexInfo {
             parser_type: FULLTEXT_NGRAM_ANALYZER_TYPE.to_owned(),
@@ -1374,6 +1442,10 @@ mod tests {
                 .unwrap();
 
         assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            definitions[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        );
         let fields = &definitions[0].index_fields;
         assert_eq!(
             fields.iter().map(|field| field.col_id).collect::<Vec<_>>(),
