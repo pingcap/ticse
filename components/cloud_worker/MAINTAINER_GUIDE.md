@@ -837,8 +837,7 @@ Why persistence is needed:
 
 Main steps (simplified):
 1. Resolve source and target keyspace names through the injected `PdClient`,
-   which rejects mismatched returned names, and register rfengine cache if
-   enabled.
+   which rejects mismatched returned names.
 2. Query each TiKV's DFS-worker status and run instant backup unless every
    worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
@@ -1153,8 +1152,6 @@ common scheduler; they use std threads or Tokio tasks.
 
 - `native_br/`
   - restore working directories and metadata files.
-- `rfengine_cache/` (optional)
-  - caching for native BR restore.
 - `ia/`
   - IA segments and metadata when IA is enabled.
 - Load data checkpoints (if enabled)

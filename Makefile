@@ -190,7 +190,7 @@ endif
 .PHONY: all build clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: build-compose-tikv-binaries build-compose-tikv-image
-.PHONY: ctl dist_artifacts dist_tarballs x-build-dist
+.PHONY: ctl dist_artifacts dist_tarballs x-build-dist third-party-notices
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
 .PHONY: pre-test test-build-version test-cloud-engine test-cloud-engine-integration
@@ -321,6 +321,9 @@ print-build-info:
 	@printf '%s\n' "TIKV_BUILD_GIT_HASH: $${TIKV_BUILD_GIT_HASH}"
 	@printf '%s\n' "TIKV_BUILD_GIT_BRANCH: $${TIKV_BUILD_GIT_BRANCH}"
 	@printf '%s\n' "TIKV_BUILD_GIT_TAG: $${TIKV_BUILD_GIT_TAG}"
+
+third-party-notices:
+	@./scripts/generate-third-party-notices.py
 
 # Create tags of the docker images
 docker-tag: docker-tag-with-git-hash docker-tag-with-git-tag

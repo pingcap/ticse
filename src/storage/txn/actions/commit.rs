@@ -175,9 +175,13 @@ pub async fn commit<S: Snapshot>(
         );
         if let Some(shared_locks) = shared_locks {
             if shared_locks.is_empty() {
-                return Ok(txn.unlock_key(key, true, TimeStamp::zero()));
+                return Ok(txn.delete_shared_lock_wrapper(key, TimeStamp::zero()));
             }
-            txn.put_shared_locks(key, &shared_locks, false);
+            txn.put_shared_locks(
+                key,
+                shared_locks,
+                crate::storage::mvcc::SharedLockMutation::HolderRemoved,
+            );
             return Ok(None);
         }
         return Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), TimeStamp::zero()));
@@ -201,9 +205,13 @@ pub async fn commit<S: Snapshot>(
     txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
     if let Some(shared_locks) = shared_locks {
         if shared_locks.is_empty() {
-            Ok(txn.unlock_key(key, true, commit_ts))
+            Ok(txn.delete_shared_lock_wrapper(key, commit_ts))
         } else {
-            txn.put_shared_locks(key, &shared_locks, false);
+            txn.put_shared_locks(
+                key,
+                shared_locks,
+                crate::storage::mvcc::SharedLockMutation::HolderRemoved,
+            );
             Ok(None)
         }
     } else {
@@ -212,6 +220,8 @@ pub async fn commit<S: Snapshot>(
 }
 
 pub mod tests {
+    #[cfg(test)]
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
@@ -280,8 +290,10 @@ pub mod tests {
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
         let released_lock =
             commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap();
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut data = WriteData::from_modifies(txn.into_modifies());
         data.extra.req_type = ReqType::Commit;
+        data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write(engine, &ctx, data);
         released_lock
     }
@@ -336,25 +348,50 @@ pub mod tests {
             }
             shared_locks.insert_lock(lock).unwrap();
         }
-        write(
-            engine,
-            &Context::default(),
-            WriteData::from_modifies(vec![Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = WriteData::from_modifies(vec![Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
     fn must_shared_locks<E: Engine>(engine: &mut E, key: &[u8]) -> txn_types::SharedLocks {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = crate::storage::mvcc::MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::zero(), snapshot, true);
         match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
             Either::Right(shared_locks) => shared_locks,
             Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
         }
+    }
+
+    #[cfg(test)]
+    fn must_unlocked_from_cloud(engine: &mut TestKvEngine, key: &[u8]) {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(TimeStamp::zero(), snapshot, true);
+        assert!(reader.load_lock(&Key::from_raw(key)).unwrap().is_none());
+    }
+
+    #[cfg(test)]
+    fn must_commit_shared_lock(
+        engine: &mut TestKvEngine,
+        key: &[u8],
+        start_ts: impl Into<TimeStamp>,
+        commit_ts: impl Into<TimeStamp>,
+    ) {
+        let start_ts = start_ts.into();
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let (actual_commit_ts, write_type) = reader
+            .get_txn_commit_record(&Key::from_raw(key))
+            .unwrap()
+            .info()
+            .unwrap();
+        assert_eq!(actual_commit_ts, commit_ts.into());
+        assert_eq!(write_type, WriteType::Lock);
     }
 
     #[test]
@@ -445,7 +482,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_commit_respects_min_commit_ts() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         let key = b"k-shared-min-commit-ts";
         let primary = b"pk-shared-min-commit-ts";
@@ -456,13 +493,30 @@ pub mod tests {
         assert!(shared_locks.contains_start_ts(10.into()));
 
         must_succeed(&mut engine, key, 10, 20);
-        must_unlocked(&mut engine, key);
-        must_written(&mut engine, key, 10, 20, WriteType::Lock);
+        must_unlocked_from_cloud(&mut engine, key);
+        must_commit_shared_lock(&mut engine, key, 10, 20);
+    }
+
+    #[test]
+    fn test_commit_shared_lock_emits_upgrade_hint_for_remaining_holder() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = b"k-shared-commit-upgrade-hint";
+        write_shared_prewrite_locks(&engine, key, b"primary", &[(10, 20), (20, 30)]);
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(20.into(), snapshot, true);
+        let mut txn = MvccTxn::new(20.into(), ConcurrencyManager::new(TimeStamp::zero()));
+
+        commit(&mut txn, &mut reader, Key::from_raw(key), 30.into()).unwrap();
+
+        let hints = txn.take_shared_lock_upgrade_hints();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].key, Key::from_raw(key));
+        assert_eq!(hints[0].sole_holder_start_ts, 10.into());
     }
 
     #[test]
     fn test_commit_rejects_shared_lock_primary() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-commit-primary";
         write_shared_prewrite_locks(&engine, key, key, &[(10, 20)]);
 
@@ -480,7 +534,7 @@ pub mod tests {
 
     #[test]
     fn test_commit_rejects_async_commit_shared_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-commit-async";
         let primary = b"pk-shared-commit-async";
         write_shared_prewrite_locks_with_flags(&engine, key, primary, &[(10, 20)], true);

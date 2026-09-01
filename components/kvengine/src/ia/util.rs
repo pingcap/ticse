@@ -25,6 +25,7 @@ use tikv_util::{
 
 use crate::{
     IoContext,
+    disk_sync_progress::record_local_dir_sync_success,
     ia::{
         flow_control::{IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF, IaIoRateLimiter},
         manager::{
@@ -206,6 +207,7 @@ impl LocalStore for LocalFileStore {
 
         let path = dir.join(key);
         fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
+        record_local_dir_sync_success(dir);
         local_write_charge.commit();
 
         debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
