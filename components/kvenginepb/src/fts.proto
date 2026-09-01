@@ -25,6 +25,10 @@ message FullTextIndexDef {
   // positions are Tantivy field IDs. The col_id values do not need to be
   // sorted, and multiple fields may reference the same column.
   repeated FullTextIndexFieldDef index_fields = 20;
+
+  // The physical field layout to use when this index is first tracked. Once
+  // tracking starts, FtsTrackedIndexMeta.field_layout is authoritative.
+  FtsFieldLayout initial_field_layout = 21;
 }
 
 message FullTextIndexFieldDef {

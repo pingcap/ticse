@@ -1208,6 +1208,19 @@ impl Shard {
         data.get_all_fts_files()
     }
 
+    pub fn get_tracked_fts_field_layout(
+        &self,
+        table_id: i64,
+        index_id: i64,
+    ) -> Option<kvenginepb::fts::FtsFieldLayout> {
+        self.get_data()
+            .fts_levels
+            .tracked_indexes_ref()
+            .get(&table_id)
+            .and_then(|indexes| indexes.get(&index_id))
+            .map(|meta| meta.get_field_layout())
+    }
+
     pub fn get_unapplied_pending_files(&self) -> HashSet<u64> {
         let pending_files = self.unapplied_pending_files.lock().unwrap();
         let mut all_files = HashSet::new();
