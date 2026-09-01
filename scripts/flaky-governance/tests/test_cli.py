@@ -489,7 +489,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("search/issues", endpoints)
         self.assertIn("graphql", endpoints)
 
-    def test_issue_search_failure_falls_back_to_complete_snapshot(self):
+    def test_permanent_issue_search_failure_falls_back_to_complete_snapshot(self):
         scenario = base_scenario()
         scenario["search_error"] = True
         self.write_scenario(scenario)

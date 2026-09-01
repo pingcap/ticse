@@ -105,6 +105,7 @@ elif endpoint == "graphql" and method == "POST":
     print(json.dumps({"data": {"repository": {"issues": {"nodes": nodes, "pageInfo": {"hasNextPage": has_next_page, "endCursor": str(next_start) if has_next_page else None}}}}}))
 elif endpoint == "search/issues" and method == "GET":
     if scenario.get("search_error"):
+        print("gh: HTTP 422: Unprocessable Entity", file=sys.stderr)
         sys.exit(1)
     numbers = scenario.get("search_numbers")
     if numbers is None:

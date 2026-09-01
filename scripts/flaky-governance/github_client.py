@@ -23,7 +23,7 @@ from model import (
 
 
 Fields = Sequence[Tuple[str, str]]
-MAX_ATTEMPTS = 30
+MAX_ATTEMPTS = 240
 MAX_RETRY_DELAY_SECONDS = 60.0
 ISSUES_QUERY = """query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){issues(first:100,after:$cursor,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number state body closedAt labels(first:100){nodes{name}}}pageInfo{hasNextPage endCursor}}}}"""
 
@@ -145,8 +145,10 @@ class GitHubClient:
             stderr_lines = (stderr := process.stderr.decode("utf-8", "replace")).strip().splitlines()
             detail = ": %s" % stderr_lines[0][:200] if stderr_lines else ""
             print("GitHub request failed after %.1fs: %s%s" % (elapsed, endpoint, detail), file=sys.stderr, flush=True)
-            transient = re.search(r"\bHTTP 5\d{2}\b|^Get \"https://", stderr, re.IGNORECASE | re.MULTILINE) is not None
-            if is_get and transient and attempt + 1 < MAX_ATTEMPTS:
+            status_match = re.search(r"\bHTTP (\d{3})\b", stderr, re.IGNORECASE)
+            status = int(status_match.group(1)) if status_match else None
+            retryable = status is None or status in (408, 429) or 500 <= status < 600
+            if is_get and retryable and attempt + 1 < MAX_ATTEMPTS:
                 delay = min(float(1 << attempt), MAX_RETRY_DELAY_SECONDS)
                 print("retrying GitHub request in %.1fs: %s" % (delay, endpoint), file=sys.stderr, flush=True)
                 time.sleep(delay)
