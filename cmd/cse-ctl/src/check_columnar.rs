@@ -143,7 +143,7 @@ async fn check_columnar(
     config: &CheckColumnarConfig,
     max_concurrency: usize,
 ) {
-    let (stores, _) = schema_manager.get_tikv_stores();
+    let stores = schema_manager.get_tikv_stores();
     if stores.is_empty() {
         panic!("no tikv stores found");
     }
