@@ -14,8 +14,9 @@ use async_trait::async_trait;
 use dyn_clone::DynClone;
 
 use self::config::{
-    DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
-    DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
+    DEFAULT_HARD_REGION_L0TABLE_SIZE_LIMIT_MB, DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB,
+    DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC,
+    DEFAULT_SOFT_REGION_L0TABLE_SIZE_LIMIT_MB, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use crate::{
     config::{
@@ -325,8 +326,8 @@ impl Default for FlowControlOptions {
             enable: false,
             soft_region_mem_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
             hard_region_mem_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
-            soft_region_l0table_size_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
-            hard_region_l0table_size_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
+            soft_region_l0table_size_limit: DEFAULT_SOFT_REGION_L0TABLE_SIZE_LIMIT_MB << 20,
+            hard_region_l0table_size_limit: DEFAULT_HARD_REGION_L0TABLE_SIZE_LIMIT_MB << 20,
             max_region_speed_limit: DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
             min_region_speed_limit: DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
         }

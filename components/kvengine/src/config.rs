@@ -46,6 +46,12 @@ pub const DEFAULT_BASE_SIZE: u64 = 16 << 20; // 16MB
 
 pub const DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB: u64 = 256;
 pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
+/// Region L0 flow-control defaults are intentionally larger than the memtable
+/// defaults. Crossbeam memtable flush/iterator overhead can push L0 size into
+/// the old 256/512 MiB throttling band under TPCC prepare; 2/4 GiB matches the
+/// TCMS A/B that showed no material Crossbeam-vs-Arena difference.
+pub const DEFAULT_SOFT_REGION_L0TABLE_SIZE_LIMIT_MB: u64 = 2048;
+pub const DEFAULT_HARD_REGION_L0TABLE_SIZE_LIMIT_MB: u64 = 4096;
 pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
