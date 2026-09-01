@@ -27,6 +27,7 @@ use crate::{
         BackupConfig, BackupType, IncrementalBackupFile, Result, SharedResult,
         update_service_safe_point,
     },
+    committed_log,
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
     pd_meta::{PdMetaProvider, PdMetaWatchCache},
@@ -43,7 +44,34 @@ pub struct InstantBackupResult {
     pub safe_ts: u64,
 }
 
-type InstantBackupCallback = Box<dyn FnOnce(SharedResult<Arc<InstantBackupResult>>) + Send>;
+#[derive(Debug)]
+pub struct CommittedLogBackupResult {
+    pub backup_name: String,
+}
+
+#[derive(Clone)]
+enum BackupOutput {
+    Normal(Arc<InstantBackupResult>),
+    CommittedLog(Arc<CommittedLogBackupResult>),
+}
+
+impl BackupOutput {
+    fn into_normal(self) -> Arc<InstantBackupResult> {
+        match self {
+            Self::Normal(result) => result,
+            Self::CommittedLog(_) => unreachable!("committed-log result for normal backup"),
+        }
+    }
+
+    fn into_committed_log(self) -> Arc<CommittedLogBackupResult> {
+        match self {
+            Self::CommittedLog(result) => result,
+            Self::Normal(_) => unreachable!("normal result for committed-log backup"),
+        }
+    }
+}
+
+type BackupCallback = Box<dyn FnOnce(SharedResult<BackupOutput>) + Send>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InstantBackupType {
@@ -84,7 +112,7 @@ impl PeriodicBackup {
 enum BackupTask {
     InstantBackup {
         backup_type: InstantBackupType,
-        cb: InstantBackupCallback,
+        cb: BackupCallback,
     },
     Stop {
         cb: Box<dyn FnOnce(()) + Send>,
@@ -161,22 +189,22 @@ impl BackupWorker {
     }
 
     pub async fn instant_backup(&self) -> Result<Arc<InstantBackupResult>> {
-        self.request_backup(InstantBackupType::Normal).await
+        self.request_backup(InstantBackupType::Normal)
+            .await
+            .map(BackupOutput::into_normal)
     }
 
     /// Creates one self-contained committed-log backup for `keyspace_id`.
     pub async fn instant_committed_log_backup(
         &self,
         keyspace_id: u32,
-    ) -> Result<Arc<InstantBackupResult>> {
+    ) -> Result<Arc<CommittedLogBackupResult>> {
         self.request_backup(InstantBackupType::CommittedLog { keyspace_id })
             .await
+            .map(BackupOutput::into_committed_log)
     }
 
-    async fn request_backup(
-        &self,
-        backup_type: InstantBackupType,
-    ) -> Result<Arc<InstantBackupResult>> {
+    async fn request_backup(&self, backup_type: InstantBackupType) -> Result<BackupOutput> {
         let (cb, fut) = paired_future_callback();
         self.scheduler
             .schedule(BackupTask::InstantBackup { backup_type, cb })
@@ -201,6 +229,7 @@ impl BackupWorker {
     ) -> Result<Arc<InstantBackupResult>> {
         self.backup_with_retry(InstantBackupType::Normal, timeout)
             .await
+            .map(BackupOutput::into_normal)
     }
 
     /// Retries a committed-log backup until it succeeds or `timeout` expires.
@@ -208,16 +237,17 @@ impl BackupWorker {
         &self,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> Result<Arc<InstantBackupResult>> {
+    ) -> Result<Arc<CommittedLogBackupResult>> {
         self.backup_with_retry(InstantBackupType::CommittedLog { keyspace_id }, timeout)
             .await
+            .map(BackupOutput::into_committed_log)
     }
 
     async fn backup_with_retry(
         &self,
         backup_type: InstantBackupType,
         timeout: Duration,
-    ) -> Result<Arc<InstantBackupResult>> {
+    ) -> Result<BackupOutput> {
         let mut last_err = None;
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
@@ -259,7 +289,10 @@ impl BackupWorkerHandle {
                 cb,
             })
             .map_err(|_| Error::Stopped)?;
-        fut.await.unwrap().map_err(Into::into)
+        fut.await
+            .unwrap()
+            .map(BackupOutput::into_normal)
+            .map_err(Into::into)
     }
 }
 
@@ -279,7 +312,8 @@ struct BackupRunner {
     batch_interval: Duration,
 
     last_backup_time: Instant, // The `backup_time` of last batch.
-    last_backup_ts: u64,       // The `backup_ts` of last successful backup.
+    last_backup_ts: u64,       // The `backup_ts` of last successful lightweight backup.
+    last_committed_log_backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<Arc<dyn PdMetaProvider>>,
 
@@ -318,6 +352,7 @@ impl BackupRunner {
             batch_interval,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
+            last_committed_log_backup_ts: 0,
             last_backup_meta: None,
             pd_meta_provider,
             pending_reqs: vec![],
@@ -327,7 +362,10 @@ impl BackupRunner {
     }
 
     fn init(&self) {
-        if self.periodic_backup_enabled() {
+        if matches!(
+            self.periodic_backup,
+            PeriodicBackup::Lightweight { interval } if !interval.is_zero()
+        ) {
             match Self::init_service_safe_point(self.pd_client.as_ref()) {
                 Ok(safe_point) => {
                     info!("backup worker: init service safe point: {}", safe_point);
@@ -355,24 +393,24 @@ impl BackupRunner {
         }
     }
 
-    fn handle_instant_backup(&mut self, backup_type: InstantBackupType, cb: InstantBackupCallback) {
+    fn handle_instant_backup(&mut self, backup_type: InstantBackupType, cb: BackupCallback) {
         self.pending_reqs.push(BackupRequest::new(backup_type, cb));
     }
 
     fn handle_stop(&mut self) {
         let err = SharedError::from(Error::Stopped);
         for req in self.pending_reqs.drain(..) {
-            req.cb(Err(err.clone()));
+            req.fail(err.clone());
         }
         for req in self.pending_batches.drain(..).flat_map(|x| x.reqs) {
-            req.cb(Err(err.clone()));
+            req.fail(err.clone());
         }
     }
 
     fn handle_pending_backups(&mut self) {
         self.gather_batch();
         if let Some(batch) = self.extract_batch() {
-            self.do_lightweight_backup(batch);
+            self.do_backup(batch);
         }
     }
 
@@ -393,7 +431,7 @@ impl BackupRunner {
                 NATIVE_BR_BACKUP_ERROR.inc();
                 let err = SharedError::from(err);
                 for req in reqs {
-                    req.cb(Err(err.clone()));
+                    req.fail(err.clone());
                 }
                 return;
             }
@@ -441,14 +479,20 @@ impl BackupRunner {
         backup::get_backup_ts(self.pd_client.as_ref())
     }
 
-    fn do_lightweight_backup(&mut self, batch: BackupBatch) {
+    fn do_backup(&mut self, batch: BackupBatch) {
         let backup_ts = batch.backup_ts;
-        if self.last_backup_ts > 0
-            && IncrementalBackupFile::from_backup_ts(self.last_backup_ts).name()
+        let last_backup_ts = match batch.backup_type {
+            InstantBackupType::Normal => self.last_backup_ts,
+            InstantBackupType::CommittedLog { .. } => self.last_committed_log_backup_ts,
+        };
+        if last_backup_ts > 0
+            && IncrementalBackupFile::from_backup_ts(last_backup_ts).name()
                 == IncrementalBackupFile::from_backup_ts(backup_ts).name()
         {
             warn!("backup worker: backup_ts conflict, retry";
-                "backup_ts" => backup_ts, "last_backup_ts" => self.last_backup_ts);
+                "backup_ts" => backup_ts,
+                "last_backup_ts" => last_backup_ts,
+                "backup_type" => ?batch.backup_type);
             self.pending_reqs.extend(batch.reqs);
             return;
         }
@@ -463,18 +507,16 @@ impl BackupRunner {
                 backup_ts,
                 self.last_backup_meta.clone(),
                 self.pd_meta_provider.as_deref(),
-            ),
-            InstantBackupType::CommittedLog { keyspace_id } => {
-                backup::backup_committed_log_cluster_with_ts_and_pd_meta_provider(
-                    self.config.clone(),
-                    keyspace_id,
-                    "".to_string(),
-                    self.pd_client.as_ref(),
-                    backup_ts,
-                    self.last_backup_meta.clone(),
-                    self.pd_meta_provider.as_deref(),
-                )
-            }
+            )
+            .map(|(path, meta)| CompletedBackup::Normal { path, meta }),
+            InstantBackupType::CommittedLog { keyspace_id } => committed_log::backup(
+                self.config.dfs.clone(),
+                self.config.timeout.0,
+                keyspace_id,
+                self.pd_client.as_ref(),
+                backup_ts,
+            )
+            .map(|path| CompletedBackup::CommittedLog { path }),
         };
         self.handle_backup_result(backup_ts, res, batch);
     }
@@ -482,33 +524,41 @@ impl BackupRunner {
     fn handle_backup_result(
         &mut self,
         backup_ts: u64,
-        res: Result<(String, ClusterBackupMeta)>,
+        res: Result<CompletedBackup>,
         batch: BackupBatch,
     ) {
+        let batch_size = batch.reqs.len();
         match res {
-            Ok((backup_path, backup_meta)) => {
-                info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
-                self.last_backup_ts = backup_ts;
-                let safe_ts = backup_meta.safe_ts;
-                if self.periodic_backup_enabled() {
-                    if batch.backup_type == InstantBackupType::Normal {
-                        self.last_backup_meta = Some(backup_meta);
+            Ok(completed) => {
+                let output = match completed {
+                    CompletedBackup::Normal { path, meta } => {
+                        info!("backup succeeded"; "path" => ?path, "meta" => %meta);
+                        let safe_ts = meta.safe_ts;
+                        if self.periodic_lightweight_backup_enabled() {
+                            self.last_backup_meta = Some(meta);
+                            self.try_update_service_safe_point(backup_ts);
+                        }
+                        self.last_backup_ts = backup_ts;
+                        BackupOutput::Normal(Arc::new(InstantBackupResult {
+                            backup_file: IncrementalBackupFile::from_backup_ts(backup_ts),
+                            backup_ts,
+                            safe_ts,
+                        }))
                     }
-                    self.try_update_service_safe_point(backup_ts);
-                }
-
-                NATIVE_BR_BACKUP_SUCCESS.inc();
-                NATIVE_BR_BACKUP_BATCH_SIZE.observe(batch.reqs.len() as f64);
-                let backup_file = IncrementalBackupFile::from_backup_ts(backup_ts);
-
-                let backup_result = Arc::new(InstantBackupResult {
-                    backup_file,
-                    backup_ts,
-                    safe_ts,
-                });
+                    CompletedBackup::CommittedLog { path } => {
+                        info!("committed-log backup succeeded"; "path" => ?path);
+                        self.last_committed_log_backup_ts = backup_ts;
+                        BackupOutput::CommittedLog(Arc::new(CommittedLogBackupResult {
+                            backup_name: IncrementalBackupFile::from_backup_ts(backup_ts)
+                                .into_name(),
+                        }))
+                    }
+                };
                 for req in batch.reqs {
-                    req.cb(Ok(backup_result.clone()));
+                    req.complete(output.clone());
                 }
+                NATIVE_BR_BACKUP_SUCCESS.inc();
+                NATIVE_BR_BACKUP_BATCH_SIZE.observe(batch_size as f64);
             }
             Err(err) => {
                 NATIVE_BR_BACKUP_ERROR.inc();
@@ -518,7 +568,7 @@ impl BackupRunner {
                     "err" => ?err);
                 let err = SharedError::from(err);
                 for req in batch.reqs {
-                    req.cb(Err(err.clone()));
+                    req.fail(err.clone());
                 }
             }
         }
@@ -533,6 +583,13 @@ impl BackupRunner {
 
     fn periodic_backup_enabled(&self) -> bool {
         !self.periodic_backup.interval().is_zero()
+    }
+
+    fn periodic_lightweight_backup_enabled(&self) -> bool {
+        matches!(
+            self.periodic_backup,
+            PeriodicBackup::Lightweight { interval } if !interval.is_zero()
+        )
     }
 }
 
@@ -592,11 +649,11 @@ impl RunnableWithTimer for BackupRunner {
 
 struct BackupRequest {
     backup_type: InstantBackupType,
-    cb: Option<InstantBackupCallback>,
+    cb: Option<BackupCallback>,
 }
 
 impl BackupRequest {
-    fn new(backup_type: InstantBackupType, cb: InstantBackupCallback) -> Self {
+    fn new(backup_type: InstantBackupType, cb: BackupCallback) -> Self {
         Self {
             backup_type,
             cb: Some(cb),
@@ -610,9 +667,15 @@ impl BackupRequest {
         }
     }
 
-    fn cb(mut self, res: SharedResult<Arc<InstantBackupResult>>) {
+    fn fail(mut self, err: SharedError) {
         if let Some(cb) = self.cb.take() {
-            cb(res);
+            cb(Err(err));
+        }
+    }
+
+    fn complete(mut self, output: BackupOutput) {
+        if let Some(cb) = self.cb.take() {
+            cb(Ok(output));
         }
     }
 }
@@ -632,6 +695,16 @@ struct BackupBatch {
     backup_type: InstantBackupType,
     backup_ts: u64,
     backup_time: Instant,
+}
+
+enum CompletedBackup {
+    Normal {
+        path: String,
+        meta: ClusterBackupMeta,
+    },
+    CommittedLog {
+        path: String,
+    },
 }
 
 #[cfg(test)]

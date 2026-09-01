@@ -89,7 +89,6 @@ file_system = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 rstest = { workspace = true }
 security = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 test_pd_client = { workspace = true }
 test_util = { workspace = true }

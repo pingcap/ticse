@@ -54,7 +54,6 @@ message StoreBackupMeta {
     // The estimated size each keyspace used.
     map<uint32, BackupSize> keyspace_size = 7;
     bool has_missing_commit_record = 8;
-    repeated RegionExportState region_exports = 9;
 }
 
 message BackupSize {
@@ -153,6 +152,7 @@ message RaftEntrySegment {
 }
 
 message CommittedLogBackupMeta {
-    ClusterBackupMeta cluster_meta = 1;
-    repeated RegionExportState regions = 2;
+    uint64 cluster_id = 1;
+    uint64 backup_ts = 2;
+    repeated RegionExportState regions = 3;
 }

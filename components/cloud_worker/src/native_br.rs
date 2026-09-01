@@ -2381,15 +2381,17 @@ pub mod v1x {
                         target_keyspace_id,
                         &backup_name,
                         Some(working_path),
-                        dfs,
-                        restore_cfg,
-                        pd_cli,
-                        Some(pd_control),
+                        committed_log::CommittedLogRestoreContext {
+                            dfs,
+                            config: restore_cfg,
+                            pd_client: pd_cli,
+                            pd_control: Some(pd_control),
+                            master_key: Some(br_cx.master_key.clone()),
+                            object_cache: br_cx.object_cache.clone(),
+                            limiter,
+                        },
                         &br_cx.runtime,
-                        Some(br_cx.master_key.clone()),
                         reporter,
-                        br_cx.object_cache.clone(),
-                        limiter,
                     )
                 })
                 .await
@@ -3542,7 +3544,7 @@ pub mod v1x {
             .instant_committed_log_backup_with_retry(req.keyspace_id, timeout)
             .await?;
         Ok(CreateCommittedLogBackupResponse {
-            backup_name: backup.backup_file.name().to_owned(),
+            backup_name: backup.backup_name.clone(),
         })
     }
 

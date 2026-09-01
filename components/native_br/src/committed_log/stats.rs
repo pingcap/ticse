@@ -18,10 +18,10 @@ use rfstore::store::{
 };
 
 use super::{
-    COMMITTED_LOG_RESTORE_STORE_ID, committed_log_error, decode_committed_log_backup_meta,
-    segment_id_from_object_key, select_baseline,
+    COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_RESTORE_STORE_ID, committed_log_error,
+    decode_committed_log_backup_meta, segment_id_from_object_key, select_baseline,
 };
-use crate::{backup::COMMITTED_LOG_BACKUP_DIR, error::Result};
+use crate::error::Result;
 
 const LIST_PAGE_SIZE: u32 = 1_000;
 

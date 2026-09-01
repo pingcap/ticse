@@ -5,6 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -12,12 +13,14 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
 use collections::HashMap as TiKvHashMap;
 use engine_traits::GetObjectOptions;
+use http::Request;
+use hyper::Body;
 use kvengine::{
     ShardMeta,
-    dfs::{Dfs, FileType},
+    dfs::{DFSConfig, Dfs, FileType, new_dfs_from_config},
 };
-use kvproto::metapb;
-use pd_client::{PdClient, pd_control::PdControl};
+use kvproto::metapb::{self, Store};
+use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash};
 use protobuf::Message;
 use raft::eraftpb;
 use rfenginepb::{
@@ -30,13 +33,16 @@ use rfstore::store::{
     worker::raft_log_export::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, restore_entry},
     write_synthetic_recovery_peer,
 };
-use slog_global::info;
+use security::SecurityManager;
+use slog_global::{info, warn};
 use tempfile::Builder as TempDirBuilder;
+use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
 use crate::{
-    backup::committed_log_backup_file_full_path,
+    backup::backup_file_full_path_in,
+    common::send_request_to_store,
     error::{Error, Result},
     limiter::ThroughputLimiter,
     metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
@@ -51,8 +57,99 @@ mod stats;
 
 pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
 
+pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
 /// Store ID used by the temporary rfengine built for committed-log restore.
 pub const COMMITTED_LOG_RESTORE_STORE_ID: u64 = 1;
+
+fn committed_log_backup_file_full_path(
+    prefix: String,
+    name: String,
+    backup_ts: Option<u64>,
+) -> String {
+    backup_file_full_path_in(prefix, COMMITTED_LOG_BACKUP_DIR, name, backup_ts)
+}
+
+/// Collects one committed-log checkpoint and publishes its manifest.
+pub(crate) fn backup(
+    dfs_config: DFSConfig,
+    timeout: Duration,
+    keyspace_id: u32,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+) -> Result<String> {
+    let begin = Instant::now();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("committed-log-backup")
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dfs = new_dfs_from_config(dfs_config);
+    let stores = get_all_stores_except_tiflash(pd_client)?;
+    let cluster_id = pd_client.get_cluster_id()?;
+    let candidates = runtime.block_on(backup_stores(cluster_id, pd_client, stores, timeout))?;
+    let backup_key = runtime.block_on(publish_committed_log_backup_meta(
+        dfs.as_ref(),
+        cluster_id,
+        backup_ts,
+        candidates,
+        keyspace_id,
+    ))?;
+    info!(
+        "committed-log backup cluster_id:{}, keyspace_id:{}, backup_ts:{}, path:{}",
+        cluster_id, keyspace_id, backup_ts, backup_key,
+    );
+    info!("committed-log backup done"; "takes" => ?begin.saturating_elapsed());
+    Ok(backup_key)
+}
+
+async fn backup_stores(
+    cluster_id: u64,
+    pd_client: &dyn PdClient,
+    stores: Vec<Store>,
+    timeout: Duration,
+) -> Result<Vec<RegionExportState>> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for store in stores {
+        let security_mgr = pd_client.get_security_mgr();
+        tasks.spawn(async move {
+            let result = backup_store(cluster_id, &store, &security_mgr, timeout).await;
+            (store.id, result)
+        });
+    }
+
+    let mut candidates = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        let (store_id, result) = result.map_err(|err| {
+            Error::BackupError(format!("committed-log backup store task failed: {err:?}"))
+        })?;
+        match result {
+            Ok(states) => candidates.extend(states),
+            Err(err) => warn!("committed-log backup store failed";
+                "store" => store_id, "err" => ?err),
+        }
+    }
+    Ok(candidates)
+}
+
+async fn backup_store(
+    cluster_id: u64,
+    store: &Store,
+    security_mgr: &SecurityManager,
+    timeout: Duration,
+) -> Result<Vec<RegionExportState>> {
+    let uri = security_mgr
+        .build_uri(format!("{}/committed-log/backup", &store.status_address))
+        .unwrap();
+    let req = Request::post(uri.clone())
+        .body(Body::from(cluster_id.to_string()))
+        .unwrap();
+    let client = security_mgr.http_client(hyper::Client::builder())?;
+    let (_, resp) = send_request_to_store(req, store, &client, timeout).await?;
+    let mut meta = CommittedLogBackupMeta::new();
+    meta.merge_from_bytes(&resp).unwrap();
+    Ok(meta.take_regions().into_vec())
+}
 
 fn select_baseline<'a>(
     baselines: &'a [RaftLogBaseline],
@@ -186,10 +283,8 @@ fn validate_region_tree(meta: &CommittedLogBackupMeta) -> Result<()> {
 
 /// Validates a self-contained committed-log backup meta.
 pub fn validate_committed_log_backup_meta(meta: &CommittedLogBackupMeta) -> Result<()> {
-    if !meta.has_cluster_meta() || meta.get_cluster_meta().cluster_id == 0 {
-        return Err(committed_log_error(
-            "manifest has no valid cluster metadata",
-        ));
+    if meta.cluster_id == 0 {
+        return Err(committed_log_error("manifest has no valid cluster ID"));
     }
     validate_region_tree(meta)
 }
@@ -517,7 +612,7 @@ fn replay_listed_segments(
     meta: &CommittedLogBackupMeta,
     mut report_progress: impl FnMut(u64, u64),
 ) -> Result<()> {
-    let cluster_id = meta.get_cluster_meta().cluster_id;
+    let cluster_id = meta.cluster_id;
     let minimum_segment_id = meta
         .regions
         .iter()
@@ -651,15 +746,11 @@ fn materialize_raft_log_engine_with_progress(
 /// transiently incomplete split or merge therefore fails the build and can be
 /// retried without publishing partial metadata.
 pub(crate) fn build_committed_log_backup_meta(
-    mut cluster_meta: ClusterBackupMeta,
+    candidates: Vec<RegionExportState>,
+    cluster_id: u64,
+    backup_ts: u64,
     keyspace_id: u32,
 ) -> Result<CommittedLogBackupMeta> {
-    let candidates = cluster_meta
-        .stores
-        .iter()
-        .flat_map(|store| store.region_exports.iter().cloned())
-        .collect::<Vec<_>>();
-
     let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
     let selected =
         select_region_tree(candidates, &keyspace_start, &keyspace_end).ok_or_else(|| {
@@ -669,25 +760,23 @@ pub(crate) fn build_committed_log_backup_meta(
         })?;
 
     let mut meta = CommittedLogBackupMeta::new();
+    meta.cluster_id = cluster_id;
+    meta.backup_ts = backup_ts;
     for state in selected {
         meta.regions.push(state);
     }
-    for store in cluster_meta.mut_stores().iter_mut() {
-        store.clear_region_exports();
-    }
-    meta.set_cluster_meta(cluster_meta);
     Ok(meta)
 }
 
 /// Builds and publishes one self-contained committed-log backup meta.
 pub(crate) async fn publish_committed_log_backup_meta(
     dfs: &dyn Dfs,
-    cluster_meta: ClusterBackupMeta,
+    cluster_id: u64,
+    backup_ts: u64,
+    candidates: Vec<RegionExportState>,
     keyspace_id: u32,
-    name: String,
-) -> Result<(String, CommittedLogBackupMeta)> {
-    let backup_ts = cluster_meta.backup_ts;
-    let meta = build_committed_log_backup_meta(cluster_meta, keyspace_id)?;
+) -> Result<String> {
+    let meta = build_committed_log_backup_meta(candidates, cluster_id, backup_ts, keyspace_id)?;
     let first_region = &meta.regions[0];
     let mut min_base_segment_id = first_region.base_segment_id;
     let mut max_end_segment_id = first_region.end_segment_id;
@@ -699,7 +788,7 @@ pub(crate) async fn publish_committed_log_backup_meta(
         min_exported_index = min_exported_index.min(region.exported_index);
         max_exported_index = max_exported_index.max(region.exported_index);
     }
-    let key = committed_log_backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
+    let key = committed_log_backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
     let data = Bytes::from(meta.write_to_bytes().unwrap());
     let manifest_size = data.len();
     dfs.put_object(key.clone(), data, key.clone()).await?;
@@ -713,7 +802,7 @@ pub(crate) async fn publish_committed_log_backup_meta(
         "min_exported_index" => min_exported_index,
         "max_exported_index" => max_exported_index,
         "manifest_size" => manifest_size);
-    Ok((key, meta))
+    Ok(key)
 }
 
 /// Loads one self-contained committed-log backup meta.
@@ -740,26 +829,30 @@ fn decode_committed_log_backup_meta(data: &[u8]) -> Result<CommittedLogBackupMet
     Ok(meta)
 }
 
+/// Shared infrastructure required to restore a committed-log backup.
+pub struct CommittedLogRestoreContext {
+    pub dfs: Arc<dyn Dfs>,
+    pub config: RestoreConfig,
+    pub pd_client: Arc<dyn PdClient>,
+    pub pd_control: Option<PdControl>,
+    pub master_key: Option<MasterKey>,
+    pub object_cache: Option<ObjectCache>,
+    pub limiter: Option<Arc<ThroughputLimiter>>,
+}
+
 /// Restores one keyspace from a self-contained committed-log backup meta.
 ///
 /// Segment replay first creates a bounded temporary rfengine. The remaining
 /// lock resolution, flush, region alignment, snapshot delivery, and file
 /// retention stages are shared with normal native BR restoration.
-#[allow(clippy::too_many_arguments)]
 pub fn restore_keyspace_from_committed_log(
     keyspace_id: u32,
     target_keyspace_id: u32,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    dfs: Arc<dyn Dfs>,
-    config: RestoreConfig,
-    pd_client: Arc<dyn PdClient>,
-    pd_control: Option<PdControl>,
+    context: CommittedLogRestoreContext,
     runtime: &Runtime,
-    master_key: Option<MasterKey>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
-    object_cache: Option<ObjectCache>,
-    limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
     if target_keyspace_id != keyspace_id
         && (ApiV2::is_default_keyspace(keyspace_id)
@@ -783,9 +876,9 @@ pub fn restore_keyspace_from_committed_log(
     };
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    let mut backup_meta = load_committed_log_backup_meta(dfs.as_ref(), backup_name)?;
+    let backup_meta = load_committed_log_backup_meta(context.dfs.as_ref(), backup_name)?;
     validate_committed_log_backup_meta(&backup_meta)?;
-    let backup_ts = backup_meta.get_cluster_meta().backup_ts;
+    let backup_ts = backup_meta.backup_ts;
 
     let engine_dir = TempDirBuilder::new()
         .prefix("committed-log-rfengine")
@@ -793,7 +886,7 @@ pub fn restore_keyspace_from_committed_log(
         .map_err(|err| Error::Other(Box::new(err)))?;
     reporter.report_step(RestoreStep::ReplayCommittedLog);
     let raft_engine = materialize_raft_log_engine_with_progress(
-        dfs.as_ref(),
+        context.dfs.as_ref(),
         &backup_meta,
         engine_dir.path(),
         |finished, total| {
@@ -814,17 +907,19 @@ pub fn restore_keyspace_from_committed_log(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let cluster_meta = backup_meta.take_cluster_meta();
+    let mut cluster_meta = ClusterBackupMeta::new();
+    cluster_meta.cluster_id = backup_meta.cluster_id;
+    cluster_meta.backup_ts = backup_ts;
 
     reporter.report_step(RestoreStep::ExtractBackupShards);
     let mut cluster = BackupCluster::new_opt(BackupClusterOptions {
         cluster_meta,
         path: working_path,
-        pd_client: pd_client.clone(),
-        pd_control,
-        dfs,
-        restore_conf: config.clone(),
-        object_cache,
+        pd_client: context.pd_client,
+        pd_control: context.pd_control,
+        dfs: context.dfs,
+        restore_conf: context.config.clone(),
+        object_cache: context.object_cache,
         rfengine_cache: None,
         keyspace_id,
         target_keyspace_id,
@@ -837,10 +932,18 @@ pub fn restore_keyspace_from_committed_log(
         prebuilt_raft_engines: Some(raft_engines),
         prebuilt_txn_chunk_ids: Some(prebuilt_txn_chunk_ids),
         logical_replay_only: true,
-        master_key,
+        master_key: context.master_key,
     })?;
 
-    resolve_flush_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter, None, None)
+    resolve_flush_and_restore_cluster(
+        &mut cluster,
+        context.config,
+        runtime,
+        reporter,
+        context.limiter,
+        None,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -975,10 +1078,8 @@ mod tests {
         region_state.base_segment_id = 10;
         region_state.end_segment_id = 12;
         region_state.exported_index = exported_index;
-        let mut cluster_meta = ClusterBackupMeta::new();
-        cluster_meta.cluster_id = 1;
         let mut backup_meta = CommittedLogBackupMeta::new();
-        backup_meta.set_cluster_meta(cluster_meta);
+        backup_meta.cluster_id = 1;
         backup_meta.regions.push(region_state);
         (backup_meta, baseline)
     }

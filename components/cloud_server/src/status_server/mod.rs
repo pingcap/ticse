@@ -64,6 +64,7 @@ use raftstore::{RegionInfo, RegionInfoAccessor, coprocessor::RegionInfoProvider}
 use rfengine::{
     Error, RAFT_TRUNCATED_STATE_KEY, RfEngine, WriteBatch, load_store_ident, raft_state_key,
 };
+use rfenginepb::CommittedLogBackupMeta;
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
@@ -3257,7 +3258,7 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let backup_config: serde_json::Result<rfstore::store::BackupConfig> =
+        let backup_config: serde_json::Result<rfengine::BackupConfig> =
             serde_json::from_slice(&body);
         if backup_config.is_err() {
             return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body"));
@@ -3265,33 +3266,21 @@ impl StatusServer {
         let backup_config = backup_config.unwrap();
 
         // Check if lightweight backup enabled.
-        if backup_config.is_lightweight() && !ctx.rfengine.is_lightweight_backup_enabled() {
+        if backup_config.lightweight && !ctx.rfengine.is_lightweight_backup_enabled() {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
                 "lightweight backup not enabled",
             ));
         }
 
-        let cluster_id = backup_config.cluster_id();
-        let mut store_ident = StoreIdent::default();
-        let data = ctx
-            .rfengine
-            .get_state(0, rfengine::STORE_IDENT_KEY)
-            .unwrap_or_default();
-        store_ident.merge_from_bytes(data.chunk()).unwrap();
-        if store_ident.cluster_id != cluster_id {
-            warn!(
-                "{}: backup id mismatch expect {:?}, got {}",
-                store_ident.store_id, store_ident.cluster_id, cluster_id
-            );
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "cluster id mismatch",
-            ));
-        }
+        let store_id =
+            match Self::validate_backup_cluster_id(&ctx.rfengine, backup_config.cluster_id) {
+                Ok(store_id) => store_id,
+                Err(response) => return Ok(response),
+            };
 
         let (wait_backup_ts_ok, wait_backup_ts_dur) =
-            if let Some(backup_ts) = backup_config.backup_ts() {
+            if let Some(backup_ts) = backup_config.backup_ts {
                 if let Err(e) = ctx
                     .concurrency_manager
                     .update_max_ts(backup_ts.into(), "status_server_backup")
@@ -3314,15 +3303,11 @@ impl StatusServer {
             } else {
                 (true, None)
             };
-        Ok(
-            match rfstore::store::backup(
-                &ctx.rfengine,
-                ctx.router.clone(),
-                ctx.region_info_accessor.clone(),
-                backup_config,
-            )
-            .await
-            {
+        let (callback, future) = paired_future_callback();
+        ctx.rfengine
+            .backup(rfengine::BackupTask::new(callback, backup_config));
+        Ok(match future.await {
+            Ok(result) => match result {
                 Ok(mut meta) => {
                     info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     estimate_backup_size_by(&ctx.kvengine, meta.mut_keyspace_size());
@@ -3332,10 +3317,77 @@ impl StatusServer {
                         .unwrap()
                 }
                 Err(err) => {
-                    error!("{}: backup failed {:?}", store_ident.store_id, &err);
+                    error!("{}: backup failed {:?}", store_id, &err);
                     make_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Internal Server Error {}", err),
+                    )
+                }
+            },
+            Err(err) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to wait for rfengine backup: {err}"),
+            ),
+        })
+    }
+
+    fn validate_backup_cluster_id(
+        engine: &RfEngine,
+        cluster_id: u64,
+    ) -> std::result::Result<u64, Response<Body>> {
+        let mut store_ident = StoreIdent::default();
+        let data = engine
+            .get_state(0, rfengine::STORE_IDENT_KEY)
+            .unwrap_or_default();
+        store_ident.merge_from_bytes(data.chunk()).unwrap();
+        if store_ident.cluster_id == cluster_id {
+            return Ok(store_ident.store_id);
+        }
+        warn!(
+            "{}: backup id mismatch expect {:?}, got {}",
+            store_ident.store_id, store_ident.cluster_id, cluster_id
+        );
+        Err(make_response(
+            StatusCode::BAD_REQUEST,
+            "cluster id mismatch",
+        ))
+    }
+
+    async fn backup_committed_log(
+        req: Request<Body>,
+        ctx: StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let cluster_id = match serde_json::from_slice(&body) {
+            Ok(cluster_id) => cluster_id,
+            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
+        };
+        let store_id = match Self::validate_backup_cluster_id(&ctx.rfengine, cluster_id) {
+            Ok(store_id) => store_id,
+            Err(response) => return Ok(response),
+        };
+        Ok(
+            match rfstore::store::collect_committed_log_export_states(
+                &ctx.rfengine,
+                ctx.router.clone(),
+                ctx.region_info_accessor.clone(),
+            )
+            .await
+            {
+                Ok(states) => {
+                    let mut meta = CommittedLogBackupMeta::new();
+                    meta.set_regions(states.into());
+                    info!("{}: committed-log backup finished", store_id;
+                    "region_count" => meta.regions.len());
+                    Response::builder()
+                        .body(Body::from(meta.write_to_bytes().unwrap()))
+                        .unwrap()
+                }
+                Err(err) => {
+                    error!("{}: committed-log backup failed {:?}", store_id, &err);
+                    make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Internal Server Error {err}"),
                     )
                 }
             },
@@ -4470,6 +4522,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(req, ctx).await
+                            }
+                            (Method::POST, "/committed-log/backup") => {
+                                Self::backup_committed_log(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await

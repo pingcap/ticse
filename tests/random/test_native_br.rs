@@ -128,9 +128,8 @@ pub(crate) fn create_periodic_committed_log_backups(
             let mut backups = backups.into_iter().collect::<Vec<_>>();
             backups.sort_unstable_by(|(lhs_name, lhs_meta), (rhs_name, rhs_meta)| {
                 lhs_meta
-                    .get_cluster_meta()
                     .backup_ts
-                    .cmp(&rhs_meta.get_cluster_meta().backup_ts)
+                    .cmp(&rhs_meta.backup_ts)
                     .then_with(|| lhs_name.cmp(rhs_name))
             });
             return backups;
@@ -237,8 +236,7 @@ pub(crate) fn spawn_committed_log_restore(
             COMMITTED_LOG_BACKUP_COUNTER.fetch_add(backups.len(), Ordering::Relaxed);
             let (backup_name, last_backup) = backups.last().unwrap();
             let backup_name = backup_name.clone();
-            let mut expected = keyspace_manager
-                .backup_keyspace(keyspace_id, last_backup.get_cluster_meta().backup_ts);
+            let mut expected = keyspace_manager.backup_keyspace(keyspace_id, last_backup.backup_ts);
             expected.backup_name = Some(backup_name.clone());
             let (target_keyspace_id, target_lock_guard) = runtime.block_on(create_new_keyspace(
                 &pd_client,
@@ -257,15 +255,17 @@ pub(crate) fn spawn_committed_log_restore(
                 target_keyspace_id,
                 &backup_name,
                 None,
-                dfs.clone(),
-                restore_config.clone(),
-                pd_client.clone(),
-                None,
+                committed_log::CommittedLogRestoreContext {
+                    dfs: dfs.clone(),
+                    config: restore_config.clone(),
+                    pd_client: pd_client.clone(),
+                    pd_control: None,
+                    master_key: None,
+                    object_cache: None,
+                    limiter: None,
+                },
                 &runtime,
-                None,
                 reporter.clone(),
-                None,
-                None,
             )
             .unwrap();
             assert_eq!(restored.keyspace_id, keyspace_id);

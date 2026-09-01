@@ -1208,7 +1208,6 @@ pub struct StoreBackupMeta {
     pub offset: u64,
     pub keyspace_size: ::std::collections::HashMap<u32, BackupSize>,
     pub has_missing_commit_record: bool,
-    pub region_exports: ::protobuf::RepeatedField<RegionExportState>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1382,31 +1381,6 @@ impl StoreBackupMeta {
     pub fn set_has_missing_commit_record(&mut self, v: bool) {
         self.has_missing_commit_record = v;
     }
-
-    // repeated .rfpb.RegionExportState region_exports = 9;
-
-
-    pub fn get_region_exports(&self) -> &[RegionExportState] {
-        &self.region_exports
-    }
-    pub fn clear_region_exports(&mut self) {
-        self.region_exports.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_region_exports(&mut self, v: ::protobuf::RepeatedField<RegionExportState>) {
-        self.region_exports = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_region_exports(&mut self) -> &mut ::protobuf::RepeatedField<RegionExportState> {
-        &mut self.region_exports
-    }
-
-    // Take field
-    pub fn take_region_exports(&mut self) -> ::protobuf::RepeatedField<RegionExportState> {
-        ::std::mem::replace(&mut self.region_exports, ::protobuf::RepeatedField::new())
-    }
 }
 
 impl ::protobuf::Message for StoreBackupMeta {
@@ -1417,11 +1391,6 @@ impl ::protobuf::Message for StoreBackupMeta {
             }
         };
         for v in &self.wal_chunks {
-            if !v.is_initialized() {
-                return false;
-            }
-        };
-        for v in &self.region_exports {
             if !v.is_initialized() {
                 return false;
             }
@@ -1477,9 +1446,6 @@ impl ::protobuf::Message for StoreBackupMeta {
                     let tmp = is.read_bool()?;
                     self.has_missing_commit_record = tmp;
                 },
-                9 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.region_exports)?;
-                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -1516,10 +1482,6 @@ impl ::protobuf::Message for StoreBackupMeta {
         if self.has_missing_commit_record != false {
             my_size += 2;
         }
-        for value in &self.region_exports {
-            let len = value.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
-        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1552,11 +1514,6 @@ impl ::protobuf::Message for StoreBackupMeta {
         if self.has_missing_commit_record != false {
             os.write_bool(8, self.has_missing_commit_record)?;
         }
-        for v in &self.region_exports {
-            os.write_tag(9, ::protobuf::wire_format::WireTypeLengthDelimited)?;
-            os.write_raw_varint32(v.get_cached_size())?;
-            v.write_to_with_cached_sizes(os)?;
-        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -1639,11 +1596,6 @@ impl ::protobuf::Message for StoreBackupMeta {
                     |m: &StoreBackupMeta| { &m.has_missing_commit_record },
                     |m: &mut StoreBackupMeta| { &mut m.has_missing_commit_record },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExportState>>(
-                    "region_exports",
-                    |m: &StoreBackupMeta| { &m.region_exports },
-                    |m: &mut StoreBackupMeta| { &mut m.region_exports },
-                ));
                 ::protobuf::reflect::MessageDescriptor::new::<StoreBackupMeta>(
                     "StoreBackupMeta",
                     fields,
@@ -1674,7 +1626,6 @@ impl ::protobuf::Clear for StoreBackupMeta {
         self.offset = 0;
         self.keyspace_size.clear();
         self.has_missing_commit_record = false;
-        self.region_exports.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1692,7 +1643,6 @@ impl ::protobuf::PbPrint for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.offset, "offset", buf);
         ::protobuf::PbPrint::fmt(&self.keyspace_size, "keyspace_size", buf);
         ::protobuf::PbPrint::fmt(&self.has_missing_commit_record, "has_missing_commit_record", buf);
-        ::protobuf::PbPrint::fmt(&self.region_exports, "region_exports", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1711,7 +1661,6 @@ impl ::std::fmt::Debug for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.offset, "offset", &mut s);
         ::protobuf::PbPrint::fmt(&self.keyspace_size, "keyspace_size", &mut s);
         ::protobuf::PbPrint::fmt(&self.has_missing_commit_record, "has_missing_commit_record", &mut s);
-        ::protobuf::PbPrint::fmt(&self.region_exports, "region_exports", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5584,7 +5533,8 @@ impl ::protobuf::reflect::ProtobufValue for RaftEntrySegment {
 #[derive(PartialEq,Clone,Default)]
 pub struct CommittedLogBackupMeta {
     // message fields
-    pub cluster_meta: ::protobuf::SingularPtrField<ClusterBackupMeta>,
+    pub cluster_id: u64,
+    pub backup_ts: u64,
     pub regions: ::protobuf::RepeatedField<RegionExportState>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -5602,40 +5552,37 @@ impl CommittedLogBackupMeta {
         ::std::default::Default::default()
     }
 
-    // .rfpb.ClusterBackupMeta cluster_meta = 1;
+    // uint64 cluster_id = 1;
 
 
-    pub fn get_cluster_meta(&self) -> &ClusterBackupMeta {
-        self.cluster_meta.as_ref().unwrap_or_else(|| ClusterBackupMeta::default_instance())
+    pub fn get_cluster_id(&self) -> u64 {
+        self.cluster_id
     }
-    pub fn clear_cluster_meta(&mut self) {
-        self.cluster_meta.clear();
-    }
-
-    pub fn has_cluster_meta(&self) -> bool {
-        self.cluster_meta.is_some()
+    pub fn clear_cluster_id(&mut self) {
+        self.cluster_id = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_cluster_meta(&mut self, v: ClusterBackupMeta) {
-        self.cluster_meta = ::protobuf::SingularPtrField::some(v);
+    pub fn set_cluster_id(&mut self, v: u64) {
+        self.cluster_id = v;
     }
 
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_cluster_meta(&mut self) -> &mut ClusterBackupMeta {
-        if self.cluster_meta.is_none() {
-            self.cluster_meta.set_default();
-        }
-        self.cluster_meta.as_mut().unwrap()
+    // uint64 backup_ts = 2;
+
+
+    pub fn get_backup_ts(&self) -> u64 {
+        self.backup_ts
+    }
+    pub fn clear_backup_ts(&mut self) {
+        self.backup_ts = 0;
     }
 
-    // Take field
-    pub fn take_cluster_meta(&mut self) -> ClusterBackupMeta {
-        self.cluster_meta.take().unwrap_or_else(|| ClusterBackupMeta::new())
+    // Param is passed by value, moved
+    pub fn set_backup_ts(&mut self, v: u64) {
+        self.backup_ts = v;
     }
 
-    // repeated .rfpb.RegionExportState regions = 2;
+    // repeated .rfpb.RegionExportState regions = 3;
 
 
     pub fn get_regions(&self) -> &[RegionExportState] {
@@ -5663,11 +5610,6 @@ impl CommittedLogBackupMeta {
 
 impl ::protobuf::Message for CommittedLogBackupMeta {
     fn is_initialized(&self) -> bool {
-        for v in &self.cluster_meta {
-            if !v.is_initialized() {
-                return false;
-            }
-        };
         for v in &self.regions {
             if !v.is_initialized() {
                 return false;
@@ -5681,9 +5623,20 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
             let (field_number, wire_type) = is.read_tag_unpack()?;
             match field_number {
                 1 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.cluster_meta)?;
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.cluster_id = tmp;
                 },
                 2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.backup_ts = tmp;
+                },
+                3 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.regions)?;
                 },
                 _ => {
@@ -5698,9 +5651,11 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
-        if let Some(ref v) = self.cluster_meta.as_ref() {
-            let len = v.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        if self.cluster_id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.cluster_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.backup_ts != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.backup_ts, ::protobuf::wire_format::WireTypeVarint);
         }
         for value in &self.regions {
             let len = value.compute_size();
@@ -5712,13 +5667,14 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        if let Some(ref v) = self.cluster_meta.as_ref() {
-            os.write_tag(1, ::protobuf::wire_format::WireTypeLengthDelimited)?;
-            os.write_raw_varint32(v.get_cached_size())?;
-            v.write_to_with_cached_sizes(os)?;
+        if self.cluster_id != 0 {
+            os.write_uint64(1, self.cluster_id)?;
+        }
+        if self.backup_ts != 0 {
+            os.write_uint64(2, self.backup_ts)?;
         }
         for v in &self.regions {
-            os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
@@ -5764,10 +5720,15 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<ClusterBackupMeta>>(
-                    "cluster_meta",
-                    |m: &CommittedLogBackupMeta| { &m.cluster_meta },
-                    |m: &mut CommittedLogBackupMeta| { &mut m.cluster_meta },
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "cluster_id",
+                    |m: &CommittedLogBackupMeta| { &m.cluster_id },
+                    |m: &mut CommittedLogBackupMeta| { &mut m.cluster_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "backup_ts",
+                    |m: &CommittedLogBackupMeta| { &m.backup_ts },
+                    |m: &mut CommittedLogBackupMeta| { &mut m.backup_ts },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExportState>>(
                     "regions",
@@ -5796,7 +5757,8 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
 
 impl ::protobuf::Clear for CommittedLogBackupMeta {
     fn clear(&mut self) {
-        self.cluster_meta.clear();
+        self.cluster_id = 0;
+        self.backup_ts = 0;
         self.regions.clear();
         self.unknown_fields.clear();
     }
@@ -5807,7 +5769,8 @@ impl ::protobuf::PbPrint for CommittedLogBackupMeta {
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.cluster_meta, "cluster_meta", buf);
+        ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", buf);
+        ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", buf);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", buf);
         if old_len < buf.len() {
           buf.push(' ');
@@ -5819,7 +5782,8 @@ impl ::std::fmt::Debug for CommittedLogBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
-        ::protobuf::PbPrint::fmt(&self.cluster_meta, "cluster_meta", &mut s);
+        ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", &mut s);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", &mut s);
         write!(f, "{}", s)
     }
@@ -5844,67 +5808,66 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01(\x0cB\0:\0\"e\n\x0bRaftLogFile\x12\x15\n\x0bfirst_index\x18\x01\x20\
     \x01(\x04B\0\x12\x14\n\nlast_index\x18\x02\x20\x01(\x04B\0\x12\x13\n\tla\
     st_term\x18\x03\x20\x01(\rB\0\x12\x12\n\x08epoch_id\x18\x04\x20\x01(\rB\
-    \0:\0\"\x9b\x03\n\x0fStoreBackupMeta\x12\x12\n\x08store_id\x18\x01\x20\
+    \0:\0\"\xe8\x02\n\x0fStoreBackupMeta\x12\x12\n\x08store_id\x18\x01\x20\
     \x01(\x04B\0\x12#\n\x08manifest\x18\x02\x20\x01(\x0b2\x0f.rfpb.ChangeSet\
     B\0\x12$\n\nwal_chunks\x18\x03\x20\x03(\x0b2\x0e.rfpb.WalChunkB\0\x12\
     \x1d\n\x13raft_meta_start_off\x18\x04\x20\x01(\x04B\0\x12\x0f\n\x05epoch\
     \x18\x05\x20\x01(\rB\0\x12\x10\n\x06offset\x18\x06\x20\x01(\x04B\0\x12E\
     \n\rkeyspace_size\x18\x07\x20\x03(\x0b2,.rfpb.StoreBackupMeta.keyspace_s\
     ize_MapEntryB\0\x12#\n\x19has_missing_commit_record\x18\x08\x20\x01(\x08\
-    B\0\x121\n\x0eregion_exports\x18\t\x20\x03(\x0b2\x17.rfpb.RegionExportSt\
-    ateB\0\x1aF\n\x16keyspace_size_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\
-    \x1d\n\x05value\x18\x02(\x0b2\x10.rfpb.BackupSize:\x028\x01:\0\"\x1e\n\n\
-    BackupSize\x12\x0e\n\x04size\x18\x01\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\
-    \x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\x13\n\tstart_off\x18\x02\
-    \x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xfb\
-    \x02\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.r\
-    fpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\
-    \x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08alloc_id\x18\x04\
-    \x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\x04B\0\x12G\n\rke\
-    yspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupMeta.keyspace_meta_\
-    MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\x03B\0\x12\x18\n\
-    \x0eis_lightweight\x18\x08\x20\x01(\x08B\0\x12\x17\n\rtolerated_err\x18\
-    \t\x20\x01(\rB\0\x12\x1e\n\x14tolerated_err_stores\x18\n\x20\x03(\x04B\0\
-    \x1a4\n\x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\
-    \x05value\x18\x02(\x0c:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\x11\n\
-    \x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\x20\
-    \x01(\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\tst\
-    art_off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\
-    \x04B\0:\0\"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\
-    \x20\x01(\rB\0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBac\
-    kupFileB\0:\0\"D\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\
-    \x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x02\x20\x01(\rB\0:\0\"\
-    \xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\
-    \x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\
-    \x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_\
-    logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\
-    \x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0\":\n\x0eFileDependency\x12\x13\
-    \n\tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01\
-    (\x04B\0:\0\"\x9e\x02\n\x11RegionExportState\x12\x13\n\tregion_id\x18\
-    \x01\x20\x01(\x04B\0\x12\x19\n\x0fbase_segment_id\x18\x03\x20\x01(\x04B\
-    \0\x12\x18\n\x0eexported_index\x18\x04\x20\x01(\x04B\0\x122\n\x12depende\
-    ncy_objects\x18\x05\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x17\n\r\
-    epoch_version\x18\x06\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x07\x20\
-    \x01(\x0cB\0\x12\x11\n\x07end_key\x18\x08\x20\x01(\x0cB\0\x12\x18\n\x0ee\
-    nd_segment_id\x18\t\x20\x01(\x04B\0\x12.\n$estimated_entry_bytes_since_b\
-    aseline\x18\n\x20\x01(\x04B\0:\0\"\xa3\x01\n\x0fRaftLogBaseline\x12\x13\
-    \n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\
-    \x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\
-    \x07end_key\x18\x04\x20\x01(\x0cB\0\x12\x0f\n\x05index\x18\x05\x20\x01(\
-    \x04B\0\x12\x0e\n\x04term\x18\x06\x20\x01(\x04B\0\x12\x17\n\rsnapshot_da\
-    ta\x18\x07\x20\x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\t\
-    region_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\
-    \x04B\0\x12\x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\
-    \x18\x04\x20\x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\
-    \0\x12\x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"\xbd\x01\n\x10RaftEntry\
-    Segment\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\
-    \x18\x02\x20\x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfp\
-    b.RaftLogBaselineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.Ra\
-    ftEntryRecordB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\n\
-    cluster_id\x18\x06\x20\x01(\x04B\0:\0\"w\n\x16CommittedLogBackupMeta\x12\
-    /\n\x0ccluster_meta\x18\x01\x20\x01(\x0b2\x17.rfpb.ClusterBackupMetaB\0\
-    \x12*\n\x07regions\x18\x02\x20\x03(\x0b2\x17.rfpb.RegionExportStateB\0:\
-    \0B\0b\x06proto3\
+    B\0\x1aF\n\x16keyspace_size_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\x1d\n\
+    \x05value\x18\x02(\x0b2\x10.rfpb.BackupSize:\x028\x01:\0\"\x1e\n\nBackup\
+    Size\x12\x0e\n\x04size\x18\x01\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\x12\
+    \x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\x13\n\tstart_off\x18\x02\x20\
+    \x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xfb\x02\n\
+    \x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.rfpb.St\
+    oreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\x13\n\
+    \tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08alloc_id\x18\x04\x20\
+    \x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\x04B\0\x12G\n\rkeyspa\
+    ce_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupMeta.keyspace_meta_MapE\
+    ntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\x03B\0\x12\x18\n\x0eis\
+    _lightweight\x18\x08\x20\x01(\x08B\0\x12\x17\n\rtolerated_err\x18\t\x20\
+    \x01(\rB\0\x12\x1e\n\x14tolerated_err_stores\x18\n\x20\x03(\x04B\0\x1a4\
+    \n\x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\x05va\
+    lue\x18\x02(\x0c:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\x11\n\x07pee\
+    r_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\x20\x01(\
+    \x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\tstart_o\
+    ff\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\
+    \0\"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\
+    \rB\0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\
+    \0:\0\"D\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\x01(\
+    \x04B\0\x12\x1a\n\x10compression_type\x18\x02\x20\x01(\rB\0:\0\"\xd7\x01\
+    \n\x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\x0b2\x17.\
+    rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.\
+    StoreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_logs_MapEntr\
+    y\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySp\
+    aceBackupMeta:\x028\x01:\0\":\n\x0eFileDependency\x12\x13\n\tfile_type\
+    \x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0:\0\"\
+    \x9e\x02\n\x11RegionExportState\x12\x13\n\tregion_id\x18\x01\x20\x01(\
+    \x04B\0\x12\x19\n\x0fbase_segment_id\x18\x03\x20\x01(\x04B\0\x12\x18\n\
+    \x0eexported_index\x18\x04\x20\x01(\x04B\0\x122\n\x12dependency_objects\
+    \x18\x05\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x17\n\repoch_versi\
+    on\x18\x06\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x07\x20\x01(\x0cB\0\
+    \x12\x11\n\x07end_key\x18\x08\x20\x01(\x0cB\0\x12\x18\n\x0eend_segment_i\
+    d\x18\t\x20\x01(\x04B\0\x12.\n$estimated_entry_bytes_since_baseline\x18\
+    \n\x20\x01(\x04B\0:\0\"\xa3\x01\n\x0fRaftLogBaseline\x12\x13\n\tregion_i\
+    d\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\
+    \0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\
+    \x04\x20\x01(\x0cB\0\x12\x0f\n\x05index\x18\x05\x20\x01(\x04B\0\x12\x0e\
+    \n\x04term\x18\x06\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x07\x20\
+    \x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\
+    \x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\
+    \n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01\
+    (\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04\
+    data\x18\x06\x20\x01(\x0cB\0:\0\"\xbd\x01\n\x10RaftEntrySegment\x12\x11\
+    \n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\
+    \x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftLogBas\
+    elineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.RaftEntryRecor\
+    dB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\ncluster_id\
+    \x18\x06\x20\x01(\x04B\0:\0\"q\n\x16CommittedLogBackupMeta\x12\x14\n\ncl\
+    uster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\
+    \x04B\0\x12*\n\x07regions\x18\x03\x20\x03(\x0b2\x17.rfpb.RegionExportSta\
+    teB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
