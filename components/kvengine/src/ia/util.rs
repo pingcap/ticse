@@ -27,7 +27,10 @@ use crate::{
     IoContext,
     ia::{
         flow_control::{IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF, IaIoRateLimiter},
-        manager::{IaManagerOptions, QueueOptions, validate_cache_capacity_ratio},
+        manager::{
+            IaManagerOptions, QueueOptions, validate_cache_capacity_ratio,
+            validate_cache_capacity_shrink_step,
+        },
         types::SegmentHandle,
     },
     table::{Error, Result, file::LocalFile, get_local_dir},
@@ -320,6 +323,7 @@ const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
+const IA_CACHE_CAPACITY_SHRINK_STEP_DEF: ReadableSize = ReadableSize::gb(4);
 const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const TRANSITION_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(100);
@@ -425,6 +429,7 @@ pub struct IaManagerOptionsBuilder {
     table_meta_mtime_interval: Option<Duration>,
     dynamic_capacity: bool,
     cache_cap_to_total_data_size_ratio: Option<f64>,
+    cache_capacity_shrink_step: Option<ReadableSize>,
 
     disable_sync_read: bool,
     sync_read_concurrency: Option<usize>,
@@ -476,6 +481,13 @@ impl IaManagerOptionsBuilder {
 
     pub fn cache_cap_to_total_data_size_ratio(mut self, ratio: f64) -> Self {
         self.cache_cap_to_total_data_size_ratio = Some(ratio);
+        self
+    }
+
+    /// Set the maximum main-queue capacity decrease per periodic
+    /// reconciliation.
+    pub fn cache_capacity_shrink_step(mut self, step: ReadableSize) -> Self {
+        self.cache_capacity_shrink_step = Some(step);
         self
     }
 
@@ -536,6 +548,10 @@ impl IaManagerOptionsBuilder {
             .cache_cap_to_total_data_size_ratio
             .unwrap_or(IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF);
         validate_cache_capacity_ratio(cache_cap_to_total_data_size_ratio)?;
+        let cache_capacity_shrink_step = self
+            .cache_capacity_shrink_step
+            .unwrap_or(IA_CACHE_CAPACITY_SHRINK_STEP_DEF);
+        validate_cache_capacity_shrink_step(cache_capacity_shrink_step)?;
         let io_rate_limiter_refill_period = self
             .io_rate_limiter_refill_period
             .unwrap_or(IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF);
@@ -572,6 +588,7 @@ impl IaManagerOptionsBuilder {
             table_meta_mtime_interval,
             dynamic_capacity: self.dynamic_capacity,
             cache_cap_to_total_data_size_ratio,
+            cache_capacity_shrink_step,
             disable_sync_read: self.disable_sync_read,
             sync_read_concurrency: self
                 .sync_read_concurrency
@@ -619,6 +636,9 @@ pub struct IaConfig {
     #[online_config(skip)]
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
+    /// Maximum main-queue capacity decrease applied by one periodic
+    /// reconciliation. The small queue uses a proportional step.
+    pub cache_capacity_shrink_step: ReadableSize,
 
     #[online_config(skip)]
     pub disable_sync_read: bool,
@@ -650,6 +670,7 @@ impl Default for IaConfig {
             table_meta_mtime_interval: ReadableDuration(IA_TABLE_META_MTIME_INTERVAL_DEF),
             dynamic_capacity: IA_DYNAMIC_CACHE_CAPACITY_DEF,
             cache_cap_to_total_data_size_ratio: IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF,
+            cache_capacity_shrink_step: IA_CACHE_CAPACITY_SHRINK_STEP_DEF,
             disable_sync_read: false,
             sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
@@ -681,6 +702,7 @@ impl IaConfig {
             .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
             .dynamic_capacity(self.dynamic_capacity)
             .cache_cap_to_total_data_size_ratio(self.cache_cap_to_total_data_size_ratio)
+            .cache_capacity_shrink_step(self.cache_capacity_shrink_step)
             .sync_read(
                 self.disable_sync_read,
                 sync_read_concurrency,
@@ -861,6 +883,10 @@ mod tests {
             IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF
         );
         assert_eq!(
+            options.cache_capacity_shrink_step,
+            IA_CACHE_CAPACITY_SHRINK_STEP_DEF
+        );
+        assert_eq!(
             options.transition_max_throughput,
             TRANSITION_MAX_THROUGHPUT_DEF
         );
@@ -883,5 +909,14 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn test_manager_options_reject_zero_cache_capacity_shrink_step() {
+        let err = IaManagerOptionsBuilder::default()
+            .cache_capacity_shrink_step(ReadableSize(0))
+            .build()
+            .unwrap_err();
+        assert!(err.to_string().contains("cache-capacity-shrink-step"));
     }
 }

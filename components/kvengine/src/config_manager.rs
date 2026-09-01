@@ -17,7 +17,7 @@ use crate::{
     ia::{
         manager::{
             SMALL_QUEUE_MIN_SEGMENT_COUNT, small_queue_capacity_floor,
-            validate_cache_capacity_ratio,
+            validate_cache_capacity_ratio, validate_cache_capacity_shrink_step,
         },
         transition::TransitionLimiter,
     },
@@ -45,6 +45,7 @@ struct CacheCapacityUpdate {
     mem_cap: Option<AbsoluteOrPercentSize>,
     disk_cap: Option<AbsoluteOrPercentSize>,
     ratio: Option<f64>,
+    shrink_step: Option<ReadableSize>,
 }
 
 impl KvEngineConfigManager {
@@ -75,6 +76,12 @@ impl KvEngineConfigManager {
             .map(|_| new_config.ia.cache_cap_to_total_data_size_ratio);
         if let Some(ratio) = cache_capacity_ratio {
             validate_cache_capacity_ratio(ratio)?;
+        }
+        let cache_capacity_shrink_step = ia_change
+            .remove("cache_capacity_shrink_step")
+            .map(|_| new_config.ia.cache_capacity_shrink_step);
+        if let Some(step) = cache_capacity_shrink_step {
+            validate_cache_capacity_shrink_step(step)?;
         }
         if mem_cap_changed {
             let mem_cap = new_config.ia.mem_cap.as_memory_size();
@@ -130,11 +137,13 @@ impl KvEngineConfigManager {
         }
         let cache_capacity = (mem_cap_changed
             || disk_cap_changed
-            || cache_capacity_ratio.is_some())
+            || cache_capacity_ratio.is_some()
+            || cache_capacity_shrink_step.is_some())
         .then_some(CacheCapacityUpdate {
             mem_cap: mem_cap_changed.then_some(new_config.ia.mem_cap),
             disk_cap: disk_cap_changed.then_some(new_config.ia.disk_cap),
             ratio: cache_capacity_ratio,
+            shrink_step: cache_capacity_shrink_step,
         });
         Ok(Some(IaSideEffects {
             cache_capacity,
@@ -154,6 +163,7 @@ impl KvEngineConfigManager {
                         update.mem_cap,
                         update.disk_cap,
                         update.ratio,
+                        update.shrink_step,
                     )?;
                 }
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
@@ -270,7 +280,7 @@ impl ConfigManager for KvEngineConfigManager {
 #[cfg(test)]
 mod tests {
     use online_config::{ConfigChange, ConfigValue, OnlineConfig};
-    use tikv_util::config::{GIB, MIB, ReadableDuration};
+    use tikv_util::config::{GIB, MIB, ReadableDuration, ReadableSize};
 
     use super::*;
     use crate::{
@@ -331,6 +341,7 @@ mod tests {
             .dfs_concurrency(1, 1)
             .dynamic_capacity(cfg.ia.dynamic_capacity)
             .cache_cap_to_total_data_size_ratio(cfg.ia.cache_cap_to_total_data_size_ratio)
+            .cache_capacity_shrink_step(cfg.ia.cache_capacity_shrink_step)
             .build()
             .unwrap();
         let ia_mgr =
@@ -423,6 +434,7 @@ mod tests {
         cfg.ia.disk_cap = (10 * GIB).into();
         cfg.ia.dynamic_capacity = false;
         cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
+        cfg.ia.cache_capacity_shrink_step = ReadableSize::gb(10);
         let (track, mut manager, ia_mgr) =
             new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
 
@@ -456,6 +468,7 @@ mod tests {
         cfg.ia.disk_cap = (10 * GIB).into();
         cfg.ia.dynamic_capacity = false;
         cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
+        cfg.ia.cache_capacity_shrink_step = ReadableSize::gb(10);
         let (track, mut manager, ia_mgr) =
             new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
         ia_mgr.notify_total_data_size(4 * GIB);
@@ -481,6 +494,55 @@ mod tests {
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
             (100 * MIB as i64, 10 * GIB as i64)
+        );
+    }
+
+    #[test]
+    fn test_dispatch_updates_cache_capacity_shrink_step_for_next_report() {
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = MIB as i64;
+        cfg.ia.mem_cap = (5 * GIB).into();
+        cfg.ia.disk_cap = (20 * GIB).into();
+        cfg.ia.dynamic_capacity = false;
+        cfg.ia.cache_cap_to_total_data_size_ratio = 0.0;
+        let (track, mut manager, ia_mgr) =
+            new_enabled_manager(cfg.clone(), 5 * GIB as i64, 20 * GIB as i64);
+
+        ia_mgr.notify_total_data_size(100 * GIB);
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (4 * GIB as i64, 16 * GIB as i64)
+        );
+
+        let mut updated = cfg.clone();
+        updated.ia.cache_capacity_shrink_step = ReadableSize::gb(2);
+        manager.dispatch(cfg.diff(&updated)).unwrap();
+        assert_eq!(
+            track.value().ia.cache_capacity_shrink_step,
+            ReadableSize::gb(2)
+        );
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (4 * GIB as i64, 16 * GIB as i64)
+        );
+
+        ia_mgr.notify_total_data_size(100 * GIB);
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (7 * GIB as i64 / 2, 14 * GIB as i64)
+        );
+
+        let snapshot_before = track.value().clone();
+        let mut invalid = snapshot_before.clone();
+        invalid.ia.cache_capacity_shrink_step = ReadableSize(0);
+        let err = manager
+            .dispatch(snapshot_before.diff(&invalid))
+            .unwrap_err();
+        assert!(err.to_string().contains("cache-capacity-shrink-step"));
+        assert_eq!(*track.value(), snapshot_before);
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (7 * GIB as i64 / 2, 14 * GIB as i64)
         );
     }
 

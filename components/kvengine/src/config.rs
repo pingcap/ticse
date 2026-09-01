@@ -11,7 +11,10 @@ use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     compaction::CURRENT_COMPACTOR_VERSION,
-    ia::{manager::validate_cache_capacity_ratio, util::IaConfig},
+    ia::{
+        manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
+        util::IaConfig,
+    },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
         columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
@@ -430,6 +433,9 @@ impl Config {
         {
             return Err(err.to_string().into());
         }
+        if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
+            return Err(err.to_string().into());
+        }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
             || self.compaction_old_data_ratio > 1.0
@@ -595,6 +601,17 @@ mod tests {
             cfg.ia.cache_cap_to_total_data_size_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_ia_cache_capacity_shrink_step() {
+        let mut cfg = Config::default();
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("cache-capacity-shrink-step"));
+
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
     }
 
     #[test]

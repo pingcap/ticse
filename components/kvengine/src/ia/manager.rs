@@ -76,6 +76,15 @@ pub(crate) fn validate_cache_capacity_ratio(ratio: f64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_cache_capacity_shrink_step(step: ReadableSize) -> Result<()> {
+    if step.0 == 0 {
+        return Err(Error::IaMgr(
+            "ia.cache-capacity-shrink-step must be positive".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `buf` can be empty, which means to request the specified range of data but
 /// do not actually read it. Used to prefetch segments from remote.
 pub(crate) struct ReadAt<'a> {
@@ -239,6 +248,10 @@ pub struct IaManagerOptions {
     /// changed.
     pub cache_cap_to_total_data_size_ratio: f64,
 
+    /// Maximum main-queue capacity decrease per periodic reconciliation.
+    /// The small queue uses a proportional step.
+    pub cache_capacity_shrink_step: ReadableSize,
+
     pub disable_sync_read: bool,
     pub sync_read_concurrency: usize,
     pub sync_read_timeout: Duration,
@@ -280,6 +293,7 @@ struct CacheCapacityConfig {
     small_queue_max_cap: i64,
     main_queue_max_cap: i64,
     ratio: f64,
+    shrink_step: ReadableSize,
 }
 
 #[derive(Clone)]
@@ -303,6 +317,7 @@ impl IaManager {
         runtime: WorkerPool,
     ) -> Result<Self> {
         validate_cache_capacity_ratio(opts.cache_cap_to_total_data_size_ratio)?;
+        validate_cache_capacity_shrink_step(opts.cache_capacity_shrink_step)?;
         assert!(
             opts.small_queue.paths.is_empty(),
             "small queue must be in memory"
@@ -351,6 +366,7 @@ impl IaManager {
             small_queue_max_cap,
             main_queue_max_cap,
             ratio: opts.cache_cap_to_total_data_size_ratio,
+            shrink_step: opts.cache_capacity_shrink_step,
         };
 
         let core = Arc::new(IaManagerCore {
@@ -400,9 +416,10 @@ impl IaManager {
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
         ratio: Option<f64>,
+        shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
         self.core
-            .update_cache_capacity_config(mem_cap, disk_cap, ratio)
+            .update_cache_capacity_config(mem_cap, disk_cap, ratio, shrink_step)
     }
 
     #[cfg(test)]
@@ -964,12 +981,12 @@ impl IaManagerCore {
         mem_cap: AbsoluteOrPercentSize,
         disk_cap: AbsoluteOrPercentSize,
     ) -> Result<()> {
-        self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None)
+        self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None)
     }
 
     /// Publish the IA cache ratio used by the next data-size report.
     pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
-        self.update_cache_capacity_config(None, None, Some(ratio))
+        self.update_cache_capacity_config(None, None, Some(ratio), None)
     }
 
     fn update_cache_capacity_config(
@@ -977,6 +994,7 @@ impl IaManagerCore {
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
         ratio: Option<f64>,
+        shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
         let small_queue_max_cap = mem_cap
             .map(|cap| Self::cache_cap_to_i64("ia.mem-cap", cap.as_memory_size()))
@@ -989,7 +1007,12 @@ impl IaManagerCore {
                 Self::cache_cap_to_i64("ia.disk-cap", cap)
             })
             .transpose()?;
-        self.publish_cache_capacity_config(small_queue_max_cap, main_queue_max_cap, ratio)
+        self.publish_cache_capacity_config(
+            small_queue_max_cap,
+            main_queue_max_cap,
+            ratio,
+            shrink_step,
+        )
     }
 
     fn publish_cache_capacity_config(
@@ -997,9 +1020,13 @@ impl IaManagerCore {
         small_queue_max_cap: Option<i64>,
         main_queue_max_cap: Option<i64>,
         ratio: Option<f64>,
+        shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
         if let Some(ratio) = ratio {
             validate_cache_capacity_ratio(ratio)?;
+        }
+        if let Some(step) = shrink_step {
+            validate_cache_capacity_shrink_step(step)?;
         }
         if small_queue_max_cap.is_some_and(|cap| cap <= 0)
             || main_queue_max_cap.is_some_and(|cap| cap <= 0)
@@ -1018,11 +1045,13 @@ impl IaManagerCore {
                 small_queue_max_cap: small_queue_max_cap.unwrap_or(current.small_queue_max_cap),
                 main_queue_max_cap: main_queue_max_cap.unwrap_or(current.main_queue_max_cap),
                 ratio: ratio.unwrap_or(current.ratio),
+                shrink_step: shrink_step.unwrap_or(current.shrink_step),
             });
         let new_config = CacheCapacityConfig {
             small_queue_max_cap: small_queue_max_cap.unwrap_or(old_config.small_queue_max_cap),
             main_queue_max_cap: main_queue_max_cap.unwrap_or(old_config.main_queue_max_cap),
             ratio: ratio.unwrap_or(old_config.ratio),
+            shrink_step: shrink_step.unwrap_or(old_config.shrink_step),
         };
         info!(
             "publish desired IA cache capacity config";
@@ -1058,8 +1087,48 @@ impl IaManagerCore {
         // Grow admission before exposing a larger live small-queue cap. The
         // admission high-water mark is intentionally not reduced on shrink.
         self.grow_local_segment_memory_cap(config.small_queue_max_cap)?;
-        self.adjust_queue_cap_with_config(desired_main_queue_cap, config);
+        let (target_small_cap, target_main_cap) = self.calc_queue_caps(
+            desired_main_queue_cap,
+            config.small_queue_max_cap,
+            config.main_queue_max_cap,
+        );
+        let current_small_cap = self.small_queue_cap.load(Ordering::Relaxed);
+        let current_main_cap = self.main_queue_cap.load(Ordering::Relaxed);
+        let main_shrink_step = Self::shrink_step_as_i64(config.shrink_step);
+        let small_shrink_step = self.small_queue_shrink_step(config);
+        let next_small_cap =
+            Self::next_queue_cap(current_small_cap, target_small_cap, small_shrink_step);
+        let next_main_cap =
+            Self::next_queue_cap(current_main_cap, target_main_cap, main_shrink_step);
+        self.set_queue_caps(next_small_cap, next_main_cap);
         Ok(())
+    }
+
+    #[inline]
+    fn shrink_step_as_i64(step: ReadableSize) -> i64 {
+        i64::try_from(step.0).unwrap_or(i64::MAX)
+    }
+
+    fn small_queue_shrink_step(&self, config: &CacheCapacityConfig) -> i64 {
+        let main_shrink_step = Self::shrink_step_as_i64(config.shrink_step);
+        if config.small_queue_max_cap <= 0 || config.main_queue_max_cap <= 0 {
+            return main_shrink_step;
+        }
+
+        let numerator = u128::from(config.shrink_step.0) * config.small_queue_max_cap as u128;
+        let denominator = config.main_queue_max_cap as u128;
+        let proportional_step = numerator.saturating_add(denominator - 1) / denominator;
+        let proportional_step = proportional_step.min(i64::MAX as u128) as i64;
+        proportional_step.max(self.opts.segment_size)
+    }
+
+    #[inline]
+    fn next_queue_cap(current_cap: i64, target_cap: i64, shrink_step: i64) -> i64 {
+        if target_cap >= current_cap {
+            target_cap
+        } else {
+            current_cap.saturating_sub(shrink_step).max(target_cap)
+        }
     }
 
     fn adjust_queue_cap(&self, desired_main_queue_cap: i64) {
@@ -1129,6 +1198,7 @@ impl IaManagerCore {
         self.publish_cache_capacity_config(
             Some(small_queue_max_cap),
             Some(main_queue_max_cap),
+            None,
             None,
         )?;
         let config = self.cache_capacity_config.load();
@@ -1984,7 +2054,12 @@ pub mod tests {
 
         let err = mgr
             .core
-            .publish_cache_capacity_config(Some(Semaphore::MAX_PERMITS as i64), Some(2000), None)
+            .publish_cache_capacity_config(
+                Some(Semaphore::MAX_PERMITS as i64),
+                Some(2000),
+                None,
+                None,
+            )
             .unwrap_err();
         assert!(format!("{err:?}").contains("admission capacity is out of range"));
         let config = mgr.core.cache_capacity_config.load();
@@ -2399,6 +2474,7 @@ pub mod tests {
             .dfs_concurrency(1, 1)
             .dynamic_capacity(false)
             .cache_cap_to_total_data_size_ratio(1.0)
+            .cache_capacity_shrink_step(ReadableSize::gb(10))
             .build()
             .unwrap();
         IaManager::new(options, fs, None, runtime.into()).unwrap()
@@ -2518,6 +2594,147 @@ pub mod tests {
             mgr.core.main_queue_cap.load(Ordering::Relaxed),
             non_gib_max_cap
         );
+    }
+
+    fn new_cache_capacity_shrink_test_manager() -> IaManager {
+        const MIB: u64 = tikv_util::config::MIB;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 5 * GIB as i64,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 20 * GIB as i64,
+                },
+            })
+            .segment_size(MIB as i64)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .cache_cap_to_total_data_size_ratio(0.0)
+            .cache_capacity_shrink_step(ReadableSize::gb(4))
+            .build()
+            .unwrap();
+        IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap()
+    }
+
+    #[test]
+    fn test_cache_capacity_shrink_converges_to_latest_target_and_grows_immediately() {
+        const MIB: u64 = tikv_util::config::MIB;
+
+        let mgr = new_cache_capacity_shrink_test_manager();
+
+        mgr.notify_total_data_size(100 * GIB);
+        assert_eq!(
+            mgr.cache_queue_capacities(),
+            (4 * GIB as i64, 16 * GIB as i64)
+        );
+
+        // Replace the target while a shrink is in progress. The next report
+        // moves toward the latest target, not the superseded one.
+        mgr.update_cache_capacity_ratio(0.5).unwrap();
+        mgr.notify_total_data_size(20 * GIB);
+        assert_eq!(
+            mgr.cache_queue_capacities(),
+            (3 * GIB as i64, 12 * GIB as i64)
+        );
+        mgr.notify_total_data_size(20 * GIB);
+        assert_eq!(
+            mgr.cache_queue_capacities(),
+            (5 * GIB as i64 / 2, 10 * GIB as i64)
+        );
+
+        // Growth is not rate limited, even when the previous shrink has only
+        // just converged.
+        mgr.update_cache_capacity_ratio(1.0).unwrap();
+        mgr.notify_total_data_size(20 * GIB);
+        assert_eq!(
+            mgr.cache_queue_capacities(),
+            (5 * GIB as i64, 20 * GIB as i64)
+        );
+
+        mgr.update_cache_capacity_ratio(0.0).unwrap();
+        for expected_main_gib in [16, 12, 8, 4] {
+            mgr.notify_total_data_size(100 * GIB);
+            assert_eq!(
+                mgr.cache_queue_capacities(),
+                (
+                    expected_main_gib * GIB as i64 / 4,
+                    expected_main_gib * GIB as i64,
+                )
+            );
+        }
+        mgr.notify_total_data_size(100 * GIB);
+        assert_eq!(
+            mgr.cache_queue_capacities(),
+            (64 * MIB as i64, 256 * MIB as i64)
+        );
+        mgr.notify_total_data_size(100 * GIB);
+        assert_eq!(
+            mgr.cache_queue_capacities(),
+            (64 * MIB as i64, 256 * MIB as i64)
+        );
+    }
+
+    #[test]
+    fn test_periodic_reconciliation_bounds_trim_to_shrink_step() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 300,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .cache_capacity_shrink_step(ReadableSize(4))
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        let idents: Vec<_> = (0..300)
+            .map(|offset| FileSegmentIdent::new(1, offset, offset + 1))
+            .collect();
+        for &ident in &idents {
+            insert_cached_segment(&mgr, ident, true);
+        }
+        let mgr_for_flush = mgr.clone();
+        mgr.runtime_handle()
+            .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(5)).await })
+            .unwrap();
+        assert_eq!(queue_item_counts(&mgr, &idents), (0, 300));
+
+        mgr.notify_total_data_size(0);
+        let mgr_for_flush = mgr.clone();
+        mgr.runtime_handle()
+            .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(5)).await })
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (98, 296));
+        assert_eq!(queue_item_counts(&mgr, &idents), (0, 296));
+
+        mgr.notify_total_data_size(0);
+        let mgr_for_flush = mgr.clone();
+        mgr.runtime_handle()
+            .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(5)).await })
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (96, 292));
+        assert_eq!(queue_item_counts(&mgr, &idents), (0, 292));
     }
 
     #[test]

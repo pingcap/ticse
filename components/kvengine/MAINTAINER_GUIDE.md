@@ -1359,13 +1359,20 @@ Why:
   Periodic data-size reconciliation is independent of this flag. TiKV server
   reports local IA data size, while cloud worker does not run that reporting
   task and therefore keeps its fixed startup caps.
-- Online memory cap, disk cap, and
-  `cache-cap-to-total-data-size-ratio` updates publish one immutable desired
+- Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
+  `cache-capacity-shrink-step` updates publish one immutable desired
   configuration snapshot. They do not immediately change live queue caps,
   grow memory admission, schedule a trim, or persist the IA manifest. The
   periodic data-size reporter loads one complete snapshot and is the sole
   runtime writer that performs those effects. Multiple updates before a report
   coalesce into the latest snapshot without a capacity-state mutex.
+- Capacity growth reaches the latest target in one report. Capacity shrink
+  moves the main live cap toward the latest target by at most
+  `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
+  queue uses the same step scaled by the configured small/main maximum-cap
+  ratio, with a one-segment minimum so it always makes progress. Repeated
+  reports converge to the latest target and each intermediate live-cap change
+  bounds the work submitted by the existing full trim.
 - The ratio-derived main queue target is rounded down to a `1 GiB` boundary
   before the existing segment-count floor and disk-cap ceiling are applied.
   Startup and online updates both reject non-finite or negative ratios.
