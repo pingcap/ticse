@@ -142,6 +142,17 @@ message RaftEntryRecord {
     bytes data = 6;
 }
 
+message RaftEntrySegmentDataFile {
+    uint64 id = 1;
+    // Uses rfengine CompressionType values.
+    uint32 compression_type = 2;
+}
+
+message RaftEntrySegmentData {
+    uint32 keyspace_id = 1;
+    repeated RaftEntrySegmentDataFile data_files = 2;
+}
+
 message RaftEntrySegment {
     uint32 version = 1;
     uint64 segment_id = 2;
@@ -149,6 +160,7 @@ message RaftEntrySegment {
     repeated RaftEntryRecord entries = 4;
     uint32 checksum = 5;
     uint64 cluster_id = 6;
+    repeated RaftEntrySegmentData segment_data = 7;
 }
 
 message CommittedLogBackupMeta {

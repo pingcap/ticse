@@ -326,6 +326,9 @@ pub trait Dfs: Any + Sync + Send {
             FileType::RaftLogSegment => {
                 format!("{}/raft_log/segments/{:016x}.segment", prefix, file_id)
             }
+            FileType::RaftLogSegmentData => {
+                format!("{}/raft_log/segment_data/{:016x}.data", prefix, file_id)
+            }
         }
     }
 }
@@ -561,6 +564,7 @@ pub enum FileType {
     FtsDedicatedFile = 7,
     EncryptionDict = 8,
     RaftLogSegment = 9,
+    RaftLogSegmentData = 10,
 }
 
 impl FileType {
@@ -576,6 +580,7 @@ impl FileType {
             7 => Some(FileType::FtsDedicatedFile),
             8 => Some(FileType::EncryptionDict),
             9 => Some(FileType::RaftLogSegment),
+            10 => Some(FileType::RaftLogSegmentData),
             _ => None,
         }
     }
@@ -592,6 +597,7 @@ impl FileType {
             FileType::FtsDedicatedFile => "ftsded",
             FileType::EncryptionDict => "encdict",
             FileType::RaftLogSegment => "segment",
+            FileType::RaftLogSegmentData => "data",
         }
     }
 
@@ -607,6 +613,7 @@ impl FileType {
             FileType::FtsDedicatedFile => DedicatedFileFooter::footer_size(),
             FileType::EncryptionDict => unimplemented!(), // TODO
             FileType::RaftLogSegment => unimplemented!(),
+            FileType::RaftLogSegmentData => unimplemented!(),
         }
     }
 }
@@ -629,6 +636,7 @@ pub fn get_file_type_from_key(key: &str) -> &'static str {
         FileType::VectorIndex,
         FileType::EncryptionDict,
         FileType::RaftLogSegment,
+        FileType::RaftLogSegmentData,
     ] {
         let suffix = file_type.suffix();
         if key.ends_with(&format!(".{}", suffix)) {
@@ -738,6 +746,7 @@ impl LocalFs {
             FileType::FtsDedicatedFile => self.local_ftsdedicated_file_path(file_id),
             FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
             FileType::RaftLogSegment => self.dir.join(format!("{:016x}.segment", file_id)),
+            FileType::RaftLogSegmentData => self.dir.join(format!("{:016x}.data", file_id)),
         }
     }
 }

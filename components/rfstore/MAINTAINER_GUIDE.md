@@ -492,18 +492,21 @@ Optional committed-log export.
 - `enable_raft_log_export` starts one store-level worker for single-replica PITR.
 - Only commit indexes confirmed by `Persisted` are exported; leader activation
   resends the last durable boundary so restart and leadership changes resume.
-- The worker-owned Region progress stages each `Advance` directly into a
-  multi-Region segment. A publish freezes only that segment while later
-  `Advance` tasks stage the next one. A full segment publishes automatically;
-  committed-log backup explicitly flushes the current partial segment.
+- The worker-owned Region progress stages baselines in a multi-Region main
+  segment and entries in per-keyspace data segments. A publish writes one
+  uncompressed data file per populated keyspace, each encoded as an
+  entries-only `RaftEntrySegment`, then publishes the main segment containing
+  their IDs and compression types. A publish freezes only that group while
+  later `Advance` tasks stage the next one. A full group publishes automatically;
+  committed-log backup explicitly flushes the current partial group.
 - `Flush` is a barrier for every `Advance` the export worker handled before
   it. If a publish is already active and later advances have staged another
   partial segment, the callback waits for that segment to be published and
   accepted by its owning Peer as well. A failed active publish fails only the
   callbacks waiting on that publish; callbacks covering a later staged segment
   remain queued behind the retry.
-- Region preparation runs serially on the export worker. Segment PUT runs as
-  an async DFS job, so neither path blocks the Raft loop.
+- Region preparation runs serially on the export worker. Segment and data-file
+  PUTs run as an async DFS job, so neither path blocks the Raft loop.
 - Segment objects are garbage-collected by an external service. The exporter
   does not own their GC lifecycle.
 - `raft_log_export_segment_size` is restart-only and defaults to 256 MiB.

@@ -5141,6 +5141,448 @@ impl ::protobuf::reflect::ProtobufValue for RaftEntryRecord {
 }
 
 #[derive(PartialEq,Clone,Default)]
+pub struct RaftEntrySegmentDataFile {
+    // message fields
+    pub id: u64,
+    pub compression_type: u32,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a RaftEntrySegmentDataFile {
+    fn default() -> &'a RaftEntrySegmentDataFile {
+        <RaftEntrySegmentDataFile as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl RaftEntrySegmentDataFile {
+    pub fn new() -> RaftEntrySegmentDataFile {
+        ::std::default::Default::default()
+    }
+
+    // uint64 id = 1;
+
+
+    pub fn get_id(&self) -> u64 {
+        self.id
+    }
+    pub fn clear_id(&mut self) {
+        self.id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_id(&mut self, v: u64) {
+        self.id = v;
+    }
+
+    // uint32 compression_type = 2;
+
+
+    pub fn get_compression_type(&self) -> u32 {
+        self.compression_type
+    }
+    pub fn clear_compression_type(&mut self) {
+        self.compression_type = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_compression_type(&mut self, v: u32) {
+        self.compression_type = v;
+    }
+}
+
+impl ::protobuf::Message for RaftEntrySegmentDataFile {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.id = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.compression_type = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.compression_type != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.compression_type, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.id != 0 {
+            os.write_uint64(1, self.id)?;
+        }
+        if self.compression_type != 0 {
+            os.write_uint32(2, self.compression_type)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
+    }
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> RaftEntrySegmentDataFile {
+        RaftEntrySegmentDataFile::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "id",
+                    |m: &RaftEntrySegmentDataFile| { &m.id },
+                    |m: &mut RaftEntrySegmentDataFile| { &mut m.id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "compression_type",
+                    |m: &RaftEntrySegmentDataFile| { &m.compression_type },
+                    |m: &mut RaftEntrySegmentDataFile| { &mut m.compression_type },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<RaftEntrySegmentDataFile>(
+                    "RaftEntrySegmentDataFile",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static RaftEntrySegmentDataFile {
+        static mut instance: ::protobuf::lazy::Lazy<RaftEntrySegmentDataFile> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const RaftEntrySegmentDataFile,
+        };
+        unsafe {
+            instance.get(RaftEntrySegmentDataFile::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for RaftEntrySegmentDataFile {
+    fn clear(&mut self) {
+        self.id = 0;
+        self.compression_type = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for RaftEntrySegmentDataFile {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.id, "id", buf);
+        ::protobuf::PbPrint::fmt(&self.compression_type, "compression_type", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for RaftEntrySegmentDataFile {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = ::std::string::String::new();
+        ::protobuf::PbPrint::fmt(&self.id, "id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.compression_type, "compression_type", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for RaftEntrySegmentDataFile {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct RaftEntrySegmentData {
+    // message fields
+    pub keyspace_id: u32,
+    pub data_files: ::protobuf::RepeatedField<RaftEntrySegmentDataFile>,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a RaftEntrySegmentData {
+    fn default() -> &'a RaftEntrySegmentData {
+        <RaftEntrySegmentData as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl RaftEntrySegmentData {
+    pub fn new() -> RaftEntrySegmentData {
+        ::std::default::Default::default()
+    }
+
+    // uint32 keyspace_id = 1;
+
+
+    pub fn get_keyspace_id(&self) -> u32 {
+        self.keyspace_id
+    }
+    pub fn clear_keyspace_id(&mut self) {
+        self.keyspace_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_keyspace_id(&mut self, v: u32) {
+        self.keyspace_id = v;
+    }
+
+    // repeated .rfpb.RaftEntrySegmentDataFile data_files = 2;
+
+
+    pub fn get_data_files(&self) -> &[RaftEntrySegmentDataFile] {
+        &self.data_files
+    }
+    pub fn clear_data_files(&mut self) {
+        self.data_files.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_data_files(&mut self, v: ::protobuf::RepeatedField<RaftEntrySegmentDataFile>) {
+        self.data_files = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_data_files(&mut self) -> &mut ::protobuf::RepeatedField<RaftEntrySegmentDataFile> {
+        &mut self.data_files
+    }
+
+    // Take field
+    pub fn take_data_files(&mut self) -> ::protobuf::RepeatedField<RaftEntrySegmentDataFile> {
+        ::std::mem::replace(&mut self.data_files, ::protobuf::RepeatedField::new())
+    }
+}
+
+impl ::protobuf::Message for RaftEntrySegmentData {
+    fn is_initialized(&self) -> bool {
+        for v in &self.data_files {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.keyspace_id = tmp;
+                },
+                2 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.data_files)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.keyspace_id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.keyspace_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        for value in &self.data_files {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.keyspace_id != 0 {
+            os.write_uint32(1, self.keyspace_id)?;
+        }
+        for v in &self.data_files {
+            os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
+    }
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> RaftEntrySegmentData {
+        RaftEntrySegmentData::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "keyspace_id",
+                    |m: &RaftEntrySegmentData| { &m.keyspace_id },
+                    |m: &mut RaftEntrySegmentData| { &mut m.keyspace_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftEntrySegmentDataFile>>(
+                    "data_files",
+                    |m: &RaftEntrySegmentData| { &m.data_files },
+                    |m: &mut RaftEntrySegmentData| { &mut m.data_files },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<RaftEntrySegmentData>(
+                    "RaftEntrySegmentData",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static RaftEntrySegmentData {
+        static mut instance: ::protobuf::lazy::Lazy<RaftEntrySegmentData> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const RaftEntrySegmentData,
+        };
+        unsafe {
+            instance.get(RaftEntrySegmentData::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for RaftEntrySegmentData {
+    fn clear(&mut self) {
+        self.keyspace_id = 0;
+        self.data_files.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for RaftEntrySegmentData {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", buf);
+        ::protobuf::PbPrint::fmt(&self.data_files, "data_files", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for RaftEntrySegmentData {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = ::std::string::String::new();
+        ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.data_files, "data_files", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for RaftEntrySegmentData {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
 pub struct RaftEntrySegment {
     // message fields
     pub version: u32,
@@ -5149,6 +5591,7 @@ pub struct RaftEntrySegment {
     pub entries: ::protobuf::RepeatedField<RaftEntryRecord>,
     pub checksum: u32,
     pub cluster_id: u64,
+    pub segment_data: ::protobuf::RepeatedField<RaftEntrySegmentData>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -5274,6 +5717,31 @@ impl RaftEntrySegment {
     pub fn set_cluster_id(&mut self, v: u64) {
         self.cluster_id = v;
     }
+
+    // repeated .rfpb.RaftEntrySegmentData segment_data = 7;
+
+
+    pub fn get_segment_data(&self) -> &[RaftEntrySegmentData] {
+        &self.segment_data
+    }
+    pub fn clear_segment_data(&mut self) {
+        self.segment_data.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_segment_data(&mut self, v: ::protobuf::RepeatedField<RaftEntrySegmentData>) {
+        self.segment_data = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_segment_data(&mut self) -> &mut ::protobuf::RepeatedField<RaftEntrySegmentData> {
+        &mut self.segment_data
+    }
+
+    // Take field
+    pub fn take_segment_data(&mut self) -> ::protobuf::RepeatedField<RaftEntrySegmentData> {
+        ::std::mem::replace(&mut self.segment_data, ::protobuf::RepeatedField::new())
+    }
 }
 
 impl ::protobuf::Message for RaftEntrySegment {
@@ -5284,6 +5752,11 @@ impl ::protobuf::Message for RaftEntrySegment {
             }
         };
         for v in &self.entries {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.segment_data {
             if !v.is_initialized() {
                 return false;
             }
@@ -5329,6 +5802,9 @@ impl ::protobuf::Message for RaftEntrySegment {
                     let tmp = is.read_uint64()?;
                     self.cluster_id = tmp;
                 },
+                7 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.segment_data)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -5361,6 +5837,10 @@ impl ::protobuf::Message for RaftEntrySegment {
         if self.cluster_id != 0 {
             my_size += ::protobuf::rt::value_size(6, self.cluster_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        for value in &self.segment_data {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -5389,6 +5869,11 @@ impl ::protobuf::Message for RaftEntrySegment {
         if self.cluster_id != 0 {
             os.write_uint64(6, self.cluster_id)?;
         }
+        for v in &self.segment_data {
+            os.write_tag(7, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -5461,6 +5946,11 @@ impl ::protobuf::Message for RaftEntrySegment {
                     |m: &RaftEntrySegment| { &m.cluster_id },
                     |m: &mut RaftEntrySegment| { &mut m.cluster_id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftEntrySegmentData>>(
+                    "segment_data",
+                    |m: &RaftEntrySegment| { &m.segment_data },
+                    |m: &mut RaftEntrySegment| { &mut m.segment_data },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RaftEntrySegment>(
                     "RaftEntrySegment",
                     fields,
@@ -5489,6 +5979,7 @@ impl ::protobuf::Clear for RaftEntrySegment {
         self.entries.clear();
         self.checksum = 0;
         self.cluster_id = 0;
+        self.segment_data.clear();
         self.unknown_fields.clear();
     }
 }
@@ -5504,6 +5995,7 @@ impl ::protobuf::PbPrint for RaftEntrySegment {
         ::protobuf::PbPrint::fmt(&self.entries, "entries", buf);
         ::protobuf::PbPrint::fmt(&self.checksum, "checksum", buf);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", buf);
+        ::protobuf::PbPrint::fmt(&self.segment_data, "segment_data", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -5520,6 +6012,7 @@ impl ::std::fmt::Debug for RaftEntrySegment {
         ::protobuf::PbPrint::fmt(&self.entries, "entries", &mut s);
         ::protobuf::PbPrint::fmt(&self.checksum, "checksum", &mut s);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.segment_data, "segment_data", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5859,15 +6352,20 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\
     \n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01\
     (\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04\
-    data\x18\x06\x20\x01(\x0cB\0:\0\"\xbd\x01\n\x10RaftEntrySegment\x12\x11\
+    data\x18\x06\x20\x01(\x0cB\0:\0\"F\n\x18RaftEntrySegmentDataFile\x12\x0c\
+    \n\x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x02\
+    \x20\x01(\rB\0:\0\"e\n\x14RaftEntrySegmentData\x12\x15\n\x0bkeyspace_id\
+    \x18\x01\x20\x01(\rB\0\x124\n\ndata_files\x18\x02\x20\x03(\x0b2\x1e.rfpb\
+    .RaftEntrySegmentDataFileB\0:\0\"\xf1\x01\n\x10RaftEntrySegment\x12\x11\
     \n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\
     \x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftLogBas\
     elineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.RaftEntryRecor\
     dB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\ncluster_id\
-    \x18\x06\x20\x01(\x04B\0:\0\"q\n\x16CommittedLogBackupMeta\x12\x14\n\ncl\
-    uster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\
-    \x04B\0\x12*\n\x07regions\x18\x03\x20\x03(\x0b2\x17.rfpb.RegionExportSta\
-    teB\0:\0B\0b\x06proto3\
+    \x18\x06\x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x07\x20\x03(\x0b2\
+    \x1a.rfpb.RaftEntrySegmentDataB\0:\0\"q\n\x16CommittedLogBackupMeta\x12\
+    \x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\
+    \x20\x01(\x04B\0\x12*\n\x07regions\x18\x03\x20\x03(\x0b2\x17.rfpb.Region\
+    ExportStateB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

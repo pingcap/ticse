@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     convert::TryFrom,
     fmt::{Display, Formatter},
     io,
@@ -20,7 +20,8 @@ use pd_client::PdClient;
 use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
-    FileDependency, RaftEntryRecord, RaftEntrySegment, RaftLogBaseline, RegionExportState,
+    FileDependency, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData,
+    RaftEntrySegmentDataFile, RaftLogBaseline, RegionExportState,
 };
 use slog_global::warn;
 use tikv_util::{
@@ -51,6 +52,8 @@ const RAFT_ENTRY_SEGMENT_VERSION: u32 = 1;
 pub(crate) const RAFT_LOG_EXPORT_STATE_PREFIX: &[u8] = b"RLES\x01";
 /// Object prefix for immutable committed Raft log segments.
 pub const RAFT_ENTRY_SEGMENT_OBJECT_PREFIX: &str = "raft_log/segments/";
+/// Object prefix for committed Raft log segment data files.
+pub const RAFT_ENTRY_SEGMENT_DATA_OBJECT_PREFIX: &str = "raft_log/segment_data/";
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +127,16 @@ fn record_entry(region_id: u64, entry: &Entry) -> RaftEntryRecord {
     record.proposal_context = entry.context.first().copied().unwrap_or_default() as u32;
     record.data = entry.data.to_vec();
     record
+}
+
+fn append_repeated<T>(target: &mut protobuf::RepeatedField<T>, mut values: Vec<T>) {
+    if target.is_empty() {
+        *target = values.into();
+        return;
+    }
+    let mut existing = std::mem::take(target).into_vec();
+    existing.append(&mut values);
+    *target = existing.into();
 }
 
 /// Reconstructs the original Raft entry from a `RaftEntryRecord`.
@@ -379,9 +392,27 @@ impl RegionExportProgress {
 }
 
 struct ProgressBuffer {
-    segment: RaftEntrySegment,
-    progress: HashMap<u64, RegionExportProgress>,
+    cluster_id: u64,
+    regions: HashMap<u64, BufferedRegion>,
     estimated_size: usize,
+}
+
+struct BufferedRegion {
+    progress: RegionExportProgress,
+    keyspace_id: u32,
+    baselines: Vec<RaftLogBaseline>,
+    entries: Vec<RaftEntryRecord>,
+}
+
+impl BufferedRegion {
+    fn new(progress: RegionExportProgress, keyspace_id: u32) -> Self {
+        Self {
+            progress,
+            keyspace_id,
+            baselines: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
 }
 
 struct AdvanceResult {
@@ -400,18 +431,15 @@ struct FetchedEntries {
 
 impl ProgressBuffer {
     fn new(cluster_id: u64) -> Self {
-        let mut segment = RaftEntrySegment::new();
-        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
-        segment.cluster_id = cluster_id;
         Self {
-            segment,
-            progress: HashMap::new(),
+            cluster_id,
+            regions: HashMap::new(),
             estimated_size: 0,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.segment.baselines.is_empty() && self.segment.entries.is_empty()
+        self.estimated_size == 0
     }
 
     fn is_full(&self, target_size: usize) -> bool {
@@ -423,14 +451,20 @@ impl ProgressBuffer {
         raft: &rfengine::RfEngine,
         advance: ExportAdvance,
         region: &kvproto::metapb::Region,
+        keyspace_id: u32,
         truncated_index: u64,
     ) -> Result<()> {
-        if let Some(progress) = self.progress.get(&advance.region_id) {
-            if progress.matches(advance.peer_id, region, truncated_index) {
-                if progress.has_baseline() {
+        if let Some(buffered) = self.regions.get(&advance.region_id) {
+            if buffered.keyspace_id == keyspace_id
+                && buffered
+                    .progress
+                    .matches(advance.peer_id, region, truncated_index)
+            {
+                if buffered.progress.has_baseline() {
                     return Ok(());
                 }
             } else {
+                let progress = &buffered.progress;
                 warn!("discard stale raft log export progress";
                     "region_id" => advance.region_id,
                     "peer_id" => advance.peer_id,
@@ -439,22 +473,24 @@ impl ProgressBuffer {
                     "exported_index" => progress.state.exported_index,
                     "truncated_index" => truncated_index,
                     "matches_region" => export_state_matches_region(&progress.state, region));
-                self.discard_staged(advance.region_id);
-                self.progress.remove(&advance.region_id);
+                self.remove_region(advance.region_id);
             }
         }
         let progress = RegionExportProgress::load(raft, advance.peer_id, region, truncated_index)?;
-        self.progress.insert(advance.region_id, progress);
+        self.regions.insert(
+            advance.region_id,
+            BufferedRegion::new(progress, keyspace_id),
+        );
         Ok(())
     }
 
     fn stage_baseline(&mut self, region: &kvproto::metapb::Region, baseline: RaftLogBaseline) {
         let estimated_size = baseline.compute_size() as usize;
-        let progress = self.progress.get_mut(&region.id).unwrap();
-        progress.stage_baseline(region, baseline.index);
-        progress.estimated_size += estimated_size;
+        let buffered = self.regions.get_mut(&region.id).unwrap();
+        buffered.progress.stage_baseline(region, baseline.index);
+        buffered.progress.estimated_size += estimated_size;
+        buffered.baselines.push(baseline);
         self.estimated_size += estimated_size;
-        self.segment.baselines.push(baseline);
     }
 
     fn stage_entries(
@@ -467,19 +503,28 @@ impl ProgressBuffer {
     ) -> u64 {
         let mut estimated_entry_bytes = 0u64;
         let mut estimated_entry_bytes_after_baseline = 0u64;
-        for record in records {
+        for record in &records {
             let record_size = u64::from(record.compute_size());
             estimated_entry_bytes = estimated_entry_bytes.saturating_add(record_size);
             if rotation_baseline_index.is_some_and(|index| record.index > index) {
                 estimated_entry_bytes_after_baseline =
                     estimated_entry_bytes_after_baseline.saturating_add(record_size);
             }
-            self.segment.entries.push(record);
         }
         let estimated_size = usize::try_from(estimated_entry_bytes).unwrap_or(usize::MAX);
-        let progress = self.progress.get_mut(&region_id).unwrap();
-        progress.stage_entries(exported_index, dependencies, estimated_entry_bytes);
-        progress.estimated_size = progress.estimated_size.saturating_add(estimated_size);
+        let buffered = self.regions.get_mut(&region_id).unwrap();
+        if buffered.entries.is_empty() {
+            buffered.entries = records;
+        } else {
+            buffered.entries.extend(records);
+        }
+        buffered
+            .progress
+            .stage_entries(exported_index, dependencies, estimated_entry_bytes);
+        buffered.progress.estimated_size = buffered
+            .progress
+            .estimated_size
+            .saturating_add(estimated_size);
         self.estimated_size = self.estimated_size.saturating_add(estimated_size);
         estimated_entry_bytes_after_baseline
     }
@@ -490,7 +535,7 @@ impl ProgressBuffer {
         rotation_baseline_index: Option<u64>,
         fetch: impl FnOnce(u64, u64) -> Result<FetchedEntries>,
     ) -> Result<AdvanceResult> {
-        let progress = self.progress.get(&advance.region_id).unwrap();
+        let progress = &self.regions.get(&advance.region_id).unwrap().progress;
         let mut dependencies = progress
             .state
             .dependency_objects
@@ -527,28 +572,16 @@ impl ProgressBuffer {
         })
     }
 
-    fn discard_staged(&mut self, region_id: u64) {
-        let progress = self.progress.get_mut(&region_id).unwrap();
-        let discarded_size = std::mem::take(&mut progress.estimated_size);
-        self.segment.baselines = std::mem::take(&mut self.segment.baselines)
-            .into_vec()
-            .into_iter()
-            .filter(|baseline| baseline.region_id != region_id)
-            .collect::<Vec<_>>()
-            .into();
-        self.segment.entries = std::mem::take(&mut self.segment.entries)
-            .into_vec()
-            .into_iter()
-            .filter(|entry| entry.region_id != region_id)
-            .collect::<Vec<_>>()
-            .into();
-        self.estimated_size -= discarded_size;
+    fn remove_region(&mut self, region_id: u64) {
+        let buffered = self.regions.remove(&region_id).unwrap();
+        self.estimated_size -= buffered.progress.estimated_size;
     }
 
     fn inherit_published_state(&mut self, published: &RegionExportProgress) {
         let Some(progress) = self
-            .progress
+            .regions
             .get_mut(&published.state.region_id)
+            .map(|buffered| &mut buffered.progress)
             .filter(|progress| {
                 progress.peer_id == published.peer_id
                     && export_state_matches_state(&progress.state, &published.state)
@@ -563,17 +596,17 @@ impl ProgressBuffer {
 
     fn discard_rejected_state(&mut self, rejected: &RegionExportProgress) {
         let should_discard = self
-            .progress
+            .regions
             .get(&rejected.state.region_id)
-            .is_some_and(|progress| {
+            .is_some_and(|buffered| {
+                let progress = &buffered.progress;
                 progress.peer_id == rejected.peer_id
                     && export_state_matches_state(&progress.state, &rejected.state)
             });
         if !should_discard {
             return;
         }
-        self.discard_staged(rejected.state.region_id);
-        self.progress.remove(&rejected.state.region_id);
+        self.remove_region(rejected.state.region_id);
     }
 
     fn rotate_baseline(
@@ -593,40 +626,65 @@ impl ProgressBuffer {
         // needed on both sides of the baseline. Older baselines remain valid in
         // the segment; restore selects the greatest eligible baseline index.
         let baseline_size = baseline.compute_size() as usize;
-        let progress = self.progress.get_mut(&region_id).unwrap();
-        progress.estimated_size = progress.estimated_size.saturating_add(baseline_size);
-        progress.stage_rotated_baseline(
+        let buffered = self.regions.get_mut(&region_id).unwrap();
+        buffered.progress.estimated_size = buffered
+            .progress
+            .estimated_size
+            .saturating_add(baseline_size);
+        buffered.progress.stage_rotated_baseline(
             estimated_entry_bytes_after_baseline,
             dependencies_after_baseline,
         );
+        buffered.baselines.push(baseline);
         self.estimated_size = self.estimated_size.saturating_add(baseline_size);
-        self.segment.baselines.push(baseline);
         true
     }
 
     fn freeze(&mut self) -> StagedSegmentState {
-        let cluster_id = self.segment.cluster_id;
-        let states = self
-            .progress
-            .iter()
-            .filter(|(_, progress)| progress.estimated_size > 0)
-            .map(|(&region_id, progress)| (region_id, progress.clone()))
-            .collect();
-        let mut segment = RaftEntrySegment::new();
-        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
-        segment.cluster_id = cluster_id;
-        std::mem::swap(&mut segment, &mut self.segment);
-        self.estimated_size = 0;
-        for progress in self.progress.values_mut() {
-            progress.baseline_staged = false;
-            progress.estimated_size = 0;
+        let cluster_id = self.cluster_id;
+        let new_segment = || {
+            let mut segment = RaftEntrySegment::new();
+            segment.version = RAFT_ENTRY_SEGMENT_VERSION;
+            segment.cluster_id = cluster_id;
+            segment
+        };
+        let mut segment = new_segment();
+        let mut entry_segments = BTreeMap::new();
+        let mut states = HashMap::new();
+        for (&region_id, buffered) in &mut self.regions {
+            if buffered.progress.estimated_size == 0 {
+                debug_assert!(buffered.baselines.is_empty() && buffered.entries.is_empty());
+                continue;
+            }
+            append_repeated(
+                &mut segment.baselines,
+                std::mem::take(&mut buffered.baselines),
+            );
+            if !buffered.entries.is_empty() {
+                let entry_segment = entry_segments
+                    .entry(buffered.keyspace_id)
+                    .or_insert_with(&new_segment);
+                append_repeated(
+                    &mut entry_segment.entries,
+                    std::mem::take(&mut buffered.entries),
+                );
+            }
+            states.insert(region_id, buffered.progress.clone());
+            buffered.progress.baseline_staged = false;
+            buffered.progress.estimated_size = 0;
         }
-        StagedSegmentState { segment, states }
+        self.estimated_size = 0;
+        StagedSegmentState {
+            segment,
+            entry_segments,
+            states,
+        }
     }
 }
 
 pub(crate) struct StagedSegmentState {
     segment: RaftEntrySegment,
+    entry_segments: BTreeMap<u32, RaftEntrySegment>,
     states: HashMap<u64, RegionExportProgress>,
 }
 
@@ -923,13 +981,19 @@ impl RaftLogExportRunner {
                 return Ok(());
             };
             let region = region_from_shard_meta(&shard_meta);
-            self.progress_buffer
-                .load(&self.resources.raft, advance, &region, truncated_index)?;
-            let progress = self
+            self.progress_buffer.load(
+                &self.resources.raft,
+                advance,
+                &region,
+                shard_meta.range.keyspace_id,
+                truncated_index,
+            )?;
+            let progress = &self
                 .progress_buffer
-                .progress
+                .regions
                 .get(&advance.region_id)
-                .unwrap();
+                .unwrap()
+                .progress;
             let has_baseline = progress.has_baseline();
             if has_baseline && progress.state.exported_index >= advance.durable_commit_index {
                 return Ok(());
@@ -938,11 +1002,12 @@ impl RaftLogExportRunner {
                 self.create_baseline(&region, &shard_meta)?;
             }
             let advance_result = self.advance_region(advance, &region, &shard_meta)?;
-            let progress = self
+            let progress = &self
                 .progress_buffer
-                .progress
+                .regions
                 .get(&advance.region_id)
-                .unwrap();
+                .unwrap()
+                .progress;
             if has_baseline
                 && advance_result.has_flush
                 && progress.should_rotate_baseline(self.max_entry_bytes_per_baseline)
@@ -1077,7 +1142,7 @@ impl Runnable for RaftLogExportRunner {
             }
         }
         info!("raft log export worker stopped";
-            "staged_regions" => self.progress_buffer.progress.len());
+            "staged_regions" => self.progress_buffer.regions.len());
     }
 }
 
@@ -1204,25 +1269,86 @@ async fn publish_staged_segment(
     mut staged_segment: StagedSegmentState,
 ) -> std::result::Result<Vec<RegionExportProgress>, (StagedSegmentState, crate::Error)> {
     let result = async {
-        if staged_segment.segment.segment_id == 0 {
-            staged_segment.segment.segment_id = resources.pd.get_tso().await?.into_inner();
-        }
+        assign_segment_ids(resources.pd.as_ref(), &mut staged_segment).await?;
         let segment_id = staged_segment.segment.segment_id;
-        let key = resources.dfs.file_key(segment_id, FileType::RaftLogSegment);
-        let data = encode_segment(&mut staged_segment.segment)?;
-        let physical_size = data.len();
-        resources
-            .dfs
-            .put_object(key.clone(), data, key)
-            .await
-            .map_err(|err| -> crate::Error { box_err!(err) })?;
-        NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.observe(physical_size as f64);
+        staged_segment.segment.segment_data.clear();
+        for (keyspace_id, entry_segment) in &mut staged_segment.entry_segments {
+            let data_file_id =
+                publish_segment_object(&resources, entry_segment, FileType::RaftLogSegmentData)
+                    .await?;
+            let mut data_file = RaftEntrySegmentDataFile::new();
+            data_file.id = data_file_id;
+            data_file.compression_type = rfengine::CompressionType::NoCompression.to();
+            let mut segment_data = RaftEntrySegmentData::new();
+            segment_data.keyspace_id = *keyspace_id;
+            segment_data.data_files.push(data_file);
+            staged_segment.segment.segment_data.push(segment_data);
+        }
+        publish_segment_object(
+            &resources,
+            &mut staged_segment.segment,
+            FileType::RaftLogSegment,
+        )
+        .await?;
 
         Ok(staged_segment.complete_states(segment_id))
     }
     .await;
 
     result.map_err(|error| (staged_segment, error))
+}
+
+async fn publish_segment_object(
+    resources: &RaftLogExportResources,
+    segment: &mut RaftEntrySegment,
+    file_type: FileType,
+) -> Result<u64> {
+    let segment_id = segment.segment_id;
+    if segment_id == 0 {
+        return Err(box_err!("raft log segment ID is not assigned"));
+    }
+    let key = resources.dfs.file_key(segment_id, file_type);
+    let data = encode_segment(segment)?;
+    let physical_size = data.len();
+    resources
+        .dfs
+        .put_object(key.clone(), data, key)
+        .await
+        .map_err(|err| -> crate::Error { box_err!(err) })?;
+    NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.observe(physical_size as f64);
+    Ok(segment_id)
+}
+
+async fn assign_segment_ids(
+    pd: &dyn PdClient,
+    staged_segment: &mut StagedSegmentState,
+) -> Result<()> {
+    let unassigned_count = usize::from(staged_segment.segment.segment_id == 0)
+        + staged_segment
+            .entry_segments
+            .values()
+            .filter(|segment| segment.segment_id == 0)
+            .count();
+    if unassigned_count == 0 {
+        return Ok(());
+    }
+    let count = u32::try_from(unassigned_count)
+        .map_err(|_| -> crate::Error { box_err!("too many raft log segment data files") })?;
+    let last_id = pd.batch_get_tso(count).await?.into_inner();
+    let mut next_id = last_id
+        .checked_sub(u64::from(count - 1))
+        .ok_or_else(|| -> crate::Error { box_err!("invalid raft log segment ID batch") })?;
+    if staged_segment.segment.segment_id == 0 {
+        staged_segment.segment.segment_id = next_id;
+        next_id += 1;
+    }
+    for segment in staged_segment.entry_segments.values_mut() {
+        if segment.segment_id == 0 {
+            segment.segment_id = next_id;
+            next_id += 1;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1356,6 +1482,38 @@ mod tests {
         panic!("timed out waiting for raft log export state");
     }
 
+    fn load_entry_segment(
+        dfs: &InMemFs,
+        segment: &RaftEntrySegment,
+        keyspace_id: u32,
+    ) -> RaftEntrySegment {
+        let segment_data = segment
+            .segment_data
+            .iter()
+            .find(|data| data.keyspace_id == keyspace_id)
+            .unwrap();
+        assert_eq!(segment_data.data_files.len(), 1);
+        let data_file = &segment_data.data_files[0];
+        assert_eq!(
+            data_file.compression_type,
+            rfengine::CompressionType::NoCompression.to()
+        );
+        let key = dfs.file_key(data_file.id, FileType::RaftLogSegmentData);
+        decode_segment(&dfs.object(&key).unwrap()).unwrap()
+    }
+
+    fn buffered_region(peer_id: u64, state: RegionExportState, keyspace_id: u32) -> BufferedRegion {
+        BufferedRegion::new(
+            RegionExportProgress {
+                peer_id,
+                state,
+                baseline_staged: false,
+                estimated_size: 0,
+            },
+            keyspace_id,
+        )
+    }
+
     #[test]
     fn test_segment_round_trip_and_checksum() {
         let mut region = Region::default();
@@ -1388,6 +1546,9 @@ mod tests {
         assert_eq!(decoded.cluster_id, 7);
         assert_eq!(restore_entry(&decoded.entries[0]).unwrap(), entry);
 
+        segment.version = RAFT_ENTRY_SEGMENT_VERSION + 1;
+        decode_segment(&encode_segment(&mut segment).unwrap()).unwrap_err();
+
         let mut corrupted = encoded.to_vec();
         *corrupted.last_mut().unwrap() ^= 1;
         decode_segment(&corrupted).unwrap_err();
@@ -1399,6 +1560,10 @@ mod tests {
         assert_eq!(
             dfs.file_key(42, FileType::RaftLogSegment),
             "in_mem_fs/raft_log/segments/000000000000002a.segment"
+        );
+        assert_eq!(
+            dfs.file_key(42, FileType::RaftLogSegmentData),
+            "in_mem_fs/raft_log/segment_data/000000000000002a.data"
         );
     }
 
@@ -1414,15 +1579,9 @@ mod tests {
         let mut first_state = RegionExportState::new();
         first_state.region_id = 1;
         first_state.exported_index = 10;
-        progress_buffer.progress.insert(
-            first_state.region_id,
-            RegionExportProgress {
-                peer_id: 11,
-                state: first_state,
-                baseline_staged: false,
-                estimated_size: 0,
-            },
-        );
+        progress_buffer
+            .regions
+            .insert(first_state.region_id, buffered_region(11, first_state, 10));
         progress_buffer.stage_baseline(&first_region, baseline);
 
         let mut first_entry = Entry::default();
@@ -1445,28 +1604,33 @@ mod tests {
         let second_record = record_entry(second_state.region_id, &second_entry);
         let second_entry_bytes = u64::from(second_record.compute_size());
         second_state.exported_index = second_entry.index;
-        progress_buffer.progress.insert(
+        progress_buffer.regions.insert(
             second_state.region_id,
-            RegionExportProgress {
-                peer_id: 22,
-                state: second_state,
-                baseline_staged: false,
-                estimated_size: 0,
-            },
+            buffered_region(22, second_state, 20),
         );
         progress_buffer.stage_entries(2, vec![second_record], second_entry.index, Vec::new(), None);
 
-        assert_eq!(progress_buffer.segment.baselines.len(), 1);
-        assert_eq!(progress_buffer.segment.entries.len(), 2);
-        assert_eq!(progress_buffer.progress.len(), 2);
+        assert_eq!(progress_buffer.regions[&1].baselines.len(), 1);
+        assert_eq!(progress_buffer.regions[&1].entries.len(), 1);
+        assert_eq!(progress_buffer.regions[&2].entries.len(), 1);
+        assert_eq!(progress_buffer.regions.len(), 2);
 
         let frozen = progress_buffer.freeze();
-        assert!(progress_buffer.segment.baselines.is_empty());
-        assert!(progress_buffer.segment.entries.is_empty());
-        assert_eq!(progress_buffer.progress.len(), 2);
-        assert_eq!(progress_buffer.progress[&1].state.exported_index, 11);
+        assert!(progress_buffer.regions[&1].baselines.is_empty());
+        assert!(progress_buffer.regions[&1].entries.is_empty());
+        assert!(progress_buffer.regions[&2].entries.is_empty());
+        assert_eq!(frozen.segment.baselines.len(), 1);
+        assert_eq!(frozen.entry_segments.len(), 2);
+        assert_eq!(frozen.entry_segments[&10].entries.len(), 1);
+        assert_eq!(frozen.entry_segments[&20].entries.len(), 1);
+        assert_eq!(progress_buffer.regions.len(), 2);
         assert_eq!(
-            progress_buffer.progress[&1]
+            progress_buffer.regions[&1].progress.state.exported_index,
+            11
+        );
+        assert_eq!(
+            progress_buffer.regions[&1]
+                .progress
                 .state
                 .estimated_entry_bytes_since_baseline,
             first_entry_bytes
@@ -1527,18 +1691,15 @@ mod tests {
         older_baseline.region_id = 1;
         older_baseline.index = 10;
         let staged_size = records_size + older_baseline.compute_size() as usize;
-        progress_buffer.segment.baselines.push(older_baseline);
-        progress_buffer.segment.entries = records.clone().into();
         progress_buffer.estimated_size = staged_size;
-        progress_buffer.progress.insert(
-            state.region_id,
-            RegionExportProgress {
-                peer_id: 1,
-                state,
-                baseline_staged: true,
-                estimated_size: staged_size,
-            },
-        );
+        let mut buffered = buffered_region(1, state, 10);
+        buffered.progress.baseline_staged = true;
+        buffered.progress.estimated_size = staged_size;
+        buffered.baselines.push(older_baseline);
+        buffered.entries = records.clone();
+        progress_buffer
+            .regions
+            .insert(buffered.progress.state.region_id, buffered);
 
         let mut baseline = RaftLogBaseline::new();
         baseline.region_id = 1;
@@ -1549,11 +1710,11 @@ mod tests {
             suffix_size,
             vec![test_dependency(FileType::Sst, 2)],
         ));
-        assert_eq!(progress_buffer.segment.entries.as_ref(), records);
-        assert_eq!(progress_buffer.segment.baselines.len(), 2);
-        assert_eq!(progress_buffer.segment.baselines[0].index, 10);
-        assert_eq!(progress_buffer.segment.baselines[1].index, 11);
-        let progress = &progress_buffer.progress[&1];
+        assert_eq!(progress_buffer.regions[&1].entries.as_slice(), records);
+        assert_eq!(progress_buffer.regions[&1].baselines.len(), 2);
+        assert_eq!(progress_buffer.regions[&1].baselines[0].index, 10);
+        assert_eq!(progress_buffer.regions[&1].baselines[1].index, 11);
+        let progress = &progress_buffer.regions[&1].progress;
         assert_eq!(progress.state.exported_index, 12);
         assert_eq!(
             progress.state.estimated_entry_bytes_since_baseline,
@@ -1564,12 +1725,14 @@ mod tests {
             [test_dependency(FileType::Sst, 2)]
         );
 
-        let segment = progress_buffer.segment.clone();
+        let baselines = progress_buffer.regions[&1].baselines.clone();
+        let entries = progress_buffer.regions[&1].entries.clone();
         let mut lagging_baseline = RaftLogBaseline::new();
         lagging_baseline.region_id = 1;
         lagging_baseline.index = 9;
         assert!(!progress_buffer.rotate_baseline(lagging_baseline, 12, 0, Vec::new()));
-        assert_eq!(progress_buffer.segment, segment);
+        assert_eq!(progress_buffer.regions[&1].baselines, baselines);
+        assert_eq!(progress_buffer.regions[&1].entries, entries);
     }
 
     #[test]
@@ -1705,7 +1868,8 @@ mod tests {
             })))
             .unwrap();
 
-        // Completing the first PUT must start a second PUT before the flush returns.
+        // Completing the first segment must publish its staged data and main object
+        // before the later flush returns.
         put_permits.send(true).unwrap();
         initial_flush_rx
             .recv_timeout(Duration::from_secs(5))
@@ -1726,9 +1890,19 @@ mod tests {
         ));
 
         put_permits.send(true).unwrap();
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PublishEvent::PutStarted
+        ));
+        assert!(matches!(
+            event_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        put_permits.send(true).unwrap();
         match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             PublishEvent::FlushFinished(result) => result.unwrap(),
-            PublishEvent::PutStarted => panic!("unexpected third segment publication"),
+            PublishEvent::PutStarted => panic!("unexpected additional publication"),
         }
         let state = load_export_state(&engines.raft, advance.peer_id)
             .unwrap()
@@ -1810,6 +1984,16 @@ mod tests {
             event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             PublishEvent::PutStarted
         ));
+        put_permits.send(true).unwrap();
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PublishEvent::PutStarted
+        ));
+        assert!(matches!(
+            next_flush_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
         put_permits.send(true).unwrap();
         assert!(matches!(
             event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -1926,9 +2110,12 @@ mod tests {
         let segment = decode_segment(&dfs.object(&key).unwrap()).unwrap();
         assert_eq!(segment.baselines.len(), 1);
         assert_eq!(segment.baselines[0].index, flush_index);
-        assert_eq!(segment.entries.len(), 1);
-        assert_eq!(segment.entries[0].region_id, advance.region_id);
-        assert_eq!(segment.entries[0].index, flush_index);
+        assert!(segment.entries.is_empty());
+        let entry_segment = load_entry_segment(&dfs, &segment, shard_meta.range.keyspace_id);
+        assert!(entry_segment.baselines.is_empty());
+        assert_eq!(entry_segment.entries.len(), 1);
+        assert_eq!(entry_segment.entries[0].region_id, advance.region_id);
+        assert_eq!(entry_segment.entries[0].index, flush_index);
         worker.stop();
     }
 

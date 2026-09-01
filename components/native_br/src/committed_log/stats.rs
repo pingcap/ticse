@@ -38,7 +38,8 @@ pub struct CommittedLogStorageStats {
     pub referenced_baseline_sst_bytes: u64,
     /// Number of distinct `(Region ID, epoch version)` pairs in all manifests.
     pub distinct_region_epoch_count: u64,
-    /// Physical bytes of distinct export segments referenced by all manifests.
+    /// Physical bytes of distinct export segment and segment-data objects
+    /// referenced by manifests.
     pub referenced_segment_bytes: u64,
 }
 
@@ -220,6 +221,7 @@ pub async fn collect_committed_log_storage_stats(
     let mut range_index = 0;
     let mut baseline_ids = HashSet::new();
     let mut sst_ids = HashSet::new();
+    let mut referenced_data_file_ids = HashSet::new();
     let mut stats = CommittedLogStorageStats {
         committed_log_backup_manifest_count: manifest_count,
         distinct_region_epoch_count: region_epochs.len() as u64,
@@ -236,7 +238,7 @@ pub async fn collect_committed_log_storage_stats(
                 Some(LIST_PAGE_SIZE),
             )
             .await?;
-        let mut base_segment_reads = Vec::new();
+        let mut segment_reads = Vec::new();
         for object in objects {
             if !object.key.ends_with(&segment_suffix) {
                 continue;
@@ -249,33 +251,55 @@ pub async fn collect_committed_log_storage_stats(
             {
                 range_index += 1;
             }
-            if segment_ranges
+            let referenced = segment_ranges
                 .get(range_index)
-                .is_some_and(|(start, end)| *start <= segment_id && segment_id <= *end)
-            {
+                .is_some_and(|(start, end)| *start <= segment_id && segment_id <= *end);
+            if referenced {
                 stats.referenced_segment_bytes =
                     stats.referenced_segment_bytes.saturating_add(object.size);
             }
-            if let Some(selectors) = baseline_selectors.remove(&segment_id) {
-                base_segment_reads.push((segment_id, object.key, selectors));
+            let selectors = baseline_selectors.remove(&segment_id);
+            if referenced || selectors.is_some() {
+                segment_reads.push((segment_id, object.key, selectors, referenced));
             }
         }
 
-        let mut reads = stream::iter(base_segment_reads)
-            .map(|(segment_id, key, selectors)| async move {
+        let mut reads = stream::iter(segment_reads)
+            .map(|(segment_id, key, selectors, referenced)| async move {
                 let data = dfs
                     .get_object(key.clone(), key, GetObjectOptions::default())
                     .await?;
                 let segment = decode_segment(&data).map_err(|err| {
                     committed_log_error(format!("invalid segment {segment_id}: {err}"))
                 })?;
-                summarize_base_segment(segment_id, &segment, selectors)
+                if segment.segment_id != segment_id {
+                    return Err(committed_log_error(format!(
+                        "segment object {segment_id} contains segment {}",
+                        segment.segment_id
+                    )));
+                }
+                let summary = selectors
+                    .map(|selectors| summarize_base_segment(segment_id, &segment, selectors))
+                    .transpose()?;
+                let data_file_ids = if referenced {
+                    segment
+                        .segment_data
+                        .iter()
+                        .flat_map(|data| data.data_files.iter().map(|file| file.id))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, crate::error::Error>((summary, data_file_ids))
             })
             .buffer_unordered(concurrency);
-        while let Some(summary) = reads.next().await {
-            let summary = summary?;
-            baseline_ids.extend(summary.baselines);
-            sst_ids.extend(summary.sst_ids);
+        while let Some(result) = reads.next().await {
+            let (summary, data_file_ids) = result?;
+            if let Some(summary) = summary {
+                baseline_ids.extend(summary.baselines);
+                sst_ids.extend(summary.sst_ids);
+            }
+            referenced_data_file_ids.extend(data_file_ids);
         }
 
         let Some(next_start_after) = next_start_after else {
@@ -300,6 +324,15 @@ pub async fn collect_committed_log_storage_stats(
     while let Some(size) = size_reads.next().await {
         stats.referenced_baseline_sst_bytes =
             stats.referenced_baseline_sst_bytes.saturating_add(size?);
+    }
+    let mut size_reads = stream::iter(referenced_data_file_ids)
+        .map(|file_id| async move {
+            let key = dfs.file_key(file_id, FileType::RaftLogSegmentData);
+            dfs.object_size(key.clone(), key).await
+        })
+        .buffer_unordered(concurrency);
+    while let Some(size) = size_reads.next().await {
+        stats.referenced_segment_bytes = stats.referenced_segment_bytes.saturating_add(size?);
     }
     Ok(stats)
 }

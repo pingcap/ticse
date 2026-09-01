@@ -463,11 +463,13 @@ impl SegmentReplay {
         (total - self.remaining as u64, total)
     }
 
-    fn replay_segment(
-        &mut self,
-        engine: &rfengine::RfEngine,
-        segment: &RaftEntrySegment,
-    ) -> Result<()> {
+    fn replay_segment(&mut self, segment: &RaftEntrySegment) -> Result<()> {
+        if !segment.entries.is_empty() {
+            return Err(committed_log_error(format!(
+                "main segment {} contains entries",
+                segment.segment_id
+            )));
+        }
         for region_id in self
             .baseline_regions
             .get(&segment.segment_id)
@@ -496,14 +498,23 @@ impl SegmentReplay {
             }
         }
 
+        Ok(())
+    }
+
+    fn replay_entries(
+        &mut self,
+        engine: &rfengine::RfEngine,
+        segment_id: u64,
+        entries: &[RaftEntryRecord],
+    ) -> Result<()> {
         let mut wb = rfengine::WriteBatch::new();
         let mut current_entries = HashMap::new();
-        for record in &segment.entries {
+        for record in entries {
             let Some(region) = self.regions.get_mut(&record.region_id) else {
                 continue;
             };
-            if segment.segment_id < region.target.base_segment_id
-                || segment.segment_id > region.target.end_segment_id
+            if segment_id < region.target.base_segment_id
+                || segment_id > region.target.end_segment_id
             {
                 continue;
             }
@@ -630,6 +641,8 @@ fn replay_listed_segments(
         .iter()
         .map(|region| region.end_segment_id)
         .collect::<HashSet<_>>();
+    let keyspace_id =
+        ApiV2::get_u32_keyspace_id_by_key(&meta.regions[0].start_key).unwrap_or_default();
     let mut replay = SegmentReplay::new(meta);
     let (mut completed_regions, total_regions) = replay.region_progress();
     report_progress(completed_regions, total_regions);
@@ -679,7 +692,44 @@ fn replay_listed_segments(
                     segment_id, segment.cluster_id, cluster_id
                 )));
             }
-            replay.replay_segment(engine, &segment)?;
+            replay.replay_segment(&segment)?;
+            for data_file in segment
+                .segment_data
+                .iter()
+                .filter(|data| data.keyspace_id == keyspace_id)
+                .flat_map(|data| &data.data_files)
+            {
+                if data_file.compression_type != rfengine::CompressionType::NoCompression.to() {
+                    return Err(committed_log_error(format!(
+                        "unsupported segment data compression type {}",
+                        data_file.compression_type
+                    )));
+                }
+                let key = dfs.file_key(data_file.id, FileType::RaftLogSegmentData);
+                let data = dfs.get_runtime().block_on(dfs.get_object(
+                    key.clone(),
+                    key,
+                    GetObjectOptions::default(),
+                ))?;
+                NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
+                let data_segment = decode_segment(&data).map_err(|err| {
+                    committed_log_error(format!(
+                        "invalid segment data file {}: {err}",
+                        data_file.id
+                    ))
+                })?;
+                if data_segment.segment_id != data_file.id
+                    || data_segment.cluster_id != cluster_id
+                    || !data_segment.baselines.is_empty()
+                    || !data_segment.segment_data.is_empty()
+                {
+                    return Err(committed_log_error(format!(
+                        "invalid segment data file {} contents",
+                        data_file.id
+                    )));
+                }
+                replay.replay_entries(engine, segment_id, &data_segment.entries)?;
+            }
             let (current_completed, _) = replay.region_progress();
             if current_completed != completed_regions {
                 completed_regions = current_completed;
@@ -1118,6 +1168,17 @@ mod tests {
     }
 
     #[test]
+    fn test_reject_entries_in_main_segment() {
+        let (meta, _) = replay_fixture(7);
+        let mut replay = SegmentReplay::new(&meta);
+        let mut segment = RaftEntrySegment::new();
+        segment.segment_id = 10;
+        segment.entries.push(record_entry(7, &entry(6, b"six")));
+
+        assert!(replay.replay_segment(&segment).is_err());
+    }
+
+    #[test]
     fn test_replay_segments_with_identical_duplicate() {
         let (meta, baseline) = replay_fixture(8);
         let (_dir, engine) = open_replay_engine();
@@ -1127,7 +1188,7 @@ mod tests {
         let mut baseline_segment = RaftEntrySegment::new();
         baseline_segment.segment_id = 10;
         baseline_segment.baselines.push(baseline);
-        replay.replay_segment(&engine, &baseline_segment).unwrap();
+        replay.replay_segment(&baseline_segment).unwrap();
         assert_eq!(replay.region_progress(), (0, 1));
 
         let entry6 = entry(6, b"six");
@@ -1136,7 +1197,9 @@ mod tests {
         first_entries.segment_id = 11;
         first_entries.entries.push(record_entry(7, &entry6));
         first_entries.entries.push(record_entry(7, &entry7));
-        replay.replay_segment(&engine, &first_entries).unwrap();
+        replay
+            .replay_entries(&engine, first_entries.segment_id, &first_entries.entries)
+            .unwrap();
         assert_eq!(replay.region_progress(), (0, 1));
 
         let entry8 = entry(8, b"eight");
@@ -1146,7 +1209,11 @@ mod tests {
         overlapping_entries.entries.push(record_entry(7, &entry7));
         overlapping_entries.entries.push(record_entry(7, &entry8));
         replay
-            .replay_segment(&engine, &overlapping_entries)
+            .replay_entries(
+                &engine,
+                overlapping_entries.segment_id,
+                &overlapping_entries.entries,
+            )
             .unwrap();
         assert_eq!(replay.region_progress(), (1, 1));
         replay.finish(&engine).unwrap();
@@ -1170,13 +1237,14 @@ mod tests {
         segment.segment_id = 10;
         segment.baselines.push(baseline);
         segment.baselines.push(older_baseline);
-        for index in 6..=8 {
-            segment
-                .entries
-                .push(record_entry(7, &entry(index, &[index as u8])));
-        }
+        let entries = (6..=8)
+            .map(|index| record_entry(7, &entry(index, &[index as u8])))
+            .collect::<Vec<_>>();
 
-        replay.replay_segment(&engine, &segment).unwrap();
+        replay.replay_segment(&segment).unwrap();
+        replay
+            .replay_entries(&engine, segment.segment_id, &entries)
+            .unwrap();
         replay.finish(&engine).unwrap();
         assert_eq!(
             load_raft_engine_meta(&engine, 7)
@@ -1196,17 +1264,23 @@ mod tests {
         let mut baseline_segment = RaftEntrySegment::new();
         baseline_segment.segment_id = 10;
         baseline_segment.baselines.push(baseline);
-        replay.replay_segment(&engine, &baseline_segment).unwrap();
+        replay.replay_segment(&baseline_segment).unwrap();
 
         let mut first_entry = RaftEntrySegment::new();
         first_entry.segment_id = 11;
         first_entry.entries.push(record_entry(7, &entry(6, b"a")));
-        replay.replay_segment(&engine, &first_entry).unwrap();
+        replay
+            .replay_entries(&engine, first_entry.segment_id, &first_entry.entries)
+            .unwrap();
 
         let mut conflict = RaftEntrySegment::new();
         conflict.segment_id = 12;
         conflict.entries.push(record_entry(7, &entry(6, b"b")));
-        assert!(replay.replay_segment(&engine, &conflict).is_err());
+        assert!(
+            replay
+                .replay_entries(&engine, conflict.segment_id, &conflict.entries)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1218,11 +1292,15 @@ mod tests {
         let mut segment = RaftEntrySegment::new();
         segment.segment_id = 10;
         segment.baselines.push(baseline);
-        replay.replay_segment(&engine, &segment).unwrap();
+        replay.replay_segment(&segment).unwrap();
 
         let mut gap = RaftEntrySegment::new();
         gap.segment_id = 11;
         gap.entries.push(record_entry(7, &entry(7, b"seven")));
-        assert!(replay.replay_segment(&engine, &gap).is_err());
+        assert!(
+            replay
+                .replay_entries(&engine, gap.segment_id, &gap.entries)
+                .is_err()
+        );
     }
 }
