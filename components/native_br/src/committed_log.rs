@@ -30,6 +30,7 @@ use rfstore::store::{
     worker::raft_log_export::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, restore_entry},
     write_synthetic_recovery_peer,
 };
+use slog_global::info;
 use tempfile::Builder as TempDirBuilder;
 use tokio::runtime::Runtime;
 use txn_types::Key;
@@ -687,13 +688,31 @@ pub(crate) async fn publish_committed_log_backup_meta(
 ) -> Result<(String, CommittedLogBackupMeta)> {
     let backup_ts = cluster_meta.backup_ts;
     let meta = build_committed_log_backup_meta(cluster_meta, keyspace_id)?;
+    let first_region = &meta.regions[0];
+    let mut min_base_segment_id = first_region.base_segment_id;
+    let mut max_end_segment_id = first_region.end_segment_id;
+    let mut min_exported_index = first_region.exported_index;
+    let mut max_exported_index = first_region.exported_index;
+    for region in meta.regions.iter().skip(1) {
+        min_base_segment_id = min_base_segment_id.min(region.base_segment_id);
+        max_end_segment_id = max_end_segment_id.max(region.end_segment_id);
+        min_exported_index = min_exported_index.min(region.exported_index);
+        max_exported_index = max_exported_index.max(region.exported_index);
+    }
     let key = committed_log_backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
-    dfs.put_object(
-        key.clone(),
-        Bytes::from(meta.write_to_bytes().unwrap()),
-        key.clone(),
-    )
-    .await?;
+    let data = Bytes::from(meta.write_to_bytes().unwrap());
+    let manifest_size = data.len();
+    dfs.put_object(key.clone(), data, key.clone()).await?;
+    info!("published committed-log backup meta";
+        "path" => &key,
+        "keyspace_id" => keyspace_id,
+        "backup_ts" => backup_ts,
+        "selected_region_count" => meta.regions.len(),
+        "min_base_segment_id" => min_base_segment_id,
+        "max_end_segment_id" => max_end_segment_id,
+        "min_exported_index" => min_exported_index,
+        "max_exported_index" => max_exported_index,
+        "manifest_size" => manifest_size);
     Ok((key, meta))
 }
 

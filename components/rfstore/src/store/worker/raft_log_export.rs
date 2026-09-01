@@ -920,7 +920,7 @@ impl RaftLogExportRunner {
             let Some(shard_meta) =
                 load_export_shard_meta(&self.resources.raft, advance, truncated_index)
             else {
-                return Err(box_err!("raft log export shard metadata is not ready"));
+                return Ok(());
             };
             let region = region_from_shard_meta(&shard_meta);
             self.progress_buffer
@@ -1123,19 +1123,45 @@ fn load_export_shard_meta(
     advance: ExportAdvance,
     truncated_index: u64,
 ) -> Option<ShardMeta> {
-    let shard_meta = load_engine_meta(raft, raft.get_engine_id(), advance.peer_id)?;
-    if !shard_meta.initial_flushed()
-        || shard_meta.id != advance.region_id
-        || shard_meta.data_sequence < truncated_index
-    {
+    let Some(shard_meta) = load_engine_meta(raft, raft.get_engine_id(), advance.peer_id) else {
+        error!("raft log export prepare failed";
+            "region_id" => advance.region_id,
+            "peer_id" => advance.peer_id,
+            "target_index" => advance.durable_commit_index,
+            "truncated_index" => truncated_index,
+            "reason" => "engine_meta_missing",
+            "err" => "raft log export shard metadata is not ready");
         return None;
-    }
+    };
 
-    // RfEngine exposes a write batch in memory before its I/O worker persists it.
-    // Wait for the Advance that makes every referenced file durable.
-    if shard_meta.seq > advance.durable_commit_index
-        || shard_meta.data_sequence > advance.durable_commit_index
-    {
+    // RfEngine exposes a write batch in memory before its I/O worker persists
+    // it. Wait for the Advance that makes every referenced file durable.
+    let initial_flushed = shard_meta.initial_flushed();
+    let reason = if !initial_flushed {
+        Some("not_initial_flushed")
+    } else if shard_meta.id != advance.region_id {
+        Some("region_id_mismatch")
+    } else if shard_meta.data_sequence < truncated_index {
+        Some("data_sequence_behind_truncated_index")
+    } else if shard_meta.seq > advance.durable_commit_index {
+        Some("shard_meta_seq_ahead_of_durable_commit")
+    } else if shard_meta.data_sequence > advance.durable_commit_index {
+        Some("data_sequence_ahead_of_durable_commit")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        error!("raft log export prepare failed";
+            "region_id" => advance.region_id,
+            "peer_id" => advance.peer_id,
+            "target_index" => advance.durable_commit_index,
+            "truncated_index" => truncated_index,
+            "shard_region_id" => shard_meta.id,
+            "shard_meta_seq" => shard_meta.seq,
+            "data_sequence" => shard_meta.data_sequence,
+            "initial_flushed" => initial_flushed,
+            "reason" => reason,
+            "err" => "raft log export shard metadata is not ready");
         return None;
     }
     Some(shard_meta)

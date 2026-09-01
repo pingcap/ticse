@@ -512,6 +512,10 @@ impl BackupRunner {
             }
             Err(err) => {
                 NATIVE_BR_BACKUP_ERROR.inc();
+                error!("backup worker: backup failed";
+                    "backup_ts" => backup_ts,
+                    "backup_type" => ?batch.backup_type,
+                    "err" => ?err);
                 let err = SharedError::from(err);
                 for req in batch.reqs {
                     req.cb(Err(err.clone()));
