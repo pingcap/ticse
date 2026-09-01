@@ -625,11 +625,11 @@ fn test_schema_initial_layout_is_consistent_across_region_leaders() {
     oss.shutdown();
 }
 
-/// Incompatible tracked FTS layouts on adjacent regions must fail `check_merge`.
-/// The two layouts are installed through the schema-request path so the guard
-/// is exercised on real shard metadata (interrupted upgrade or restore). TiDB
-/// publishes one schema file; this test only constructs the incompatible
-/// tracked state.
+/// Incompatible tracked FTS layouts on adjacent regions must fail
+/// `check_merge`. The two layouts are installed through the schema-request path
+/// so the guard is exercised on real shard metadata (interrupted upgrade or
+/// restore). TiDB publishes one schema file; this test only constructs the
+/// incompatible tracked state.
 #[test]
 fn test_mixed_schema_layout_request_blocks_region_merge() {
     let node_ids = alloc_node_id_vec(3);
