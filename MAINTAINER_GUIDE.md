@@ -1029,6 +1029,9 @@ rfengine failures:
 - WAL corruption in non-last file implies storage corruption or mis-rotation.
 - Async WAL corruption is tolerated; sync WAL is authoritative.
 - Persistent compaction lag leads to WAL write throttling.
+- rfstore now self-terminates when a dedicated sync-WAL probe stays stuck past
+  `raftstore.disk-hang-timeout`; recent successful WAL persists veto that
+  signal to avoid killing a store that is still making sync-backed progress.
 
 kvengine failures:
 - ChangeSet apply errors usually indicate stale metadata or version mismatch.
