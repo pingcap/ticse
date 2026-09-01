@@ -1,5 +1,0 @@
-options:
-  no_parent_owners: true
-filters:
-  "^test_dynamic_config\\.rs$":
-    approvers: [sig-critical-approvers]
