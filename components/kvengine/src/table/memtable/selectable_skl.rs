@@ -122,7 +122,7 @@ impl SkipList {
     /// The Crossbeam backend uses a specialized iterator that avoids atomic
     /// Arc refcount operations per key/version. Arena reuses the normal
     /// iterator because it already has no such overhead.
-    pub fn new_flush_iterator(&self) -> Box<dyn crate::table::Iterator> {
+    pub fn new_flush_iterator(&self) -> Box<dyn crate::table::Iterator + '_> {
         match &self.inner {
             SkipListInner::Arena(list) => Box::new(list.new_iterator(false)),
             SkipListInner::Crossbeam(list) => Box::new(list.new_flush_iterator()),

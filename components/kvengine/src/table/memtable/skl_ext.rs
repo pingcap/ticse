@@ -98,6 +98,20 @@ impl SkipListExt {
         new_merge_iterator(iterators, reverse)
     }
 
+    pub fn new_flush_iterator(&self) -> Box<dyn Iterator + '_> {
+        let skl_iter = self.skl.new_flush_iterator();
+        if self.txn_files.is_empty() {
+            return skl_iter;
+        }
+        let mut iterators: Vec<Box<dyn Iterator>> = vec![skl_iter];
+        for txn_file in &self.txn_files {
+            let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+            let skip_op_iter = Box::new(SkipOpTxnFileIterator::new(txn_file_iter, true, true));
+            iterators.push(skip_op_iter);
+        }
+        new_merge_iterator(iterators, false)
+    }
+
     pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn Iterator> {
         let skl_iter = self.skl.new_iterator(false);
         if self.txn_files.is_empty() {
