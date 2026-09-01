@@ -18,8 +18,9 @@ use crate::{
     NUM_CFS, WRITE_CF,
     metrics::{
         ENGINE_FILE_GC_OBSOLETE_OVERLAP, ENGINE_FILE_GC_OBSOLETE_RATIO,
-        ENGINE_FILE_GC_OBSOLETE_SIZE, ENGINE_OPEN_FILES,
-        ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM, ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
+        ENGINE_FILE_GC_OBSOLETE_SIZE, ENGINE_L0_REFERENCE_BYTES, ENGINE_L0_REFERENCE_COUNT,
+        ENGINE_OPEN_FILES, ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM,
+        ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
     },
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -358,6 +359,13 @@ impl super::Engine {
     /// and only reads live memtable state on demand.
     pub fn collect_store_usage_stats(&self) -> StoreUsageStats {
         let mut store_stats = StoreUsageStats::default();
+        let mut unique_l0_files = HashSet::new();
+        let mut unique_l0_bytes = 0;
+        let mut referenced_l0_bytes = 0;
+        let mut boundary_l0_references = 0;
+        let mut boundary_l0_bytes = 0;
+        let mut limiter_charged_l0_bytes = 0;
+        let mut l0_references = 0;
         let max_mem_table_size = self.opts.max_mem_table_size;
         let region_huge_mem_table_bytes =
             (max_mem_table_size > 0).then(|| ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM.local());
@@ -380,6 +388,22 @@ impl super::Engine {
                 .map(|mem_tbl| mem_tbl.memory_usage())
                 .sum::<u64>();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
+            let shard_bound = data.data_bound();
+            for l0 in &data.l0_tbls {
+                let size = l0.size();
+                l0_references += 1;
+                referenced_l0_bytes += size;
+                if unique_l0_files.insert(l0.id()) {
+                    unique_l0_bytes += size;
+                }
+                if shard_bound.contains_bound(l0.data_bound()) {
+                    limiter_charged_l0_bytes += size;
+                } else {
+                    boundary_l0_references += 1;
+                    boundary_l0_bytes += size;
+                    limiter_charged_l0_bytes += size / 2;
+                }
+            }
             store_stats.mem_tables_size += mem_table_size;
             store_stats.mem_tables_memory_usage += mem_table_memory_usage;
             store_stats.row_size += cached_stats.row_size;
@@ -436,6 +460,19 @@ impl super::Engine {
         }
         if let Some(region_huge_l0_table_bytes) = region_huge_l0_table_bytes {
             region_huge_l0_table_bytes.flush();
+        }
+        for (kind, bytes, count) in [
+            ("unique", unique_l0_bytes, unique_l0_files.len()),
+            ("referenced", referenced_l0_bytes, l0_references),
+            ("boundary", boundary_l0_bytes, boundary_l0_references),
+            ("limiter_charged", limiter_charged_l0_bytes, l0_references),
+        ] {
+            ENGINE_L0_REFERENCE_BYTES
+                .with_label_values(&[kind])
+                .set(bytes as i64);
+            ENGINE_L0_REFERENCE_COUNT
+                .with_label_values(&[kind])
+                .set(count as i64);
         }
         let obsolete = &store_stats.obsolete_file_buckets;
         for (i, &label) in SIZE_BUCKETS.iter().enumerate() {

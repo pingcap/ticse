@@ -826,6 +826,18 @@ lazy_static! {
             exponential_buckets(0.000001, 2.0, 27).unwrap()
         )
         .unwrap();
+    pub static ref ENGINE_L0_REFERENCE_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_l0_reference_bytes",
+        "L0 bytes by unique physical files, region references, split-boundary references, and bytes charged to region limiters.",
+        &["kind"]
+    )
+    .unwrap();
+    pub static ref ENGINE_L0_REFERENCE_COUNT: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_l0_reference_count",
+        "L0 file counts by unique physical files, region references, split-boundary references, and references charged to region limiters.",
+        &["kind"]
+    )
+    .unwrap();
 }
 
 // Keep flush metrics in a separate block to avoid increasing the recursion

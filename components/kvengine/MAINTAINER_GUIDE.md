@@ -1477,6 +1477,11 @@ Why:
 - Submitted memtable size and estimated live memory usage are separate stats;
   store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
+- `kv_engine_l0_reference_bytes` and `kv_engine_l0_reference_count` compare
+  unique physical L0 files with Region references, split-boundary references,
+  and the bytes charged by the Region L0 limiter. A large
+  `limiter_charged / unique` ratio indicates that files shared by post-split
+  Region views are amplifying flow-control accounting.
 
 Why:
 
