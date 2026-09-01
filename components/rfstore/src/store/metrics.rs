@@ -51,6 +51,12 @@ make_static_metric! {
             region_sum,
         },
     }
+    pub struct RaftRouterDroppedCounterVec: IntCounter {
+        "type" => {
+            full,
+            disconnected,
+        },
+    }
     pub struct ColdRegionStateTransitionCounterVec: IntCounter {
         "state" => {
             regular,
@@ -351,6 +357,22 @@ lazy_static! {
             &["phase"]
         )
         .unwrap();
+
+    pub static ref CHANNEL_FULL_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_channel_full_total",
+        "Total number of channel full errors.",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
+        register_static_int_counter_vec!(
+            RaftRouterDroppedCounterVec,
+            "tikv_rfstore_router_raft_message_dropped_total",
+            "Total raft messages dropped by the bounded raft router peer channel",
+            &["type"]
+        ).unwrap();
+
 }
 
 #[inline]

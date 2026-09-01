@@ -1247,6 +1247,8 @@ Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
 
 Key metric groups.
+- Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients
+  when service and lower storage layers construct them.
 - gRPC request latency and failure counts.
 - Raft message batching and flush counters.
 - Async write and snapshot counters.

@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crossbeam::channel::TrySendError;
 use kvproto::{
     errorpb, metapb,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
@@ -20,7 +21,9 @@ use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
+        SignificantMsg, StoreMsg, StoreRouter,
+        cmd_resp::message_error,
+        metrics::{CHANNEL_FULL_COUNTER_VEC, RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL},
     },
 };
 
@@ -146,8 +149,17 @@ impl RaftRouter {
     }
 
     pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
-        if let Err(err) = self.peer_sender.send((id, Box::new(msg))) {
-            warn!("send failed {:?}", err)
+        match self.peer_sender.try_send((id, Box::new(msg))) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                CHANNEL_FULL_COUNTER_VEC
+                    .with_label_values(&["normal"])
+                    .inc();
+                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.inc();
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.disconnected.inc();
+            }
         }
     }
 

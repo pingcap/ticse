@@ -707,15 +707,29 @@ def Errors() -> RowPanel:
             graph_panel(
                 title="Server is busy",
                 description="""
-Indicates occurrences of events that make the TiKV instance unavailable
-temporarily, such as Write Stall, Channel Full, Scheduler Busy, and Coprocessor
-Full""",
+Shows ServerIsBusy responses constructed for clients and subsystem pressure signals
+that can make a TiKV instance temporarily unavailable.""",
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_scheduler_too_busy_total",
+                            "tikv_server_is_busy_total",
+                            by_labels=["instance", "type"],
                         ),
-                        legend_format=r"scheduler-{{instance}}",
+                        legend_format=r"server-is-busy-{{instance}}-{{type}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_too_busy_total",
+                            by_labels=["instance", "type"],
+                        ),
+                        legend_format=r"scheduler-{{instance}}-{{type}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_unified_read_pool_rejected_tasks_total",
+                            by_labels=["instance", "name", "reason"],
+                        ),
+                        legend_format=r"read-pool-{{instance}}-{{name}}-{{reason}}",
                     ),
                     target(
                         expr=expr_sum_rate(
@@ -727,9 +741,12 @@ Full""",
                     target(
                         expr=expr_sum_rate(
                             "tikv_coprocessor_request_error",
-                            label_selectors=['type="full"'],
+                            label_selectors=[
+                                'reason=~"deadline_exceeded|max_pending_tasks_exceeded|cpu_throttled|memory_quota_exceeded|server_is_busy"'
+                            ],
+                            by_labels=["instance", "reason"],
                         ),
-                        legend_format=r"coprocessor-{{instance}}",
+                        legend_format=r"coprocessor-{{instance}}-{{reason}}",
                     ),
                     target(
                         expr=expr_avg(
@@ -3719,7 +3736,7 @@ def Scheduler() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_scheduler_too_busy_total",
-                            by_labels=["stage"],
+                            by_labels=["type"],
                         ),
                         additional_groupby=True,
                     ),
@@ -4062,14 +4079,6 @@ def GC() -> RowPanel:
                             by_labels=["task"],
                         ),
                         legend_format="failed-{{task}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gc_worker_too_busy",
-                            by_labels=[],
-                        ),
-                        legend_format="gcworker-too-busy",
                         additional_groupby=True,
                     ),
                 ],
