@@ -389,8 +389,13 @@ pub fn rewrite_single_index(
     Ok(dir)
 }
 
-/// Ref:
-/// https://github.com/quickwit-oss/tantivy/blob/60225bdd459dd3fd68cd5b1f70abb77ef8f92d71/src/indexer/segment_updater.rs#L38C1-L53C2
+/// Adapted from:
+/// https://github.com/quickwit-oss/tantivy/blob/60225bdd459dd3fd68cd5b1f70abb77ef8f92d71/src/indexer/segment_updater.rs#L38-L53
+// Copyright (c) 2018 by the project authors, as listed in the upstream AUTHORS
+// file.
+// Modifications Copyright 2026 PingCAP, Inc.
+// The incorporated Tantivy material is licensed under the MIT License. See
+// ThirdPartyNotices.txt for the license text.
 fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) -> Result<()> {
     use std::io::Write;
     let mut buffer = serde_json::to_vec_pretty(metas)?;

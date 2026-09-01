@@ -211,6 +211,14 @@ Schema worker thread.
   inflight entries are removed. The runner's timer is only a low-frequency
   stuck-transition guard.
 
+Split-check worker thread.
+- CPU-range fallback uses a dedicated single-thread worker so synchronous SST
+  metadata and index reads cannot occupy the shared background pool.
+- The scheduler admits at most one task per Store. A busy worker drops new
+  best-effort fallback attempts instead of queuing them.
+- A task resolves the current active kvengine Shard by Region ID and version
+  when it starts, so queued work does not retain or inspect a replaced Shard.
+
 Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
 - Apply is CPU heavy and is parallelized across multiple threads.
@@ -1007,6 +1015,11 @@ Merged engine mode.
 
 Restore shard flow (runtime).
 - The request validates range and leader before proposing.
+- Online requests additionally require the leader's preprocessed `conf_ver` to
+  match the captured value and reject an already pending Raft configuration
+  change. This closes the gap between the client PD check and proposal; a later
+  configuration change remains safe because it is ordered after restore in the
+  same Raft log.
 - The snapshot base version is adjusted using current shard write sequence.
 - `learner_skip_idx` is advanced to avoid sending restore to learners.
 - Preprocess sets `pending_truncate` to trigger later log truncation.
@@ -1136,11 +1149,18 @@ Flow stats reporting.
   to Region encoding, intersects it with the current Region, and first uses a
   current bucket boundary strictly inside that range. A non-point range without
   an internal bucket boundary uses the middle boundary from the current Region.
-  A range outside the current Region and bucket metadata without an internal
-  boundary produce no candidate. Analyze and checksum requests carry no ranges
-  in their resource-metering tags, and the load-split CPU collector ignores
-  records without ranges. Dispatch failures before candidate selection are
-  counted separately from final Raft split failures.
+  If the current Region has no usable internal bucket boundary, a background
+  split-check worker checks current WRITE SST start keys across the whole
+  Region and, only when needed, one SST's current block index. The worker
+  resolves the current active Shard by Region ID and version before this work,
+  and its store-wide single-flight scheduler drops new attempts while one is
+  pending or running. The result returns through the current peer FSM for
+  leader, epoch, Region-bound, and split-precondition validation. A recorded
+  range that no longer overlaps the current Region, incomplete SST metadata,
+  and index errors produce no candidate. Analyze and checksum requests carry no
+  ranges in their resource-metering tags, and the load-split CPU collector
+  ignores records without ranges. Dispatch failures before current-Peer split
+  validation are counted separately from final Raft split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1172,6 +1192,26 @@ Message drop reasons.
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
 - Explicit counters and logs help diagnose unexpected drops.
+- rfstore also treats a stuck rfengine sync-WAL probe as a fatal zombie-store
+  condition.
+- Without a secondary WAL, all fail-fast targets share one probe thread. With
+  a secondary WAL, both sync WAL dirs are probed serially on one WAL thread,
+  while raft-data and kv targets share a second thread. Successful sync-WAL
+  persistence from either the main or idle Raft worker vetoes either WAL probe
+  because either writer can preserve availability.
+- When kvengine local dirs live on mounts independent from rfengine, rfstore
+  also probes those kv dirs separately with a write+sync pattern, and only
+  accepts recent same-dir local publish progress as a veto.
+- Fail-fast target wiring is intentionally symmetric at the monitor boundary:
+  each target carries a probe kind, probe dir, and an optional recent-progress
+  veto timestamp. The timestamp source itself is still target-specific:
+  raft WAL uses successful main/idle Raft persistence, kv uses same-dir local
+  temp-file publish progress, and raft data uses successful async WAL sync.
+- A target cannot trigger fail-fast until its synthetic probe has succeeded at
+  least once. Disabling and re-enabling the monitor clears that eligibility, so
+  stale success or failure state cannot cross the disabled period.
+- Instead of attempting graceful shutdown, the fail-fast monitor panics so the
+  panic hook can terminate the process promptly.
 
 ## Stale peer handling and membership safety
 rfstore contains logic to avoid resurrecting stale peers.
@@ -1245,6 +1285,10 @@ Split and merge behavior.
 - `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
+- `disk_hang_timeout` controls rfstore fail-fast on stuck local sync-backed IO.
+  `0s` disables it explicitly, any other value must be `>= 30s`, and it is
+  online configurable because the monitor re-reads the live config on each
+  probe/check loop.
 
 Peer idling and cold regions.
 - `cold_region.policy` is `disabled`, `enable-follower`, or `enabled`.
@@ -1318,11 +1362,17 @@ Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.
 - IO worker logs slow raft db writes and large batch sizes.
 - Raft worker logs slow batch loops with top slow peers.
+- `tikv_rfstore_disk_probe_duration_seconds` tracks fail-fast probe latency for
+  the raft WAL mount, the rfengine data mount when different, and independent
+  kvengine local dirs.
 
 How to use these metrics.
 - A high idle peer count with low throughput can be normal.
 - Repeated slow raft ready logs often indicate expensive preprocessing or IO backpressure.
 - Spikes in lock cache metrics can hint at transaction or lock cleanup issues.
+- Repeated fail-fast veto logs mean the direct disk probe looks bad but recent
+  sync-backed work is still completing for that target or redundant WAL group,
+  so the node has not yet crossed the "no forward progress" threshold.
 
 ## Detailed event sequences
 This section provides step by step flows for complex operations.

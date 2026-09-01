@@ -21,7 +21,6 @@ aligned-vec = { workspace = true }
 aliyun = { workspace = true }
 anyhow = { workspace = true }
 api_version = { workspace = true }
-arc-swap = { workspace = true }
 arrow-buffer = { workspace = true }
 async-once-cell = { workspace = true }
 async-recursion = { workspace = true }

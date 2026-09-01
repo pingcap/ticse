@@ -5,10 +5,15 @@ use std::{
     cmp,
     collections::hash_map::Entry,
     default::Default,
-    fmt, fs, mem, ops,
+    fmt, fs,
+    future::Future,
+    mem, ops,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant as StdInstant},
 };
@@ -25,6 +30,10 @@ use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
 use engine_traits::ObjectCacheWithHook;
 use file_system::{IoRateLimitMode, IoRateLimiter};
+use futures::{
+    StreamExt,
+    stream::{self, FuturesUnordered},
+};
 use http::{Request, header};
 use hyper::Body;
 use itertools::Itertools;
@@ -45,7 +54,7 @@ use kvproto::{metapb, metapb::PeerRole, pdpb, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
 use pd_client::{
     PdClient,
-    pd_control::{KEYSPACE_CONFIG_ENCRYPTION_KEY, PdControl},
+    pd_control::{KEYSPACE_CONFIG_ENCRYPTION_KEY, PdControl, TransferRegionPeerRole},
     util::get_all_stores_except_tiflash,
 };
 use protobuf::Message;
@@ -66,7 +75,10 @@ use tikv_util::{
     defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
     retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
 };
-use tokio::{runtime::Runtime, sync::Semaphore};
+use tokio::{
+    runtime::Runtime,
+    sync::{Semaphore, watch},
+};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -92,7 +104,6 @@ use crate::{
     },
     packing::RestorePackEnv,
     restore::RestoreConfig,
-    rfengine_cache::RfEngineCache,
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
 };
@@ -108,6 +119,11 @@ const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
 pub(crate) const SCAN_REGION_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
+/// Files younger than this interval cannot reach the production DFS GC cutoff,
+/// which is at least thirty minutes, even with a fifteen-minute safety margin.
+const RECENT_FILE_RETAIN_SKIP_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const RESTORE_SCHEDULE_GUARD_TTL: Duration = Duration::from_secs(60);
+const RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 
 const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
 const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
@@ -151,10 +167,39 @@ pub struct RestoredKeyspace {
     pub resolved_ts: TimeStamp,
 }
 
+#[derive(Clone, Debug)]
+struct RestoreRegionFence {
+    region_id: u64,
+    version: u64,
+    conf_ver: Option<u64>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct RestoreSnapshotRequest {
+    change_set: pb::ChangeSet,
+    expected_conf_ver: Option<u64>,
+}
+
+impl RestoreSnapshotRequest {
+    fn fence(&self) -> RestoreRegionFence {
+        let snapshot = self.change_set.get_restore_shard();
+        RestoreRegionFence {
+            region_id: self.change_set.get_shard_id(),
+            version: self.change_set.get_shard_ver(),
+            conf_ver: self.expected_conf_ver,
+            start: snapshot.get_outer_start().to_vec(),
+            end: snapshot.get_outer_end().to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RestoredSnapshots {
     pub count: u64,
     pub restore_bytes: u64,
+    retry_regions: Vec<RestoreRegionFence>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -244,6 +289,226 @@ impl RestoreDeadline {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RestoreScheduleGuardState {
+    healthy: Arc<AtomicBool>,
+    valid_until: Option<Arc<Mutex<StdInstant>>>,
+}
+
+impl RestoreScheduleGuardState {
+    pub(crate) fn check_healthy(&self) -> Result<()> {
+        let expired = self
+            .valid_until
+            .as_ref()
+            .is_some_and(|valid_until| StdInstant::now() >= *valid_until.lock().unwrap());
+        if !expired && self.healthy.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            self.healthy.store(false, Ordering::Release);
+            Err(box_err!(
+                "online snapshot schedule=deny lease expired during restore"
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_valid_until_for_test(valid_until: StdInstant) -> Self {
+        Self {
+            healthy: Arc::new(AtomicBool::new(true)),
+            valid_until: Some(Arc::new(Mutex::new(valid_until))),
+        }
+    }
+}
+
+/// Owns a renewable `schedule=deny` rule. A renewal failure is tolerated only
+/// while the last conservatively acknowledged TTL is still valid. Once that
+/// deadline passes the state is terminal because a later PUT cannot prove that
+/// no scheduler ran during the lease gap.
+pub(crate) struct RestoreScheduleGuard {
+    state: RestoreScheduleGuardState,
+    stop_tx: Option<watch::Sender<bool>>,
+}
+
+impl RestoreScheduleGuard {
+    pub(crate) fn install(
+        pd: PdControl,
+        key_ranges: &[(&[u8], &[u8])],
+        required: bool,
+        runtime: &Runtime,
+    ) -> Result<Self> {
+        let rule = pd_client::pd_control::LabelRule {
+            id: uuid::Uuid::new_v4().to_string(),
+            labels: vec![pd_client::pd_control::RegionLabel {
+                key: "schedule".into(),
+                value: "deny".into(),
+                ttl: "1m".into(),
+            }],
+            rule_type: "key-range".into(),
+            data: key_ranges
+                .iter()
+                .map(|(start, end)| {
+                    let encoded_start_key = Key::from_raw(start).into_encoded();
+                    let encoded_end_key = Key::from_raw(end).into_encoded();
+                    pd_client::pd_control::KeyRangeRule {
+                        start_key: log_wrappers::hex_encode_upper(encoded_start_key),
+                        end_key: log_wrappers::hex_encode_upper(encoded_end_key),
+                    }
+                })
+                .collect(),
+        };
+        let rule = Arc::new(rule);
+        if !required {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            runtime.spawn(async move {
+                info!("start optional restore scheduling guard");
+                if let Err(err) = pd.set_region_label_rule(&rule).await {
+                    warn!("install optional restore scheduling guard failed: {err:?}");
+                }
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                info!("stop optional restore scheduling guard");
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL) => {
+                            if let Err(err) = pd.set_region_label_rule(&rule).await {
+                                warn!("renew optional restore scheduling guard failed: {err:?}");
+                            }
+                        }
+                    }
+                }
+            });
+            return Ok(Self {
+                state: RestoreScheduleGuardState {
+                    healthy: Arc::new(AtomicBool::new(true)),
+                    valid_until: None,
+                },
+                stop_tx: Some(stop_tx),
+            });
+        }
+
+        let install_started_at = StdInstant::now();
+        if let Err(err) = runtime.block_on(pd.set_region_label_rule(&rule)) {
+            return Err(err.into());
+        }
+        let Some(initial_deadline) = install_started_at.checked_add(RESTORE_SCHEDULE_GUARD_TTL)
+        else {
+            return Err(box_err!("restore scheduling guard deadline overflowed"));
+        };
+        if StdInstant::now() >= initial_deadline {
+            return Err(box_err!(
+                "initial schedule=deny installation exceeded its TTL"
+            ));
+        }
+
+        let state = RestoreScheduleGuardState {
+            healthy: Arc::new(AtomicBool::new(true)),
+            valid_until: Some(Arc::new(Mutex::new(initial_deadline))),
+        };
+        let renew_state = state.clone();
+        let renew_valid_until = state.valid_until.as_ref().unwrap().clone();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        runtime.spawn(async move {
+            let mut valid_until = initial_deadline;
+            let mut renew_at = install_started_at
+                .checked_add(RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL)
+                .unwrap_or(install_started_at);
+            loop {
+                let now = StdInstant::now();
+                if now >= valid_until {
+                    error!("online snapshot schedule=deny lease expired");
+                    renew_state.healthy.store(false, Ordering::Release);
+                    break;
+                }
+
+                let wake_at = cmp::min(renew_at, valid_until);
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {}
+                }
+                if *stop_rx.borrow() {
+                    break;
+                }
+
+                let now = StdInstant::now();
+                if now >= valid_until {
+                    error!("online snapshot schedule=deny lease expired");
+                    renew_state.healthy.store(false, Ordering::Release);
+                    break;
+                }
+                if now < renew_at {
+                    continue;
+                }
+
+                let renewal_started_at = now;
+                let renewal_timeout = valid_until.saturating_duration_since(renewal_started_at);
+                let renewal =
+                    tokio::time::timeout(renewal_timeout, pd.set_region_label_rule(&rule));
+                let renewal_result = tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    result = renewal => result,
+                };
+                match renewal_result {
+                    Ok(Ok(())) => {
+                        let Some(next_deadline) =
+                            renewal_started_at.checked_add(RESTORE_SCHEDULE_GUARD_TTL)
+                        else {
+                            error!("restore scheduling guard deadline overflowed");
+                            renew_state.healthy.store(false, Ordering::Release);
+                            break;
+                        };
+                        valid_until = next_deadline;
+                        *renew_valid_until.lock().unwrap() = next_deadline;
+                    }
+                    Ok(Err(err)) => {
+                        warn!("renew region schedule=deny rule failed: {:?}", err);
+                    }
+                    Err(_) => {
+                        error!("renew region schedule=deny rule timed out at lease deadline");
+                        renew_state.healthy.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+                renew_at = StdInstant::now()
+                    .checked_add(RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL)
+                    .unwrap_or(valid_until);
+            }
+        });
+
+        Ok(Self {
+            state,
+            stop_tx: Some(stop_tx),
+        })
+    }
+
+    pub(crate) fn state(&self) -> RestoreScheduleGuardState {
+        self.state.clone()
+    }
+
+    pub(crate) fn check_healthy(&self) -> Result<()> {
+        self.state.check_healthy()
+    }
+}
+
+impl Drop for RestoreScheduleGuard {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.send(true);
+        }
+    }
+}
+
 fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Result<()> {
     if let Some(deadline) = deadline {
         deadline.remaining(phase)?;
@@ -265,7 +530,6 @@ pub fn restore_keyspace_with_cfg(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
-    rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
     let load_keyspace_id = |name: &str| {
         pd_client
@@ -310,7 +574,6 @@ pub fn restore_keyspace_with_cfg(
         reporter,
         object_cache,
         limiter,
-        rfengine_cache,
     )
 }
 
@@ -528,7 +791,6 @@ pub fn restore_keyspace(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
-    rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
@@ -624,7 +886,6 @@ pub fn restore_keyspace(
         offline_packing: false,
         master_key,
         object_cache,
-        rfengine_cache,
     };
     let mut cluster = BackupCluster::new_opt(opt)?;
     step!(
@@ -633,7 +894,16 @@ pub fn restore_keyspace(
         cluster.shards_count()
     );
 
-    resolve_flush_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter, None, None)
+    resolve_flush_and_restore_cluster(
+        &mut cluster,
+        config,
+        runtime,
+        reporter,
+        limiter,
+        None,
+        None,
+        None,
+    )
 }
 
 fn resolve_flush_and_restore_cluster(
@@ -644,6 +914,7 @@ fn resolve_flush_and_restore_cluster(
     limiter: Option<Arc<ThroughputLimiter>>,
     retain_file_filter: Option<&dyn RetainFileFilter>,
     deadline: Option<RestoreDeadline>,
+    scheduling_guard: Option<RestoreScheduleGuard>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
     let truncate_ts = cluster.truncate_ts;
@@ -685,7 +956,7 @@ fn resolve_flush_and_restore_cluster(
     let flush_cnt = cluster.flush_shards(flush_timeout)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
-    let mut res = prepare_and_restore_cluster(
+    let mut res = prepare_and_restore_cluster_with_schedule_guard(
         cluster,
         config,
         runtime,
@@ -693,13 +964,14 @@ fn resolve_flush_and_restore_cluster(
         limiter,
         retain_file_filter,
         deadline,
+        scheduling_guard,
     )?;
     res.resolved_ts = resolved_ts.unwrap_or_else(|| TimeStamp::from(truncate_ts));
     Ok(res)
 }
 
-/// Restores a set of already validated online source snapshots through the
-/// common native-BR lock/flush/truncate/RestoreShard pipeline.
+/// Restores already validated online source snapshots through the common
+/// native-BR pipeline while retaining the pre-capture target scheduling guard.
 pub(crate) fn restore_captured_online_snapshots(
     keyspace_id: u32,
     target_keyspace_id: u32,
@@ -716,6 +988,7 @@ pub(crate) fn restore_captured_online_snapshots(
     limiter: Option<Arc<ThroughputLimiter>>,
     retain_file_filter: Option<&dyn RetainFileFilter>,
     deadline: RestoreDeadline,
+    scheduling_guard: RestoreScheduleGuard,
 ) -> Result<RestoredKeyspace> {
     if keyspace_id == target_keyspace_id {
         return Err(box_err!(
@@ -754,6 +1027,7 @@ pub(crate) fn restore_captured_online_snapshots(
         limiter,
         retain_file_filter,
         Some(deadline),
+        Some(scheduling_guard),
     )
 }
 
@@ -767,6 +1041,29 @@ pub(crate) fn prepare_and_restore_cluster(
     limiter: Option<Arc<ThroughputLimiter>>,
     retain_file_filter: Option<&dyn RetainFileFilter>,
     deadline: Option<RestoreDeadline>,
+) -> Result<RestoredKeyspace> {
+    prepare_and_restore_cluster_with_schedule_guard(
+        cluster,
+        config,
+        runtime,
+        reporter,
+        limiter,
+        retain_file_filter,
+        deadline,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_restore_cluster_with_schedule_guard(
+    cluster: &mut BackupCluster,
+    config: RestoreConfig,
+    runtime: &Runtime,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    retain_file_filter: Option<&dyn RetainFileFilter>,
+    deadline: Option<RestoreDeadline>,
+    scheduling_guard: Option<RestoreScheduleGuard>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
     check_restore_deadline(deadline, "schema preparation")?;
@@ -786,17 +1083,52 @@ pub(crate) fn prepare_and_restore_cluster(
 
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
+    if let Some(guard) = scheduling_guard.as_ref() {
+        guard.check_healthy()?;
+    }
     check_restore_deadline(deadline, "target Region split")?;
     reporter.report_step(RestoreStep::SplitRegions);
-    cluster.pre_split_and_scatter_regions(&config, runtime)?;
+    cluster.pre_split_regions(&config, deadline, runtime)?;
 
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let key_range = vec![(
         target_keyspace_start.as_slice(),
         target_keyspace_end.as_slice(),
     )];
-    cluster.pause_merge_and_scheduler_during_restore(&key_range, stop_rx, runtime);
-    defer! { {let _ = stop_tx.send(true);} }
+    let scheduling_guard = match scheduling_guard {
+        Some(guard) => {
+            guard.check_healthy()?;
+            guard
+        }
+        None => cluster.pause_merge_and_scheduler_during_restore(&key_range, runtime)?,
+    };
+    let scheduling_guard_state =
+        (!cluster.static_region_metas.is_empty()).then(|| scheduling_guard.state());
+
+    if !cluster.static_region_metas.is_empty() {
+        check_restore_deadline(deadline, "online snapshot placement")?;
+        let placement_timeout = match deadline {
+            Some(deadline) => deadline.cap_timeout(
+                config.timeout_restore_snapshot.0,
+                "online snapshot placement",
+            )?,
+            None => config.timeout_restore_snapshot.0,
+        };
+        reporter.report_step(RestoreStep::AlignRegions);
+        let target_regions = runtime.block_on(get_target_regions_with_retry(
+            cluster.pd_client.as_ref(),
+            &target_keyspace_start,
+            &target_keyspace_end,
+            placement_timeout,
+        ))?;
+        cluster.align_online_snapshot_placement(
+            target_regions,
+            placement_timeout,
+            config.online_snapshot_max_unaligned_voter_peers,
+            config.online_snapshot_placement_concurrency,
+            scheduling_guard_state.as_ref().unwrap(),
+            runtime,
+        )?;
+    }
 
     // Restore snapshot.
     let mut success_ranges = MergeRanges::default();
@@ -809,6 +1141,7 @@ pub(crate) fn prepare_and_restore_cluster(
     let mut rng = rand::thread_rng();
     let mut restored_target_files = Vec::new();
     let mut restored_target_file_ids = HashSet::default();
+    let mut retry_region_fences = Vec::new();
     // NOTE: must call `bo::on_error` before every "continue".
     loop {
         check_restore_deadline(deadline, "RestoreShard retry")?;
@@ -824,6 +1157,11 @@ pub(crate) fn prepare_and_restore_cluster(
                 continue;
             }
         };
+        if let Some(state) = &scheduling_guard_state {
+            state.check_healthy()?;
+            validate_restore_retry_topology(&retry_region_fences, &target_regions)?;
+            retry_region_fences.clear();
+        }
 
         let target_regions_total_cnt = target_regions.len();
         if !success_ranges.is_empty() {
@@ -839,6 +1177,14 @@ pub(crate) fn prepare_and_restore_cluster(
         // Align target regions.
         reporter.report_step(RestoreStep::AlignRegions);
         let aligned_regions = cluster.align_target_regions(target_regions);
+        let unaligned_voters = cluster.count_online_snapshot_unaligned_voters(&aligned_regions)?;
+        if unaligned_voters > config.online_snapshot_max_unaligned_voter_peers {
+            return Err(box_err!(
+                "online snapshot placement changed before RestoreShard: {} unaligned voter peers, limit is {}",
+                unaligned_voters,
+                config.online_snapshot_max_unaligned_voter_peers
+            ));
+        }
         let trimmed_shards_cnt =
             runtime.block_on(cluster.trim_over_bound_shards(&aligned_regions))?;
         step!(
@@ -850,7 +1196,7 @@ pub(crate) fn prepare_and_restore_cluster(
         );
 
         // Gather sstables for target regions.
-        let (target_shards, sstables_cnt) = cluster.gather_all_tables(aligned_regions)?;
+        let (target_shards, sstables_cnt) = cluster.gather_all_tables(&aligned_regions)?;
         step!(
             "Keyspace {} gather {} SSTables for {} target regions",
             keyspace_tag,
@@ -860,7 +1206,27 @@ pub(crate) fn prepare_and_restore_cluster(
         let target_shards_for_retain = retain_file_filter.is_some().then(|| target_shards.clone());
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
-        let mut snapshots = cluster.generate_snapshots(target_shards);
+        let expected_conf_vers = aligned_regions
+            .iter()
+            .map(|aligned| {
+                (
+                    aligned.target_region.id,
+                    aligned.target_region.epoch.get_conf_ver(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut snapshots = cluster
+            .generate_snapshots(target_shards)
+            .into_iter()
+            .map(|change_set| RestoreSnapshotRequest {
+                expected_conf_ver: scheduling_guard_state.as_ref().map(|_| {
+                    *expected_conf_vers
+                        .get(&change_set.get_shard_id())
+                        .expect("target Region epoch must match generated RestoreShard")
+                }),
+                change_set,
+            })
+            .collect::<Vec<_>>();
         let snapshots_count = snapshots.len();
         // Because we scatter regions then split it to finer region, continous regions
         // are probably placed to the same store.
@@ -877,8 +1243,16 @@ pub(crate) fn prepare_and_restore_cluster(
             &config,
             &mut bo,
             &limiter,
+            scheduling_guard_state.clone(),
             deadline,
         )?;
+        if let Some(state) = &scheduling_guard_state {
+            // A lease can expire while the final batch of HTTP requests is in
+            // flight. Validate it after every request has completed before
+            // accepting that batch, including the last successful one.
+            state.check_healthy()?;
+        }
+        retry_region_fences = ret.retry_regions.clone();
         reporter.report_step(RestoreStep::RestoreSnapshotsFinished);
         restore_bytes += ret.restore_bytes;
         if let Some(target_shards) = target_shards_for_retain {
@@ -895,8 +1269,10 @@ pub(crate) fn prepare_and_restore_cluster(
             }
         }
         step!(
-            "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
-            ret,
+            "Keyspace {keyspace_tag} restore {snapshots_count} regions, restored {} regions, {} bytes, retry {} regions",
+            ret.count,
+            ret.restore_bytes,
+            ret.retry_regions.len(),
         );
 
         if success_ranges.covered(&target_keyspace_start, &target_keyspace_end) {
@@ -908,6 +1284,11 @@ pub(crate) fn prepare_and_restore_cluster(
             bo.current_attempts()
         );
     }
+
+    // The target-keyspace scheduling guard is needed only until the final
+    // RestoreShard has completed. PD removes the TTL-backed rule naturally
+    // after renewals stop.
+    drop(scheduling_guard);
 
     check_restore_deadline(deadline, "file retention")?;
     reporter.report_step(RestoreStep::RetainSstFiles);
@@ -923,7 +1304,7 @@ pub(crate) fn prepare_and_restore_cluster(
             .expect("schema must be prepared before retaining restored files"),
         &mut all_files,
     );
-    let files = match retain_file_filter {
+    let mut files = match retain_file_filter {
         Some(filter) => match filter.filter_files(all_files.clone()) {
             Ok(files) => files,
             Err(err) => {
@@ -936,6 +1317,14 @@ pub(crate) fn prepare_and_restore_cluster(
         },
         None => all_files,
     };
+    let skipped_recent_files = skip_recent_files_from_retain(&mut files, TimeStamp::physical_now());
+    if skipped_recent_files > 0 {
+        info!(
+            "skip retaining recently created files";
+            "keyspace" => &keyspace_tag,
+            "skipped_files" => skipped_recent_files,
+        );
+    }
     check_restore_deadline(deadline, "file retention")?;
     match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
@@ -962,6 +1351,19 @@ pub(crate) fn prepare_and_restore_cluster(
         resolved_ts: TimeStamp::zero(),
     };
     Ok(restore_ret)
+}
+
+fn skip_recent_files_from_retain(files: &mut Vec<TableFile>, now_physical_ms: u64) -> usize {
+    let original_file_count = files.len();
+    files.retain(|file| {
+        // Physical file IDs come from TSO before the file is created. An ID
+        // younger than the DFS GC grace period therefore proves the file is
+        // not yet eligible for logical deletion.
+        let created_at_ms = TimeStamp::new(file.id).physical();
+        now_physical_ms.saturating_sub(created_at_ms)
+            >= RECENT_FILE_RETAIN_SKIP_INTERVAL.as_millis() as u64
+    });
+    original_file_count - files.len()
 }
 
 fn append_restored_schema_file_to_retain(
@@ -1242,6 +1644,598 @@ struct AlignedRegion {
     backup_shards_id: Vec<u64>,
 }
 
+struct OnlinePlacementTarget {
+    region_id: u64,
+    desired_peers: Vec<(u64, TransferRegionPeerRole)>,
+    desired_stores: HashSet<u64>,
+}
+
+impl OnlinePlacementTarget {
+    fn is_converged(&self, region: &metapb::Region) -> bool {
+        region
+            .get_peers()
+            .iter()
+            .filter(|peer| peer.get_role() == PeerRole::Voter)
+            .map(|peer| peer.get_store_id())
+            .collect::<HashSet<_>>()
+            == self.desired_stores
+    }
+}
+
+/// Validates that locality tolerance is applied only to a complete target
+/// voter set. A missing or differently replicated target is a topology error,
+/// not an unaligned peer that can be repaired by downloading files from DFS.
+fn validate_online_snapshot_voter_stores(
+    target_region_id: u64,
+    actual_stores: Option<HashSet<u64>>,
+    desired_stores: &HashSet<u64>,
+) -> Result<(HashSet<u64>, usize)> {
+    let Some(actual_stores) = actual_stores else {
+        return Err(box_err!(
+            "online snapshot target Region {} is missing or has no leader after placement",
+            target_region_id
+        ));
+    };
+    if actual_stores.len() != desired_stores.len() {
+        return Err(box_err!(
+            "online snapshot target Region {} voter count does not match source placement: actual {:?}, desired {:?}",
+            target_region_id,
+            actual_stores,
+            desired_stores
+        ));
+    }
+    let unaligned = actual_stores.difference(desired_stores).count();
+    Ok((actual_stores, unaligned))
+}
+
+#[derive(Clone)]
+struct OnlinePlacementSource {
+    region: metapb::Region,
+    leader: metapb::Peer,
+    inner_start: Vec<u8>,
+    inner_end: Vec<u8>,
+}
+
+/// Lightweight source topology needed to split and place the target before
+/// the source snapshot data has been captured.
+pub(crate) struct OnlineSnapshotPlacementPlan {
+    sources: Vec<OnlinePlacementSource>,
+}
+
+impl OnlineSnapshotPlacementPlan {
+    /// Freezes the source Region ranges and voter placement observed while the
+    /// source scheduling guard is healthy.
+    pub(crate) fn new(source_regions: &[(metapb::Region, metapb::Peer)]) -> Result<Self> {
+        if source_regions.is_empty() {
+            return Err(box_err!(
+                "online snapshot placement requires at least one source Region"
+            ));
+        }
+
+        let mut sources = Vec::with_capacity(source_regions.len());
+        let mut previous_end = None;
+        for (region, leader) in source_regions {
+            let raw_region = RawRegion::from(region.clone());
+            if raw_region.raw_start >= raw_region.raw_end {
+                return Err(box_err!(
+                    "source Region {} has an invalid range",
+                    region.get_id()
+                ));
+            }
+            if previous_end
+                .as_ref()
+                .is_some_and(|end| end != &raw_region.raw_start)
+            {
+                return Err(box_err!(
+                    "source Regions are not a contiguous ordered range at Region {}",
+                    region.get_id()
+                ));
+            }
+            previous_end = Some(raw_region.raw_end.clone());
+            sources.push(OnlinePlacementSource {
+                region: region.clone(),
+                leader: leader.clone(),
+                inner_start: InnerKey::from_outer_key(&raw_region.raw_start).to_vec(),
+                inner_end: InnerKey::from_outer_end_key(&raw_region.raw_end).to_vec(),
+            });
+        }
+        Ok(Self { sources })
+    }
+
+    fn align_target_regions(&self, target_regions: Vec<RawRegion>) -> Vec<(RawRegion, Vec<usize>)> {
+        let mut aligned_regions = Vec::with_capacity(target_regions.len());
+        let mut source_idx = 0;
+        for target_region in target_regions {
+            let target_inner_start =
+                InnerKey::from_outer_key(target_region.get_start_key()).to_vec();
+            let target_inner_end =
+                InnerKey::from_outer_end_key(target_region.get_end_key()).to_vec();
+            if source_idx > 0 && self.sources[source_idx - 1].inner_end > target_inner_start {
+                source_idx -= 1;
+            }
+
+            let mut aligned_source_indexes = Vec::new();
+            while source_idx < self.sources.len()
+                && self.sources[source_idx].inner_start < target_inner_end
+            {
+                if self.sources[source_idx].inner_end > target_inner_start {
+                    aligned_source_indexes.push(source_idx);
+                }
+                source_idx += 1;
+            }
+            aligned_regions.push((target_region, aligned_source_indexes));
+        }
+        aligned_regions
+    }
+
+    fn split_keys(
+        &self,
+        target_regions: &[RawRegion],
+        target_keyspace_start: &[u8],
+        coarse_split_regions_factor: usize,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let target_boundaries = target_regions
+            .iter()
+            .map(|region| InnerKey::from_outer_key(region.get_start_key()).to_vec())
+            .collect::<HashSet<_>>();
+        let mut coarse_split_keys =
+            Vec::with_capacity(self.sources.len() / coarse_split_regions_factor);
+        let mut split_keys = Vec::with_capacity(self.sources.len().saturating_sub(1));
+        for (idx, source) in self.sources.iter().enumerate().skip(1) {
+            if target_boundaries.contains(&source.inner_start) {
+                continue;
+            }
+            let split_key = [target_keyspace_start, source.inner_start.as_slice()].concat();
+            if idx % coarse_split_regions_factor == 0 {
+                coarse_split_keys.push(split_key);
+            } else {
+                split_keys.push(split_key);
+            }
+        }
+        (coarse_split_keys, split_keys)
+    }
+
+    fn placement_targets(
+        &self,
+        target_regions: Vec<RawRegion>,
+    ) -> Result<HashMap<u64, OnlinePlacementTarget>> {
+        let mut targets = HashMap::default();
+        for (target_region, source_indexes) in self.align_target_regions(target_regions) {
+            let [source_idx] = source_indexes.as_slice() else {
+                return Err(box_err!(
+                    "target Region {} is not aligned to exactly one online source Region: {:?}",
+                    target_region.id,
+                    source_indexes
+                ));
+            };
+            let source = &self.sources[*source_idx];
+            let desired_leader_store = source.leader.get_store_id();
+            let mut desired_stores = HashSet::default();
+            let mut desired_peers = Vec::new();
+            for peer in source.region.get_peers() {
+                match peer.get_role() {
+                    PeerRole::Learner => continue,
+                    PeerRole::Voter => {}
+                    role => {
+                        return Err(box_err!(
+                            "source Region {} has an unstable voter role {:?}",
+                            source.region.get_id(),
+                            role
+                        ));
+                    }
+                }
+                let store_id = peer.get_store_id();
+                if !desired_stores.insert(store_id) {
+                    return Err(box_err!(
+                        "source Region {} contains duplicate voter Store {}",
+                        source.region.get_id(),
+                        store_id
+                    ));
+                }
+                let role = if store_id == desired_leader_store {
+                    TransferRegionPeerRole::Leader
+                } else {
+                    TransferRegionPeerRole::Follower
+                };
+                desired_peers.push((store_id, role));
+            }
+            if desired_peers.is_empty() || !desired_stores.contains(&desired_leader_store) {
+                return Err(box_err!(
+                    "source Region {} has no valid voter placement",
+                    source.region.get_id()
+                ));
+            }
+            targets.insert(
+                target_region.id,
+                OnlinePlacementTarget {
+                    region_id: target_region.id,
+                    desired_peers,
+                    desired_stores,
+                },
+            );
+        }
+        Ok(targets)
+    }
+
+    fn align_placement(
+        &self,
+        target_regions: Vec<RawRegion>,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: PdControl,
+        timeout: Duration,
+        max_unaligned_voter_peers: usize,
+        placement_concurrency: usize,
+        scheduling_guards: &[RestoreScheduleGuardState],
+        runtime: &Runtime,
+        tag: &str,
+    ) -> Result<usize> {
+        if placement_concurrency == 0 {
+            return Err(box_err!(
+                "online snapshot placement concurrency must be greater than 0"
+            ));
+        }
+        let targets = self.placement_targets(target_regions)?;
+        let unaligned = align_online_snapshot_placement_targets(
+            targets,
+            pd_client,
+            pd_control,
+            timeout,
+            placement_concurrency,
+            scheduling_guards,
+            runtime,
+        )?;
+        if unaligned > max_unaligned_voter_peers {
+            return Err(box_err!(
+                "online snapshot placement has {} unaligned voter peers, limit is {}",
+                unaligned,
+                max_unaligned_voter_peers
+            ));
+        }
+        info!(
+            "online snapshot placement phase finished";
+            "keyspace" => tag,
+            "unaligned_voter_peers" => unaligned,
+            "limit" => max_unaligned_voter_peers,
+        );
+        Ok(unaligned)
+    }
+
+    /// Splits the empty target at missing source boundaries and aligns its
+    /// voters. Every supplied scheduling guard is checked throughout the wait.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_target(
+        &self,
+        target_keyspace_id: u32,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: PdControl,
+        config: &RestoreConfig,
+        scheduling_guards: &[RestoreScheduleGuardState],
+        runtime: &Runtime,
+        deadline: RestoreDeadline,
+    ) -> Result<usize> {
+        if config.coarse_split_regions_factor == 0 {
+            return Err(box_err!(
+                "coarse split Regions factor must be greater than 0"
+            ));
+        }
+        check_schedule_guards(scheduling_guards)?;
+        let (target_start, target_end) = ApiV2::get_keyspace_range_by_id(target_keyspace_id);
+        let scan_timeout = deadline.cap_timeout(
+            config.timeout_restore_snapshot.0,
+            "online snapshot target Region scan",
+        )?;
+        let target_regions = runtime.block_on(get_target_regions_with_retry(
+            pd_client.as_ref(),
+            &target_start,
+            &target_end,
+            scan_timeout,
+        ))?;
+        let (coarse_split_keys, split_keys) = self.split_keys(
+            &target_regions,
+            &target_start,
+            config.coarse_split_regions_factor,
+        );
+        let split_timeout = deadline.cap_timeout(
+            config.timeout_split_regions.0,
+            "online snapshot target Region split",
+        )?;
+        // Exact source-voter placement follows this split pass, so preserve
+        // the inherited placement instead of creating scatter operators.
+        let scatter_coarse_regions = false;
+        split_regions_for_keys(
+            &format!("target-keyspace-{target_keyspace_id}"),
+            pd_client.as_ref(),
+            coarse_split_keys,
+            split_keys,
+            scatter_coarse_regions,
+            split_timeout,
+            Some(deadline),
+            runtime,
+        )?;
+
+        check_schedule_guards(scheduling_guards)?;
+        let placement_timeout = deadline.cap_timeout(
+            config.timeout_restore_snapshot.0,
+            "online snapshot target placement",
+        )?;
+        let target_regions = runtime.block_on(get_target_regions_with_retry(
+            pd_client.as_ref(),
+            &target_start,
+            &target_end,
+            placement_timeout,
+        ))?;
+        self.align_placement(
+            target_regions,
+            pd_client,
+            pd_control,
+            placement_timeout,
+            config.online_snapshot_max_unaligned_voter_peers,
+            config.online_snapshot_placement_concurrency,
+            scheduling_guards,
+            runtime,
+            &format!("target-keyspace-{target_keyspace_id}"),
+        )
+    }
+}
+
+pub(crate) fn check_schedule_guards(scheduling_guards: &[RestoreScheduleGuardState]) -> Result<()> {
+    for guard in scheduling_guards {
+        guard.check_healthy()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_online_snapshot_placement_targets(
+    targets: HashMap<u64, OnlinePlacementTarget>,
+    pd_client: Arc<dyn PdClient>,
+    pd_control: PdControl,
+    timeout: Duration,
+    placement_concurrency: usize,
+    scheduling_guards: &[RestoreScheduleGuardState],
+    runtime: &Runtime,
+) -> Result<usize> {
+    runtime.block_on(async move {
+        let begin = Instant::now_coarse();
+        let mut pending = targets;
+        let mut last_submit = HashMap::<u64, StdInstant>::default();
+        while !pending.is_empty() {
+            let remaining = timeout.saturating_sub(begin.saturating_elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            check_schedule_guards(scheduling_guards)?;
+            let active_operators =
+                match tokio::time::timeout(remaining, pd_control.get_operators()).await {
+                    Ok(operators) => operators?,
+                    Err(_) => break,
+                }
+                .into_iter()
+                .map(|operator| operator.region_id)
+                .collect::<HashSet<_>>();
+            let remaining = timeout.saturating_sub(begin.saturating_elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+
+            let round = stream::iter(pending.values())
+                .map(|target| {
+                    let pd_client = pd_client.clone();
+                    let pd_control = pd_control.clone();
+                    let operator_active = active_operators.contains(&target.region_id);
+                    let should_submit = !operator_active
+                        && last_submit
+                            .get(&target.region_id)
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
+                    async move {
+                        check_schedule_guards(scheduling_guards)?;
+                        let current = pd_client.get_region_leader_by_id(target.region_id).await?;
+                        check_schedule_guards(scheduling_guards)?;
+                        if let Some((region, _)) = current {
+                            // A move operator retains OpRegion while only its
+                            // best-effort leader step may remain, so observed
+                            // voters take precedence over the operator snapshot.
+                            if target.is_converged(&region) {
+                                return Ok::<_, Error>((target.region_id, true, false));
+                            }
+                        }
+                        if should_submit {
+                            check_schedule_guards(scheduling_guards)?;
+                            if let Err(err) = pd_control
+                                .transfer_region(target.region_id, &target.desired_peers)
+                                .await
+                            {
+                                warn!(
+                                    "failed to submit online snapshot placement operator";
+                                    "region_id" => target.region_id,
+                                    "err" => ?err,
+                                );
+                            }
+                            return Ok((target.region_id, false, true));
+                        }
+                        Ok((target.region_id, false, false))
+                    }
+                })
+                .buffer_unordered(placement_concurrency)
+                .collect::<Vec<_>>();
+            let round_results = match tokio::time::timeout(remaining, round).await {
+                Ok(results) => results,
+                Err(_) => break,
+            };
+
+            for result in round_results {
+                let (region_id, converged, submitted) = result?;
+                if converged {
+                    pending.remove(&region_id);
+                }
+                if submitted {
+                    last_submit.insert(region_id, StdInstant::now());
+                }
+            }
+            if !pending.is_empty() {
+                let remaining = timeout.saturating_sub(begin.saturating_elapsed());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(cmp::min(Duration::from_millis(500), remaining)).await;
+                }
+            }
+        }
+
+        check_schedule_guards(scheduling_guards)?;
+        if !pending.is_empty() {
+            let active_operators = pd_control
+                .get_operators()
+                .await?
+                .into_iter()
+                .map(|operator| operator.region_id)
+                .collect::<HashSet<_>>();
+            check_schedule_guards(scheduling_guards)?;
+            if let Some(region_id) = pending
+                .keys()
+                .find(|region_id| active_operators.contains(region_id))
+            {
+                return Err(box_err!(
+                    "online snapshot placement operator for Region {} did not finish before the deadline",
+                    region_id
+                ));
+            }
+        }
+
+        let placement_states = stream::iter(pending.values())
+            .map(|target| {
+                let pd_client = pd_client.clone();
+                async move {
+                    check_schedule_guards(scheduling_guards)?;
+                    let current = pd_client.get_region_leader_by_id(target.region_id).await?;
+                    check_schedule_guards(scheduling_guards)?;
+                    let actual_stores = current.map(|(region, _)| {
+                        region
+                            .get_peers()
+                            .iter()
+                            .filter(|peer| peer.get_role() == PeerRole::Voter)
+                            .map(|peer| peer.get_store_id())
+                            .collect::<HashSet<_>>()
+                    });
+                    let (actual_stores, unaligned) = validate_online_snapshot_voter_stores(
+                        target.region_id,
+                        actual_stores,
+                        &target.desired_stores,
+                    )?;
+                    Ok::<_, Error>((target.region_id, actual_stores, unaligned))
+                }
+            })
+            .buffer_unordered(placement_concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut unaligned_voter_peers = 0;
+        for state in placement_states {
+            let (region_id, actual_stores, unaligned) = state?;
+            let target = pending
+                .get(&region_id)
+                .expect("placement state must belong to a pending Region");
+            unaligned_voter_peers += unaligned;
+            warn!(
+                "online snapshot target placement did not converge";
+                "region_id" => region_id,
+                "desired_stores" => ?target.desired_stores,
+                "actual_stores" => ?actual_stores,
+                "unaligned_voter_peers" => unaligned,
+            );
+        }
+        Ok(unaligned_voter_peers)
+    })
+}
+
+fn split_regions_for_keys(
+    tag: &str,
+    pd_client: &dyn PdClient,
+    coarse_split_keys: Vec<Vec<u8>>,
+    split_keys: Vec<Vec<u8>>,
+    scatter_coarse_regions: bool,
+    timeout: Duration,
+    deadline: Option<RestoreDeadline>,
+    runtime: &Runtime,
+) -> Result<()> {
+    if !coarse_split_keys.is_empty() {
+        debug!("{} coarse split regions", tag; "keys" => ?coarse_split_keys);
+        split_regions_with_retry(
+            tag,
+            pd_client,
+            coarse_split_keys,
+            scatter_coarse_regions,
+            timeout,
+            deadline,
+            runtime,
+        )?;
+    }
+    if !split_keys.is_empty() {
+        debug!("{} split regions", tag; "keys" => ?split_keys);
+        split_regions_with_retry(
+            tag, pd_client, split_keys, false, timeout, deadline, runtime,
+        )?;
+    }
+    Ok(())
+}
+
+fn split_regions_with_retry(
+    tag: &str,
+    pd_client: &dyn PdClient,
+    raw_keys: Vec<Vec<u8>>,
+    scatter: bool,
+    timeout: Duration,
+    deadline: Option<RestoreDeadline>,
+    runtime: &Runtime,
+) -> Result<()> {
+    for batch in raw_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
+        let encoded_keys = batch
+            .iter()
+            .map(|key| Key::from_raw(key).into_encoded())
+            .collect::<Vec<_>>();
+        let batch_timeout = cmp::max(
+            SPLIT_REGIONS_TIMEOUT_PER_KEY * encoded_keys.len() as u32,
+            timeout,
+        );
+        let batch_timeout = match deadline {
+            Some(deadline) => {
+                deadline.cap_timeout(batch_timeout, "online snapshot target Region split")?
+            }
+            None => batch_timeout,
+        };
+        step!(
+            "Keyspace {} split regions for {} keys",
+            tag,
+            encoded_keys.len()
+        );
+        let regions = match deadline {
+            Some(_) => runtime.block_on(async {
+                match tokio::time::timeout(
+                    batch_timeout,
+                    pd_client.split_regions_with_retry(encoded_keys, batch_timeout),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(Error::SpitRegionsError),
+                    Err(_) => Err(box_err!(
+                        "online snapshot target Region split batch timed out after {:?}",
+                        batch_timeout
+                    )),
+                }
+            })?,
+            None => runtime
+                .block_on(pd_client.split_regions_with_retry(encoded_keys, batch_timeout))
+                .map_err(Error::SpitRegionsError)?,
+        };
+        check_restore_deadline(deadline, "target Region split completion")?;
+        if scatter {
+            step!("Keyspace {} scatter {} regions", tag, regions.len());
+            if let Err(err) = pd_client.scatter_regions_by_id(regions) {
+                warn!("{} scatter regions failed: {:?}", tag, err);
+            }
+        }
+    }
+    Ok(())
+}
+
 struct FullShardCollection {
     shards: Vec<BackupShard>,
     tombstone_peer_count: usize,
@@ -1255,7 +2249,6 @@ pub struct BackupClusterOptions {
     pub dfs: Arc<dyn Dfs>,
     pub restore_conf: RestoreConfig,
     pub object_cache: Option<ObjectCache>,
-    pub rfengine_cache: Option<RfEngineCache>,
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
     pub truncate_ts: u64,
@@ -1438,7 +2431,6 @@ impl BackupCluster {
         archive_reader: Option<ArchiveReader>,
         load_all_tables: bool, // `true` for "check_table" ONLY.
         object_cache: Option<ObjectCache>,
-        rfengine_cache: Option<RfEngineCache>,
     ) -> Result<BackupCluster> {
         Self::new_opt(BackupClusterOptions {
             cluster_meta: cluster_meta.clone(),
@@ -1448,7 +2440,6 @@ impl BackupCluster {
             dfs,
             restore_conf,
             object_cache,
-            rfengine_cache,
             keyspace_id,
             target_keyspace_id,
             truncate_ts,
@@ -1470,7 +2461,6 @@ impl BackupCluster {
             dfs,
             restore_conf,
             object_cache,
-            rfengine_cache,
             keyspace_id,
             target_keyspace_id,
             truncate_ts,
@@ -1607,7 +2597,6 @@ impl BackupCluster {
             };
             let restore_conf_cp = restore_conf.clone();
             let object_cache = object_cache.clone();
-            let rfengine_cache = rfengine_cache.clone();
             std::thread::spawn(move || {
                 let res = BackupCluster::setup_raft_engine(
                     &tag,
@@ -1621,8 +2610,6 @@ impl BackupCluster {
                     archive_store_meta,
                     &restore_conf_cp,
                     object_cache,
-                    rfengine_cache,
-                    truncate_ts,
                     offline_packing,
                 );
                 if let Err(err) = &res {
@@ -1928,10 +2915,10 @@ impl BackupCluster {
         &self.tag
     }
 
-    pub(crate) fn setup_raft_engine_for_lightweight(
+    fn setup_raft_engine_for_lightweight(
         tag: &str,
         store_id: u64,
-        keyspace_ids: Vec<u32>,
+        keyspace_id: u32,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
@@ -1956,7 +2943,7 @@ impl BackupCluster {
         };
         rfengine::lightweight_restore(
             store_id,
-            (!archiving).then_some(keyspace_ids),
+            (!archiving).then_some(keyspace_id),
             Path::new(&conf.raft_store.raftdb_path),
             rlog_files.snap_epoch,
             rlog_files.snap_meta,
@@ -2014,22 +3001,8 @@ impl BackupCluster {
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
-        rfengine_cache: Option<RfEngineCache>,
-        truncate_ts: u64,
         offline_packing: bool,
     ) -> Result<RfEngine> {
-        if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
-            let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-            if let Some(cached_engine) =
-                cache.get_for_keyspace(store_id, keyspace_id, truncate_ts, raft_db_path)
-            {
-                info!(
-                    "Keyspace {} use cached raft engine for store {}",
-                    tag, store_id
-                );
-                return Ok(cached_engine);
-            }
-        }
         if !cluster_backup.is_lightweight {
             return Err(Error::BackupError(
                 "only support lightweight restore".to_string(),
@@ -2038,7 +3011,7 @@ impl BackupCluster {
         Self::setup_raft_engine_for_lightweight(
             tag,
             store_id,
-            vec![keyspace_id],
+            keyspace_id,
             cluster_backup,
             conf,
             pd_client,
@@ -3244,76 +4217,137 @@ impl BackupCluster {
         Self::align_target_regions_impl(&self.sorted_shards, &self.shards, sorted_target_regions)
     }
 
-    pub fn pause_merge_and_scheduler_during_restore(
+    fn count_online_snapshot_unaligned_voters(
         &self,
-        key_ranges: &[(&[u8], &[u8])],
-        mut stop_rx: tokio::sync::watch::Receiver<bool>,
-        runtime: &Runtime,
-    ) {
-        if let Some(pd) = self.pd_control.clone() {
-            let rule = pd_client::pd_control::LabelRule {
-                id: uuid::Uuid::new_v4().to_string(),
-                labels: vec![pd_client::pd_control::RegionLabel {
-                    key: "schedule".into(),
-                    value: "deny".into(),
-                    ttl: "1m".into(),
-                }],
-                rule_type: "key-range".into(),
-                data: key_ranges
-                    .iter()
-                    .map(|(s, e)| {
-                        let encoded_start_key = Key::from_raw(s).into_encoded();
-                        let encoded_end_key = Key::from_raw(e).into_encoded();
-                        pd_client::pd_control::KeyRangeRule {
-                            start_key: log_wrappers::hex_encode_upper(encoded_start_key),
-                            end_key: log_wrappers::hex_encode_upper(encoded_end_key),
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            };
-            let rule_arc = Arc::new(rule);
-
-            runtime.spawn({
-                let pd = pd.clone();
-                let rule = rule_arc.clone();
-                async move {
-                    info!("start to pause pd merge and scheduler");
-                    if let Err(e) = pd.set_region_label_rule(&rule).await {
-                        error!("initial setting region label rule failed: {e:?}");
-                    }
-                    loop {
-                        tokio::select! {
-                            changed = stop_rx.changed() => {
-                                if changed.is_ok() && *stop_rx.borrow() {
-                                    info!("stop pause pd merge and scheduler");
-                                    break;
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(20)) => {
-                                info!("pause pd merge and scheduler in the tick");
-                                if let Err(e) = pd.set_region_label_rule(&rule).await {
-                                    warn!("renew region rule failed: {e:?}");
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+        aligned_regions: &[AlignedRegion],
+    ) -> Result<usize> {
+        if self.static_region_metas.is_empty() {
+            return Ok(0);
         }
+        let mut unaligned = 0;
+        for aligned in aligned_regions {
+            let [source_shard_id] = aligned.backup_shards_id.as_slice() else {
+                return Err(box_err!(
+                    "target Region {} is not aligned to exactly one online source shard",
+                    aligned.target_region.id
+                ));
+            };
+            let Some((source_region, _)) = self.static_region_metas.get(source_shard_id) else {
+                return Err(box_err!(
+                    "source Region metadata is missing for shard {}",
+                    source_shard_id
+                ));
+            };
+            let source_stores = source_region
+                .get_peers()
+                .iter()
+                .filter(|peer| peer.get_role() == PeerRole::Voter)
+                .map(|peer| peer.get_store_id())
+                .collect::<HashSet<_>>();
+            let target_stores = aligned
+                .target_region
+                .peers
+                .iter()
+                .filter(|peer| peer.get_role() == PeerRole::Voter)
+                .map(|peer| peer.get_store_id())
+                .collect::<HashSet<_>>();
+            let (_, region_unaligned) = validate_online_snapshot_voter_stores(
+                aligned.target_region.id,
+                Some(target_stores),
+                &source_stores,
+            )?;
+            unaligned += region_unaligned;
+        }
+        Ok(unaligned)
     }
 
-    fn pre_split_and_scatter_regions(
+    fn align_online_snapshot_placement(
+        &mut self,
+        target_regions: Vec<RawRegion>,
+        timeout: Duration,
+        max_unaligned_voter_peers: usize,
+        placement_concurrency: usize,
+        scheduling_guard: &RestoreScheduleGuardState,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        if self.static_region_metas.is_empty() {
+            return Ok(());
+        }
+        let Some(pd_control) = self.pd_control.clone() else {
+            return Err(box_err!(
+                "online snapshot placement requires PD HTTP control"
+            ));
+        };
+        let source_regions = self
+            .sorted_shards
+            .iter()
+            .map(|shard_id| {
+                self.static_region_metas
+                    .get(shard_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        box_err!("source Region metadata is missing for shard {}", shard_id)
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let plan = OnlineSnapshotPlacementPlan::new(&source_regions)?;
+        let unaligned = plan.align_placement(
+            target_regions,
+            self.pd_client.clone(),
+            pd_control,
+            timeout,
+            max_unaligned_voter_peers,
+            placement_concurrency,
+            std::slice::from_ref(scheduling_guard),
+            runtime,
+            self.tag(),
+        )?;
+        self.tolerated_err += unaligned;
+        Ok(())
+    }
+    pub(crate) fn pause_merge_and_scheduler_during_restore(
+        &self,
+        key_ranges: &[(&[u8], &[u8])],
+        runtime: &Runtime,
+    ) -> Result<RestoreScheduleGuard> {
+        let required = !self.static_region_metas.is_empty();
+        let Some(pd) = self.pd_control.clone() else {
+            if required {
+                return Err(box_err!(
+                    "online snapshot target scheduling guard requires PD HTTP control"
+                ));
+            }
+            return Ok(RestoreScheduleGuard {
+                state: RestoreScheduleGuardState {
+                    healthy: Arc::new(AtomicBool::new(true)),
+                    valid_until: None,
+                },
+                stop_tx: None,
+            });
+        };
+        RestoreScheduleGuard::install(pd, key_ranges, required, runtime)
+    }
+
+    fn pre_split_regions(
         &self,
         config: &RestoreConfig,
+        deadline: Option<RestoreDeadline>,
         runtime: &Runtime,
     ) -> Result<()> {
         let (target_keyspace_start, target_keyspace_end) =
             ApiV2::get_keyspace_range_by_id(self.target_keyspace_id);
+        let scan_timeout = match deadline {
+            Some(deadline) => deadline.cap_timeout(
+                config.timeout_restore_snapshot.0,
+                "online snapshot target Region scan",
+            )?,
+            None => config.timeout_restore_snapshot.0,
+        };
         let target_regions = runtime.block_on(get_target_regions_with_retry(
             self.pd_client.as_ref(),
             &target_keyspace_start,
             &target_keyspace_end,
-            config.timeout_restore_snapshot.0,
+            scan_timeout,
         ))?;
         let aligned_regions = self.align_target_regions(target_regions);
 
@@ -3334,10 +4368,16 @@ impl BackupCluster {
             }
         }
 
+        // Online snapshot restore follows every split reconciliation with an
+        // exact source-voter placement pass. A best-effort scatter would only
+        // create unrelated PD operators that the placement pass must wait for.
+        let scatter_coarse_regions = self.static_region_metas.is_empty();
         self.split_regions_for_keys(
             coarse_split_keys,
             split_keys,
+            scatter_coarse_regions,
             config.timeout_split_regions.0,
+            deadline,
             runtime,
         )
     }
@@ -3346,58 +4386,22 @@ impl BackupCluster {
         &self,
         coarse_split_keys: Vec<Vec<u8>>,
         split_keys: Vec<Vec<u8>>,
+        scatter_coarse_regions: bool,
         timeout: Duration,
+        deadline: Option<RestoreDeadline>,
         runtime: &Runtime,
     ) -> Result<()> {
-        if !coarse_split_keys.is_empty() {
-            debug!("{} coarse split regions", self.tag(); "keys" => ?coarse_split_keys);
-            self.split_regions_with_retry(coarse_split_keys, true, timeout, runtime)?;
-        }
-        if !split_keys.is_empty() {
-            debug!("{} split regions", self.tag(); "keys" => ?split_keys);
-            self.split_regions_with_retry(split_keys, false, timeout, runtime)?;
-        }
-        Ok(())
+        split_regions_for_keys(
+            self.tag(),
+            self.pd_client.as_ref(),
+            coarse_split_keys,
+            split_keys,
+            scatter_coarse_regions,
+            timeout,
+            deadline,
+            runtime,
+        )
     }
-
-    fn split_regions_with_retry(
-        &self,
-        raw_keys: Vec<Vec<u8>>,
-        scatter: bool,
-        timeout: Duration,
-        runtime: &Runtime,
-    ) -> Result<()> {
-        for batch in raw_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
-            let encoded_keys = batch
-                .iter()
-                .map(|key| Key::from_raw(key).into_encoded())
-                .collect::<Vec<_>>();
-            let timeout = cmp::max(
-                SPLIT_REGIONS_TIMEOUT_PER_KEY * encoded_keys.len() as u32,
-                timeout,
-            );
-            step!(
-                "Keyspace {} split regions for {} keys",
-                self.tag(),
-                encoded_keys.len()
-            );
-            let regions = runtime
-                .block_on(
-                    self.pd_client
-                        .split_regions_with_retry(encoded_keys, timeout),
-                )
-                .map_err(|e| Error::SpitRegionsError(e))?;
-            if scatter {
-                step!("Keyspace {} scatter {} regions", self.tag(), regions.len());
-                if let Err(err) = self.pd_client.scatter_regions_by_id(regions) {
-                    warn!("{} scatter regions failed: {:?}", self.tag(), err);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     fn select_schema_file(shards: &[&BackupShard]) -> Option<(u64, i64)> {
         shards
             .iter()
@@ -3973,7 +4977,7 @@ impl BackupCluster {
 
     fn gather_all_tables(
         &self,
-        aligned_regions: Vec<AlignedRegion>,
+        aligned_regions: &[AlignedRegion],
     ) -> Result<(Vec<ShardMeta>, usize /* number of sstables */)> {
         let restored_schema = self
             .restored_schema
@@ -4673,19 +5677,166 @@ async fn get_target_regions_with_retry(
     .await
 }
 
+/// Verifies that every failed online RestoreShard range has only been refined
+/// by splits. A merge necessarily produces a current Region that crosses one
+/// of the failed request's old boundaries. Split descendants inherit the
+/// parent's conf version, so a different value is an independent membership
+/// change and is terminal.
+fn validate_restore_retry_topology(
+    retry_regions: &[RestoreRegionFence],
+    current_regions: &[RawRegion],
+) -> Result<()> {
+    for expected in retry_regions
+        .iter()
+        .filter(|expected| expected.conf_ver.is_some())
+    {
+        let descendants = current_regions
+            .iter()
+            .filter(|region| region.raw_end > expected.start && region.raw_start < expected.end)
+            .collect::<Vec<_>>();
+        let Some(first) = descendants.first() else {
+            return Err(box_err!(
+                "online RestoreShard Region {} range disappeared while retrying",
+                expected.region_id
+            ));
+        };
+        let mut cursor = expected.start.clone();
+        for region in &descendants {
+            if region.raw_start != cursor || region.raw_end > expected.end {
+                return Err(box_err!(
+                    "online RestoreShard detected a merge across Region {}:{} range while retrying",
+                    expected.region_id,
+                    expected.version
+                ));
+            }
+            let actual_conf_ver = region.epoch.get_conf_ver();
+            let expected_conf_ver = expected.conf_ver.unwrap();
+            if actual_conf_ver != expected_conf_ver {
+                return Err(Error::RegionConfVerNotMatch {
+                    expected: expected_conf_ver,
+                    actual: actual_conf_ver,
+                });
+            }
+            cursor.clone_from(&region.raw_end);
+        }
+        if first.raw_start != expected.start || cursor != expected.end {
+            return Err(box_err!(
+                "online RestoreShard detected a merge across Region {}:{} range while retrying",
+                expected.region_id,
+                expected.version
+            ));
+        }
+        if descendants.len() > 1
+            || descendants[0].id != expected.region_id
+            || descendants[0].epoch.get_version() != expected.version
+        {
+            info!(
+                "online RestoreShard will rebuild snapshots for split descendants";
+                "original_region_id" => expected.region_id,
+                "original_region_version" => expected.version,
+                "descendant_regions" => ?descendants.iter().map(|region| region.id).collect::<Vec<_>>(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn can_retry_restore_snapshot_batch(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::StoreDiskFull(_)
+            | Error::RegionVerNotMatch { .. }
+            | Error::RegionConfChangePending(_)
+            | Error::RegionNotFoundOrNoLeader(_)
+            | Error::PdError(_)
+    )
+}
+
+enum RestoreSnapshotTaskOutcome {
+    Finished(Result<RestoreShardResponse>),
+    SkippedAfterTerminalError,
+    JoinFailed(String),
+}
+
+/// Runs one RestoreShard batch to quiescence.
+///
+/// A terminal request error prevents queued tasks from starting, but requests
+/// that may already have reached a Store are never aborted. The function waits
+/// for every spawned task so its caller can safely publish a terminal task
+/// state and stop renewing the scheduling guard after this future returns.
+async fn run_restore_snapshot_batch<F>(
+    requests: Vec<(RestoreRegionFence, F)>,
+    concurrency: usize,
+) -> Vec<(RestoreRegionFence, RestoreSnapshotTaskOutcome)>
+where
+    F: Future<Output = Result<RestoreShardResponse>> + Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let stop_queued_requests = Arc::new(AtomicBool::new(false));
+    let mut handles = FuturesUnordered::new();
+
+    for (fence, request) in requests {
+        let semaphore = semaphore.clone();
+        let stop_queued_requests = stop_queued_requests.clone();
+        let handle = tokio::spawn(async move {
+            let _permit = match semaphore.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    stop_queued_requests.store(true, Ordering::Release);
+                    return RestoreSnapshotTaskOutcome::Finished(Err(box_err!(
+                        "RestoreShard batch semaphore closed: {}",
+                        err
+                    )));
+                }
+            };
+            if stop_queued_requests.load(Ordering::Acquire) {
+                return RestoreSnapshotTaskOutcome::SkippedAfterTerminalError;
+            }
+
+            let result = request.await;
+            if result
+                .as_ref()
+                .is_err_and(|err| !can_retry_restore_snapshot_batch(err))
+            {
+                stop_queued_requests.store(true, Ordering::Release);
+            }
+            RestoreSnapshotTaskOutcome::Finished(result)
+        });
+        handles.push(async move { (fence, handle.await) });
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    while let Some((fence, result)) = handles.next().await {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                stop_queued_requests.store(true, Ordering::Release);
+                RestoreSnapshotTaskOutcome::JoinFailed(err.to_string())
+            }
+        };
+        results.push((fence, outcome));
+    }
+    results
+}
+
 fn restore_snapshots(
     tag: &str,
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
     reporter: &Arc<dyn ReportRestoreStepTrait>,
-    snapshots: Vec<pb::ChangeSet>,
+    snapshots: Vec<RestoreSnapshotRequest>,
     success_ranges: &mut MergeRanges,
     config: &RestoreConfig,
     bo: &mut Backoff,
     limiter: &Option<Arc<ThroughputLimiter>>,
+    scheduling_guard: Option<RestoreScheduleGuardState>,
     deadline: Option<RestoreDeadline>,
 ) -> Result<RestoredSnapshots> {
-    let (snapshots_size, need_calibrate) = estimate_snapshot_size(&snapshots, limiter, REPLICAS);
+    let (snapshots_size, need_calibrate) = estimate_snapshot_size(
+        snapshots.iter().map(|snapshot| &snapshot.change_set),
+        limiter,
+        REPLICAS,
+    );
     debug_assert_eq!(snapshots.len(), snapshots_size.len());
 
     let security_mgr = pd_client.get_security_mgr();
@@ -4699,7 +5850,6 @@ fn restore_snapshots(
     let configured_concurrency = config.restore_snapshot_concurrency.max(1);
     let restore_snapshot_concurrency = configured_concurrency.min(max_concurrency);
 
-    let semaphore = Arc::new(Semaphore::new(restore_snapshot_concurrency));
     info!(
         "using restore snapshot concurrency";
         "restore_snapshot_concurrency" => restore_snapshot_concurrency,
@@ -4709,73 +5859,89 @@ fn restore_snapshots(
         "max_by_factor" => max_concurrency
     );
 
-    let mut handles = Vec::with_capacity(snapshots.len());
-    for (snap, snapshot_size) in snapshots.into_iter().zip(snapshots_size.into_iter()) {
+    let mut requests = Vec::with_capacity(snapshots.len());
+    for (snapshot, snapshot_size) in snapshots.into_iter().zip(snapshots_size.into_iter()) {
         let pd_client = pd_client.clone();
         let client = client.clone();
         let reporter = reporter.clone();
-        let shard_id = snap.shard_id;
-        let start = snap.get_restore_shard().get_outer_start().to_vec();
-        let end = snap.get_restore_shard().get_outer_end().to_vec();
+        let fence = snapshot.fence();
         let limiter = limiter.clone();
-        let semaphore = semaphore.clone();
-        let task = async move {
-            let _permit = box_try!(semaphore.acquire().await);
-            request_restore_snapshot(
-                pd_client,
-                client,
-                reporter,
-                snap,
-                timeout,
-                limiter,
-                snapshot_size,
-                need_calibrate,
-                deadline,
-            )
-            .await
-        };
-        handles.push((shard_id, runtime.spawn(task), start, end));
+        let scheduling_guard = scheduling_guard.clone();
+        let request = request_restore_snapshot(
+            pd_client,
+            client,
+            reporter,
+            snapshot.change_set,
+            snapshot.expected_conf_ver,
+            timeout,
+            limiter,
+            snapshot_size,
+            need_calibrate,
+            scheduling_guard,
+            deadline,
+        );
+        requests.push((fence, request));
     }
-
-    let is_error_retryable = |err: &Error| {
-        matches!(
-            err,
-            Error::RegionVerNotMatch { .. }
-                | Error::RegionNotFoundOrNoLeader(_)
-                | Error::PdError(_)
-        )
-    };
+    let results = runtime.block_on(run_restore_snapshot_batch(
+        requests,
+        restore_snapshot_concurrency,
+    ));
 
     let mut disk_full_regions = vec![];
     let mut disk_full_stores: HashSet<u64> = HashSet::default();
     let mut restored = RestoredSnapshots::default();
-    for (shard_id, h, start, end) in handles {
-        match runtime.block_on(h).unwrap() {
+    let mut terminal_error = None;
+    for (fence, outcome) in results {
+        let result = match outcome {
+            RestoreSnapshotTaskOutcome::Finished(result) => result,
+            RestoreSnapshotTaskOutcome::SkippedAfterTerminalError => continue,
+            RestoreSnapshotTaskOutcome::JoinFailed(err) => {
+                let err = box_err!(
+                    "RestoreShard task for Region {} failed to join: {}",
+                    fence.region_id,
+                    err
+                );
+                error!("{} request_restore_snapshot task failed: {:?}", tag, err);
+                if terminal_error.is_none() {
+                    terminal_error = Some(err);
+                }
+                continue;
+            }
+        };
+        match result {
             Ok(resp) => {
-                success_ranges.insert(start, end);
+                success_ranges.insert(fence.start, fence.end);
                 restored.count += 1;
                 restored.restore_bytes += resp.restore_bytes;
             }
             Err(Error::StoreDiskFull(stores_id)) => {
-                disk_full_regions.push(shard_id);
+                disk_full_regions.push(fence.region_id);
                 disk_full_stores.extend(stores_id);
+                restored.retry_regions.push(fence);
             }
-            Err(e) if is_error_retryable(&e) => {
+            Err(e) if can_retry_restore_snapshot_batch(&e) => {
                 let range = (
-                    InnerKey::from_outer_key(&start),
-                    InnerKey::from_outer_end_key(&end),
+                    InnerKey::from_outer_key(&fence.start),
+                    InnerKey::from_outer_end_key(&fence.end),
                 );
                 info!("{} request_restore_snapshot error: {:?}, retry", tag, e; "range" => ?range);
+                restored.retry_regions.push(fence);
             }
             Err(e) => {
                 let range = (
-                    InnerKey::from_outer_key(&start),
-                    InnerKey::from_outer_end_key(&end),
+                    InnerKey::from_outer_key(&fence.start),
+                    InnerKey::from_outer_end_key(&fence.end),
                 );
                 error!("{} request_restore_snapshot error: {:?}", tag, e; "range" => ?range);
-                return Err(e);
+                if terminal_error.is_none() {
+                    terminal_error = Some(e);
+                }
             }
         }
+    }
+
+    if let Some(err) = terminal_error {
+        return Err(err);
     }
 
     if !disk_full_regions.is_empty() {
@@ -4784,9 +5950,17 @@ fn restore_snapshots(
             "regions" => ?disk_full_regions, "stores" => ?stores);
         bo.on_error(Error::StoreDiskFull(stores))?;
 
-        if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
-            warn!("{} scatter regions failed", tag;
-                "regions" => ?disk_full_regions, "err" => ?err);
+        if scheduling_guard.is_none() {
+            if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
+                warn!("{} scatter regions failed", tag;
+                    "regions" => ?disk_full_regions, "err" => ?err);
+            }
+        } else {
+            warn!(
+                "{} keep online RestoreShard placement unchanged after disk-full error",
+                tag;
+                "regions" => ?disk_full_regions,
+            );
         }
     }
 
@@ -4798,10 +5972,12 @@ async fn request_restore_snapshot(
     client: security::HttpClient,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     cs: pb::ChangeSet,
+    expected_conf_ver: Option<u64>,
     timeout: Duration,
     limiter: Option<Arc<ThroughputLimiter>>,
     snapshot_size: SnapshotSize,
     restore_size_need_calibrate: bool,
+    scheduling_guard: Option<RestoreScheduleGuardState>,
     deadline: Option<RestoreDeadline>,
 ) -> Result<RestoreShardResponse> {
     let security_mgr = pd_client.get_security_mgr();
@@ -4812,6 +5988,9 @@ async fn request_restore_snapshot(
     defer! { metrics::NATIVE_BR_RESTORE_SNAPSHOT_REQUEST_SECS.observe(start_time.saturating_elapsed_secs()) }
     'retry: while start_time.saturating_elapsed() < timeout {
         check_restore_deadline(deadline, "RestoreShard request")?;
+        if let Some(guard) = &scheduling_guard {
+            guard.check_healthy()?;
+        }
         retry_cnt += 1;
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
             Some((region, leader)) => (region, leader),
@@ -4827,7 +6006,17 @@ async fn request_restore_snapshot(
             }
         };
 
-        let region_ver = region.get_region_epoch().get_version();
+        let region_epoch = region.get_region_epoch();
+        if let Some(expected_conf_ver) = expected_conf_ver {
+            let actual_conf_ver = region_epoch.get_conf_ver();
+            if actual_conf_ver != expected_conf_ver {
+                return Err(Error::RegionConfVerNotMatch {
+                    expected: expected_conf_ver,
+                    actual: actual_conf_ver,
+                });
+            }
+        }
+        let region_ver = region_epoch.get_version();
         let shard_ver = cs.get_shard_ver();
         if region_ver != shard_ver {
             metrics::NATIVE_BR_RESTORE_ERROR
@@ -4870,22 +6059,35 @@ async fn request_restore_snapshot(
                     }
                 }
             }
-
-            if estimated_restore_size > 0 {
-                reporter.report_pending_restore_data_size(estimated_restore_size as i64);
-                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
-                limiter.consume_restore_size(estimated_restore_size).await;
-            }
-        } else {
+        }
+        if estimated_restore_size > 0 {
             reporter.report_pending_restore_data_size(estimated_restore_size as i64);
             NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
         }
         tikv_util::defer!({
-            reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
-            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            if estimated_restore_size > 0 {
+                reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
+                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            }
         });
+        let restore_size_charge = match limiter.as_ref() {
+            Some(limiter) if estimated_restore_size > 0 => {
+                Some(limiter.consume_restore_size(estimated_restore_size).await)
+            }
+            _ => None,
+        };
 
-        let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
+        if let Some(guard) = &scheduling_guard {
+            guard.check_healthy()?;
+        }
+        let path = match expected_conf_ver {
+            Some(expected_conf_ver) => format!(
+                "{}/restore-shard?expected_conf_ver={}",
+                &store.status_address, expected_conf_ver
+            ),
+            None => format!("{}/restore-shard", &store.status_address),
+        };
+        let uri = security_mgr.build_uri(path)?;
         let req = Request::post(uri)
             .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
             .body(Body::from(post_data.clone()))
@@ -4896,6 +6098,9 @@ async fn request_restore_snapshot(
         };
         match send_request_to_store(req, &store, &client, request_timeout).await {
             Ok((_, resp)) => {
+                if let Some(charge) = restore_size_charge {
+                    charge.commit();
+                }
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 metrics::NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES.inc_by(resp.restore_bytes);
                 debug!("{} request_restore_snapshot succeed", tag);
@@ -4912,14 +6117,28 @@ async fn request_restore_snapshot(
                 } else if err.has_epoch_not_match() {
                     metrics::NATIVE_BR_RESTORE_ERROR
                         .with_label_values(&["restore_snapshot::epoch_not_match"]);
-                    return Err(Error::RegionVerNotMatch {
-                        expected: shard_ver,
-                        actual: err
-                            .get_epoch_not_match()
-                            .get_current_regions()
-                            .first()
-                            .map_or(0, |r| r.get_region_epoch().get_version()),
-                    });
+                    let current_epoch = err
+                        .get_epoch_not_match()
+                        .get_current_regions()
+                        .first()
+                        .map(|region| region.get_region_epoch());
+                    if let Some(expected_conf_ver) = expected_conf_ver {
+                        let actual_conf_ver = current_epoch.map_or(0, |epoch| epoch.get_conf_ver());
+                        if actual_conf_ver != expected_conf_ver {
+                            return Err(Error::RegionConfVerNotMatch {
+                                expected: expected_conf_ver,
+                                actual: actual_conf_ver,
+                            });
+                        }
+                    }
+                    let actual_version = current_epoch.map_or(0, |epoch| epoch.get_version());
+                    if actual_version != shard_ver {
+                        return Err(Error::RegionVerNotMatch {
+                            expected: shard_ver,
+                            actual: actual_version,
+                        });
+                    }
+                    return Err(Error::RegionConfChangePending(cs.get_shard_id()));
                 } else if err.has_not_leader() && err.get_not_leader().has_leader() {
                     metrics::NATIVE_BR_RESTORE_ERROR
                         .with_label_values(&["restore_snapshot::not_leader"]);
@@ -4930,11 +6149,7 @@ async fn request_restore_snapshot(
                     warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
-                if let Some(limiter) = limiter.as_ref() {
-                    if estimated_restore_size > 0 {
-                        limiter.unconsume(estimated_restore_size);
-                    }
-                }
+                drop(restore_size_charge);
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
                 continue 'retry;
@@ -4948,11 +6163,7 @@ async fn request_restore_snapshot(
                 metrics::NATIVE_BR_RESTORE_ERROR
                     .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
-                if let Some(limiter) = limiter.as_ref() {
-                    if estimated_restore_size > 0 {
-                        limiter.unconsume(estimated_restore_size);
-                    }
-                }
+                drop(restore_size_charge);
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
             }
@@ -4961,14 +6172,14 @@ async fn request_restore_snapshot(
     last_err.expect("there must be error")
 }
 
-fn estimate_snapshot_size(
-    snapshots: &[pb::ChangeSet],
+fn estimate_snapshot_size<'a>(
+    snapshots: impl IntoIterator<Item = &'a pb::ChangeSet>,
     limiter: &Option<Arc<ThroughputLimiter>>,
     replicas: usize,
 ) -> (Vec<SnapshotSize>, bool /* need_calibrate */) {
     let mut total_snapshot_size = 0;
     let snapshots_size = snapshots
-        .iter()
+        .into_iter()
         .map(|cs| {
             let snapshot_size = ThroughputLimiter::estimate_snapshot_size_locally(cs);
             total_snapshot_size += snapshot_size.estimated_size;
@@ -5108,9 +6319,15 @@ pub(crate) use tests::reconstruct_full_range_with_peer_states;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap, convert::Infallible, net::TcpListener, sync::atomic::AtomicUsize,
+    };
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+    use hyper::{
+        Response, Server,
+        service::{make_service_fn, service_fn},
+    };
     use kvengine::{
         UserMeta, WriteBatch,
         dfs::test_util::new_test_s3fs,
@@ -5131,6 +6348,46 @@ mod tests {
     impl PdClient for MockPdClient {}
 
     impl GetSecurityManager for MockPdClient {}
+
+    struct SlowSplitPdClient {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PdClient for SlowSplitPdClient {
+        fn split_regions_with_retry(
+            &self,
+            _keys: Vec<Vec<u8>>,
+            _timeout: Duration,
+        ) -> futures::future::BoxFuture<'_, pd_client::Result<Vec<u64>>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    impl GetSecurityManager for SlowSplitPdClient {}
+
+    struct RecordingSplitPdClient {
+        split_calls: Arc<AtomicUsize>,
+        scatter_calls: Arc<AtomicUsize>,
+    }
+
+    impl PdClient for RecordingSplitPdClient {
+        fn split_regions_with_retry(
+            &self,
+            _keys: Vec<Vec<u8>>,
+            _timeout: Duration,
+        ) -> futures::future::BoxFuture<'_, pd_client::Result<Vec<u64>>> {
+            self.split_calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(vec![1]) })
+        }
+
+        fn scatter_regions_by_id(&self, _regions_id: Vec<u64>) -> pd_client::Result<()> {
+            self.scatter_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    impl GetSecurityManager for RecordingSplitPdClient {}
 
     #[derive(Clone, Copy)]
     struct FullRangePeer {
@@ -5346,6 +6603,302 @@ mod tests {
     }
 
     impl GetSecurityManager for RegionScanPdClient {}
+
+    fn retry_region_fence(start: &[u8], end: &[u8], conf_ver: u64) -> RestoreRegionFence {
+        RestoreRegionFence {
+            region_id: 10,
+            version: 20,
+            conf_ver: Some(conf_ver),
+            start: start.to_vec(),
+            end: end.to_vec(),
+        }
+    }
+
+    fn raw_region(id: u64, start: &[u8], end: &[u8], version: u64, conf_ver: u64) -> RawRegion {
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_version(version);
+        epoch.set_conf_ver(conf_ver);
+        RawRegion {
+            id,
+            raw_start: start.to_vec(),
+            raw_end: end.to_vec(),
+            epoch,
+            peers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_restore_retry_accepts_split_descendants() {
+        let expected = retry_region_fence(b"a", b"z", 7);
+        let current = vec![
+            raw_region(10, b"a", b"m", 21, 7),
+            raw_region(11, b"m", b"z", 21, 7),
+        ];
+
+        validate_restore_retry_topology(&[expected], &current).unwrap();
+    }
+
+    #[test]
+    fn test_restore_retry_rejects_merge_across_old_boundary() {
+        let expected = retry_region_fence(b"m", b"z", 7);
+        let current = vec![raw_region(9, b"a", b"z", 21, 7)];
+
+        let err = validate_restore_retry_topology(&[expected], &current).unwrap_err();
+        assert!(err.to_string().contains("merge"), "{err:?}");
+    }
+
+    #[test]
+    fn test_restore_retry_rejects_conf_ver_change() {
+        let expected = retry_region_fence(b"a", b"z", 7);
+        let current = vec![raw_region(10, b"a", b"z", 20, 8)];
+
+        assert!(matches!(
+            validate_restore_retry_topology(&[expected], &current),
+            Err(Error::RegionConfVerNotMatch {
+                expected: 7,
+                actual: 8
+            })
+        ));
+    }
+
+    #[test]
+    fn test_restore_snapshot_batch_drains_in_flight_and_skips_queued_after_terminal_error() {
+        async fn request(
+            active_requests_ready: Arc<tokio::sync::Barrier>,
+            release_in_flight: Arc<tokio::sync::Notify>,
+            started_requests: Arc<AtomicUsize>,
+            terminal_finished: Arc<AtomicBool>,
+            in_flight_finished: Arc<AtomicBool>,
+        ) -> Result<RestoreShardResponse> {
+            match started_requests.fetch_add(1, Ordering::AcqRel) {
+                0 => {
+                    active_requests_ready.wait().await;
+                    terminal_finished.store(true, Ordering::Release);
+                    Err(Error::RegionConfVerNotMatch {
+                        expected: 1,
+                        actual: 2,
+                    })
+                }
+                1 => {
+                    active_requests_ready.wait().await;
+                    release_in_flight.notified().await;
+                    in_flight_finished.store(true, Ordering::Release);
+                    Ok(RestoreShardResponse::default())
+                }
+                request_index => panic!("queued request {request_index} unexpectedly started"),
+            }
+        }
+
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            let active_requests_ready = Arc::new(tokio::sync::Barrier::new(2));
+            let release_in_flight = Arc::new(tokio::sync::Notify::new());
+            let started_requests = Arc::new(AtomicUsize::new(0));
+            let terminal_finished = Arc::new(AtomicBool::new(false));
+            let in_flight_finished = Arc::new(AtomicBool::new(false));
+            let requests = (0..3)
+                .map(|kind| {
+                    (
+                        retry_region_fence(&[kind], &[kind + 1], 1),
+                        request(
+                            active_requests_ready.clone(),
+                            release_in_flight.clone(),
+                            started_requests.clone(),
+                            terminal_finished.clone(),
+                            in_flight_finished.clone(),
+                        ),
+                    )
+                })
+                .collect();
+
+            let batch = tokio::spawn(run_restore_snapshot_batch(requests, 2));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !terminal_finished.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(!batch.is_finished());
+            assert!(!in_flight_finished.load(Ordering::Acquire));
+            assert_eq!(started_requests.load(Ordering::Acquire), 2);
+
+            release_in_flight.notify_one();
+            let results = tokio::time::timeout(Duration::from_secs(5), batch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(in_flight_finished.load(Ordering::Acquire));
+            assert_eq!(started_requests.load(Ordering::Acquire), 2);
+
+            let mut succeeded = 0;
+            let mut terminal = 0;
+            let mut skipped = 0;
+            for (_, outcome) in results {
+                match outcome {
+                    RestoreSnapshotTaskOutcome::Finished(Ok(_)) => succeeded += 1,
+                    RestoreSnapshotTaskOutcome::Finished(Err(Error::RegionConfVerNotMatch {
+                        ..
+                    })) => terminal += 1,
+                    RestoreSnapshotTaskOutcome::SkippedAfterTerminalError => skipped += 1,
+                    RestoreSnapshotTaskOutcome::Finished(Err(err)) => {
+                        panic!("unexpected RestoreShard error: {err:?}")
+                    }
+                    RestoreSnapshotTaskOutcome::JoinFailed(err) => {
+                        panic!("unexpected RestoreShard join error: {err}")
+                    }
+                }
+            }
+            assert_eq!((succeeded, terminal, skipped), (1, 1, 1));
+        });
+    }
+
+    #[test]
+    fn test_restore_schedule_guard_state_rejects_expired_lease() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let state = RestoreScheduleGuardState {
+            healthy: healthy.clone(),
+            valid_until: Some(Arc::new(Mutex::new(StdInstant::now()))),
+        };
+
+        let err = state.check_healthy().unwrap_err();
+        assert!(err.to_string().contains("lease expired"), "{err:?}");
+        assert!(!healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_schedule_guard_collection_rejects_any_expired_lease() {
+        let healthy = RestoreScheduleGuardState {
+            healthy: Arc::new(AtomicBool::new(true)),
+            valid_until: None,
+        };
+        let expired = RestoreScheduleGuardState {
+            healthy: Arc::new(AtomicBool::new(true)),
+            valid_until: Some(Arc::new(Mutex::new(StdInstant::now()))),
+        };
+
+        let err = check_schedule_guards(&[healthy, expired]).unwrap_err();
+        assert!(err.to_string().contains("lease expired"), "{err:?}");
+    }
+
+    #[test]
+    fn test_online_snapshot_split_obeys_attempt_deadline() {
+        let runtime = Runtime::new().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pd_client = SlowSplitPdClient {
+            calls: calls.clone(),
+        };
+        let deadline = RestoreDeadline::after(Duration::from_millis(50)).unwrap();
+        let started_at = StdInstant::now();
+
+        let err = split_regions_with_retry(
+            "deadline-test",
+            &pd_client,
+            vec![b"split-key".to_vec()],
+            false,
+            Duration::from_secs(30),
+            Some(deadline),
+            &runtime,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("split batch timed out"), "{err:?}");
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(started_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_split_regions_can_preserve_exact_placement() {
+        let runtime = Runtime::new().unwrap();
+        let split_calls = Arc::new(AtomicUsize::new(0));
+        let scatter_calls = Arc::new(AtomicUsize::new(0));
+        let pd_client = RecordingSplitPdClient {
+            split_calls: split_calls.clone(),
+            scatter_calls: scatter_calls.clone(),
+        };
+
+        split_regions_for_keys(
+            "online-target",
+            &pd_client,
+            vec![b"coarse".to_vec()],
+            vec![b"fine".to_vec()],
+            false,
+            Duration::from_secs(30),
+            None,
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(split_calls.load(Ordering::Acquire), 2);
+        assert_eq!(scatter_calls.load(Ordering::Acquire), 0);
+
+        split_regions_for_keys(
+            "ordinary-target",
+            &pd_client,
+            vec![b"coarse".to_vec()],
+            Vec::new(),
+            true,
+            Duration::from_secs(30),
+            None,
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(split_calls.load(Ordering::Acquire), 3);
+        assert_eq!(scatter_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn test_optional_restore_schedule_guard_install_does_not_wait_for_pd() {
+        let runtime = Runtime::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (request_started_tx, request_started_rx) = std::sync::mpsc::sync_channel(1);
+        let release_request = Arc::new(tokio::sync::Notify::new());
+        let server_release_request = release_request.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_handle = {
+            let _runtime_guard = runtime.enter();
+            runtime.spawn(
+                Server::from_tcp(listener)
+                    .unwrap()
+                    .serve(make_service_fn(move |_| {
+                        let request_started_tx = request_started_tx.clone();
+                        let release_request = server_release_request.clone();
+                        async move {
+                            Ok::<_, Infallible>(service_fn(move |_| {
+                                let request_started_tx = request_started_tx.clone();
+                                let release_request = release_request.clone();
+                                async move {
+                                    let _ = request_started_tx.send(());
+                                    release_request.notified().await;
+                                    Ok::<_, Infallible>(Response::new(Body::from("\"ok\"")))
+                                }
+                            }))
+                        }
+                    }))
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    }),
+            )
+        };
+
+        let mut pd =
+            PdControl::new(pd_client::Config::new(vec![endpoint]), Default::default()).unwrap();
+        pd.set_timeout(Duration::from_secs(5));
+        let started_at = StdInstant::now();
+        let guard = RestoreScheduleGuard::install(pd, &[(b"a", b"z")], false, &runtime).unwrap();
+        let elapsed = started_at.elapsed();
+
+        request_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        drop(guard);
+        release_request.notify_one();
+        let _ = shutdown_tx.send(());
+        runtime.block_on(server_handle).unwrap().unwrap();
+
+        assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+    }
 
     #[test]
     fn test_scan_regions_accepts_empty_start_sentinel() {
@@ -5594,6 +7147,75 @@ mod tests {
     }
 
     #[test]
+    fn test_online_placement_convergence_uses_only_voter_stores() {
+        let peer = |peer_id, store_id| {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(peer_id);
+            peer.set_store_id(store_id);
+            peer
+        };
+        let leader = peer(1, 1);
+        let mut region = metapb::Region::default();
+        region.set_peers(vec![leader.clone(), peer(2, 2), peer(3, 3)].into());
+        let target = OnlinePlacementTarget {
+            region_id: 1,
+            desired_peers: vec![
+                (2, TransferRegionPeerRole::Leader),
+                (1, TransferRegionPeerRole::Follower),
+                (3, TransferRegionPeerRole::Follower),
+            ],
+            desired_stores: HashSet::from_iter([1, 2, 3]),
+        };
+
+        assert!(target.is_converged(&region));
+    }
+
+    #[test]
+    fn test_online_placement_rejects_missing_or_differently_replicated_target() {
+        let desired_stores = HashSet::from_iter([1, 2, 3]);
+
+        assert!(
+            validate_online_snapshot_voter_stores(1, None, &desired_stores)
+                .unwrap_err()
+                .to_string()
+                .contains("missing or has no leader")
+        );
+        assert!(
+            validate_online_snapshot_voter_stores(
+                1,
+                Some(HashSet::from_iter([1, 2])),
+                &desired_stores,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("voter count does not match")
+        );
+        assert!(
+            validate_online_snapshot_voter_stores(
+                1,
+                Some(HashSet::from_iter([1, 2, 3, 4])),
+                &desired_stores,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("voter count does not match")
+        );
+    }
+
+    #[test]
+    fn test_online_placement_counts_only_same_size_store_mismatch() {
+        let desired_stores = HashSet::from_iter([1, 2, 3]);
+        let (_, unaligned) = validate_online_snapshot_voter_stores(
+            1,
+            Some(HashSet::from_iter([1, 2, 4])),
+            &desired_stores,
+        )
+        .unwrap();
+
+        assert_eq!(unaligned, 1);
+    }
+
+    #[test]
     fn test_resolve_master_key_prefers_injected_key() {
         let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
         let injected = MasterKey::new(&[7; 32]);
@@ -5701,6 +7323,37 @@ mod tests {
         assert_eq!(retained_files.len(), 1);
         assert_eq!(retained_files[0].id, 10);
         assert_eq!(retained_files[0].ftype, FileType::Schema);
+    }
+
+    #[test]
+    fn test_skip_recent_files_from_retain() {
+        const NOW_PHYSICAL_MS: u64 = 1_000_000;
+        let file = |created_at_ms| TableFile {
+            id: TimeStamp::compose(created_at_ms, 1).into_inner(),
+            ftype: FileType::Sst,
+            shard_id: 1,
+            size: 1,
+        };
+        let min_age_ms = RECENT_FILE_RETAIN_SKIP_INTERVAL.as_millis() as u64;
+        let mut files = vec![
+            file(NOW_PHYSICAL_MS - min_age_ms - 1),
+            file(NOW_PHYSICAL_MS - min_age_ms),
+            file(NOW_PHYSICAL_MS - 1),
+            file(NOW_PHYSICAL_MS + 1),
+        ];
+
+        let skipped = skip_recent_files_from_retain(&mut files, NOW_PHYSICAL_MS);
+
+        assert_eq!(skipped, 2);
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            TimeStamp::new(files[0].id).physical(),
+            NOW_PHYSICAL_MS - min_age_ms - 1
+        );
+        assert_eq!(
+            TimeStamp::new(files[1].id).physical(),
+            NOW_PHYSICAL_MS - min_age_ms
+        );
     }
 
     #[test]
@@ -6165,6 +7818,91 @@ mod tests {
                 assert!(res.is_err(), "case: {}", case_idx);
             }
         }
+    }
+
+    #[test]
+    fn test_online_snapshot_placement_plan_splits_source_boundaries_before_capture() {
+        let source_keyspace_id = 1;
+        let target_keyspace_id = 2;
+        let (source_start, source_end) = ApiV2::get_keyspace_range_by_id(source_keyspace_id);
+        let (target_start, target_end) = ApiV2::get_keyspace_range_by_id(target_keyspace_id);
+        let source_m = [source_start.as_slice(), b"m"].concat();
+        let source_t = [source_start.as_slice(), b"t"].concat();
+        let target_h = [target_start.as_slice(), b"h"].concat();
+        let target_m = [target_start.as_slice(), b"m"].concat();
+        let target_t = [target_start.as_slice(), b"t"].concat();
+
+        let make_source_region = |id, start: &[u8], end: &[u8], leader_store| {
+            let mut region = metapb::Region::default();
+            region.set_id(id);
+            region.set_start_key(Key::from_raw(start).into_encoded());
+            region.set_end_key(Key::from_raw(end).into_encoded());
+            let peers = (1..=3)
+                .map(|store_id| {
+                    let mut peer = metapb::Peer::default();
+                    peer.set_id(id * 10 + store_id);
+                    peer.set_store_id(store_id);
+                    peer
+                })
+                .collect::<Vec<_>>();
+            let leader = peers
+                .iter()
+                .find(|peer| peer.get_store_id() == leader_store)
+                .unwrap()
+                .clone();
+            region.set_peers(peers.into());
+            (region, leader)
+        };
+        let sources = vec![
+            make_source_region(1, &source_start, &source_m, 1),
+            make_source_region(2, &source_m, &source_t, 2),
+            make_source_region(3, &source_t, &source_end, 3),
+        ];
+        let plan = OnlineSnapshotPlacementPlan::new(&sources).unwrap();
+
+        let unsplit_target = vec![RawRegion {
+            id: 10,
+            raw_start: target_start.clone(),
+            raw_end: target_end.clone(),
+            ..Default::default()
+        }];
+        let (coarse_split_keys, split_keys) = plan.split_keys(&unsplit_target, &target_start, 2);
+        assert_eq!(coarse_split_keys, vec![target_t.clone()]);
+        assert_eq!(split_keys, vec![target_m.clone()]);
+        assert!(plan.placement_targets(unsplit_target).is_err());
+
+        // An existing target-only boundary is harmless: both child Regions map
+        // to the same source placement, while every source boundary is present.
+        let target_regions = [
+            (&target_start, &target_h),
+            (&target_h, &target_m),
+            (&target_m, &target_t),
+            (&target_t, &target_end),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (start, end))| RawRegion {
+            id: 20 + idx as u64,
+            raw_start: start.clone(),
+            raw_end: end.clone(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+        let targets = plan.placement_targets(target_regions).unwrap();
+        let preferred_leader_store = |target: &OnlinePlacementTarget| {
+            target
+                .desired_peers
+                .iter()
+                .find_map(|(store_id, role)| {
+                    matches!(role, &TransferRegionPeerRole::Leader).then_some(*store_id)
+                })
+                .unwrap()
+        };
+        assert_eq!(targets.len(), 4);
+        assert_eq!(preferred_leader_store(&targets[&20]), 1);
+        assert_eq!(preferred_leader_store(&targets[&21]), 1);
+        assert_eq!(preferred_leader_store(&targets[&22]), 2);
+        assert_eq!(preferred_leader_store(&targets[&23]), 3);
     }
 
     #[test]

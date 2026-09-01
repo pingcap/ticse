@@ -139,10 +139,6 @@ pub struct Options {
     build_columnar: AtomicBool,
     /// Enable building fts index.
     build_fts_index: AtomicBool,
-    /// Controls the field layout recorded for newly tracked FTS indexes.
-    /// `true` keeps the legacy single-field `"body"` layout for rolling
-    /// upgrades; `false` records sorted `col_id.to_string()` field names.
-    fts_new_index_use_legacy_field_layout: AtomicBool,
     /// Enable columnar table read.
     pub read_columnar: bool,
     /// Enable gc lock & extra cf.
@@ -204,7 +200,6 @@ impl Default for Options {
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             build_fts_index: AtomicBool::new(false),
-            fts_new_index_use_legacy_field_layout: AtomicBool::new(true),
             read_columnar: false,
             gc_lock_extra_cf: true,
             low_space_threshold: 0,
@@ -228,16 +223,6 @@ impl Options {
 
     pub fn set_build_fts_index(&self, switch: bool) -> bool /* previous */ {
         self.build_fts_index.swap(switch, Ordering::Relaxed)
-    }
-
-    pub fn fts_new_index_use_legacy_field_layout(&self) -> bool {
-        self.fts_new_index_use_legacy_field_layout
-            .load(Ordering::Relaxed)
-    }
-
-    pub fn set_fts_new_index_use_legacy_field_layout(&self, switch: bool) -> bool /* previous */ {
-        self.fts_new_index_use_legacy_field_layout
-            .swap(switch, Ordering::Relaxed)
     }
 
     pub fn compaction_old_data_ratio(&self) -> f64 {

@@ -1,7 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright (c) 2009 The Go Authors. All rights reserved.
 // Modifications Copyright 2025 PingCAP, Inc.
-/// In order to keep the same behavoir as TiDB that uses go standard library to
-/// implement lower and upper functions. Below code is ported from https://github.com/golang/go/blob/go1.21.3/src/unicode/letter.go.
+//
+// Adapted to match TiDB's behavior, which uses the Go standard library for
+// Unicode case conversion. The conversion logic comes from letter.go, and
+// CASE_TABLE comes from tables.go:
+// https://github.com/golang/go/blob/883f062fc0a097bf561030ad453fd3e300896975/src/unicode/letter.go
+// https://github.com/golang/go/blob/883f062fc0a097bf561030ad453fd3e300896975/src/unicode/tables.go
 const UPPER_CASE: usize = 0;
 const LOWER_CASE: usize = 1;
 const TITLE_CASE: usize = 2;

@@ -19,6 +19,7 @@ use crate::{
 };
 
 const L0_FOOTER_SIZE: usize = std::mem::size_of::<L0Footer>();
+const L0_CF_OFFSETS_SIZE: usize = std::mem::size_of::<u32>() * NUM_CFS;
 
 #[derive(Default, Clone)]
 pub struct L0Footer {
@@ -132,7 +133,10 @@ impl L0TableCore {
         write_cf_only: bool,
         encryption_state: EncryptionState,
     ) -> Result<Option<Self>> {
-        let footer_off = file.size() - L0_FOOTER_SIZE as u64;
+        let footer_off = file
+            .size()
+            .checked_sub(L0_FOOTER_SIZE as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let mut footer = L0Footer::default();
         let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
@@ -141,20 +145,30 @@ impl L0TableCore {
         } else if footer.magic != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
         }
-        let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
-        let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;
-        let mut cf_offs = [0u32; NUM_CFS];
+        if footer.num_cfs != NUM_CFS as u32 {
+            return Err(Error::InvalidFileSize);
+        }
+        let cf_offs_off = footer_off
+            .checked_sub(L0_CF_OFFSETS_SIZE as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        let cf_offs_buf = file.read(cf_offs_off, L0_CF_OFFSETS_SIZE)?;
+        let mut cf_offs = [0u64; NUM_CFS];
         for i in 0..NUM_CFS {
-            cf_offs[i] = LittleEndian::read_u32(&cf_offs_buf[i * 4..]);
+            let offset = LittleEndian::read_u32(&cf_offs_buf[i * 4..]) as u64;
+            if (i == 0 && offset != 0) || offset > cf_offs_off || (i > 0 && offset < cf_offs[i - 1])
+            {
+                return Err(Error::InvalidFileSize);
+            }
+            cf_offs[i] = offset;
         }
         let mut cfs: [Option<SsTable>; NUM_CFS] = [None, None, None];
         let mut entries = 0;
         let mut kv_size = 0;
         for i in 0..NUM_CFS {
-            let start_off = cf_offs[i] as u64;
+            let start_off = cf_offs[i];
             let mut end_off = cf_offs_off;
             if i + 1 < NUM_CFS {
-                end_off = cf_offs[i + 1] as u64;
+                end_off = cf_offs[i + 1];
             }
             if start_off == end_off || write_cf_only && i != WRITE_CF {
                 continue;
@@ -177,8 +191,11 @@ impl L0TableCore {
         if cfs.iter().all(|t| t.is_none()) {
             // All CFs are empty only when `write_cf_only` is `true` and `WRITE_CF` is
             // empty.
-            debug_assert!(write_cf_only);
-            return Ok(None);
+            return if write_cf_only {
+                Ok(None)
+            } else {
+                Err(Error::InvalidFileSize)
+            };
         }
 
         let (smallest, biggest, max_ts) = Self::compute_smallest_biggest(&cfs);
@@ -466,6 +483,41 @@ impl L0Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::file::InMemFile;
+
+    fn build_multi_cf_l0() -> Vec<u8> {
+        let mut builder = L0Builder::new(1, 64, 1.into(), ChecksumType::Crc32c, None);
+        let value = Value::new_with_version(b"value", 1);
+        builder
+            .add(
+                WRITE_CF,
+                InnerKey::from_inner_buf(b"write-key"),
+                &value,
+                None,
+            )
+            .unwrap();
+        builder
+            .add(
+                crate::LOCK_CF,
+                InnerKey::from_inner_buf(b"lock-key"),
+                &value,
+                None,
+            )
+            .unwrap();
+        builder.finish().unwrap().1.to_vec()
+    }
+
+    fn cf_offsets_offset(data: &[u8]) -> usize {
+        data.len() - L0_FOOTER_SIZE - L0_CF_OFFSETS_SIZE
+    }
+
+    fn assert_invalid_l0(data: Vec<u8>) {
+        let file = Arc::new(InMemFile::new(1, data.into()));
+        assert!(matches!(
+            L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled),
+            Err(Error::InvalidFileSize)
+        ));
+    }
 
     #[test]
     fn test_l0_builder_basic() {
@@ -496,6 +548,117 @@ mod tests {
         let value = Value::new_with_version(b"test_value2", 1);
         builder2.add(0, key, &value, None).unwrap();
         assert!(!builder2.is_empty()); // Ensure the builder is not empty after adding an entry
+    }
+
+    #[test]
+    fn test_l0_rejects_footer_outside_cf_segment() {
+        let mut data = build_multi_cf_l0();
+
+        let cf_offsets_offset = cf_offsets_offset(&data);
+        let write_start = LittleEndian::read_u32(&data[cf_offsets_offset..]) as usize;
+        let write_end = LittleEndian::read_u32(&data[cf_offsets_offset + 4..]) as usize;
+        let write_size = write_end - write_start;
+        let footer_offset = write_end - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&data[footer_offset..write_end]);
+
+        // Point the WRITE footer into the following CF. It is inside the L0 file but
+        // outside the WRITE SST segment.
+        footer.properties_offset = (write_size + 1) as u32;
+        assert!(write_start + (footer.properties_offset as usize) < cf_offsets_offset);
+        let mut footer_data = Vec::with_capacity(FOOTER_SIZE);
+        footer.marshal(&mut footer_data);
+        data[footer_offset..write_end].copy_from_slice(&footer_data);
+
+        let file = Arc::new(InMemFile::new(1, data.into()));
+        assert!(matches!(
+            L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled),
+            Err(Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
+    fn test_l0_rejects_truncated_outer_metadata() {
+        assert_invalid_l0(vec![0; L0_FOOTER_SIZE - 1]);
+
+        let mut footer_only = Vec::with_capacity(L0_FOOTER_SIZE);
+        footer_only.put_u64_le(1);
+        footer_only.put_u32_le(NUM_CFS as u32);
+        footer_only.put_u32_le(MAGIC_NUMBER);
+        assert_invalid_l0(footer_only);
+    }
+
+    #[test]
+    fn test_l0_rejects_wrong_outer_cf_count() {
+        let mut data = build_multi_cf_l0();
+        let footer_offset = data.len() - L0_FOOTER_SIZE;
+        LittleEndian::write_u32(
+            &mut data[footer_offset + 8..footer_offset + 12],
+            NUM_CFS as u32 - 1,
+        );
+        assert_invalid_l0(data);
+    }
+
+    #[test]
+    fn test_l0_rejects_invalid_outer_cf_offsets() {
+        let mut reversed = build_multi_cf_l0();
+        let offsets_offset = cf_offsets_offset(&reversed);
+        let second = LittleEndian::read_u32(&reversed[offsets_offset + 4..]);
+        let third = LittleEndian::read_u32(&reversed[offsets_offset + 8..]);
+        assert!(second < third);
+        LittleEndian::write_u32(&mut reversed[offsets_offset + 4..], third);
+        LittleEndian::write_u32(&mut reversed[offsets_offset + 8..], second);
+        assert_invalid_l0(reversed);
+
+        let mut out_of_bounds = build_multi_cf_l0();
+        let offsets_offset = cf_offsets_offset(&out_of_bounds);
+        LittleEndian::write_u32(
+            &mut out_of_bounds[offsets_offset + 8..],
+            (offsets_offset + 1) as u32,
+        );
+        assert_invalid_l0(out_of_bounds);
+
+        let mut nonzero_first = build_multi_cf_l0();
+        let offsets_offset = cf_offsets_offset(&nonzero_first);
+        let second = LittleEndian::read_u32(&nonzero_first[offsets_offset + 4..]);
+        assert!(second > 0);
+        LittleEndian::write_u32(&mut nonzero_first[offsets_offset..], second);
+        assert_invalid_l0(nonzero_first);
+
+        let mut all_empty = build_multi_cf_l0();
+        let offsets_offset = cf_offsets_offset(&all_empty);
+        for i in 0..NUM_CFS {
+            LittleEndian::write_u32(
+                &mut all_empty[offsets_offset + i * 4..],
+                offsets_offset as u32,
+            );
+        }
+        assert_invalid_l0(all_empty);
+    }
+
+    #[test]
+    fn test_l0_cf_rejects_invalid_segment_bounds() {
+        let file = Arc::new(InMemFile::new(1, build_multi_cf_l0().into()));
+        assert!(matches!(
+            SsTable::new_l0_cf(
+                file.clone(),
+                1,
+                0,
+                BlockCache::None,
+                EncryptionState::Disabled,
+            ),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            SsTable::new_l0_cf(
+                file.clone(),
+                0,
+                file.size() + 1,
+                BlockCache::None,
+                EncryptionState::Disabled,
+            ),
+            Err(Error::InvalidFileSize)
+        ));
     }
 
     #[test]
