@@ -870,6 +870,12 @@ lazy_static! {
         &["implementation"]
     )
     .unwrap();
+    pub static ref ENGINE_FLUSH_OUTPUT_FILES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_flush_output_files_total",
+        "Total L0 files produced by memtable flushes",
+        &["implementation"]
+    )
+    .unwrap();
     pub static ref ENGINE_MEMTABLE_WRITE_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
         "kv_engine_memtable_write_duration_seconds",
         "Time spent applying write batches to the selected memtable implementation",
@@ -955,6 +961,20 @@ lazy_static! {
             exponential_buckets(0.0001, 2.0, 23).unwrap()
         )
         .unwrap();
+    pub static ref ENGINE_L0_COMPACTION_INPUT_BYTES: HistogramVec = register_histogram_vec!(
+        "kv_engine_l0_compaction_input_bytes",
+        "L0 compaction input bytes split between L0 and overlapping L1 files",
+        &["source", "implementation"],
+        exponential_buckets(1024.0 * 1024.0, 2.0, 16).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_L0_COMPACTION_INPUT_FILES: HistogramVec = register_histogram_vec!(
+        "kv_engine_l0_compaction_input_files",
+        "L0 compaction input file count split between L0 and overlapping L1 files",
+        &["source", "implementation"],
+        exponential_buckets(1.0, 2.0, 12).unwrap()
+    )
+    .unwrap();
     pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_compaction_trigger_counter",
         "Total number of kvengine compaction with a label of compaction type triggered",

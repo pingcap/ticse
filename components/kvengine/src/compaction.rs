@@ -68,6 +68,7 @@ use crate::{
         ENGINE_COMPACTION_PROCESS_ROWS_TOTAL, ENGINE_COMPACTION_RESULT_COUNTER,
         ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
+        ENGINE_L0_COMPACTION_INPUT_BYTES, ENGINE_L0_COMPACTION_INPUT_FILES,
     },
     shard::DeletePrefixes,
     table::{
@@ -2319,6 +2320,9 @@ impl Engine {
         let mut l0_tbls: Vec<u64> = Vec::with_capacity(l0_input_indices.len());
         let mut multi_cfs_l1_tbls = vec![];
         let mut total_size = 0u64;
+        let mut l0_input_size = 0u64;
+        let mut l1_overlap_size = 0u64;
+        let mut l1_overlap_files = 0usize;
         let mut estimated_blob_size = 0u64;
         let first_input = &data.l0_tbls[l0_input_indices[0]];
         let mut smallest = first_input.smallest();
@@ -2337,6 +2341,7 @@ impl Engine {
                     - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
             }
             total_size += l0.size();
+            l0_input_size += l0.size();
         }
 
         for cf in 0..NUM_CFS {
@@ -2359,6 +2364,8 @@ impl Engine {
                 }
                 l1_tbls.push(tbl.id());
                 total_size += tbl.size();
+                l1_overlap_size += tbl.size();
+                l1_overlap_files += 1;
                 if tbl.size()
                     > tbl.entries as u64 * self.opts.blob_table_build_options.min_blob_size as u64
                 {
@@ -2368,6 +2375,20 @@ impl Engine {
                 }
             }
             multi_cfs_l1_tbls.push(l1_tbls);
+        }
+        let implementation =
+            MemTableImplementation::from_crossbeam_enabled(self.opts.enable_crossbeam_memtable)
+                .as_str();
+        for (source, bytes, files) in [
+            ("l0", l0_input_size, l0_tbls.len()),
+            ("l1_overlap", l1_overlap_size, l1_overlap_files),
+        ] {
+            ENGINE_L0_COMPACTION_INPUT_BYTES
+                .with_label_values(&[source, implementation])
+                .observe(bytes as f64);
+            ENGINE_L0_COMPACTION_INPUT_FILES
+                .with_label_values(&[source, implementation])
+                .observe(files as f64);
         }
         let sst_config = self.opts.table_builder_options;
 

@@ -219,6 +219,9 @@ impl Engine {
             .with_label_values(&[implementation])
             .inc_by(output_bytes);
         let num_l0s = results.len();
+        metrics::ENGINE_FLUSH_OUTPUT_FILES_TOTAL
+            .with_label_values(&[implementation])
+            .inc_by(num_l0s as u64);
         let persist_start = Instant::now();
         let (tx, mut rx) = unbounded_channel();
         for (l0_create, data) in results {
