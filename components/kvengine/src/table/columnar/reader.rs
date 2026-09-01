@@ -240,7 +240,7 @@ impl ColumnarTableReader {
                         packs_filter,
                     )
                 } else {
-                    let col_meta = ColumnMeta::new(col.clone(), false, false);
+                    let col_meta = ColumnMeta::new(col.clone(), false);
                     ColumnarColumnReader::new(
                         file.clone(),
                         Arc::new(col_meta),
@@ -4647,7 +4647,7 @@ impl ColumnarCleanTableReader {
                         None,
                     )
                 } else {
-                    let col_meta = ColumnMeta::new(col.clone(), false, false);
+                    let col_meta = ColumnMeta::new(col.clone(), false);
                     ColumnarColumnReader::new(
                         file.clone(),
                         Arc::new(col_meta),

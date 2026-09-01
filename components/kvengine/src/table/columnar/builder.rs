@@ -137,7 +137,6 @@ pub struct ColumnarTableBuildOptions {
     pub max_columnar_table_size: usize,
     pub pack_max_row_count: usize,
     pub pack_max_size: usize,
-    pub enable_trim_minmax: bool,
 }
 
 impl Default for ColumnarTableBuildOptions {
@@ -148,7 +147,6 @@ impl Default for ColumnarTableBuildOptions {
             max_columnar_table_size: 32 * 1024 * 1024,
             pack_max_row_count: 8192,
             pack_max_size: 256 * 1024,
-            enable_trim_minmax: false,
         }
     }
 }
@@ -383,23 +381,16 @@ impl ColumnarTableBuilder {
                 pack_max_row_count,
                 pack_max_size,
                 need_min_max,
-                opts.enable_trim_minmax,
             );
             column_builders.push(col_builder);
         }
         let handle_col_info = schema.handle_column.clone();
-        let handle_builder = ColumnarColumnBuilder::new(
-            handle_col_info,
-            pack_max_row_count,
-            pack_max_size,
-            false,
-            false,
-        );
+        let handle_builder =
+            ColumnarColumnBuilder::new(handle_col_info, pack_max_row_count, pack_max_size, false);
         let version_builder = ColumnarColumnBuilder::new(
             new_version_column_info(),
             pack_max_row_count,
             pack_max_size,
-            false,
             false,
         );
         Self {
@@ -634,10 +625,9 @@ impl ColumnarColumnBuilder {
         pack_max_row_count: usize,
         pack_max_size: usize,
         need_min_max: bool,
-        enable_trim_minmax: bool,
     ) -> Self {
         let col_id = col_info.get_column_id() as i32;
-        let col_meta = ColumnMeta::new(col_info, need_min_max, enable_trim_minmax);
+        let col_meta = ColumnMeta::new(col_info, need_min_max);
         let buffer = ColumnBuffer::new(col_id, col_meta.fixed_size, col_meta.nullable);
         let is_handle = col_id == HANDLE_COL_ID || col_meta.col_info.get_pk_handle();
         Self {

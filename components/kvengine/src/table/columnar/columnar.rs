@@ -576,14 +576,14 @@ pub struct ColumnMeta {
 }
 
 impl ColumnMeta {
-    pub(crate) fn new(col_info: ColumnInfo, need_min_max: bool, enable_trim_minmax: bool) -> Self {
+    pub(crate) fn new(col_info: ColumnInfo, need_min_max: bool) -> Self {
         let col_id = col_info.get_column_id() as i32;
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
         let tp = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
         let min_max = (can_build_min_max(&col_info) && need_min_max)
             .then(|| MinMaxIndex::new(col_id, fixed_size, nullable));
-        let trim_min_max = (need_min_max && enable_trim_minmax && is_supported_temporal_type(tp))
+        let trim_min_max = (need_min_max && is_supported_temporal_type(tp))
             .then(|| TrimMinMaxIndex::new(col_id, fixed_size, nullable, tp));
         Self {
             col_info,
