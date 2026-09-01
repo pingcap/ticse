@@ -309,7 +309,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
         backup_ts,
         last_backup_meta,
         pd_meta_provider,
-        rfengine::BackupType::Normal,
+        rfstore::store::BackupType::Normal,
     )?;
 
     let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
@@ -359,7 +359,7 @@ pub(crate) fn backup_committed_log_cluster_with_ts_and_pd_meta_provider(
         backup_ts,
         last_backup_meta,
         pd_meta_provider,
-        rfengine::BackupType::CommittedLog,
+        rfstore::store::BackupType::CommittedLog,
     )?;
     let (backup_key, mut committed_log_meta) =
         runtime.block_on(committed_log::publish_committed_log_backup_meta(
@@ -393,7 +393,7 @@ fn collect_cluster_backup_meta(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
-    store_backup_type: rfengine::BackupType,
+    store_backup_type: rfstore::store::BackupType,
 ) -> Result<ClusterBackupMeta> {
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
@@ -497,7 +497,7 @@ async fn backup_stores(
     stores: Vec<Store>,
     timeout: Duration,
     cluster_backup_meta: &mut ClusterBackupMeta,
-    backup_type: rfengine::BackupType,
+    backup_type: rfstore::store::BackupType,
 ) -> Result<Vec<Store> /* tolerated_err_stores */> {
     let mut tasks = tokio::task::JoinSet::new();
     let cluster_id = cluster_backup_meta.cluster_id;
@@ -554,7 +554,7 @@ async fn backup_stores(
 }
 
 async fn backup_store(
-    config: rfengine::BackupConfig,
+    config: rfstore::store::BackupConfig,
     store: &Store,
     security_mgr: &SecurityManager,
     timeout: Duration,
@@ -608,10 +608,10 @@ fn get_rf_backup_config(
     store_id: u64,
     backup_ts: u64,
     cfg: &BackupConfig,
-    backup_type: rfengine::BackupType,
-) -> rfengine::BackupConfig {
+    backup_type: rfstore::store::BackupType,
+) -> rfstore::store::BackupConfig {
     let backup_ts_opt = (!cfg.backup_delay.is_zero()).then_some(backup_ts);
-    rfengine::BackupConfig {
+    let engine = rfengine::BackupConfig {
         cluster_id,
         store_id,
         wal_epoch: 0,
@@ -620,8 +620,8 @@ fn get_rf_backup_config(
         backup_ts: backup_ts_opt,
         backup_ts_wait_secs: Some(cfg.backup_ts_wait_timeout.0.as_secs()),
         backup_ts_ttl_secs: Some(cfg.backup_ts_ttl.0.as_secs()),
-        backup_type,
-    }
+    };
+    rfstore::store::BackupConfig::new(engine, backup_type)
 }
 
 fn check_backup_meta_intact(

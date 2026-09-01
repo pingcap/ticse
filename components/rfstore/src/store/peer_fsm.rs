@@ -850,10 +850,18 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            CasualMessage::RaftLogExportState(state) => self
-                .fsm
-                .peer
-                .broadcast_raft_log_export_state(self.ctx, state),
+            CasualMessage::RaftLogExportState {
+                peer_id,
+                state,
+                callback,
+            } => {
+                let applied = peer_id == self.fsm.peer.peer_id()
+                    && self
+                        .fsm
+                        .peer
+                        .broadcast_raft_log_export_state(self.ctx, state);
+                callback(applied);
+            }
         }
     }
 

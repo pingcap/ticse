@@ -1051,23 +1051,6 @@ pub(crate) enum CompactTask {
     Close,
 }
 
-/// Selects the behavior of a store backup request.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BackupType {
-    /// Preserves the ordinary backup request and response behavior.
-    #[default]
-    Normal,
-    /// Flushes committed-log export and returns validated export positions.
-    CommittedLog,
-}
-
-impl BackupType {
-    fn is_normal(&self) -> bool {
-        *self == Self::Normal
-    }
-}
-
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1081,8 +1064,6 @@ pub struct BackupConfig {
     pub backup_ts: Option<u64>,
     pub backup_ts_wait_secs: Option<u64>,
     pub backup_ts_ttl_secs: Option<u64>,
-    #[serde(skip_serializing_if = "BackupType::is_normal")]
-    pub backup_type: BackupType,
 }
 
 // Ref `BACKUP_TS_WAIT_TIMEOUT_DEFAULT` & `BACKUP_TS_TTL_DEFAULT` in
@@ -1181,27 +1162,6 @@ mod tests {
     };
 
     const RANDOM_STR_MAX_LEN: usize = 1024;
-
-    #[test]
-    fn test_backup_type_wire_compatibility() {
-        let normal = serde_json::to_value(BackupConfig::default()).unwrap();
-        assert!(normal.get("backup-type").is_none());
-        assert_eq!(
-            serde_json::from_value::<BackupConfig>(normal)
-                .unwrap()
-                .backup_type,
-            BackupType::Normal
-        );
-
-        let committed_log = BackupConfig {
-            backup_type: BackupType::CommittedLog,
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::to_value(committed_log).unwrap()["backup-type"],
-            "committed-log"
-        );
-    }
 
     struct MultipartSnapshotTestDfs {
         runtime: tokio::runtime::Runtime,

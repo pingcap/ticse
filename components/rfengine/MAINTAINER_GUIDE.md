@@ -394,8 +394,6 @@ Rationale:
 - `PeerData` holds raft logs and state keys for a peer.
 - `PeerMeta` stores region id, truncated index, keyspace id, and state map.
 - The state map is a `BTreeMap<Bytes, Bytes>` for ordered traversal.
-- Valid committed-log export states are checked and advanced monotonically
-  under the same per-peer lock as truncation and Region state updates.
 
 Rationale:
 
@@ -741,11 +739,6 @@ The backup endpoint returns a minimal `StoreBackupMeta` with:
 
 - `store_id`
 - current WAL epoch and offset
-
-The wire config has an explicit backup type. `Normal` is the default and is
-omitted during serialization, preserving the existing request payload.
-`CommittedLog` lets the enclosing server layer flush committed-log export and
-attach validated Region export positions; ordinary backup does neither.
 
 Other fields (e.g., keyspace sizing) are filled by higher-level components
 outside rfengine.

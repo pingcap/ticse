@@ -2,6 +2,7 @@
 // Modifications Copyright 2023 PingCAP, Inc.
 
 pub mod apply;
+pub mod backup;
 pub mod bootstrap;
 pub mod cmd_resp;
 pub mod committed_log_recover;
@@ -39,6 +40,7 @@ mod tests;
 pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use apply::*;
+pub use backup::*;
 pub use bootstrap::*;
 pub use committed_log_recover::*;
 pub use config::*;

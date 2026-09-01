@@ -499,16 +499,20 @@ Optional committed-log export.
 - `Flush` is a barrier for every `Advance` the export worker handled before
   it. If a publish is already active and later advances have staged another
   partial segment, the callback waits for that segment to be published and
-  made visible in rfengine as well.
+  accepted by its owning Peer as well. A failed active publish fails only the
+  callbacks waiting on that publish; callbacks covering a later staged segment
+  remain queued behind the retry.
 - Region preparation runs serially on the export worker. Segment PUT runs as
   an async DFS job, so neither path blocks the Raft loop.
 - Segment objects are garbage-collected by an external service. The exporter
   does not own their GC lifecycle.
 - `raft_log_export_segment_size` is restart-only and defaults to 256 MiB.
-  After the immutable PUT succeeds, all included `RegionExportState` records
-  become visible in rfengine memory without issuing a standalone WAL sync.
-  Rfengine rejects stale or mismatched updates under its per-peer lock. A crash
-  before a truncation batch persists them can only cause re-export.
+  After the immutable PUT succeeds, the worker sends each completed
+  `RegionExportState` to the exact Peer and waits for its reply. The Peer owns
+  lifecycle and monotonicity checks, then stores the state as opaque rfengine
+  bytes without issuing a standalone WAL sync. Rfengine does not parse or
+  interpret export state. A crash before a truncation batch persists it can
+  only cause re-export.
 - A baseline is eligible only after initial flush produced a self-contained
   `ShardMeta`. Export state is bound to epoch and range and is
   invalidated while a new baseline is pending. When the optional
@@ -524,6 +528,9 @@ Optional committed-log export.
 - Published export state is propagated to followers. Planned leader transfer
   also carries it in the pre-transfer request, and the target applies it before
   acknowledging the transfer.
+- The rfstore backup interface owns the store request type, underlying engine
+  backup, committed-log flush, and export-state collection. The rfengine backup
+  task has no committed-log mode or export-state knowledge.
 - The complete dependency set is the union of `dependency_objects` and the
   snapshot objects directly referenced by the baseline. These two sources
   generally should not overlap. Dependency metadata retains the original

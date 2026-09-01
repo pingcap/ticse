@@ -28,12 +28,10 @@ use chrono::Utc;
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
 use futures::{Future, FutureExt};
 use kvengine::dfs::Dfs;
-use kvproto::raft_serverpb::{PeerState, RegionLocalState, StoreIdent};
+use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
 use protobuf::Message;
 use raft_proto::eraftpb;
-use rfenginepb::{
-    ChangeSet, KeySpaceBackupMeta, RegionExportState, StoreBackupMeta, StoreRaftLogBackupMeta,
-};
+use rfenginepb::{ChangeSet, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
     error,
     errors::Context as _,
@@ -635,35 +633,6 @@ impl RfEngineCore {
         self.try_send_task(ServiceTask::Backup(task));
     }
 
-    /// Returns valid committed-log export positions for active peers.
-    ///
-    /// A zero `base_segment_id` is a durable invalidation marker written while
-    /// a region waits for the first self-contained baseline of its current
-    /// epoch.
-    pub fn get_region_export_states(&self) -> Result<Vec<RegionExportState>> {
-        let mut states = Vec::new();
-        for (region_id, peer_id) in self.get_region_peer_map() {
-            let Some(data) = self.get_state(peer_id, RAFT_LOG_EXPORT_STATE_KEY) else {
-                continue;
-            };
-            let mut state = RegionExportState::new();
-            state.merge_from_bytes(&data).map_err(|err| {
-                Error::Other(format!(
-                    "decode raft log export state for region {region_id} peer {peer_id}: {err}"
-                ))
-            })?;
-            if state.region_id == region_id
-                && state.base_segment_id != 0
-                && state.end_segment_id >= state.base_segment_id
-                && state.exported_index >= self.get_truncated_index(peer_id).unwrap_or_default()
-            {
-                states.push(state);
-            }
-        }
-        states.sort_unstable_by_key(|state| state.region_id);
-        Ok(states)
-    }
-
     pub fn get_epoch_offset(&self) -> (u32, u64) {
         let writer = self.writer.lock().unwrap();
         (writer.get_epoch_id(), writer.get_file_off())
@@ -1182,10 +1151,6 @@ impl PeerData {
 
     pub(crate) fn apply(&mut self, batch: &PeerBatch) -> Vec<RaftLogBlock> {
         debug_assert_eq!(self.peer_id, batch.peer_id);
-        let incoming_export_state = batch.get_state(RAFT_LOG_EXPORT_STATE_KEY);
-        let previous_export_state = incoming_export_state
-            .filter(|state| !state.is_empty())
-            .and_then(|_| self.get_state_bytes(RAFT_LOG_EXPORT_STATE_KEY));
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
             let truncated = self.raft_logs.append(self.peer_id, op.clone());
@@ -1209,72 +1174,7 @@ impl PeerData {
             self.truncated_idx = truncated_index;
         }
         self.meta.merge(&batch.meta, false);
-        if incoming_export_state.is_some_and(|state| {
-            !state.is_empty()
-                && !self.should_apply_export_state(
-                    state,
-                    previous_export_state.as_deref(),
-                    batch.truncated_idx > 0,
-                )
-        }) {
-            if let Some(state) = previous_export_state {
-                self.set_state(RAFT_LOG_EXPORT_STATE_KEY, &state);
-            } else {
-                self.remove_state(RAFT_LOG_EXPORT_STATE_KEY);
-            }
-        }
         truncated_blocks
-    }
-
-    fn should_apply_export_state(
-        &self,
-        data: &[u8],
-        previous: Option<&[u8]>,
-        force_invalidation: bool,
-    ) -> bool {
-        let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(data) else {
-            return false;
-        };
-        let Some(region_state) = self.get_latest_peer_state() else {
-            return false;
-        };
-        let region = region_state.get_region();
-        if region_state.state != PeerState::Normal
-            || state.region_id != region.id
-            || state.end_segment_id < state.base_segment_id
-            || state.exported_index < self.truncated_idx
-            || state.epoch_version != region.get_region_epoch().version
-            || state.start_key != region.start_key
-            || state.end_key != region.end_key
-        {
-            return false;
-        }
-        if state.base_segment_id == 0 {
-            if force_invalidation {
-                return true;
-            }
-            return previous
-                .and_then(|data| protobuf::parse_from_bytes::<RegionExportState>(data).ok())
-                .is_none_or(|current| {
-                    current.base_segment_id == 0
-                        || current.region_id != state.region_id
-                        || current.epoch_version != state.epoch_version
-                        || current.start_key != state.start_key
-                        || current.end_key != state.end_key
-                        || current.exported_index < self.truncated_idx
-                });
-        }
-        previous
-            .and_then(|data| protobuf::parse_from_bytes::<RegionExportState>(data).ok())
-            .is_none_or(|current| {
-                current.base_segment_id == 0
-                    || current.region_id != state.region_id
-                    || current.end_segment_id < current.base_segment_id
-                    || current.epoch_version != state.epoch_version
-                    || current.start_key != state.start_key
-                    || current.end_key != state.end_key
-                    || current.exported_index < state.exported_index
-            })
     }
 
     pub(crate) fn get_stats(&self) -> PeerStats {

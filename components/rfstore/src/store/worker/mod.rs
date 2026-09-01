@@ -15,8 +15,8 @@ mod txn_file_lock_resolve;
 
 pub(crate) use self::raft_log_export::{
     ExportAdvance, RAFT_LOG_EXPORT_STATE_PREFIX, RaftLogExportRunner, RaftLogExportScheduler,
-    RaftLogExportTask, apply_export_state, export_state_is_valid, load_valid_export_state,
-    write_export_state,
+    RaftLogExportTask, apply_export_state, export_state_is_valid, load_export_state,
+    load_valid_export_state, write_export_state,
 };
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
