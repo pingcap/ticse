@@ -597,6 +597,12 @@ FAILPOINT_CRATES := $(shell for f in $$(grep -rlE '^failpoints[[:space:]]*=' --i
 	done)
 UNIT_TEST_FAILPOINT_FEATURES := $(foreach c,$(filter $(FAILPOINT_CRATES),$(UNIT_TEST_PACKAGES)),$(c)/failpoints)
 
+test-tikv-unit: pre-test
+	cargo nextest run -P ci -p tikv \
+		--lib \
+		--features testexport \
+		--test-threads=4
+
 test-cloud-engine: pre-test
 	cargo nextest run -P ci \
 		$(UNIT_TEST_PACKAGES_STR) \
