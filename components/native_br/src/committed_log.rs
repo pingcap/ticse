@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -115,21 +115,6 @@ fn select_region_tree(
         }
     }
     None
-}
-
-async fn read_segment(dfs: &dyn Dfs, cluster_id: u64, segment_id: u64) -> Result<RaftEntrySegment> {
-    let key = dfs.file_key(segment_id, FileType::RaftLogSegment);
-    let data = dfs
-        .get_object(key.clone(), key, GetObjectOptions::default())
-        .await?;
-    let segment = decode_segment(&data).map_err(|err| Error::BackupError(err.to_string()))?;
-    if segment.cluster_id != cluster_id {
-        return Err(committed_log_error(format!(
-            "segment {} belongs to cluster {}, expected {}",
-            segment_id, segment.cluster_id, cluster_id
-        )));
-    }
-    Ok(segment)
 }
 
 fn committed_log_error(message: impl Into<String>) -> Error {
@@ -664,46 +649,15 @@ fn materialize_raft_log_engine_with_progress(
 /// The selected regions form one exact, gap-free path across the keyspace. A
 /// transiently incomplete split or merge therefore fails the build and can be
 /// retried without publishing partial metadata.
-pub(crate) async fn build_committed_log_backup_meta(
-    dfs: &dyn Dfs,
+pub(crate) fn build_committed_log_backup_meta(
     mut cluster_meta: ClusterBackupMeta,
     keyspace_id: u32,
 ) -> Result<CommittedLogBackupMeta> {
-    let exports = cluster_meta
+    let candidates = cluster_meta
         .stores
         .iter()
         .flat_map(|store| store.region_exports.iter().cloned())
-        .filter(|state| state.base_segment_id != 0 && state.end_segment_id >= state.base_segment_id)
         .collect::<Vec<_>>();
-
-    let mut exports_by_segment = BTreeMap::<u64, Vec<RegionExportState>>::new();
-    for state in exports {
-        exports_by_segment
-            .entry(state.base_segment_id)
-            .or_default()
-            .push(state);
-    }
-
-    let mut candidates = Vec::new();
-    for (segment_id, states) in exports_by_segment {
-        // Export segments can be hundreds of MiB. Extract their baseline
-        // candidates one object at a time instead of retaining every base
-        // segment while constructing the manifest.
-        let segment = read_segment(dfs, cluster_meta.cluster_id, segment_id).await?;
-        for state in states {
-            let Some(_) = select_baseline(
-                &segment.baselines,
-                state.region_id,
-                state.epoch_version,
-                &state.start_key,
-                &state.end_key,
-                state.exported_index,
-            ) else {
-                continue;
-            };
-            candidates.push(state);
-        }
-    }
 
     let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
     let selected =
@@ -732,7 +686,7 @@ pub(crate) async fn publish_committed_log_backup_meta(
     name: String,
 ) -> Result<(String, CommittedLogBackupMeta)> {
     let backup_ts = cluster_meta.backup_ts;
-    let meta = build_committed_log_backup_meta(dfs, cluster_meta, keyspace_id).await?;
+    let meta = build_committed_log_backup_meta(cluster_meta, keyspace_id)?;
     let key = committed_log_backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
     dfs.put_object(
         key.clone(),

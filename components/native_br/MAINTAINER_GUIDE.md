@@ -397,14 +397,17 @@ temporary rfengine:
   drives the shared native BR pipeline; the region manifest directly preserves
   each selected `RegionExportState`, including its exact baseline and end
   segment, replay ceiling, and per-Region object dependencies.
-- A base segment may contain multiple baselines for the same Region. Manifest
-  construction and restore both select the matching baseline with the greatest
-  index not exceeding that Region's exported index.
+- A base segment may contain multiple baselines for the same Region. Restore
+  selects the matching baseline with the greatest index not exceeding that
+  Region's exported index.
 - Restore validates the embedded cluster identity, segment checksums, entry
   continuity and duplicates, and selected end segments while streaming segments
   into the temporary rfengine.
-- Manifest construction also reads baseline segments one at a time because a
-  configured export segment can be hundreds of MiB.
+- Manifest construction validates only that the selected Region states form one
+  exact, gap-free tree covering the keyspace. It must not read segments or add
+  per-Region content preflight checks unless a concrete end-to-end failure can
+  violate the export-state contract. Segment content and integrity validation
+  belongs to restore.
 - Recovery applies user writes, transaction-file references, ingest, and
   property changes. It skips Raft admin and physical layout records and fails
   closed on unexpected topology or encryption state.
