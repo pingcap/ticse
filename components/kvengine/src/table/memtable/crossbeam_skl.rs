@@ -723,7 +723,7 @@ impl<'a> FlushIterator<'a> {
             .map_or(ptr::null(), |e| e.value().head_ptr());
     }
 
-    fn current_node(&self) -> Option<&'a ValueNode> {
+    fn current_node(&self) -> Option<&ValueNode> {
         unsafe { self.current.as_ref() }
     }
 
@@ -749,6 +749,11 @@ impl<'a> FlushIterator<'a> {
         self.current = entry.value().head_ptr();
     }
 }
+
+// SAFETY: `FlushIterator` is used on a frozen memtable. It contains a
+// Crossbeam `Entry` (same Send invariants as `OwnedEntry`) and a raw pointer
+// into an immutable chain that is kept alive by the entry and the cloned list.
+unsafe impl Send for FlushIterator<'_> {}
 
 impl Iterator for FlushIterator<'_> {
     fn next(&mut self) {
