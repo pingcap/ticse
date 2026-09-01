@@ -44,7 +44,7 @@ struct IaSideEffects {
 struct CacheCapacityUpdate {
     mem_cap: Option<AbsoluteOrPercentSize>,
     disk_cap: Option<AbsoluteOrPercentSize>,
-    ratio: Option<f64>,
+    cache_cap_to_total_data_size_ratio: Option<f64>,
     shrink_step: Option<ReadableSize>,
 }
 
@@ -71,10 +71,10 @@ impl KvEngineConfigManager {
         let mut ia_change = ia_change.clone();
         let mem_cap_changed = ia_change.remove("mem_cap").is_some();
         let disk_cap_changed = ia_change.remove("disk_cap").is_some();
-        let cache_capacity_ratio = ia_change
+        let cache_cap_to_total_data_size_ratio = ia_change
             .remove("cache_cap_to_total_data_size_ratio")
             .map(|_| new_config.ia.cache_cap_to_total_data_size_ratio);
-        if let Some(ratio) = cache_capacity_ratio {
+        if let Some(ratio) = cache_cap_to_total_data_size_ratio {
             validate_cache_capacity_ratio(ratio)?;
         }
         let cache_capacity_shrink_step = ia_change
@@ -137,12 +137,12 @@ impl KvEngineConfigManager {
         }
         let cache_capacity = (mem_cap_changed
             || disk_cap_changed
-            || cache_capacity_ratio.is_some()
+            || cache_cap_to_total_data_size_ratio.is_some()
             || cache_capacity_shrink_step.is_some())
         .then_some(CacheCapacityUpdate {
             mem_cap: mem_cap_changed.then_some(new_config.ia.mem_cap),
             disk_cap: disk_cap_changed.then_some(new_config.ia.disk_cap),
-            ratio: cache_capacity_ratio,
+            cache_cap_to_total_data_size_ratio,
             shrink_step: cache_capacity_shrink_step,
         });
         Ok(Some(IaSideEffects {
@@ -162,7 +162,7 @@ impl KvEngineConfigManager {
                     ia_mgr.update_cache_capacity_config(
                         update.mem_cap,
                         update.disk_cap,
-                        update.ratio,
+                        update.cache_cap_to_total_data_size_ratio,
                         update.shrink_step,
                     )?;
                 }
@@ -432,7 +432,7 @@ mod tests {
         cfg.ia.segment_size = MIB as i64;
         cfg.ia.mem_cap = (100 * MIB).into();
         cfg.ia.disk_cap = (10 * GIB).into();
-        cfg.ia.dynamic_capacity = false;
+        cfg.ia.dynamic_capacity = true;
         cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
         cfg.ia.cache_capacity_shrink_step = ReadableSize::gb(10);
         let (track, mut manager, ia_mgr) =
@@ -461,12 +461,35 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_rejects_invalid_cache_capacity_ratio_without_side_effects() {
+    fn test_dispatch_ratio_is_inert_when_dynamic_capacity_is_disabled() {
         let mut cfg = KvEngineConfig::default();
         cfg.ia.segment_size = MIB as i64;
         cfg.ia.mem_cap = (100 * MIB).into();
         cfg.ia.disk_cap = (10 * GIB).into();
         cfg.ia.dynamic_capacity = false;
+        cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
+        let (track, mut manager, ia_mgr) =
+            new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
+
+        let mut updated = cfg.clone();
+        updated.ia.cache_cap_to_total_data_size_ratio = 0.0;
+        manager.dispatch(cfg.diff(&updated)).unwrap();
+        assert_eq!(track.value().ia.cache_cap_to_total_data_size_ratio, 0.0);
+
+        ia_mgr.notify_total_data_size(0);
+        assert_eq!(
+            ia_mgr.cache_queue_capacities(),
+            (100 * MIB as i64, 10 * GIB as i64)
+        );
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_cache_capacity_ratio_without_side_effects() {
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = MIB as i64;
+        cfg.ia.mem_cap = (100 * MIB).into();
+        cfg.ia.disk_cap = (10 * GIB).into();
+        cfg.ia.dynamic_capacity = true;
         cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
         cfg.ia.cache_capacity_shrink_step = ReadableSize::gb(10);
         let (track, mut manager, ia_mgr) =
@@ -503,18 +526,19 @@ mod tests {
         cfg.ia.segment_size = MIB as i64;
         cfg.ia.mem_cap = (5 * GIB).into();
         cfg.ia.disk_cap = (20 * GIB).into();
-        cfg.ia.dynamic_capacity = false;
-        cfg.ia.cache_cap_to_total_data_size_ratio = 0.0;
+        cfg.ia.dynamic_capacity = true;
+        cfg.ia.cache_cap_to_total_data_size_ratio = 1.0;
         let (track, mut manager, ia_mgr) =
             new_enabled_manager(cfg.clone(), 5 * GIB as i64, 20 * GIB as i64);
 
         ia_mgr.notify_total_data_size(100 * GIB);
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
-            (4 * GIB as i64, 16 * GIB as i64)
+            (5 * GIB as i64, 20 * GIB as i64)
         );
 
         let mut updated = cfg.clone();
+        updated.ia.cache_cap_to_total_data_size_ratio = 0.0;
         updated.ia.cache_capacity_shrink_step = ReadableSize::gb(2);
         manager.dispatch(cfg.diff(&updated)).unwrap();
         assert_eq!(
@@ -523,13 +547,13 @@ mod tests {
         );
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
-            (4 * GIB as i64, 16 * GIB as i64)
+            (5 * GIB as i64, 20 * GIB as i64)
         );
 
         ia_mgr.notify_total_data_size(100 * GIB);
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
-            (7 * GIB as i64 / 2, 14 * GIB as i64)
+            (9 * GIB as i64 / 2, 18 * GIB as i64)
         );
 
         let snapshot_before = track.value().clone();
@@ -542,7 +566,7 @@ mod tests {
         assert_eq!(*track.value(), snapshot_before);
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
-            (7 * GIB as i64 / 2, 14 * GIB as i64)
+            (9 * GIB as i64 / 2, 18 * GIB as i64)
         );
     }
 

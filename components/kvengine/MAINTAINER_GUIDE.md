@@ -1355,10 +1355,12 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- `dynamic-capacity` controls dynamic initialization and manifest restore.
-  Periodic data-size reconciliation is independent of this flag. TiKV server
-  reports local IA data size, while cloud worker does not run that reporting
-  task and therefore keeps its fixed startup caps.
+- `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
+  periodic IA data-size reports derive the main target from data size and
+  `cache-cap-to-total-data-size-ratio`, then scale the small target
+  proportionally. When disabled, reports ignore data size and ratio and use the
+  configured memory and disk capacities as the queue targets. Cloud worker does
+  not run the reporting task and therefore keeps its fixed startup caps.
 - Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
   `cache-capacity-shrink-step` updates publish one immutable desired
   configuration snapshot. They do not immediately change live queue caps,
@@ -1375,7 +1377,9 @@ Why:
   bounds the work submitted by the existing full trim.
 - The ratio-derived main queue target is rounded down to a `1 GiB` boundary
   before the existing segment-count floor and disk-cap ceiling are applied.
-  Startup and online updates both reject non-finite or negative ratios.
+  Startup and online updates both reject non-finite or negative ratios. Online
+  ratio updates are retained but remain inert while `dynamic-capacity` is
+  disabled.
 - Online memory-cap updates must be at least `64 * segment-size`, matching the
   dynamic small-queue floor. Startup keeps the existing behavior, and a
   disk-only update does not revalidate an unchanged memory cap.

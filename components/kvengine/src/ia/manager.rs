@@ -237,15 +237,15 @@ pub struct IaManagerOptions {
 
     pub table_meta_mtime_interval: Duration,
 
-    /// Whether to use dynamic-capacity initialization and manifest restore.
-    /// This does not gate periodic data-size reconciliation. Callers that never
-    /// report IA data size retain fixed startup capacities.
+    /// Whether periodic IA data-size reports dynamically adjust queue
+    /// capacities. When disabled, the configured memory and disk capacities
+    /// are the queue-capacity targets.
     pub dynamic_capacity: bool,
 
     /// The ratio of cache capacity to total data size.
     ///
-    /// Used to dynamic adjust the cache capacity when total data size of IA
-    /// changed.
+    /// Used to dynamically adjust cache capacity when the total IA data size
+    /// changes and dynamic capacity is enabled.
     pub cache_cap_to_total_data_size_ratio: f64,
 
     /// Maximum main-queue capacity decrease per periodic reconciliation.
@@ -292,7 +292,7 @@ impl IaManagerOptions {
 struct CacheCapacityConfig {
     small_queue_max_cap: i64,
     main_queue_max_cap: i64,
-    ratio: f64,
+    cache_cap_to_total_data_size_ratio: f64,
     shrink_step: ReadableSize,
 }
 
@@ -365,7 +365,7 @@ impl IaManager {
         let cache_capacity_config = CacheCapacityConfig {
             small_queue_max_cap,
             main_queue_max_cap,
-            ratio: opts.cache_cap_to_total_data_size_ratio,
+            cache_cap_to_total_data_size_ratio: opts.cache_cap_to_total_data_size_ratio,
             shrink_step: opts.cache_capacity_shrink_step,
         };
 
@@ -406,20 +406,19 @@ impl IaManager {
         self.core.update_cache_capacity(mem_cap, disk_cap)
     }
 
-    /// Publish the ratio used by the next local IA data-size report.
-    pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
-        self.core.update_cache_capacity_ratio(ratio)
-    }
-
     pub(crate) fn update_cache_capacity_config(
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
-        ratio: Option<f64>,
+        cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
-        self.core
-            .update_cache_capacity_config(mem_cap, disk_cap, ratio, shrink_step)
+        self.core.update_cache_capacity_config(
+            mem_cap,
+            disk_cap,
+            cache_cap_to_total_data_size_ratio,
+            shrink_step,
+        )
     }
 
     #[cfg(test)]
@@ -960,9 +959,16 @@ impl IaManagerCore {
         }
     }
 
+    /// Reconcile live queue capacities from a periodic IA data-size report.
+    ///
+    /// Fixed-capacity managers ignore the data size and configured ratio and
+    /// target the configured memory and disk capacity limits.
     pub fn notify_total_data_size(&self, total_data_size: u64) {
         let config = self.cache_capacity_config.load();
-        let desired_main_queue_cap = Self::desired_main_queue_cap(total_data_size, config.ratio);
+        let desired_main_queue_cap = Self::desired_main_queue_cap(
+            total_data_size,
+            config.cache_cap_to_total_data_size_ratio,
+        );
         if let Err(err) = self.apply_cache_capacity(&config, desired_main_queue_cap) {
             error!(
                 "reconcile IA cache capacity failed";
@@ -984,16 +990,11 @@ impl IaManagerCore {
         self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None)
     }
 
-    /// Publish the IA cache ratio used by the next data-size report.
-    pub fn update_cache_capacity_ratio(&self, ratio: f64) -> Result<()> {
-        self.update_cache_capacity_config(None, None, Some(ratio), None)
-    }
-
     fn update_cache_capacity_config(
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
-        ratio: Option<f64>,
+        cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
         let small_queue_max_cap = mem_cap
@@ -1010,7 +1011,7 @@ impl IaManagerCore {
         self.publish_cache_capacity_config(
             small_queue_max_cap,
             main_queue_max_cap,
-            ratio,
+            cache_cap_to_total_data_size_ratio,
             shrink_step,
         )
     }
@@ -1019,10 +1020,10 @@ impl IaManagerCore {
         &self,
         small_queue_max_cap: Option<i64>,
         main_queue_max_cap: Option<i64>,
-        ratio: Option<f64>,
+        cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
-        if let Some(ratio) = ratio {
+        if let Some(ratio) = cache_cap_to_total_data_size_ratio {
             validate_cache_capacity_ratio(ratio)?;
         }
         if let Some(step) = shrink_step {
@@ -1044,13 +1045,15 @@ impl IaManagerCore {
             .rcu(|current| CacheCapacityConfig {
                 small_queue_max_cap: small_queue_max_cap.unwrap_or(current.small_queue_max_cap),
                 main_queue_max_cap: main_queue_max_cap.unwrap_or(current.main_queue_max_cap),
-                ratio: ratio.unwrap_or(current.ratio),
+                cache_cap_to_total_data_size_ratio: cache_cap_to_total_data_size_ratio
+                    .unwrap_or(current.cache_cap_to_total_data_size_ratio),
                 shrink_step: shrink_step.unwrap_or(current.shrink_step),
             });
         let new_config = CacheCapacityConfig {
             small_queue_max_cap: small_queue_max_cap.unwrap_or(old_config.small_queue_max_cap),
             main_queue_max_cap: main_queue_max_cap.unwrap_or(old_config.main_queue_max_cap),
-            ratio: ratio.unwrap_or(old_config.ratio),
+            cache_cap_to_total_data_size_ratio: cache_cap_to_total_data_size_ratio
+                .unwrap_or(old_config.cache_cap_to_total_data_size_ratio),
             shrink_step: shrink_step.unwrap_or(old_config.shrink_step),
         };
         info!(
@@ -1174,6 +1177,10 @@ impl IaManagerCore {
         small_queue_max_cap: i64,
         main_queue_max_cap: i64,
     ) -> (i64, i64) {
+        if !self.opts.dynamic_capacity {
+            return (small_queue_max_cap, main_queue_max_cap);
+        }
+
         let main_cap = desired_main_queue_cap.clamp(
             self.main_queue_min_cap(main_queue_max_cap),
             main_queue_max_cap,
@@ -2442,10 +2449,15 @@ pub mod tests {
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
 
-        // A worker never reports IA data size, so it keeps the fixed startup
-        // caps. A server applies the latest desired config on its next report,
-        // regardless of dynamic_capacity.
+        // Fixed-capacity mode ignores the reported IA data size and applies
+        // the latest configured memory and disk capacities.
         mgr.core.notify_total_data_size(10 * GIB);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
+
+        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+            .unwrap();
+        mgr.core.notify_total_data_size(0);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
     }
@@ -2472,7 +2484,7 @@ pub mod tests {
             })
             .segment_size(MIB as i64)
             .dfs_concurrency(1, 1)
-            .dynamic_capacity(false)
+            .dynamic_capacity(true)
             .cache_cap_to_total_data_size_ratio(1.0)
             .cache_capacity_shrink_step(ReadableSize::gb(10))
             .build()
@@ -2510,10 +2522,11 @@ pub mod tests {
         const MIB: u64 = tikv_util::config::MIB;
 
         let mgr = new_cache_capacity_test_manager();
+        mgr.notify_total_data_size(100 * GIB);
 
-        // A fixed-capacity caller keeps its configured caps until it reports
-        // IA data size, even if the ratio is updated first.
-        mgr.update_cache_capacity_ratio(0.5).unwrap();
+        // Ratio updates publish desired state without changing live caps.
+        mgr.update_cache_capacity_config(None, None, Some(0.5), None)
+            .unwrap();
         assert_eq!(
             mgr.core.small_queue_cap.load(Ordering::Relaxed),
             100 * MIB as i64
@@ -2533,9 +2546,9 @@ pub mod tests {
             2 * GIB as i64
         );
 
-        // Ratio changes wait for the next size notification, without
-        // consulting dynamic_capacity.
-        mgr.update_cache_capacity_ratio(0.1).unwrap();
+        // Ratio changes wait for the next size notification.
+        mgr.update_cache_capacity_config(None, None, Some(0.1), None)
+            .unwrap();
         assert_eq!(
             mgr.core.small_queue_cap.load(Ordering::Relaxed),
             64 * MIB as i64
@@ -2554,7 +2567,8 @@ pub mod tests {
             256 * MIB as i64
         );
 
-        mgr.update_cache_capacity_ratio(0.75).unwrap();
+        mgr.update_cache_capacity_config(None, None, Some(0.75), None)
+            .unwrap();
         assert_eq!(
             mgr.core.small_queue_cap.load(Ordering::Relaxed),
             64 * MIB as i64
@@ -2573,7 +2587,10 @@ pub mod tests {
             3 * GIB as i64
         );
 
-        assert!(mgr.update_cache_capacity_ratio(f64::NAN).is_err());
+        assert!(
+            mgr.update_cache_capacity_config(None, None, Some(f64::NAN), None)
+                .is_err()
+        );
         mgr.notify_total_data_size(2 * GIB);
         assert_eq!(
             mgr.core.small_queue_cap.load(Ordering::Relaxed),
@@ -2617,12 +2634,16 @@ pub mod tests {
             })
             .segment_size(MIB as i64)
             .dfs_concurrency(1, 1)
-            .dynamic_capacity(false)
-            .cache_cap_to_total_data_size_ratio(0.0)
+            .dynamic_capacity(true)
+            .cache_cap_to_total_data_size_ratio(1.0)
             .cache_capacity_shrink_step(ReadableSize::gb(4))
             .build()
             .unwrap();
-        IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap()
+        let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        mgr.notify_total_data_size(100 * GIB);
+        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+            .unwrap();
+        mgr
     }
 
     #[test]
@@ -2639,7 +2660,8 @@ pub mod tests {
 
         // Replace the target while a shrink is in progress. The next report
         // moves toward the latest target, not the superseded one.
-        mgr.update_cache_capacity_ratio(0.5).unwrap();
+        mgr.update_cache_capacity_config(None, None, Some(0.5), None)
+            .unwrap();
         mgr.notify_total_data_size(20 * GIB);
         assert_eq!(
             mgr.cache_queue_capacities(),
@@ -2653,14 +2675,16 @@ pub mod tests {
 
         // Growth is not rate limited, even when the previous shrink has only
         // just converged.
-        mgr.update_cache_capacity_ratio(1.0).unwrap();
+        mgr.update_cache_capacity_config(None, None, Some(1.0), None)
+            .unwrap();
         mgr.notify_total_data_size(20 * GIB);
         assert_eq!(
             mgr.cache_queue_capacities(),
             (5 * GIB as i64, 20 * GIB as i64)
         );
 
-        mgr.update_cache_capacity_ratio(0.0).unwrap();
+        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+            .unwrap();
         for expected_main_gib in [16, 12, 8, 4] {
             mgr.notify_total_data_size(100 * GIB);
             assert_eq!(
@@ -2703,11 +2727,15 @@ pub mod tests {
             })
             .segment_size(1)
             .dfs_concurrency(1, 1)
-            .dynamic_capacity(false)
+            .dynamic_capacity(true)
+            .cache_cap_to_total_data_size_ratio(1.0)
             .cache_capacity_shrink_step(ReadableSize(4))
             .build()
             .unwrap();
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        mgr.notify_total_data_size(100 * GIB);
+        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+            .unwrap();
         let idents: Vec<_> = (0..300)
             .map(|offset| FileSegmentIdent::new(1, offset, offset + 1))
             .collect();

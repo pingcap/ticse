@@ -633,6 +633,9 @@ pub struct IaConfig {
     pub fd_cache_capacity: usize,
     #[online_config(skip)]
     pub table_meta_mtime_interval: ReadableDuration,
+    /// Whether periodic IA data-size reports dynamically adjust queue
+    /// capacities. When disabled, the configured memory and disk capacities
+    /// are the queue-capacity targets.
     #[online_config(skip)]
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
