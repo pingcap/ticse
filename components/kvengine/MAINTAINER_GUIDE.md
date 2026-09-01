@@ -1119,16 +1119,16 @@ Why:
     tracked layout; an untracked index is not executable.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
   - New tracked indexes choose their field layout when tracked metadata is first
-    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
-    keeps the legacy single-field `"body"` layout for rolling-upgrade
-    compatibility. `false` records
-    `FtsFieldLayoutIndexFieldOrdinalString` with complete
-    `FullTextIndexFieldDef` entries in `FullTextIndexDef.index_fields` order.
-    This switch is online configurable because it only affects future
-    tracked-index metadata.
+    built from `FullTextIndexDef.initial_field_layout`. Schema conversion marks
+    TiDB's legacy `parser_type`-only definitions as
+    `FtsFieldLayoutLegacyBody`, while definitions with canonical
+    `index_fields` use `FtsFieldLayoutIndexFieldOrdinalString`, including a
+    single column with one parser. Both forms keep normalized
+    `FullTextIndexFieldDef` entries. Old schema files without an initial layout
+    safely default to legacy.
   - After tracked metadata is written, that recorded layout becomes the source
-    of truth for both read and write paths. Changing the config later only
-    affects future tracked indexes.
+    of truth for both read and write paths; the schema's initial layout no
+    longer affects that index.
   - Legacy tracked metadata may contain only the physical `"body"` layout and
     omit index-field definitions. Match-expression reads hydrate that missing
     logical field definition from the current table schema before resolving

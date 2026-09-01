@@ -192,8 +192,6 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
-        let update_fts_field_layout_opt =
-            change.contains_key("fts_new_index_use_legacy_field_layout");
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects)?;
         }
@@ -207,12 +205,6 @@ impl ConfigManager for KvEngineConfigManager {
                 .set_compaction_old_data_ratio(cfg.compaction_old_data_ratio);
             self.opts
                 .set_compaction_old_data_size(cfg.compaction_old_data_size.0);
-        }
-        if update_fts_field_layout_opt {
-            let cfg = self.config.value();
-            self.opts.set_fts_new_index_use_legacy_field_layout(
-                cfg.fts_new_index_use_legacy_field_layout,
-            );
         }
         if update_file_gc_ratio_opts {
             let cfg = self.config.value();
@@ -400,7 +392,6 @@ mod tests {
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows = 12_345;
-        new_cfg.fts_new_index_use_legacy_field_layout = false;
         let change: ConfigChange = cfg.diff(&new_cfg);
         assert!(!change.is_empty(), "diff must include the online fields");
 
@@ -416,7 +407,6 @@ mod tests {
             new_cfg.remote_coprocessor_min_process_duration
         );
         assert_eq!(live.remote_coprocessor_topn_max_pushdown_rows, 12_345);
-        assert!(!live.fts_new_index_use_legacy_field_layout);
     }
 
     #[test]
@@ -449,22 +439,6 @@ mod tests {
 
         mgr.dispatch(ConfigChange::new()).unwrap();
         assert_eq!(track.value().remote_worker_addr, cfg.remote_worker_addr);
-    }
-
-    #[test]
-    fn test_dispatch_updates_fts_field_layout_runtime_option() {
-        let cfg = KvEngineConfig::default();
-        let (track, opts, mut mgr) = new_manager(cfg.clone());
-        assert!(opts.fts_new_index_use_legacy_field_layout());
-
-        let mut new_cfg = cfg.clone();
-        new_cfg.fts_new_index_use_legacy_field_layout = false;
-        let change: ConfigChange = cfg.diff(&new_cfg);
-
-        mgr.dispatch(change).unwrap();
-
-        assert!(!track.value().fts_new_index_use_legacy_field_layout);
-        assert!(!opts.fts_new_index_use_legacy_field_layout());
     }
 
     #[test]
