@@ -32,7 +32,6 @@ use kvproto::{
 use pd_client::{
     PdClient,
     pd_control::{OpKind, Operator, PdControl},
-    util::get_all_stores_except_tiflash_async,
 };
 use protobuf::Message;
 use security::{HttpClient, SecurityManager};
@@ -54,13 +53,13 @@ use crate::{
     },
 };
 
-const FENCE_TTL: Duration = Duration::from_secs(5 * 60);
-const FENCE_INSTALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
-const FENCE_RENEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 const SAFE_POINT_TTL: Duration = Duration::from_secs(60);
 const ONLINE_SNAPSHOT_REQUEST_CONCURRENCY: usize = 32;
 const SOURCE_OPERATOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SOURCE_REGION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const SOURCE_FILE_REFS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SOURCE_FILE_REFS_PHASE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SCHEDULE_GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 async fn wait_while_schedule_guards_healthy<F, T>(
@@ -81,296 +80,6 @@ where
             _ = tokio::time::sleep(SCHEDULE_GUARD_CHECK_INTERVAL) => {}
         }
     }
-}
-
-struct RestoreShardFenceLease {
-    keyspace_id: u32,
-    owner: String,
-    initial_store_ids: HashSet<u64>,
-    fenced_stores: Arc<Vec<Store>>,
-    security_manager: Arc<SecurityManager>,
-    client: HttpClient,
-    healthy: Arc<AtomicBool>,
-    stop_tx: watch::Sender<bool>,
-    renew_task: JoinHandle<()>,
-}
-
-impl RestoreShardFenceLease {
-    async fn acquire(
-        pd_client: Arc<dyn PdClient>,
-        keyspace_id: u32,
-        owner: String,
-    ) -> Result<Self> {
-        let security_manager = pd_client.get_security_mgr();
-        let client = box_try!(security_manager.http_client(hyper::Client::builder()));
-        // Include tombstone Stores in the initial ID set so a Store that joins
-        // and is removed during this attempt is still detected by the final
-        // topology check. Only non-tombstone Stores need an installed fence.
-        let initial_stores = get_all_stores_except_tiflash_async(pd_client.as_ref(), false).await?;
-        let initial_store_ids = initial_stores
-            .iter()
-            .map(Store::get_id)
-            .collect::<HashSet<_>>();
-        let stores_to_install = initial_stores
-            .into_iter()
-            .filter(|store| store.get_state() != kvproto::metapb::StoreState::Tombstone)
-            .collect::<Vec<_>>();
-        let install_results = stream::iter(stores_to_install.iter().cloned())
-            .map(|store| {
-                let security_manager = &security_manager;
-                let client = &client;
-                let owner = &owner;
-                async move {
-                    Self::put_fence(
-                        security_manager,
-                        client,
-                        &store,
-                        keyspace_id,
-                        owner,
-                        Method::Install,
-                    )
-                    .await
-                }
-            })
-            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-        if let Some(err) = install_results.into_iter().find_map(Result::err) {
-            // An install request can succeed before another Store fails, or
-            // the response can be lost after the Store installs its fence.
-            // Remove from every Store with the same owner so retry-from-scratch
-            // is not blocked by a partial attempt.
-            Self::remove_from_stores(
-                &security_manager,
-                &client,
-                &stores_to_install,
-                keyspace_id,
-                &owner,
-            )
-            .await;
-            return Err(err);
-        }
-        let fenced_stores = Arc::new(stores_to_install);
-
-        let healthy = Arc::new(AtomicBool::new(true));
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        let renew_stores = fenced_stores.clone();
-        let renew_security_manager = security_manager.clone();
-        let renew_client = client.clone();
-        let renew_owner = owner.clone();
-        let renew_healthy = healthy.clone();
-        let renew_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    changed = stop_rx.changed() => {
-                        if changed.is_err() || *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tokio::time::sleep(LEASE_RENEW_INTERVAL) => {
-                        let results = stream::iter(renew_stores.iter().cloned())
-                            .map(|store| {
-                                let security_manager = &renew_security_manager;
-                                let client = &renew_client;
-                                let owner = &renew_owner;
-                                async move {
-                                    let store_id = store.get_id();
-                                    let result = Self::put_fence(
-                                        security_manager,
-                                        client,
-                                        &store,
-                                        keyspace_id,
-                                        owner,
-                                        Method::Renew,
-                                    )
-                                    .await;
-                                    (store_id, result)
-                                }
-                            })
-                            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-                            .collect::<Vec<_>>()
-                            .await;
-                        for (store_id, result) in results {
-                            if let Err(err) = result {
-                                renew_healthy.store(false, Ordering::Release);
-                                warn!(
-                                    "failed to renew online snapshot RestoreShard fence";
-                                    "store_id" => store_id,
-                                    "err" => ?err,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            keyspace_id,
-            owner,
-            initial_store_ids,
-            fenced_stores,
-            security_manager,
-            client,
-            healthy,
-            stop_tx,
-            renew_task,
-        })
-    }
-
-    fn check_healthy(&self) -> Result<()> {
-        if self.healthy.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            Err(box_err!(
-                "online snapshot RestoreShard fence renewal failed"
-            ))
-        }
-    }
-
-    /// Proves that every Store fenced at acquisition still has this owner's
-    /// unexpired fence. Store-side renewal never recreates a missing fence, so
-    /// a restart or lease gap makes this validation fail.
-    async fn renew_all(&self) -> Result<()> {
-        let results = stream::iter(self.fenced_stores.iter().cloned())
-            .map(|store| async move {
-                let store_id = store.get_id();
-                let result = Self::put_fence(
-                    &self.security_manager,
-                    &self.client,
-                    &store,
-                    self.keyspace_id,
-                    &self.owner,
-                    Method::Renew,
-                )
-                .await;
-                (store_id, result)
-            })
-            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-        for (store_id, result) in results {
-            if let Err(err) = result {
-                self.healthy.store(false, Ordering::Release);
-                return Err(box_err!(
-                    "failed to validate online snapshot RestoreShard fence on Store {}: {:?}",
-                    store_id,
-                    err
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    async fn check_no_new_stores(&self, pd_client: &dyn PdClient) -> Result<()> {
-        let mut new_store_ids = get_all_stores_except_tiflash_async(pd_client, false)
-            .await?
-            .into_iter()
-            .map(|store| store.get_id())
-            .filter(|store_id| !self.initial_store_ids.contains(store_id))
-            .collect::<Vec<_>>();
-        if new_store_ids.is_empty() {
-            return Ok(());
-        }
-        new_store_ids.sort_unstable();
-        Err(box_err!(
-            "TiKV Stores {:?} joined after the online snapshot RestoreShard fence was acquired; retry the attempt",
-            new_store_ids
-        ))
-    }
-
-    async fn close(self) {
-        let _ = self.stop_tx.send(true);
-        let _ = self.renew_task.await;
-        Self::remove_from_stores(
-            &self.security_manager,
-            &self.client,
-            self.fenced_stores.as_slice(),
-            self.keyspace_id,
-            &self.owner,
-        )
-        .await;
-    }
-
-    async fn remove_from_stores(
-        security_manager: &SecurityManager,
-        client: &HttpClient,
-        stores: &[Store],
-        keyspace_id: u32,
-        owner: &str,
-    ) {
-        let results = stream::iter(stores.iter().cloned())
-            .map(|store| async move {
-                let store_id = store.get_id();
-                let result = Self::put_fence(
-                    security_manager,
-                    client,
-                    &store,
-                    keyspace_id,
-                    owner,
-                    Method::Remove,
-                )
-                .await;
-                (store_id, result)
-            })
-            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-        for (store_id, result) in results {
-            if let Err(err) = result {
-                warn!(
-                    "failed to remove online snapshot RestoreShard fence";
-                    "store_id" => store_id,
-                    "err" => ?err,
-                );
-            }
-        }
-    }
-
-    async fn put_fence(
-        security_manager: &SecurityManager,
-        client: &HttpClient,
-        store: &Store,
-        keyspace_id: u32,
-        owner: &str,
-        method: Method,
-    ) -> Result<()> {
-        let query = {
-            let mut query = url::form_urlencoded::Serializer::new(String::new());
-            query.append_pair("owner", owner);
-            if method != Method::Remove {
-                query.append_pair("ttl_secs", &FENCE_TTL.as_secs().to_string());
-            }
-            if method == Method::Renew {
-                query.append_pair("renew", "true");
-            }
-            query.finish()
-        };
-        let uri = box_try!(security_manager.build_uri(format!(
-            "{}/restore-shard/fence/{keyspace_id}?{}",
-            store.get_status_address(),
-            query,
-        )));
-        let request = match method {
-            Method::Install | Method::Renew => Request::put(uri),
-            Method::Remove => Request::delete(uri),
-        }
-        .body(Body::empty())
-        .unwrap();
-        let timeout = match method {
-            Method::Install => FENCE_INSTALL_REQUEST_TIMEOUT,
-            Method::Renew | Method::Remove => FENCE_RENEW_REQUEST_TIMEOUT,
-        };
-        send_request_to_store(request, store, client, timeout).await?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Method {
-    Install,
-    Renew,
-    Remove,
 }
 
 struct KeyspaceSafePointLease {
@@ -521,6 +230,170 @@ async fn scan_source_regions(
             Ok((region, leader))
         })
         .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceRegionVersion {
+    id: u64,
+    version: u64,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+}
+
+impl From<&Region> for SourceRegionVersion {
+    fn from(region: &Region) -> Self {
+        Self {
+            id: region.get_id(),
+            version: region.get_region_epoch().get_version(),
+            start_key: region.get_start_key().to_vec(),
+            end_key: region.get_end_key().to_vec(),
+        }
+    }
+}
+
+fn source_region_versions(regions: &[(Region, Peer)]) -> Vec<SourceRegionVersion> {
+    regions
+        .iter()
+        .map(|(region, _)| SourceRegionVersion::from(region))
+        .collect()
+}
+
+fn validate_source_region_version_transition(
+    previous: &[SourceRegionVersion],
+    current: &[SourceRegionVersion],
+) -> Result<()> {
+    if previous == current {
+        return Ok(());
+    }
+    let invalid_transition = |detail| {
+        box_err!(
+            "source Region version did not follow a split-only transition during online snapshot branching; RestoreShard or a merge was observed: {}",
+            detail
+        )
+    };
+    let (Some(previous_first), Some(previous_last), Some(current_first), Some(current_last)) = (
+        previous.first(),
+        previous.last(),
+        current.first(),
+        current.last(),
+    ) else {
+        return Err(invalid_transition(format!(
+            "Region count changed from {} to {}",
+            previous.len(),
+            current.len()
+        )));
+    };
+    if current_first.start_key != previous_first.start_key
+        || current_last.end_key != previous_last.end_key
+    {
+        return Err(invalid_transition(
+            "the source keyspace range boundary changed".to_string(),
+        ));
+    }
+
+    let mut current_index = 0;
+    let mut current_ids = HashSet::with_capacity(current.len());
+    for region in current {
+        if !current_ids.insert(region.id) {
+            return Err(invalid_transition(format!(
+                "Region {} appeared more than once",
+                region.id
+            )));
+        }
+    }
+
+    for parent in previous {
+        let first_child = current_index;
+        if current
+            .get(current_index)
+            .is_none_or(|child| child.start_key != parent.start_key)
+        {
+            return Err(invalid_transition(format!(
+                "Region {}:{} boundary [{}, {}) was not preserved",
+                parent.id,
+                parent.version,
+                log_wrappers::hex_encode_upper(&parent.start_key),
+                log_wrappers::hex_encode_upper(&parent.end_key),
+            )));
+        }
+
+        loop {
+            let Some(child) = current.get(current_index) else {
+                return Err(invalid_transition(format!(
+                    "Region {}:{} descendants do not cover its range",
+                    parent.id, parent.version
+                )));
+            };
+            if current_index > first_child && current[current_index - 1].end_key != child.start_key
+            {
+                return Err(invalid_transition(format!(
+                    "Region {}:{} descendants are not contiguous",
+                    parent.id, parent.version
+                )));
+            }
+            current_index += 1;
+            if child.end_key == parent.end_key {
+                break;
+            }
+        }
+
+        let children = &current[first_child..current_index];
+        if children.len() == 1 {
+            if children[0] != *parent {
+                return Err(invalid_transition(format!(
+                    "expected Region {}:{} [{}, {}), got Region {}:{} [{}, {})",
+                    parent.id,
+                    parent.version,
+                    log_wrappers::hex_encode_upper(&parent.start_key),
+                    log_wrappers::hex_encode_upper(&parent.end_key),
+                    children[0].id,
+                    children[0].version,
+                    log_wrappers::hex_encode_upper(&children[0].start_key),
+                    log_wrappers::hex_encode_upper(&children[0].end_key),
+                )));
+            }
+            continue;
+        }
+
+        // RFStore batch split creates N-1 new Regions, increments every
+        // resulting Region version by N-1, and keeps the parent Region ID on
+        // the rightmost derived Region. These three facts distinguish one
+        // observed split transition from RestoreShard's same-range +1.
+        let split_increment = u64::try_from(children.len() - 1)
+            .map_err(|_| invalid_transition("split child count overflowed u64".to_string()))?;
+        let expected_version = parent
+            .version
+            .checked_add(split_increment)
+            .ok_or_else(|| invalid_transition("split Region version overflowed u64".to_string()))?;
+        if children.last().unwrap().id != parent.id {
+            return Err(invalid_transition(format!(
+                "Region {} was not the rightmost derived Region after split",
+                parent.id
+            )));
+        }
+        if let Some(child) = children
+            .iter()
+            .find(|child| child.version != expected_version)
+        {
+            return Err(invalid_transition(format!(
+                "Region {}:{} split into {} Regions, so child Region {} expected version {}, got {}",
+                parent.id,
+                parent.version,
+                children.len(),
+                child.id,
+                expected_version,
+                child.version
+            )));
+        }
+    }
+
+    if current_index != current.len() {
+        return Err(invalid_transition(format!(
+            "{} source Regions remain outside the previous topology",
+            current.len() - current_index
+        )));
+    }
+    Ok(())
 }
 
 fn changes_source_topology(operator: &Operator) -> bool {
@@ -767,7 +640,7 @@ async fn capture_region(
         check_schedule_guards(scheduling_guards)?;
         region = new_region;
         leader = new_leader;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(SOURCE_REGION_RETRY_INTERVAL).await;
     }
 
     Err(last_error.unwrap_or_else(|| {
@@ -778,53 +651,16 @@ async fn capture_region(
     }))
 }
 
-fn validate_source_split_refinement(
-    previous: &[(Region, Peer)],
-    current: &[(Region, Peer)],
-) -> Result<()> {
-    let (Some((previous_first, _)), Some((previous_last, _))) = (previous.first(), previous.last())
-    else {
-        return Err(box_err!("previous source Region scan is empty"));
-    };
-    let (Some((current_first, _)), Some((current_last, _))) = (current.first(), current.last())
-    else {
-        return Err(box_err!("source Region scan after split is empty"));
-    };
-    if current_first.get_start_key() != previous_first.get_start_key()
-        || current_last.get_end_key() != previous_last.get_end_key()
-    {
-        return Err(box_err!(
-            "source Region topology crossed the capture range boundary; merge detected"
-        ));
-    }
-
-    let current_boundaries = current
-        .iter()
-        .map(|(region, _)| region.get_start_key().to_vec())
-        .chain(
-            current
-                .last()
-                .map(|(region, _)| region.get_end_key().to_vec()),
-        )
-        .collect::<HashSet<_>>();
-    for boundary in previous
-        .iter()
-        .skip(1)
-        .map(|(region, _)| region.get_start_key())
-    {
-        if !current_boundaries.contains(boundary) {
-            return Err(box_err!(
-                "source Region boundary {} disappeared during capture; merge detected",
-                log_wrappers::hex_encode_upper(boundary)
-            ));
-        }
-    }
-    if current.len() <= previous.len() {
-        return Err(box_err!(
-            "source Region epoch changed without a split-only topology refinement"
-        ));
-    }
-    Ok(())
+fn has_same_source_region_layout(previous: &[(Region, Peer)], current: &[(Region, Peer)]) -> bool {
+    previous.len() == current.len()
+        && previous
+            .iter()
+            .zip(current)
+            .all(|((previous, _), (current, _))| {
+                previous.get_id() == current.get_id()
+                    && previous.get_start_key() == current.get_start_key()
+                    && previous.get_end_key() == current.get_end_key()
+            })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -887,13 +723,25 @@ async fn capture_source_regions_allowing_splits(
             scan_source_regions(pd_client.as_ref(), source_keyspace_id),
         )
         .await?;
-        validate_source_split_refinement(&previous_regions, &current_regions)?;
-        info!(
-            "source Regions split during online snapshot capture; recapture descendants";
-            "previous_regions" => previous_regions.len(),
-            "current_regions" => current_regions.len(),
-            "branch_ts" => branch_ts,
-        );
+        if has_same_source_region_layout(&previous_regions, &current_regions) {
+            info!(
+                "source Region version changed during online snapshot capture; recapture before post-validation";
+                "source_regions" => current_regions.len(),
+                "branch_ts" => branch_ts,
+            );
+        } else {
+            validate_source_region_version_transition(
+                &source_region_versions(&previous_regions),
+                &source_region_versions(&current_regions),
+            )?;
+            info!(
+                "source Regions split during online snapshot capture; recapture descendants";
+                "previous_regions" => previous_regions.len(),
+                "current_regions" => current_regions.len(),
+                "branch_ts" => branch_ts,
+            );
+        }
+        tokio::time::sleep(SOURCE_REGION_RETRY_INTERVAL).await;
         regions = current_regions;
     }
 }
@@ -941,8 +789,8 @@ async fn prepare_current_leader_stores(
 
 struct SourceFileRefsFilter<'a> {
     pd_client: Arc<dyn PdClient>,
-    fence: &'a RestoreShardFenceLease,
     safe_point: &'a KeyspaceSafePointLease,
+    initial_source_versions: &'a [SourceRegionVersion],
     security_manager: Arc<SecurityManager>,
     client: HttpClient,
     runtime: &'a Runtime,
@@ -957,13 +805,14 @@ impl SourceFileRefsFilter<'_> {
         &self,
         mut region: Region,
         mut leader: Peer,
+        deadline: RestoreDeadline,
     ) -> Result<Vec<(FileType, u64)>> {
         let expected_region_id = region.get_id();
         let expected_region_ver = region.get_region_epoch().get_version();
         let mut last_error = None;
 
         for _ in 0..self.max_retry.max(1) {
-            self.deadline.remaining("source file_refs dump")?;
+            deadline.remaining("source file_refs dump")?;
             let store = self
                 .pd_client
                 .get_store_async(leader.get_store_id())
@@ -975,11 +824,17 @@ impl SourceFileRefsFilter<'_> {
                 region.get_region_epoch().get_version(),
             )));
             let request = Request::get(uri).body(Body::empty()).unwrap();
-            let request_timeout = self
-                .deadline
-                .cap_timeout(self.timeout, "source file_refs dump")?;
-            match send_request_to_store(request, &store, &self.client, request_timeout).await {
-                Ok((_, body)) => {
+            fail::fail_point!("online_snapshot_source_file_refs_request", |_| {
+                Err(box_err!("injected source file_refs request failure"))
+            });
+            let request_timeout = deadline.cap_timeout(self.timeout, "source file_refs dump")?;
+            match tokio::time::timeout(
+                request_timeout,
+                send_request_to_store(request, &store, &self.client, request_timeout),
+            )
+            .await
+            {
+                Ok(Ok((_, body))) => {
                     match serde_json::from_slice::<OnlineSnapshotFileRefsResponse>(&body) {
                         Ok(response) => {
                             let raw_region = RawRegion::from(region.clone());
@@ -1019,10 +874,7 @@ impl SourceFileRefsFilter<'_> {
                                 && delegate.has_region_error()
                                 && delegate.get_region_error().has_epoch_not_match()
                             {
-                                return Err(box_err!(
-                                    "source Region {} epoch changed during file_refs dump",
-                                    expected_region_id
-                                ));
+                                return Err(Error::SourceRegionEpochChanged(expected_region_id));
                             }
                             last_error = Some(box_err!(
                                 "source Region {} returned an invalid file_refs response: {}",
@@ -1032,7 +884,14 @@ impl SourceFileRefsFilter<'_> {
                         }
                     }
                 }
-                Err(err) => last_error = Some(err),
+                Ok(Err(err)) => last_error = Some(err),
+                Err(_) => {
+                    last_error = Some(box_err!(
+                        "source Region {} file_refs request timed out after {:?}",
+                        expected_region_id,
+                        request_timeout
+                    ));
+                }
             }
 
             let Some((new_region, new_leader)) = self
@@ -1046,13 +905,16 @@ impl SourceFileRefsFilter<'_> {
                 ));
             };
             if new_region.get_region_epoch().get_version() != expected_region_ver {
-                return Err(box_err!(
-                    "source Region {} epoch changed during file_refs dump",
-                    expected_region_id
-                ));
+                return Err(Error::SourceRegionEpochChanged(expected_region_id));
+            }
+            if new_region.get_start_key() != region.get_start_key()
+                || new_region.get_end_key() != region.get_end_key()
+            {
+                return Err(Error::SourceRegionEpochChanged(expected_region_id));
             }
             region = new_region;
             leader = new_leader;
+            tokio::time::sleep(SOURCE_REGION_RETRY_INTERVAL).await;
         }
 
         Err(last_error.unwrap_or_else(|| {
@@ -1064,26 +926,43 @@ impl SourceFileRefsFilter<'_> {
     }
 
     async fn collect_source_file_refs(&self) -> Result<HashSet<(FileType, u64)>> {
-        self.deadline.remaining("source file_refs dump")?;
-        self.fence.check_healthy()?;
+        let deadline = self.deadline.capped(SOURCE_FILE_REFS_PHASE_TIMEOUT)?;
+        deadline.remaining("source file_refs dump")?;
         self.safe_point.check_healthy()?;
-        let regions = scan_source_regions(self.pd_client.as_ref(), self.source_keyspace_id).await?;
-        let responses = stream::iter(regions)
-            .map(|(region, leader)| self.fetch_region_file_refs(region, leader))
-            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
-        let mut files = HashSet::new();
-        for response in responses {
-            for file in response {
-                files.insert(file);
+        let mut last_epoch_error = None;
+        for _ in 0..self.max_retry.max(1) {
+            let regions =
+                scan_source_regions(self.pd_client.as_ref(), self.source_keyspace_id).await?;
+            let scanned_versions = source_region_versions(&regions);
+            let responses = stream::iter(regions)
+                .map(|(region, leader)| self.fetch_region_file_refs(region, leader, deadline))
+                .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await;
+            let responses = match responses {
+                Ok(responses) => responses,
+                Err(err @ Error::SourceRegionEpochChanged(_)) => {
+                    last_epoch_error = Some(err);
+                    tokio::time::sleep(SOURCE_REGION_RETRY_INTERVAL).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let mut files = HashSet::new();
+            for response_files in responses {
+                files.extend(response_files);
             }
+            self.safe_point.check_healthy()?;
+            deadline.remaining("source file_refs dump completion")?;
+            validate_source_region_version_transition(
+                self.initial_source_versions,
+                &scanned_versions,
+            )?;
+            deadline.remaining("source Region version validation completion")?;
+            return Ok(files);
         }
-        self.fence.check_healthy()?;
-        self.safe_point.check_healthy()?;
-        self.deadline
-            .remaining("source file_refs dump completion")?;
-        Ok(files)
+        Err(last_epoch_error
+            .unwrap_or_else(|| box_err!("source file_refs dump exhausted topology retries")))
     }
 }
 
@@ -1167,40 +1046,22 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         config.timeout_split_regions.0,
     ))?;
 
-    let owner = format!("online-snapshot-branch-{}", Uuid::new_v4());
-    let fence = runtime.block_on(RestoreShardFenceLease::acquire(
-        pd_client.clone(),
-        source.id,
-        owner.clone(),
-    ))?;
-    let branch_ts = match runtime.block_on(pd_client.get_tso()) {
-        Ok(branch_ts) => branch_ts.into_inner(),
-        Err(err) => {
-            runtime.block_on(fence.close());
-            return Err(err.into());
-        }
+    let deadline = RestoreDeadline::after(config.online_snapshot_attempt_timeout.0)?;
+    // RestoreShard advances the Region version at apply. Record the source
+    // topology before choosing branch_ts so the final leader-local file_refs
+    // observation detects any RestoreShard reflected by that observation.
+    let initial_source_versions = {
+        let regions = runtime.block_on(scan_source_regions(pd_client.as_ref(), source.id))?;
+        source_region_versions(&regions)
     };
-    let safe_point = match runtime.block_on(KeyspaceSafePointLease::acquire(
+    let owner = format!("online-snapshot-branch-{}", Uuid::new_v4());
+    let branch_ts = runtime.block_on(pd_client.get_tso())?.into_inner();
+    let safe_point = runtime.block_on(KeyspaceSafePointLease::acquire(
         pd_client.clone(),
         source.id,
         owner,
         branch_ts,
-    )) {
-        Ok(lease) => lease,
-        Err(err) => {
-            runtime.block_on(fence.close());
-            return Err(err);
-        }
-    };
-    let deadline = match RestoreDeadline::after(config.online_snapshot_attempt_timeout.0) {
-        Ok(deadline) => deadline,
-        Err(err) => {
-            runtime.block_on(safe_point.close());
-            runtime.block_on(fence.close());
-            return Err(err);
-        }
-    };
-
+    ))?;
     let result = (|| {
         deadline.remaining("online snapshot source guard installation")?;
         let security_manager = pd_client.get_security_mgr();
@@ -1253,7 +1114,6 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
                 deadline,
             ),
         )?));
-        fence.check_healthy()?;
         safe_point.check_healthy()?;
         let snapshots = runtime.block_on(capture_source_regions_allowing_splits(
             pd_client.clone(),
@@ -1272,7 +1132,7 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         source_schedule_guard.check_healthy()?;
         target_schedule_guard.check_healthy()?;
         drop(source_schedule_guard);
-        runtime.block_on(fence.check_no_new_stores(pd_client.as_ref()))?;
+        fail::fail_point!("online_snapshot_after_source_capture");
         let prepared_store_ids = runtime.block_on(async { prepared_stores.lock().await.clone() });
         info!(
             "captured online source keyspace";
@@ -1282,18 +1142,20 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
             "regions" => snapshots.len(),
             "prepared_stores" => ?prepared_store_ids,
         );
-        fence.check_healthy()?;
         safe_point.check_healthy()?;
 
         let retain_file_filter = SourceFileRefsFilter {
             pd_client: pd_client.clone(),
-            fence: &fence,
             safe_point: &safe_point,
+            initial_source_versions: &initial_source_versions,
             security_manager,
             client,
             runtime,
             source_keyspace_id: source.id,
-            timeout: config.timeout_restore_snapshot.0,
+            timeout: config
+                .timeout_restore_snapshot
+                .0
+                .min(SOURCE_FILE_REFS_REQUEST_TIMEOUT),
             max_retry: config.max_retry,
             deadline,
         };
@@ -1315,29 +1177,18 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
             deadline,
             target_schedule_guard,
         )?;
-        fence.check_healthy()?;
         safe_point.check_healthy()?;
-        runtime.block_on(fence.renew_all())?;
-        runtime.block_on(fence.check_no_new_stores(pd_client.as_ref()))?;
+        deadline.remaining("online snapshot completion")?;
         Ok(restored)
     })();
 
     runtime.block_on(safe_point.close());
-    runtime.block_on(fence.close());
     result
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, net::TcpListener};
-
-    use hyper::{
-        Response, Server,
-        service::{make_service_fn, service_fn},
-    };
-    use parking_lot::Mutex;
     use test_pd_client::TestPdClient;
-    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -1397,6 +1248,24 @@ mod tests {
         (region, peer)
     }
 
+    fn source_region_with_version(
+        id: u64,
+        version: u64,
+        start: &[u8],
+        end: &[u8],
+    ) -> (Region, Peer) {
+        let (mut region, peer) = source_region(id, start, end);
+        region.mut_region_epoch().set_version(version);
+        (region, peer)
+    }
+
+    fn versions(regions: &[(Region, Peer)]) -> Vec<SourceRegionVersion> {
+        regions
+            .iter()
+            .map(|(region, _)| SourceRegionVersion::from(region))
+            .collect()
+    }
+
     #[test]
     fn test_source_operator_filter_waits_only_for_overlapping_topology_changes() {
         let operator = |region_id, kind| Operator {
@@ -1425,224 +1294,110 @@ mod tests {
     }
 
     #[test]
-    fn test_source_split_refinement_accepts_new_boundaries() {
-        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
+    fn test_source_region_version_transition_detects_restore_shard() {
+        let initial = vec![
+            source_region_with_version(1, 7, b"a", b"m"),
+            source_region_with_version(2, 11, b"m", b"z"),
+        ];
         let current = vec![
-            source_region(1, b"a", b"g"),
-            source_region(3, b"g", b"m"),
-            source_region(2, b"m", b"z"),
+            source_region_with_version(1, 8, b"a", b"m"),
+            source_region_with_version(2, 11, b"m", b"z"),
         ];
 
-        validate_source_split_refinement(&previous, &current).unwrap();
+        let err =
+            validate_source_region_version_transition(&versions(&initial), &versions(&current))
+                .unwrap_err();
+        assert!(err.to_string().contains("RestoreShard"), "{err:?}");
+        assert!(err.to_string().contains("Region 1:7"), "{err:?}");
+        assert!(err.to_string().contains("Region 1:8"), "{err:?}");
     }
 
     #[test]
-    fn test_source_split_refinement_rejects_missing_old_boundary() {
-        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
-        let current = vec![source_region(1, b"a", b"z")];
+    fn test_source_region_version_transition_ignores_leader_change() {
+        let initial = vec![source_region_with_version(1, 7, b"a", b"z")];
+        let mut current = initial.clone();
+        current[0].1.set_id(99);
+        current[0].1.set_store_id(9);
 
-        let err = validate_source_split_refinement(&previous, &current).unwrap_err();
-        assert!(err.to_string().contains("merge"), "{err:?}");
+        validate_source_region_version_transition(&versions(&initial), &versions(&current))
+            .unwrap();
     }
 
     #[test]
-    fn test_source_split_refinement_rejects_non_split_epoch_change() {
-        let previous = vec![source_region(1, b"a", b"m"), source_region(2, b"m", b"z")];
-        let current = vec![source_region(3, b"a", b"m"), source_region(2, b"m", b"z")];
+    fn test_source_region_version_transition_accepts_batch_split() {
+        let initial = vec![source_region_with_version(1, 7, b"a", b"z")];
+        let current = vec![
+            source_region_with_version(2, 9, b"a", b"g"),
+            source_region_with_version(3, 9, b"g", b"m"),
+            source_region_with_version(1, 9, b"m", b"z"),
+        ];
 
-        let err = validate_source_split_refinement(&previous, &current).unwrap_err();
-        assert!(err.to_string().contains("without a split-only"), "{err:?}");
+        validate_source_region_version_transition(&versions(&initial), &versions(&current))
+            .unwrap();
     }
 
-    fn start_fence_server(
-        fail_install: Arc<AtomicBool>,
-        installed_owner: Arc<Mutex<Option<String>>>,
-    ) -> (String, oneshot::Sender<()>, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let server = Server::from_tcp(listener)
-            .unwrap()
-            .serve(make_service_fn(move |_| {
-                let fail_install = fail_install.clone();
-                let installed_owner = installed_owner.clone();
-                async move {
-                    Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
-                        let fail_install = fail_install.clone();
-                        let installed_owner = installed_owner.clone();
-                        async move {
-                            let request_owner = request
-                                .uri()
-                                .query()
-                                .and_then(|query| {
-                                    url::form_urlencoded::parse(query.as_bytes())
-                                        .find_map(|(key, value)| (key == "owner").then_some(value))
-                                })
-                                .unwrap()
-                                .into_owned();
-                            let renew = request.uri().query().is_some_and(|query| {
-                                url::form_urlencoded::parse(query.as_bytes())
-                                    .any(|(key, value)| key == "renew" && value == "true")
-                            });
-                            let status = if request.method() == http::Method::PUT {
-                                if fail_install.load(Ordering::Acquire) {
-                                    http::StatusCode::INTERNAL_SERVER_ERROR
-                                } else {
-                                    let mut owner = installed_owner.lock();
-                                    if renew {
-                                        if owner.as_ref() == Some(&request_owner) {
-                                            http::StatusCode::OK
-                                        } else {
-                                            http::StatusCode::PRECONDITION_FAILED
-                                        }
-                                    } else if owner
-                                        .as_ref()
-                                        .is_none_or(|current| current == &request_owner)
-                                    {
-                                        *owner = Some(request_owner);
-                                        http::StatusCode::OK
-                                    } else {
-                                        http::StatusCode::CONFLICT
-                                    }
-                                }
-                            } else if request.method() == http::Method::DELETE {
-                                let mut owner = installed_owner.lock();
-                                if owner.as_ref() == Some(&request_owner) {
-                                    *owner = None;
-                                }
-                                http::StatusCode::OK
-                            } else {
-                                http::StatusCode::METHOD_NOT_ALLOWED
-                            };
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(status)
-                                    .body(Body::empty())
-                                    .unwrap(),
-                            )
-                        }
-                    }))
-                }
-            }))
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            });
-        let task = tokio::spawn(async move {
-            server.await.unwrap();
-        });
-        (address, shutdown_tx, task)
-    }
+    #[test]
+    fn test_source_region_version_transition_rejects_merge() {
+        let initial = vec![
+            source_region_with_version(1, 7, b"a", b"m"),
+            source_region_with_version(2, 11, b"m", b"z"),
+        ];
+        let current = vec![source_region_with_version(2, 12, b"a", b"z")];
 
-    #[tokio::test]
-    async fn test_partial_fence_install_is_removed_before_retry() {
-        let owner_1 = Arc::new(Mutex::new(None));
-        let owner_2 = Arc::new(Mutex::new(None));
-        let fail_1 = Arc::new(AtomicBool::new(false));
-        let fail_2 = Arc::new(AtomicBool::new(true));
-        let (address_1, shutdown_1, server_1) = start_fence_server(fail_1, owner_1.clone());
-        let (address_2, shutdown_2, server_2) = start_fence_server(fail_2.clone(), owner_2.clone());
-
-        let pd_client = Arc::new(TestPdClient::new(1, false));
-        pd_client.set_bootstrap(true);
-        for (store_id, address) in [(1, address_1), (2, address_2)] {
-            let mut store = Store::default();
-            store.set_id(store_id);
-            store.set_status_address(address);
-            pd_client.put_store(store).unwrap();
-        }
-
+        let err =
+            validate_source_region_version_transition(&versions(&initial), &versions(&current))
+                .unwrap_err();
         assert!(
-            RestoreShardFenceLease::acquire(pd_client.clone(), 42, "attempt-1".to_string())
-                .await
-                .is_err()
+            err.to_string().contains("RestoreShard or a merge"),
+            "{err:?}"
         );
-        assert_eq!(*owner_1.lock(), None);
-        assert_eq!(*owner_2.lock(), None);
-
-        fail_2.store(false, Ordering::Release);
-        let lease = RestoreShardFenceLease::acquire(pd_client, 42, "attempt-2".to_string())
-            .await
-            .unwrap();
-        assert_eq!(owner_1.lock().as_deref(), Some("attempt-2"));
-        assert_eq!(owner_2.lock().as_deref(), Some("attempt-2"));
-        lease.close().await;
-        assert_eq!(*owner_1.lock(), None);
-        assert_eq!(*owner_2.lock(), None);
-
-        let _ = shutdown_1.send(());
-        let _ = shutdown_2.send(());
-        server_1.await.unwrap();
-        server_2.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn test_fence_renew_all_rejects_lost_fence() {
-        let installed_owner = Arc::new(Mutex::new(None));
-        let fail_install = Arc::new(AtomicBool::new(false));
-        let (address, shutdown, server) = start_fence_server(fail_install, installed_owner.clone());
+    #[test]
+    fn test_source_region_version_transition_rejects_second_split_generation() {
+        let initial = vec![source_region_with_version(1, 7, b"a", b"z")];
+        let first_split = vec![
+            source_region_with_version(2, 8, b"a", b"m"),
+            source_region_with_version(1, 8, b"m", b"z"),
+        ];
+        let second_split = vec![
+            source_region_with_version(3, 9, b"a", b"g"),
+            source_region_with_version(2, 9, b"g", b"m"),
+            source_region_with_version(1, 8, b"m", b"z"),
+        ];
 
-        let pd_client = Arc::new(TestPdClient::new(1, false));
-        pd_client.set_bootstrap(true);
-        let mut store = Store::default();
-        store.set_id(1);
-        store.set_status_address(address);
-        pd_client.put_store(store).unwrap();
-
-        let lease = RestoreShardFenceLease::acquire(pd_client, 42, "restart-check".to_string())
-            .await
+        validate_source_region_version_transition(&versions(&initial), &versions(&first_split))
             .unwrap();
-        lease.renew_all().await.unwrap();
-
-        // Simulate a Store restart clearing its in-memory fence registry. A
-        // renewal must validate the old fence instead of recreating it.
-        *installed_owner.lock() = None;
-        assert!(lease.renew_all().await.is_err());
-        assert_eq!(*installed_owner.lock(), None);
-
-        lease.close().await;
-        let _ = shutdown.send(());
-        server.await.unwrap();
+        let err = validate_source_region_version_transition(
+            &versions(&initial),
+            &versions(&second_split),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expected version 9"), "{err:?}");
+        assert!(err.to_string().contains("got 8"), "{err:?}");
     }
 
-    #[tokio::test]
-    async fn test_fence_rejects_store_added_during_attempt() {
-        let installed_owner = Arc::new(Mutex::new(None));
-        let fail_install = Arc::new(AtomicBool::new(false));
-        let (address, shutdown, server) = start_fence_server(fail_install, installed_owner.clone());
+    #[test]
+    fn test_source_region_version_transition_rejects_split_with_extra_increment() {
+        let initial = vec![source_region_with_version(1, 7, b"a", b"z")];
+        let current = vec![
+            source_region_with_version(2, 8, b"a", b"m"),
+            source_region_with_version(1, 9, b"m", b"z"),
+        ];
 
-        let pd_client = Arc::new(TestPdClient::new(1, false));
-        pd_client.set_bootstrap(true);
-        let mut active_store = Store::default();
-        active_store.set_id(1);
-        active_store.set_status_address(address);
-        pd_client.put_store(active_store).unwrap();
-        let mut old_tombstone = Store::default();
-        old_tombstone.set_id(10);
-        old_tombstone.set_state(kvproto::metapb::StoreState::Tombstone);
-        pd_client.put_store(old_tombstone).unwrap();
+        let err =
+            validate_source_region_version_transition(&versions(&initial), &versions(&current))
+                .unwrap_err();
+        assert!(err.to_string().contains("expected version 8"), "{err:?}");
+        assert!(err.to_string().contains("got 9"), "{err:?}");
+    }
 
-        let lease =
-            RestoreShardFenceLease::acquire(pd_client.clone(), 42, "store-set-check".to_string())
-                .await
-                .unwrap();
-        lease.check_no_new_stores(pd_client.as_ref()).await.unwrap();
+    #[test]
+    fn test_same_source_region_layout_ignores_version_change() {
+        let previous = vec![source_region_with_version(1, 7, b"a", b"z")];
+        let current = vec![source_region_with_version(1, 8, b"a", b"z")];
 
-        // Querying all Store IDs, including tombstones, ensures that a Store
-        // cannot join and leave again during the attempt without detection.
-        let mut new_tombstone = Store::default();
-        new_tombstone.set_id(2);
-        new_tombstone.set_state(kvproto::metapb::StoreState::Tombstone);
-        pd_client.put_store(new_tombstone).unwrap();
-        let err = lease
-            .check_no_new_stores(pd_client.as_ref())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("TiKV Stores [2] joined"));
-
-        lease.close().await;
-        assert_eq!(*installed_owner.lock(), None);
-        let _ = shutdown.send(());
-        server.await.unwrap();
+        assert!(has_same_source_region_layout(&previous, &current));
     }
 
     #[tokio::test]

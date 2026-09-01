@@ -244,8 +244,7 @@ pub trait ReportRestoreStepTrait: Send + Sync {
 ///
 /// Online snapshot restore uses this after the last target `RestoreShard` to
 /// subtract files that are still referenced by the live source keyspace. An
-/// error must be treated as an optimization failure and fall back to retaining
-/// every target file.
+/// error aborts the restore before file retention.
 pub(crate) trait RetainFileFilter {
     fn filter_files(&self, target_files: Vec<TableFile>) -> Result<Vec<TableFile>>;
 }
@@ -286,6 +285,14 @@ impl RestoreDeadline {
 
     pub(crate) fn cap_timeout(&self, timeout: Duration, phase: &str) -> Result<Duration> {
         Ok(cmp::min(timeout, self.remaining(phase)?))
+    }
+
+    /// Returns a child deadline capped by both this deadline and `timeout`.
+    pub(crate) fn capped(self, timeout: Duration) -> Result<Self> {
+        let child = Self::after(timeout)?;
+        Ok(Self {
+            expires_at: cmp::min(self.expires_at, child.expires_at),
+        })
     }
 }
 
@@ -1305,16 +1312,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
         &mut all_files,
     );
     let mut files = match retain_file_filter {
-        Some(filter) => match filter.filter_files(all_files.clone()) {
-            Ok(files) => files,
-            Err(err) => {
-                warn!(
-                    "Keyspace {} selective retain validation failed, retain all target files: {:?}",
-                    keyspace_tag, err
-                );
-                all_files
-            }
-        },
+        Some(filter) => filter.filter_files(all_files)?,
         None => all_files,
     };
     let skipped_recent_files = skip_recent_files_from_retain(&mut files, TimeStamp::physical_now());
@@ -1326,6 +1324,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
         );
     }
     check_restore_deadline(deadline, "file retention")?;
+    fail::fail_point!("restore_keyspace_before_retain_sst_files");
     match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
