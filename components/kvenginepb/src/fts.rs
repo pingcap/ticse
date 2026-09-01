@@ -33,6 +33,7 @@ pub struct FullTextIndexDef {
     pub col_id: i64,
     pub parser_type: ::std::string::String,
     pub index_fields: ::protobuf::RepeatedField<FullTextIndexFieldDef>,
+    pub initial_field_layout: FtsFieldLayout,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -129,6 +130,21 @@ impl FullTextIndexDef {
     pub fn take_index_fields(&mut self) -> ::protobuf::RepeatedField<FullTextIndexFieldDef> {
         ::std::mem::replace(&mut self.index_fields, ::protobuf::RepeatedField::new())
     }
+
+    // .enginepb.FtsFieldLayout initial_field_layout = 21;
+
+
+    pub fn get_initial_field_layout(&self) -> FtsFieldLayout {
+        self.initial_field_layout
+    }
+    pub fn clear_initial_field_layout(&mut self) {
+        self.initial_field_layout = FtsFieldLayout::FtsFieldLayoutUnspecified;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_initial_field_layout(&mut self, v: FtsFieldLayout) {
+        self.initial_field_layout = v;
+    }
 }
 
 impl ::protobuf::Message for FullTextIndexDef {
@@ -165,6 +181,9 @@ impl ::protobuf::Message for FullTextIndexDef {
                 20 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.index_fields)?;
                 },
+                21 => {
+                    ::protobuf::rt::read_proto3_enum_with_unknown_fields_into(wire_type, is, &mut self.initial_field_layout, 21, &mut self.unknown_fields)?
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -190,6 +209,9 @@ impl ::protobuf::Message for FullTextIndexDef {
             let len = value.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
+        if self.initial_field_layout != FtsFieldLayout::FtsFieldLayoutUnspecified {
+            my_size += ::protobuf::rt::enum_size(21, self.initial_field_layout);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -210,6 +232,9 @@ impl ::protobuf::Message for FullTextIndexDef {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
+        if self.initial_field_layout != FtsFieldLayout::FtsFieldLayoutUnspecified {
+            os.write_enum(21, self.initial_field_layout.value())?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -272,6 +297,11 @@ impl ::protobuf::Message for FullTextIndexDef {
                     |m: &FullTextIndexDef| { &m.index_fields },
                     |m: &mut FullTextIndexDef| { &mut m.index_fields },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeEnum<FtsFieldLayout>>(
+                    "initial_field_layout",
+                    |m: &FullTextIndexDef| { &m.initial_field_layout },
+                    |m: &mut FullTextIndexDef| { &mut m.initial_field_layout },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<FullTextIndexDef>(
                     "FullTextIndexDef",
                     fields,
@@ -298,6 +328,7 @@ impl ::protobuf::Clear for FullTextIndexDef {
         self.col_id = 0;
         self.parser_type.clear();
         self.index_fields.clear();
+        self.initial_field_layout = FtsFieldLayout::FtsFieldLayoutUnspecified;
         self.unknown_fields.clear();
     }
 }
@@ -311,6 +342,7 @@ impl ::protobuf::PbPrint for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.col_id, "col_id", buf);
         ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", buf);
         ::protobuf::PbPrint::fmt(&self.index_fields, "index_fields", buf);
+        ::protobuf::PbPrint::fmt(&self.initial_field_layout, "initial_field_layout", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -325,6 +357,7 @@ impl ::std::fmt::Debug for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.col_id, "col_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", &mut s);
         ::protobuf::PbPrint::fmt(&self.index_fields, "index_fields", &mut s);
+        ::protobuf::PbPrint::fmt(&self.initial_field_layout, "initial_field_layout", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5183,74 +5216,75 @@ impl ::protobuf::reflect::ProtobufValue for FtsFieldLayout {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\tfts.proto\x12\x08enginepb\"\x8a\x01\n\x10FullTextIndexDef\x12\x12\n\
+    \n\tfts.proto\x12\x08enginepb\"\xc4\x01\n\x10FullTextIndexDef\x12\x12\n\
     \x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01\
     (\x03B\0\x12\x15\n\x0bparser_type\x18\n\x20\x01(\tB\0\x127\n\x0cindex_fi\
-    elds\x18\x14\x20\x03(\x0b2\x1f.enginepb.FullTextIndexFieldDefB\0:\0\"m\n\
-    \x15FullTextIndexFieldDef\x12\x10\n\x06col_id\x18\x01\x20\x01(\x03B\0\
-    \x12@\n\x12index_field_option\x18\x02\x20\x01(\x0b2\".enginepb.FullTextI\
-    ndexFieldOptionB\0:\0\"\xe1\x01\n\x18FullTextIndexFieldOption\x127\n\ran\
-    alyzer_type\x18\x01\x20\x01(\x0e2\x1e.enginepb.FullTextAnalyzerTypeB\0\
-    \x12\x15\n\x0benable_bm25\x18\x02\x20\x01(\x08B\0\x12(\n\x05ngram\x18\
-    \x03\x20\x01(\x0b2\x15.enginepb.NgramOptionH\0B\0\x129\n\x0epath_hierarc\
-    hy\x18\x04\x20\x01(\x0b2\x1d.enginepb.PathHierarchyOptionH\0B\0B\x0e\n\
-    \x0cextra_option:\0\"d\n\x0bNgramOption\x12\x12\n\x08min_gram\x18\x01\
-    \x20\x01(\x04B\0\x12\x12\n\x08max_gram\x18\x02\x20\x01(\x04B\0\x12\x15\n\
-    \x0bgranularity\x18\x03\x20\x01(\tB\0\x12\x14\n\nlower_case\x18\x04\x20\
-    \x01(\x08B\0:\0\",\n\x13PathHierarchyOption\x12\x13\n\tdelimiter\x18\x01\
-    \x20\x01(\tB\0:\0\"W\n\x14PackedFileIndexBlock\x12\x1f\n\x15data_block_s\
-    tart_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\x12data_block_offsets\x18\
-    \x02\x20\x03(\rB\0:\0\"\x93\x03\n\x13PackedFilePropBlock\x12\x19\n\x0fsm\
-    allest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\n\x0elargest_lp_key\x18\
-    \x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\x03\x20\x01(\rB\0\x12\x1b\
-    \n\x11total_index_bytes\x18\x04\x20\x01(\rB\0\x12\x1a\n\x10total_keys_by\
-    tes\x18\x05\x20\x01(\rB\0\x12\x16\n\x0csmallest_key\x18\x06\x20\x01(\x0c\
-    B\0\x12\x15\n\x0bbiggest_key\x18\x07\x20\x01(\x0cB\0\x12\x13\n\ttable_id\
-    s\x18\x08\x20\x03(\x03B\0\x12\x12\n\x08pk_total\x18\t\x20\x01(\x04B\0\
-    \x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\x04B\0\x126\n\x14smallest_ta\
-    ble_index\x18\x0b\x20\x01(\x0b2\x16.enginepb.TableIndexIdB\0\x125\n\x13l\
-    argest_table_index\x18\x0c\x20\x01(\x0b2\x16.enginepb.TableIndexIdB\0\
-    \x12\x16\n\x0csnap_version\x18\r\x20\x01(\x04B\0:\0\"\x9e\x01\n\x11Packe\
-    dFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_h\
-    andle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03\
-    B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x126\n\x0etantivy_layo\
-    ut\x18\x05\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0:\0\"8\n\x0cT\
-    ableIndexId\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08i\
-    ndex_id\x18\x02\x20\x01(\x03B\0:\0\"\xaa\x01\n\x13FtsTrackedIndexMeta\
-    \x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\
-    \x02\x20\x01(\x03B\0\x120\n\x0cfield_layout\x18\x03\x20\x01(\x0e2\x18.en\
-    ginepb.FtsFieldLayoutB\0\x127\n\x0cindex_fields\x18\x04\x20\x03(\x0b2\
-    \x1f.enginepb.FullTextIndexFieldDefB\0:\0\"0\n\nOffsetSize\x12\x10\n\x06\
-    offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0\
-    :\0\"\xcd\x02\n\x12TantivyIndexLayout\x12$\n\x04meta\x18\x01\x20\x01(\
-    \x0b2\x14.enginepb.OffsetSizeB\0\x12'\n\x07managed\x18\x02\x20\x01(\x0b2\
-    \x14.enginepb.OffsetSizeB\0\x12$\n\x04term\x18\x03\x20\x01(\x0b2\x14.eng\
-    inepb.OffsetSizeB\0\x12#\n\x03idx\x18\x04\x20\x01(\x0b2\x14.enginepb.Off\
-    setSizeB\0\x12#\n\x03pos\x18\x05\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\
-    \0\x12%\n\x05store\x18\x06\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\
-    \n\x04fast\x18\x07\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12)\n\tfiel\
-    dnorm\x18\x08\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0:\0\"\xa8\x01\n\rD\
-    edFileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\
-    \x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\n\x12hblock_sta\
-    rt_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_handle_rank_stride\x18\
-    \x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\x18\x05\x20\x03(\rB\0\
-    :\0\"\xca\x02\n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\
-    \x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08ta\
-    ble_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\
-    \x03B\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\0\x12\x12\n\x08p\
-    k_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\x0b\x20\
-    \x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\
-    \x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etantivy_layout\x18\x1e\
-    \x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0\x12\x19\n\x0fidx_sub_o\
-    ffsets\x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_sub_offsets\x18\x20\x20\
-    \x03(\x04B\0:\0*\xd6\x01\n\x14FullTextAnalyzerType\x12\x1c\n\x18FTS_ANAL\
-    YZER_UNSPECIFIED\x10\0\x12\x1f\n\x1bFTS_ANALYZER_EXACT_VALUE_V1\x10\x01\
-    \x12\x1c\n\x18FTS_ANALYZER_STANDARD_V1\x10\x02\x12\x20\n\x1cFTS_ANALYZER\
-    _MULTILINGUAL_V1\x10\x03\x12\x19\n\x15FTS_ANALYZER_NGRAM_V1\x10\x04\x12\
-    \"\n\x1eFTS_ANALYZER_PATH_HIERARCHY_V1\x10\x05\x1a\0*\x87\x01\n\x0eFtsFi\
-    eldLayout\x12\x20\n\x1cFTS_FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\x20\n\x1cF\
-    TS_FIELD_LAYOUT_LEGACY_BODY\x10\x01\x12/\n+FTS_FIELD_LAYOUT_INDEX_FIELD_\
-    ORDINAL_STRING\x10\x02\x1a\0B\0b\x06proto3\
+    elds\x18\x14\x20\x03(\x0b2\x1f.enginepb.FullTextIndexFieldDefB\0\x128\n\
+    \x14initial_field_layout\x18\x15\x20\x01(\x0e2\x18.enginepb.FtsFieldLayo\
+    utB\0:\0\"m\n\x15FullTextIndexFieldDef\x12\x10\n\x06col_id\x18\x01\x20\
+    \x01(\x03B\0\x12@\n\x12index_field_option\x18\x02\x20\x01(\x0b2\".engine\
+    pb.FullTextIndexFieldOptionB\0:\0\"\xe1\x01\n\x18FullTextIndexFieldOptio\
+    n\x127\n\ranalyzer_type\x18\x01\x20\x01(\x0e2\x1e.enginepb.FullTextAnaly\
+    zerTypeB\0\x12\x15\n\x0benable_bm25\x18\x02\x20\x01(\x08B\0\x12(\n\x05ng\
+    ram\x18\x03\x20\x01(\x0b2\x15.enginepb.NgramOptionH\0B\0\x129\n\x0epath_\
+    hierarchy\x18\x04\x20\x01(\x0b2\x1d.enginepb.PathHierarchyOptionH\0B\0B\
+    \x0e\n\x0cextra_option:\0\"d\n\x0bNgramOption\x12\x12\n\x08min_gram\x18\
+    \x01\x20\x01(\x04B\0\x12\x12\n\x08max_gram\x18\x02\x20\x01(\x04B\0\x12\
+    \x15\n\x0bgranularity\x18\x03\x20\x01(\tB\0\x12\x14\n\nlower_case\x18\
+    \x04\x20\x01(\x08B\0:\0\",\n\x13PathHierarchyOption\x12\x13\n\tdelimiter\
+    \x18\x01\x20\x01(\tB\0:\0\"W\n\x14PackedFileIndexBlock\x12\x1f\n\x15data\
+    _block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\x12data_block_offset\
+    s\x18\x02\x20\x03(\rB\0:\0\"\x93\x03\n\x13PackedFilePropBlock\x12\x19\n\
+    \x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\n\x0elargest_lp_key\
+    \x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\x03\x20\x01(\rB\0\x12\
+    \x1b\n\x11total_index_bytes\x18\x04\x20\x01(\rB\0\x12\x1a\n\x10total_key\
+    s_bytes\x18\x05\x20\x01(\rB\0\x12\x16\n\x0csmallest_key\x18\x06\x20\x01(\
+    \x0cB\0\x12\x15\n\x0bbiggest_key\x18\x07\x20\x01(\x0cB\0\x12\x13\n\ttabl\
+    e_ids\x18\x08\x20\x03(\x03B\0\x12\x12\n\x08pk_total\x18\t\x20\x01(\x04B\
+    \0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\x04B\0\x126\n\x14smallest_\
+    table_index\x18\x0b\x20\x01(\x0b2\x16.enginepb.TableIndexIdB\0\x125\n\
+    \x13largest_table_index\x18\x0c\x20\x01(\x0b2\x16.enginepb.TableIndexIdB\
+    \0\x12\x16\n\x0csnap_version\x18\r\x20\x01(\x04B\0:\0\"\x9e\x01\n\x11Pac\
+    kedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int\
+    _handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\
+    \x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x126\n\x0etantivy_\
+    layout\x18\x05\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0:\0\"8\n\
+    \x0cTableIndexId\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\
+    \x08index_id\x18\x02\x20\x01(\x03B\0:\0\"\xaa\x01\n\x13FtsTrackedIndexMe\
+    ta\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\
+    \x18\x02\x20\x01(\x03B\0\x120\n\x0cfield_layout\x18\x03\x20\x01(\x0e2\
+    \x18.enginepb.FtsFieldLayoutB\0\x127\n\x0cindex_fields\x18\x04\x20\x03(\
+    \x0b2\x1f.enginepb.FullTextIndexFieldDefB\0:\0\"0\n\nOffsetSize\x12\x10\
+    \n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\
+    \x04B\0:\0\"\xcd\x02\n\x12TantivyIndexLayout\x12$\n\x04meta\x18\x01\x20\
+    \x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12'\n\x07managed\x18\x02\x20\x01(\
+    \x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04term\x18\x03\x20\x01(\x0b2\
+    \x14.enginepb.OffsetSizeB\0\x12#\n\x03idx\x18\x04\x20\x01(\x0b2\x14.engi\
+    nepb.OffsetSizeB\0\x12#\n\x03pos\x18\x05\x20\x01(\x0b2\x14.enginepb.Offs\
+    etSizeB\0\x12%\n\x05store\x18\x06\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\
+    \0\x12$\n\x04fast\x18\x07\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12)\
+    \n\tfieldnorm\x18\x08\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0:\0\"\xa8\
+    \x01\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0c\
+    B\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\n\x12hbl\
+    ock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_handle_rank_strid\
+    e\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\x18\x05\x20\x03(\
+    \rB\0:\0\"\xca\x02\n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\x01\x20\
+    \x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\
+    \x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\
+    \x01(\x03B\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\0\x12\x12\n\
+    \x08pk_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\x0b\
+    \x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\x0cB\0\x12\
+    \x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etantivy_layout\
+    \x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0\x12\x19\n\x0fi\
+    dx_sub_offsets\x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_sub_offsets\x18\
+    \x20\x20\x03(\x04B\0:\0*\xd6\x01\n\x14FullTextAnalyzerType\x12\x1c\n\x18\
+    FTS_ANALYZER_UNSPECIFIED\x10\0\x12\x1f\n\x1bFTS_ANALYZER_EXACT_VALUE_V1\
+    \x10\x01\x12\x1c\n\x18FTS_ANALYZER_STANDARD_V1\x10\x02\x12\x20\n\x1cFTS_\
+    ANALYZER_MULTILINGUAL_V1\x10\x03\x12\x19\n\x15FTS_ANALYZER_NGRAM_V1\x10\
+    \x04\x12\"\n\x1eFTS_ANALYZER_PATH_HIERARCHY_V1\x10\x05\x1a\0*\x87\x01\n\
+    \x0eFtsFieldLayout\x12\x20\n\x1cFTS_FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\
+    \x20\n\x1cFTS_FIELD_LAYOUT_LEGACY_BODY\x10\x01\x12/\n+FTS_FIELD_LAYOUT_I\
+    NDEX_FIELD_ORDINAL_STRING\x10\x02\x1a\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

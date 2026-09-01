@@ -105,29 +105,34 @@ const MAX_SKIP_L1_TABLES: usize = 16;
 
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
+fn fulltext_index_from_schema(
+    schema_file: &SchemaFile,
+    table_id: i64,
+    index_id: i64,
+) -> Option<&pb::fts::FullTextIndexDef> {
+    schema_file.get_table(table_id).and_then(|schema| {
+        schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == index_id)
+    })
+}
+
 fn tracked_meta_from_schema_for_new_index(
     schema_file: &SchemaFile,
     table_id: i64,
     index_id: i64,
-    use_legacy_field_layout: bool,
 ) -> Option<pb::fts::FtsTrackedIndexMeta> {
-    schema_file
-        .get_table(table_id)
-        .and_then(|schema| {
-            schema
-                .fulltext_indexes
-                .iter()
-                .find(|index_def| index_def.get_index_id() == index_id)
-        })
-        .map(|index_def| {
-            let has_index_cols = !index_def.index_fields.is_empty() || index_def.col_id != 0;
-            let field_layout = if use_legacy_field_layout || !has_index_cols {
-                FtsFieldLayout::FtsFieldLayoutLegacyBody
-            } else {
+    fulltext_index_from_schema(schema_file, table_id, index_id).map(|index_def| {
+        let field_layout = match index_def.get_initial_field_layout() {
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+            | FtsFieldLayout::FtsFieldLayoutLegacyBody => FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString => {
                 FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
-            };
-            tracked_index_meta_from_index_def(table_id, index_def, field_layout)
-        })
+            }
+        };
+        tracked_index_meta_from_index_def(table_id, index_def, field_layout)
+    })
 }
 
 fn legacy_tracked_meta_from_schema(
@@ -135,7 +140,14 @@ fn legacy_tracked_meta_from_schema(
     table_id: i64,
     index_id: i64,
 ) -> pb::fts::FtsTrackedIndexMeta {
-    tracked_meta_from_schema_for_new_index(schema_file, table_id, index_id, true)
+    fulltext_index_from_schema(schema_file, table_id, index_id)
+        .map(|index_def| {
+            tracked_index_meta_from_index_def(
+                table_id,
+                index_def,
+                FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            )
+        })
         .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id))
 }
 
@@ -3006,20 +3018,15 @@ impl Engine {
         let valid_new_indexes = new_indexes
             .into_iter()
             .filter_map(|(table_id, index_id)| {
-                tracked_meta_from_schema_for_new_index(
-                    &schema_file,
-                    table_id,
-                    index_id,
-                    self.opts.fts_new_index_use_legacy_field_layout(),
-                )
-                .map(|meta| ((table_id, index_id), meta))
-                .or_else(|| {
-                    info!(
-                        "{} skip stale FTS index add request for missing schema index ({}, {})",
-                        tag, table_id, index_id
-                    );
-                    None
-                })
+                tracked_meta_from_schema_for_new_index(&schema_file, table_id, index_id)
+                    .map(|meta| ((table_id, index_id), meta))
+                    .or_else(|| {
+                        info!(
+                            "{} skip stale FTS index add request for missing schema index ({}, {})",
+                            tag, table_id, index_id
+                        );
+                        None
+                    })
             })
             .collect::<Vec<_>>();
         if valid_new_indexes.is_empty() {
@@ -8725,64 +8732,57 @@ mod tests {
     }
 
     #[test]
-    fn test_tracked_meta_from_schema_for_new_index_respects_configured_layout() {
-        let mut single_col_index = FullTextIndexDef::new();
-        single_col_index.set_index_id(7);
-        single_col_index.set_col_id(101);
+    fn test_tracked_meta_from_schema_for_new_index_uses_initial_layout() {
+        let mut legacy_index = FullTextIndexDef::new();
+        legacy_index.set_index_id(7);
+        legacy_index.set_col_id(101);
+        add_fulltext_index_field(&mut legacy_index, 101);
+        legacy_index.set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutLegacyBody);
 
-        let single_col_schema = SchemaBuilder::<IntPk>::new(11)
+        let mut ordinal_single_col_index = legacy_index.clone();
+        ordinal_single_col_index.set_index_id(8);
+        ordinal_single_col_index
+            .set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString);
+
+        let mut ordinal_multi_col_index = FullTextIndexDef::new();
+        ordinal_multi_col_index.set_index_id(9);
+        ordinal_multi_col_index.set_col_id(101);
+        add_fulltext_index_field(&mut ordinal_multi_col_index, 101);
+        add_fulltext_index_field(&mut ordinal_multi_col_index, 202);
+        ordinal_multi_col_index
+            .set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString);
+
+        let schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)
-            .fts_index(single_col_index)
+            .column(202, FieldTypeTp::String)
+            .fts_index(legacy_index)
+            .fts_index(ordinal_single_col_index)
+            .fts_index(ordinal_multi_col_index)
             .schema();
-        let single_col_schema_file = new_schema_file(&[&single_col_schema]);
+        let schema_file = new_schema_file(&[&schema]);
 
-        let single_col_legacy_meta =
-            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, true).unwrap();
+        let legacy_meta = tracked_meta_from_schema_for_new_index(&schema_file, 11, 7).unwrap();
+        assert_eq!(legacy_meta.get_index_fields()[0].get_col_id(), 101);
         assert_eq!(
-            single_col_legacy_meta.get_index_fields()[0].get_col_id(),
-            101
-        );
-        assert_eq!(
-            single_col_legacy_meta.get_field_layout(),
+            legacy_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
 
-        let single_col_meta =
-            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, false).unwrap();
-        assert_eq!(single_col_meta.get_index_fields()[0].get_col_id(), 101);
+        let ordinal_single_col_meta =
+            tracked_meta_from_schema_for_new_index(&schema_file, 11, 8).unwrap();
         assert_eq!(
-            single_col_meta.get_field_layout(),
+            ordinal_single_col_meta.get_index_fields()[0].get_col_id(),
+            101
+        );
+        assert_eq!(
+            ordinal_single_col_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
 
-        let mut multi_col_index = FullTextIndexDef::new();
-        multi_col_index.set_index_id(8);
-        multi_col_index.set_col_id(101);
-        add_fulltext_index_field(&mut multi_col_index, 101);
-        add_fulltext_index_field(&mut multi_col_index, 202);
-
-        let multi_col_schema = SchemaBuilder::<IntPk>::new(11)
-            .column(101, FieldTypeTp::String)
-            .column(202, FieldTypeTp::String)
-            .fts_index(multi_col_index)
-            .schema();
-        let multi_col_schema_file = new_schema_file(&[&multi_col_schema]);
-
-        let multi_col_legacy_meta =
-            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, true).unwrap();
+        let ordinal_multi_col_meta =
+            tracked_meta_from_schema_for_new_index(&schema_file, 11, 9).unwrap();
         assert_eq!(
-            multi_col_legacy_meta.get_index_fields()[0].get_col_id(),
-            101
-        );
-        assert_eq!(
-            multi_col_legacy_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutLegacyBody
-        );
-
-        let multi_col_meta =
-            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, false).unwrap();
-        assert_eq!(
-            multi_col_meta
+            ordinal_multi_col_meta
                 .get_index_fields()
                 .iter()
                 .map(|field| field.get_col_id())
@@ -8790,9 +8790,40 @@ mod tests {
             vec![101, 202]
         );
         assert_eq!(
-            multi_col_meta.get_field_layout(),
+            ordinal_multi_col_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
+    }
+
+    #[test]
+    fn test_tracked_meta_from_schema_for_new_index_defaults_unspecified_layout_to_legacy() {
+        let mut index = FullTextIndexDef::new();
+        index.set_index_id(7);
+        index.set_col_id(101);
+        add_fulltext_index_field(&mut index, 101);
+        assert_eq!(
+            index.get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+
+        let schema = SchemaBuilder::<IntPk>::new(11)
+            .column(101, FieldTypeTp::String)
+            .fts_index(index)
+            .schema();
+        // `new_schema_file` writes and reopens schema bytes. Old files omit field 21,
+        // so the opened definition must stay UNSPECIFIED until tracking maps it.
+        let schema_file = new_schema_file(&[&schema]);
+        assert_eq!(
+            schema_file.get_table(11).unwrap().fulltext_indexes[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+
+        let meta = tracked_meta_from_schema_for_new_index(&schema_file, 11, 7).unwrap();
+        assert_eq!(
+            meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+        assert_eq!(meta.get_index_fields()[0].get_col_id(), 101);
     }
 
     #[test]
@@ -8802,8 +8833,8 @@ mod tests {
             .schema();
         let schema_file = new_schema_file(&[&schema]);
 
-        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 11, 7, false).is_none());
-        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 99, 7, false).is_none());
+        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 11, 7).is_none());
+        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 99, 7).is_none());
     }
 
     #[test]
