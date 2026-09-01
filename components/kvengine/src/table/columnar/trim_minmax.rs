@@ -45,6 +45,19 @@ pub enum TrimParseError {
     InvalidPackMarks,
 }
 
+impl std::fmt::Display for TrimParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrimParseError::TooShort => write!(f, "trim min-max trailer too short"),
+            TrimParseError::BadMagic => write!(f, "trim min-max trailer bad magic"),
+            TrimParseError::UnsupportedVersion => write!(f, "unsupported trim min-max format version"),
+            TrimParseError::InvalidBounds => write!(f, "invalid trim min-max bounds"),
+            TrimParseError::PackCountMismatch => write!(f, "trim min-max pack count mismatch"),
+            TrimParseError::InvalidPackMarks => write!(f, "invalid trim min-max pack marks"),
+        }
+    }
+}
+
 pub fn is_supported_temporal_type(tp: FieldTypeTp) -> bool {
     matches!(
         tp,
@@ -205,20 +218,20 @@ impl TrimMinMaxIndex {
         self.write_payload_to(buf);
     }
 
-    pub fn try_parse_trailer(
-        buf: &[u8],
+    pub fn try_parse_trailer<'a>(
+        buf: &'a [u8],
         col_id: i32,
         fixed_size: usize,
         nullable: bool,
         expected_pack_count: usize,
-    ) -> Result<Option<Self>, TrimParseError> {
+    ) -> Result<(&'a [u8], Option<Self>), TrimParseError> {
         if buf.len() < 4 {
-            return Ok(None);
+            return Ok((buf, None));
         }
         let mut cursor = buf;
         let magic = cursor.get_u32_le();
         if magic != TRIM_MINMAX_MAGIC {
-            return Ok(None);
+            return Ok((buf, None));
         }
         if cursor.len() < 4 + 8 + 8 + 8 {
             return Err(TrimParseError::TooShort);
@@ -243,8 +256,8 @@ impl TrimMinMaxIndex {
             upper_bound,
             format_version,
         };
-        trim.parse_payload(cursor, col_id, fixed_size, nullable, expected_pack_count)?;
-        Ok(Some(trim))
+        let remaining = trim.parse_payload(cursor, col_id, fixed_size, nullable, expected_pack_count)?;
+        Ok((remaining, Some(trim)))
     }
 
     pub fn is_trim_eligible_value(&self, value: u64) -> bool {
@@ -422,11 +435,38 @@ mod tests {
         trim.write_trailer_to(&mut buf);
         let parsed = TrimMinMaxIndex::try_parse_trailer(&buf, 1, 8, false, 1)
             .unwrap()
+            .1
             .unwrap();
         assert_eq!(parsed.lower_bound, trim.lower_bound);
         assert_eq!(parsed.upper_bound, trim.upper_bound);
         assert!(parsed.has_trimmed_high(0));
         assert!(parsed.has_value(0));
+    }
+
+    #[test]
+    fn test_trim_trailer_roundtrip_with_remaining() {
+        let mut trim = TrimMinMaxIndex::new(1, 8, false, FieldTypeTp::DateTime);
+        trim.push_value(&1000_u64.to_le_bytes());
+        trim.push_value(&1000_u64.to_le_bytes());
+        trim.push_pack_mark(pack_mark::HAS_VALUE | pack_mark::TRIMMED_HIGH);
+
+        let mut buf = vec![];
+        trim.write_trailer_to(&mut buf);
+        buf.extend_from_slice(b"future-index");
+
+        let (remaining, parsed) = TrimMinMaxIndex::try_parse_trailer(&buf, 1, 8, false, 1).unwrap();
+        let parsed = parsed.unwrap();
+        assert_eq!(remaining, b"future-index");
+        assert!(parsed.has_trimmed_high(0));
+    }
+
+    #[test]
+    fn test_trim_trailer_no_magic_returns_unchanged_buf() {
+        let buf = b"not-a-trim-trailer-padding";
+        let (remaining, parsed) =
+            TrimMinMaxIndex::try_parse_trailer(buf, 1, 8, false, 1).unwrap();
+        assert!(parsed.is_none());
+        assert_eq!(remaining, buf);
     }
 
     #[test]
