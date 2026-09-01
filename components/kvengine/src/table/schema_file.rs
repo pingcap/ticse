@@ -1376,6 +1376,56 @@ mod tests {
         );
     }
 
+    // Schema files written before `initial_field_layout` omit protobuf field 21.
+    // Opening those bytes must keep UNSPECIFIED so later tracking can default
+    // them to legacy; the file must not invent a layout on parse.
+    #[test]
+    fn test_schema_file_roundtrip_keeps_unspecified_fts_layout() {
+        let mut index = FullTextIndexDef::new();
+        index.set_index_id(7);
+        index.set_col_id(101);
+        index.set_parser_type(FULLTEXT_STANDARD_ANALYZER_TYPE.to_owned());
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(101);
+        index.mut_index_fields().push(field);
+        assert_eq!(
+            index.get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+
+        let unspecified_bytes = index.write_to_bytes().unwrap();
+        let mut with_legacy = index.clone();
+        with_legacy.set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutLegacyBody);
+        assert!(
+            unspecified_bytes.len() < with_legacy.write_to_bytes().unwrap().len(),
+            "proto3 must omit unspecified initial_field_layout, matching old schema files"
+        );
+
+        let schema = Schema::new(SchemaBuf::new(
+            11,
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(101, false)],
+            vec![],
+            101,
+            vec![],
+            vec![index],
+            StorageClassSpec::default(),
+            None,
+        ));
+        let data = build_schema_file(1, 10, vec![schema], 0);
+        let schema_file = SchemaFile::open(Arc::new(InMemFile::new(100, data.into()))).unwrap();
+        let loaded = &schema_file.get_table(11).unwrap().fulltext_indexes;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].get_index_id(), 7);
+        assert_eq!(loaded[0].get_col_id(), 101);
+        assert_eq!(loaded[0].get_index_fields()[0].get_col_id(), 101);
+        assert_eq!(
+            loaded[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+    }
+
     #[test]
     fn test_fulltext_legacy_fields_prefer_first_index_field() {
         let fulltext_index = FullTextIndexInfo {

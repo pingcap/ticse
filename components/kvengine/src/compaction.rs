@@ -9550,18 +9550,29 @@ mod tests {
         index.set_index_id(7);
         index.set_col_id(101);
         add_fulltext_index_field(&mut index, 101);
+        assert_eq!(
+            index.get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
 
         let schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)
             .fts_index(index)
             .schema();
+        // `new_schema_file` writes and reopens schema bytes. Old files omit field 21,
+        // so the opened definition must stay UNSPECIFIED until tracking maps it.
         let schema_file = new_schema_file(&[&schema]);
+        assert_eq!(
+            schema_file.get_table(11).unwrap().fulltext_indexes[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
 
         let meta = tracked_meta_from_schema_for_new_index(&schema_file, 11, 7).unwrap();
         assert_eq!(
             meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
+        assert_eq!(meta.get_index_fields()[0].get_col_id(), 101);
     }
 
     #[test]

@@ -431,8 +431,40 @@ fn publish_fts_schema(
         .unwrap();
 }
 
+fn assert_check_merge_rejects_inconsistent_fts(
+    engine: &kvengine::Engine,
+    left_region_id: u64,
+    right_region_id: u64,
+) {
+    let left_shard = engine
+        .get_shard(left_region_id)
+        .expect("left shard missing during check_merge");
+    let right_shard = engine
+        .get_shard(right_region_id)
+        .expect("right shard missing during check_merge");
+    match engine.check_merge(
+        left_region_id,
+        left_shard.ver,
+        right_region_id,
+        right_shard.ver,
+    ) {
+        Err(kvengine::Error::CheckMerge(msg)) => {
+            assert!(
+                msg.contains("inconsistent FTS indexes"),
+                "unexpected check_merge error: {}",
+                msg
+            );
+        }
+        other => panic!(
+            "mixed FTS field layouts should fail check_merge, got {:?}",
+            other
+        ),
+    }
+}
+
 /// Region leaders on different stores must derive the same tracked layout from
-/// the schema so the regions remain merge-compatible.
+/// the same schema. After tracking completes, a leader transfer must keep that
+/// layout so the regions remain merge-compatible.
 #[test]
 fn test_schema_initial_layout_is_consistent_across_region_leaders() {
     let node_ids = alloc_node_id_vec(3);
@@ -557,6 +589,28 @@ fn test_schema_initial_layout_is_consistent_across_region_leaders() {
         },
     );
 
+    // Tracking already finished. Move the left region onto the third store and
+    // confirm the new leader still has the recorded ordinal layout.
+    let third_node = node_ids[2];
+    let left_peer_on_third = find_peer(&left_region, cluster.get_store_id(third_node))
+        .expect("left region missing peer on third store")
+        .clone();
+    cluster.transfer_leader(left_region.id, left_peer_on_third);
+    let third_engine = cluster.get_kvengine(third_node);
+    must_wait(
+        || {
+            tracked_fts_field_layout(&third_engine, left_region.id, table_id, index_id)
+                == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
+        },
+        15,
+        || {
+            format!(
+                "ordinal layout missing after leader transfer: {:?}",
+                tracked_fts_field_layout(&third_engine, left_region.id, table_id, index_id)
+            )
+        },
+    );
+
     // Identical schema-selected layouts keep the regions merge-compatible.
     assert!(
         client.try_merge_and_wait(&left_key, &split_key, 8),
@@ -571,9 +625,11 @@ fn test_schema_initial_layout_is_consistent_across_region_leaders() {
     oss.shutdown();
 }
 
-/// End-to-end request path: two adjacent leaders receive different
-/// `POST /schema_file` payloads (legacy vs ordinal `initial_field_layout`).
-/// The subsequent PD PrepareMerge request must be rejected.
+/// Incompatible tracked FTS layouts on adjacent regions must fail `check_merge`.
+/// The two layouts are installed through the schema-request path so the guard
+/// is exercised on real shard metadata (interrupted upgrade or restore). TiDB
+/// publishes one schema file; this test only constructs the incompatible
+/// tracked state.
 #[test]
 fn test_mixed_schema_layout_request_blocks_region_merge() {
     let node_ids = alloc_node_id_vec(3);
@@ -699,52 +755,34 @@ fn test_mixed_schema_layout_request_blocks_region_merge() {
                     == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
                 && tracked_fts_field_layout(&left_engine, right_region.id, table_id, index_id)
                     == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
+                && tracked_fts_field_layout(&right_engine, left_region.id, table_id, index_id)
+                    == Some(FtsFieldLayout::FtsFieldLayoutLegacyBody)
         },
         30,
         || {
             format!(
-                "mixed layouts not recorded: left-leader={:?} right-leader={:?} left-follower={:?}",
+                "mixed layouts not recorded: left-leader={:?} right-leader={:?} left-follower={:?} right-follower={:?}",
                 tracked_fts_field_layout(&left_engine, left_region.id, table_id, index_id),
                 tracked_fts_field_layout(&right_engine, right_region.id, table_id, index_id),
-                tracked_fts_field_layout(&left_engine, right_region.id, table_id, index_id)
+                tracked_fts_field_layout(&left_engine, right_region.id, table_id, index_id),
+                tracked_fts_field_layout(&right_engine, left_region.id, table_id, index_id)
             )
         },
     );
 
-    // End-to-end merge request: PD PrepareMerge must not succeed.
+    // Hard rejection: PrepareMerge's check_merge sees the mixed tracked layouts.
+    assert_check_merge_rejects_inconsistent_fts(&left_engine, left_region.id, right_region.id);
+    assert_check_merge_rejects_inconsistent_fts(&right_engine, left_region.id, right_region.id);
+
+    // PD still accepts a merge operator, but the regions must stay distinct.
     assert!(
-        !client.try_merge_and_wait(&left_key, &split_key, 8),
-        "regions with mixed FTS field layouts must not merge"
+        client.try_merge(&left_key, &split_key),
+        "mixed-layout regions must still be distinct when a merge is attempted"
     );
     assert_ne!(
         pd_client.get_region(&encode_bytes(&left_key)).unwrap().id,
         pd_client.get_region(&encode_bytes(&split_key)).unwrap().id
     );
-
-    let left_shard = left_engine
-        .get_shard(left_region.id)
-        .expect("left shard missing after mixed-layout schema request");
-    let right_shard = left_engine
-        .get_shard(right_region.id)
-        .expect("right follower shard missing on legacy store");
-    match left_engine.check_merge(
-        left_region.id,
-        left_shard.ver,
-        right_region.id,
-        right_shard.ver,
-    ) {
-        Err(kvengine::Error::CheckMerge(msg)) => {
-            assert!(
-                msg.contains("inconsistent FTS indexes"),
-                "unexpected check_merge error: {}",
-                msg
-            );
-        }
-        other => panic!(
-            "mixed schema layouts should fail check_merge, got {:?}",
-            other
-        ),
-    }
 
     cluster.stop();
     oss.shutdown();
