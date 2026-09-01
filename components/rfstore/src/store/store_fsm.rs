@@ -1803,19 +1803,31 @@ impl<'a> StoreMsgHandler<'a> {
             } => {
                 self.on_get_region_by_id(region_id, callback);
             }
-            StoreMsg::FlushRaftLogExport { callback } => {
+            StoreMsg::ExportCommittedLogs { regions, callback } => {
                 let Some(scheduler) = &self.ctx.global.raft_log_export_scheduler else {
-                    callback(Ok(()));
+                    callback(load_committed_log_export_states(
+                        &self.ctx.global.engines.raft,
+                        &regions,
+                    ));
                     return apply_region;
                 };
-                let task = RaftLogExportTask::Flush(callback);
+                let advances =
+                    committed_log_export_advances(&self.ctx.global.engines.raft, &regions);
+                let raft = self.ctx.global.engines.raft.clone();
+                let export_callback = Box::new(move |result: crate::Result<()>| {
+                    callback(
+                        result.and_then(|()| load_committed_log_export_states(&raft, &regions)),
+                    );
+                });
+                let task = RaftLogExportTask::ExportCommittedLogs(advances, export_callback);
                 if let Err(err) = scheduler.schedule_force(task) {
                     let message = err.to_string();
-                    let RaftLogExportTask::Flush(callback) = err.into_inner() else {
+                    let RaftLogExportTask::ExportCommittedLogs(_, callback) = err.into_inner()
+                    else {
                         unreachable!();
                     };
                     callback(Err(box_err!(
-                        "failed to schedule raft log export flush: {}",
+                        "failed to schedule committed log export: {}",
                         message
                     )));
                 }

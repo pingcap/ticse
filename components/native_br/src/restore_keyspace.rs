@@ -21,7 +21,7 @@ use cloud_encryption::{
     ToEncryptionState, master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
-use collections::{HashMap, HashMapExt, HashSet};
+use collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 pub use engine_traits::ObjectCache;
 use engine_traits::ObjectCacheWithHook;
 use file_system::{IoRateLimitMode, IoRateLimiter};
@@ -4698,6 +4698,38 @@ pub(crate) async fn scan_regions(
         ));
     }
     Ok(regions)
+}
+
+/// Scans one keyspace into an exact Region tree with a known leader for every
+/// Region.
+pub(crate) async fn scan_keyspace_regions(
+    pd_client: &dyn PdClient,
+    keyspace_id: u32,
+) -> Result<Vec<(metapb::Region, metapb::Peer)>> {
+    let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    let scanned_regions = scan_regions(pd_client, &start, &end).await?;
+    if scanned_regions.is_empty() {
+        return Err(Error::BackupEmptyForKeyspace(keyspace_id));
+    }
+    let mut region_ids = HashSet::with_capacity(scanned_regions.len());
+    scanned_regions
+        .into_iter()
+        .map(|mut scanned_region| {
+            let region = scanned_region.take_region();
+            let leader = scanned_region.take_leader();
+            if !region_ids.insert(region.get_id()) {
+                return Err(box_err!(
+                    "Region {} appeared more than once while scanning keyspace {}",
+                    region.get_id(),
+                    keyspace_id
+                ));
+            }
+            if leader.get_id() == 0 {
+                return Err(box_err!("Region {} has no leader", region.get_id()));
+            }
+            Ok((region, leader))
+        })
+        .collect()
 }
 
 async fn get_target_regions(

@@ -103,6 +103,78 @@ fn append_peer(region: &mut metapb::Region, store_id: u64, peer_id: u64) {
     region.mut_peers().push(new_peer(store_id, peer_id));
 }
 
+#[test]
+fn test_follower_installs_and_broadcasts_monotonic_export_state() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Follower;
+    fsm.peer.raft_group.raft.leader_id = 2;
+    let transport = MockTransport::new();
+    let sent_messages = transport.messages.clone();
+    raft_ctx.global.trans = Box::new(transport);
+
+    let region = fsm.peer.region().clone();
+    let mut state = rfenginepb::RegionExportState::new();
+    state.region_id = region.get_id();
+    state.epoch_version = region.get_region_epoch().get_version();
+    state.start_key = region.get_start_key().to_vec();
+    state.end_key = region.get_end_key().to_vec();
+    state.base_segment_id = 10;
+    state.end_segment_id = 10;
+    state.exported_index = RAFT_INIT_LOG_INDEX + 2;
+    assert!(
+        fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, state.clone())
+    );
+    assert_eq!(sent_messages.lock().unwrap().len(), 2);
+
+    let mut lower = state.clone();
+    lower.exported_index -= 1;
+    assert!(
+        !fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, lower)
+    );
+    assert_eq!(sent_messages.lock().unwrap().len(), 2);
+
+    let mut equal = state.clone();
+    equal.base_segment_id = 11;
+    equal.end_segment_id = 11;
+    assert!(
+        fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, equal.clone())
+    );
+    assert_eq!(sent_messages.lock().unwrap().len(), 4);
+    assert_eq!(
+        load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
+            .unwrap()
+            .unwrap()
+            .base_segment_id,
+        11
+    );
+
+    let mut higher = equal;
+    higher.base_segment_id = 12;
+    higher.end_segment_id = 12;
+    higher.exported_index += 1;
+    let mut extra_ctx = RAFT_LOG_EXPORT_STATE_PREFIX.to_vec();
+    extra_ctx.extend_from_slice(&higher.write_to_bytes().unwrap());
+    let mut message = RaftMessage::default();
+    message.set_region_id(region.get_id());
+    message.set_region_epoch(region.get_region_epoch().clone());
+    message.set_from_peer(new_peer(3, 3));
+    message.set_to_peer(fsm.peer.peer.clone());
+    message.set_extra_ctx(extra_ctx);
+    fsm.peer.on_raft_log_export_state(&mut raft_ctx, &message);
+    assert_eq!(
+        load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
+            .unwrap()
+            .unwrap(),
+        higher
+    );
+    mark_shutdown();
+}
+
 fn pd_store(store_id: u64, last_heartbeat: i64) -> metapb::Store {
     let mut store = metapb::Store::default();
     store.set_id(store_id);

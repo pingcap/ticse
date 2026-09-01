@@ -13,6 +13,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
 use collections::HashMap as TiKvHashMap;
 use engine_traits::GetObjectOptions;
+use futures::{StreamExt, stream};
 use http::Request;
 use hyper::Body;
 use kvengine::{
@@ -20,7 +21,7 @@ use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, new_dfs_from_config},
 };
 use kvproto::metapb::{self, Store};
-use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash};
+use pd_client::{PdClient, pd_control::PdControl};
 use protobuf::Message;
 use raft::eraftpb;
 use rfenginepb::{
@@ -28,7 +29,7 @@ use rfenginepb::{
     RegionExportState,
 };
 use rfstore::store::{
-    TERM_KEY,
+    CommittedLogBackupRegion, CommittedLogBackupRequest, TERM_KEY,
     peer_storage::decode_snap_data,
     worker::raft_log_export::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, restore_entry},
     write_synthetic_recovery_peer,
@@ -49,7 +50,7 @@ use crate::{
     restore::RestoreConfig,
     restore_keyspace::{
         BackupCluster, BackupClusterOptions, ObjectCache, ReportRestoreStepTrait, RestoreStep,
-        RestoredKeyspace, resolve_flush_and_restore_cluster,
+        RestoredKeyspace, resolve_flush_and_restore_cluster, scan_keyspace_regions,
     },
 };
 
@@ -60,6 +61,7 @@ pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
 pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
 /// Store ID used by the temporary rfengine built for committed-log restore.
 pub const COMMITTED_LOG_RESTORE_STORE_ID: u64 = 1;
+const REGION_RECONCILE_INTERVAL: Duration = Duration::from_millis(200);
 
 fn committed_log_backup_file_full_path(
     prefix: String,
@@ -85,9 +87,20 @@ pub(crate) fn backup(
         .build()
         .unwrap();
     let dfs = new_dfs_from_config(dfs_config);
-    let stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
-    let candidates = runtime.block_on(backup_stores(cluster_id, pd_client, stores, timeout))?;
+    let candidates = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                timeout,
+                reconcile_region_tree(cluster_id, pd_client, keyspace_id, timeout),
+            )
+            .await
+        })
+        .map_err(|_| {
+            Error::BackupError(format!(
+                "timed out reconciling committed-log Region tree for keyspace {keyspace_id}"
+            ))
+        })?;
     let backup_key = runtime.block_on(publish_committed_log_backup_meta(
         dfs.as_ref(),
         cluster_id,
@@ -103,52 +116,195 @@ pub(crate) fn backup(
     Ok(backup_key)
 }
 
-async fn backup_stores(
+async fn reconcile_region_tree(
     cluster_id: u64,
     pd_client: &dyn PdClient,
-    stores: Vec<Store>,
+    keyspace_id: u32,
     timeout: Duration,
-) -> Result<Vec<RegionExportState>> {
-    let mut tasks = tokio::task::JoinSet::new();
-    for store in stores {
-        let security_mgr = pd_client.get_security_mgr();
-        tasks.spawn(async move {
-            let result = backup_store(cluster_id, &store, &security_mgr, timeout).await;
-            (store.id, result)
-        });
-    }
-
+) -> Vec<RegionExportState> {
+    let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
     let mut candidates = Vec::new();
-    while let Some(result) = tasks.join_next().await {
-        let (store_id, result) = result.map_err(|err| {
-            Error::BackupError(format!("committed-log backup store task failed: {err:?}"))
-        })?;
+    let mut missing_ranges = vec![(keyspace_start.clone(), keyspace_end.clone())];
+    loop {
+        let regions = match scan_keyspace_regions(pd_client, keyspace_id).await {
+            Ok(regions) => regions
+                .into_iter()
+                .filter(|(region, _)| region_overlaps_ranges(region, &missing_ranges))
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                warn!("failed to scan committed-log backup Region tree";
+                    "keyspace_id" => keyspace_id, "err" => ?err);
+                tokio::time::sleep(REGION_RECONCILE_INTERVAL).await;
+                continue;
+            }
+        };
+        let requested = regions
+            .iter()
+            .map(|(region, _)| (region.get_id(), region.clone()))
+            .collect::<HashMap<_, _>>();
+        for state in request_region_exports(cluster_id, pd_client, regions, timeout).await {
+            let Some(region) = requested.get(&state.region_id) else {
+                warn!("TiKV returned an unrequested committed-log Region";
+                    "region_id" => state.region_id);
+                continue;
+            };
+            if !export_state_matches_region(&state, region) {
+                warn!("TiKV returned mismatched committed-log Region state";
+                    "region_id" => state.region_id,
+                    "expected_version" => region.get_region_epoch().get_version(),
+                    "actual_version" => state.epoch_version);
+                continue;
+            }
+            insert_region_export_candidate(&mut candidates, state);
+        }
+
+        if let Some(states) = select_region_tree(candidates.clone(), &keyspace_start, &keyspace_end)
+        {
+            return states;
+        }
+        missing_ranges = missing_region_ranges(&candidates, &keyspace_start, &keyspace_end);
+        if missing_ranges.is_empty() {
+            // Overlapping candidates can cover every byte without forming one
+            // valid Region tree. Refresh the complete range to resolve it.
+            missing_ranges.push((keyspace_start.clone(), keyspace_end.clone()));
+        }
+        tokio::time::sleep(REGION_RECONCILE_INTERVAL).await;
+    }
+}
+
+async fn request_region_exports(
+    cluster_id: u64,
+    pd_client: &dyn PdClient,
+    regions: Vec<(metapb::Region, metapb::Peer)>,
+    timeout: Duration,
+) -> Vec<RegionExportState> {
+    let mut regions_by_store = HashMap::<u64, Vec<CommittedLogBackupRegion>>::new();
+    for (region, leader) in regions {
+        regions_by_store
+            .entry(leader.get_store_id())
+            .or_default()
+            .push(CommittedLogBackupRegion::from_region(&region));
+    }
+    let concurrency = regions_by_store.len().max(1);
+    let security_mgr = pd_client.get_security_mgr();
+    let results = stream::iter(regions_by_store)
+        .map(|(store_id, regions)| {
+            let security_mgr = &security_mgr;
+            async move {
+                let result = match pd_client.get_store_async(store_id).await {
+                    Ok(store) => {
+                        backup_store(cluster_id, &store, security_mgr, regions, timeout).await
+                    }
+                    Err(err) => Err(err.into()),
+                };
+                (store_id, result)
+            }
+        })
+        .buffer_unordered(concurrency)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut states = Vec::new();
+    for (store_id, result) in results {
         match result {
-            Ok(states) => candidates.extend(states),
+            Ok(store_states) => states.extend(store_states),
             Err(err) => warn!("committed-log backup store failed";
                 "store" => store_id, "err" => ?err),
         }
     }
-    Ok(candidates)
+    states
 }
 
 async fn backup_store(
     cluster_id: u64,
     store: &Store,
     security_mgr: &SecurityManager,
+    regions: Vec<CommittedLogBackupRegion>,
     timeout: Duration,
 ) -> Result<Vec<RegionExportState>> {
     let uri = security_mgr
         .build_uri(format!("{}/committed-log/backup", &store.status_address))
         .unwrap();
+    let backup_request = CommittedLogBackupRequest {
+        cluster_id,
+        regions,
+    };
     let req = Request::post(uri.clone())
-        .body(Body::from(cluster_id.to_string()))
+        .body(Body::from(serde_json::to_vec(&backup_request).unwrap()))
         .unwrap();
     let client = security_mgr.http_client(hyper::Client::builder())?;
     let (_, resp) = send_request_to_store(req, store, &client, timeout).await?;
     let mut meta = CommittedLogBackupMeta::new();
     meta.merge_from_bytes(&resp).unwrap();
     Ok(meta.take_regions().into_vec())
+}
+
+fn export_state_matches_region(state: &RegionExportState, region: &metapb::Region) -> bool {
+    state.region_id == region.get_id()
+        && state.epoch_version == region.get_region_epoch().get_version()
+        && state.start_key == region.get_start_key()
+        && state.end_key == region.get_end_key()
+}
+
+fn insert_region_export_candidate(
+    candidates: &mut Vec<RegionExportState>,
+    state: RegionExportState,
+) {
+    let existing = candidates.iter_mut().find(|candidate| {
+        candidate.region_id == state.region_id
+            && candidate.epoch_version == state.epoch_version
+            && candidate.start_key == state.start_key
+            && candidate.end_key == state.end_key
+    });
+    let Some(existing) = existing else {
+        candidates.push(state);
+        return;
+    };
+    if state.exported_index >= existing.exported_index {
+        *existing = state;
+    }
+}
+
+fn missing_region_ranges(
+    candidates: &[RegionExportState],
+    keyspace_start: &[u8],
+    keyspace_end: &[u8],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut ranges = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.start_key.as_slice() >= keyspace_start
+                && candidate.end_key.as_slice() <= keyspace_end
+                && candidate.start_key < candidate.end_key
+        })
+        .map(|candidate| (candidate.start_key.as_slice(), candidate.end_key.as_slice()))
+        .collect::<Vec<_>>();
+    ranges.sort_unstable();
+
+    let mut missing = Vec::new();
+    let mut covered_end = keyspace_start.to_vec();
+    for (start, end) in ranges {
+        if end <= covered_end.as_slice() {
+            continue;
+        }
+        if start > covered_end.as_slice() {
+            missing.push((covered_end, start.to_vec()));
+        }
+        covered_end = end.to_vec();
+        if covered_end.as_slice() >= keyspace_end {
+            return missing;
+        }
+    }
+    if covered_end.as_slice() < keyspace_end {
+        missing.push((covered_end, keyspace_end.to_vec()));
+    }
+    missing
+}
+
+fn region_overlaps_ranges(region: &metapb::Region, ranges: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    ranges.iter().any(|(start, end)| {
+        region.get_start_key() < end.as_slice() && start.as_slice() < region.get_end_key()
+    })
 }
 
 fn select_baseline(
@@ -918,6 +1074,46 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_retry_selects_pd_regions_overlapping_missing_ranges() {
+        let candidates = vec![
+            candidate(1, b"a".to_vec(), b"m".to_vec(), 10, 10),
+            candidate(2, b"n".to_vec(), b"z".to_vec(), 10, 10),
+        ];
+        let missing = missing_region_ranges(&candidates, b"a", b"z");
+        assert_eq!(missing, vec![(b"m".to_vec(), b"n".to_vec())]);
+
+        let mut merged = metapb::Region::default();
+        merged.start_key = b"a".to_vec();
+        merged.end_key = b"z".to_vec();
+        assert!(region_overlaps_ranges(&merged, &missing));
+
+        let mut completed_left = metapb::Region::default();
+        completed_left.start_key = b"a".to_vec();
+        completed_left.end_key = b"m".to_vec();
+        assert!(!region_overlaps_ranges(&completed_left, &missing));
+    }
+
+    #[test]
+    fn test_overlapping_candidates_without_a_tree_refresh_full_range() {
+        let candidates = vec![
+            candidate(1, b"a".to_vec(), b"n".to_vec(), 10, 10),
+            candidate(2, b"m".to_vec(), b"z".to_vec(), 10, 10),
+        ];
+        assert!(missing_region_ranges(&candidates, b"a", b"z").is_empty());
+        assert!(select_region_tree(candidates, b"a", b"z").is_none());
+    }
+
+    #[test]
+    fn test_replace_equal_index_candidate_with_latest_state() {
+        let mut candidates = vec![candidate(1, b"a".to_vec(), b"z".to_vec(), 10, 10)];
+        let mut replacement = candidate(1, b"a".to_vec(), b"z".to_vec(), 10, 10);
+        replacement.base_segment_id = 100;
+        insert_region_export_candidate(&mut candidates, replacement);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].base_segment_id, 100);
     }
 
     fn replay_fixture(exported_index: u64) -> (CommittedLogBackupMeta, RaftLogBaseline) {

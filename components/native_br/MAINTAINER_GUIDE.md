@@ -389,10 +389,18 @@ Important invariants:
 Committed-log PITR reuses the keyspace restore pipeline through a prebuilt
 temporary rfengine:
 - Committed-log backup is an explicit backup type. Ordinary backup requests do
-  not flush committed-log export or return export positions.
-- A committed-log backup flushes partial export segments, selects one gap-free
-  region tree, and writes one self-contained `CommittedLogBackupMeta` only after
-  its embedded cluster metadata and committed-log manifest are both complete.
+  not request committed-log export or return export positions.
+- A committed-log backup scans one exact Region tree from PD, groups Regions by
+  their reported leader Store, and requests each Region with its ID and range
+  version. A Store exports each matching Region through its current Raft commit
+  index, publishes the partial segment, and returns only states that reached
+  their current commit index. Membership-only epoch changes do not invalidate
+  the request.
+- The coordinator retains completed range coverage. If a Store omits Regions,
+  it rescans PD and exports only current Regions overlapping the remaining
+  gaps. A merge can replace an overlapping completed state; incompatible
+  overlaps force a full-range refresh. The manifest is published only after the
+  collected states select one exact, gap-free Region tree.
 - Restore reads only that committed-log meta. Its embedded `ClusterBackupMeta`
   drives the shared native BR pipeline; the region manifest directly preserves
   each selected `RegionExportState`, including its exact baseline and end

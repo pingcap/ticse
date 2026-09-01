@@ -44,7 +44,8 @@ use crate::{
     restore::RestoreConfig,
     restore_keyspace::{
         OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline, RestoreStep,
-        RestoredKeyspace, RetainFileFilter, restore_captured_online_snapshots, scan_regions,
+        RestoredKeyspace, RetainFileFilter, restore_captured_online_snapshots,
+        scan_keyspace_regions,
     },
 };
 
@@ -465,36 +466,6 @@ async fn prepare_store(
     Ok(())
 }
 
-async fn scan_source_regions(
-    pd_client: &dyn PdClient,
-    keyspace_id: u32,
-) -> Result<Vec<(Region, Peer)>> {
-    let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-    let scanned_regions = scan_regions(pd_client, &start, &end).await?;
-    if scanned_regions.is_empty() {
-        return Err(Error::BackupEmptyForKeyspace(keyspace_id));
-    }
-    let mut region_ids = HashSet::with_capacity(scanned_regions.len());
-    scanned_regions
-        .into_iter()
-        .map(|mut scanned_region| {
-            let region = scanned_region.take_region();
-            let leader = scanned_region.take_leader();
-            if !region_ids.insert(region.get_id()) {
-                return Err(box_err!(
-                    "source Region {} appeared more than once while scanning keyspace {}",
-                    region.get_id(),
-                    keyspace_id
-                ));
-            }
-            if leader.get_id() == 0 {
-                return Err(box_err!("source Region {} has no leader", region.get_id()));
-            }
-            Ok((region, leader))
-        })
-        .collect()
-}
-
 async fn ensure_source_region_boundaries(
     pd_client: &dyn PdClient,
     keyspace_id: u32,
@@ -831,7 +802,8 @@ impl SourceFileRefsFilter<'_> {
         self.deadline.remaining("source file_refs dump")?;
         self.fence.check_healthy()?;
         self.safe_point.check_healthy()?;
-        let regions = scan_source_regions(self.pd_client.as_ref(), self.source_keyspace_id).await?;
+        let regions =
+            scan_keyspace_regions(self.pd_client.as_ref(), self.source_keyspace_id).await?;
         let responses = stream::iter(regions)
             .map(|(region, leader)| self.fetch_region_file_refs(region, leader))
             .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
@@ -963,7 +935,7 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         deadline.remaining("online snapshot capture")?;
         let security_manager = pd_client.get_security_mgr();
         let client = box_try!(security_manager.http_client(hyper::Client::builder()));
-        let regions = runtime.block_on(scan_source_regions(pd_client.as_ref(), source.id))?;
+        let regions = runtime.block_on(scan_keyspace_regions(pd_client.as_ref(), source.id))?;
         let prepared_stores = Arc::new(tokio::sync::Mutex::new(runtime.block_on(
             prepare_current_leader_stores(
                 pd_client.clone(),
@@ -1268,7 +1240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scan_source_regions_paginates_pd_requests() {
+    async fn test_scan_keyspace_regions_paginates_pd_requests() {
         let keyspace_id = 42;
         let region_count = crate::restore_keyspace::SCAN_REGION_BATCH_SIZE + 1;
         let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
@@ -1306,7 +1278,9 @@ mod tests {
                 .unwrap();
         }
 
-        let regions = scan_source_regions(&pd_client, keyspace_id).await.unwrap();
+        let regions = scan_keyspace_regions(&pd_client, keyspace_id)
+            .await
+            .unwrap();
         assert_eq!(regions.len(), region_count);
         assert_eq!(regions.first().unwrap().0.get_start_key(), boundaries[0]);
         assert_eq!(

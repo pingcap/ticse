@@ -1139,10 +1139,12 @@ Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
 - After request validation, the server delegates backup creation to rfstore.
-  Ordinary backup does not flush committed-log export or attach export
-  positions. An explicit committed-log backup lets rfstore flush export and
-  collect positions; failure fails the request, and only positions validated
-  from current rfengine and Region state are attached to store meta.
+  Ordinary backup does not request committed-log export or attach export
+  positions. An explicit committed-log backup supplies Region IDs and range
+  versions;
+  rfstore exports each matching Region through its current Raft commit index,
+  publishes the staged segment, then returns only matching positions that
+  reached their current commit index.
 - WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.

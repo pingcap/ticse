@@ -1047,7 +1047,7 @@ impl Peer {
         ExportAdvance {
             region_id: self.region_id,
             peer_id: self.peer_id(),
-            durable_commit_index,
+            commit_index: durable_commit_index,
         }
     }
 
@@ -2342,28 +2342,11 @@ impl Peer {
                 .ok()
                 .flatten()
         });
-        if let Some(current) = current.filter(|current| {
-            current.region_id == state.region_id
-                && current.epoch_version == state.epoch_version
-                && current.start_key == state.start_key
-                && current.end_key == state.end_key
-                && current.exported_index >= state.exported_index
-        }) {
-            if current.base_segment_id == 0 && current.exported_index > state.exported_index {
-                return None;
-            }
-            if export_state_is_valid(&current, self.region(), truncated_index) {
-                if pending.is_some() {
-                    if let Err(err) =
-                        apply_export_state(&ctx.global.engines.raft, self.peer_id(), &current)
-                    {
-                        error!("failed to apply pending raft log export state";
-                            "tag" => self.tag(), "err" => ?err);
-                        return None;
-                    }
-                }
-                return Some(current);
-            }
+        if current
+            .as_ref()
+            .is_some_and(|current| current.exported_index > state.exported_index)
+        {
+            return None;
         }
 
         if let Err(err) = apply_export_state(&ctx.global.engines.raft, self.peer_id(), &state) {
@@ -2386,9 +2369,6 @@ impl Peer {
         ctx: &mut RaftContext,
         state: RegionExportState,
     ) -> bool {
-        if !self.is_leader() {
-            return false;
-        }
         let Some(state) = self.install_raft_log_export_state(ctx, state) else {
             return false;
         };
@@ -2442,9 +2422,6 @@ impl Peer {
     }
 
     pub(crate) fn on_raft_log_export_state(&mut self, ctx: &mut RaftContext, msg: &RaftMessage) {
-        if msg.get_from_peer().id != self.leader_id() {
-            return;
-        }
         let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
             &msg.extra_ctx[RAFT_LOG_EXPORT_STATE_PREFIX.len()..],
         ) else {

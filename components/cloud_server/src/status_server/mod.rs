@@ -68,8 +68,8 @@ use rfenginepb::CommittedLogBackupMeta;
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
-        TERM_KEY,
+        Callback, CasualMessage, CommittedLogBackupRequest, RAFT_INIT_LOG_INDEX,
+        RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg, TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
@@ -3358,19 +3358,19 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let cluster_id = match serde_json::from_slice(&body) {
-            Ok(cluster_id) => cluster_id,
+        let backup_request: CommittedLogBackupRequest = match serde_json::from_slice(&body) {
+            Ok(backup_request) => backup_request,
             Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
         };
-        let store_id = match Self::validate_backup_cluster_id(&ctx.rfengine, cluster_id) {
-            Ok(store_id) => store_id,
-            Err(response) => return Ok(response),
-        };
+        let store_id =
+            match Self::validate_backup_cluster_id(&ctx.rfengine, backup_request.cluster_id) {
+                Ok(store_id) => store_id,
+                Err(response) => return Ok(response),
+            };
         Ok(
             match rfstore::store::collect_committed_log_export_states(
-                &ctx.rfengine,
                 ctx.router.clone(),
-                ctx.region_info_accessor.clone(),
+                backup_request.regions,
             )
             .await
             {

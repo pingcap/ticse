@@ -498,13 +498,15 @@ Optional committed-log export.
   entries-only `RaftEntrySegment`, then publishes the main segment containing
   their IDs and compression types. A publish freezes only that group while
   later `Advance` tasks stage the next one. A full group publishes automatically;
-  committed-log backup explicitly flushes the current partial group.
-- `Flush` is a barrier for every `Advance` the export worker handled before
-  it. If a publish is already active and later advances have staged another
-  partial segment, the callback waits for that segment to be published and
-  accepted by its owning Peer as well. A failed active publish fails only the
-  callbacks waiting on that publish; callbacks covering a later staged segment
-  remain queued behind the retry.
+  committed-log backup explicitly publishes the current partial group.
+- A committed-log backup request names Regions by ID and range version;
+  membership-only epoch changes do not invalidate it. `ExportCommittedLogs`
+  resolves every matching local Peer and exports through its current Raft
+  commit index before publishing the partial segment. If a publish is already
+  active and this operation stages another partial segment, its callback waits
+  for that segment to be published and accepted by its owning Peer as well. The
+  response returns only requested states that still match their ID and range
+  version and reached their current commit index.
 - Region preparation runs serially on the export worker. Segment and data-file
   PUTs run as an async DFS job, so neither path blocks the Raft loop.
 - Segment objects are garbage-collected by an external service. The exporter
@@ -528,11 +530,18 @@ Optional committed-log export.
   avoids both a continuity gap and log refetching. Restore selects the greatest
   eligible baseline index in the base segment. Other advances never rebuild
   the same snapshot solely because the byte count remains over the limit.
-- Published export state is propagated to followers. Planned leader transfer
-  also carries it in the pre-transfer request, and the target applies it before
-  acknowledging the transfer.
+- Any local Peer, including a follower, can install a published export state
+  and propagate it to the other Peers. Receivers accept propagation from any
+  member. Only a state whose `exported_index` is lower than the locally known
+  value is discarded; an equal-index state may replace the stored artifact.
+  Planned leader transfer also carries export state in the pre-transfer request,
+  and the target applies it before acknowledging the transfer.
+- Do not use the in-memory Raft role as the coordinator for export state. Role
+  observations are not a reliable ordering authority when the coordination
+  information does not enter the Raft log; monotonic `exported_index` is the
+  cross-Peer arbitration rule instead.
 - The rfstore backup interface owns the store request type, underlying engine
-  backup, committed-log flush, and export-state collection. The rfengine backup
+  backup, committed-log export, and export-state collection. The rfengine backup
   task has no committed-log mode or export-state knowledge.
 - The complete dependency set is the union of `dependency_objects` and the
   snapshot objects directly referenced by the baseline. These two sources

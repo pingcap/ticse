@@ -290,8 +290,9 @@ pub enum StoreMsg {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     },
-    FlushRaftLogExport {
-        callback: Box<dyn FnOnce(crate::Result<()>) + Send>,
+    ExportCommittedLogs {
+        regions: Vec<super::CommittedLogBackupRegion>,
+        callback: Box<dyn FnOnce(crate::Result<Vec<rfenginepb::RegionExportState>>) + Send>,
     },
     ApplyResult {
         region_id: u64,

@@ -1571,7 +1571,7 @@ impl RaftIdleWorker {
                             "failed to schedule idle peer raft log export";
                             "region_id" => advance.region_id,
                             "peer_id" => advance.peer_id,
-                            "commit_index" => advance.durable_commit_index,
+                            "commit_index" => advance.commit_index,
                             "err" => ?err,
                         );
                     }
