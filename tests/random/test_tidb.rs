@@ -1031,6 +1031,7 @@ async fn connect_tidb_impl(
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
+        .acquire_timeout(Duration::from_secs(60))
         .connect_with(opts)
         .await
         .unwrap()
