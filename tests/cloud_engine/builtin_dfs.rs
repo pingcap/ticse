@@ -8,7 +8,7 @@ use kvengine::dfs::{Dfs, FileType, Options};
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, ServerClusterBuilder, alloc_node_id_vec};
 use tikv::config::TikvConfig;
-use tikv_util::info;
+use tikv_util::{info, sys::SysQuota};
 use tokio::runtime::Runtime;
 
 /// Test context for BuiltinDfs integration tests.
@@ -24,10 +24,18 @@ struct BuiltinDfsTestContext {
 impl BuiltinDfsTestContext {
     /// Create a new test context with a cluster and BuiltinDfs client.
     fn new() -> Self {
+        Self::new_with_read_byte_limit(None)
+    }
+
+    fn new_with_read_byte_limit(max_in_flight_bytes: Option<u64>) -> Self {
         // Start a cluster with builtin DFS
         let nodes = alloc_node_id_vec(1);
-        let cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf: &mut TikvConfig| {
+        let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
             conf.dfs.s3_endpoint = "local".to_string();
+            if let Some(max_in_flight_bytes) = max_in_flight_bytes {
+                conf.kvengine.dfs_load_memory_ratio =
+                    max_in_flight_bytes as f64 / SysQuota::memory_limit_in_bytes().max(1) as f64;
+            }
         })
         .pd_server_cnt(1)
         .build();
@@ -61,11 +69,15 @@ impl BuiltinDfsTestContext {
 
     /// Create a file via BuiltinDfs and wait for it to be written.
     fn create_file(&self, file_id: u64, file_data: &[u8]) {
+        self.create_file_with_opts(file_id, file_data, self.opts);
+    }
+
+    fn create_file_with_opts(&self, file_id: u64, file_data: &[u8], opts: Options) {
         info!("Creating file {} with {} bytes", file_id, file_data.len());
         self.runtime
             .block_on(
                 self.builtin_dfs
-                    .create(file_id, Bytes::from(file_data.to_vec()), self.opts),
+                    .create(file_id, Bytes::from(file_data.to_vec()), opts),
             )
             .expect("Failed to create file via BuiltinDfs");
 
@@ -200,6 +212,86 @@ fn test_builtin_dfs_streamed_full_and_range_read() {
         .block_on(ctx.builtin_dfs.read_file(file_id, range_opts))
         .expect("Failed to read file range via BuiltinDfs");
     assert_eq!(range_data.as_ref(), &file_data[start_off..end_off]);
+
+    // Explicit ranges are admitted from their requested length without a
+    // separate size lookup, while a range past EOF remains a bad request.
+    let invalid_range_url = format!(
+        "http://{}/dfs/{}?file_type={}&start_off=0&end_off={}",
+        ctx.status_addr,
+        file_id,
+        FileType::Sst.suffix(),
+        file_data.len() + 1,
+    );
+    let response = ctx.http_get(&invalid_range_url);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let empty_range_past_eof_url = format!(
+        "http://{}/dfs/{}?file_type={}&start_off={}&end_off={}",
+        ctx.status_addr,
+        file_id,
+        FileType::Sst.suffix(),
+        file_data.len() + 1,
+        file_data.len() + 1,
+    );
+    let response = ctx.http_get(&empty_range_past_eof_url);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    ctx.stop();
+}
+
+#[test]
+fn test_builtin_dfs_byte_admission_rejects_oversized_and_allows_range() {
+    let byte_limit = 1024 * 1024;
+    let ctx = BuiltinDfsTestContext::new_with_read_byte_limit(Some(byte_limit as u64));
+    let file_id = 12347u64;
+    let file_data = vec![42; byte_limit * 2];
+    ctx.create_file(file_id, &file_data);
+
+    // A full read larger than the complete byte budget is rejected before the
+    // source buffer is allocated.
+    let full_read_url = format!(
+        "http://{}/dfs/{}?file_type={}",
+        ctx.status_addr,
+        file_id,
+        FileType::Sst.suffix()
+    );
+    let response = ctx.http_get(&full_read_url);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // A range from the same file is charged by its range length and succeeds.
+    let range_end = (byte_limit / 2) as u64;
+    let range_opts = ctx.opts.with_end_off(range_end);
+    let range_data = ctx
+        .runtime
+        .block_on(ctx.builtin_dfs.read_file(file_id, range_opts))
+        .expect("Failed to read admitted file range via BuiltinDfs");
+    assert_eq!(range_data.as_ref(), &file_data[..byte_limit / 2]);
+
+    // Txn chunk range parameters are ignored by the read path, so even a tiny
+    // requested range must be charged by the complete chunk size.
+    let txn_chunk_id = 12348u64;
+    let txn_opts = ctx.opts.with_type(FileType::TxnChunk);
+    ctx.create_file_with_opts(txn_chunk_id, &file_data, txn_opts);
+    let txn_range_url = format!(
+        "http://{}/dfs/{}?file_type={}&start_off=0&end_off=1",
+        ctx.status_addr,
+        txn_chunk_id,
+        FileType::TxnChunk.suffix()
+    );
+    let response = ctx.http_get(&txn_range_url);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Range validation happens before admission, so an out-of-file range
+    // remains a bad request even when its length exceeds the byte budget.
+    let invalid_range_url = format!(
+        "http://{}/dfs/{}?file_type={}&start_off=0&end_off={}",
+        ctx.status_addr,
+        file_id,
+        FileType::Sst.suffix(),
+        file_data.len() + byte_limit,
+    );
+    let response = ctx.http_get(&invalid_range_url);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     ctx.stop();
 }

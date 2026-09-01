@@ -1606,12 +1606,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             reverse_scan,
                             key_only,
                             false,
+                            false,
                             start_key,
                             end_key,
                         )?
                     } else {
                         snap_store
-                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
+                            .scanner_async(reverse_scan, key_only, false, false, start_key, end_key)
                             .await?
                     };
                     let res = txn::scan_with_reschedule(
@@ -2282,6 +2283,10 @@ impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
     fn ext(&self) -> Self::Ext<'_> {
         TxnTestSnapshotExt(&self.txn_ext)
     }
+
+    fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+        self.snapshot.get_kvengine_snap()
+    }
 }
 
 pub struct TxnTestSnapshotExt<'a>(&'a Arc<TxnExt>);
@@ -2826,7 +2831,8 @@ mod tests {
         time::Duration,
     };
 
-    use api_version::ApiV2;
+    use api_version::{ApiV1, ApiV2};
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use collections::HashMap;
     use cpu_time::ThreadTime;
     use engine_traits::CF_DEFAULT;
@@ -4143,7 +4149,9 @@ mod tests {
                 })
                 .collect(),
         );
-        let scanner = snap_store.scanner(false, false, false, None, None).unwrap();
+        let scanner = snap_store
+            .scanner(false, false, false, false, None, None)
+            .unwrap();
         let (result_tx, result_rx) = channel();
 
         // The upper scan loop owns this one-next cadence, so it must yield
@@ -6773,6 +6781,7 @@ mod tests {
             start_ts: TimeStamp,
             wait_info: KeyLockWaitInfo,
             is_first_lock: bool,
+            is_lock_upgrade: bool,
             timeout: Option<WaitTimeout>,
             cancel_callback: CancellationCallback,
             diag_ctx: DiagnosticContext,
@@ -6813,6 +6822,7 @@ mod tests {
             start_ts: TimeStamp,
             wait_info: KeyLockWaitInfo,
             is_first_lock: bool,
+            is_lock_upgrade: bool,
             timeout: Option<WaitTimeout>,
             cancel_callback: CancellationCallback,
             diag_ctx: DiagnosticContext,
@@ -6827,6 +6837,7 @@ mod tests {
                     start_ts,
                     wait_info,
                     is_first_lock,
+                    is_lock_upgrade,
                     timeout,
                     cancel_callback,
                     diag_ctx,
@@ -6880,6 +6891,7 @@ mod tests {
             _start_ts: TimeStamp,
             _wait_info: KeyLockWaitInfo,
             _is_first_lock: bool,
+            _is_lock_upgrade: bool,
             _timeout: Option<WaitTimeout>,
             _cancel_callback: CancellationCallback,
             _diag_ctx: DiagnosticContext,
@@ -7097,6 +7109,7 @@ mod tests {
                 start_ts,
                 wait_info,
                 is_first_lock,
+                is_lock_upgrade,
                 timeout,
                 cancel_callback,
                 diag_ctx,
@@ -7117,7 +7130,8 @@ mod tests {
                         hash: Key::from_raw(&k).gen_hash(),
                     }
                 );
-                assert_eq!(is_first_lock, true);
+                assert!(is_first_lock);
+                assert!(!is_lock_upgrade);
                 assert_eq!(timeout, Some(WaitTimeout::Millis(100)));
             }
 
@@ -8759,11 +8773,14 @@ mod tests {
     #[test]
     fn test_in_memory_pessimistic_lock_persists_shared_lock() {
         let txn_ext = Arc::new(TxnExt::default());
-        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
-            .pipelined_pessimistic_lock(true)
-            .in_memory_pessimistic_lock(true)
-            .build_for_txn(txn_ext.clone())
-            .unwrap();
+        let mut storage = TestStorageBuilder::<_, _, ApiV1>::from_engine_and_lock_mgr(
+            TestKvEngine::new().unwrap(),
+            MockLockManager::new(),
+        )
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(true)
+        .build_for_txn(txn_ext.clone())
+        .unwrap();
         let (tx, rx) = channel();
 
         let key = Key::from_raw(b"shared-k");
@@ -8792,7 +8809,7 @@ mod tests {
         assert!(txn_ext.pessimistic_locks.read().get(&key).is_none());
 
         let snapshot = storage.engine.snapshot(Default::default()).unwrap();
-        let mut reader = mvcc::MvccReader::new(snapshot, None, true);
+        let mut reader = mvcc::SnapshotReader::new(TimeStamp::zero(), snapshot, true);
         let mut shared_locks = reader
             .load_lock(&key)
             .unwrap()
