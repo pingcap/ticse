@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crossbeam::channel::TrySendError;
+use crossbeam::channel::SendError;
 use kvproto::{
     errorpb, metapb,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
@@ -149,15 +149,18 @@ impl RaftRouter {
     }
 
     pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
-        match self.peer_sender.try_send((id, Box::new(msg))) {
+        match self.peer_sender.send((id, Box::new(msg))) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                CHANNEL_FULL_COUNTER_VEC
-                    .with_label_values(&["normal"])
-                    .inc();
-                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.inc();
-            }
-            Err(TrySendError::Disconnected(_)) => {
+            // TODO: uncomment this when we cherry-pick tidbcloud/cloud-storage-engine#5316
+            //
+            // Err(TrySendError::Full(_)) => {
+            //     CHANNEL_FULL_COUNTER_VEC
+            //         .with_label_values(&["normal"])
+            //         .inc();
+            //     RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.inc();
+            // }
+            // Err(TrySendError::Disconnected(_)) => {
+            Err(SendError(_)) => {
                 RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.disconnected.inc();
             }
         }
