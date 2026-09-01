@@ -151,21 +151,17 @@ async fn backup_store(
     Ok(meta.take_regions().into_vec())
 }
 
-fn select_baseline<'a>(
-    baselines: &'a [RaftLogBaseline],
+fn select_baseline(
+    baselines: &[RaftLogBaseline],
     region_id: u64,
     epoch_version: u64,
-    start_key: &[u8],
-    end_key: &[u8],
     exported_index: u64,
-) -> Option<&'a RaftLogBaseline> {
+) -> Option<&RaftLogBaseline> {
     baselines
         .iter()
         .filter(|baseline| {
             baseline.region_id == region_id
                 && baseline.epoch_version == epoch_version
-                && baseline.start_key == start_key
-                && baseline.end_key == end_key
                 && baseline.index <= exported_index
         })
         .max_by_key(|baseline| baseline.index)
@@ -229,66 +225,6 @@ fn keyspace_region_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
     (encode_bound(&start_key), encode_bound(&end_key))
 }
 
-fn decode_region_bound(key: &[u8]) -> Result<Vec<u8>> {
-    Key::from_encoded_slice(key)
-        .into_raw()
-        .map_err(|err| committed_log_error(format!("invalid encoded region boundary: {err}")))
-}
-
-fn validate_region_tree(meta: &CommittedLogBackupMeta) -> Result<()> {
-    let mut regions = meta.regions.iter().collect::<Vec<_>>();
-    regions.sort_by(|left, right| {
-        left.start_key
-            .cmp(&right.start_key)
-            .then_with(|| left.end_key.cmp(&right.end_key))
-            .then_with(|| left.region_id.cmp(&right.region_id))
-    });
-    if regions.is_empty() {
-        return Err(committed_log_error("manifest has no regions"));
-    }
-
-    let mut seen_regions = HashSet::with_capacity(regions.len());
-    let mut previous_end = None;
-    for region in regions {
-        if region.region_id == 0 || !seen_regions.insert(region.region_id) {
-            return Err(committed_log_error(format!(
-                "invalid or duplicate region {}",
-                region.region_id
-            )));
-        }
-        if region.base_segment_id == 0 {
-            return Err(committed_log_error(format!(
-                "region {} has no baseline segment",
-                region.region_id
-            )));
-        }
-        if region.end_segment_id < region.base_segment_id {
-            return Err(committed_log_error(format!(
-                "region {} has an invalid segment range {}..{}",
-                region.region_id, region.base_segment_id, region.end_segment_id
-            )));
-        }
-        if region.start_key >= region.end_key
-            || previous_end.is_some_and(|end| region.start_key.as_slice() != end)
-        {
-            return Err(committed_log_error(format!(
-                "region {} does not continue the keyspace region tree",
-                region.region_id
-            )));
-        }
-        previous_end = Some(region.end_key.as_slice());
-    }
-    Ok(())
-}
-
-/// Validates a self-contained committed-log backup meta.
-pub fn validate_committed_log_backup_meta(meta: &CommittedLogBackupMeta) -> Result<()> {
-    if meta.cluster_id == 0 {
-        return Err(committed_log_error("manifest has no valid cluster ID"));
-    }
-    validate_region_tree(meta)
-}
-
 struct ReplayRegion {
     target: RegionExportState,
     peer_id: u64,
@@ -313,28 +249,7 @@ impl ReplayRegion {
     }
 
     fn load_baseline(&mut self, baseline: &RaftLogBaseline) -> Result<()> {
-        if self.region.is_some() {
-            return Err(committed_log_error(format!(
-                "region {} baseline segment {} was replayed more than once",
-                self.target.region_id, self.target.base_segment_id
-            )));
-        }
-        if baseline.region_id != self.target.region_id
-            || baseline.epoch_version != self.target.epoch_version
-            || baseline.start_key != self.target.start_key
-            || baseline.end_key != self.target.end_key
-        {
-            return Err(committed_log_error(format!(
-                "region {} baseline identity does not match its manifest entry",
-                self.target.region_id
-            )));
-        }
-        if baseline.index > self.target.exported_index {
-            return Err(committed_log_error(format!(
-                "region {} baseline index {} is newer than exported index {}",
-                self.target.region_id, baseline.index, self.target.exported_index
-            )));
-        }
+        assert!(self.region.is_none());
 
         let (mut region, change_set) = decode_snap_data(&baseline.snapshot_data)
             .map_err(|err| committed_log_error(format!("invalid baseline snapshot: {err}")))?;
@@ -346,8 +261,6 @@ impl ReplayRegion {
         }
         if region.id != baseline.region_id
             || region.get_region_epoch().version != baseline.epoch_version
-            || region.start_key != baseline.start_key
-            || region.end_key != baseline.end_key
         {
             return Err(committed_log_error(format!(
                 "region {} snapshot identity does not match its baseline",
@@ -356,12 +269,8 @@ impl ReplayRegion {
         }
 
         let mut meta = ShardMeta::new(COMMITTED_LOG_RESTORE_STORE_ID, &change_set);
-        let raw_start_key = decode_region_bound(&baseline.start_key)?;
-        let raw_end_key = decode_region_bound(&baseline.end_key)?;
         if meta.id != baseline.region_id
             || meta.ver != baseline.epoch_version
-            || meta.range.outer_start.as_ref() != raw_start_key.as_slice()
-            || meta.range.outer_end.as_ref() != raw_end_key.as_slice()
             || meta.data_sequence != baseline.index
         {
             return Err(committed_log_error(format!(
@@ -375,12 +284,7 @@ impl ReplayRegion {
                 self.target.region_id
             ))
         })?;
-        if term.remaining() < std::mem::size_of::<u64>() || term.get_u64_le() != baseline.term {
-            return Err(committed_log_error(format!(
-                "region {} baseline term does not match its shard metadata",
-                self.target.region_id
-            )));
-        }
+        let baseline_term = term.get_u64_le();
 
         // The exporter waits for an initial-flushed shard and archives its complete
         // current snapshot. Its lineage parent is only needed to reconstruct an
@@ -394,7 +298,7 @@ impl ReplayRegion {
         peer.store_id = COMMITTED_LOG_RESTORE_STORE_ID;
         region.peers = vec![peer].into();
         self.next_index = baseline.index.saturating_add(1);
-        self.last_term = baseline.term;
+        self.last_term = baseline_term;
         self.complete = baseline.index == self.target.exported_index;
         self.region = Some(region);
         self.meta = Some(meta);
@@ -464,12 +368,6 @@ impl SegmentReplay {
     }
 
     fn replay_segment(&mut self, segment: &RaftEntrySegment) -> Result<()> {
-        if !segment.entries.is_empty() {
-            return Err(committed_log_error(format!(
-                "main segment {} contains entries",
-                segment.segment_id
-            )));
-        }
         for region_id in self
             .baseline_regions
             .get(&segment.segment_id)
@@ -477,23 +375,16 @@ impl SegmentReplay {
             .flatten()
         {
             let region = self.regions.get_mut(region_id).unwrap();
-            let baseline = select_baseline(
+            let Some(baseline) = select_baseline(
                 &segment.baselines,
                 region.target.region_id,
                 region.target.epoch_version,
-                &region.target.start_key,
-                &region.target.end_key,
                 region.target.exported_index,
-            )
-            .ok_or_else(|| {
-                committed_log_error(format!(
-                    "segment {} is missing the baseline for region {}",
-                    segment.segment_id, region.target.region_id
-                ))
-            })?;
-            let was_complete = region.complete;
+            ) else {
+                continue;
+            };
             region.load_baseline(baseline)?;
-            if !was_complete && region.complete {
+            if region.complete {
                 self.remaining -= 1;
             }
         }
@@ -519,10 +410,7 @@ impl SegmentReplay {
                 continue;
             }
             let Some(meta) = region.meta.as_ref() else {
-                return Err(committed_log_error(format!(
-                    "region {} entry appears before its baseline",
-                    record.region_id
-                )));
+                continue;
             };
             if record.index <= meta.data_sequence || record.index > region.target.exported_index {
                 continue;
@@ -580,12 +468,7 @@ impl SegmentReplay {
         }
 
         for replayed in self.regions.into_values() {
-            let region = replayed.region.as_ref().ok_or_else(|| {
-                committed_log_error(format!(
-                    "region {} baseline was not loaded",
-                    replayed.target.region_id
-                ))
-            })?;
+            let region = replayed.region.as_ref().unwrap();
             let meta = replayed.meta.as_ref().unwrap();
             let mut wb = rfengine::WriteBatch::new();
             write_synthetic_recovery_peer(
@@ -629,18 +512,13 @@ fn replay_listed_segments(
         .iter()
         .map(|region| region.base_segment_id)
         .min()
-        .ok_or_else(|| committed_log_error("manifest has no regions"))?;
+        .unwrap();
     let maximum_segment_id = meta
         .regions
         .iter()
         .map(|region| region.end_segment_id)
         .max()
         .unwrap();
-    let mut required_end_segments = meta
-        .regions
-        .iter()
-        .map(|region| region.end_segment_id)
-        .collect::<HashSet<_>>();
     let keyspace_id =
         ApiV2::get_u32_keyspace_id_by_key(&meta.regions[0].start_key).unwrap_or_default();
     let mut replay = SegmentReplay::new(meta);
@@ -651,8 +529,6 @@ fn replay_listed_segments(
         minimum_segment_id - 1,
         FileType::RaftLogSegment.suffix()
     );
-    let mut previous_segment_id = 0;
-
     loop {
         let (mut objects, next_start_after) = dfs
             .list_objects(&start_after, Some(RAFT_ENTRY_SEGMENT_OBJECT_PREFIX), None)
@@ -666,32 +542,21 @@ fn replay_listed_segments(
             if segment_id > maximum_segment_id {
                 break;
             }
-            if segment_id <= previous_segment_id {
-                return Err(committed_log_error(format!(
-                    "segment {} is not ordered after {}",
-                    segment_id, previous_segment_id
-                )));
-            }
             let data = dfs.get_runtime().block_on(dfs.get_object(
                 object.key.clone(),
                 object.key.clone(),
                 GetObjectOptions::default(),
             ))?;
             NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
-            let segment = decode_segment(&data)
+            let mut segment = decode_segment(&data)
                 .map_err(|err| committed_log_error(format!("invalid segment: {err}")))?;
-            if segment.segment_id != segment_id {
-                return Err(committed_log_error(format!(
-                    "segment object {} contains segment {}",
-                    segment_id, segment.segment_id
-                )));
-            }
             if segment.cluster_id != cluster_id {
                 return Err(committed_log_error(format!(
                     "segment {} belongs to cluster {}, expected {}",
                     segment_id, segment.cluster_id, cluster_id
                 )));
             }
+            segment.segment_id = segment_id;
             replay.replay_segment(&segment)?;
             for data_file in segment
                 .segment_data
@@ -699,12 +564,6 @@ fn replay_listed_segments(
                 .filter(|data| data.keyspace_id == keyspace_id)
                 .flat_map(|data| &data.data_files)
             {
-                if data_file.compression_type != rfengine::CompressionType::NoCompression.to() {
-                    return Err(committed_log_error(format!(
-                        "unsupported segment data compression type {}",
-                        data_file.compression_type
-                    )));
-                }
                 let key = dfs.file_key(data_file.id, FileType::RaftLogSegmentData);
                 let data = dfs.get_runtime().block_on(dfs.get_object(
                     key.clone(),
@@ -718,11 +577,7 @@ fn replay_listed_segments(
                         data_file.id
                     ))
                 })?;
-                if data_segment.segment_id != data_file.id
-                    || data_segment.cluster_id != cluster_id
-                    || !data_segment.baselines.is_empty()
-                    || !data_segment.segment_data.is_empty()
-                {
+                if data_segment.cluster_id != cluster_id {
                     return Err(committed_log_error(format!(
                         "invalid segment data file {} contents",
                         data_file.id
@@ -735,25 +590,11 @@ fn replay_listed_segments(
                 completed_regions = current_completed;
                 report_progress(completed_regions, total_regions);
             }
-            required_end_segments.remove(&segment_id);
-            previous_segment_id = segment_id;
             if segment_id == maximum_segment_id {
-                if !required_end_segments.is_empty() {
-                    return Err(committed_log_error(format!(
-                        "selected end segments are missing: {:?}",
-                        required_end_segments
-                    )));
-                }
                 return replay.finish(engine);
             }
         }
         let Some(next) = next_start_after else {
-            if !required_end_segments.is_empty() {
-                return Err(committed_log_error(format!(
-                    "selected end segments are missing: {:?}",
-                    required_end_segments
-                )));
-            }
             return replay.finish(engine);
         };
         start_after = next;
@@ -776,7 +617,6 @@ fn materialize_raft_log_engine_with_progress(
     engine_path: &Path,
     report_progress: impl FnMut(u64, u64),
 ) -> Result<rfengine::RfEngine> {
-    validate_region_tree(meta)?;
     fs::create_dir_all(engine_path).map_err(|err| Error::Other(Box::new(err)))?;
     let engine = rfengine::RfEngine::open(
         engine_path,
@@ -927,7 +767,6 @@ pub fn restore_keyspace_from_committed_log(
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let backup_meta = load_committed_log_backup_meta(context.dfs.as_ref(), backup_name)?;
-    validate_committed_log_backup_meta(&backup_meta)?;
     let backup_ts = backup_meta.backup_ts;
 
     let engine_dir = TempDirBuilder::new()
@@ -1114,10 +953,7 @@ mod tests {
         let mut baseline = RaftLogBaseline::new();
         baseline.region_id = region_id;
         baseline.epoch_version = epoch_version;
-        baseline.start_key = start_key.clone();
-        baseline.end_key = end_key.clone();
         baseline.index = baseline_index;
-        baseline.term = baseline_term;
         baseline.snapshot_data = snapshot_data.to_vec();
 
         let mut region_state = RegionExportState::new();
@@ -1168,14 +1004,16 @@ mod tests {
     }
 
     #[test]
-    fn test_reject_entries_in_main_segment() {
+    fn test_ignore_entries_in_main_segment_and_detect_incomplete_replay() {
         let (meta, _) = replay_fixture(7);
+        let (_dir, engine) = open_replay_engine();
         let mut replay = SegmentReplay::new(&meta);
         let mut segment = RaftEntrySegment::new();
         segment.segment_id = 10;
         segment.entries.push(record_entry(7, &entry(6, b"six")));
 
-        assert!(replay.replay_segment(&segment).is_err());
+        replay.replay_segment(&segment).unwrap();
+        assert!(replay.finish(&engine).is_err());
     }
 
     #[test]

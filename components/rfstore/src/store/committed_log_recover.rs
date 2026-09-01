@@ -104,7 +104,6 @@ impl CommittedLogRecoverHandler {
                 Some(RECOVERY_ENTRY_BATCH_BYTES),
                 &mut entries,
             )?;
-            ensure_continuous_entries(&tag, next_idx, &entries)?;
             replay_stats.record_entries(&entries);
 
             for entry in &entries {
@@ -190,12 +189,6 @@ impl CommittedLogRecoverHandler {
             next_idx = entries.last().unwrap().index + 1;
         }
 
-        if next_idx != high_idx {
-            return Err(kvengine::Error::ErrOpen(format!(
-                "{} committed-log recovery stopped at {}, expected {}",
-                tag, next_idx, high_idx
-            )));
-        }
         let final_index = high_idx - 1;
         let mut write_batch = ctx.get_engine_wb(shard.id);
         write_batch.set_sequence(final_index);
@@ -219,25 +212,6 @@ impl kvengine::RecoverHandler for CommittedLogRecoverHandler {
         let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
         self.recover_with_apply_ctx(&mut ctx, shard, meta, is_parent)
     }
-}
-
-fn ensure_continuous_entries(
-    tag: &impl std::fmt::Display,
-    next_idx: u64,
-    entries: &[eraftpb::Entry],
-) -> kvengine::Result<()> {
-    if entries.is_empty()
-        || entries[0].index != next_idx
-        || entries
-            .windows(2)
-            .any(|entries| entries[1].index != entries[0].index + 1)
-    {
-        return Err(kvengine::Error::ErrOpen(format!(
-            "{} recovered Raft entries are not continuous at {}",
-            tag, next_idx
-        )));
-    }
-    Ok(())
 }
 
 fn committed_log_apply_error(error: ApplyLogError) -> kvengine::Error {

@@ -47,8 +47,6 @@ pub struct CommittedLogStorageStats {
 struct BaselineSelector {
     region_id: u64,
     epoch_version: u64,
-    start_key: Vec<u8>,
-    end_key: Vec<u8>,
     exported_index: u64,
 }
 
@@ -57,8 +55,6 @@ impl From<&RegionExportState> for BaselineSelector {
         Self {
             region_id: state.region_id,
             epoch_version: state.epoch_version,
-            start_key: state.start_key.clone(),
-            end_key: state.end_key.clone(),
             exported_index: state.exported_index,
         }
     }
@@ -135,8 +131,6 @@ fn summarize_base_segment(
             &segment.baselines,
             selector.region_id,
             selector.epoch_version,
-            &selector.start_key,
-            &selector.end_key,
             selector.exported_index,
         )
         .ok_or_else(|| {
@@ -373,8 +367,6 @@ mod tests {
         let mut baseline = RaftLogBaseline::new();
         baseline.region_id = region_id;
         baseline.epoch_version = epoch_version;
-        baseline.start_key = region.start_key.clone();
-        baseline.end_key = region.end_key.clone();
         baseline.index = index;
         baseline.snapshot_data = encode_snap_data(&region, &shard_meta.to_change_set()).to_vec();
         baseline
@@ -384,8 +376,6 @@ mod tests {
         BaselineSelector {
             region_id,
             epoch_version,
-            start_key: b"a".to_vec(),
-            end_key: b"z".to_vec(),
             exported_index,
         }
     }

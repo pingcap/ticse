@@ -4356,10 +4356,7 @@ pub struct RaftLogBaseline {
     // message fields
     pub region_id: u64,
     pub epoch_version: u64,
-    pub start_key: ::std::vec::Vec<u8>,
-    pub end_key: ::std::vec::Vec<u8>,
     pub index: u64,
-    pub term: u64,
     pub snapshot_data: ::std::vec::Vec<u8>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -4407,59 +4404,7 @@ impl RaftLogBaseline {
         self.epoch_version = v;
     }
 
-    // bytes start_key = 3;
-
-
-    pub fn get_start_key(&self) -> &[u8] {
-        &self.start_key
-    }
-    pub fn clear_start_key(&mut self) {
-        self.start_key.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_start_key(&mut self, v: ::std::vec::Vec<u8>) {
-        self.start_key = v;
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_start_key(&mut self) -> &mut ::std::vec::Vec<u8> {
-        &mut self.start_key
-    }
-
-    // Take field
-    pub fn take_start_key(&mut self) -> ::std::vec::Vec<u8> {
-        ::std::mem::replace(&mut self.start_key, ::std::vec::Vec::new())
-    }
-
-    // bytes end_key = 4;
-
-
-    pub fn get_end_key(&self) -> &[u8] {
-        &self.end_key
-    }
-    pub fn clear_end_key(&mut self) {
-        self.end_key.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_end_key(&mut self, v: ::std::vec::Vec<u8>) {
-        self.end_key = v;
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_end_key(&mut self) -> &mut ::std::vec::Vec<u8> {
-        &mut self.end_key
-    }
-
-    // Take field
-    pub fn take_end_key(&mut self) -> ::std::vec::Vec<u8> {
-        ::std::mem::replace(&mut self.end_key, ::std::vec::Vec::new())
-    }
-
-    // uint64 index = 5;
+    // uint64 index = 3;
 
 
     pub fn get_index(&self) -> u64 {
@@ -4474,22 +4419,7 @@ impl RaftLogBaseline {
         self.index = v;
     }
 
-    // uint64 term = 6;
-
-
-    pub fn get_term(&self) -> u64 {
-        self.term
-    }
-    pub fn clear_term(&mut self) {
-        self.term = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_term(&mut self, v: u64) {
-        self.term = v;
-    }
-
-    // bytes snapshot_data = 7;
+    // bytes snapshot_data = 4;
 
 
     pub fn get_snapshot_data(&self) -> &[u8] {
@@ -4540,26 +4470,13 @@ impl ::protobuf::Message for RaftLogBaseline {
                     self.epoch_version = tmp;
                 },
                 3 => {
-                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.start_key)?;
-                },
-                4 => {
-                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.end_key)?;
-                },
-                5 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
                     self.index = tmp;
                 },
-                6 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint64()?;
-                    self.term = tmp;
-                },
-                7 => {
+                4 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.snapshot_data)?;
                 },
                 _ => {
@@ -4580,20 +4497,11 @@ impl ::protobuf::Message for RaftLogBaseline {
         if self.epoch_version != 0 {
             my_size += ::protobuf::rt::value_size(2, self.epoch_version, ::protobuf::wire_format::WireTypeVarint);
         }
-        if !self.start_key.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(3, &self.start_key);
-        }
-        if !self.end_key.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(4, &self.end_key);
-        }
         if self.index != 0 {
-            my_size += ::protobuf::rt::value_size(5, self.index, ::protobuf::wire_format::WireTypeVarint);
-        }
-        if self.term != 0 {
-            my_size += ::protobuf::rt::value_size(6, self.term, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(3, self.index, ::protobuf::wire_format::WireTypeVarint);
         }
         if !self.snapshot_data.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(7, &self.snapshot_data);
+            my_size += ::protobuf::rt::bytes_size(4, &self.snapshot_data);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -4607,20 +4515,11 @@ impl ::protobuf::Message for RaftLogBaseline {
         if self.epoch_version != 0 {
             os.write_uint64(2, self.epoch_version)?;
         }
-        if !self.start_key.is_empty() {
-            os.write_bytes(3, &self.start_key)?;
-        }
-        if !self.end_key.is_empty() {
-            os.write_bytes(4, &self.end_key)?;
-        }
         if self.index != 0 {
-            os.write_uint64(5, self.index)?;
-        }
-        if self.term != 0 {
-            os.write_uint64(6, self.term)?;
+            os.write_uint64(3, self.index)?;
         }
         if !self.snapshot_data.is_empty() {
-            os.write_bytes(7, &self.snapshot_data)?;
+            os.write_bytes(4, &self.snapshot_data)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -4674,25 +4573,10 @@ impl ::protobuf::Message for RaftLogBaseline {
                     |m: &RaftLogBaseline| { &m.epoch_version },
                     |m: &mut RaftLogBaseline| { &mut m.epoch_version },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
-                    "start_key",
-                    |m: &RaftLogBaseline| { &m.start_key },
-                    |m: &mut RaftLogBaseline| { &mut m.start_key },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
-                    "end_key",
-                    |m: &RaftLogBaseline| { &m.end_key },
-                    |m: &mut RaftLogBaseline| { &mut m.end_key },
-                ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "index",
                     |m: &RaftLogBaseline| { &m.index },
                     |m: &mut RaftLogBaseline| { &mut m.index },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "term",
-                    |m: &RaftLogBaseline| { &m.term },
-                    |m: &mut RaftLogBaseline| { &mut m.term },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "snapshot_data",
@@ -4723,10 +4607,7 @@ impl ::protobuf::Clear for RaftLogBaseline {
     fn clear(&mut self) {
         self.region_id = 0;
         self.epoch_version = 0;
-        self.start_key.clear();
-        self.end_key.clear();
         self.index = 0;
-        self.term = 0;
         self.snapshot_data.clear();
         self.unknown_fields.clear();
     }
@@ -4739,10 +4620,7 @@ impl ::protobuf::PbPrint for RaftLogBaseline {
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.region_id, "region_id", buf);
         ::protobuf::PbPrint::fmt(&self.epoch_version, "epoch_version", buf);
-        ::protobuf::PbPrint::fmt(&self.start_key, "start_key", buf);
-        ::protobuf::PbPrint::fmt(&self.end_key, "end_key", buf);
         ::protobuf::PbPrint::fmt(&self.index, "index", buf);
-        ::protobuf::PbPrint::fmt(&self.term, "term", buf);
         ::protobuf::PbPrint::fmt(&self.snapshot_data, "snapshot_data", buf);
         if old_len < buf.len() {
           buf.push(' ');
@@ -4756,10 +4634,7 @@ impl ::std::fmt::Debug for RaftLogBaseline {
         let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.region_id, "region_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.epoch_version, "epoch_version", &mut s);
-        ::protobuf::PbPrint::fmt(&self.start_key, "start_key", &mut s);
-        ::protobuf::PbPrint::fmt(&self.end_key, "end_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.index, "index", &mut s);
-        ::protobuf::PbPrint::fmt(&self.term, "term", &mut s);
         ::protobuf::PbPrint::fmt(&self.snapshot_data, "snapshot_data", &mut s);
         write!(f, "{}", s)
     }
@@ -6343,29 +6218,27 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     on\x18\x06\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x07\x20\x01(\x0cB\0\
     \x12\x11\n\x07end_key\x18\x08\x20\x01(\x0cB\0\x12\x18\n\x0eend_segment_i\
     d\x18\t\x20\x01(\x04B\0\x12.\n$estimated_entry_bytes_since_baseline\x18\
-    \n\x20\x01(\x04B\0:\0\"\xa3\x01\n\x0fRaftLogBaseline\x12\x13\n\tregion_i\
-    d\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\
-    \0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\
-    \x04\x20\x01(\x0cB\0\x12\x0f\n\x05index\x18\x05\x20\x01(\x04B\0\x12\x0e\
-    \n\x04term\x18\x06\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x07\x20\
-    \x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\
-    \x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\
-    \n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01\
-    (\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04\
-    data\x18\x06\x20\x01(\x0cB\0:\0\"F\n\x18RaftEntrySegmentDataFile\x12\x0c\
-    \n\x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x02\
-    \x20\x01(\rB\0:\0\"e\n\x14RaftEntrySegmentData\x12\x15\n\x0bkeyspace_id\
-    \x18\x01\x20\x01(\rB\0\x124\n\ndata_files\x18\x02\x20\x03(\x0b2\x1e.rfpb\
-    .RaftEntrySegmentDataFileB\0:\0\"\xf1\x01\n\x10RaftEntrySegment\x12\x11\
-    \n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\
-    \x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftLogBas\
-    elineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.RaftEntryRecor\
-    dB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\ncluster_id\
-    \x18\x06\x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x07\x20\x03(\x0b2\
-    \x1a.rfpb.RaftEntrySegmentDataB\0:\0\"q\n\x16CommittedLogBackupMeta\x12\
-    \x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\
-    \x20\x01(\x04B\0\x12*\n\x07regions\x18\x03\x20\x03(\x0b2\x17.rfpb.Region\
-    ExportStateB\0:\0B\0b\x06proto3\
+    \n\x20\x01(\x04B\0:\0\"k\n\x0fRaftLogBaseline\x12\x13\n\tregion_id\x18\
+    \x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\0\
+    \x12\x0f\n\x05index\x18\x03\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\
+    \x04\x20\x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion\
+    _id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\
+    \x12\x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\
+    \x20\x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\
+    \x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"F\n\x18RaftEntrySegmentDataFi\
+    le\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\
+    \x18\x02\x20\x01(\rB\0:\0\"e\n\x14RaftEntrySegmentData\x12\x15\n\x0bkeys\
+    pace_id\x18\x01\x20\x01(\rB\0\x124\n\ndata_files\x18\x02\x20\x03(\x0b2\
+    \x1e.rfpb.RaftEntrySegmentDataFileB\0:\0\"\xf1\x01\n\x10RaftEntrySegment\
+    \x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\
+    \x02\x20\x01(\x04B\0\x12*\n\tbaselines\x18\x03\x20\x03(\x0b2\x15.rfpb.Ra\
+    ftLogBaselineB\0\x12(\n\x07entries\x18\x04\x20\x03(\x0b2\x15.rfpb.RaftEn\
+    tryRecordB\0\x12\x12\n\x08checksum\x18\x05\x20\x01(\rB\0\x12\x14\n\nclus\
+    ter_id\x18\x06\x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x07\x20\x03(\
+    \x0b2\x1a.rfpb.RaftEntrySegmentDataB\0:\0\"q\n\x16CommittedLogBackupMeta\
+    \x12\x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\
+    \x02\x20\x01(\x04B\0\x12*\n\x07regions\x18\x03\x20\x03(\x0b2\x17.rfpb.Re\
+    gionExportStateB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

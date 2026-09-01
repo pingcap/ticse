@@ -10,7 +10,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use kvengine::{
     ShardMeta,
     dfs::{Dfs, FileType},
@@ -35,7 +35,7 @@ use tikv_util::{
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
-        CasualMessage, PeerTag, ProposalContext, RegionIdVer, TERM_KEY,
+        CasualMessage, PeerTag, ProposalContext, RegionIdVer,
         metrics::{
             NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER,
             NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
@@ -165,7 +165,6 @@ pub fn restore_entry(record: &RaftEntryRecord) -> Result<Entry> {
 fn baseline_from_snapshot(
     region_id: u64,
     index: u64,
-    term: u64,
     snapshot_data: Bytes,
 ) -> Result<RaftLogBaseline> {
     let (region, _) = decode_snap_data(&snapshot_data)?;
@@ -179,10 +178,7 @@ fn baseline_from_snapshot(
     let mut baseline = RaftLogBaseline::new();
     baseline.region_id = region_id;
     baseline.epoch_version = region.get_region_epoch().version;
-    baseline.start_key = region.start_key;
-    baseline.end_key = region.end_key;
     baseline.index = index;
-    baseline.term = term;
     baseline.snapshot_data = snapshot_data.to_vec();
     Ok(baseline)
 }
@@ -903,16 +899,8 @@ impl RaftLogExportRunner {
         region: &kvproto::metapb::Region,
         shard_meta: &ShardMeta,
     ) -> Result<RaftLogBaseline> {
-        let mut term = shard_meta
-            .get_property(TERM_KEY)
-            .ok_or_else(|| -> crate::Error { box_err!("missing snapshot term") })?;
         let snapshot_data = encode_snap_data(region, &shard_meta.to_change_set());
-        baseline_from_snapshot(
-            region.id,
-            shard_meta.data_sequence,
-            term.get_u64_le(),
-            snapshot_data,
-        )
+        baseline_from_snapshot(region.id, shard_meta.data_sequence, snapshot_data)
     }
 
     fn create_baseline(
@@ -1538,7 +1526,7 @@ mod tests {
         segment.cluster_id = 7;
         segment
             .baselines
-            .push(baseline_from_snapshot(7, 10, 2, snapshot_data).unwrap());
+            .push(baseline_from_snapshot(7, 10, snapshot_data).unwrap());
         segment.entries.push(record_entry(7, &entry));
         let encoded = encode_segment(&mut segment).unwrap();
         let decoded = decode_segment(&encoded).unwrap();
