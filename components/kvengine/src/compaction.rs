@@ -59,7 +59,7 @@ use crate::{
     EXTRA_CF,
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        RemoteCompaction, RemoteCompactorIsBusy, TableError,
+        RemoteCompaction, RemoteCompactionTransport, RemoteCompactorIsBusy, TableError,
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
@@ -492,6 +492,14 @@ impl CompactionClient {
             loop {
                 match self.remote_compact(req, &remote_compactor.remote_url).await {
                     result @ Ok(_) => break result,
+                    Err(e @ RemoteCompactionTransport(_)) if self.allow_fallback_local => {
+                        warn!(
+                            "{} remote compactor is unreachable, fall back to local compact: {:?}",
+                            tag, e;
+                            "remote_compactor" => &remote_compactor.remote_url,
+                        );
+                        break local_compact(&ctx).await;
+                    }
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
@@ -9444,6 +9452,16 @@ mod tests {
                 ref detail,
             })) if detail == "tbl:119 col:5"
         ));
+    }
+
+    #[test]
+    fn test_remote_compaction_transport_error_is_distinct() {
+        let err: crate::Error = http::Request::builder()
+            .uri("\n")
+            .body(())
+            .unwrap_err()
+            .into();
+        assert!(matches!(err, RemoteCompactionTransport(_)));
     }
 
     #[test]

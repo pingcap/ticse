@@ -38,6 +38,8 @@ pub enum Error {
     Io { err: io::Error, ctx: String },
     #[error("remote compaction {0}")]
     RemoteCompaction(String),
+    #[error("remote compaction transport {0}")]
+    RemoteCompactionTransport(String),
     #[error("apply change set {0}")]
     ApplyChangeSet(String),
     #[error("ingest files {0}")]
@@ -87,19 +89,19 @@ impl From<dfs::Error> for Error {
 
 impl From<hyper::Error> for Error {
     fn from(e: hyper::Error) -> Self {
-        Error::RemoteCompaction(e.to_string())
+        Error::RemoteCompactionTransport(e.to_string())
     }
 }
 
 impl From<security::HttpClientError> for Error {
     fn from(e: security::HttpClientError) -> Self {
-        Error::RemoteCompaction(e.to_string())
+        Error::RemoteCompactionTransport(e.to_string())
     }
 }
 
 impl From<http::Error> for Error {
     fn from(e: http::Error) -> Self {
-        Error::RemoteCompaction(e.to_string())
+        Error::RemoteCompactionTransport(e.to_string())
     }
 }
 

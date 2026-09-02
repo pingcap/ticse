@@ -869,6 +869,8 @@ Fallback behavior:
 
 - If no remote compactor is configured, compaction runs locally.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
+- Remote transport failures immediately trigger local fallback (if enabled), so
+  an unavailable remote compactor cannot delay every compaction behind retries.
 - Temporary failures trigger retries with exponential backoff.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
