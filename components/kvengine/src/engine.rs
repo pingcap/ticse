@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -28,7 +28,9 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc,
+    HandyRwLock, box_err,
+    memory::MemoryLimiterGuard,
+    mpsc,
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
@@ -41,9 +43,10 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
+    disk_sync_progress::LocalDiskSyncProgressRegistration,
     ia::manager::IaManager,
-    limiter::{DfsLoadLimiter, StoreLimiter},
-    meta::ShardMeta,
+    limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
+    meta::{LegacyIngestLevelSnapshot, ShardMeta},
     metrics::{
         ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC, StartupStageGuard, startup_stage,
     },
@@ -64,6 +67,8 @@ use crate::{
 
 const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
 const PERCENT_DENOMINATOR: u64 = 100;
+const LEGACY_INGEST_L0_APPLY_WAIT_INTERVAL: Duration = Duration::from_millis(100);
+const LEGACY_INGEST_L0_APPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Retired entries keep old shards alive and can pin substantial memory.
 // Registry mutations are rare, so prioritize reclamation latency over batching
@@ -97,6 +102,12 @@ impl Engine {
     #[inline]
     pub fn db_dirs(&self) -> &[PathBuf] {
         &self.core.opts.local_dirs
+    }
+
+    /// Returns per-local-dir sync-progress trackers for fail-fast probing.
+    #[inline]
+    pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
+        self.core.local_disk_sync_progress_targets()
     }
 
     // By default, the no WALs for KvEngine.
@@ -245,6 +256,7 @@ impl Engine {
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
             available_space_bytes: AtomicU64::new(u64::MAX),
+            local_disk_sync_progress: OnceLock::new(),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
@@ -540,6 +552,20 @@ impl Engine {
     pub fn memtables_quota(&self) -> u64 {
         self.store_limiter.resource_max_limit()
     }
+
+    /// Tries to reserve DFS memory for an opportunistic cache read.
+    ///
+    /// The returned guard must outlive every buffer allocated for the read.
+    /// Cache reads use spare process-memory headroom independent of required
+    /// engine loads. Burst admission reserves the complete required-load quota
+    /// in its headroom check; cache reads are rejected instead of waiting or
+    /// bypassing accounting.
+    pub fn try_acquire_dfs_cache_memory(
+        &self,
+        file_size: u64,
+    ) -> std::result::Result<MemoryLimiterGuard, DfsCacheMemoryRejection> {
+        self.dfs_load_limiter.try_acquire_cache_memory(file_size)
+    }
 }
 
 pub struct EngineCore {
@@ -578,6 +604,7 @@ pub struct EngineCore {
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
     pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
+    pub(crate) local_disk_sync_progress: OnceLock<Vec<LocalDiskSyncProgressRegistration>>,
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
     pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
 }
@@ -595,6 +622,28 @@ impl EngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
+    }
+
+    pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
+        self.local_disk_sync_progress
+            .get_or_init(|| {
+                let mut seen_dirs = HashSet::default();
+                self.opts
+                    .local_dirs
+                    .iter()
+                    .filter(|dir| seen_dirs.insert((*dir).clone()))
+                    .cloned()
+                    .map(LocalDiskSyncProgressRegistration::new)
+                    .collect()
+            })
+            .iter()
+            .map(|registration| {
+                (
+                    registration.dir().to_path_buf(),
+                    registration.last_sync_success_at_millis(),
+                )
+            })
+            .collect()
     }
 
     /// Per-node rate limit for file-level GC compaction triggers. Returns true
@@ -1047,6 +1096,58 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Returns an owned LSM layout for legacy ingest level selection.
+    ///
+    /// Raft preprocess updates `ShardMeta` before the asynchronous apply path
+    /// installs the corresponding tables in `ShardData`. Once apply reaches
+    /// the metadata snapshot, use one current `ShardData` snapshot for both L0
+    /// and L1+ so a later compaction cannot mix two different layouts.
+    fn wait_for_legacy_ingest_l0_apply(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        meta: &ShardMeta,
+        timeout: Duration,
+    ) -> Result<(Arc<Shard>, LegacyIngestLevelSnapshot)> {
+        let wait_start = Instant::now_coarse();
+        let mut logged_wait = false;
+        loop {
+            let shard = self.get_shard_with_ver(shard_id, shard_ver)?;
+            // apply_change_set installs ShardData before publishing meta_seq.
+            // Read the sequence first so an observed sequence at or beyond
+            // `meta.seq` guarantees that this later snapshot includes that
+            // apply boundary.
+            let applied_meta_seq = shard.get_meta_sequence();
+            if applied_meta_seq >= meta.seq {
+                let shard_data = shard.get_data();
+                let level_snapshot = LegacyIngestLevelSnapshot::from_shard_data(&shard_data);
+                return Ok((shard, level_snapshot));
+            }
+
+            if wait_start.saturating_elapsed() >= timeout {
+                warn!(
+                    "{} legacy ingest L0 apply wait timed out, fall back to ShardMeta ranges",
+                    shard.tag();
+                    "timeout" => ?timeout,
+                    "shard_meta_seq" => applied_meta_seq,
+                    "expected_meta_seq" => meta.seq,
+                );
+                return Ok((shard, LegacyIngestLevelSnapshot::from_shard_meta(meta)));
+            }
+
+            if !logged_wait {
+                info!(
+                    "{} wait for legacy ingest L0 flush apply",
+                    shard.tag();
+                    "shard_meta_seq" => applied_meta_seq,
+                    "expected_meta_seq" => meta.seq,
+                );
+                logged_wait = true;
+            }
+            thread::sleep(LEGACY_INGEST_L0_APPLY_WAIT_INTERVAL);
+        }
+    }
+
     /// Build engine SSTs for the restore path that ingests legacy `RocksDB`
     /// data (sole caller: `convert_sst`). The source writes one version per
     /// user key, so finishing an SST purely by size never splits a key across
@@ -1060,7 +1161,12 @@ impl EngineCore {
         ingest_id: Vec<u8>,
         meta: ShardMeta,
     ) -> Result<kvenginepb::ChangeSet> {
-        let shard = self.get_shard_with_ver(shard_id, shard_ver)?;
+        let (shard, level_snapshot) = self.wait_for_legacy_ingest_l0_apply(
+            shard_id,
+            shard_ver,
+            &meta,
+            LEGACY_INGEST_L0_APPLY_WAIT_TIMEOUT,
+        )?;
         let snap_version = shard.load_mem_table_snap_version();
         let mut cs = new_change_set(shard_id, shard_ver);
         let ingest_files = cs.mut_ingest_files();
@@ -1121,7 +1227,7 @@ impl EngineCore {
                         );
                         prev_file_biggest = Some(res.biggest.clone());
                     }
-                    let level = meta.get_ingest_level_legacy(DataBound::new(
+                    let level = level_snapshot.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
                         true,
@@ -1972,5 +2078,183 @@ mod tests {
         let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES - 1;
         check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2).unwrap();
         assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
+    }
+
+    fn pending_legacy_ingest_l0_meta(shard: &Shard, l0_id: u64) -> ShardMeta {
+        let mut meta = ShardMeta::default();
+        meta.id = shard.id;
+        meta.ver = shard.ver;
+        meta.seq = shard.get_meta_sequence() + 1;
+        let l0_create = new_l0_create_pb(l0_id, b"1000".to_vec(), b"2000".to_vec(), 1024);
+        meta.add_file(l0_id, FileMeta::from_l0_table(&l0_create));
+        meta
+    }
+
+    fn legacy_ingest_test_l0(id: u64) -> table::sstable::L0Table {
+        let mut builder =
+            table::sstable::L0Builder::new(id, 1024, 1.into(), table::ChecksumType::Crc32c, None);
+        for key in [b"1000".as_slice(), b"2000"] {
+            builder
+                .add(
+                    WRITE_CF,
+                    InnerKey::from_inner_buf(key),
+                    &table::Value::new_with_version(b"value", 1),
+                    None,
+                )
+                .unwrap();
+        }
+        let (_, l0_data) = builder.finish().unwrap();
+        table::sstable::L0Table::new(
+            Arc::new(table::file::InMemFile::new(id, l0_data)),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn test_wait_for_legacy_ingest_l0_apply() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let shard_ver = shard.ver;
+
+        let l0 = legacy_ingest_test_l0(100);
+
+        let mut meta = ShardMeta::default();
+        meta.id = shard.id;
+        meta.ver = shard_ver;
+        meta.seq = shard.get_meta_sequence() + 1;
+        meta.add_file(l0.id(), FileMeta::from_l0_table(&l0.to_l0_create()));
+
+        let apply_shard = shard.clone();
+        let apply_seq = meta.seq;
+        let apply = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            let mut data_builder = ShardDataBuilder::new(apply_shard.get_data());
+            data_builder.set_l0_tbls(vec![l0]);
+            apply_shard.set_data(data_builder.build());
+            store_u64(&apply_shard.meta_seq, apply_seq);
+        });
+
+        let (_, level_snapshot) = engine
+            .wait_for_legacy_ingest_l0_apply(shard.id, shard_ver, &meta, Duration::from_secs(1))
+            .unwrap();
+        apply.join().unwrap();
+        assert_eq!(
+            level_snapshot.get_ingest_level(DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )),
+            0
+        );
+    }
+
+    #[test]
+    fn test_wait_for_legacy_ingest_l0_apply_waits_for_stale_l0_removal() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+
+        let mut data_builder = ShardDataBuilder::new(shard.get_data());
+        data_builder.set_l0_tbls(vec![legacy_ingest_test_l0(100)]);
+        shard.set_data(data_builder.build());
+
+        let mut meta = ShardMeta::default();
+        meta.id = shard.id;
+        meta.ver = shard.ver;
+        meta.seq = shard.get_meta_sequence() + 1;
+
+        let apply_shard = shard.clone();
+        let apply_seq = meta.seq;
+        let apply = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            let mut data_builder = ShardDataBuilder::new(apply_shard.get_data());
+            data_builder.set_l0_tbls(vec![]);
+            apply_shard.set_data(data_builder.build());
+            store_u64(&apply_shard.meta_seq, apply_seq);
+        });
+
+        let (_, level_snapshot) = engine
+            .wait_for_legacy_ingest_l0_apply(shard.id, shard.ver, &meta, Duration::from_secs(1))
+            .unwrap();
+        apply.join().unwrap();
+        assert_eq!(
+            level_snapshot.get_ingest_level(DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )),
+            WRITE_CF_BOTTOM_LEVEL
+        );
+    }
+
+    #[test]
+    fn test_wait_for_legacy_ingest_l0_apply_uses_newer_compacted_layout() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let meta = pending_legacy_ingest_l0_meta(&shard, 100);
+        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&vec![
+            ("1000".to_owned(), "value".to_owned()),
+            ("2000".to_owned(), "value".to_owned()),
+        ]);
+
+        let apply_shard = shard.clone();
+        let apply_seq = meta.seq + 1;
+        let apply = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+            write_cf_builder.add_table(compacted_l1, 1);
+            let mut data_builder = ShardDataBuilder::new(apply_shard.get_data());
+            data_builder.set_l0_tbls(vec![]);
+            data_builder.set_cfs([
+                write_cf_builder.build(),
+                ShardCf::new(LOCK_CF),
+                ShardCf::new(EXTRA_CF),
+            ]);
+            apply_shard.set_data(data_builder.build());
+            store_u64(&apply_shard.meta_seq, apply_seq);
+        });
+
+        let (_, level_snapshot) = engine
+            .wait_for_legacy_ingest_l0_apply(shard.id, shard.ver, &meta, Duration::from_secs(1))
+            .unwrap();
+        apply.join().unwrap();
+        assert_eq!(
+            level_snapshot.get_ingest_level(DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )),
+            0
+        );
+        assert_eq!(
+            level_snapshot.get_ingest_level(DataBound::new(
+                InnerKey::from_inner_buf(b"3000"),
+                InnerKey::from_inner_buf(b"4000"),
+                true,
+            )),
+            1
+        );
+    }
+
+    #[test]
+    fn test_wait_for_legacy_ingest_l0_apply_falls_back_after_timeout() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let meta = pending_legacy_ingest_l0_meta(&shard, 100);
+
+        let (_, level_snapshot) = engine
+            .wait_for_legacy_ingest_l0_apply(shard.id, shard.ver, &meta, Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            level_snapshot.get_ingest_level(DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )),
+            0
+        );
     }
 }

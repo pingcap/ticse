@@ -238,13 +238,14 @@ fn build_kvengine_executor(
         .get_snap_access(1)
         .unwrap();
     let region_snapshot = RegionSnapshot::from_snapshot(kvengine_snap.clone(), None, None);
-    let store = KvengineBenchStore::new(region_snapshot, u64::MAX, TsSet::default(), false);
+    let store = KvengineBenchStore::new(region_snapshot, u64::MAX, TsSet::default(), false, false);
     let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
         black_box(TikvStorage::new(store, false)),
         black_box(Arc::new(EvalConfig::default())),
         black_box(table_scan),
         black_box(ranges.to_vec()),
         Some(kvengine_snap),
+        None,
         true,
         ScanRescheduleOptions::default(),
     )

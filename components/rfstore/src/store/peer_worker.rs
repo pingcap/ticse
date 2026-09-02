@@ -9,7 +9,7 @@ use std::{
     mem::{self, MaybeUninit},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     task::Poll,
     time::{Duration, Instant as StdInstant},
@@ -36,7 +36,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     sys::{SysQuota, thread::StdThreadBuildWrapper},
-    time::{Instant, InstantExt, duration_to_sec},
+    time::{Instant, InstantExt, duration_to_sec, monotonic_raw_now_millis},
     warn,
     yatp_pool::FuturePool,
 };
@@ -856,6 +856,10 @@ impl RaftWorker {
                 LOAD_BASE_SPLIT_EVENT.split_failed.inc();
                 warn!("load split target peer is missing"; "region_id" => region_id);
             }
+            PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange { .. }) => {
+                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                warn!("CPU range split target peer is missing"; "region_id" => region_id);
+            }
             PeerMsg::CasualMessage(_) => {}
             PeerMsg::SignificantMsg(_) => {}
             PeerMsg::GenerateEngineChangeSet(_, cb) => {
@@ -1083,6 +1087,7 @@ fn flush_idle_raft_write_batch(
     raft_wb: &mut WriteBatch,
     raft_wb_entry_trackers: &mut Vec<Vec<TimeTracker>>,
     metrics: &mut StoreWriteMetrics,
+    last_raft_append_success_at_millis: &AtomicU64,
 ) {
     let mut trackers = mem::take(raft_wb_entry_trackers);
     if !raft_wb.is_empty() {
@@ -1090,6 +1095,7 @@ fn flush_idle_raft_write_batch(
         observe_before_write(&mut trackers, metrics, StdInstant::now());
         let wb = mem::take(raft_wb);
         engine.write(wb).unwrap();
+        last_raft_append_success_at_millis.fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
         observe_write_end(&mut trackers, metrics, StdInstant::now());
     }
     metrics.flush();
@@ -1119,6 +1125,7 @@ pub(crate) struct IoWorker {
     min_write_duration: Duration,
 
     metrics: StoreWriteMetrics,
+    last_raft_append_success_at_millis: Arc<AtomicU64>,
 }
 
 impl IoWorker {
@@ -1130,6 +1137,7 @@ impl IoWorker {
         min_write_duration: Duration,
         io_notify_capacity: usize,
         waterfall_metrics: bool,
+        last_raft_append_success_at_millis: Arc<AtomicU64>,
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
         let (sender, receiver) = if io_notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
@@ -1147,6 +1155,7 @@ impl IoWorker {
                 max_batch_size,
                 min_write_duration,
                 metrics: StoreWriteMetrics::new(waterfall_metrics),
+                last_raft_append_success_at_millis,
             },
             sender,
         )
@@ -1239,6 +1248,9 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
+            // This is the only raft-side progress signal used to veto fail-fast.
+            self.last_raft_append_success_at_millis
+                .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
             if write_raft_db_dur > Duration::from_millis(40) {
@@ -1558,6 +1570,7 @@ impl RaftIdleWorker {
                 &mut self.ctx.raft_wb,
                 &mut self.ctx.raft_wb_entry_trackers,
                 &mut self.metrics,
+                &self.ctx.global.last_raft_append_success_at_millis,
             );
             let process_duration = loop_start.saturating_elapsed();
             if self.ctx.global.trans_idle.need_flush() {
@@ -1650,11 +1663,19 @@ mod tests {
         let mut raft_wb = WriteBatch::new();
         let mut trackers = vec![vec![], vec![]];
         let mut metrics = StoreWriteMetrics::new(false);
+        let last_success_at = AtomicU64::new(0);
 
-        flush_idle_raft_write_batch(&engine, &mut raft_wb, &mut trackers, &mut metrics);
+        flush_idle_raft_write_batch(
+            &engine,
+            &mut raft_wb,
+            &mut trackers,
+            &mut metrics,
+            &last_success_at,
+        );
 
         assert!(raft_wb.is_empty());
         assert!(trackers.is_empty());
+        assert_eq!(last_success_at.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1673,11 +1694,19 @@ mod tests {
         );
         let mut trackers = vec![vec![TimeTracker::default()]];
         let mut metrics = StoreWriteMetrics::new(true);
+        let last_success_at = AtomicU64::new(0);
 
-        flush_idle_raft_write_batch(&engine, &mut raft_wb, &mut trackers, &mut metrics);
+        flush_idle_raft_write_batch(
+            &engine,
+            &mut raft_wb,
+            &mut trackers,
+            &mut metrics,
+            &last_success_at,
+        );
 
         assert!(raft_wb.is_empty());
         assert!(trackers.is_empty());
+        assert_ne!(last_success_at.load(Ordering::Relaxed), 0);
         assert_eq!(engine.get_raft_entry(1, 1).unwrap().index, 1);
     }
 

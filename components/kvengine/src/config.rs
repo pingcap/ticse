@@ -11,7 +11,10 @@ use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     compaction::CURRENT_COMPACTOR_VERSION,
-    ia::util::IaConfig,
+    ia::{
+        manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
+        util::IaConfig,
+    },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
         columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
@@ -184,8 +187,8 @@ pub struct Config {
     #[online_config(skip)]
     pub flush_split_l0: bool,
 
-    /// Use the Crossbeam-backed memtable instead of the original Arena
-    /// implementation. This is a startup-only rollout switch.
+    /// Use Crossbeam-backed memtables for serving shards. Set to false to use
+    /// Arena for those memtables. This is a startup-only rollout switch.
     #[online_config(skip)]
     pub enable_crossbeam_memtable: bool,
 
@@ -198,12 +201,6 @@ pub struct Config {
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
-    /// Controls the field layout recorded for newly tracked FTS indexes.
-    /// When enabled, new tracked indexes keep the legacy single-field
-    /// `"body"` layout for rolling-upgrade compatibility. When disabled, new
-    /// tracked indexes use sorted `col_id.to_string()` Tantivy field names.
-    /// Existing tracked indexes keep the layout stored in metadata.
-    pub fts_new_index_use_legacy_field_layout: bool,
     /// Enable columnar table read. Default is false.
     #[online_config(skip)]
     pub read_columnar: bool,
@@ -244,8 +241,10 @@ pub struct Config {
     #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
-    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
-    /// memory limit for file loading based on system memory.
+    /// Memory ratio for required DFS file loading (0.0-1.0), used to
+    /// calculate its memory limit from system memory. Best-effort cache reads
+    /// use spare process-memory headroom, with their burst ceiling and bounded
+    /// unreserved allowance derived from this value.
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
@@ -323,7 +322,7 @@ impl Default for Config {
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
-            enable_crossbeam_memtable: false,
+            enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
@@ -351,7 +350,6 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             build_fts_index: false,
-            fts_new_index_use_legacy_field_layout: true,
             read_columnar: false,
             gc_lock_extra_cf: true,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
@@ -423,6 +421,13 @@ impl Config {
         }
         if self.ia.ia_to_standard_transition_wait_timeout.0.is_zero() {
             return Err("kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0".into());
+        }
+        if let Err(err) = validate_cache_capacity_ratio(self.ia.cache_cap_to_total_data_size_ratio)
+        {
+            return Err(err.to_string().into());
+        }
+        if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
+            return Err(err.to_string().into());
         }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
@@ -503,19 +508,13 @@ mod tests {
     }
 
     #[test]
-    fn test_fts_new_index_field_layout_defaults_to_legacy_body() {
+    fn test_crossbeam_memtable_is_enabled_and_startup_only() {
         let cfg = Config::default();
-        assert!(cfg.fts_new_index_use_legacy_field_layout);
-    }
+        assert!(cfg.enable_crossbeam_memtable);
 
-    #[test]
-    fn test_crossbeam_memtable_is_disabled_and_startup_only() {
-        let cfg = Config::default();
-        assert!(!cfg.enable_crossbeam_memtable);
-
-        let mut enabled = cfg.clone();
-        enabled.enable_crossbeam_memtable = true;
-        assert!(cfg.diff(&enabled).is_empty());
+        let mut disabled = cfg.clone();
+        disabled.enable_crossbeam_memtable = false;
+        assert!(cfg.diff(&disabled).is_empty());
     }
 
     // Lock the names of online-configurable fields. Renaming or removing
@@ -532,7 +531,6 @@ mod tests {
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
-        new_cfg.fts_new_index_use_legacy_field_layout = false;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -545,7 +543,6 @@ mod tests {
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
-            "fts_new_index_use_legacy_field_layout",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
@@ -568,6 +565,38 @@ mod tests {
         cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_ia_cache_capacity_ratio() {
+        for invalid_ratio in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("cache-cap-to-total-data-size-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [-0.0, 0.0, f64::MIN_POSITIVE, 0.75, f64::MAX] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_ia_cache_capacity_shrink_step() {
+        let mut cfg = Config::default();
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("cache-capacity-shrink-step"));
+
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
     }
 
     #[test]

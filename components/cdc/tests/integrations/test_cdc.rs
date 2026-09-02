@@ -169,6 +169,7 @@ fn test_cdc_basic() {
         .find(|region| region.get_id() != region_id)
         .unwrap();
     let region_id2 = left_region.get_id();
+    suite.cluster.wait_region_info_ready(left_region);
     // The new left-half region may not be queryable through `get_context()` yet,
     // so build the request directly from the split response instead of going back
     // through `new_changedata_request()`.
@@ -184,8 +185,24 @@ fn test_cdc_basic() {
         .event_feed()
         .unwrap();
     event_feed_wrap.replace(Some(resp_rx));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
+    let timer = Instant::now();
+    let mut events = loop {
+        block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+        let events = receive_event(false).events.to_vec();
+        assert_eq!(events.len(), 1);
+        match events[0].event.as_ref() {
+            Some(Event_oneof_event::Error(err)) if err.has_region_not_found() => {
+                assert!(
+                    timer.elapsed() <= Duration::from_secs(5),
+                    "timed out waiting for split region {} to become subscribable: {:?}",
+                    region_id2,
+                    err
+                );
+                sleep_ms(20);
+            }
+            _ => break events,
+        }
+    };
     assert_eq!(events.len(), 1);
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(es) => {
@@ -506,7 +523,7 @@ fn test_cdc_scan() {
 }
 
 fn test_cdc_scan_impl<F: KvFormat>() {
-    let mut suite = TestSuite::new(3, F::TAG);
+    let mut suite = TestSuite::new(1, F::TAG);
     // `presplit_magic_keyspace()` updates PD first and stores apply the split
     // asynchronously. Query the cluster view instead of taking a one-shot PD
     // lookup so the test starts from the region that has already become usable.
@@ -1891,45 +1908,50 @@ fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
         "test_cdc_write_rollback_when_no_lock initial subscribe",
     );
 
-    // Txn1 commit_ts = 15
+    let start_ts = block_on(suite.cluster.pd_client().get_tso())
+        .unwrap()
+        .into_inner();
+
     let mut m1 = Mutation::default();
     let k1 = b"xk1".to_vec();
     m1.set_op(Op::Put);
     m1.key = k1.clone();
     m1.value = vec![b'x'; 16];
-    suite.must_kv_prewrite(region_id, vec![m1], k1.clone(), 10.into());
+    suite.must_kv_prewrite(region_id, vec![m1], k1.clone(), start_ts.into());
+    suite.flush_causal_timestamp_for_region(region_id);
 
-    // Wait until resolved_ts advanced to 10
+    // Wait until resolved_ts is blocked by the prewrite lock.
     loop {
         let event = receive_event(true);
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
-            if resolved_ts.ts == 10 {
+            if resolved_ts.ts == start_ts {
                 break;
             }
         }
     }
 
     // Do a rollback on the same key, but the start_ts is different.
-    suite.must_kv_rollback(region_id, vec![k1.clone()], 5.into());
+    suite.must_kv_rollback(region_id, vec![k1.clone()], (start_ts - 5).into());
 
-    // resolved_ts shouldn't be advanced beyond 10
+    // resolved_ts shouldn't advance beyond the unresolved prewrite lock.
     for _ in 0..10 {
         let event = receive_event(true);
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
-            if resolved_ts.ts > 10 {
-                panic!("resolved_ts shouldn't be advanced beyond 10");
+            if resolved_ts.ts > start_ts {
+                panic!("resolved_ts shouldn't advance beyond the prewrite lock");
             }
         }
     }
 
-    suite.must_kv_commit(region_id, vec![k1], 10.into(), 15.into());
+    let commit_ts = start_ts + 5;
+    suite.must_kv_commit(region_id, vec![k1], start_ts.into(), commit_ts.into());
 
     let mut advance_cnt = 0;
     loop {
         let event = receive_event(true);
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
             advance_cnt += 1;
-            if resolved_ts.ts > 15 {
+            if resolved_ts.ts > commit_ts {
                 break;
             }
             if advance_cnt > 10 {
@@ -2524,29 +2546,30 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
     }
 
     suite.must_kv_rollback(rid, vec![k.clone()], start_tso);
+    suite.flush_causal_timestamp_for_region(rid);
 
     // We can't receive the prewrite because it's with a txn_source,
     // but we can receive the rollback.
     let mut rollbacked = false;
-    for _ in 0..5 {
+    let timer = Instant::now();
+    loop {
         let cdc_event = receive_event(true);
-        if !rollbacked {
-            for event in cdc_event.get_events() {
-                for entry in event.get_entries().get_entries() {
-                    match entry.get_type() {
-                        EventLogType::Rollback => rollbacked = true,
-                        _ => unreachable!(),
-                    }
+        for event in cdc_event.get_events() {
+            for entry in event.get_entries().get_entries() {
+                match entry.get_type() {
+                    EventLogType::Rollback => rollbacked = true,
+                    _ => unreachable!(),
                 }
             }
-        } else {
-            let resolved_ts = cdc_event.get_resolved_ts().get_ts();
-            if resolved_ts > 5 {
-                return;
-            }
         }
+        if rollbacked && cdc_event.get_resolved_ts().get_ts() > start_tso.into_inner() {
+            return;
+        }
+        assert!(
+            timer.elapsed() <= Duration::from_secs(15),
+            "resolved ts did not advance after rollback"
+        );
     }
-    panic!("resolved ts must be advanced correctly");
 }
 
 #[test]

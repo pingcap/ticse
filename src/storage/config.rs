@@ -4,24 +4,21 @@
 
 use std::{
     borrow::ToOwned,
-    cmp::max,
     convert::TryFrom,
     error::Error,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
 use kvengine::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
     DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use kvproto::kvrpcpb::ApiVersion;
-use libc::c_int;
 use online_config::OnlineConfig;
 use tidb_query_common::storage::scanner::{
     DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US, ScanRescheduleOptions,
@@ -31,7 +28,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
+use crate::config::BLOCK_CACHE_RATE;
 
 pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
@@ -89,8 +86,9 @@ pub struct ReadRescheduleOptions {
     pub range_scan_max_time_slice_us: u64,
     /// Number of BatchGet keys between fair-CPU checkpoints.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between cooperative
-    /// checkpoints.
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
 }
 
@@ -200,6 +198,44 @@ impl Default for ReadRescheduleConfig {
     }
 }
 
+/// Shared state for storage settings that can change online.
+#[derive(Clone, Debug)]
+pub struct StorageRuntimeConfig {
+    read_reschedule: ReadRescheduleConfig,
+    enable_get_in_read_pool: Arc<AtomicBool>,
+}
+
+impl StorageRuntimeConfig {
+    /// Creates runtime state initialized from the persisted storage config.
+    pub fn new(config: &Config) -> Self {
+        Self {
+            read_reschedule: ReadRescheduleConfig::new(config),
+            enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
+        }
+    }
+
+    /// Returns the shared online read-reschedule configuration.
+    pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
+        &self.read_reschedule
+    }
+
+    /// Whether a transactional point get should run entirely on the read pool
+    /// when keyspace fairness is disabled.
+    pub fn enable_get_in_read_pool(&self) -> bool {
+        self.enable_get_in_read_pool.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
+        self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+}
+
+impl Default for StorageRuntimeConfig {
+    fn default() -> Self {
+        Self::new(&Config::default())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraCfScanMode {
     Legacy = 0,
@@ -296,8 +332,9 @@ pub struct Config {
     /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
     /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between cooperative
-    /// checkpoints. Zero disables checkpoints owned by CloudStore.
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
@@ -312,11 +349,8 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
-    /// Runs transactional point-get value reads on the storage read pool.
-    ///
-    /// Snapshot acquisition remains on the request executor. Enabling this
-    /// option isolates the potentially blocking value read from gRPC threads.
-    #[online_config(skip)]
+    /// Runs the entire storage-side transactional KvGet task on the read pool.
+    /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
@@ -514,6 +548,9 @@ impl Config {
                 self.api_version = 2;
                 self.enable_ttl = true;
             }
+            ApiVersion::V3 => {
+                unreachable!("API V3 is not supported on the cloud-engine branch")
+            }
         }
     }
 
@@ -655,61 +692,6 @@ impl BlockCacheConfig {
     pub fn default_capacity() -> ReadableSize {
         let total_mem = SysQuota::memory_limit_in_bytes();
         ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)
-    }
-
-    fn adjust_shard_bits(&self, capacity: usize) -> i32 {
-        let max_shard_count = capacity / MIN_BLOCK_CACHE_SHARD_SIZE;
-        if max_shard_count < (2 << self.num_shard_bits) {
-            max((max_shard_count as f64).log2() as i32, 1)
-        } else {
-            self.num_shard_bits
-        }
-    }
-
-    pub fn build_shared_cache(&self) -> Option<Cache> {
-        if !self.shared {
-            return None;
-        }
-        let capacity = match self.capacity {
-            None => Self::default_capacity().0 as usize,
-            Some(c) => c.0 as usize,
-        };
-        let mut cache_opts = LRUCacheOptions::new();
-        cache_opts.set_capacity(capacity);
-        cache_opts.set_num_shard_bits(self.adjust_shard_bits(capacity) as c_int);
-        cache_opts.set_strict_capacity_limit(self.strict_capacity_limit);
-        cache_opts.set_high_pri_pool_ratio(self.high_pri_pool_ratio);
-        if let Some(allocator) = self.new_memory_allocator() {
-            cache_opts.set_memory_allocator(allocator);
-        }
-        Some(Cache::new_lru_cache(cache_opts))
-    }
-
-    fn new_memory_allocator(&self) -> Option<MemoryAllocator> {
-        if let Some(ref alloc) = self.memory_allocator {
-            match alloc.as_str() {
-                #[cfg(feature = "jemalloc")]
-                "nodump" => match MemoryAllocator::new_jemalloc_memory_allocator() {
-                    Ok(allocator) => {
-                        return Some(allocator);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Create jemalloc nodump allocator for block cache failed: {}, continue with default allocator",
-                            e
-                        );
-                    }
-                },
-                "" => {}
-                other => {
-                    warn!(
-                        "Memory allocator {} is not supported, continue with default allocator",
-                        other
-                    );
-                }
-            }
-        };
-        None
     }
 }
 
@@ -961,21 +943,5 @@ mod tests {
         assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
-    }
-
-    #[test]
-    fn test_adjust_shard_bits() {
-        let config = BlockCacheConfig::default();
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(1).0 as usize);
-        assert_eq!(shard_bits, 3);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(4).0 as usize);
-        assert_eq!(shard_bits, 5);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(8).0 as usize);
-        assert_eq!(shard_bits, 6);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::mb(1).0 as usize);
-        assert_eq!(shard_bits, 1);
     }
 }

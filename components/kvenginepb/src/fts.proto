@@ -17,10 +17,54 @@ package enginepb;
 
 message FullTextIndexDef {
   int64 index_id = 1;
-  int64 col_id = 2;
-  repeated int64 col_ids = 3;
+  int64 col_id = 2;  // Legacy
 
-  string parser_type = 10;
+  string parser_type = 10;  // Legacy
+
+  // CSE and Tantivy must preserve the index_fields order because array
+  // positions are Tantivy field IDs. The col_id values do not need to be
+  // sorted, and multiple fields may reference the same column.
+  repeated FullTextIndexFieldDef index_fields = 20;
+
+  // The physical field layout to use when this index is first tracked. Once
+  // tracking starts, FtsTrackedIndexMeta.field_layout is authoritative.
+  FtsFieldLayout initial_field_layout = 21;
+}
+
+message FullTextIndexFieldDef {
+  int64 col_id = 1;
+  FullTextIndexFieldOption index_field_option = 2;
+}
+
+enum FullTextAnalyzerType {
+  FTS_ANALYZER_UNSPECIFIED = 0;
+  // The complete value becomes one term.
+  FTS_ANALYZER_EXACT_VALUE_V1 = 1;  // "exact"
+  FTS_ANALYZER_STANDARD_V1 = 2;  // "standard"
+  FTS_ANALYZER_MULTILINGUAL_V1 = 3;  // "multilingual"
+  FTS_ANALYZER_NGRAM_V1 = 4;  // "ngram"
+  // Generates hierarchical prefix terms using a delimiter.
+  FTS_ANALYZER_PATH_HIERARCHY_V1 = 5; // "prefix"
+}
+
+message FullTextIndexFieldOption {
+  FullTextAnalyzerType analyzer_type = 1;
+  bool enable_bm25 = 2;
+  oneof extra_option {
+    NgramOption ngram = 3;
+    PathHierarchyOption path_hierarchy = 4;
+  }
+}
+
+message NgramOption {
+  uint64 min_gram = 1;
+  uint64 max_gram = 2;
+  string granularity = 3;
+  bool lower_case = 4;
+}
+
+message PathHierarchyOption {
+  string delimiter = 1;
 }
 
 // ----------------- PackedFile -----------------
@@ -96,15 +140,17 @@ message TableIndexId {
 enum FtsFieldLayout {
   FTS_FIELD_LAYOUT_UNSPECIFIED = 0;
   FTS_FIELD_LAYOUT_LEGACY_BODY = 1;
-  FTS_FIELD_LAYOUT_COL_ID_STRING = 2;
+  FTS_FIELD_LAYOUT_INDEX_FIELD_ORDINAL_STRING = 2;
 }
 
 message FtsTrackedIndexMeta {
   int64 table_id = 1;
   int64 index_id = 2;
-  // Index column ids sorted by numeric order.
-  repeated int64 col_ids = 3;
-  FtsFieldLayout field_layout = 4;
+  FtsFieldLayout field_layout = 3;
+  // Physical tracked fields in the exact order used to assign Tantivy field
+  // IDs. For LEGACY_BODY, this may be empty for legacy placeholder metadata or
+  // contain exactly one field for hydrated metadata.
+  repeated FullTextIndexFieldDef index_fields = 4;
 }
 // ----------------- PackedFile -----------------
 

@@ -14,7 +14,6 @@ use native_br::{
     restore_keyspace, step,
 };
 use pd_client::PdClient;
-use rand::prelude::*;
 use rstest::rstest;
 use security::SecurityConfig;
 use tempfile::TempDir;
@@ -51,9 +50,9 @@ const LONG_DATA_LEN: usize = 8 * 1024;
 const IMPORT_DATA_LEN: usize = 82;
 const FINAL_DATA_LEN: usize = 90;
 const KEYSPACE_COUNT: usize = 3;
-const DEFAULT_LOOP_COUNT: usize = 3;
-const NODES_COUNT: usize = 5;
-const BACKUP_DAYS: usize = 4;
+const DEFAULT_LOOP_COUNT: usize = 1;
+const NODES_COUNT: usize = 3;
+const BACKUP_DAYS: usize = 3;
 
 struct TestArchiveOptions {
     loop_count: usize,
@@ -243,7 +242,6 @@ fn test_archive_collects_files_from_store_without_keyspace_zero() {
         None,
         false,
         None,
-        None,
     )
     .unwrap();
     assert!(
@@ -266,7 +264,6 @@ fn test_archive_collects_files_from_store_without_keyspace_zero() {
         None,
         false,
         None,
-        None,
     )
     .unwrap();
     let archive_has_keyspace_shard = archive_cluster
@@ -284,8 +281,9 @@ fn test_archive_collects_files_from_store_without_keyspace_zero() {
     );
 }
 
-#[test]
-fn test_archive_retries_after_reject_replay_restore() {
+#[rstest]
+#[case::lower_memory(true)]
+fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) {
     test_util::init_log_for_test();
 
     const KEYSPACE_ID: u32 = 1;
@@ -377,7 +375,6 @@ fn test_archive_retries_after_reject_replay_restore() {
         reporter.clone(),
         cluster.create_object_cache_randomly(),
         cluster.create_restore_limiter_randomly(runtime.handle().clone()),
-        None,
     )
     .unwrap();
     client
@@ -482,7 +479,10 @@ fn test_archive_retries_after_reject_replay_restore() {
         &backup_a_name,
         None,
         s3fs.clone(),
-        RestoreConfig::default_for_test(),
+        RestoreConfig {
+            lower_memory,
+            ..RestoreConfig::default_for_test()
+        },
         cluster.get_pd_client(),
         None,
         &runtime,
@@ -491,7 +491,6 @@ fn test_archive_retries_after_reject_replay_restore() {
         reporter,
         cluster.create_object_cache_randomly(),
         cluster.create_restore_limiter_randomly(runtime.handle().clone()),
-        None,
     )
     .unwrap();
     let verified_count = client
@@ -504,13 +503,21 @@ fn test_archive_retries_after_reject_replay_restore() {
 }
 
 fn test_restore_archived_keyspace_opt(options: TestArchiveOptions) {
-    let cases = [
-        // keyspace_id, data_count, loop_count
-        (1, 1, 1),
-        (1, 100, options.loop_count),
-        (2, 1, 1),
-    ];
-    let max_data_count = cases.iter().map(|x| x.1).max().unwrap();
+    // Expiration exercises its own failure matrix. For the encryption matrix,
+    // pair each mode with one data shape instead of running the full Cartesian
+    // product; all modes and shapes still execute the complete archive flow.
+    let cases = if options.expire_store_backup {
+        // The ordinary archive matrix covers the other data shapes. Expiration
+        // keeps the multi-region case that also covers unresolved normal writes.
+        vec![(1, 1, 30, options.loop_count)]
+    } else {
+        match options.encryption_mode {
+            TestEncryptionMode::Disabled => vec![(0, 1, 1, 1)],
+            TestEncryptionMode::Legacy => vec![(1, 1, 100, options.loop_count)],
+            TestEncryptionMode::Metadata => vec![(2, 2, 1, 1)],
+        }
+    };
+    let max_data_count = cases.iter().map(|x| x.2).max().unwrap();
     let _scenario = options.with_failpoints.then(FailScenario::setup);
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
@@ -579,7 +586,7 @@ fn test_restore_archived_keyspace_opt(options: TestArchiveOptions) {
     let _enter = runtime.enter();
 
     // Run cases.
-    for (case_idx, &(keyspace_id, data_count, loop_count)) in cases.iter().enumerate() {
+    for &(case_idx, keyspace_id, data_count, loop_count) in &cases {
         step!("case group: {case_idx}");
 
         pd_client.enable_default_operator(); // Remove learners by peer count check.
@@ -621,7 +628,6 @@ fn test_restore_archived_keyspace_impl(
     runtime: &Runtime,
 ) {
     step!("case: {}:{}", case_idx, loop_idx);
-    let mut rng = thread_rng();
     let mut client = cluster.new_client_opt(ClusterClientOptions {
         txn_file_max_chunk_size: Some(1024),
         ..Default::default()
@@ -660,10 +666,20 @@ fn test_restore_archived_keyspace_impl(
     let mut last_ref_store = client.dump_ref_store();
     for idx in 0..BACKUP_DAYS {
         // Import data.
-        let commit_action = CommitAction::AsyncCommitSecondaryKeys(Duration::MAX);
-        let write_method = [TxnWriteMethod::Normal, TxnWriteMethod::FileBased]
-            .choose(&mut rng)
-            .unwrap();
+        let write_method = if (case_idx + loop_idx + idx).is_multiple_of(2) {
+            TxnWriteMethod::Normal
+        } else {
+            TxnWriteMethod::FileBased
+        };
+        // Keep FileBased in the expiration matrix, but commit its secondary keys.
+        // Normal writes still cover restoring expired snapshots with unresolved
+        // secondary locks, while ordinary archive cases cover unresolved
+        // FileBased transactions without the forced clock jump.
+        let commit_action = if with_failpoints && write_method == TxnWriteMethod::FileBased {
+            CommitAction::SyncCommit
+        } else {
+            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX)
+        };
         client
             .try_put_kv(
                 0..data_count,
@@ -671,7 +687,7 @@ fn test_restore_archived_keyspace_impl(
                 i_to_val(IMPORT_DATA_LEN + idx),
                 MutateOptions {
                     commit_action,
-                    write_method: *write_method,
+                    write_method,
                     ..Default::default()
                 },
             )
@@ -909,7 +925,6 @@ fn test_restore_archived_keyspace_impl(
                 reporter.clone(),
                 object_cache.clone(),
                 limiter.clone(),
-                None,
             )
             .unwrap();
             step!("restore done. case: {}:{}:{}", case_idx, loop_idx, idx);

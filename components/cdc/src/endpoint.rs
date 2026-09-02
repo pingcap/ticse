@@ -43,6 +43,7 @@ use tikv::{
 use tikv_util::{
     debug, defer, error, impl_display_as_debug, info,
     memory::MemoryQuota,
+    metrics::{ServerIsBusyType, new_server_is_busy},
     mpsc::bounded,
     slow_log,
     sys::thread::ThreadBuildWrapper,
@@ -1030,7 +1031,10 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             // To avoid OOM (e.g., https://github.com/tikv/tikv/issues/16035),
             // TiKV needs to reject and return error immediately.
             let mut err_event = EventError::default();
-            err_event.mut_server_is_busy().reason = "too many pending incremental scans".to_owned();
+            err_event.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CdcIncrementalScan,
+                "too many pending incremental scans",
+            ));
             let _ = downstream.sink_error_event(region_id, err_event);
             return;
         }
@@ -1514,7 +1518,6 @@ pub mod tests {
         sync::{Arc, Mutex},
     };
 
-    use engine_rocks::RocksEngine;
     use futures::executor::block_on;
     use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
     use kvproto::{
@@ -1529,6 +1532,7 @@ pub mod tests {
     };
     use test_pd_client::TestPdClient;
     use tikv::server::DEFAULT_CLUSTER_ID;
+    use tikv_kv::BTreeEngine;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
         worker::{ReceiverWrapper, dummy_scheduler},
@@ -1647,7 +1651,7 @@ pub mod tests {
 
     fn mock_endpoint(
         cfg: &CdcConfig,
-        engine: Option<RocksEngine>,
+        engine: Option<BTreeEngine>,
         api_version: ApiVersion,
     ) -> TestEndpointSuite {
         mock_endpoint_with_ts_provider(cfg, engine, api_version, None)
@@ -1655,7 +1659,7 @@ pub mod tests {
 
     fn mock_endpoint_with_ts_provider(
         cfg: &CdcConfig,
-        _engine: Option<RocksEngine>,
+        _engine: Option<BTreeEngine>,
         api_version: ApiVersion,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {

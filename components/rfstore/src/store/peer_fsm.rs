@@ -28,7 +28,7 @@ use kvengine::{
 };
 use kvproto::{
     import_sstpb::SwitchMode,
-    kvrpcpb,
+    kvrpcpb::{self, KeyRange},
     metapb::{self, Region, RegionEpoch},
     pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
@@ -38,17 +38,23 @@ use kvproto::{
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
 use parking_lot::RwLockWriteGuard;
+use pd_client::BucketMeta;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::{
     coprocessor::RegionChangeEvent,
-    store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util},
+    store::{
+        LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util,
+        worker_metrics::CHECK_SPLIT_COUNTER,
+    },
 };
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
-    debug, error, info, spawn_anonymous_thread_with,
+    debug, error, info,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+    spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
     trace, txn_debug, warn,
@@ -72,8 +78,8 @@ use crate::{
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter,
+        SignificantMsg, SnapState, SplitCheckScheduleOutcome, SplitCheckTask, SplitSource,
+        StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -160,6 +166,113 @@ fn new_read_index_request(
     cmd.set_header(header);
     cmd.mut_requests().push(request);
     cmd
+}
+
+fn intersect_raw_range(region: &Region, raw_range: &KeyRange) -> Option<(Vec<u8>, Vec<u8>)> {
+    let encoded_start = encode_bytes_maybe_empty(raw_range.get_start_key());
+    let encoded_end = encode_bytes_maybe_empty(raw_range.get_end_key());
+
+    let start = cmp::max(encoded_start.as_slice(), region.get_start_key()).to_vec();
+    let end = if encoded_end.is_empty() {
+        region.get_end_key().to_vec()
+    } else if region.get_end_key().is_empty() {
+        encoded_end
+    } else {
+        cmp::min(encoded_end.as_slice(), region.get_end_key()).to_vec()
+    };
+    (end.is_empty() || start < end).then_some((start, end))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BucketSplitDecision {
+    SplitKey(Vec<u8>),
+    CheckSst {
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+    },
+    NoCandidate,
+}
+
+fn decode_region_key(encoded_key: &[u8]) -> Option<Vec<u8>> {
+    if encoded_key.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut input = encoded_key;
+    let key = decode_bytes(&mut input, false).ok()?;
+    input.is_empty().then_some(key)
+}
+
+fn decide_bucket_split(
+    region: &Region,
+    bucket_meta: Option<&BucketMeta>,
+    raw_range: &KeyRange,
+) -> BucketSplitDecision {
+    if !raw_range.get_start_key().is_empty() && raw_range.get_start_key() == raw_range.get_end_key()
+    {
+        return BucketSplitDecision::NoCandidate;
+    }
+
+    // A range recorded before the PD refresh may no longer overlap this
+    // Region. Reject it before selecting from current buckets or SSTs.
+    let Some((start, end)) = intersect_raw_range(region, raw_range) else {
+        return BucketSplitDecision::NoCandidate;
+    };
+
+    let Some(bucket_meta) = bucket_meta else {
+        return check_sst_for_region(region);
+    };
+    let keys = &bucket_meta.keys;
+    if bucket_meta.region_id != region.get_id()
+        || bucket_meta.region_epoch.get_version() != region.get_region_epoch().get_version()
+        || keys.len() < 2
+        || keys.first().map(Vec::as_slice) != Some(region.get_start_key())
+        || keys.last().map(Vec::as_slice) != Some(region.get_end_key())
+    {
+        return check_sst_for_region(region);
+    }
+
+    let ordered_before_end = keys[..keys.len() - 1]
+        .windows(2)
+        .all(|pair| pair[0] < pair[1]);
+    let end_is_ordered =
+        keys.last().is_some_and(Vec::is_empty) || keys[keys.len() - 2] < keys[keys.len() - 1];
+    if !ordered_before_end || !end_is_ordered {
+        return check_sst_for_region(region);
+    }
+
+    // The first and last entries are Region bounds, not split candidates.
+    let internal_keys = &keys[1..keys.len() - 1];
+    if end.is_empty() || start < end {
+        let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
+        let last = if end.is_empty() {
+            internal_keys.len()
+        } else {
+            internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
+        };
+        if first < last {
+            return BucketSplitDecision::SplitKey(
+                internal_keys[first + (last - first) / 2].clone(),
+            );
+        }
+    }
+
+    // The Region is already CPU hot. If its preferred request span is too
+    // narrow, use the middle current bucket boundary rather than skipping it.
+    if let Some(split_key) = internal_keys.get(internal_keys.len() / 2) {
+        return BucketSplitDecision::SplitKey(split_key.clone());
+    }
+
+    check_sst_for_region(region)
+}
+
+fn check_sst_for_region(region: &Region) -> BucketSplitDecision {
+    let (Some(start_key), Some(end_key)) = (
+        decode_region_key(region.get_start_key()),
+        decode_region_key(region.get_end_key()),
+    ) else {
+        return BucketSplitDecision::NoCandidate;
+    };
+    BucketSplitDecision::CheckSst { start_key, end_key }
 }
 
 fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
@@ -729,13 +842,23 @@ impl<'a> PeerMsgHandler<'a> {
             } => {
                 self.on_schedule_half_split_region(region_epoch, policy, source);
             }
+            CasualMessage::HalfSplitKeyRange {
+                region_epoch,
+                key_range,
+            } => {
+                self.on_schedule_half_split_key_range(region_epoch, key_range);
+            }
             CasualMessage::DeletePrefix {
                 region_version,
                 prefix,
                 callback,
             } => self.on_delete_prefix(region_version, prefix, callback),
             CasualMessage::IngestFiles { cs, callback } => self.on_ingest_files(cs, callback),
-            CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
+            CasualMessage::RestoreShard {
+                cs,
+                expected_conf_ver,
+                callback,
+            } => self.on_restore_shard(cs, expected_conf_ver, callback),
             CasualMessage::TriggerTrimOverBound(parameter) => {
                 self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter)
             }
@@ -2302,6 +2425,78 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
+    pub(crate) fn on_schedule_half_split_key_range(
+        &mut self,
+        region_epoch: RegionEpoch,
+        key_range: KeyRange,
+    ) {
+        let region_id = self.region_id();
+        info!("on half split key range"; "region_id" => region_id);
+        if !self.fsm.peer.is_leader() {
+            // region on this store is no longer leader, skipped.
+            warn!("not leader, skip half split key range"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+
+        let region = self.fsm.peer.region();
+        if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
+            warn!("receive a stale half split key range message"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+
+        let decision = decide_bucket_split(
+            region,
+            self.fsm
+                .peer
+                .buckets
+                .as_ref()
+                .map(|buckets| buckets.meta.as_ref()),
+            &key_range,
+        );
+        match decision {
+            BucketSplitDecision::SplitKey(split_key) => {
+                LOAD_BASE_SPLIT_EVENT.fallback_bucket.inc();
+                self.on_prepare_split_region(
+                    region_epoch,
+                    vec![split_key],
+                    Callback::None,
+                    SplitSource::Load,
+                );
+            }
+            BucketSplitDecision::CheckSst { start_key, end_key } => {
+                CHECK_SPLIT_COUNTER.all.inc();
+                let task = SplitCheckTask::ApproximateHalfSplit {
+                    region_id,
+                    region_epoch,
+                    start_key,
+                    end_key,
+                };
+                match self.ctx.global.split_check_scheduler.schedule(task) {
+                    Ok(SplitCheckScheduleOutcome::Scheduled) => {}
+                    Ok(SplitCheckScheduleOutcome::Busy) => {
+                        debug!("split check worker is busy"; "region_id" => region_id);
+                        CHECK_SPLIT_COUNTER.ignore.inc();
+                        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                    }
+                    Err(err) => {
+                        warn!(
+                            "failed to schedule half split key range";
+                            "region_id" => region_id,
+                            "err" => ?err,
+                        );
+                        CHECK_SPLIT_COUNTER.fail.inc();
+                        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                    }
+                }
+            }
+            BucketSplitDecision::NoCandidate => {
+                LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
+            }
+        }
+    }
+
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
         // Tests use this hook to observe ticker rescheduling independent of region
         // state.
@@ -2997,7 +3192,7 @@ impl<'a> PeerMsgHandler<'a> {
         // Adjust the ingest level to avoid overlap with existing files. The
         // level here uses a pre-proposal `shard_meta` snapshot and may be
         // stale; apply-time revalidation by
-        // `ShardMeta::check_overlap_for_load_data` in `preprocess_change_set`
+        // `ShardMeta::check_overlap_for_ingest` in `preprocess_change_set`
         // rejects with `IngestOverlap` if it would create same-level overlap.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
@@ -3098,8 +3293,10 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         resp.mut_header()
             .mut_error()
-            .mut_server_is_busy()
-            .set_reason("compaction in progress for L0 ingest overlap".to_string());
+            .set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::RaftstoreIngest,
+                "compaction in progress for L0 ingest overlap",
+            ));
         callback.invoke_with_response(resp);
     }
 
@@ -3991,7 +4188,12 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    pub(crate) fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_restore_shard(
+        &mut self,
+        mut cs: kvenginepb::ChangeSet,
+        expected_conf_ver: Option<u64>,
+        callback: Callback,
+    ) {
         let tag = self.peer.tag();
         let region = self.peer.get_preprocessed_region();
 
@@ -4031,6 +4233,18 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.clone()],
             )));
             return;
+        }
+        if let Some(expected_conf_ver) = expected_conf_ver {
+            let actual_conf_ver = region.get_region_epoch().get_conf_ver();
+            if actual_conf_ver != expected_conf_ver
+                || self.fsm.peer.raft_group.raft.has_pending_conf()
+            {
+                callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                    "restore_shard conf version fence".to_owned(),
+                    vec![region.clone()],
+                )));
+                return;
+            }
         }
 
         let shard = match self.ctx.global.engines.kv.get_shard(self.region_id()) {
@@ -4656,10 +4870,166 @@ fn should_refresh_file_gc_hint(
 
 #[cfg(test)]
 mod tests {
+    use api_version::ApiV2;
     use kvengine::table::fts::new_tracked_index_meta;
-    use kvenginepb::fts::FtsFieldLayout;
+    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexFieldDef};
 
     use super::*;
+
+    fn region_with_buckets(raw_keys: &[Vec<u8>]) -> (Region, BucketMeta) {
+        let mut region = Region::default();
+        region.set_id(42);
+        region.set_start_key(encode_bytes_maybe_empty(&raw_keys[0]));
+        region.set_end_key(encode_bytes_maybe_empty(raw_keys.last().unwrap()));
+        region.mut_region_epoch().set_version(7);
+        region.mut_region_epoch().set_conf_ver(3);
+
+        let bucket_meta = BucketMeta {
+            region_id: region.get_id(),
+            region_epoch: region.get_region_epoch().clone(),
+            keys: raw_keys
+                .iter()
+                .map(|key| encode_bytes_maybe_empty(key))
+                .collect(),
+            ..Default::default()
+        };
+        (region, bucket_meta)
+    }
+
+    fn raw_range(start: &[u8], end: &[u8]) -> KeyRange {
+        let mut range = KeyRange::default();
+        range.set_start_key(start.to_vec());
+        range.set_end_key(end.to_vec());
+        range
+    }
+
+    #[test]
+    fn test_decide_bucket_split_uses_encoded_outer_key_range() {
+        let prefix = ApiV2::get_txn_keyspace_prefix(9);
+        let outer = |suffix: &[u8]| [prefix.as_slice(), suffix].concat();
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|suffix| outer(suffix));
+        let (region, buckets) = region_with_buckets(&keys);
+
+        let decision = decide_bucket_split(
+            &region,
+            Some(&buckets),
+            &raw_range(&outer(b"c"), &outer(b"i")),
+        );
+        assert_eq!(
+            decision,
+            BucketSplitDecision::SplitKey(encode_bytes(&outer(b"f")))
+        );
+
+        let decision = decide_bucket_split(
+            &region,
+            Some(&buckets),
+            &raw_range(&outer(b"d"), &outer(b"h")),
+        );
+        assert_eq!(
+            decision,
+            BucketSplitDecision::SplitKey(encode_bytes(&outer(b"f")))
+        );
+    }
+
+    #[test]
+    fn test_decide_bucket_split_handles_unbounded_region() {
+        let keys = [b"".as_slice(), b"d", b"f", b""].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        let decision = decide_bucket_split(&region, Some(&buckets), &raw_range(b"c", b""));
+        assert_eq!(decision, BucketSplitDecision::SplitKey(encode_bytes(b"f")));
+    }
+
+    #[test]
+    fn test_decide_bucket_split_falls_back_for_narrow_range() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"e")),
+            BucketSplitDecision::SplitKey(encode_bytes(b"f"))
+        );
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"f")),
+            BucketSplitDecision::SplitKey(encode_bytes(b"f"))
+        );
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"zz")),
+            BucketSplitDecision::NoCandidate
+        );
+    }
+
+    #[test]
+    fn test_decide_bucket_split_rejects_point_range() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e")),
+            BucketSplitDecision::NoCandidate
+        );
+        assert_eq!(
+            decide_bucket_split(&region, None, &raw_range(b"e", b"e")),
+            BucketSplitDecision::NoCandidate
+        );
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"z")),
+            BucketSplitDecision::NoCandidate
+        );
+    }
+
+    #[test]
+    fn test_decide_bucket_split_checks_whole_region_ssts_without_usable_bucket() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, mut buckets) = region_with_buckets(&keys);
+        let expected = BucketSplitDecision::CheckSst {
+            start_key: b"b".to_vec(),
+            end_key: b"z".to_vec(),
+        };
+
+        let (bounds_only_region, bounds_only) =
+            region_with_buckets(&[b"b".to_vec(), b"z".to_vec()]);
+        assert_eq!(
+            decide_bucket_split(
+                &bounds_only_region,
+                Some(&bounds_only),
+                &raw_range(b"d", b"e"),
+            ),
+            expected
+        );
+        assert_eq!(
+            decide_bucket_split(&region, None, &raw_range(b"d", b"e")),
+            expected
+        );
+
+        buckets.region_epoch.set_version(6);
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"c", b"i")),
+            expected
+        );
+
+        buckets.region_epoch.set_version(7);
+        buckets.keys.swap(1, 2);
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"c", b"i")),
+            expected
+        );
+
+        assert_eq!(
+            decide_bucket_split(&region, None, &raw_range(b"z", b"zz")),
+            BucketSplitDecision::NoCandidate
+        );
+
+        let unbounded = [b"".as_slice(), b""].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&unbounded);
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"e")),
+            BucketSplitDecision::CheckSst {
+                start_key: Vec::new(),
+                end_key: Vec::new(),
+            }
+        );
+    }
 
     #[test]
     fn test_is_read_only_raft_command() {
@@ -4752,6 +5122,12 @@ mod tests {
         ));
     }
 
+    fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field
+    }
+
     // Across the whole window each shard refreshes exactly once, on the tick
     // selected by `shard_id % WINDOW`. That selection is the stagger: which
     // tick a shard lands on is spread out by its id.
@@ -4818,7 +5194,12 @@ mod tests {
         shard_meta.fts_indexes.insert((7, 9));
         shard_meta.fts_index_metas.entry(7).or_default().insert(
             9,
-            new_tracked_index_meta(7, 9, vec![101], FtsFieldLayout::FtsFieldLayoutColIdString),
+            new_tracked_index_meta(
+                7,
+                9,
+                vec![tracked_field(101)],
+                FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+            ),
         );
 
         let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
@@ -4826,10 +5207,10 @@ mod tests {
             .get(&7)
             .and_then(|indexes| indexes.get(&9))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[101]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 101);
         assert_eq!(
             tracked_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutColIdString
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
     }
 
@@ -4843,7 +5224,7 @@ mod tests {
             .get(&7)
             .and_then(|indexes| indexes.get(&9))
             .unwrap();
-        assert!(tracked_meta.get_col_ids().is_empty());
+        assert!(tracked_meta.get_index_fields().is_empty());
         assert_eq!(
             tracked_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody

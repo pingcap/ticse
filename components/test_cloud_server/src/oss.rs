@@ -52,7 +52,9 @@ struct MultipartUploadState {
     uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>, // upload_id -> upload
 }
 
-const OSS_SERVER_THREADS: usize = 64; // It's large as we are using sync io.
+// Keep enough workers for the largest multi-store backup tests without
+// creating hundreds of mock-server threads across parallel test processes.
+const OSS_SERVER_THREADS: usize = 16;
 
 const READ_IO_TYPE: IoType = IoType::ForegroundRead;
 const WRITE_IO_TYPE: IoType = IoType::ForegroundWrite;
@@ -1255,7 +1257,7 @@ impl ObjectStorageService {
 
         let start = Instant::now();
         while self.port() == 0 {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
             if start.saturating_elapsed() > Duration::from_secs(3) {
                 panic!("start_server failed");
             }

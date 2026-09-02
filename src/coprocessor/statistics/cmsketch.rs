@@ -163,6 +163,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_cm_sketch() {
         let (depth, width) = (8, 2048);
         let (total, max_value) = (10000, 10000000);

@@ -828,8 +828,18 @@ impl StoreStatsReporter for WrappedScheduler {
             return;
         }
         let candidate_count = split_infos.len() as u64;
+        let split_key_candidate_count = split_infos
+            .iter()
+            .filter(|split_info| split_info.is_split_key())
+            .count() as u64;
+        let key_range_candidate_count = candidate_count - split_key_candidate_count;
         if let Err(e) = self.0.schedule(PdTask::AutoSplit { split_infos }) {
-            LOAD_BASE_SPLIT_EVENT.split_failed.inc_by(candidate_count);
+            LOAD_BASE_SPLIT_EVENT
+                .split_failed
+                .inc_by(split_key_candidate_count);
+            LOAD_BASE_SPLIT_EVENT
+                .fallback_dispatch_failed
+                .inc_by(key_range_candidate_count);
             warn!(
                 "failed to send auto split candidates to pd worker";
                 "candidate_count" => candidate_count,
@@ -3020,15 +3030,16 @@ impl Runnable for PdRunner {
 
                 let f = async move {
                     for split_info in split_infos {
-                        let SplitInfo {
-                            region_id,
-                            split_key,
-                        } = split_info;
-                        let region_id = region_id.into();
+                        let region_id = split_info.region_id().into();
+                        let is_split_key = split_info.is_split_key();
                         let region = match pd_client.get_region_by_id(region_id).await {
                             Ok(Some(region)) => region,
                             Ok(None) => {
-                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                if is_split_key {
+                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                                }
                                 warn!(
                                     "region disappeared before auto split dispatch";
                                     "region_id" => region_id,
@@ -3036,7 +3047,11 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                             Err(e) => {
-                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                if is_split_key {
+                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                                }
                                 warn!(
                                     "failed to load region before auto split dispatch";
                                     "region_id" => region_id,
@@ -3045,12 +3060,25 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                         };
-                        if !router.ask_load_split(
-                            region_id,
-                            region.get_region_epoch().clone(),
-                            split_key,
-                        ) {
-                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                        let region_epoch = region.get_region_epoch().clone();
+                        let dispatched = match split_info {
+                            SplitInfo::SplitKey { split_key, .. } => {
+                                router.ask_load_split(region_id, region_epoch, split_key)
+                            }
+                            SplitInfo::KeyRange { key_range, .. } => router.try_send(
+                                region_id,
+                                PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+                                    region_epoch,
+                                    key_range,
+                                }),
+                            ),
+                        };
+                        if !dispatched {
+                            if is_split_key {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                            } else {
+                                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                            }
                         }
                     }
                 };
@@ -3710,7 +3738,6 @@ mod tests {
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
             read_stats.add_query_num(
                 1,
-                &metapb::Peer::default(),
                 util::build_key_range(start, end, false),
                 pdpb::QueryKind::Get,
             );
@@ -3810,12 +3837,62 @@ mod tests {
         assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 2);
     }
 
+    #[test]
+    fn test_auto_split_schedule_failure_records_candidate_stage() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let config_manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(
+            enabled_split_config(),
+        )));
+        let mut controller = AutoSplitController::new(config_manager, 0, 0, None);
+        let mut context = AutoSplitControllerContext::new(1);
+        let (read_sender, read_receiver) = mpsc::sync_channel(1);
+        let (_cpu_sender, cpu_receiver) = mpsc::sync_channel(1);
+        read_sender.send(hot_read_stats()).unwrap();
+        let (_, mut split_infos) = controller.flush(
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &SplitValidator::new(),
+        );
+        assert_eq!(split_infos.len(), 1);
+        let split_key_candidate = split_infos.pop().unwrap();
+        assert!(split_key_candidate.is_split_key());
+        let region_id = split_key_candidate.region_id();
+
+        let (scheduler, receiver) = tikv_util::worker::dummy_scheduler::<PdTask>();
+        let reporter = WrappedScheduler(scheduler);
+        drop(receiver);
+
+        let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+        let dispatch_failed_before = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+        reporter.auto_split(vec![SplitInfo::KeyRange {
+            region_id,
+            key_range: Default::default(),
+        }]);
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
+
+        reporter.auto_split(vec![split_key_candidate]);
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
+    }
+
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
         Arc::new(TagInfos {
             store_id,
             region_id,
             peer_id: region_id + 10,
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::default(),
         })
     }

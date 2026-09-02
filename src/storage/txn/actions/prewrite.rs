@@ -723,7 +723,11 @@ impl<'a> PrewriteMutation<'a> {
                 .into());
             }
             shared_locks.update_lock(lock).map_err(Error::from)?;
-            txn.put_shared_locks(self.key, &shared_locks, false);
+            txn.put_shared_locks(
+                self.key,
+                shared_locks,
+                crate::storage::mvcc::SharedLockMutation::HolderUpserted,
+            );
         } else if try_one_pc {
             txn.put_locks_for_1pc(self.key, lock, lock_status.has_pessimistic_lock());
         } else {
@@ -1179,15 +1183,15 @@ fn find_extra_cf_conflict(
 pub mod tests {
     #[cfg(test)]
     use std::borrow::Cow;
-    #[cfg(test)]
-    use std::sync::Arc;
 
+    #[cfg(test)]
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
     use rand::{Rng, SeedableRng};
     #[cfg(test)]
-    use tikv_kv::RocksEngine;
+    use tikv_kv::BTreeEngine;
     #[cfg(test)]
     use txn_types::{OldValue, TsSet};
 
@@ -1195,7 +1199,7 @@ pub mod tests {
     use crate::storage::{Engine, mvcc::tests::*};
     #[cfg(test)]
     use crate::storage::{
-        kv::RocksSnapshot,
+        kv::BTreeEngineSnapshot,
         txn::{commands::prewrite::fallback_1pc_locks, tests::*},
     };
 
@@ -1263,15 +1267,14 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
@@ -1354,7 +1357,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_primary_key() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let cm = ConcurrencyManager::new(ts);
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1377,7 +1380,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_requires_shared_pessimistic_lock() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let cm = ConcurrencyManager::new(ts);
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1402,7 +1405,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_put_on_shared_pessimistic_lock() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let key = b"shared-put";
         let primary = b"pk";
@@ -1428,7 +1431,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_shared_pessimistic_lock_primary() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let key = b"shared-pessimistic-primary";
         write_shared_pessimistic_lock(&engine, key, key, ts, ts);
@@ -1500,6 +1503,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_async_commit_prewrite_min_commit_ts() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(41.into());
@@ -1818,6 +1822,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_check_gc_fence() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -1998,6 +2003,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_resend_prewrite_non_pessimistic_lock() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
 
@@ -2306,7 +2312,7 @@ pub mod tests {
     }
 
     #[cfg(test)]
-    pub type OldValueRandomTest = Box<dyn Fn(Arc<RocksSnapshot>, TimeStamp) -> Result<OldValue>>;
+    pub type OldValueRandomTest = Box<dyn Fn(BTreeEngineSnapshot, TimeStamp) -> Result<OldValue>>;
     #[cfg(test)]
     pub fn old_value_random(
         key: &[u8],
@@ -2403,6 +2409,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_old_value_random() {
         let key = b"k1";
         let require_old_value_none = false;
@@ -2440,6 +2447,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_old_value_random_none() {
         let key = b"k1";
         let require_old_value_none = true;
@@ -2477,6 +2485,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_with_assertion() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
 
@@ -2531,7 +2540,7 @@ pub mod tests {
         let mut test =
             |key_prefix: &[u8],
              assertion_level,
-             prepare: &mut dyn for<'a> FnMut(&mut RocksEngine, &'a [u8])| {
+             prepare: &mut dyn for<'a> FnMut(&mut BTreeEngine, &'a [u8])| {
                 let k1 = [key_prefix, b"k1"].concat();
                 let k2 = [key_prefix, b"k2"].concat();
                 let k3 = [key_prefix, b"k3"].concat();
@@ -2707,18 +2716,18 @@ pub mod tests {
             };
 
         let mut prepare_rollback =
-            |engine: &mut RocksEngine, k: &'_ _| must_rollback(engine, k, 3, true);
-        let mut prepare_lock_record = |engine: &mut RocksEngine, k: &'_ _| {
+            |engine: &mut BTreeEngine, k: &'_ _| must_rollback(engine, k, 3, true);
+        let mut prepare_lock_record = |engine: &mut BTreeEngine, k: &'_ _| {
             must_prewrite_lock(engine, k, k, 3);
             must_commit(engine, k, 3, 5);
         };
-        let mut prepare_delete = |engine: &mut RocksEngine, k: &'_ _| {
+        let mut prepare_delete = |engine: &mut BTreeEngine, k: &'_ _| {
             must_prewrite_put(engine, k, b"deleted-value", k, 3);
             must_commit(engine, k, 3, 5);
             must_prewrite_delete(engine, k, k, 7);
             must_commit(engine, k, 7, 9);
         };
-        let mut prepare_gc_fence = |engine: &mut RocksEngine, k: &'_ _| {
+        let mut prepare_gc_fence = |engine: &mut BTreeEngine, k: &'_ _| {
             must_prewrite_put(engine, k, b"deleted-value", k, 3);
             must_commit(engine, k, 3, 5);
             must_cleanup_with_gc_fence(engine, k, 5, 0, 7, true);
@@ -2728,7 +2737,7 @@ pub mod tests {
         // prefix to avoid each case interfering each other.
         let mut key_prefix = b'a';
 
-        let mut test_all_levels = |prepare: &mut dyn for<'a> FnMut(&mut RocksEngine, &'a [u8])| {
+        let mut test_all_levels = |prepare: &mut dyn for<'a> FnMut(&mut BTreeEngine, &'a [u8])| {
             test(&[key_prefix], AssertionLevel::Off, prepare);
             key_prefix += 1;
             test(&[key_prefix], AssertionLevel::Fast, prepare);
@@ -2794,7 +2803,7 @@ pub mod tests {
 
     #[cfg(test)]
     fn test_calculate_last_change_ts_from_latest_write_impl(
-        prewrite_func: impl Fn(&mut RocksEngine, LockType, /* start_ts */ u64),
+        prewrite_func: impl Fn(&mut BTreeEngine, LockType, /* start_ts */ u64),
     ) {
         use engine_traits::CF_WRITE;
         use pd_client::FeatureGate;
@@ -2951,6 +2960,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_optimistic_txn_calculate_last_change_ts() {
         test_calculate_last_change_ts_from_latest_write_impl(|engine, tp, start_ts| match tp {
             LockType::Put => must_prewrite_put(engine, b"k", b"value", b"k", start_ts),
@@ -2961,6 +2971,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_amend_txn_calculate_last_change_ts() {
         test_calculate_last_change_ts_from_latest_write_impl(|engine, tp, start_ts| match tp {
             LockType::Put => must_pessimistic_prewrite_put(
@@ -2999,7 +3010,7 @@ pub mod tests {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let key = b"k";
         let put_lock =
-            |engine: &mut RocksEngine, ts: u64, last_change_ts: u64, versions_to_last_change| {
+            |engine: &mut BTreeEngine, ts: u64, last_change_ts: u64, versions_to_last_change| {
                 let lock = Lock::new(
                     LockType::Pessimistic,
                     key.to_vec(),
