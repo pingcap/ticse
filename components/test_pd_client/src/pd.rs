@@ -406,6 +406,7 @@ struct PdCluster {
 
     gc_safe_point: u64,
     gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
+    keyspace_service_safe_points: HashMap<u32, HashMap<String, GcServiceSafePoint>>,
     min_resolved_ts: u64,
     keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
     keyspace_gc_states: HashMap<u32, GcState>,
@@ -451,6 +452,7 @@ impl PdCluster {
 
             gc_safe_point: 0,
             gc_service_safe_points: HashMap::default(),
+            keyspace_service_safe_points: HashMap::default(),
             keyspace_info_provider: None,
             keyspace_gc_states: HashMap::default(),
             min_resolved_ts: 0,
@@ -1011,6 +1013,51 @@ impl PdCluster {
         keyspace_gc_states
     }
 
+    fn update_keyspace_service_safe_point(
+        &mut self,
+        keyspace_id: u32,
+        service: String,
+        safe_point: TimeStamp,
+        remove: bool,
+    ) -> Result<u64> {
+        let gc_safe_point = self.mut_gc_state(keyspace_id)?.gc_safe_point.into_inner();
+        let service_safe_points = self
+            .keyspace_service_safe_points
+            .entry(keyspace_id)
+            .or_default();
+        if remove {
+            service_safe_points.remove(&service);
+        } else {
+            let safe_point = safe_point.into_inner();
+            if safe_point < gc_safe_point {
+                return Err(Error::UnsafeServiceGcSafePoint {
+                    requested: safe_point.into(),
+                    current_minimal: gc_safe_point.into(),
+                });
+            }
+            if let Some(current) = service_safe_points.get(&service) {
+                if safe_point < current.safe_point {
+                    return Err(Error::UnsafeServiceGcSafePoint {
+                        requested: safe_point.into(),
+                        current_minimal: current.safe_point.into(),
+                    });
+                }
+            }
+            service_safe_points.insert(
+                service.clone(),
+                GcServiceSafePoint {
+                    service,
+                    safe_point,
+                },
+            );
+        }
+        Ok(service_safe_points
+            .values()
+            .map(|service| service.safe_point)
+            .min()
+            .unwrap_or(gc_safe_point))
+    }
+
     fn update_gc_service_safe_point(
         &mut self,
         svc_safe_point: GcServiceSafePoint,
@@ -1055,6 +1102,12 @@ impl PdCluster {
             new_safe_point
         );
         Ok(new_safe_point)
+    }
+
+    fn remove_gc_service_safe_point(&mut self, service: &str) {
+        info!("remove_gc_service_safe_point: {}", service);
+        self.gc_service_safe_points.remove(service);
+        self.refresh_gc_safe_point();
     }
 
     fn refresh_gc_safe_point(&mut self) -> u64 {
@@ -1151,7 +1204,8 @@ pub struct TestPdClient {
 pub struct GcServiceSafePoint {
     pub service: String,
     pub safe_point: u64,
-    // `expire_time` is not supported for simplicity.
+    // Positive-TTL expiration is not supported for simplicity. A zero TTL
+    // still removes the service, matching PD behavior.
     // pub expire_time: Option<Instant>,
 }
 
@@ -2305,8 +2359,12 @@ impl PdClient for TestPdClient {
         &self,
         name: String,
         safe_point: TimeStamp,
-        _ttl: Duration, // `ttl` is not supported yet.
+        ttl: Duration,
     ) -> PdFuture<()> {
+        if ttl.is_zero() {
+            self.cluster.wl().remove_gc_service_safe_point(&name);
+            return Box::pin(ok(()));
+        }
         match self
             .cluster
             .wl()
@@ -2317,6 +2375,24 @@ impl PdClient for TestPdClient {
             Ok(_) => Box::pin(ok(())),
             Err(e) => Box::pin(err(e)),
         }
+    }
+
+    fn update_keyspace_service_safe_point(
+        &self,
+        keyspace_id: u32,
+        name: String,
+        safe_point: TimeStamp,
+        ttl: Duration,
+    ) -> PdFuture<u64> {
+        if let Err(error) = self.check_bootstrap() {
+            return Box::pin(err(error));
+        }
+        Box::pin(ready(self.cluster.wl().update_keyspace_service_safe_point(
+            keyspace_id,
+            name,
+            safe_point,
+            ttl.is_zero(),
+        )))
     }
 
     fn feature_gate(&self) -> &FeatureGate {
@@ -2387,6 +2463,21 @@ impl PdClient for TestPdClient {
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
         let guard = self.keyspace_encryption.read().unwrap();
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
+    }
+
+    fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        fail_point!("test_pd::load_keyspace", |_| Err(Error::Other(
+            "injected load keyspace failure".into()
+        )));
+
+        let keyspace = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_values()
+            .find(|info| info.name == keyspace_name)
+            .ok_or_else(|| Error::Other(format!("keyspace not found: {keyspace_name}").into()))?;
+        self.keyspace_meta_from_info(keyspace)
     }
 
     fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
@@ -2786,6 +2877,75 @@ mod tests {
         pd_client.set_bootstrap(true);
         pd_client.set_keyspace_info_provider(Some(Arc::new(keyspaces)));
 
+        assert_eq!(
+            pd_client
+                .update_keyspace_service_safe_point(
+                    1,
+                    "service-1".to_string(),
+                    5.into(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            pd_client
+                .update_keyspace_service_safe_point(
+                    1,
+                    "service-2".to_string(),
+                    8.into(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            pd_client
+                .update_keyspace_service_safe_point(
+                    1,
+                    "service-1".to_string(),
+                    7.into(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            7
+        );
+        pd_client
+            .update_keyspace_service_safe_point(
+                1,
+                "service-1".to_string(),
+                6.into(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pd_client
+                .remove_keyspace_service_safe_point(1, "service-1".to_string())
+                .await
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            pd_client
+                .remove_keyspace_service_safe_point(1, "service-2".to_string())
+                .await
+                .unwrap(),
+            0
+        );
+        pd_client
+            .update_keyspace_service_safe_point(
+                2,
+                "inactive-keyspace".to_string(),
+                1.into(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap_err();
+
         pd_client
             .advance_txn_safe_point(NULL_KEYSPACE_ID, 10.into())
             .await
@@ -2821,6 +2981,15 @@ mod tests {
             .await
             .unwrap();
         pd_client.advance_gc_safe_point(1, 30.into()).await.unwrap();
+        pd_client
+            .update_keyspace_service_safe_point(
+                1,
+                "stale-service".to_string(),
+                29.into(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap_err();
 
         let cluster_gc_states = pd_client.get_all_keyspaces_gc_states().await.unwrap();
         // Inactive keyspace (2) won't be collected.

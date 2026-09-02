@@ -178,8 +178,6 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
         .iter()
         .map(|&node_id| (node_id, cluster.get_store_id(node_id)))
         .collect();
-    let lagging_node_id = nodes[0];
-
     let mut client = cluster.new_client();
     client.put_kv(0..1, crate::cases::i_to_key, |_| b"v0000".to_vec());
 
@@ -208,6 +206,12 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
     let target_node_id = node_store_ids
         .iter()
         .find_map(|&(node_id, store_id)| (store_id == target_store_id).then_some(node_id))
+        .unwrap();
+    let lagging_node_id = node_store_ids
+        .iter()
+        .find_map(|&(node_id, store_id)| {
+            (store_id != leader_store_id && store_id != target_store_id).then_some(node_id)
+        })
         .unwrap();
     let target_rfengine_dir = cluster
         .get_rfengine(target_node_id)

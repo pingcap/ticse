@@ -8,6 +8,13 @@ lazy_static! {
         register_int_counter!("native_br_backup_success", "Number of success backup").unwrap();
     pub static ref NATIVE_BR_BACKUP_ERROR: IntCounter =
         register_int_counter!("native_br_backup_error", "Number of errors during backup").unwrap();
+    pub static ref NATIVE_BR_ARCHIVE_CANDIDATE_SKIPPED_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "native_br_archive_candidate_skipped_total",
+            "Number of backup candidates skipped during archive reconstruction",
+            &["reason"],
+        )
+        .unwrap();
     pub static ref NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD: IntCounter = register_int_counter!(
         "native_br_backup_missing_commit_record",
         "Number of backup missing commit record"

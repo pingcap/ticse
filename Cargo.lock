@@ -1885,9 +1885,11 @@ name = "clara_fts"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64 0.13.0",
  "charabia",
  "fastrand 2.3.0",
  "flate2",
+ "kvenginepb",
  "lazy_static",
  "memmap2 0.9.5",
  "once_cell",
@@ -1895,10 +1897,12 @@ dependencies = [
  "paste",
  "prost 0.13.5",
  "prost-build 0.13.5",
+ "serde",
  "serde_json",
  "stable_deref_trait",
  "tantivy",
  "tempfile",
+ "tidb_query_datatype",
  "tipb",
  "workspace-hack",
 ]
@@ -5217,7 +5221,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=b41e86365ce0e0fba482005c0dfa5e2ca967d74c#b41e86365ce0e0fba482005c0dfa5e2ca967d74c"
+source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6648,7 +6652,7 @@ dependencies = [
 [[package]]
 name = "ownedbytes"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -8271,6 +8275,7 @@ dependencies = [
  "libc 0.2.174",
  "log_wrappers",
  "lz4",
+ "online_config",
  "papaya",
  "prometheus",
  "prometheus-static-metric",
@@ -8295,6 +8300,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tracker",
+ "uuid 0.8.2",
  "workspace-hack",
 ]
 
@@ -9987,7 +9993,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.22.1"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "aho-corasick",
  "arc-swap 1.7.1",
@@ -10037,7 +10043,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.6.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "bitpacking",
 ]
@@ -10045,7 +10051,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -10060,7 +10066,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -10083,7 +10089,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.22.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "nom 7.1.3",
 ]
@@ -10091,7 +10097,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "tantivy-bitpacker",
  "tantivy-common",
@@ -10102,7 +10108,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "murmurhash32",
  "rand_distr",
@@ -10112,7 +10118,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
 dependencies = [
  "serde",
 ]
@@ -10347,12 +10353,15 @@ dependencies = [
  "fail 0.5.0",
  "futures 0.3.28",
  "grpcio",
+ "http 0.2.9",
+ "hyper 0.14.26",
  "keys",
  "kvproto",
  "log_wrappers",
  "pd_client",
  "raft",
  "security",
+ "serde",
  "serde_json",
  "slog",
  "slog-global",
@@ -10857,7 +10866,6 @@ dependencies = [
  "tokio",
  "txn_types",
  "workspace-hack",
- "yatp",
 ]
 
 [[package]]
@@ -10901,10 +10909,11 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "8.5.4"
+version = "26.3.99"
 dependencies = [
  "anyhow",
  "api_version",
+ "async-channel",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
@@ -12690,7 +12699,6 @@ dependencies = [
  "proc-macro2",
  "prost 0.11.9",
  "protobuf 2.8.0",
- "protobuf-build",
  "rand 0.8.5",
  "rand_core 0.6.2",
  "regex",
@@ -12814,9 +12822,11 @@ dependencies = [
 [[package]]
 name = "yatp"
 version = "0.0.1"
-source = "git+https://github.com/tikv/yatp.git?branch=master#39cb495953d40a7e846363c06090755c2eac65fa"
+source = "git+https://github.com/tikv/yatp.git?branch=master#64ccad68f86f06c2cbb5a95fb3258c2c092ecea0"
 dependencies = [
  "crossbeam-deque",
+ "crossbeam-skiplist",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "dashmap 5.5.3",
  "fail 0.5.0",
  "lazy_static",
@@ -12824,6 +12834,27 @@ dependencies = [
  "parking_lot_core 0.9.12",
  "prometheus",
  "rand 0.8.5",
+]
+
+[[package]]
+name = "yatp-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap 3.2.22",
+ "cpu-time",
+ "kvproto",
+ "libc 0.2.174",
+ "prometheus",
+ "rand 0.8.5",
+ "resource_control",
+ "serde",
+ "serde_json",
+ "tikv",
+ "tikv_util",
+ "toml",
+ "workspace-hack",
+ "yatp",
 ]
 
 [[package]]

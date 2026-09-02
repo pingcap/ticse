@@ -44,7 +44,7 @@ use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, decode_query_digest,
         remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
     },
     server::status_server::StatusServer,
@@ -56,7 +56,6 @@ use tikv_util::{
     http_response, info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
-    quota_limiter::QuotaLimiter,
     time::Instant,
     warn,
 };
@@ -95,7 +94,6 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    pub quota_limiter: Arc<QuotaLimiter>,
     pub keyspace_encryption_info_cache: KeyspaceEncryptionInfoCache,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
@@ -653,6 +651,7 @@ async fn handle_remote_coprocessor_internal(
         REMOTE_COPR_TOPN_PAGING_REWRITE_TOTAL.inc();
     }
     let req_type = cop_req.get_tp();
+    let query_digest = decode_query_digest(cop_req.get_context().get_resource_group_tag());
     let snap_start = Instant::now_coarse();
     let snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr);
     let mem_limiter = ctx.memory_limiter.clone();
@@ -750,7 +749,6 @@ async fn handle_remote_coprocessor_internal(
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
-            ctx.quota_limiter.clone(),
             snap,
         )
         .await;
@@ -762,7 +760,10 @@ async fn handle_remote_coprocessor_internal(
             // maps it to RemoteServiceUnavailable and retries with backoff.
             // This is an expected fast-fail path, so log at warn level.
             if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit"; "tag" => &tag, "err" => ?err);
+                warn!("remote coprocessor hit strict file memory quota limit";
+                    "tag" => &tag,
+                    "err" => ?err,
+                );
                 let body = hyper::Body::from(format!("{}", err));
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -800,6 +801,7 @@ async fn handle_remote_coprocessor_internal(
         info!(
             "finished remote coprocessor";
             "tag" => &tag,
+            "query_digest" => &query_digest,
             "req_size" => req_len,
             "resp_size" => response.data.len(),
             "timeout" => ?timeout,

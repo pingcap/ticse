@@ -996,6 +996,11 @@ Merged engine mode.
 
 Restore shard flow (runtime).
 - The request validates range and leader before proposing.
+- Online requests additionally require the leader's preprocessed `conf_ver` to
+  match the captured value and reject an already pending Raft configuration
+  change. This closes the gap between the client PD check and proposal; a later
+  configuration change remains safe because it is ordered after restore in the
+  same Raft log.
 - The snapshot base version is adjusted using current shard write sequence.
 - `learner_skip_idx` is advanced to avoid sending restore to learners.
 - Preprocess sets `pending_truncate` to trigger later log truncation.
@@ -1097,7 +1102,10 @@ Message drop reasons.
 - Stale or missing region epoch.
 - Tombstone peers or stale peer ids.
 - Blacklist filters.
-- Paused or full transport channels (backpressure).
+- Bounded raft-message queue pressure in the main router channel. This drop
+  path is intentionally limited to `PeerMsg::RaftMessage` and increments both
+  `tikv_rfstore_router_raft_message_dropped_total{type="full"}` and the
+  compatibility metric `tikv_channel_full_total{type="normal"}`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
@@ -1214,6 +1222,8 @@ Why some defaults differ from upstream raftstore.
 rfstore uses metrics to capture performance and health.
 
 Key rfstore specific metrics.
+- `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
+  the shared `tikv_util` response-construction metric.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.

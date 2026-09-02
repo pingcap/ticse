@@ -36,8 +36,7 @@ use tikv_kv::{
 };
 use tikv_util::{
     codec::number::*,
-    config::{ReadableDuration, ReadableSize, VersionTrack},
-    quota_limiter::QuotaLimiter,
+    config::{ReadableDuration, VersionTrack},
 };
 use tipb::{
     AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, DagRequest, ExecType, Expr,
@@ -81,15 +80,10 @@ fn test_select() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, limiter) = init_with_data_ext(&product, &data);
-    limiter.set_read_bandwidth_limit(ReadableSize::kb(1), true);
+    let (_, endpoint) = init_with_data_ext(&product, &data);
     // for dag selection
     let req = DagSelect::from(&product).build();
     let mut resp = handle_select(&endpoint, req);
-    let mut total_chunk_size = 0;
-    for chunk in resp.get_chunks() {
-        total_chunk_size += chunk.get_rows_data().len();
-    }
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(data) {
         let name_datum = name.map(|s| s.as_bytes()).into();
@@ -101,7 +95,6 @@ fn test_select() {
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
         assert_eq!(result_encoded, &*expected_encoded);
     }
-    assert_eq!(limiter.total_read_bytes_consumed(true), total_chunk_size); // the consume_sample is called due to read bytes quota
 }
 
 #[test]
@@ -115,7 +108,7 @@ fn test_batch_row_limit() {
     let batch_row_limit = 3;
     let chunk_datum_limit = batch_row_limit * 3; // we have 3 fields.
     let product = ProductTable::new();
-    let (_, endpoint, _) = {
+    let (_, endpoint) = {
         let engine = TestEngineBuilder::new().build().unwrap();
         let mut cfg = Config::default();
         cfg.end_point_batch_row_limit = batch_row_limit;
@@ -151,7 +144,7 @@ fn test_stream_batch_row_limit() {
 
     let product = ProductTable::new();
     let stream_row_limit = 2;
-    let (_, endpoint, _) = {
+    let (_, endpoint) = {
         let engine = TestEngineBuilder::new().build().unwrap();
         let mut cfg = Config::default();
         cfg.end_point_stream_batch_row_limit = stream_row_limit;
@@ -224,7 +217,7 @@ fn test_select_after_lease() {
 
     let product = ProductTable::new();
     let (cluster, raft_engine, ctx) = new_raft_engine(1, "");
-    let (_, endpoint, _) =
+    let (_, endpoint) =
         init_data_with_engine_and_commit(ctx.clone(), raft_engine, &product, &data, true);
 
     // Sleep until the leader lease is expired.
@@ -254,7 +247,7 @@ fn test_scan_detail() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, _) = {
+    let (_, endpoint) = {
         let engine = TestEngineBuilder::new().build().unwrap();
         let mut cfg = Config::default();
         cfg.end_point_batch_row_limit = 50;
@@ -1633,7 +1626,7 @@ fn test_key_is_locked_for_primary() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, _) = init_data_with_commit(&product, &data, false);
+    let (_, endpoint) = init_data_with_commit(&product, &data, false);
 
     let req = DagSelect::from(&product).build();
     let resp = handle_request(&endpoint, req);
@@ -1651,7 +1644,7 @@ fn test_key_is_locked_for_index() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, _) = init_data_with_commit(&product, &data, false);
+    let (_, endpoint) = init_data_with_commit(&product, &data, false);
 
     let req = DagSelect::from_index(&product, &product["name"]).build();
     let resp = handle_request(&endpoint, req);
@@ -1729,7 +1722,7 @@ fn test_snapshot_failed() {
     let product = ProductTable::new();
     let (_cluster, raft_engine, ctx) = new_raft_engine(1, "");
 
-    let (_, endpoint, _) = init_data_with_engine_and_commit(ctx, raft_engine, &product, &[], true);
+    let (_, endpoint) = init_data_with_engine_and_commit(ctx, raft_engine, &product, &[], true);
 
     // Use an invalid context to make errors.
     let req = DagSelect::from(&product).build_with(Context::default(), &[0]);
@@ -1750,7 +1743,7 @@ fn test_cache() {
     let product = ProductTable::new();
     let (_cluster, raft_engine, ctx) = new_raft_engine(1, "");
 
-    let (_, endpoint, _) =
+    let (_, endpoint) =
         init_data_with_engine_and_commit(ctx.clone(), raft_engine, &product, &data, true);
 
     let req = DagSelect::from(&product).build_with(ctx, &[0]);
@@ -1845,8 +1838,6 @@ fn build_kvengine_test_endpoint(engine: TestKvEngine) -> Endpoint<TestKvEngine> 
         ConcurrencyManager::new(1.into()),
         None,
         ResourceTagFactory::new_for_test(),
-        Arc::new(QuotaLimiter::default()),
-        None,
         Arc::new(SecurityManager::default()),
     )
 }
@@ -1935,7 +1926,7 @@ fn test_copr_bypass_or_access_locks() {
         (8, Some("name:8"), 8),
     ];
     // lock row 3, 4, 6
-    let (mut store, endpoint, _) = init_data_with_engine_and_commit(
+    let (mut store, endpoint) = init_data_with_engine_and_commit(
         Default::default(),
         store.get_engine(),
         &product,
@@ -2051,7 +2042,7 @@ fn test_rc_read() {
     ];
 
     // uncommitted lock to be ignored
-    let (store, ..) = init_data_with_engine_and_commit(
+    let (store, _) = init_data_with_engine_and_commit(
         Default::default(),
         store.get_engine(),
         &product,
@@ -2060,7 +2051,7 @@ fn test_rc_read() {
     );
 
     // committed lock to be read
-    let (mut store, endpoint, _) = init_data_with_engine_and_commit(
+    let (mut store, endpoint) = init_data_with_engine_and_commit(
         Default::default(),
         store.get_engine(),
         &product,
@@ -2117,7 +2108,7 @@ fn test_batch_request() {
 
     let product = ProductTable::new();
     let (mut cluster, raft_engine, ctx) = new_raft_engine(1, "");
-    let (_, endpoint, _) =
+    let (_, endpoint) =
         init_data_with_engine_and_commit(ctx.clone(), raft_engine, &product, &data, true);
 
     // Split the region into [1, 2], [4, 5], [9, 10].
@@ -2388,7 +2379,7 @@ fn test_index_lookup_select() {
         r
     };
 
-    let (_, endpoint, _) = unsafe {
+    let (_, endpoint) = unsafe {
         with_tls_engine(|e: &mut RocksEngine| {
             init_data_with_details(
                 Context::default(),

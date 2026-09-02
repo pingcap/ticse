@@ -12,10 +12,7 @@ use bytes::{Bytes, buf::Buf};
 use kvengine::{
     LOCK_CF,
     read::Iterator,
-    table::{
-        columnar::{Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx},
-        fts,
-    },
+    table::columnar::{Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx},
 };
 use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
 use tidb_query_common::{
@@ -378,10 +375,6 @@ fn build_columnar_scanner_internal(
             Ok(rt) => rt,
             Err(_) => return Ok(None),
         };
-        let query = fts::wrap_fts_pb(fts_query.clone())
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        fts::validate_schema(&schema, &query)
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         // For `SnapAccessCore::new_fts_reader` bounds:
         // - int handles are taken from the *row key* bytes (memcomparable i64)
         // - common handles are taken from the *row key* bytes (raw handle)
@@ -396,7 +389,7 @@ fn build_columnar_scanner_internal(
         let reader = snap.new_fts_reader(
             &runtime,
             table_id,
-            query,
+            fts_query,
             schema.clone(),
             start_ts,
             fts_start_handle,

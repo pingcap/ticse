@@ -36,7 +36,13 @@ pub struct ReadLimiter {
 }
 
 pub struct ReadLimiterCore {
+    /// Whether the pre-fairness per-keyspace QPS/bytes limiter is allowed for
+    /// this process. This is fixed at startup so an online resource-control
+    /// update cannot reactivate the legacy path while read-pool fairness is on.
+    legacy_read_limiter_allowed: bool,
     pub(crate) enabled: AtomicBool,
+    pub(crate) dry_run: AtomicBool,
+    startup_max_read_cpu_ratio: f64,
     pub(crate) timeout: AtomicDuration,
     pub(crate) stats_interval: AtomicDuration,
     pub(crate) max_wait_time: AtomicDuration,
@@ -55,12 +61,21 @@ impl Deref for ReadLimiter {
 
 impl ReadLimiterCore {
     pub fn new(config: Config) -> Self {
+        Self::new_with_legacy_read_limiter(config, true)
+    }
+
+    pub fn new_with_legacy_read_limiter(config: Config, legacy_read_limiter_allowed: bool) -> Self {
         let timeout = config.limiter_timeout.0;
         let stats_interval = config.limiter_stats_interval.0;
         Self {
+            legacy_read_limiter_allowed,
             enabled: AtomicBool::from(config.get_read_enabled()),
+            dry_run: AtomicBool::from(config.dry_run),
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
             timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
+            // Preserve the pre-fairness startup behavior. The legacy config is
+            // applied only by a later online update.
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
             keyspace_limiters: DashMap::new(),
             cpu_throttle_manager: RwLock::new(None),
@@ -71,8 +86,17 @@ impl ReadLimiterCore {
 
 impl ReadLimiter {
     pub fn new(config: Config) -> Self {
+        Self::new_with_legacy_read_limiter(config, true)
+    }
+
+    /// Creates a read limiter with a startup-fixed gate for the legacy
+    /// per-keyspace QPS/bytes scan limiter.
+    pub fn new_with_legacy_read_limiter(config: Config, legacy_read_limiter_allowed: bool) -> Self {
         Self {
-            core: Arc::new(ReadLimiterCore::new(config)),
+            core: Arc::new(ReadLimiterCore::new_with_legacy_read_limiter(
+                config,
+                legacy_read_limiter_allowed,
+            )),
         }
     }
 
@@ -83,8 +107,23 @@ impl ReadLimiter {
         }
     }
 
-    pub(crate) fn get_enabled(&self) -> bool {
-        self.enabled.load(Relaxed)
+    pub fn is_legacy_read_limiter_enabled(&self) -> bool {
+        self.legacy_read_limiter_allowed && self.enabled.load(Relaxed)
+    }
+
+    /// Returns the startup-fixed construction gate for the legacy read
+    /// limiter, independent of its online enable switch.
+    pub fn is_legacy_read_limiter_allowed(&self) -> bool {
+        self.legacy_read_limiter_allowed
+    }
+
+    pub(crate) fn update_dry_run(&self, dry_run: bool) {
+        self.dry_run.store(dry_run, Relaxed);
+    }
+
+    /// Returns whether resource control is running without enforcement.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run.load(Relaxed)
     }
 
     pub(crate) fn update_timeout(&self, timeout: Duration) {
@@ -116,6 +155,7 @@ impl ReadLimiter {
 
     pub fn set_cpu_throttle_manager(&self, manager: Arc<CpuThrottleManager>) {
         info!("set cpu throttle manager");
+        manager.initialize_fair_max_read_cpu_ratio(self.startup_max_read_cpu_ratio);
         let mut guard = self.cpu_throttle_manager.write().unwrap();
         *guard = Some(manager);
     }
@@ -143,6 +183,19 @@ impl ReadLimiter {
             .unwrap()
             .as_ref()
             .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
+    }
+
+    /// Returns the exact refill deadline relevant to a failed CPU allocation.
+    pub fn cpu_throttle_allocation_retry_at(
+        &self,
+        keyspace_id: u32,
+        error: &ThrottleError,
+    ) -> Option<Instant> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.allocation_retry_at(keyspace_id, error))
     }
 
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
@@ -213,8 +266,8 @@ impl ReadLimiter {
                 adaptive_estimator: None,
                 burst_usage_token: None,
                 burst_usage_tracker: None,
-                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+                last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+                last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
             })
         }
     }
@@ -263,7 +316,7 @@ impl ReadLimiter {
         bytes_speed_limit: Option<f64>,
         instant: Instant,
     ) {
-        if !self.get_enabled() {
+        if !self.is_legacy_read_limiter_enabled() {
             return;
         }
         if req_speed_limit.unwrap_or_default().is_infinite()
@@ -292,7 +345,7 @@ impl ReadLimiter {
     }
 
     pub fn get_limiter(&self, keyspace_id: u32) -> Option<KeyspaceReadLimiter> {
-        if !self.get_enabled() {
+        if !self.is_legacy_read_limiter_enabled() {
             return None;
         }
         let timeout = self.timeout.load();
@@ -885,6 +938,39 @@ mod tests {
         limiter.consume_request();
         limiter.consume_bytes(100);
         assert_eq!(limiter.total_consumed(), (1, 100));
+    }
+
+    #[test]
+    fn test_read_limiter_starts_with_legacy_max_wait_time() {
+        let config = Config {
+            max_read_wait_time: tikv_util::config::ReadableDuration::secs(2),
+            ..Config::default()
+        };
+        let limiter = ReadLimiter::new(config);
+
+        assert_eq!(limiter.max_wait_time.load(), MAX_WAIT_TIME);
+    }
+
+    #[test]
+    fn test_fairness_gate_cannot_be_bypassed_by_legacy_read_limiter_update() {
+        let config = Config {
+            enabled: true,
+            read_enabled: true,
+            ..Config::default()
+        };
+        let limiter = ReadLimiter::new_with_legacy_read_limiter(config, false);
+
+        limiter.update_limit(42, Some(1.0), Some(1024.0), Instant::now());
+        assert!(!limiter.is_legacy_read_limiter_enabled());
+        assert!(limiter.get_limiter(42).is_none());
+        assert!(limiter.keyspace_limiters.is_empty());
+
+        // Model a later online update trying to turn the legacy switch on.
+        limiter.update_enabled(true);
+        limiter.update_limit(42, Some(1.0), Some(1024.0), Instant::now());
+        assert!(!limiter.is_legacy_read_limiter_enabled());
+        assert!(limiter.get_limiter(42).is_none());
+        assert!(limiter.keyspace_limiters.is_empty());
     }
 
     #[test]

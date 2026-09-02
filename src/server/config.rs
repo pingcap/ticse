@@ -56,12 +56,17 @@ lazy_static! {
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
 }
+
+// At least 4 long coprocessor requests are allowed to run concurrently.
+const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
+
 const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 10 * 1024;
 const DEFAULT_GRPC_MEMORY_POOL_QUOTA: u64 = isize::MAX as u64;
 const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
 const DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS: usize = 4096;
 const DEFAULT_GRPC_CONNECTION_IDLE_SECS: u64 = 30 * 60;
+const DEFAULT_DFS_FILE_READ_CONCURRENCY: usize = 64;
 
 // Number of rows in each chunk.
 const DEFAULT_ENDPOINT_BATCH_ROW_LIMIT: usize = 64;
@@ -96,9 +101,6 @@ lazy_static! {
         ReadableSize(cmp::max(ReadableSize::mb(500).0, quota as _))
     };
 }
-
-// At least 4 long coprocessor requests are allowed to run concurrently.
-const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
 
 const DEFAULT_SNAP_MAX_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
@@ -143,6 +145,9 @@ pub struct Config {
 
     #[online_config(skip)]
     pub status_thread_pool_size: usize,
+
+    /// Maximum number of concurrent `/dfs/<file_id>` read responses.
+    pub dfs_file_read_concurrency: usize,
 
     pub max_grpc_send_msg_len: i32,
 
@@ -303,6 +308,7 @@ impl Default for Config {
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
+            dfs_file_read_concurrency: DEFAULT_DFS_FILE_READ_CONCURRENCY,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -432,6 +438,7 @@ impl Config {
                 "grpc-memory-pool-quota",
                 self.grpc_memory_pool_quota.0 as usize,
             ),
+            ("dfs-file-read-concurrency", self.dfs_file_read_concurrency),
         ];
         for (label, value) in non_zero_entries {
             if value == 0 {

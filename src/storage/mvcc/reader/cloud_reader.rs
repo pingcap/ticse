@@ -9,7 +9,7 @@ use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::{
-    config::ExtraCfScanMode,
+    config::{ExtraCfScanMode, ReadRescheduleOptions},
     kv::Error as KvError,
     mvcc::{
         ErrorInner, Result, TxnCommitRecord,
@@ -27,6 +27,19 @@ pub struct InMemoryLockContext {
     pub txn_ext: Arc<TxnExt>,
     pub term: u64,
     pub version: u64,
+}
+
+/// Cooperative safe point for the lock scan.
+///
+/// The pair is hand-written rather than generated: `maybe_async` rewrites every
+/// awaited call by appending `_async`, so the checkpoint has to be reached
+/// through a name that already follows that convention. Taking no arguments
+/// keeps `CloudReader`, which is not `Sync`, out of the generated future.
+#[inline]
+fn check_lock_scan_reschedule() {}
+
+async fn check_lock_scan_reschedule_async() {
+    tikv_util::cooperative_checkpoint().await;
 }
 
 fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
@@ -63,6 +76,9 @@ pub struct CloudReader {
     /// Cached EXTRA_CF iterator for reuse across multiple legacy conflict
     /// checks.
     cached_extra_cf_iter: Option<kvengine::read::Iterator>,
+    /// Number of LOCK_CF iterator entries between cooperative checkpoints in
+    /// the lock scan. Zero disables the checkpoints.
+    fair_cpu_checkpoint_entries: usize,
 }
 
 impl CloudReader {
@@ -82,7 +98,43 @@ impl CloudReader {
             extra_cf_scan_mode,
             statistics: tikv_kv::Statistics::default(),
             cached_extra_cf_iter: None,
+            fair_cpu_checkpoint_entries: ReadRescheduleOptions::default()
+                .cloud_store_fair_cpu_checkpoint_entries,
         }
+    }
+
+    /// Applies the caller's snapshot of the read reschedule intervals.
+    ///
+    /// Callers that run outside a read-pool poll can skip this: the
+    /// cooperative checkpoint is a no-op without a poll-scoped context.
+    pub fn with_read_reschedule_options(mut self, options: ReadRescheduleOptions) -> Self {
+        self.fair_cpu_checkpoint_entries = options.cloud_store_fair_cpu_checkpoint_entries;
+        self
+    }
+
+    /// Returns whether the lock scan has consumed one checkpoint interval
+    /// worth of LOCK_CF entries since the previous checkpoint.
+    ///
+    /// The cadence follows the iterator's entry counter rather than the number
+    /// of returned locks: one `Iterator::next` can walk an unbounded number of
+    /// physical entries while skipping tombstones and filtered-out locks, so
+    /// counting loop iterations would place no checkpoint at all on a range
+    /// that returns few locks.
+    fn take_lock_scan_checkpoint_due(
+        &self,
+        lock_iter: &kvengine::read::Iterator,
+        checkpointed_entries: &mut usize,
+    ) -> bool {
+        if self.fair_cpu_checkpoint_entries == 0 {
+            return false;
+        }
+        let scanned_entries = lock_iter.iter_stats().keys;
+        if scanned_entries.saturating_sub(*checkpointed_entries) < self.fair_cpu_checkpoint_entries
+        {
+            return false;
+        }
+        *checkpointed_entries = scanned_entries;
+        true
     }
 
     #[inline]
@@ -793,7 +845,8 @@ impl CloudReader {
     ///
     /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
     /// there MAY be remaining locks that can be scanned.
-    pub fn scan_locks_from_storage<F>(
+    #[maybe_async::both]
+    pub async fn scan_locks_from_storage<F>(
         &mut self,
         start: Option<&Key>,
         end: Option<&Key>,
@@ -806,6 +859,14 @@ impl CloudReader {
         let mut locks = vec![];
         let mut lock_count = 0usize;
         let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
+        // The initial seek already walks past every tombstone and filtered
+        // version before the first live lock, so take the first checkpoint
+        // before entering the loop. Entries consumed inside a single iterator
+        // advance cannot be subdivided at this layer.
+        let mut checkpointed_entries = 0usize;
+        if self.take_lock_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
+            check_lock_scan_reschedule().await;
+        }
         let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
@@ -853,6 +914,9 @@ impl CloudReader {
             lock_iter.next();
             self.statistics.lock.next += 1;
             self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
+            if self.take_lock_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
+                check_lock_scan_reschedule().await;
+            }
         }
         self.statistics.lock.processed_keys += lock_count;
         self.statistics.total_size += lock_iter.take_iter_stats().total_size;
@@ -861,7 +925,8 @@ impl CloudReader {
 
     /// Scans locks from both storage and optionally in-memory pessimistic
     /// locks.
-    pub fn scan_locks<F>(
+    #[maybe_async::both]
+    pub async fn scan_locks<F>(
         &mut self,
         in_memory_lock_ctx: Option<InMemoryLockContext>,
         start: Option<&Key>,
@@ -887,11 +952,14 @@ impl CloudReader {
         };
 
         if memory_locks.is_empty() {
-            return self.scan_locks_from_storage(start, end, filter, limit);
+            return self
+                .scan_locks_from_storage(start, end, filter, limit)
+                .await;
         }
 
-        let (storage_locks, storage_has_remain) =
-            self.scan_locks_from_storage(start, end, &filter, limit)?;
+        let (storage_locks, storage_has_remain) = self
+            .scan_locks_from_storage(start, end, &filter, limit)
+            .await?;
 
         let capacity = if limit == 0 {
             memory_locks.len().saturating_add(storage_locks.len())
@@ -1061,9 +1129,134 @@ pub fn parse_write(user_meta: &UserMeta, value: &[u8]) -> (TimeStamp, Write) {
 
 #[cfg(test)]
 mod tests {
-    use kvengine::UserMeta;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use cpu_time::ThreadTime;
+    use kvengine::{
+        UserMeta,
+        test_engine::{
+            DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, install_lock_cf_test_table, new_test_engine_opt,
+        },
+    };
+    use tikv_util::{
+        mpsc,
+        yatp_pool::{
+            DefaultTicker, FairAdmitOutcome, FairCpuAdmissionMetadata, FairCpuBudgetAction,
+            FairCpuPermit, FairQueueAdmissionController, FairQueueAdmissionResult, TaskMetadata,
+            YatpPoolBuilder, set_task_meta,
+        },
+    };
+    use txn_types::{Key, Lock, LockType, TimeStamp};
+    use yatp::{queue::Extras, task::future::TaskCell};
 
     use super::{CloudReader, ExtraCfScanStrategyKind};
+    use crate::{read_pool::FairCpuTaskType, storage::config::ReadRescheduleOptions};
+
+    struct YieldOnCheckpoint;
+
+    impl FairCpuPermit for YieldOnCheckpoint {
+        fn consume(&mut self, _cpu_delta_us: u64) -> FairCpuBudgetAction {
+            FairCpuBudgetAction::YieldToScheduler
+        }
+    }
+
+    #[derive(Default)]
+    struct YieldingAdmissionController {
+        admissions: AtomicUsize,
+    }
+
+    impl FairQueueAdmissionController for YieldingAdmissionController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            _keyspace_id: u32,
+            _task_type: u8,
+            _deadline: Option<std::time::Instant>,
+        ) -> FairAdmitOutcome {
+            self.admissions.fetch_add(1, Ordering::SeqCst);
+            FairAdmitOutcome::Admitted(Box::new(YieldOnCheckpoint))
+        }
+    }
+
+    fn lock_bytes(key: &[u8], start_ts: u64) -> Vec<u8> {
+        Lock::new(
+            LockType::Put,
+            key.to_vec(),
+            TimeStamp::new(start_ts),
+            3000,
+            Some(b"value".to_vec()),
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+        )
+        .to_bytes()
+    }
+
+    fn read_reschedule_options(checkpoint_entries: usize) -> ReadRescheduleOptions {
+        ReadRescheduleOptions {
+            cloud_store_fair_cpu_checkpoint_entries: checkpoint_entries,
+            ..Default::default()
+        }
+    }
+
+    fn run_fair_scan(
+        mut reader: CloudReader,
+        start: Key,
+        end: Key,
+        filter: fn(&Lock) -> bool,
+        limit: usize,
+    ) -> (
+        super::Result<(Vec<(Key, txn_types::LockOrSharedLocks)>, bool)>,
+        tikv_kv::Statistics,
+        usize,
+    ) {
+        let controller = Arc::new(YieldingAdmissionController::default());
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("test-cloud-reader-lock-scan-yields")
+            .thread_count(1, 1, 1);
+        let (pool, _queue) = builder.build_keyspace_fair_pool(Some(controller.clone()));
+        let (tx, rx) = mpsc::unbounded();
+
+        let future = async move {
+            // Make the fair-CPU checkpoint's one-millisecond sampling interval
+            // due before the entry cadence reaches its first safe point.
+            {
+                let timer = ThreadTime::now();
+                while timer.elapsed() < Duration::from_millis(2) {
+                    std::hint::black_box(());
+                }
+            }
+            let result = reader
+                .scan_locks_from_storage_async(Some(&start), Some(&end), filter, limit)
+                .await;
+            tx.send((result, reader.take_statistics())).unwrap();
+        };
+        let mut extras = Extras::new_multilevel(1, None);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 1,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: FairCpuTaskType::KvScanLock as u8,
+                    deadline: None,
+                }),
+            },
+        );
+        pool.spawn(TaskCell::new(future, extras));
+
+        let (result, stats) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        (result, stats, controller.admissions.load(Ordering::SeqCst))
+    }
 
     #[test]
     #[should_panic(expected = "legacy rollback flag true != pruned rollback flag false")]
@@ -1072,6 +1265,97 @@ mod tests {
             ExtraCfScanStrategyKind::unified,
             Some(UserMeta::new(10, 0)),
             Some(UserMeta::new(11, 12)),
+        );
+    }
+
+    #[test]
+    fn test_scan_locks_async_yields_after_filtered_entries_without_changing_results() {
+        const LOCK_COUNT: usize = 128;
+        const CHECKPOINT_ENTRIES: usize = 16;
+        const FIRST_KEY_INDEX: usize = 300;
+
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let entries = (0..LOCK_COUNT)
+            .map(|offset| {
+                let key_index = FIRST_KEY_INDEX + offset;
+                let key = kb.i_to_outer_key(key_index);
+                (key_index, lock_bytes(&key, 10))
+            })
+            .collect::<Vec<_>>();
+        install_lock_cf_test_table(&engine, 2001, &entries);
+
+        let start = Key::from_raw(&kb.i_to_outer_key(FIRST_KEY_INDEX));
+        let end = Key::from_raw(&kb.i_to_outer_key(FIRST_KEY_INDEX + LOCK_COUNT));
+        let snapshot = engine.get_shard(1).unwrap().new_snap_access();
+
+        // Establish the synchronous behavior for a range whose locks are all
+        // examined but rejected by the caller's max-ts-style filter.
+        let mut sync_reader = CloudReader::new(snapshot.clone(), false)
+            .with_read_reschedule_options(read_reschedule_options(CHECKPOINT_ENTRIES));
+        let (sync_locks, sync_has_remain) = sync_reader
+            .scan_locks_from_storage(Some(&start), Some(&end), |_| false, 1)
+            .unwrap();
+        let sync_stats = sync_reader.take_statistics();
+        assert!(sync_locks.is_empty());
+        assert!(!sync_has_remain);
+        assert_eq!(sync_stats.lock.next, LOCK_COUNT);
+        assert_eq!(sync_stats.lock.processed_keys, 0);
+
+        let async_reader = CloudReader::new(snapshot, false)
+            .with_read_reschedule_options(read_reschedule_options(CHECKPOINT_ENTRIES));
+        let (result, async_stats, admissions) =
+            run_fair_scan(async_reader, start, end, |_| false, 1);
+        let (async_locks, async_has_remain) = result.unwrap();
+
+        assert!(async_locks.is_empty());
+        assert_eq!(async_has_remain, sync_has_remain);
+        assert_eq!(async_stats.lock.next, sync_stats.lock.next);
+        assert_eq!(
+            async_stats.lock.processed_keys,
+            sync_stats.lock.processed_keys
+        );
+        assert!(
+            admissions > 1,
+            "physical LOCK_CF entries must checkpoint even when the filter returns no locks"
+        );
+    }
+
+    #[test]
+    fn test_scan_locks_async_checkpoints_tombstones_skipped_by_initial_seek() {
+        const TOMBSTONE_COUNT: usize = 64;
+        const CHECKPOINT_ENTRIES: usize = 16;
+        const FIRST_KEY_INDEX: usize = 500;
+
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let mut entries = (0..TOMBSTONE_COUNT)
+            .map(|offset| (FIRST_KEY_INDEX + offset, Vec::new()))
+            .collect::<Vec<_>>();
+        let live_key_index = FIRST_KEY_INDEX + TOMBSTONE_COUNT;
+        let live_key = kb.i_to_outer_key(live_key_index);
+        entries.push((live_key_index, lock_bytes(&live_key, 10)));
+        install_lock_cf_test_table(&engine, 2002, &entries);
+
+        let start = Key::from_raw(&kb.i_to_outer_key(FIRST_KEY_INDEX));
+        let end = Key::from_raw(&kb.i_to_outer_key(live_key_index + 1));
+        let snapshot = engine.get_shard(1).unwrap().new_snap_access();
+        let reader = CloudReader::new(snapshot, false)
+            .with_read_reschedule_options(read_reschedule_options(CHECKPOINT_ENTRIES));
+        // Stop at the first live lock. With this limit, the loop does not call
+        // `next` after processing it, so only the pre-loop checkpoint can
+        // account for the tombstones skipped by the initial seek.
+        let (result, stats, admissions) = run_fair_scan(reader, start, end, |_| true, 1);
+        let (locks, has_remain) = result.unwrap();
+
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].0, Key::from_raw(&live_key));
+        assert!(has_remain);
+        assert_eq!(stats.lock.seek_tombstone, TOMBSTONE_COUNT);
+        assert_eq!(stats.lock.processed_keys, 1);
+        assert!(
+            admissions > 1,
+            "the initial seek must checkpoint after skipping many LOCK_CF tombstones"
         );
     }
 }

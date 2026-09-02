@@ -117,6 +117,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
         keys: &[&[u8]],
         start_ts: u64,
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        let keyspace_id = ctx.get_keyspace_id();
         let mut ids = vec![];
         let requests: Vec<GetRequest> = keys
             .iter()
@@ -132,10 +133,14 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
             .collect();
         let trackers = keys.iter().map(|_| INVALID_TRACKER_TOKEN).collect();
         let p = GetConsumer::new();
-        block_on(
-            self.store
-                .batch_get_command(requests, ids, trackers, p.clone(), Instant::now()),
-        )?;
+        block_on(self.store.batch_get_command(
+            keyspace_id,
+            requests,
+            ids,
+            trackers,
+            p.clone(),
+            Instant::now(),
+        ))?;
         let mut values = vec![];
         for value in p.take_data().into_iter() {
             values.push(value?);
@@ -266,7 +271,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
             commit_ts.map(Into::into).unwrap_or_else(TimeStamp::zero),
         );
         wait_op!(|cb| self.store.sched_txn_command(
-            commands::ResolveLockReadPhase::new(txn_status, None, ctx),
+            commands::ResolveLockReadPhase::new(txn_status, None, false, ctx),
             cb,
         ))
         .unwrap()
@@ -279,7 +284,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
     ) -> Result<()> {
         let txn_status: HashMap<TimeStamp, TimeStamp> = txns.into_iter().collect();
         wait_op!(|cb| self.store.sched_txn_command(
-            commands::ResolveLockReadPhase::new(txn_status, None, ctx),
+            commands::ResolveLockReadPhase::new(txn_status, None, false, ctx),
             cb,
         ))
         .unwrap()

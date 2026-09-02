@@ -28,6 +28,7 @@ use protobuf::Message;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
+use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
 use tikv_util::{
@@ -43,7 +44,8 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result, metrics::*,
+        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result,
+        decode_query_digest, metrics::*,
     },
     storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -536,12 +538,15 @@ pub(crate) fn try_remote_dag_handler(
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
         lazy_remote_pattern,
         blocks_size,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
     let cop_req = build_remote_dag_request(dag, req_ctx, topn_max_pushdown_rows);
     if cop_req.get_paging_size() != u32::MAX as u64 {
@@ -690,6 +695,7 @@ pub(crate) struct RemoteThenLocalFallbackDagHandler {
     local_builder: Option<Box<dyn FnOnce() -> Result<Box<dyn RequestHandler>> + Send>>,
     fallback_admission: Option<FallbackAdmission>,
     fallback_cpu_token_observer: Option<FallbackCpuTokenObserver>,
+    copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
     remote_tag: String,
 }
 
@@ -706,6 +712,7 @@ impl RemoteThenLocalFallbackDagHandler {
             local_builder: Some(local_builder),
             fallback_admission,
             fallback_cpu_token_observer: None,
+            copr_runtime_budget: None,
             remote_tag,
         }
     }
@@ -722,7 +729,11 @@ impl RemoteThenLocalFallbackDagHandler {
                 .local_builder
                 .take()
                 .ok_or_else(|| Error::Other("missing local builder".to_owned()))?;
-            self.local = Some(builder()?);
+            let mut local = builder()?;
+            if self.copr_runtime_budget.is_some() {
+                local.set_copr_runtime_budget(self.copr_runtime_budget.clone());
+            }
+            self.local = Some(local);
         }
         Ok(self.local.as_mut().unwrap())
     }
@@ -812,6 +823,14 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
 
     fn set_fallback_cpu_token_observer(&mut self, observer: FallbackCpuTokenObserver) {
         self.fallback_cpu_token_observer = Some(observer);
+    }
+
+    fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
+        if let Some(local) = self.local.as_mut() {
+            return local.set_copr_runtime_budget(budget);
+        }
+        self.copr_runtime_budget = budget;
+        true
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -974,7 +993,7 @@ impl RemoteDagDispatcher {
                         retry_state.retryable_errors,
                         retry_state.consecutive_remote_network_errors,
                         COP_WORKER_FAILSAFE_MAX_ATTEMPTS,
-                        dur_left,
+                        dur_left
                     );
                     if retry_state.should_fallback_to_local() {
                         return Err(err);
@@ -1298,7 +1317,7 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread::sleep,
     };
@@ -1309,8 +1328,9 @@ mod tests {
         Scope, Severity, TotalCpuSubscriber,
     };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+    use tidb_query_executors::interface::CoprRuntimeBudget;
     use tikv_util::config::ReadableDuration;
-    use tipb::{Expr, ScalarFuncSig};
+    use tipb::{Expr, ResourceGroupTag, ScalarFuncSig};
 
     use super::*;
 
@@ -1331,6 +1351,25 @@ mod tests {
         }
     }
 
+    struct RuntimeBudgetAwareRequestHandler {
+        calls: Arc<AtomicUsize>,
+        budget_installed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for RuntimeBudgetAwareRequestHandler {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+        }
+
+        fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
+            self.budget_installed
+                .store(budget.is_some(), Ordering::SeqCst);
+            true
+        }
+    }
+
     struct ErrRequestHandler {
         calls: Arc<AtomicUsize>,
         err: Error,
@@ -1341,6 +1380,15 @@ mod tests {
         async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(self.err.clone())
+        }
+    }
+
+    struct NoopRuntimeBudget;
+
+    #[async_trait]
+    impl CoprRuntimeBudget for NoopRuntimeBudget {
+        async fn on_batch(&self, _cpu_delta_us: u64) -> tidb_query_common::Result<()> {
+            Ok(())
         }
     }
 
@@ -1405,6 +1453,42 @@ mod tests {
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 1);
         assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_remote_then_local_fallback_forwards_runtime_budget_to_local() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_budget_installed = Arc::new(AtomicBool::new(false));
+
+        let remote = Box::new(ErrRequestHandler {
+            calls: remote_calls.clone(),
+            err: Error::RemoteNetwork("mock network error".to_string()),
+        });
+        let local_builder = {
+            let local_calls = local_calls.clone();
+            let local_budget_installed = local_budget_installed.clone();
+            Box::new(move || {
+                Ok(Box::new(RuntimeBudgetAwareRequestHandler {
+                    calls: local_calls,
+                    budget_installed: local_budget_installed,
+                }) as _)
+            })
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            None,
+            "ks1:1:1:1".to_owned(),
+        );
+        assert!(handler.set_copr_runtime_budget(Some(Arc::new(NoopRuntimeBudget))));
+
+        handler.handle_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+        assert!(local_budget_installed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1615,6 +1699,19 @@ mod tests {
         assert_eq!(cop_req, "cop_req".as_bytes());
         assert_eq!(mem_data, "".as_bytes());
         assert_eq!(snap_data, "snap_data".as_bytes());
+    }
+
+    #[test]
+    fn test_decode_query_digest() {
+        let mut resource_group_tag = ResourceGroupTag::new();
+        resource_group_tag.set_sql_digest(vec![0x12, 0xab, 0x00]);
+
+        assert_eq!(
+            decode_query_digest(&resource_group_tag.write_to_bytes().unwrap()),
+            "12ab00"
+        );
+        assert_eq!(decode_query_digest(&[]), "");
+        assert_eq!(decode_query_digest(&[0x0a, 0x02, 0x01]), "");
     }
 
     #[test]

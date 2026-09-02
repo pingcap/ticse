@@ -17,6 +17,7 @@ pub(crate) mod pessimistic_rollback;
 pub(crate) mod pessimistic_rollback_read_phase;
 pub(crate) mod prewrite;
 pub(crate) mod resolve_lock;
+pub(crate) mod resolve_lock_async;
 pub(crate) mod resolve_lock_lite;
 pub(crate) mod resolve_lock_readphase;
 pub(crate) mod rollback;
@@ -47,6 +48,7 @@ pub use pessimistic_rollback::PessimisticRollback;
 pub use pessimistic_rollback_read_phase::PessimisticRollbackReadPhase;
 pub use prewrite::{Prewrite, PrewritePessimistic, one_pc_commit};
 pub use resolve_lock::{RESOLVE_LOCK_BATCH_SIZE, ResolveLock};
+pub use resolve_lock_async::ResolveLockAsync;
 pub use resolve_lock_lite::ResolveLockLite;
 pub use resolve_lock_readphase::ResolveLockReadPhase;
 pub use rollback::Rollback;
@@ -96,6 +98,7 @@ pub enum Command {
     CheckTxnStatus(CheckTxnStatus),
     CheckSecondaryLocks(CheckSecondaryLocks),
     ResolveLockReadPhase(ResolveLockReadPhase),
+    ResolveLockAsync(ResolveLockAsync),
     ResolveLock(ResolveLock),
     ResolveLockLite(ResolveLockLite),
     Pause(Pause),
@@ -401,16 +404,23 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
                 .map(|info| (info.txn.into(), info.status.into()))
                 .collect()
         };
-        if !txn_file_status.is_empty() {
+        let is_async_region_level_resolve = req.get_is_async()
+            && resolve_keys.is_empty()
+            && !req.get_is_txn_file()
+            && txn_file_status.is_empty();
+        if is_async_region_level_resolve {
+            ResolveLockAsync::new(txn_status, req.take_context())
+        } else if !txn_file_status.is_empty() {
             ResolveLock::new(
                 txn_status,
                 None,
                 vec![],
                 txn_file_status,
+                false,
                 req.take_context(),
             )
         } else if resolve_keys.is_empty() && !req.get_is_txn_file() {
-            ResolveLockReadPhase::new(txn_status, None, req.take_context())
+            ResolveLockReadPhase::new(txn_status, None, false, req.take_context())
         } else {
             let start_ts: TimeStamp = req.get_start_version().into();
             assert!(!start_ts.is_zero());
@@ -591,7 +601,9 @@ pub trait CommandExt: Display {
 
     fn deadline(&self) -> Deadline;
 
-    fn incr_cmd_metric(&self);
+    fn incr_cmd_metric(&self) {
+        metrics::KV_COMMAND_COUNTER_VEC_STATIC.get(self.tag()).inc();
+    }
 
     fn ts(&self) -> TimeStamp {
         TimeStamp::zero()
@@ -683,6 +695,7 @@ impl Command {
             Command::CheckTxnStatus(t) => t,
             Command::CheckSecondaryLocks(t) => t,
             Command::ResolveLockReadPhase(t) => t,
+            Command::ResolveLockAsync(t) => t,
             Command::ResolveLock(t) => t,
             Command::ResolveLockLite(t) => t,
             Command::Pause(t) => t,
@@ -707,6 +720,7 @@ impl Command {
             Command::CheckTxnStatus(t) => t,
             Command::CheckSecondaryLocks(t) => t,
             Command::ResolveLockReadPhase(t) => t,
+            Command::ResolveLockAsync(t) => t,
             Command::ResolveLock(t) => t,
             Command::ResolveLockLite(t) => t,
             Command::Pause(t) => t,
@@ -724,6 +738,7 @@ impl Command {
     ) -> Result<ProcessResult> {
         match self {
             Command::ResolveLockReadPhase(t) => t.process_read(snapshot, statistics).await,
+            Command::ResolveLockAsync(t) => t.process_read(snapshot, statistics).await,
             Command::MvccByKey(t) => t.process_read(snapshot, statistics).await,
             Command::MvccByStartTs(t) => t.process_read(snapshot, statistics).await,
             Command::PessimisticRollbackReadPhase(t) => t.process_read(snapshot, statistics).await,
@@ -863,13 +878,29 @@ pub trait WriteCommand<S: Snapshot, L: LockManager>: CommandExt {
 macro_rules! command_process_write {
     ($cmd:expr, $snapshot:expr, $context:expr, $sample:expr) => {{
         if $snapshot.is_sync() {
-            let _guard = $sample.observe_cpu();
+            if let Some(sample) = $sample.as_mut() {
+                let _guard = sample.observe_cpu();
+                $cmd.process_write($snapshot, $context)
+            } else {
+                $cmd.process_write($snapshot, $context)
+            }
+        } else {
+            let task = async { $cmd.process_write_async($snapshot, $context).await };
+            if let Some(sample) = $sample.as_mut() {
+                let (cpu_time, res) = sample.observe_cpu_async(task).await;
+                sample.add_cpu_time(cpu_time);
+                res
+            } else {
+                task.await
+            }
+        }
+    }};
+    ($cmd:expr, $snapshot:expr, $context:expr) => {{
+        if $snapshot.is_sync() {
             $cmd.process_write($snapshot, $context)
         } else {
             let task = async { $cmd.process_write_async($snapshot, $context).await };
-            let (cpu_time, res) = $sample.observe_cpu_async(task).await;
-            $sample.add_cpu_time(cpu_time);
-            res
+            task.await
         }
     }};
 }

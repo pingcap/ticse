@@ -51,10 +51,12 @@ impl From<Vec<(Vec<u8>, Vec<u8>)>> for FixtureStorage {
     }
 }
 
+#[maybe_async::async_trait]
 impl super::Storage for FixtureStorage {
     type Statistics = ();
 
-    fn begin_scan(
+    #[maybe_async]
+    async fn begin_scan(
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
@@ -75,7 +77,8 @@ impl super::Storage for FixtureStorage {
         Ok(())
     }
 
-    fn scan_next(&mut self) -> Result<Option<super::OwnedKvPair>> {
+    #[maybe_async]
+    async fn scan_next(&mut self) -> Result<Option<super::OwnedKvPair>> {
         let value = if !self.is_backward_scan {
             // During the call of this function, `data` must be valid and we are only
             // returning data clones to outside, so this access is safe.
@@ -98,7 +101,12 @@ impl super::Storage for FixtureStorage {
         }
     }
 
-    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<super::OwnedKvPair>> {
+    #[maybe_async]
+    async fn get(
+        &mut self,
+        is_key_only: bool,
+        range: PointRange,
+    ) -> Result<Option<super::OwnedKvPair>> {
         let r = self.data.get(&range.0);
         match r {
             None => Ok(None),

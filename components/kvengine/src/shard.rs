@@ -31,6 +31,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    dfs::FileType,
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
@@ -1139,14 +1140,10 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut files = data.get_all_sst_files();
-        files.extend(data.get_all_blob_files());
-        files.extend(data.get_txn_chunks());
-        files.extend(data.get_all_col_files());
-        files.extend(data.get_all_vec_idx_files());
-        files.extend(data.get_all_fts_files());
-        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
-        files
+        data.get_all_files_with_type()
+            .into_iter()
+            .map(|(_, file_id)| file_id)
+            .collect()
     }
 
     pub fn get_all_sst_files(&self) -> Vec<u64> {
@@ -1209,6 +1206,19 @@ impl Shard {
     pub fn get_all_fts_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_fts_files()
+    }
+
+    pub fn get_tracked_fts_field_layout(
+        &self,
+        table_id: i64,
+        index_id: i64,
+    ) -> Option<kvenginepb::fts::FtsFieldLayout> {
+        self.get_data()
+            .fts_levels
+            .tracked_indexes_ref()
+            .get(&table_id)
+            .and_then(|indexes| indexes.get(&index_id))
+            .map(|meta| meta.get_field_layout())
     }
 
     pub fn get_unapplied_pending_files(&self) -> HashSet<u64> {
@@ -1615,7 +1625,7 @@ impl Shard {
                 .fts_levels
                 .iter_tracked_indexes()
                 .flat_map(|(table_id, indexes)| {
-                    indexes.iter().map(move |index_id| (*table_id, *index_id))
+                    indexes.keys().map(move |index_id| (*table_id, *index_id))
                 })
                 .filter(|pair| !active_fts_indexes.contains(pair))
                 .collect();
@@ -1926,12 +1936,12 @@ impl Shard {
         // not consider them for incremental updates.
         let new_active_indexes = {
             let mut new_active_indexes = vec![];
-            for (table_id, index_ids) in data.fts_levels.iter_tracked_indexes() {
+            for (table_id, index_metas) in data.fts_levels.iter_tracked_indexes() {
                 let Some(full_schema) = schema_file.get_table(*table_id) else {
                     continue;
                 };
                 for fts_index in &full_schema.fulltext_indexes {
-                    if index_ids.contains(&fts_index.index_id) {
+                    if index_metas.contains_key(&fts_index.index_id) {
                         new_active_indexes.push((*table_id, fts_index.index_id));
                     }
                 }
@@ -2066,7 +2076,7 @@ impl Shard {
             .fts_levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
         if tracked_indexes.is_empty() {
@@ -2122,7 +2132,7 @@ impl Shard {
             .fts_levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
         if tracked_indexes.is_empty() {
@@ -2759,6 +2769,30 @@ impl Shard {
         guard.get_writable_mem_table().clone()
     }
 
+    /// Replaces memtables while constructing a restore-only engine from a
+    /// coherent remote snapshot.
+    ///
+    /// Callers must install memtables captured from the same `SnapAccess` as
+    /// this shard's snapshot metadata before making the engine observable.
+    pub fn install_memtables_for_restore(&self, mem_tbls: Vec<CfTable>) -> Result<()> {
+        if mem_tbls.is_empty() {
+            return Err(Error::Other(box_err!(
+                "{} cannot install an empty memtable list for restore",
+                self.tag()
+            )));
+        }
+        if !self.opt.for_restore {
+            return Err(Error::Other(box_err!(
+                "{} can install remote memtables only in a restore engine",
+                self.tag()
+            )));
+        }
+        let mut builder = ShardDataBuilder::new(self.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        self.set_data(builder.build());
+        Ok(())
+    }
+
     pub fn get_mem_table_max_version(&self) -> SnapVersion {
         let guard = self.data.read().unwrap();
         guard
@@ -3266,6 +3300,7 @@ impl ShardDataBuilder {
     }
 
     pub(crate) fn build(mut self) -> ShardData {
+        let should_sync_fts_layouts = self.schema.is_some() || self.fts_levels.is_some();
         let (schema_version, restore_version, schema_file) =
             self.schema.take().unwrap_or_else(|| {
                 (
@@ -3288,10 +3323,13 @@ impl ShardDataBuilder {
         for vec_idx in vector_indexes.get_mut_all() {
             vec_idx.update_extra_columnar_files(&col_levels);
         }
-        let fts_levels = self
+        let mut fts_levels = self
             .fts_levels
             .take()
             .unwrap_or_else(|| (*self.old.fts_levels).clone());
+        if should_sync_fts_layouts {
+            fts_levels.sync_tracked_index_layouts(schema_file.as_ref());
+        }
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),
@@ -3501,6 +3539,63 @@ impl ShardDataCore {
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let (files, ia_files) = self.get_local_sst_files(false);
         debug_assert!(ia_files.is_empty());
+        files
+    }
+
+    /// Returns the authoritative set of immutable DFS files referenced by this
+    /// coherent shard state.
+    ///
+    /// Keep GC reporting and metadata-only snapshot export on this single
+    /// enumeration path so a newly introduced file type cannot be protected by
+    /// one path but omitted by the other.
+    pub(crate) fn get_all_files_with_type(&self) -> Vec<(FileType, u64)> {
+        let mut files = Vec::new();
+        files.extend(
+            self.get_all_sst_files()
+                .into_iter()
+                .map(|id| (FileType::Sst, id)),
+        );
+        files.extend(
+            self.get_all_blob_files()
+                .into_iter()
+                .map(|id| (FileType::Blob, id)),
+        );
+        files.extend(
+            self.get_txn_chunks()
+                .into_iter()
+                .map(|id| (FileType::TxnChunk, id)),
+        );
+        files.extend(
+            self.get_all_col_files()
+                .into_iter()
+                .map(|id| (FileType::Columnar, id)),
+        );
+        files.extend(
+            self.get_all_vec_idx_files()
+                .into_iter()
+                .map(|id| (FileType::VectorIndex, id)),
+        );
+        files.extend(
+            self.fts_levels
+                .l0()
+                .iter()
+                .chain(self.fts_levels.l1())
+                .map(|file| (FileType::FtsPackedFile, file.id())),
+        );
+        files.extend(
+            self.fts_levels
+                .l2()
+                .values()
+                .flatten()
+                .map(|file| (FileType::FtsDedicatedFile, file.id())),
+        );
+        files.extend(
+            self.schema_file
+                .as_ref()
+                .map(|file| (FileType::Schema, file.get_file_id())),
+        );
+        files.sort_unstable();
+        files.dedup();
         files
     }
 

@@ -70,9 +70,11 @@ use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::VersionTrack,
+    cpu_observe::CpuObserveFuture,
     deadline::set_deadline_exceeded_busy_error,
     memory::{MemoryQuota, OwnedAllocated},
-    quota_limiter::{CpuObserveFuture, QuotaLimiter},
+    metrics::{ServerIsBusyType, new_server_is_busy},
+    quota_limiter::QuotaLimiter,
     store::find_peer,
     sys::SysQuota,
     time::{Instant, duration_to_us},
@@ -100,10 +102,14 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
+    read_pool::{
+        FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
+        sync_read_pool_metrics_to_current_tracker,
+    },
     server::Config,
     storage::{
         self, Engine, Snapshot,
+        config::{ReadRescheduleConfig, ReadRescheduleOptions},
         kv::{self, SnapContext, with_tls_engine},
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
@@ -111,9 +117,8 @@ use crate::{
     },
 };
 
-/// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
-/// light ones, which means they don't need a permit from the semaphore before
-/// execution.
+/// Requests that need less than this amount of execution time are considered
+/// light and can finish without acquiring a concurrency permit.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 
 // Minimum interval between warning logs about additional CPU token checks.
@@ -171,7 +176,7 @@ where
             per_allocation_us,
         );
 
-        let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
+        let (cpu_time, check_result) = if let Some(semaphore) = semaphore {
             CpuObserveFuture::new(limit_concurrency(
                 check_future,
                 semaphore,
@@ -196,15 +201,10 @@ where
                 ));
             }
         }
+    } else if let Some(semaphore) = semaphore {
+        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
     } else if observe_cpu {
-        if let Some(semaphore) = &semaphore {
-            CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
-        } else {
-            CpuObserveFuture::new(future).await
-        }
-    } else if let Some(semaphore) = &semaphore {
-        let result = limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD).await;
-        (Duration::ZERO, result)
+        CpuObserveFuture::new(future).await
     } else {
         let result = future.await;
         (Duration::ZERO, result)
@@ -428,30 +428,28 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             return;
         }
 
-        let Some(token_handle) = self.token_handle.lock().unwrap().clone() else {
-            return;
-        };
-
         let keyspace_id = self.keyspace_id.to_string();
         CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
 
-        token_handle.record_actual_usage(poll_cpu_us);
-        let actual_cpu_us = token_handle.actual_used();
-        if actual_cpu_us > token_handle.allocated() {
-            let additional_us = actual_cpu_us - token_handle.allocated();
-            if !token_handle.allocate_more(additional_us) {
-                let now_secs = Instant::now_coarse().second().max(0) as u64;
-                if should_log_additional_cpu_token_warn(now_secs) {
-                    tikv_util::warn!(
-                        "[CPU throttle] Failed to allocate additional CPU tokens after read-pool task execution";
-                        "keyspace_id" => self.keyspace_id,
-                        "allocated_us" => token_handle.allocated(),
-                        "actual_us" => actual_cpu_us,
-                        "poll_cpu_us" => poll_cpu_us,
-                        "additional_needed_us" => additional_us,
-                    );
+        if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
+            token_handle.record_actual_usage(poll_cpu_us);
+            let actual_cpu_us = token_handle.actual_used();
+            if actual_cpu_us > token_handle.allocated() {
+                let additional_us = actual_cpu_us - token_handle.allocated();
+                if !token_handle.allocate_more(additional_us) {
+                    let now_secs = Instant::now_coarse().second().max(0) as u64;
+                    if should_log_additional_cpu_token_warn(now_secs) {
+                        tikv_util::warn!(
+                            "[CPU throttle] Failed to allocate additional CPU tokens after read-pool task execution";
+                            "keyspace_id" => self.keyspace_id,
+                            "allocated_us" => token_handle.allocated(),
+                            "actual_us" => actual_cpu_us,
+                            "poll_cpu_us" => poll_cpu_us,
+                            "additional_needed_us" => additional_us,
+                        );
+                    }
                 }
             }
         }
@@ -485,7 +483,9 @@ pub struct Endpoint<E: Engine> {
     /// The thread pool to run Coprocessor requests.
     read_pool: ReadPoolHandle,
 
-    /// The concurrency limiter of the coprocessor.
+    /// The pre-fairness global concurrency limiter for long coprocessor tasks.
+    /// It remains active on the non-fair YATP path to preserve existing
+    /// behavior, while the fair path uses its keyspace-aware task limiter.
     semaphore: Option<Arc<Semaphore>>,
 
     /// The memory quota for coprocessor requests.
@@ -513,13 +513,15 @@ pub struct Endpoint<E: Engine> {
 
     max_resp_size: Arc<AtomicU64>,
 
-    quota_limiter: Arc<QuotaLimiter>,
-
     remote_ctx: Option<RemoteContext>,
 
     remote_pool: Option<Arc<tokio::runtime::Runtime>>,
 
-    pub overload_protector: Option<OverloadProtector>,
+    /// Pre-fairness request admission controls. Both are `None` when
+    /// keyspace fairness is enabled, making the bypass independent of online
+    /// legacy configuration.
+    quota_limiter: Option<Arc<QuotaLimiter>>,
+    overload_protector: Option<OverloadProtector>,
 
     security_mgr: Arc<SecurityManager>,
 
@@ -528,6 +530,8 @@ pub struct Endpoint<E: Engine> {
     pub read_limiter: Option<ReadLimiter>,
 
     status_addr: String,
+
+    read_reschedule_config: ReadRescheduleConfig,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -569,30 +573,31 @@ impl<E: Engine> Endpoint<E> {
             is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
 
         let mut low_priority_keyspace_wait_duration = Duration::ZERO;
-        if let Some(keyspace_read_limiter) = keyspace_read_limiter
-            && is_low_priority_dag
-        {
-            let wait_time = if resource_dry_run {
-                keyspace_read_limiter.take_wait_time()
-            } else {
-                keyspace_read_limiter
-                    .wait_with_deadline(req_ctx.deadline.to_std_instant())
-                    .await?
-            };
-            REQUEST_WAIT_HISTOGRAM_VEC
-                .with_label_values(&["read"])
-                .observe(wait_time.as_secs_f64());
-            low_priority_keyspace_wait_duration = wait_time;
-            CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
-                .observe(wait_time.as_secs_f64());
-            if resource_debug && !wait_time.is_zero() {
-                let keyspace_id = req_ctx.context.keyspace_id;
-                let region_id = req_ctx.context.region_id;
-                let task_id = req_ctx.context.task_id;
-                info!(
-                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                    keyspace_id, region_id, task_id, resource_dry_run, wait_time
-                );
+        if is_low_priority_dag {
+            if let Some(keyspace_read_limiter) = keyspace_read_limiter {
+                let wait_time = if resource_dry_run {
+                    keyspace_read_limiter.take_wait_time()
+                } else {
+                    keyspace_read_limiter
+                        .wait_with_deadline(req_ctx.deadline.to_std_instant())
+                        .await?
+                };
+                REQUEST_WAIT_HISTOGRAM_VEC
+                    .with_label_values(&["read"])
+                    .observe(wait_time.as_secs_f64());
+                low_priority_keyspace_wait_duration = wait_time;
+                CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
+                    .observe(wait_time.as_secs_f64());
+                if resource_debug && !wait_time.is_zero() {
+                    info!(
+                        "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                        req_ctx.context.keyspace_id,
+                        req_ctx.context.region_id,
+                        req_ctx.context.task_id,
+                        resource_dry_run,
+                        wait_time
+                    );
+                }
             }
         }
 
@@ -612,13 +617,6 @@ impl<E: Engine> Endpoint<E> {
 
         let allocation_start = std::time::Instant::now();
         let mut retry_count = 0u64;
-
-        const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-        const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-        let max_retry_interval =
-            Duration::from_millis(cpu_throttle_manager.refill_interval_ms().max(1))
-                .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
-        let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
 
         loop {
             let allocation_result = if is_low_priority_dag {
@@ -727,13 +725,13 @@ impl<E: Engine> Endpoint<E> {
                                     keyspace_id
                                 )
                             }
-                            ThrottleError::KeyspaceFairShareExceeded => {
+                            ThrottleError::KeyspaceFairShareExceeded { .. } => {
                                 format!(
                                     "[CPU throttle] Keyspace {} exceeded fair share allocation (timeout waiting for tokens)",
                                     keyspace_id
                                 )
                             }
-                            ThrottleError::KeyspaceCpuExhaustedNoBurst => {
+                            ThrottleError::KeyspaceCpuExhaustedNoBurst { .. } => {
                                 format!(
                                     "[CPU throttle] Keyspace {} CPU quota exhausted and burst not allowed (timeout waiting for tokens)",
                                     keyspace_id
@@ -749,8 +747,10 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let wait_duration =
-                        retry_interval.min(request_deadline.saturating_duration_since(now));
+                    let retry_at = cpu_throttle_manager
+                        .allocation_retry_at(keyspace_id, &err)
+                        .min(request_deadline);
+                    let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {
                         info!(
                             "[CPU throttle] Token allocation failed for keyspace {}, waiting {:?} before retry: {:?}",
@@ -759,10 +759,6 @@ impl<E: Engine> Endpoint<E> {
                     }
                     retry_count += 1;
                     tikv_util::retry::sleep_async(wait_duration).await;
-                    retry_interval = retry_interval
-                        .checked_mul(2)
-                        .unwrap_or(max_retry_interval)
-                        .min(max_retry_interval);
                 }
             }
         }
@@ -773,16 +769,11 @@ impl<E: Engine> Endpoint<E> {
         concurrency_manager: ConcurrencyManager,
         region_info_accessor: Option<RegionInfoAccessor>,
         resource_tag_factory: ResourceTagFactory,
-        quota_limiter: Arc<QuotaLimiter>,
-        overload_protector: Option<OverloadProtector>,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
-        let semaphore = match &read_pool {
-            ReadPoolHandle::Yatp { .. } => {
-                Some(Arc::new(Semaphore::new(cfg.end_point_max_concurrency)))
-            }
-            _ => None,
-        };
+        let semaphore = read_pool
+            .uses_coprocessor_concurrency_limiter()
+            .then(|| Arc::new(Semaphore::new(cfg.end_point_max_concurrency)));
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
         let status_addr = if cfg.advertise_status_addr.is_empty() {
@@ -804,17 +795,28 @@ impl<E: Engine> Endpoint<E> {
             max_handle_duration: cfg.end_point_request_max_handle_duration.0,
             slow_log_threshold: cfg.end_point_slow_log_threshold.0,
             _phantom: Default::default(),
-            quota_limiter,
             remote_ctx: None,
             remote_pool: None,
-            overload_protector,
+            quota_limiter: None,
+            overload_protector: None,
             security_mgr,
             resource_publisher: None,
             resource_controller: None,
             read_limiter: None,
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
+            read_reschedule_config: ReadRescheduleConfig::default(),
         }
+    }
+
+    /// Installs the startup-gated pre-fairness admission controls.
+    pub fn set_legacy_admission_controls(
+        &mut self,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
+        overload_protector: Option<OverloadProtector>,
+    ) {
+        self.quota_limiter = quota_limiter;
+        self.overload_protector = overload_protector;
     }
 
     pub fn config_manager(&self) -> Box<dyn ConfigManager> {
@@ -848,6 +850,12 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
+    }
+
+    /// Shares storage's online read-reschedule settings with local
+    /// coprocessor requests.
+    pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
+        self.read_reschedule_config = config;
     }
 
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
@@ -900,6 +908,9 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let cop_req = if self
             .remote_ctx
             .as_ref()
@@ -971,30 +982,7 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     lazy_remote_pattern,
                 );
-                let scan_limiter = self.resource_controller.as_ref().and_then(|controller| {
-                    if !controller.get_enabled() {
-                        return None;
-                    }
-                    let keyspace_id = req_ctx.context.keyspace_id;
-                    let region_id = req_ctx.context.region_id;
-                    let task_id = req_ctx.context.task_id;
-                    let dry_run = controller.get_dry_run();
-                    let debug = controller.get_debug();
-                    self.read_limiter
-                        .as_ref()
-                        .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
-                        .map(|limiter| {
-                            Arc::new(ScanRateLimiter::new(
-                                limiter,
-                                req_ctx.deadline.to_std_instant(),
-                                dry_run,
-                                debug,
-                                keyspace_id,
-                                region_id,
-                                task_id,
-                            )) as ScanLimiterRef
-                        })
-                });
+                let scan_limiter = self.build_scan_limiter(&req_ctx);
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
@@ -1003,7 +991,6 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
-                let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
                 let paging_size = match req.get_paging_size() {
                     0 => None,
@@ -1021,8 +1008,11 @@ impl<E: Engine> Endpoint<E> {
                 );
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
+                let quota_limiter = self.quota_limiter.clone();
                 let fallback_read_limiter = self.read_limiter.clone();
                 let fallback_resource_publisher = self.resource_publisher.clone();
+                let fallback_fair_global_cpu_gate_active =
+                    self.can_use_fair_global_cpu_gate_for_dag();
                 let (fallback_resource_enabled, fallback_resource_dry_run, fallback_resource_debug) =
                     self.resource_controller
                         .as_ref()
@@ -1068,7 +1058,8 @@ impl<E: Engine> Endpoint<E> {
                             // Only cache-enabled DAG requests need CloudStore to
                             // track hidden newer MVCC data for can_be_cached.
                             local_is_cache_enabled,
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -1077,6 +1068,7 @@ impl<E: Engine> Endpoint<E> {
                                 local_req_ctx.clone(),
                                 local_region_info_accessor,
                                 local_concurrency_manager,
+                                read_reschedule_options,
                             ),
                             local_req_ctx.deadline,
                             local_batch_row_limit,
@@ -1084,8 +1076,9 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
-                            local_quota_limiter,
+                            read_reschedule_options.range_scan(),
                         )
+                        .quota_limiter(local_quota_limiter)
                         .scan_limiter(local_scan_limiter)
                         .data_version(data_version)
                         .build::<F>()
@@ -1105,6 +1098,7 @@ impl<E: Engine> Endpoint<E> {
                             fallback_resource_enabled,
                             fallback_resource_dry_run,
                             fallback_resource_debug,
+                            fallback_fair_global_cpu_gate_active,
                         );
                         return Ok(RemoteThenLocalFallbackDagHandler::new(
                             handler,
@@ -1147,14 +1141,14 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
-                let quota_limiter = self.quota_limiter.clone();
                 let remote_req = RemoteRequest {
                     cop_req,
                     ..Default::default()
                 };
                 let remote_ctx = self.remote_ctx.clone();
+                let quota_limiter = self.quota_limiter.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    statistics::analyze::AnalyzeContext::<_, F>::new(
+                    statistics::analyze::AnalyzeContext::<_, F>::new_with_quota(
                         analyze,
                         req_ctx.ranges.clone(),
                         start_ts,
@@ -1163,6 +1157,7 @@ impl<E: Engine> Endpoint<E> {
                         quota_limiter,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1211,6 +1206,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1234,6 +1230,33 @@ impl<E: Engine> Endpoint<E> {
         } else {
             self.batch_row_limit
         }
+    }
+
+    fn build_scan_limiter(&self, req_ctx: &ReqContext) -> Option<ScanLimiterRef> {
+        self.resource_controller.as_ref().and_then(|controller| {
+            if !controller.get_enabled() {
+                return None;
+            }
+            let keyspace_id = req_ctx.context.keyspace_id;
+            let region_id = req_ctx.context.region_id;
+            let task_id = req_ctx.context.task_id;
+            let dry_run = controller.get_dry_run();
+            let debug = controller.get_debug();
+            self.read_limiter
+                .as_ref()
+                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
+                .map(|limiter| {
+                    Arc::new(ScanRateLimiter::new(
+                        limiter,
+                        req_ctx.deadline.to_std_instant(),
+                        dry_run,
+                        debug,
+                        keyspace_id,
+                        region_id,
+                        task_id,
+                    )) as ScanLimiterRef
+                })
+        })
     }
 
     fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
@@ -1271,8 +1294,13 @@ impl<E: Engine> Endpoint<E> {
         resource_enabled: bool,
         resource_dry_run: bool,
         resource_debug: bool,
+        fair_global_cpu_gate_active: bool,
     ) -> Option<FallbackAdmission> {
-        if !resource_enabled {
+        if !resource_enabled
+            || !read_limiter
+                .as_ref()
+                .is_some_and(ReadLimiter::is_legacy_read_limiter_allowed)
+        {
             return None;
         }
 
@@ -1282,20 +1310,21 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = req_ctx.clone();
         Some(Box::new(move || {
             Box::pin(async move {
-                let (handle, estimated_cpu_us_opt) =
-                    if let Some(read_limiter) = read_limiter.as_ref() {
-                        Self::allocate_dag_cpu_tokens(
-                            &req_ctx,
-                            read_limiter,
-                            keyspace_read_limiter.as_ref(),
-                            resource_dry_run,
-                            resource_debug,
-                            req_ctx.context.get_priority(),
-                        )
-                        .await?
-                    } else {
-                        (None, None)
-                    };
+                let (handle, estimated_cpu_us_opt) = if fair_global_cpu_gate_active {
+                    (None, None)
+                } else if let Some(read_limiter) = read_limiter.as_ref() {
+                    Self::allocate_dag_cpu_tokens(
+                        &req_ctx,
+                        read_limiter,
+                        keyspace_read_limiter.as_ref(),
+                        resource_dry_run,
+                        resource_debug,
+                        req_ctx.context.get_priority(),
+                    )
+                    .await?
+                } else {
+                    (None, None)
+                };
 
                 Ok(handle.map(|cpu_token_handle| FallbackLocalAdmission {
                     cpu_token_handle,
@@ -1315,6 +1344,19 @@ impl<E: Engine> Endpoint<E> {
                 }))
             }) as FallbackAdmissionFuture
         }))
+    }
+
+    fn can_use_fair_global_cpu_gate_for_dag(&self) -> bool {
+        self.read_pool.uses_fair_global_cpu_gate()
+            && self
+                .resource_controller
+                .as_ref()
+                .is_some_and(|controller| controller.get_enabled())
+            && self
+                .read_limiter
+                .as_ref()
+                .is_some_and(|limiter| limiter.is_cpu_throttle_enabled())
+            && self.resource_publisher.is_some()
     }
 
     #[inline]
@@ -1348,6 +1390,7 @@ impl<E: Engine> Endpoint<E> {
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
+        fair_global_cpu_gate_active: bool,
         read_limiter: Option<ReadLimiter>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
         resource_dry_run: bool,
@@ -1418,7 +1461,11 @@ impl<E: Engine> Endpoint<E> {
             }
         }
         let priority = tracker.req_ctx.context.get_priority();
-        let is_low_priority_dag = !is_remote
+        let legacy_dag_admission_allowed = read_limiter
+            .as_ref()
+            .is_some_and(ReadLimiter::is_legacy_read_limiter_allowed);
+        let is_low_priority_dag = legacy_dag_admission_allowed
+            && !is_remote
             && read_limiter.as_ref().is_some_and(|limiter| {
                 is_low_priority_dag_request(limiter, request_type, priority)
             });
@@ -1442,12 +1489,21 @@ impl<E: Engine> Endpoint<E> {
                 request_type
             );
         }
-        // Pre-admission: if low-priority DAG throttle is enabled, do the keyspace
-        // limiter wait and then allocate tokens with the same wait-retry logic.
-        let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) = read_limiter
-            .as_ref()
-            .filter(|_| !is_remote && matches!(request_type, RequestType::CoprocessorDag))
-        {
+        // Pre-admission: allocate CPU tokens with deadline-aware retry.
+        //
+        // TODO(#5480): intermediate fair-gate state. When the fair global CPU gate
+        // is active, this legacy DAG admission path is intentionally skipped,
+        // including the low-priority DAG sub-bucket, keyspace buckets, and tenant
+        // caps. Admission then happens in the fair read-pool wrapper against the
+        // global bucket only. Converge these paths when keyspace-level throttle
+        // moves into the fair pool.
+        let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) =
+            read_limiter.as_ref().filter(|_| {
+                legacy_dag_admission_allowed
+                    && !fair_global_cpu_gate_active
+                    && !is_remote
+                    && matches!(request_type, RequestType::CoprocessorDag)
+            }) {
             Self::allocate_dag_cpu_tokens(
                 &tracker.req_ctx,
                 read_limiter,
@@ -1473,12 +1529,16 @@ impl<E: Engine> Endpoint<E> {
         let region_id = tracker.req_ctx.context.region_id;
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
-        let runtime_check_handle = prepare_cpu_token_runtime_check(
-            handler.as_mut(),
-            cpu_token_handle.as_ref().cloned(),
-            resource_debug,
-            keyspace_id,
-        );
+        let runtime_check_handle = if fair_global_cpu_gate_active || !legacy_dag_admission_allowed {
+            None
+        } else {
+            prepare_cpu_token_runtime_check(
+                handler.as_mut(),
+                cpu_token_handle.as_ref().cloned(),
+                resource_debug,
+                keyspace_id,
+            )
+        };
 
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
@@ -1583,6 +1643,9 @@ impl<E: Engine> Endpoint<E> {
             if !final_is_remote
                 && matches!(request_type, RequestType::CoprocessorDag)
                 && total_size > 0
+                && read_limiter
+                    .as_ref()
+                    .is_some_and(ReadLimiter::is_legacy_read_limiter_enabled)
             {
                 resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
                     resource: Resource::Read {
@@ -1614,6 +1677,13 @@ impl<E: Engine> Endpoint<E> {
         let keyspace_id = req_ctx.context.keyspace_id;
         let region_id = req_ctx.context.region_id;
         let task_id = req_ctx.build_task_id();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            req_ctx.context.get_resource_group_tag(),
+            req_ctx.context.get_region_id(),
+        )
+        .unwrap_or(task_id);
+        let request_deadline = req_ctx.deadline.to_std_instant();
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -1643,7 +1713,7 @@ impl<E: Engine> Endpoint<E> {
             let read_limiter = self.read_limiter.clone();
             let keyspace_read_limiter = read_limiter
                 .as_ref()
-                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id));
+                .and_then(|limiter| limiter.get_limiter(keyspace_id));
             (
                 self.resource_publisher.clone(),
                 read_limiter,
@@ -1656,10 +1726,13 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = oneshot::channel();
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
+        let fair_cpu_task_type = match req_tag {
+            ReqTag::select => Some(FairCpuTaskType::DagSelect),
+            ReqTag::index => Some(FairCpuTaskType::DagIndex),
+            _ => None,
+        };
         let poll_cpu_recorder = read_limiter.as_ref().and_then(|read_limiter| {
-            if !read_limiter.is_cpu_throttle_enabled()
-                || !matches!(req_tag, ReqTag::select | ReqTag::index)
-            {
+            if !read_limiter.is_cpu_throttle_enabled() || fair_cpu_task_type.is_none() {
                 return None;
             }
             resource_publisher.as_ref().map(|publisher| {
@@ -1671,6 +1744,8 @@ impl<E: Engine> Endpoint<E> {
                 ))
             })
         });
+        let fair_global_cpu_gate_active =
+            self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
@@ -1681,6 +1756,7 @@ impl<E: Engine> Endpoint<E> {
             tracker_token,
             resource_publisher,
             poll_cpu_recorder.clone(),
+            fair_global_cpu_gate_active,
             read_limiter,
             keyspace_read_limiter,
             resource_dry_run,
@@ -1688,16 +1764,24 @@ impl<E: Engine> Endpoint<E> {
         )
         .in_resource_metering_tag(resource_tag)
         .map(|res| {
+            sync_read_pool_metrics_to_current_tracker(true);
             let _ = tx.send(res);
         });
+        let task_options = match (poll_cpu_recorder.as_ref(), fair_cpu_task_type) {
+            (Some(recorder), Some(task_type)) => ReadPoolTaskOptions::default()
+                .with_poll_cpu_recorder(recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>)
+                .with_fair_cpu_admission(task_type, Some(request_deadline)),
+            _ => ReadPoolTaskOptions::default(),
+        };
         let res = self.read_pool_spawn_with_memory_quota_check(
             allocated_bytes,
             remote_dispatch_precharge_bytes,
             future,
             request_memory_quota_guard,
             priority,
+            keyspace_id,
             task_id,
-            poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            task_options,
         );
         TrackedFuture::new(async move {
             res?;
@@ -1717,7 +1801,7 @@ impl<E: Engine> Endpoint<E> {
         let overload_protector = self.overload_protector.clone();
         let start_ts = req.start_ts;
         if let Some(protector) = &overload_protector {
-            if let Some(stats) = protector.is_overloaded(req.start_ts) {
+            if let Some(stats) = protector.is_overloaded(start_ts) {
                 let store_id = req.get_context().get_peer().get_store_id();
                 return async move {
                     make_error_response(Error::OverloadProtection(format!(
@@ -1795,11 +1879,14 @@ impl<E: Engine> Endpoint<E> {
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
                     res.set_batch_responses(batch_res.into());
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
-                        tracker.write_scan_detail(res.mut_exec_details_v2().mut_scan_detail_v2());
+                        let exec_details_v2 = res.mut_exec_details_v2();
+                        tracker.write_scan_detail(exec_details_v2.mut_scan_detail_v2());
+                        if let Some(details) = tracker.read_pool_task_details() {
+                            exec_details_v2.set_read_pool_task_details(details);
+                        }
                     });
                     if let Some(protector) = overload_protector {
-                        let stats = make_cop_task_stats(start_ts, &res);
-                        protector.report_cop_task_stats(stats);
+                        protector.report_cop_task_stats(make_cop_task_stats(start_ts, &res));
                     }
                     res
                 }
@@ -1871,6 +1958,13 @@ impl<E: Engine> Endpoint<E> {
                                 make_error_batch_response(&mut response, e);
                             }
                         }
+                        GLOBAL_TRACKERS.with_tracker(cur_tracker, |tracker| {
+                            if let Some(details) = tracker.read_pool_task_details() {
+                                response
+                                    .mut_exec_details_v2()
+                                    .set_read_pool_task_details(details);
+                            }
+                        });
                         GLOBAL_TRACKERS.remove(cur_tracker);
                         response
                     };
@@ -2016,6 +2110,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -2051,8 +2146,9 @@ impl<E: Engine> Endpoint<E> {
             future,
             request_memory_quota_guard,
             priority,
+            keyspace_id,
             task_id,
-            None,
+            ReadPoolTaskOptions::default(),
         )?;
         Ok(rx)
     }
@@ -2102,6 +2198,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
@@ -2145,6 +2242,7 @@ impl<E: Engine> Endpoint<E> {
                     Ok(resp)
                 },
                 priority,
+                keyspace_id,
                 task_id,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
@@ -2164,8 +2262,9 @@ impl<E: Engine> Endpoint<E> {
         future: F,
         request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
+        keyspace_id: u32,
         task_id: u64,
-        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_options: ReadPoolTaskOptions,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2182,7 +2281,7 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn_with_poll_cpu_recorder(fut, priority, task_id, poll_cpu_recorder)
+            .spawn_with_options(fut, priority, keyspace_id, task_id, task_options)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 
@@ -2251,7 +2350,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
-    quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
@@ -2262,7 +2360,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             peer,
             max_handle_duration,
             max_resp_size,
-            quota_limiter,
             snap,
         )
         .await
@@ -2270,11 +2367,29 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
+    req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    max_resp_size: u64,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    parse_request_and_handle_remote_cop_impl_with_quota::<S, F>(
+        req,
+        peer,
+        max_handle_duration,
+        max_resp_size,
+        None,
+        snap,
+    )
+    .await
+}
+
+async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
-    quota_limiter: Arc<QuotaLimiter>,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     let (context, data, ranges, mut start_ts) = (
@@ -2354,8 +2469,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
-                quota_limiter,
+                ReadRescheduleOptions::default().range_scan(),
             )
+            .quota_limiter(quota_limiter)
             .build::<F>()?
         }
         REQ_TYPE_ANALYZE => {
@@ -2387,7 +2503,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.start_ts = start_ts;
             });
             Box::new(
-                statistics::analyze::AnalyzeContext::<_, F>::new(
+                statistics::analyze::AnalyzeContext::<_, F>::new_with_quota(
                     analyze,
                     req_ctx.ranges.clone(),
                     start_ts,
@@ -2396,6 +2512,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     quota_limiter,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2434,6 +2551,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     &req_ctx,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2471,7 +2589,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     exec_details_v2.set_time_detail_v2(time_detail_v2);
     // Fill RUV2 for remote coprocessor.
     handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
-    with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
+    with_tls_tracker(|tracker| {
+        tracker.write_ru_v2(exec_details_v2.mut_ru_v2());
+        if let Some(details) = tracker.read_pool_task_details() {
+            exec_details_v2.set_read_pool_task_details(details);
+        }
+    });
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
 }
@@ -2581,11 +2704,13 @@ macro_rules! make_error_response_common {
             }
             Error::MaxPendingTasksExceeded => {
                 $tag = "max_pending_tasks_exceeded";
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason($e.to_string());
+                let reason = $e.to_string();
                 let mut errorpb = errorpb::Error::default();
-                errorpb.set_message($e.to_string());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_message(reason.clone());
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::CoprocessorMaxPendingTasks,
+                    reason,
+                ));
                 $resp.set_region_error(errorpb);
             }
             Error::OverloadProtection(_) => {
@@ -2608,20 +2733,24 @@ macro_rules! make_error_response_common {
             }
             Error::CpuThrottled(_) => {
                 $tag = "cpu_throttled";
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason($e.to_string());
+                let reason = $e.to_string();
                 let mut errorpb = errorpb::Error::default();
-                errorpb.set_message($e.to_string());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_message(reason.clone());
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::CoprocessorCpuThrottled,
+                    reason,
+                ));
                 $resp.set_region_error(errorpb);
             }
             Error::MemoryQuotaExceeded => {
                 $tag = "memory_quota_exceeded";
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason($e.to_string());
+                let reason = $e.to_string();
                 let mut errorpb = errorpb::Error::default();
-                errorpb.set_message($e.to_string());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_message(reason.clone());
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::CoprocessorMemoryQuota,
+                    reason,
+                ));
                 $resp.set_region_error(errorpb);
             }
             Error::Other(_) => {
@@ -2678,11 +2807,13 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::MaxPendingTasksExceeded => {
             tag = "max_pending_tasks_exceeded";
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(e.to_string());
+            let reason = e.to_string();
             let mut errorpb = errorpb::Error::default();
-            errorpb.set_message(e.to_string());
-            errorpb.set_server_is_busy(server_is_busy_err);
+            errorpb.set_message(reason.clone());
+            errorpb.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CoprocessorMaxPendingTasks,
+                reason,
+            ));
             resp.set_region_error(errorpb);
         }
         Error::OverloadProtection(_) => {
@@ -2699,11 +2830,13 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::CpuThrottled(_) => {
             tag = "cpu_throttled";
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(e.to_string());
+            let reason = e.to_string();
             let mut errorpb = errorpb::Error::default();
-            errorpb.set_message(e.to_string());
-            errorpb.set_server_is_busy(server_is_busy_err);
+            errorpb.set_message(reason.clone());
+            errorpb.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CoprocessorCpuThrottled,
+                reason,
+            ));
             resp.set_region_error(errorpb);
         }
         Error::Other(_) => {
@@ -2716,11 +2849,13 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::MemoryQuotaExceeded => {
             tag = "memory_quota_exceeded";
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(e.to_string());
+            let reason = e.to_string();
             let mut errorpb = errorpb::Error::default();
-            errorpb.set_message(e.to_string());
-            errorpb.set_server_is_busy(server_is_busy_err);
+            errorpb.set_message(reason.clone());
+            errorpb.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CoprocessorMemoryQuota,
+                reason,
+            ));
             resp.set_region_error(errorpb);
         }
     };
@@ -2729,9 +2864,11 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
 }
 
 fn make_cop_task_stats(start_ts: u64, resp: &coppb::Response) -> CopTaskStats {
-    let mut stats = CopTaskStats::default();
-    stats.task_id = start_ts;
-    stats.num_reqs = 1;
+    let mut stats = CopTaskStats {
+        task_id: start_ts,
+        num_reqs: 1,
+        ..Default::default()
+    };
     let exec_details = resp.get_exec_details_v2();
     stats.num_keys = exec_details.get_scan_detail_v2().get_processed_versions();
     stats.data_size = exec_details
@@ -2763,18 +2900,19 @@ pub struct ExtraSnapStoreAccessor<E> {
     concurrency_manager: ConcurrencyManager,
     store_id: u64,
     req_ctx: ReqContext,
+    read_reschedule_options: ReadRescheduleOptions,
     _phantom: PhantomData<fn() -> E>,
 }
 
 impl<E: Engine> ExtraSnapStoreAccessor<E> {
-    /// new creates an Optional EngineSnapshotStoreAccessor.
-    /// Please note that not all scenes are supported.
-    /// If the current request is not supported, a `None` value will be
-    /// returned to force the request to access the source region only.
+    /// Creates an accessor using a request-stable read-reschedule
+    /// configuration snapshot. Unsupported requests return `None` and access
+    /// only the source region.
     pub fn new(
         req_ctx: ReqContext,
         region_info_accessor: Option<RegionInfoAccessor>,
         concurrency_manager: ConcurrencyManager,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Option<Self> {
         match region_info_accessor {
             Some(region_info_accessor) => {
@@ -2799,6 +2937,7 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
                         concurrency_manager,
                         store_id,
                         req_ctx,
+                        read_reschedule_options,
                         _phantom: PhantomData,
                     });
                 }
@@ -2880,7 +3019,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // Extra-region snapshots are not supported by the source-region
             // cache validation contract.
             false,
-        ))
+        )
+        .with_read_reschedule_options(self.read_reschedule_options))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {
@@ -2949,7 +3089,11 @@ impl ThreadLocalKeyspaceCpuStats {
 mod tests {
     use std::{
         assert_matches::assert_matches,
-        sync::{Mutex, atomic, mpsc},
+        sync::{
+            Mutex,
+            atomic::{self, AtomicBool},
+            mpsc,
+        },
         thread, vec,
     };
 
@@ -2961,7 +3105,10 @@ mod tests {
     use more_asserts::{assert_ge, assert_lt};
     use protobuf::Message;
     use raft::StateRole;
-    use raftstore::RegionInfo;
+    use raftstore::{
+        RegionInfo,
+        store::{ReadStats, WriteStats},
+    };
     use resource_control::CpuThrottleManager;
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
     use tikv_util::config::ReadableSize;
@@ -2970,11 +3117,69 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::CoprReadPoolConfig,
+        config::{CoprReadPoolConfig, FairnessConfig, UnifiedReadPoolConfig},
         coprocessor::readpool_impl::build_read_pool_for_test,
-        read_pool::ReadPool,
-        storage::{Store, TestEngineBuilder, kv::RocksEngine},
+        read_pool::{ReadPool, build_yatp_read_pool},
+        storage::{
+            Store, TestEngineBuilder,
+            kv::{BTreeEngine, FlowStatsReporter, RocksEngine},
+        },
     };
+
+    #[derive(Clone)]
+    struct DummyReadPoolReporter;
+
+    impl FlowStatsReporter for DummyReadPoolReporter {
+        fn report_read_stats(&self, _read_stats: ReadStats) {}
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
+
+    fn build_endpoint_with_unified_yatp(
+        keyspace_fairness_enabled: bool,
+        end_point_max_concurrency: usize,
+    ) -> Endpoint<BTreeEngine> {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool_config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 2,
+            keyspace_fairness: FairnessConfig {
+                enabled: keyspace_fairness_enabled,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let read_pool =
+            build_yatp_read_pool(&read_pool_config, DummyReadPoolReporter, engine, None);
+        let server_config = Config {
+            end_point_max_concurrency,
+            ..Default::default()
+        };
+        Endpoint::new(
+            &server_config,
+            read_pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        )
+    }
+
+    #[test]
+    fn test_endpoint_uses_configured_concurrency_limit_without_fairness() {
+        const MAX_CONCURRENCY: usize = 37;
+        let endpoint = build_endpoint_with_unified_yatp(false, MAX_CONCURRENCY);
+        let semaphore = endpoint
+            .semaphore
+            .expect("non-fair YATP should retain the concurrency limiter");
+        assert_eq!(semaphore.available_permits(), MAX_CONCURRENCY);
+    }
+
+    #[test]
+    fn test_endpoint_bypasses_concurrency_limit_with_fairness() {
+        let endpoint = build_endpoint_with_unified_yatp(true, 37);
+        assert!(endpoint.semaphore.is_none());
+    }
 
     fn build_endpoint_with_cpu_throttle(
         cpu_throttle_config: resource_control::CpuThrottleConfig,
@@ -2991,8 +3196,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3047,19 +3250,25 @@ mod tests {
         req.set_tp(REQ_TYPE_DAG);
 
         let mut main_range = coppb::KeyRange::default();
-        main_range.set_start(b"a".to_vec());
-        main_range.set_end(b"m".to_vec());
+        main_range.set_start(tidb_query_datatype::codec::table::encode_row_key(1, 0));
+        main_range.set_end(tidb_query_datatype::codec::table::encode_row_key(1, 10));
         req.mut_ranges().push(main_range);
 
+        let mut scan = Executor::default();
+        scan.set_tp(ExecType::TypeTableScan);
+        scan.mut_tbl_scan().set_table_id(1);
+        let mut col = tipb::ColumnInfo::new();
+        col.set_column_id(1);
+        scan.mut_tbl_scan().mut_columns().push(col);
         let mut dag = DagRequest::default();
-        dag.mut_executors().push(Executor::default());
+        dag.mut_executors().push(scan);
         req.set_data(dag.write_to_bytes().unwrap());
 
         let mut batch_task = coppb::StoreBatchTask::new();
         batch_task.set_task_id(42);
         let mut batch_range = coppb::KeyRange::default();
-        batch_range.set_start(b"m".to_vec());
-        batch_range.set_end(b"z".to_vec());
+        batch_range.set_start(tidb_query_datatype::codec::table::encode_row_key(1, 10));
+        batch_range.set_end(tidb_query_datatype::codec::table::encode_row_key(1, 20));
         batch_task.mut_ranges().push(batch_range);
         req.mut_tasks().push(batch_task);
 
@@ -3105,28 +3314,67 @@ mod tests {
         req_ctx: ReqContext,
         handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
-        let keyspace_read_limiter = copr
-            .read_limiter
-            .as_ref()
-            .and_then(|read_limiter| read_limiter.get_limiter(req_ctx.context.keyspace_id));
-        run_tracked_unary_request_with_limiters(
+        run_tracked_unary_request_with_fair_gate(
             copr,
             engine,
             req_ctx,
             handler_builder,
+            false,
             None,
-            keyspace_read_limiter,
         )
     }
 
-    fn run_tracked_unary_request_with_limiters(
+    fn run_tracked_unary_request_with_fair_gate(
         copr: Endpoint<RocksEngine>,
         engine: RocksEngine,
         req_ctx: ReqContext,
         handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+        fair_global_cpu_gate_active: bool,
         read_limiter_override: Option<ReadLimiter>,
-        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        run_tracked_unary_request_with_fair_gate_and_recorder(
+            copr,
+            engine,
+            req_ctx,
+            handler_builder,
+            fair_global_cpu_gate_active,
+            read_limiter_override,
+            None,
+            None,
+        )
+    }
+
+    fn run_tracked_unary_request_with_limiters<E: Engine>(
+        copr: Endpoint<E>,
+        engine: E,
+        req_ctx: ReqContext,
+        handler_builder: RequestHandlerBuilder<E::Snap>,
+        read_limiter_override: Option<ReadLimiter>,
+        keyspace_read_limiter_override: Option<KeyspaceReadLimiter>,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        run_tracked_unary_request_with_fair_gate_and_recorder(
+            copr,
+            engine,
+            req_ctx,
+            handler_builder,
+            false,
+            read_limiter_override,
+            keyspace_read_limiter_override,
+            None,
+        )
+    }
+
+    fn run_tracked_unary_request_with_fair_gate_and_recorder<E: Engine>(
+        copr: Endpoint<E>,
+        engine: E,
+        req_ctx: ReqContext,
+        handler_builder: RequestHandlerBuilder<E::Snap>,
+        fair_global_cpu_gate_active: bool,
+        read_limiter_override: Option<ReadLimiter>,
+        keyspace_read_limiter_override: Option<KeyspaceReadLimiter>,
+        poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        let keyspace_id = req_ctx.context.keyspace_id;
         let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             &req_ctx.context,
             RequestType::CoprocessorDag,
@@ -3135,7 +3383,13 @@ mod tests {
         set_tls_tracker_token(tracker_token);
         let tracker = Box::new(Tracker::new(req_ctx, ReqTag::test, copr.slow_log_threshold));
         set_tls_engine(engine);
-        let result = block_on(Endpoint::<RocksEngine>::handle_unary_request_impl(
+        let read_limiter = read_limiter_override.or_else(|| copr.read_limiter.clone());
+        let keyspace_read_limiter = keyspace_read_limiter_override.or_else(|| {
+            read_limiter
+                .as_ref()
+                .and_then(|limiter| limiter.get_limiter(keyspace_id))
+        });
+        let result = block_on(Endpoint::<E>::handle_unary_request_impl(
             copr.semaphore.clone(),
             tracker,
             handler_builder,
@@ -3144,13 +3398,14 @@ mod tests {
             copr.remote_ctx.clone(),
             tracker_token,
             copr.resource_publisher.clone(),
-            None,
-            read_limiter_override.or_else(|| copr.read_limiter.clone()),
+            poll_cpu_recorder,
+            fair_global_cpu_gate_active,
+            read_limiter,
             keyspace_read_limiter,
             false,
             false,
         ));
-        unsafe { destroy_tls_engine::<RocksEngine>() };
+        unsafe { destroy_tls_engine::<E>() };
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
         result
@@ -3183,6 +3438,8 @@ mod tests {
     struct UnaryFixture {
         handle_duration_millis: u64,
         yieldable: bool,
+        start_signal: Option<mpsc::Sender<()>>,
+        runtime_budget_installed: Option<Arc<AtomicBool>>,
         result: Option<Result<coppb::Response>>,
     }
 
@@ -3191,6 +3448,8 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis: 0,
                 yieldable: false,
+                start_signal: None,
+                runtime_budget_installed: None,
                 result: Some(result),
             }
         }
@@ -3202,6 +3461,22 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis,
                 yieldable: false,
+                start_signal: None,
+                runtime_budget_installed: None,
+                result: Some(result),
+            }
+        }
+
+        pub fn new_with_duration_and_start_signal(
+            result: Result<coppb::Response>,
+            handle_duration_millis: u64,
+            start_signal: mpsc::Sender<()>,
+        ) -> UnaryFixture {
+            UnaryFixture {
+                handle_duration_millis,
+                yieldable: false,
+                start_signal: Some(start_signal),
+                runtime_budget_installed: None,
                 result: Some(result),
             }
         }
@@ -3213,6 +3488,21 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis,
                 yieldable: true,
+                start_signal: None,
+                runtime_budget_installed: None,
+                result: Some(result),
+            }
+        }
+
+        pub fn new_with_runtime_budget_observer(
+            result: Result<coppb::Response>,
+            runtime_budget_installed: Arc<AtomicBool>,
+        ) -> UnaryFixture {
+            UnaryFixture {
+                handle_duration_millis: 0,
+                yieldable: false,
+                start_signal: None,
+                runtime_budget_installed: Some(runtime_budget_installed),
                 result: Some(result),
             }
         }
@@ -3221,6 +3511,9 @@ mod tests {
     #[async_trait]
     impl RequestHandler for UnaryFixture {
         async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+            if let Some(start_signal) = self.start_signal.take() {
+                let _ = start_signal.send(());
+            }
             if self.yieldable {
                 // We split the task into small executions of 100 milliseconds.
                 for _ in 0..self.handle_duration_millis / 100 {
@@ -3233,6 +3526,17 @@ mod tests {
             }
 
             self.result.take().unwrap().map(|x| x.into())
+        }
+
+        fn set_copr_runtime_budget(
+            &mut self,
+            budget: Option<tidb_query_executors::interface::CoprRuntimeBudgetRef>,
+        ) -> bool {
+            let Some(runtime_budget_installed) = &self.runtime_budget_installed else {
+                return false;
+            };
+            runtime_budget_installed.store(budget.is_some(), Ordering::SeqCst);
+            true
         }
     }
 
@@ -3338,8 +3642,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3388,8 +3690,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
         copr.recursion_limit = 100;
@@ -3429,8 +3729,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3455,8 +3753,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3506,8 +3802,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3558,8 +3852,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3587,8 +3879,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3643,8 +3933,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3674,8 +3962,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3776,8 +4062,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3848,8 +4132,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -4201,8 +4483,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -4289,8 +4569,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
         let mut req = coppb::Request::default();
@@ -4345,125 +4623,6 @@ mod tests {
     }
 
     #[test]
-    fn test_low_priority_dag_cpu_throttled_by_global_bucket() {
-        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
-        cpu_throttle_config.enabled = true;
-        cpu_throttle_config.low_priority_dag_global_enabled = true;
-        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
-        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
-        cpu_throttle_config.enable_runtime_token_management = false;
-        cpu_throttle_config.enable_burst = false;
-        cpu_throttle_config.refill_interval_ms = 10_000;
-
-        let (copr, engine) = build_endpoint_with_cpu_throttle(
-            cpu_throttle_config,
-            1_000,
-            std::collections::HashMap::new(),
-            CoprReadPoolConfig {
-                low_concurrency: 2,
-                ..CoprReadPoolConfig::default_for_test()
-            },
-        );
-
-        let blocking_req_ctx =
-            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
-        let blocking_handler = Box::new(|_, _: &_| {
-            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
-        });
-        let (tx, rx) = mpsc::channel();
-        let copr_clone = copr.clone();
-        let engine_clone = engine.clone();
-        thread::spawn(move || {
-            tx.send(run_tracked_unary_request(
-                copr_clone,
-                engine_clone,
-                blocking_req_ctx,
-                blocking_handler,
-            ))
-            .unwrap();
-        });
-        wait_for_low_priority_bucket_available(&copr, 0);
-
-        let throttled_req_ctx =
-            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_millis(500));
-        let throttled_handler =
-            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
-        let err = run_tracked_unary_request(copr, engine, throttled_req_ctx, throttled_handler)
-            .unwrap_err();
-        match err {
-            Error::CpuThrottled(msg) => {
-                assert!(
-                    msg.contains("Low priority DAG global CPU quota exhausted"),
-                    "unexpected message: {}",
-                    msg
-                );
-            }
-            other => panic!("unexpected error: {:?}", other),
-        }
-
-        let first_resp = rx.recv().unwrap().unwrap();
-        assert!(first_resp.get_other_error().is_empty());
-    }
-
-    #[test]
-    fn test_normal_priority_dag_not_blocked_by_low_priority_bucket() {
-        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
-        cpu_throttle_config.enabled = true;
-        cpu_throttle_config.low_priority_dag_global_enabled = true;
-        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
-        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
-        cpu_throttle_config.enable_runtime_token_management = false;
-        cpu_throttle_config.enable_burst = false;
-        cpu_throttle_config.refill_interval_ms = 10_000;
-
-        let (copr, engine) = build_endpoint_with_cpu_throttle(
-            cpu_throttle_config,
-            1_000,
-            std::collections::HashMap::new(),
-            CoprReadPoolConfig {
-                low_concurrency: 2,
-                normal_concurrency: 2,
-                ..CoprReadPoolConfig::default_for_test()
-            },
-        );
-
-        let low_req_ctx =
-            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
-        let low_handler = Box::new(|_, _: &_| {
-            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
-        });
-        let (tx, rx) = mpsc::channel();
-        let copr_clone = copr.clone();
-        let engine_clone = engine.clone();
-        thread::spawn(move || {
-            tx.send(run_tracked_unary_request(
-                copr_clone,
-                engine_clone,
-                low_req_ctx,
-                low_handler,
-            ))
-            .unwrap();
-        });
-        wait_for_low_priority_bucket_available(&copr, 0);
-
-        let normal_req_ctx =
-            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_millis(500));
-        let normal_handler =
-            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
-        let resp = run_tracked_unary_request(copr, engine, normal_req_ctx, normal_handler).unwrap();
-
-        assert!(
-            !resp.has_region_error(),
-            "normal priority request should bypass low-priority bucket: {:?}",
-            resp.get_region_error()
-        );
-        assert!(resp.get_other_error().is_empty());
-
-        let low_resp = rx.recv().unwrap().unwrap();
-        assert!(low_resp.get_other_error().is_empty());
-    }
-
-    #[test]
     fn test_low_priority_dag_keyspace_wait_respects_deadline() {
         let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
         cpu_throttle_config.enabled = true;
@@ -4510,6 +4669,323 @@ mod tests {
     }
 
     #[test]
+    fn test_low_priority_dag_cpu_throttled_by_global_bucket() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig {
+                low_concurrency: 2,
+                ..CoprReadPoolConfig::default_for_test()
+            },
+        );
+
+        let blocking_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
+        let (started_tx, started_rx) = mpsc::channel();
+        let blocking_handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_duration_and_start_signal(
+                Ok(coppb::Response::default()),
+                1_000,
+                started_tx,
+            )
+            .into_boxed())
+        });
+        let (tx, rx) = mpsc::channel();
+        let copr_clone = copr.clone();
+        let engine_clone = engine.clone();
+        thread::spawn(move || {
+            tx.send(run_tracked_unary_request(
+                copr_clone,
+                engine_clone,
+                blocking_req_ctx,
+                blocking_handler,
+            ))
+            .unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_for_low_priority_bucket_available(&copr, 0);
+
+        let throttled_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_millis(500));
+        let throttled_handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let err = run_tracked_unary_request(copr, engine, throttled_req_ctx, throttled_handler)
+            .unwrap_err();
+        match err {
+            Error::CpuThrottled(msg) => {
+                assert!(
+                    msg.contains("Low priority DAG global CPU quota exhausted"),
+                    "unexpected message: {}",
+                    msg
+                );
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+
+        let first_resp = rx.recv().unwrap().unwrap();
+        assert!(first_resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_skips_dag_cpu_admission() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let manager = copr
+            .read_limiter
+            .as_ref()
+            .and_then(|read_limiter| read_limiter.get_cpu_throttle_manager())
+            .expect("cpu throttle manager should exist");
+        assert!(!manager.consume_fair_global_cpu(1_000));
+        assert_eq!(manager.global_available(), 0);
+
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
+        let handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let resp =
+            run_tracked_unary_request_with_fair_gate(copr, engine, req_ctx, handler, true, None)
+                .unwrap();
+
+        assert!(resp.get_other_error().is_empty());
+        assert_eq!(manager.global_available(), 0);
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_does_not_install_legacy_runtime_budget() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = true;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            10_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let read_limiter = copr.read_limiter.clone().unwrap();
+        let poll_cpu_recorder = Arc::new(CoprReadPoolPollCpuRecorder::new(
+            1,
+            0,
+            false,
+            copr.resource_publisher.clone().unwrap(),
+        ));
+
+        let runtime_budget_installed = Arc::new(AtomicBool::new(false));
+        let runtime_budget_installed_clone = runtime_budget_installed.clone();
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
+        let handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_runtime_budget_observer(
+                Ok(coppb::Response::default()),
+                runtime_budget_installed_clone.clone(),
+            )
+            .into_boxed())
+        });
+        let resp = run_tracked_unary_request_with_fair_gate_and_recorder(
+            copr,
+            engine,
+            req_ctx,
+            handler,
+            true,
+            Some(read_limiter),
+            None,
+            Some(poll_cpu_recorder),
+        )
+        .unwrap();
+
+        assert!(resp.get_other_error().is_empty());
+        assert!(!runtime_budget_installed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_skips_remote_fallback_dag_cpu_admission() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, _engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let read_limiter = copr.read_limiter.clone().unwrap();
+        let manager = read_limiter
+            .get_cpu_throttle_manager()
+            .expect("cpu throttle manager should exist");
+        assert!(!manager.consume_fair_global_cpu(1_000));
+        assert_eq!(manager.global_available(), 0);
+
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
+        let fallback_admission = Endpoint::<RocksEngine>::build_dag_fallback_admission(
+            &req_ctx,
+            Some(read_limiter),
+            copr.resource_publisher.clone(),
+            true,
+            false,
+            false,
+            true,
+        )
+        .expect("resource control should build fallback admission");
+
+        let admission = block_on(fallback_admission()).unwrap();
+        assert!(admission.is_none());
+        assert_eq!(manager.global_available(), 0);
+    }
+
+    #[test]
+    fn test_fairness_construction_gate_skips_local_and_fallback_legacy_dag_admission() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = true;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config.clone(),
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let mut resource_control_config = resource_control::Config::default();
+        resource_control_config.enabled = true;
+        let read_limiter =
+            ReadLimiter::new_with_legacy_read_limiter(resource_control_config, false);
+        let manager = Arc::new(CpuThrottleManager::new(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        assert!(!manager.consume_fair_global_cpu(1_000));
+        assert_eq!(manager.global_available(), 0);
+
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
+        assert!(
+            Endpoint::<BTreeEngine>::build_dag_fallback_admission(
+                &req_ctx,
+                Some(read_limiter.clone()),
+                copr.resource_publisher.clone(),
+                true,
+                false,
+                false,
+                false,
+            )
+            .is_none()
+        );
+
+        let handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let resp = run_tracked_unary_request_with_fair_gate(
+            copr,
+            engine,
+            req_ctx,
+            handler,
+            false,
+            Some(read_limiter),
+        )
+        .unwrap();
+
+        assert!(resp.get_other_error().is_empty());
+        assert_eq!(manager.global_available(), 0);
+    }
+
+    #[test]
+    fn test_normal_priority_dag_not_blocked_by_low_priority_bucket() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig {
+                low_concurrency: 2,
+                normal_concurrency: 2,
+                ..CoprReadPoolConfig::default_for_test()
+            },
+        );
+
+        let low_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
+        let (started_tx, started_rx) = mpsc::channel();
+        let low_handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_duration_and_start_signal(
+                Ok(coppb::Response::default()),
+                1_000,
+                started_tx,
+            )
+            .into_boxed())
+        });
+        let (tx, rx) = mpsc::channel();
+        let copr_clone = copr.clone();
+        let engine_clone = engine.clone();
+        thread::spawn(move || {
+            tx.send(run_tracked_unary_request(
+                copr_clone,
+                engine_clone,
+                low_req_ctx,
+                low_handler,
+            ))
+            .unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_for_low_priority_bucket_available(&copr, 0);
+
+        let normal_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_millis(500));
+        let normal_handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let resp = run_tracked_unary_request(copr, engine, normal_req_ctx, normal_handler).unwrap();
+
+        assert!(
+            !resp.has_region_error(),
+            "normal priority request should bypass low-priority bucket: {:?}",
+            resp.get_region_error()
+        );
+        assert!(resp.get_other_error().is_empty());
+
+        let low_resp = rx.recv().unwrap().unwrap();
+        assert!(low_resp.get_other_error().is_empty());
+    }
+
+    #[test]
     fn test_low_priority_batch_dag_throttled_by_global_bucket() {
         let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
         cpu_throttle_config.enabled = true;
@@ -4535,8 +5011,14 @@ mod tests {
 
         let blocking_req_ctx =
             make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
-        let blocking_handler = Box::new(|_, _: &_| {
-            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
+        let (started_tx, started_rx) = mpsc::channel();
+        let blocking_handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_duration_and_start_signal(
+                Ok(coppb::Response::default()),
+                1_000,
+                started_tx,
+            )
+            .into_boxed())
         });
         let (tx, rx) = mpsc::channel();
         let copr_clone = copr.clone();
@@ -4550,6 +5032,7 @@ mod tests {
             ))
             .unwrap();
         });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         wait_for_low_priority_bucket_available(&copr, 0);
 
         let req = make_batch_dag_request(1, kvrpcpb::CommandPri::Low, 200);
@@ -4644,7 +5127,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_some()
         );
@@ -4656,7 +5140,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -4666,7 +5151,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -4678,7 +5164,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -4690,7 +5177,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -4735,6 +5223,7 @@ mod tests {
             default_req_ctx_support_snap_accessor().into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -4817,6 +5306,7 @@ mod tests {
                     self.get_req_ctx(),
                     Some(ri_accessor),
                     ConcurrencyManager::new(1.into()),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap()
             }
@@ -5004,6 +5494,7 @@ mod tests {
             def_req.into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
         let storage_accessor =
@@ -5065,9 +5556,13 @@ mod tests {
             StateRole::Leader,
             0,
         )]);
-        let accessor =
-            ExtraSnapStoreAccessor::<RocksEngine>::new(req.into(), Some(ri_accessor), cm.clone())
-                .unwrap();
+        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+            req.into(),
+            Some(ri_accessor),
+            cm.clone(),
+            ReadRescheduleOptions::default(),
+        )
+        .unwrap();
 
         let key = Key::from_raw(b"key");
         let guard = block_on(cm.lock_key(&key));
@@ -5115,8 +5610,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -5176,8 +5669,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -5258,8 +5749,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -5322,8 +5811,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
             Arc::new(SecurityManager::default()),
         );
         copr.memory_quota.set_capacity(1);

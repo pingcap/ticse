@@ -46,6 +46,7 @@ pub mod branch_hint;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;
+pub mod cpu_observe;
 pub mod future;
 #[macro_use]
 pub mod macros;
@@ -53,6 +54,7 @@ pub mod backoff;
 pub mod callback;
 pub mod deadline;
 pub mod errors;
+pub mod fairness;
 pub mod http;
 pub mod keybuilder;
 pub mod logger;
@@ -68,6 +70,7 @@ pub mod rolling_retriever;
 pub mod store;
 pub mod stream;
 pub mod sys;
+pub mod task_reschedule;
 pub mod thread_group;
 pub mod time;
 pub mod timer;
@@ -75,6 +78,31 @@ pub mod topn;
 pub mod worker;
 pub mod worker_pool;
 pub mod yatp_pool;
+
+/// Reaches a cooperative scheduling safe point.
+///
+/// Fair-CPU exhaustion is checked first. If it yields the task, the wall-time
+/// check is skipped so that a timestamp sampled before the await is not reused
+/// after the task resumes. Otherwise both checks share one lazily sampled
+/// monotonic instant.
+#[inline]
+pub async fn cooperative_checkpoint() {
+    let mut now = time::LazyInstant::default();
+    if yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await {
+        return;
+    }
+    task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await;
+}
+
+/// Returns whether the current task can reach cooperative read safe points.
+///
+/// Callers use this helper to enable their checkpoint cadence and to select an
+/// async operation when its synchronous counterpart cannot reach the required
+/// safe points. Snapshot locality remains a separate concern.
+#[inline]
+pub fn cooperative_safe_points_active() -> bool {
+    task_reschedule::is_reschedule_context_active() || yatp_pool::is_fair_cpu_dispatch_active()
+}
 
 static PANIC_WHEN_UNEXPECTED_KEY_OR_DATA: AtomicBool = AtomicBool::new(false);
 

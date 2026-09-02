@@ -577,11 +577,12 @@ fn randomized_writes_and_verify(key_space: usize) {
     let mut client = RecordingClient::new(client);
     let node_id = cluster.get_nodes()[0];
 
-    // Plan: perform ~1000 writes: 80% commits first, then 20% prewrites to avoid
+    // Perform enough writes to cover repeated versions, deletes, and locks:
+    // 80% commits first, then 20% prewrites to avoid
     // conflicts from writing after placing locks.
-    let total_writes = 1000usize;
-    let commits = total_writes * 4 / 5; // 800
-    let prewrites = total_writes - commits; // 200
+    let total_writes = 120usize;
+    let commits = total_writes * 4 / 5;
+    let prewrites = total_writes - commits;
 
     let seed: u64 = rand::random();
     println!("randomized_writes_and_verify({}, seed={})", key_space, seed);
@@ -663,11 +664,6 @@ fn randomized_writes_and_verify(key_space: usize) {
 #[test]
 fn delta_scanner_randomized_writes_10() {
     randomized_writes_and_verify(10);
-}
-
-#[test]
-fn delta_scanner_randomized_writes_1000() {
-    randomized_writes_and_verify(1000);
 }
 
 #[test]

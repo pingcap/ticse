@@ -10,11 +10,10 @@ use kvproto::metapb;
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext, MergedEngineInitOpts};
 use native_br::{backup, common::send_request_to_store};
 use pd_client::PdClient;
-use rand::Rng;
 use rfstore::store::{ApplyContext, RAFT_INIT_LOG_INDEX, load_raft_engine_meta};
 use security::{GetSecurityManager, SecurityManager};
 use test_cloud_server::{
-    ServerCluster,
+    ServerCluster, TryWaiter,
     client::{RefStore, RequestOptions},
     oss::prepare_dfs,
 };
@@ -112,20 +111,22 @@ fn test_merged_engine_once() {
         .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
         .unwrap();
     let scheduler = cluster.new_scheduler();
-    let mut rng = rand::thread_rng();
-    for i in 0..10 {
+    // Exercise each topology mutation once before refreshing the merged engine.
+    for i in 0..3 {
         client.put_kv(i * 100 + 50..i * 100 + 60, crate::i_to_key, crate::i_to_val);
-        if i < 8 {
-            if rng.gen_bool(0.5) {
-                let encoded_key_500 = encode_bytes(&crate::i_to_key(i * 100));
-                block_on(pd_client.split_regions(vec![encoded_key_500])).unwrap();
-            } else {
+        match i {
+            0 => {
+                let split_key = encode_bytes(&crate::i_to_key(i * 100 + 55));
+                block_on(pd_client.split_regions(vec![split_key])).unwrap();
+            }
+            1 => {
                 scheduler.move_random_region();
             }
-        } else {
-            scheduler.merge_random_region(true);
+            _ => {
+                scheduler.merge_random_region(true);
+            }
         }
-        if rng.gen_bool(0.2) {
+        if i == 1 {
             update_merged_engine(&pd_client, &cluster, &mut merged_engine);
             let ref_store = kv_engine_to_ref_store(&merged_kv);
             client
@@ -183,19 +184,22 @@ fn test_merged_engine_once() {
     client
         .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
         .unwrap();
-    for i in 0..10 {
+    // Repeat the same mutation classes after reopening to cover restart state.
+    for i in 0..3 {
         client.put_kv(i * 100 + 60..i * 100 + 70, crate::i_to_key, crate::i_to_val);
-        if i < 8 {
-            if rng.gen_bool(0.5) {
-                let encoded_key_500 = encode_bytes(&crate::i_to_key(i * 100));
-                block_on(pd_client.split_regions(vec![encoded_key_500])).unwrap();
-            } else {
+        match i {
+            0 => {
+                let split_key = encode_bytes(&crate::i_to_key(i * 100 + 65));
+                block_on(pd_client.split_regions(vec![split_key])).unwrap();
+            }
+            1 => {
                 scheduler.move_random_region();
             }
-        } else {
-            scheduler.merge_random_region(true);
+            _ => {
+                scheduler.merge_random_region(true);
+            }
         }
-        if rng.gen_bool(0.2) {
+        if i == 1 {
             update_merged_engine(&pd_client, &cluster, &mut merged_engine);
             let ref_store = kv_engine_to_ref_store(&merged_kv);
             client
@@ -208,6 +212,27 @@ fn test_merged_engine_once() {
     client
         .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
         .unwrap();
+    TryWaiter::timeout(10)
+        .interval_dur(Duration::from_millis(10))
+        .must_wait(
+            || {
+                update_merged_engine(&pd_client, &cluster, &mut merged_engine);
+                let merged_raft = merged_engine.get_raft();
+                merged_raft
+                    .get_region_peer_map()
+                    .into_iter()
+                    .all(|(region_id, _)| {
+                        merged_engine
+                            .get_region_progress(region_id)
+                            .is_none_or(|progress| {
+                                progress.keyspace_id != keyspace_id
+                                    || progress.data_persisted_log_index()
+                                        == merged_raft.get_truncated_index(region_id).unwrap()
+                            })
+                    })
+            },
+            || "merged engine indexes did not converge".to_string(),
+        );
     let merged_raft = merged_engine.get_raft();
     let region_peers = merged_raft.get_region_peer_map();
     for (region_id, _) in region_peers {

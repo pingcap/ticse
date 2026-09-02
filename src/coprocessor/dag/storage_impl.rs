@@ -169,7 +169,7 @@ impl<S: Store> Storage for TikvStorage<S> {
         self.store.get_read_ts()
     }
 
-    fn is_sync(&self) -> bool {
-        self.store.is_sync()
+    fn is_snapshot_sync(&self) -> bool {
+        self.store.is_snapshot_sync()
     }
 }
