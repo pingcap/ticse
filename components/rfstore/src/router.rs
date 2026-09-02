@@ -21,9 +21,8 @@ use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter,
-        cmd_resp::message_error,
-        metrics::{CHANNEL_FULL_COUNTER_VEC, RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL},
+        SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
+        metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL,
     },
 };
 
