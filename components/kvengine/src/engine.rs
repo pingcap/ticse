@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -28,7 +28,9 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc,
+    HandyRwLock, box_err,
+    memory::MemoryLimiterGuard,
+    mpsc,
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
@@ -41,8 +43,9 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
+    disk_sync_progress::LocalDiskSyncProgressRegistration,
     ia::manager::IaManager,
-    limiter::{DfsLoadLimiter, StoreLimiter},
+    limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
@@ -97,6 +100,12 @@ impl Engine {
     #[inline]
     pub fn db_dirs(&self) -> &[PathBuf] {
         &self.core.opts.local_dirs
+    }
+
+    /// Returns per-local-dir sync-progress trackers for fail-fast probing.
+    #[inline]
+    pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
+        self.core.local_disk_sync_progress_targets()
     }
 
     // By default, the no WALs for KvEngine.
@@ -230,6 +239,7 @@ impl Engine {
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
             available_space_bytes: AtomicU64::new(u64::MAX),
+            local_disk_sync_progress: OnceLock::new(),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
@@ -473,6 +483,20 @@ impl Engine {
     pub fn memtables_quota(&self) -> u64 {
         self.store_limiter.resource_max_limit()
     }
+
+    /// Tries to reserve DFS memory for an opportunistic cache read.
+    ///
+    /// The returned guard must outlive every buffer allocated for the read.
+    /// Cache reads use spare process-memory headroom independent of required
+    /// engine loads. Burst admission reserves the complete required-load quota
+    /// in its headroom check; cache reads are rejected instead of waiting or
+    /// bypassing accounting.
+    pub fn try_acquire_dfs_cache_memory(
+        &self,
+        file_size: u64,
+    ) -> std::result::Result<MemoryLimiterGuard, DfsCacheMemoryRejection> {
+        self.dfs_load_limiter.try_acquire_cache_memory(file_size)
+    }
 }
 
 pub struct EngineCore {
@@ -511,6 +535,7 @@ pub struct EngineCore {
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
     pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
+    pub(crate) local_disk_sync_progress: OnceLock<Vec<LocalDiskSyncProgressRegistration>>,
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
     pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
 }
@@ -528,6 +553,28 @@ impl EngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
+    }
+
+    pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
+        self.local_disk_sync_progress
+            .get_or_init(|| {
+                let mut seen_dirs = HashSet::default();
+                self.opts
+                    .local_dirs
+                    .iter()
+                    .filter(|dir| seen_dirs.insert((*dir).clone()))
+                    .cloned()
+                    .map(LocalDiskSyncProgressRegistration::new)
+                    .collect()
+            })
+            .iter()
+            .map(|registration| {
+                (
+                    registration.dir().to_path_buf(),
+                    registration.last_sync_success_at_millis(),
+                )
+            })
+            .collect()
     }
 
     /// Per-node rate limit for file-level GC compaction triggers. Returns true

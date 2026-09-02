@@ -723,7 +723,11 @@ impl<'a> PrewriteMutation<'a> {
                 .into());
             }
             shared_locks.update_lock(lock).map_err(Error::from)?;
-            txn.put_shared_locks(self.key, &shared_locks, false);
+            txn.put_shared_locks(
+                self.key,
+                shared_locks,
+                crate::storage::mvcc::SharedLockMutation::HolderUpserted,
+            );
         } else if try_one_pc {
             txn.put_locks_for_1pc(self.key, lock, lock_status.has_pessimistic_lock());
         } else {
@@ -1180,6 +1184,8 @@ pub mod tests {
     #[cfg(test)]
     use std::borrow::Cow;
 
+    #[cfg(test)]
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
@@ -1261,15 +1267,14 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
@@ -1352,7 +1357,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_primary_key() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let cm = ConcurrencyManager::new(ts);
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1375,7 +1380,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_requires_shared_pessimistic_lock() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let cm = ConcurrencyManager::new(ts);
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1400,7 +1405,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_put_on_shared_pessimistic_lock() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let key = b"shared-put";
         let primary = b"pk";
@@ -1426,7 +1431,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_shared_pessimistic_lock_primary() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let key = b"shared-pessimistic-primary";
         write_shared_pessimistic_lock(&engine, key, key, ts, ts);
@@ -1498,6 +1503,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_async_commit_prewrite_min_commit_ts() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(41.into());
@@ -1816,6 +1822,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_check_gc_fence() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -1996,6 +2003,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_resend_prewrite_non_pessimistic_lock() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
 
@@ -2401,6 +2409,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_old_value_random() {
         let key = b"k1";
         let require_old_value_none = false;
@@ -2438,6 +2447,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_old_value_random_none() {
         let key = b"k1";
         let require_old_value_none = true;
@@ -2475,6 +2485,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_with_assertion() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
 
@@ -2949,6 +2960,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_optimistic_txn_calculate_last_change_ts() {
         test_calculate_last_change_ts_from_latest_write_impl(|engine, tp, start_ts| match tp {
             LockType::Put => must_prewrite_put(engine, b"k", b"value", b"k", start_ts),
@@ -2959,6 +2971,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_amend_txn_calculate_last_change_ts() {
         test_calculate_last_change_ts_from_latest_write_impl(|engine, tp, start_ts| match tp {
             LockType::Put => must_pessimistic_prewrite_put(

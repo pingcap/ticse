@@ -86,8 +86,9 @@ pub struct ReadRescheduleOptions {
     pub range_scan_max_time_slice_us: u64,
     /// Number of BatchGet keys between fair-CPU checkpoints.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between cooperative
-    /// checkpoints.
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
 }
 
@@ -331,8 +332,9 @@ pub struct Config {
     /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
     /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between cooperative
-    /// checkpoints. Zero disables checkpoints owned by CloudStore.
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
@@ -545,6 +547,9 @@ impl Config {
             ApiVersion::V2 => {
                 self.api_version = 2;
                 self.enable_ttl = true;
+            }
+            ApiVersion::V3 => {
+                unreachable!("API V3 is not supported on the cloud-engine branch")
             }
         }
     }

@@ -24,14 +24,17 @@ fn test_rfstore_async_io_commit_without_leader_persist() {
     let raft_before_save_on_store_1_fp = "rfstore_before_save_on_store_1";
     fail::cfg(raft_before_save_on_store_1_fp, "pause").unwrap();
 
-    for i in 2..10 {
-        let _ = tikv_util::future::block_on_timeout(
+    let pending_writes = (2..10)
+        .map(|i| {
             cluster
                 .async_put(format!("k{}", i).as_bytes(), b"v1")
-                .unwrap(),
-            std::time::Duration::from_secs(5),
-        );
-    }
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let _ = tikv_util::future::block_on_timeout(
+        futures::future::join_all(pending_writes),
+        std::time::Duration::from_secs(5),
+    );
 
     // Although leader cannot persist entries, followers can still commit them.
     must_get_equal(&cluster.get_engine(2), region.id, b"k9", b"v1");

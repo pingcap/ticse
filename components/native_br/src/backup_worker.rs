@@ -40,7 +40,6 @@ const MIN_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 pub struct InstantBackupResult {
     pub backup_file: IncrementalBackupFile,
     pub backup_ts: u64,
-    pub safe_ts: u64,
 }
 
 type InstantBackupCallback = Box<dyn FnOnce(SharedResult<Arc<InstantBackupResult>>) + Send>;
@@ -241,18 +240,24 @@ impl BackupRunner {
     }
 
     fn init_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
-        let gc_safe_point = block_on(pd_client.get_gc_safe_point())?;
-        match update_service_safe_point(pd_client, gc_safe_point) {
-            Ok(()) => Ok(gc_safe_point),
-            Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
-                requested,
-                current_minimal,
-            })) => {
-                debug_assert_eq!(requested, gc_safe_point.into());
-                info!("backup worker: service safe point has been set"; "current" => ?current_minimal);
-                Ok(current_minimal.into_inner())
+        let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
+        loop {
+            match update_service_safe_point(pd_client, safe_point) {
+                Ok(()) => {
+                    info!("backup service safe point pinned"; "safepoint" => safe_point);
+                    return Ok(safe_point);
+                }
+                Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+                    requested,
+                    current_minimal,
+                })) => {
+                    debug_assert_eq!(requested, safe_point.into());
+                    safe_point = current_minimal.into_inner();
+                    info!("backup service safe point advanced before it was pinned";
+                        "current" => safe_point);
+                }
+                Err(err) => return Err(err),
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -364,7 +369,6 @@ impl BackupRunner {
             Ok((backup_path, backup_meta)) => {
                 info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
                 self.last_backup_ts = backup_ts;
-                let safe_ts = backup_meta.safe_ts;
                 if self.periodic_backup_enabled() {
                     self.last_backup_meta = Some(backup_meta);
                     self.try_update_service_safe_point(backup_ts);
@@ -377,7 +381,6 @@ impl BackupRunner {
                 let backup_result = Arc::new(InstantBackupResult {
                     backup_file,
                     backup_ts,
-                    safe_ts,
                 });
                 for req in batch.reqs {
                     req.cb(Ok(backup_result.clone()));

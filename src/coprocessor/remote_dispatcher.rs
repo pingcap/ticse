@@ -887,7 +887,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.keyspace_id, 0)
+        .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
         return 0;
@@ -910,7 +910,7 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.keyspace_id, 0)
+        .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
         return 0;

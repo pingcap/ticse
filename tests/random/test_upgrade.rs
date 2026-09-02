@@ -60,7 +60,14 @@ fn test_random_upgrade() {
         .unwrap();
     let _guard = runtime.enter();
 
-    let switches = normalized_switches();
+    let mut switches = normalized_switches();
+    if switches.enable_columnar_multi_column_fulltext_workload {
+        warn!(
+            "disable multi-column fulltext workload for upgrade test";
+            "reason" => "old binaries cannot read the ordinal FTS field layout",
+        );
+        switches.enable_columnar_multi_column_fulltext_workload = false;
+    }
     let upgrade_switches = UpgradeTestSwitches::from_env();
     info!("switches: {:?}, {:?}", switches, upgrade_switches);
 

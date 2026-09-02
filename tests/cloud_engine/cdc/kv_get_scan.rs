@@ -18,7 +18,6 @@ use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec, must_wait_result, oss::prepare_dfs,
     ticdc::KeyspaceTestService,
 };
-use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_util::{
     codec::{bytes::encode_bytes, number::NumberEncoder},
@@ -48,6 +47,10 @@ fn test_replication_worker_kv_get_and_scan(#[case] lazy_load_shards: bool) {
     let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_replication_worker_kv_get_scan_");
 
     let nodes = alloc_node_id_vec(3);
+    // Node IDs are locked across nextest processes, and this cluster doesn't
+    // start the corresponding workers, so their worker ports are collision-free.
+    let worker_port = 17000 + nodes[0];
+    let grpc_port = 17000 + nodes[1];
     let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
@@ -86,21 +89,19 @@ fn test_replication_worker_kv_get_and_scan(#[case] lazy_load_shards: bool) {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let backup_worker = backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::ZERO,
+        Duration::from_secs(1),
     );
     rt.block_on(backup_worker.instant_backup())
         .expect("instant_backup");
 
     // Start a CloudWorker with replication worker enabled.
-    let worker_port = alloc_port();
-    let grpc_port = alloc_port();
     let data_dir = tempfile::Builder::new()
         .prefix("rep_worker_")
         .tempdir()

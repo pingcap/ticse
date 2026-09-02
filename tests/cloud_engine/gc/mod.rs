@@ -156,7 +156,7 @@ fn test_raft_log_gc() {
         cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.hibernate_regions = false;
-        cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(7);
+        cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(2);
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     });
     cluster.wait_region_replicated(&[], 3);
@@ -993,12 +993,23 @@ fn test_file_gc_hint_refreshes_on_follower_after_online_config_change() {
     // last-level file leaves its hint at MAX.
     must_wait(
         || {
-            follower_kv
-                .get_shard(region_id)
-                .is_some_and(|s| s.file_gc_candidate_min_max_ts() == u64::MAX)
+            let stat = follower_kv.get_shard_stat(region_id);
+            stat.is_major_compacted()
+                && stat.tombs > 0
+                && follower_kv
+                    .get_shard(region_id)
+                    .is_some_and(|s| s.file_gc_candidate_min_max_ts() == u64::MAX)
         },
         20,
-        || "follower hint did not settle to u64::MAX under allow_l3=false".to_string(),
+        || {
+            let stat = follower_kv.get_shard_stat(region_id);
+            format!(
+                "follower did not apply the major compaction under allow_l3=false: \
+                 major_compacted={}, tombs={}",
+                stat.is_major_compacted(),
+                stat.tombs
+            )
+        },
     );
 
     // Apply the online knob change on every node: enable L3 and stamp the

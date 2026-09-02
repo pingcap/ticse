@@ -1480,6 +1480,7 @@ impl<T: Simulator> Cluster<T> {
                         if error.has_epoch_not_match()
                             || error.has_not_leader()
                             || error.has_stale_command()
+                            || error.has_server_is_busy()
                             || error
                                 .get_message()
                                 .contains("peer has not applied to current term")

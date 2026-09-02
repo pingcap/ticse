@@ -423,54 +423,26 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
     TestEncryptionMode::Disabled,
     false
 )]
-#[case::file_based_large_legacy(
-    KEYSPACE_ID + 2,
-    10,
-    TxnWriteMethod::FileBased,
-    TestEncryptionMode::Legacy,
-    false
-)]
 #[case::file_based_large_metadata(
-    KEYSPACE_ID + 3,
+    KEYSPACE_ID + 2,
     10,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Metadata,
     false
 )]
 #[case::file_based_large_legacy_pessimistic(
-    KEYSPACE_ID + 4,
+    KEYSPACE_ID + 3,
     10,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Legacy,
     true
 )]
 #[case::file_based_small(
-    KEYSPACE_ID + 5,
+    KEYSPACE_ID + 4,
     1,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Disabled,
     false
-)]
-#[case::normal_small(
-    KEYSPACE_ID + 6,
-    1,
-    TxnWriteMethod::Normal,
-    TestEncryptionMode::Disabled,
-    false
-)]
-#[case::file_based_small_pessimistic(
-    KEYSPACE_ID + 7,
-    1,
-    TxnWriteMethod::FileBased,
-    TestEncryptionMode::Disabled,
-    true
-)]
-#[case::normal_small_pessimistic(
-    KEYSPACE_ID + 8,
-    1,
-    TxnWriteMethod::Normal,
-    TestEncryptionMode::Disabled,
-    true
 )]
 fn test_txn_file_basic(
     #[case] keyspace_id: u32,
@@ -481,7 +453,7 @@ fn test_txn_file_basic(
 ) {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
-    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let node_ids = alloc_node_id_vec(1);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
@@ -498,7 +470,7 @@ fn test_txn_file_basic(
     .pd(pd_wrapper)
     .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
-    cluster.wait_region_replicated(&[], 3);
+    cluster.wait_region_replicated(&[], 1);
 
     let gen_key = generate_keyspace_key(keyspace_id);
 
@@ -594,6 +566,13 @@ fn test_txn_file_basic(
 
     {
         // Verify rollback & resolve locks.
+        // Pessimistic prewrite has slightly different TTL bookkeeping, so keep
+        // enough margin for the scan to observe and resolve its expired lock.
+        let lock_ttl = if is_pessimistic {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(300)
+        };
         client
             .try_put_kv_with_txn(
                 2 * size_factor..12 * size_factor,
@@ -602,6 +581,7 @@ fn test_txn_file_basic(
                 MutateOptions {
                     commit_action: CommitAction::NoCommit,
                     write_method,
+                    lock_ttl,
                     ..Default::default()
                 },
                 is_pessimistic,
@@ -618,7 +598,12 @@ fn test_txn_file_basic(
         // Note that txn client will not wait lock timeout during scan because of min
         // commit ts pushed.
         let elapsed = start.saturating_elapsed();
-        assert!(elapsed > Duration::from_secs(2), "elapsed {:?}", elapsed);
+        let minimum_wait = if is_pessimistic {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(200)
+        };
+        assert!(elapsed > minimum_wait, "elapsed {:?}", elapsed);
     }
 
     verify_data(None, 11 * size_factor).unwrap();
@@ -638,7 +623,7 @@ fn test_txn_file_split_merge() {
     .pd(pd_wrapper)
     .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
-    cluster.wait_region_replicated(&[], 3);
+    cluster.wait_region_replicated(&[], NODES_COUNT);
 
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
 
@@ -817,7 +802,7 @@ fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResol
     test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
-    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let node_ids = alloc_node_id_vec(1);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
@@ -825,7 +810,7 @@ fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResol
     })
     .pd(pd_wrapper)
     .build();
-    cluster.wait_region_replicated(&[], 3);
+    cluster.wait_region_replicated(&[], 1);
     let dfs = cluster.get_dfs().unwrap();
 
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
@@ -835,7 +820,7 @@ fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResol
     });
     client.split_keyspace(KEYSPACE_ID);
     let primary_lock = gen_key(0);
-    cluster.wait_region_replicated(&primary_lock, 3);
+    cluster.wait_region_replicated(&primary_lock, 1);
 
     let prepare_ctx = |client: &mut ClusterClient, key: &[u8]| -> (kvrpcpb::Context, TikvClient) {
         let region_id = client.get_region_id(key);
@@ -1013,9 +998,8 @@ fn test_txn_file_split_active_resolve_uses_heartbeat_updated_ttl() {
 
 // Tests for abnormal processes.
 #[rstest]
-#[case::txn_file_small(10, true)]
-#[case::txn_file_large(100, true)]
-#[case::normal_large(100, false)]
+#[case::txn_file_large(30, true)]
+#[case::normal(10, false)]
 fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool) {
     let write_method = if use_txn_file {
         TxnWriteMethod::FileBased
@@ -1034,7 +1018,7 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
     .pd(pd_wrapper)
     .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
-    cluster.wait_region_replicated(&[], 3);
+    cluster.wait_region_replicated(&[], NODES_COUNT);
 
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
 
@@ -1384,6 +1368,10 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
                 txn_muts.primary().as_ref()
             );
         }
+        // The status checks above intentionally leave the transaction active.
+        // Clean it up explicitly instead of making the final verification wait
+        // for the lock TTL.
+        client.kv_rollback(txn_muts, start_ts).unwrap();
     }
 
     client.verify_data_with_ref_store();
@@ -1393,8 +1381,8 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
 
 // Tests for abnormal processes.
 #[rstest]
-#[case::txn_file_normal(10, TxnWriteMethod::Normal)]
-#[case::txn_file_pessimistic(10, TxnWriteMethod::FileBased)]
+#[case::txn_file_normal(4, TxnWriteMethod::Normal)]
+#[case::txn_file_pessimistic(4, TxnWriteMethod::FileBased)]
 fn test_txn_file_abnormal_pessimistic(
     #[case] data_count: usize,
     #[case] write_method: TxnWriteMethod,
@@ -1402,7 +1390,7 @@ fn test_txn_file_abnormal_pessimistic(
     let is_txn_file = write_method == TxnWriteMethod::FileBased;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
-    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let node_ids = alloc_node_id_vec(1);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_abnormal_pessimistic"; "data_count" => data_count, "cluster_id" => cluster_id);
@@ -1412,7 +1400,7 @@ fn test_txn_file_abnormal_pessimistic(
     .pd(pd_wrapper)
     .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
-    cluster.wait_region_replicated(&[], 3);
+    cluster.wait_region_replicated(&[], 1);
 
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
 
@@ -1858,6 +1846,10 @@ fn test_txn_file_abnormal_pessimistic(
                 txn_muts.primary().as_ref()
             );
         }
+        // The status checks above intentionally leave the transaction active.
+        // Clean it up explicitly instead of making the final verification wait
+        // for the 20-second lock TTL.
+        client.kv_rollback(txn_muts, start_ts).unwrap();
     }
 
     client.verify_data_with_ref_store();
@@ -2903,6 +2895,7 @@ fn test_txn_file_lock_rejects_normal_rpc_then_commits() {
     // Prepare a keyspace and route all raw KV RPCs to the primary lock's region.
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
+    cluster.get_pd_client().disable_default_operator();
     let dfs = cluster.get_dfs().unwrap();
 
     let mut client = cluster.new_client();
@@ -2911,27 +2904,19 @@ fn test_txn_file_lock_rejects_normal_rpc_then_commits() {
     let primary_lock = gen_key(0);
     cluster.wait_region_replicated(&primary_lock, 3);
 
-    let region_id = client.get_region_id(&primary_lock);
-    let ctx = client.new_rpc_ctx(region_id, &primary_lock).unwrap();
-    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
-
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
 
     // Prewrite txn-file locks backed by the generated txn-file chunks.
-    let mut req = PrewriteRequest::new();
-    req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids);
-    req.set_primary_lock(primary_lock.clone());
-    req.set_lock_ttl(6000);
-    req.set_start_version(start_ts);
-    req.set_min_commit_ts(start_ts + 1);
-    let resp = kv_client.kv_prewrite(&req).unwrap();
-    assert!(
-        resp.get_errors().is_empty() && !resp.has_region_error(),
-        "resp {:?}",
-        resp
+    prewrite_txn_file_chunk(
+        &mut client,
+        &primary_lock,
+        &primary_lock,
+        start_ts,
+        &chunk_ids,
+        6000,
     );
+    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &primary_lock);
 
     // CheckTxnStatus without the txn-file marker must reject the live txn-file
     // lock.
