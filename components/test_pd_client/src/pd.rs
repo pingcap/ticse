@@ -8,11 +8,12 @@ use std::{
         HashMap as StdHashMap, hash_map,
     },
     iter::FromIterator,
+    str::FromStr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant as StdInstant, SystemTime},
 };
 
 use cloud_encryption::KeyspaceEncryptionConfig;
@@ -46,6 +47,7 @@ use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
 use tikv_util::{
     Either, HandyRwLock,
+    config::ReadableDuration,
     store::{QueryStats, check_key_in_region, find_peer, is_learner, new_learner_peer, new_peer},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -1198,6 +1200,12 @@ pub struct TestPdClient {
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
+    scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
+}
+
+struct SchedulingDenyRule {
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    valid_until: StdInstant,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1225,7 +1233,73 @@ impl TestPdClient {
             feature_gate,
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
+            scheduling_deny_rules: Default::default(),
         }
+    }
+
+    /// Replaces a Region label rule used by test schedulers.
+    pub fn set_region_label_rule(
+        &self,
+        rule: &pd_client::pd_control::LabelRule,
+    ) -> std::result::Result<(), String> {
+        let deny_label = rule
+            .labels
+            .iter()
+            .find(|label| label.key == "schedule" && label.value == "deny");
+        let mut rules = self.scheduling_deny_rules.write().unwrap();
+        rules.retain(|_, rule| StdInstant::now() < rule.valid_until);
+        let Some(label) = deny_label else {
+            rules.remove(&rule.id);
+            return Ok(());
+        };
+        if rule.rule_type != "key-range" {
+            return Err(format!(
+                "unsupported schedule=deny rule type {}",
+                rule.rule_type
+            ));
+        }
+        let ttl = ReadableDuration::from_str(&label.ttl)
+            .map_err(|err| format!("invalid schedule=deny TTL {}: {err}", label.ttl))?
+            .0;
+        let valid_until = StdInstant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| format!("schedule=deny TTL {} is too large", label.ttl))?;
+        let ranges = rule
+            .data
+            .iter()
+            .map(|range| {
+                Ok((
+                    hex::decode(&range.start_key)
+                        .map_err(|err| format!("invalid schedule=deny start key: {err}"))?,
+                    hex::decode(&range.end_key)
+                        .map_err(|err| format!("invalid schedule=deny end key: {err}"))?,
+                ))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        rules.insert(
+            rule.id.clone(),
+            SchedulingDenyRule {
+                ranges,
+                valid_until,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns whether an active `schedule=deny` rule overlaps the Region.
+    pub fn is_scheduling_denied(&self, region: &metapb::Region) -> bool {
+        let now = StdInstant::now();
+        self.scheduling_deny_rules
+            .read()
+            .unwrap()
+            .values()
+            .filter(|rule| now < rule.valid_until)
+            .flat_map(|rule| &rule.ranges)
+            .any(|(start_key, end_key)| {
+                (end_key.is_empty() || region.get_start_key() < end_key.as_slice())
+                    && (region.get_end_key().is_empty()
+                        || start_key.as_slice() < region.get_end_key())
+            })
     }
 
     fn keyspace_meta_from_info(
