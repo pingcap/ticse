@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Reverse, collections::BinaryHeap, hash::Hasher, marker::PhantomData, mem,
-    string::ToString, sync::Arc,
+    string::ToString, sync::Arc, time::Duration,
 };
 
 use api_version::KvFormat;
@@ -51,6 +51,7 @@ use crate::{
         dag::TikvStorage,
         remote_dispatcher::{
             RemoteContext, encode_remote_cop_request, remote_handle_request_with_retry,
+            remote_handle_request_with_retry_options,
         },
         *,
     },
@@ -59,6 +60,8 @@ use crate::{
 
 const ANALYZE_VERSION_V1: i32 = 1;
 const ANALYZE_VERSION_V2: i32 = 2;
+const AUTO_ANALYZE_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTO_ANALYZE_REMOTE_MAX_ATTEMPTS: usize = 5;
 
 // `AnalyzeContext` is used to handle `AnalyzeReq`
 pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
@@ -382,7 +385,24 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
             .unwrap_or_default();
         let tag = format!("is remote {}{}", is_remote, remote_tag);
         let ret = if let Some((remote_ctx, _)) = active {
-            remote_handle_request_with_retry("analyze", &tag, remote_ctx, &self.remote_req).await
+            if self.is_auto_analyze {
+                // Auto Analyze fixes its sample rate before dispatching region requests.
+                // If the remote worker is unavailable for minutes, later requests can see
+                // a larger table while retaining that stale high rate. Abort quickly so a
+                // later Auto Analyze can recompute the rate from fresh statistics.
+                remote_handle_request_with_retry_options(
+                    "analyze",
+                    &tag,
+                    remote_ctx,
+                    &self.remote_req,
+                    AUTO_ANALYZE_REMOTE_TIMEOUT,
+                    AUTO_ANALYZE_REMOTE_MAX_ATTEMPTS,
+                )
+                .await
+            } else {
+                remote_handle_request_with_retry("analyze", &tag, remote_ctx, &self.remote_req)
+                    .await
+            }
             // Do not fallback to local if remote analyze failed. Or else it may
             // cause server overloaded.
         } else {

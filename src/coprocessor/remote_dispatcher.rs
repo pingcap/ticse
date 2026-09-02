@@ -221,9 +221,27 @@ pub async fn remote_handle_request_with_retry(
     remote_ctx: &RemoteContext,
     remote_req: &RemoteRequest,
 ) -> Result<Response> {
-    let deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
-    let mut backoff =
-        ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
+    remote_handle_request_with_retry_options(
+        req_type,
+        tag,
+        remote_ctx,
+        remote_req,
+        REMOTE_REQUEST_TIMEOUT,
+        RETRY_MAX_ATTEMPTS,
+    )
+    .await
+}
+
+pub(crate) async fn remote_handle_request_with_retry_options(
+    req_type: &str,
+    tag: &str,
+    remote_ctx: &RemoteContext,
+    remote_req: &RemoteRequest,
+    timeout: Duration,
+    max_attempts: usize,
+) -> Result<Response> {
+    let deadline = Deadline::from_now(timeout);
+    let mut backoff = ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, max_attempts);
     loop {
         match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline).await {
             Ok(resp) => return Ok(resp),
