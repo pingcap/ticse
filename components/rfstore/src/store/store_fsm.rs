@@ -265,6 +265,7 @@ impl RaftBatchSystem {
                 pd_client.clone(),
                 cluster_id,
                 usize::try_from(self.conf.value().raft_log_export_segment_size.0).unwrap(),
+                self.conf.value().raft_log_export_compression_type,
                 self.conf
                     .value()
                     .raft_log_export_max_bytes_per_baseline

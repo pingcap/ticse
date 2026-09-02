@@ -120,6 +120,38 @@ pub fn decode_segment(data: &[u8]) -> Result<RaftEntrySegment> {
     Ok(segment)
 }
 
+fn encode_segment_data_file(
+    segment: &mut RaftEntrySegment,
+    compression_type: rfengine::CompressionType,
+) -> Result<Bytes> {
+    let data = encode_segment(segment)?;
+    match compression_type {
+        rfengine::CompressionType::NoCompression => Ok(data),
+        rfengine::CompressionType::Lz4Compression => {
+            let mut compressed = Vec::new();
+            rfengine::compress_lz4(&data, &mut compressed)
+                .map_err(|err| -> crate::Error { box_err!(err) })?;
+            Ok(compressed.into())
+        }
+    }
+}
+
+/// Decompresses, decodes, and validates a committed Raft log data file.
+pub fn decode_segment_data_file(data: &[u8], compression_type: u32) -> Result<RaftEntrySegment> {
+    if compression_type == rfengine::CompressionType::NoCompression.to() {
+        return decode_segment(data);
+    }
+    if compression_type != rfengine::CompressionType::Lz4Compression.to() {
+        return Err(box_err!(
+            "unsupported raft entry segment compression type {}",
+            compression_type
+        ));
+    }
+    let decompressed =
+        rfengine::decompress_lz4(data).map_err(|err| -> crate::Error { box_err!(err) })?;
+    decode_segment(&decompressed)
+}
+
 fn record_entry(region_id: u64, entry: &Entry) -> RaftEntryRecord {
     let mut record = RaftEntryRecord::new();
     record.region_id = region_id;
@@ -750,6 +782,7 @@ struct RaftLogExportResources {
     pd: Arc<dyn PdClient>,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     master_key: cloud_encryption::MasterKey,
+    compression_type: rfengine::CompressionType,
 }
 
 impl RaftLogExportResources {
@@ -853,6 +886,7 @@ impl RaftLogExportRunner {
         pd: Arc<dyn PdClient>,
         cluster_id: u64,
         segment_target_size: usize,
+        compression_type: rfengine::CompressionType,
         max_entry_bytes_per_baseline: Option<u64>,
         scheduler: RaftLogExportScheduler,
         router: RaftRouter,
@@ -867,6 +901,7 @@ impl RaftLogExportRunner {
                 pd,
                 encryption_key_manager,
                 master_key,
+                compression_type,
             },
             scheduler,
             segment_target_size,
@@ -1249,12 +1284,17 @@ async fn publish_staged_segment(
         let segment_id = staged_segment.segment.segment_id;
         staged_segment.segment.segment_data.clear();
         for (keyspace_id, entry_segment) in &mut staged_segment.entry_segments {
-            let data_file_id =
-                publish_segment_object(&resources, entry_segment, FileType::RaftLogSegmentData)
-                    .await?;
+            let compression_type = resources.compression_type;
+            let data_file_id = publish_segment_object(
+                &resources,
+                entry_segment,
+                FileType::RaftLogSegmentData,
+                compression_type,
+            )
+            .await?;
             let mut data_file = RaftEntrySegmentDataFile::new();
             data_file.id = data_file_id;
-            data_file.compression_type = rfengine::CompressionType::NoCompression.to();
+            data_file.compression_type = compression_type.to();
             let mut segment_data = RaftEntrySegmentData::new();
             segment_data.keyspace_id = *keyspace_id;
             segment_data.data_files.push(data_file);
@@ -1264,6 +1304,7 @@ async fn publish_staged_segment(
             &resources,
             &mut staged_segment.segment,
             FileType::RaftLogSegment,
+            rfengine::CompressionType::NoCompression,
         )
         .await?;
 
@@ -1278,13 +1319,14 @@ async fn publish_segment_object(
     resources: &RaftLogExportResources,
     segment: &mut RaftEntrySegment,
     file_type: FileType,
+    compression_type: rfengine::CompressionType,
 ) -> Result<u64> {
     let segment_id = segment.segment_id;
     if segment_id == 0 {
         return Err(box_err!("raft log segment ID is not assigned"));
     }
     let key = resources.dfs.file_key(segment_id, file_type);
-    let data = encode_segment(segment)?;
+    let data = encode_segment_data_file(segment, compression_type)?;
     let physical_size = data.len();
     resources
         .dfs
@@ -1470,12 +1512,8 @@ mod tests {
             .unwrap();
         assert_eq!(segment_data.data_files.len(), 1);
         let data_file = &segment_data.data_files[0];
-        assert_eq!(
-            data_file.compression_type,
-            rfengine::CompressionType::NoCompression.to()
-        );
         let key = dfs.file_key(data_file.id, FileType::RaftLogSegmentData);
-        decode_segment(&dfs.object(&key).unwrap()).unwrap()
+        decode_segment_data_file(&dfs.object(&key).unwrap(), data_file.compression_type).unwrap()
     }
 
     fn buffered_region(peer_id: u64, state: RegionExportState, keyspace_id: u32) -> BufferedRegion {
@@ -1530,6 +1568,37 @@ mod tests {
         let mut corrupted = encoded.to_vec();
         *corrupted.last_mut().unwrap() ^= 1;
         decode_segment(&corrupted).unwrap_err();
+    }
+
+    #[test]
+    fn test_segment_data_file_compression_round_trip() {
+        let mut segment = RaftEntrySegment::new();
+        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
+        segment.segment_id = 42;
+        segment.cluster_id = 7;
+        let mut entry = RaftEntryRecord::new();
+        entry.region_id = 1;
+        entry.index = 10;
+        entry.data = vec![7; 4096];
+        segment.entries.push(entry);
+
+        let uncompressed =
+            encode_segment_data_file(&mut segment, rfengine::CompressionType::NoCompression)
+                .unwrap();
+        let compressed =
+            encode_segment_data_file(&mut segment, rfengine::CompressionType::Lz4Compression)
+                .unwrap();
+        assert!(compressed.len() < uncompressed.len());
+
+        for (data, compression_type) in [
+            (uncompressed, rfengine::CompressionType::NoCompression),
+            (compressed, rfengine::CompressionType::Lz4Compression),
+        ] {
+            let decoded = decode_segment_data_file(&data, compression_type.to()).unwrap();
+            assert_eq!(decoded.entries.len(), 1);
+            assert_eq!(decoded.entries[0].data, vec![7; 4096]);
+        }
+        decode_segment_data_file(&[], 2).unwrap_err();
     }
 
     #[test]
@@ -1734,6 +1803,7 @@ mod tests {
             pd,
             1,
             1,
+            rfengine::CompressionType::Lz4Compression,
             None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
@@ -1801,6 +1871,7 @@ mod tests {
             pd,
             1,
             256 * 1024 * 1024,
+            rfengine::CompressionType::Lz4Compression,
             None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
@@ -1910,6 +1981,7 @@ mod tests {
             pd,
             1,
             256 * 1024 * 1024,
+            rfengine::CompressionType::Lz4Compression,
             None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
@@ -2023,6 +2095,7 @@ mod tests {
             pd,
             1,
             1,
+            rfengine::CompressionType::Lz4Compression,
             Some(1),
             scheduler.clone(),
             test_router(engines.raft.clone()),
@@ -2123,6 +2196,7 @@ mod tests {
             pd.clone(),
             1,
             256 * 1024 * 1024,
+            rfengine::CompressionType::Lz4Compression,
             None,
             scheduler.clone(),
             test_router(engines.raft.clone()),

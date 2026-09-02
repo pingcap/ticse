@@ -494,9 +494,10 @@ Optional committed-log export.
   resends the last durable boundary so restart and leadership changes resume.
 - The worker-owned Region progress stages baselines in a multi-Region main
   segment and entries in per-keyspace data segments. A publish writes one
-  uncompressed data file per populated keyspace, each encoded as an
-  entries-only `RaftEntrySegment`, then publishes the main segment containing
-  their IDs and compression types. A publish freezes only that group while
+  data file per populated keyspace, each encoded as an entries-only
+  `RaftEntrySegment` and compressed according to the configured type, then
+  publishes the main segment containing their IDs and compression types. A
+  publish freezes only that group while
   later `Advance` tasks stage the next one. A full group publishes automatically;
   committed-log backup explicitly publishes the current partial group.
 - A committed-log backup request names Regions by ID and range version;
@@ -1300,6 +1301,8 @@ Worker pools and batching.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 - `raft_log_export_segment_size` controls the target committed-log object size;
   partial objects are published only by an explicit backup flush.
+- `raft_log_export_compression_type` controls entries-only data-file
+  compression, defaults to `lz4`, and also accepts `none` for compatibility.
 - `raft_log_export_max_bytes_per_baseline` is restart-only and bounds estimated
   serialized committed-log bytes per Region baseline. Its default `None`
   disables proactive rotation.

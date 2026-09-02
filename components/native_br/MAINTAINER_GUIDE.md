@@ -409,8 +409,10 @@ temporary rfengine:
   selects the matching baseline with the greatest index not exceeding that
   Region's exported index.
 - Restore validates the embedded cluster identity and segment checksums while
-  streaming segments into the temporary rfengine, and rejects conflicting
-  duplicate entries. Missing baselines or log entries terminate when
+  streaming segments into the temporary rfengine. Entries-only data files are
+  decompressed according to their per-file metadata, including legacy
+  uncompressed files. Restore rejects conflicting duplicate entries. Missing
+  baselines or log entries terminate when
   materialization or synthetic-engine recovery consumes the required range.
 - Manifest construction validates only that the selected Region states form one
   exact, gap-free tree covering the keyspace. It must not read segments or add

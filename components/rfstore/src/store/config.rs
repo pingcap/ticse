@@ -757,6 +757,10 @@ pub struct Config {
     #[online_config(skip)]
     pub raft_log_export_segment_size: ReadableSize,
 
+    /// Compression algorithm for committed Raft log data files.
+    #[online_config(skip)]
+    pub raft_log_export_compression_type: rfengine::CompressionType,
+
     /// Maximum estimated serialized Raft-entry bytes exported for one Region
     /// after its baseline before a newer baseline is generated. `None` disables
     /// proactive baseline generation.
@@ -937,6 +941,7 @@ impl Default for Config {
             raft_log_gc_no_kv_count: 4,
             enable_raft_log_export: false,
             raft_log_export_segment_size: ReadableSize::mb(256),
+            raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
             raft_log_export_max_bytes_per_baseline: None,
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
@@ -1480,6 +1485,10 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::Lz4Compression
+        );
     }
 
     #[test]
@@ -1591,6 +1600,7 @@ mod tests {
         ### extra config
         raft-log-gc-no-kv-count = 55
         raft-log-export-segment-size = "512MiB"
+        raft-log-export-compression-type = "none"
         raft-log-export-max-bytes-per-baseline = "128MiB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
@@ -1626,6 +1636,10 @@ mod tests {
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
         assert_eq!(cfg.raft_log_export_segment_size, ReadableSize::mb(512));
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::NoCompression
+        );
         assert_eq!(
             cfg.raft_log_export_max_bytes_per_baseline,
             Some(ReadableSize::mb(128))

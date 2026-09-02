@@ -1145,10 +1145,12 @@ pub fn convert_to_decompressed_wal_chunk(chunk: Bytes) -> Result<Bytes> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum CompressionType {
+    #[serde(rename = "none")]
     NoCompression,
+    #[serde(rename = "lz4")]
     Lz4Compression,
     // Add more compression types here.
 }

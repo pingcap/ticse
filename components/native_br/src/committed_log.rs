@@ -31,7 +31,9 @@ use rfenginepb::{
 use rfstore::store::{
     CommittedLogBackupRegion, CommittedLogBackupRequest, TERM_KEY,
     peer_storage::decode_snap_data,
-    worker::raft_log_export::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, restore_entry},
+    worker::raft_log_export::{
+        RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, decode_segment_data_file, restore_entry,
+    },
     write_synthetic_recovery_peer,
 };
 use security::SecurityManager;
@@ -664,12 +666,13 @@ fn replay_listed_segments(
                     GetObjectOptions::default(),
                 ))?;
                 NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
-                let data_segment = decode_segment(&data).map_err(|err| {
-                    committed_log_error(format!(
-                        "invalid segment data file {}: {err}",
-                        data_file.id
-                    ))
-                })?;
+                let data_segment = decode_segment_data_file(&data, data_file.compression_type)
+                    .map_err(|err| {
+                        committed_log_error(format!(
+                            "invalid segment data file {}: {err}",
+                            data_file.id
+                        ))
+                    })?;
                 if data_segment.cluster_id != cluster_id {
                     return Err(committed_log_error(format!(
                         "invalid segment data file {} contents",
