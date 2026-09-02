@@ -11,6 +11,7 @@ collections = { workspace = true }
 fail = { workspace = true }
 futures = { workspace = true }
 grpcio = { workspace = true }
+hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 keys = { workspace = true }
