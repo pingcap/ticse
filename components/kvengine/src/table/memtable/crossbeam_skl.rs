@@ -569,6 +569,11 @@ impl SkipListCore {
             !self.sealed.load(Ordering::Acquire),
             "cannot write a sealed Crossbeam memtable"
         );
+        // Writes are serialized for the whole batch, so one epoch pin is
+        // sufficient for all skiplist operations in it. Pinning every key is
+        // measurable on the small-row apply path and provides no additional
+        // reclamation safety.
+        let guard = epoch::pin();
         let mut operations = metrics::MemtableBatchOperations::default();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
@@ -594,13 +599,13 @@ impl SkipListCore {
                         .unwrap_or_default()
                 {
                     batch_max_ts = batch_max_ts.max(entry.version);
-                    operations.record_tombstone(self.put_entry(batch, entry));
+                    operations.record_tombstone(self.put_entry(batch, entry, &guard));
                 } else {
-                    operations.record_remove(self.delete(key));
+                    operations.record_remove(self.delete(key, &guard));
                 }
             } else {
                 batch_max_ts = batch_max_ts.max(entry.version);
-                operations.record_put(self.put_entry(batch, entry));
+                operations.record_put(self.put_entry(batch, entry, &guard));
             }
         }
         let data_size = batch.buffered_data_size() + batch.entries.len() * AVG_NODE_SIZE;
@@ -616,10 +621,9 @@ impl SkipListCore {
         operations.observe(metrics::MemtableImplementationLabel::crossbeam, cf);
     }
 
-    fn put_entry(&self, batch: &WriteBatch, entry: &WriteBatchEntry) -> bool {
+    fn put_entry(&self, batch: &WriteBatch, entry: &WriteBatchEntry, guard: &epoch::Guard) -> bool {
         let key = entry.key(&batch.buf);
         let mut inserted = false;
-        let guard = epoch::pin();
         // write_lock prevents the closure from being discarded after a
         // competing insertion, so closure execution identifies a new key.
         let map_entry = self.data.get_or_insert_with(
@@ -628,23 +632,22 @@ impl SkipListCore {
                 inserted = true;
                 VersionChain::new(batch, entry, key.len(), self.memory_tracker.clone())
             },
-            &guard,
+            guard,
         );
         if !inserted {
             map_entry.value().put(batch, entry);
         }
-        map_entry.release(&guard);
+        map_entry.release(guard);
         inserted
     }
 
-    fn delete(&self, key: &[u8]) -> bool {
+    fn delete(&self, key: &[u8], guard: &epoch::Guard) -> bool {
         // Removing the map's ownership does not invalidate readers. Their entry
         // and value guards keep data and memory charges alive until reclamation.
-        let guard = epoch::pin();
-        let Some(entry) = self.data.remove(key, &guard) else {
+        let Some(entry) = self.data.remove(key, guard) else {
             return false;
         };
-        entry.release(&guard);
+        entry.release(guard);
         true
     }
 
