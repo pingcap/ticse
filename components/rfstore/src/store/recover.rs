@@ -9,7 +9,7 @@ use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEnc
 use collections::HashSet;
 use kvengine::{
     Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, StartupRecovery,
-    collect_snap_lock_txn_file_refs,
+    StartupRecoveryOutcome, collect_snap_lock_txn_file_refs,
     table::{
         SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -120,13 +120,13 @@ fn defer_encryption_recover(
     tag: impl std::fmt::Display,
     index: u64,
     _err: EncryptionKeyError,
-) -> kvengine::Result<()> {
+) -> kvengine::Result<StartupRecoveryOutcome> {
     warn!(
         "[CMEK] {} defer startup recover at encrypted raft cmd {}; live apply will retry until key resolution succeeds",
         tag,
         index;
     );
-    Ok(())
+    Ok(StartupRecoveryOutcome::Deferred)
 }
 
 impl RecoverHandler {
@@ -246,6 +246,7 @@ impl RecoverHandler {
         is_parent: bool,
     ) -> kvengine::Result<()> {
         self.recover_with_apply_ctx_impl(ctx, shard, meta, is_parent, None)
+            .map(|_| ())
     }
 
     fn recover_with_apply_ctx_impl(
@@ -255,7 +256,7 @@ impl RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
         startup: Option<&StartupRecovery>,
-    ) -> kvengine::Result<()> {
+    ) -> kvengine::Result<StartupRecoveryOutcome> {
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -283,7 +284,7 @@ impl RecoverHandler {
                 kvengine::Error::ErrOpen(err_msg)
             })?;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(StartupRecoveryOutcome::Completed);
         }
 
         let snap = match shard.try_new_snap_access() {
@@ -294,7 +295,7 @@ impl RecoverHandler {
                     tag,
                     low_idx;
                 );
-                return Ok(());
+                return Ok(StartupRecoveryOutcome::Deferred);
             }
             Err(err) => return Err(err),
         };
@@ -331,7 +332,7 @@ impl RecoverHandler {
                         ctx.exec_log_index,
                     );
                     // It is the last command for a parent shard, we should return here.
-                    return Ok(());
+                    return Ok(StartupRecoveryOutcome::Completed);
                 } else {
                     Self::execute_admin_request(&mut applier, ctx, req)?;
                 }
@@ -368,7 +369,7 @@ impl RecoverHandler {
                                 "[CMEK] {} defer startup recover at custom raft log {}; live apply will retry until key resolution succeeds",
                                 tag, ctx.exec_log_index,
                             );
-                            return Ok(());
+                            return Ok(StartupRecoveryOutcome::Deferred);
                         }
                         Err(ApplyLogError::Error(err)) => {
                             // Only duplicated pre-split may fail, we can ignore this error.
@@ -383,7 +384,7 @@ impl RecoverHandler {
         if let Some(last_entry) = entries.last() {
             shard.update_write_sequence_on_recover(last_entry.index);
         }
-        Ok(())
+        Ok(StartupRecoveryOutcome::Completed)
     }
 }
 
@@ -406,7 +407,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
         startup: &StartupRecovery,
-    ) -> kvengine::Result<()> {
+    ) -> kvengine::Result<StartupRecoveryOutcome> {
         let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
         self.recover_with_apply_ctx_impl(&mut ctx, shard, meta, is_parent, Some(startup))
     }

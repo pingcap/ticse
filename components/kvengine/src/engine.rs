@@ -48,7 +48,8 @@ use crate::{
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
     metrics::{
-        ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC, StartupStageGuard, startup_stage,
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC, StartupStageGuard,
+        mark_startup_sync_recovery_returned, startup_stage,
     },
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
@@ -271,11 +272,12 @@ impl Engine {
             let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
             let recovery_stage = StartupStageGuard::new(startup_stage::SHARD_RECOVERY);
             let result = tikv_util::init_task_local_sync(|| {
-                en.load_shards_for_engine_startup(metas, recoverer, startup)
+                en.load_shards_for_engine_startup(metas, recoverer, startup.clone())
             });
-            recovery_stage.finish(&result);
+            recovery_stage.finish_recovery(&result, startup.was_deferred());
             result?;
         }
+        mark_startup_sync_recovery_returned();
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -368,7 +370,8 @@ impl Engine {
                         let replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
                         let result =
                             recoverer.recover_startup(self, &parent_shard, parent, true, startup);
-                        replay.finish(&result);
+                        let deferred = startup.record_result(&result);
+                        replay.finish_recovery(&result, deferred);
                         result?;
                     } else {
                         recoverer.recover(self, &parent_shard, parent, true)?;
@@ -427,8 +430,9 @@ impl Engine {
                 if let Some(startup) = startup.as_deref() {
                     let replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
                     let result = recoverer.recover_startup(&engine, &shard, &meta, false, startup);
-                    replay.finish(&result);
-                    result.unwrap();
+                    let deferred = startup.record_result(&result);
+                    replay.finish_recovery(&result, deferred);
+                    let _ = result.unwrap();
                 } else {
                     recoverer.recover(&engine, &shard, &meta, false).unwrap();
                 }

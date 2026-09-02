@@ -1002,7 +1002,8 @@ Recover handler overview.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
-  can enter encryption apply pause.
+  can enter encryption apply pause. This path returns
+  `StartupRecoveryOutcome::Deferred`, not full recovery completion.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

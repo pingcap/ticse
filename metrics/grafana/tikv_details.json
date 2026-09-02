@@ -39730,7 +39730,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Elapsed wall time of the non-overlapping Txn Chunk Scan, Metadata Load, and Shard Recovery stages. Shard Recovery already includes concurrent Raft replay; per-shard replay time is not added again. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
+          "description": "Elapsed wall time of the non-overlapping Txn Chunk Scan, Metadata Load, and Shard Recovery stages. Shard Recovery already includes concurrent Raft replay; per-shard replay time is not added again. Milestones are elapsed time from process start to the last logical file load and return of synchronous Engine::open recovery. A deferred stage means live apply still owns unfinished recovery; the return milestone is not full recovery, serving readiness, or resource stability. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -39842,12 +39842,42 @@
               "refId": "",
               "step": 10,
               "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((max((\n    kv_engine_startup_last_load_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n)) by (instance) ) - on(instance) (max((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) )) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} Last File Load After Process Start",
+              "metric": "",
+              "query": "((max((\n    kv_engine_startup_last_load_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n)) by (instance) ) - on(instance) (max((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) )) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((max((\n    kv_engine_startup_sync_recovery_returned_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n)) by (instance) ) - on(instance) (max((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) )) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} Sync Recovery Returned After Process Start",
+              "metric": "",
+              "query": "((max((\n    kv_engine_startup_sync_recovery_returned_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n)) by (instance) ) - on(instance) (max((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) )) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "refId": "",
+              "step": 10,
+              "target": ""
             }
           ],
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Duration by Startup Stage",
+          "title": "Startup Stage Durations and Milestones",
           "tooltip": {
             "msResolution": true,
             "shared": true,

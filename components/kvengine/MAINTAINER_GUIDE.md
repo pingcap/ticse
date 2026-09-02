@@ -775,6 +775,9 @@ Why:
 - Recovery uses a token bucket (RECOVERY_CONCURRENCY).
 - DFS loading is globally limited by DfsLoadLimiter.
 - Each request also has per-request concurrency limits.
+- Synchronous Raft replay reports `Deferred` when live apply must resume CMEK
+  recovery. The end of `Engine::open` recovery is therefore a phase boundary,
+  not proof that every shard is caught up or ready to serve.
 
 Why:
 

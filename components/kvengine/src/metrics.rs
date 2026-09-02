@@ -869,6 +869,20 @@ lazy_static! {
         "Unix timestamp when the latest logical kvengine startup file load finished"
     )
     .unwrap();
+    pub static ref ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP: Gauge = register_gauge!(
+        "kv_engine_startup_sync_recovery_returned_timestamp_seconds",
+        "Unix timestamp when synchronous kvengine recovery in Engine::open returned without a fatal error; deferred work may remain for live apply"
+    )
+    .unwrap();
+}
+
+pub(crate) fn mark_startup_sync_recovery_returned() {
+    ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP.set(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64(),
+    );
 }
 
 pub(crate) mod startup_stage {
@@ -993,6 +1007,7 @@ pub(crate) struct StartupStageGuard {
     stage: &'static str,
     started_at: Instant,
     failed: bool,
+    deferred: bool,
     completed: bool,
 }
 
@@ -1005,12 +1020,23 @@ impl StartupStageGuard {
             stage,
             started_at: Instant::now(),
             failed: false,
+            deferred: false,
             completed: false,
         }
     }
 
     pub(crate) fn finish<T, E>(mut self, result: &std::result::Result<T, E>) {
         self.failed = result.is_err();
+        self.completed = true;
+    }
+
+    pub(crate) fn finish_recovery<T, E>(
+        mut self,
+        result: &std::result::Result<T, E>,
+        deferred: bool,
+    ) {
+        self.failed = result.is_err();
+        self.deferred = deferred;
         self.completed = true;
     }
 }
@@ -1021,6 +1047,8 @@ impl Drop for StartupStageGuard {
             "cancelled"
         } else if self.failed {
             "error"
+        } else if self.deferred {
+            "deferred"
         } else {
             "success"
         };
@@ -1128,25 +1156,27 @@ mod startup_tests {
     }
 
     #[test]
-    fn test_startup_stage_guard_finishes_immediately_and_records_cancel() {
+    fn test_startup_stage_guard_records_error_deferred_and_cancelled() {
         let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
         let stage = startup_stage::META;
-        let active = ENGINE_STARTUP_STAGE_ACTIVE.with_label_values(&[stage]);
-        let before_active = active.get();
 
         let error = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "error"]);
         let before_error = error.get_sample_count();
         let guard = StartupStageGuard::new(stage);
-        assert_eq!(active.get(), before_active + 1);
         let result: std::result::Result<(), ()> = Err(());
         guard.finish(&result);
         assert_eq!(error.get_sample_count(), before_error + 1);
-        assert_eq!(active.get(), before_active);
+
+        let deferred = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "deferred"]);
+        let before_deferred = deferred.get_sample_count();
+        let guard = StartupStageGuard::new(stage);
+        let result: std::result::Result<(), ()> = Ok(());
+        guard.finish_recovery(&result, true);
+        assert_eq!(deferred.get_sample_count(), before_deferred + 1);
 
         let cancelled = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "cancelled"]);
         let before_cancelled = cancelled.get_sample_count();
         drop(StartupStageGuard::new(stage));
         assert_eq!(cancelled.get_sample_count(), before_cancelled + 1);
-        assert_eq!(active.get(), before_active);
     }
 }

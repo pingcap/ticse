@@ -628,9 +628,10 @@ mod tests {
     use super::*;
     use crate::{
         metrics::{
-            ENGINE_STARTUP_LOAD_BYTES, ENGINE_STARTUP_LOAD_DURATION,
-            ENGINE_STARTUP_LOAD_OPERATIONS, ENGINE_STARTUP_STAGE_DURATION,
-            STARTUP_METRICS_TEST_LOCK, startup_activity, startup_source,
+            ENGINE_STARTUP_LAST_LOAD_TIMESTAMP, ENGINE_STARTUP_LOAD_BYTES,
+            ENGINE_STARTUP_LOAD_DURATION, ENGINE_STARTUP_LOAD_OPERATIONS,
+            ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP, STARTUP_METRICS_TEST_LOCK,
+            startup_activity, startup_source,
         },
         table::{InnerKey, Value, sstable::test_util::new_table_builder_for_test},
         util::new_table_create_pb,
@@ -697,9 +698,6 @@ mod tests {
         let before_duration = ENGINE_STARTUP_LOAD_DURATION
             .with_label_values(&load_labels)
             .get();
-        let before_recovery_stages = ENGINE_STARTUP_STAGE_DURATION
-            .with_label_values(&["shard_recovery", "success"])
-            .get_sample_count();
         let (engine, _) = build_test_engine_from_tester(
             tester.clone(),
             false,
@@ -725,12 +723,9 @@ mod tests {
                 .get()
                 > before_duration
         );
-        assert_eq!(
-            ENGINE_STARTUP_STAGE_DURATION
-                .with_label_values(&["shard_recovery", "success"])
-                .get_sample_count(),
-            before_recovery_stages + 1
-        );
+        let sync_recovery_returned = ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP.get();
+        assert!(sync_recovery_returned > 0.0);
+        assert!(sync_recovery_returned >= ENGINE_STARTUP_LAST_LOAD_TIMESTAMP.get());
 
         let mut runtime_cs = new_initial_cs(false);
         runtime_cs.set_shard_id(2);

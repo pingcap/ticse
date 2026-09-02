@@ -6608,6 +6608,12 @@ def KvEngineStartup() -> RowPanel:
         by_labels=["instance"],
         skip_default_instance=True,
     )
+    process_start_time = expr_max(
+        "process_start_time_seconds",
+        label_selectors=process_labels,
+        by_labels=["instance"],
+        skip_default_instance=True,
+    )
     tikv_engine = expr_simple(
         "tikv_engine_size_bytes",
         label_selectors=instance_selector,
@@ -6632,6 +6638,17 @@ def KvEngineStartup() -> RowPanel:
 
     def separate_process_lifetimes(expr):
         return f"({expr}) and on(instance) ({stable_process})"
+
+    def startup_milestone_after_process_start(metric):
+        milestone = expr_max(
+            metric,
+            label_selectors=instance_selector,
+            by_labels=["instance"],
+            skip_default_instance=True,
+        )
+        return separate_process_lifetimes(
+            f"({milestone}) - on(instance) ({process_start_time})"
+        )
 
     outer_startup_stages = "txn_chunk_scan|meta|shard_recovery"
     successful_outer_stage_duration = expr_sum(
@@ -6736,11 +6753,15 @@ def KvEngineStartup() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Duration by Startup Stage",
+                title="Startup Stage Durations and Milestones",
                 description=(
                     "Elapsed wall time of the non-overlapping Txn Chunk Scan, Metadata Load, and "
                     "Shard Recovery stages. Shard Recovery already includes concurrent Raft replay; "
-                    f"per-shard replay time is not added again. {process_gap_description}"
+                    "per-shard replay time is not added again. Milestones are elapsed time from "
+                    "process start to the last logical file load and return of synchronous "
+                    "Engine::open recovery. A deferred stage means live apply still owns unfinished "
+                    "recovery; the return milestone is not full recovery, serving readiness, or "
+                    f"resource stability. {process_gap_description}"
                 ),
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 legend=graph_legend(max=False),
@@ -6786,6 +6807,18 @@ def KvEngineStartup() -> RowPanel:
                             )
                         ),
                         legend_format="{{instance}} Shard Recovery {{result}}",
+                    ),
+                    target(
+                        expr=startup_milestone_after_process_start(
+                            "kv_engine_startup_last_load_timestamp_seconds"
+                        ),
+                        legend_format="{{instance}} Last File Load After Process Start",
+                    ),
+                    target(
+                        expr=startup_milestone_after_process_start(
+                            "kv_engine_startup_sync_recovery_returned_timestamp_seconds"
+                        ),
+                        legend_format="{{instance}} Sync Recovery Returned After Process Start",
                     ),
                 ],
                 null_point_mode=NULL_AS_NULL,

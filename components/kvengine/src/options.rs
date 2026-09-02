@@ -363,16 +363,43 @@ pub trait IdAllocator: Sync + Send {
     async fn alloc_id_async(&self, count: usize) -> Result<Vec<u64>>;
 }
 
+/// Outcome of one synchronous shard recovery attempt during `Engine::open`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupRecoveryOutcome {
+    Completed,
+    /// Recovery returned without a fatal error, but live apply must resume it.
+    Deferred,
+}
+
 /// Capability passed only by `Engine::open` while it reconstructs persisted
-/// state. Its private field prevents runtime callers from opting into startup
-/// attribution through public load APIs.
+/// state. Its private state prevents runtime callers from opting into startup
+/// attribution through public load APIs and aggregates deferred shard recovery.
 pub struct StartupRecovery {
-    _private: (),
+    deferred: AtomicBool,
 }
 
 impl StartupRecovery {
     pub(crate) fn new() -> Self {
-        Self { _private: () }
+        Self {
+            deferred: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn record_result<E>(
+        &self,
+        result: &std::result::Result<StartupRecoveryOutcome, E>,
+    ) -> bool {
+        let deferred = result
+            .as_ref()
+            .is_ok_and(|outcome| *outcome == StartupRecoveryOutcome::Deferred);
+        if deferred {
+            self.deferred.store(true, Ordering::Relaxed);
+        }
+        deferred
+    }
+
+    pub(crate) fn was_deferred(&self) -> bool {
+        self.deferred.load(Ordering::Relaxed)
     }
 }
 
@@ -389,6 +416,9 @@ pub trait RecoverHandler: Clone + Send {
     ) -> Result<()>;
 
     /// Replays a shard during the `Engine::open` startup transaction.
+    ///
+    /// `Deferred` means the synchronous attempt returned successfully but live
+    /// apply still owns unfinished recovery work.
     fn recover_startup(
         &self,
         engine: &Engine,
@@ -396,8 +426,9 @@ pub trait RecoverHandler: Clone + Send {
         info: &ShardMeta,
         is_parent: bool,
         _startup: &StartupRecovery,
-    ) -> Result<()> {
-        self.recover(engine, shard, info, is_parent)
+    ) -> Result<StartupRecoveryOutcome> {
+        self.recover(engine, shard, info, is_parent)?;
+        Ok(StartupRecoveryOutcome::Completed)
     }
 
     fn meta_pack_scheduler(&self) -> Option<&MetaPackScheduler> {
