@@ -198,14 +198,11 @@ impl Tpc {
     }
 }
 
+// Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
 fn partition_tpc_stderr(stderr: &str) -> (Vec<&str>, Vec<&str>) {
     stderr
         .lines()
-        .filter(|line| {
-            !(line.is_empty()
-                || line.contains("maxprocs: Leaving GOMAXPROCS=")
-                    && line.ends_with("CPU quota undefined"))
-        })
+        .filter(|x| !x.is_empty() && !x.contains("maxprocs"))
         .partition(|line| line.starts_with("[mysql]"))
 }
 
