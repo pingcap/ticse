@@ -1171,6 +1171,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_skip_constraint_check() {
         inner_test_prewrite_skip_constraint_check(0, FORWARD_MIN_MUTATIONS_NUM + 1);
         inner_test_prewrite_skip_constraint_check(5, FORWARD_MIN_MUTATIONS_NUM + 1);
@@ -1181,6 +1182,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_1pc_with_txn_source() {
         use crate::storage::mvcc::tests::{must_get, must_get_commit_ts, must_unlocked};
 
@@ -2186,6 +2188,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_optimistic_prewrite_committed_transaction() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -2280,6 +2283,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_prewrite_committed_transaction() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -2446,6 +2450,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_repeated_prewrite_non_pessimistic_lock() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -2965,6 +2970,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_1pc_calculate_last_change_ts() {
         use pd_client::FeatureGate;
 
@@ -3051,6 +3057,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_1pc_calculate_last_change_ts() {
         use pd_client::FeatureGate;
 

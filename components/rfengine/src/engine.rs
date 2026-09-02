@@ -84,6 +84,20 @@ impl RfEngine {
     pub fn wal_dir(&self) -> Option<&Path> {
         Some(self.core.wal_dir())
     }
+
+    /// Returns the directories used by synchronous WAL writers.
+    pub fn sync_wal_dirs(&self) -> Vec<&Path> {
+        let mut dirs = vec![self.core.wal_dir()];
+        dirs.extend(self.core.wal_secondary_dir.as_deref());
+        dirs
+    }
+
+    /// Returns the latest successful async WAL sync timestamp in monotonic
+    /// milliseconds.
+    #[inline]
+    pub fn async_wal_sync_success_at_millis(&self) -> Arc<AtomicU64> {
+        self.core.async_wal_sync_success_at_millis.clone()
+    }
 }
 
 impl RfEngine {
@@ -112,6 +126,9 @@ pub struct RfEngineCore {
     /// well (e.g. compaction and backup). This setup allows `wal_sync_dir` to
     /// use dedicated IOPS for writes, reducing tail latency.
     pub wal_sync_dir: Option<PathBuf>,
+
+    /// An optional directory for the secondary synchronous WAL writer.
+    wal_secondary_dir: Option<PathBuf>,
 
     /// The sync WAL writer.
     pub(crate) writer: Mutex<WalWriterExt>,
@@ -146,6 +163,9 @@ pub struct RfEngineCore {
 
     /// Tracks the epoch ID that has been compacted.
     pub(crate) compacted_epoch: Arc<AtomicU32>,
+
+    /// Latest successful sync of the async WAL under the primary raft data dir.
+    pub(crate) async_wal_sync_success_at_millis: Arc<AtomicU64>,
 
     /// The number of WAL files whose raft entries can be kept in memory.
     /// Calculated from the rlog memory limit and the WAL file size.
@@ -265,6 +285,7 @@ impl RfEngineCore {
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
+            wal_secondary_dir,
             peers: RaftPeers::new(dir.to_path_buf(), peer_rlog_files.clone()),
             dependants: Default::default(),
             writer: Mutex::new(writer_ext),
@@ -276,6 +297,7 @@ impl RfEngineCore {
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
+            async_wal_sync_success_at_millis: Arc::new(AtomicU64::new(0)),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             dfs_statistics: Arc::default(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
@@ -345,6 +367,7 @@ impl RfEngineCore {
                 en.lightweight.clone(),
                 dfs_worker_healthy,
                 compact_rate_limiter,
+                en.async_wal_sync_success_at_millis.clone(),
                 #[cfg(any(test, feature = "testexport"))]
                 compact_force_stop,
                 peer_rlog_files,

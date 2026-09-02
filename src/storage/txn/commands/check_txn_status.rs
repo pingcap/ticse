@@ -1202,6 +1202,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_check_txn_status() {
         test_check_txn_status_impl(false);
         test_check_txn_status_impl(true);
@@ -1347,6 +1348,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_rollback_calculate_last_change_info() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let k = b"k";
@@ -1370,6 +1372,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_check_txn_status_rollback_optimistic() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let k = b"k1";

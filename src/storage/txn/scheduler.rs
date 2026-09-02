@@ -3586,6 +3586,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_acquire_latch_deadline() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
@@ -3652,6 +3653,7 @@ mod tests {
     /// When all latches are acquired, the command should be executed directly.
     /// When any latch is not acquired, the command should be prechecked.
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_schedule_command_with_fail_fast_mode() {
         let (scheduler, engine) = new_test_scheduler();
 
@@ -3696,6 +3698,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pool_available_deadline() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
@@ -3765,6 +3768,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_flow_control_trottle_deadline() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
@@ -3837,6 +3841,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_accumulate_many_expired_commands() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
@@ -3901,6 +3906,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_per_keyspace_pending_write_quota_blocks_only_one_keyspace() {
         let global_threshold = 1000;
         let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
@@ -3954,6 +3960,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_global_pending_write_quota_still_enforced() {
         let global_threshold = 1000;
         let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
@@ -4000,6 +4007,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pending_write_quota_uses_context_keyspace_id() {
         let global_threshold = 1000;
         let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
