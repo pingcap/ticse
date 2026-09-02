@@ -5,9 +5,8 @@ use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
 use cloud::{
-    CapacityModificationState, CapacityProbeIssue, Error, InstanceCapacity, IoCapacity,
-    IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity,
-    VolumeStorageKind,
+    CapacityModificationState, CapacityProbeIssue, Error, IoCapacity, IoCapacityProvider,
+    IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity, VolumeStorageKind,
 };
 use hyper::{Body, Client, client::HttpConnector};
 use hyper_tls::HttpsConnector;
@@ -22,12 +21,11 @@ const ECS_VERSION: &str = "2014-05-26";
 const DECIMAL_MB: u64 = 1_000_000;
 const MAX_RPC_ERROR_MESSAGE_CHARS: usize = 512;
 
-/// Discovers ECS disk and instance EBS capacity using the existing Aliyun
-/// credential chain and RPC signer.
+/// Discovers provisioned ECS disk capacity using the existing Aliyun credential
+/// chain and RPC signer.
 pub struct AliyunIoCapacityProvider {
     region: String,
     instance_id: String,
-    instance_type: String,
     credentials: Arc<dyn ProvideAwsCredentials + Send + Sync>,
     client: Client<HttpsConnector<HttpConnector>>,
 }
@@ -43,14 +41,9 @@ impl AliyunIoCapacityProvider {
             .get_metadata_value("region-id")
             .await
             .map_err(other)?;
-        let instance_type = metadata
-            .get_metadata_value("instance/instance-type")
-            .await
-            .map_err(other)?;
         Ok(Self {
             region,
             instance_id,
-            instance_type,
             credentials: Arc::new(new_credential_provider().map_err(other)?),
             client: Client::builder().build(HttpsConnector::new()),
         })
@@ -79,56 +72,6 @@ impl AliyunIoCapacityProvider {
             return Err(message(rpc_failure_message(action, status, &body)));
         }
         serde_json::from_slice(&body).map_err(other)
-    }
-
-    async fn instance_capacities(&self) -> Result<(IoCapacity, IoCapacity)> {
-        let attribute: InstanceAttribute = self
-            .rpc(
-                "DescribeInstanceAttribute",
-                vec![("InstanceId".to_owned(), self.instance_id.clone())],
-            )
-            .await?;
-        if attribute.instance_type != self.instance_type {
-            return Err(message(format!(
-                "DescribeInstanceAttribute returned instance type {}, expected {}",
-                attribute.instance_type, self.instance_type
-            )));
-        }
-        let weighting = attribute
-            .network_options
-            .and_then(|options| options.bandwidth_weighting);
-        let types: InstanceTypesResponse = self
-            .rpc(
-                "DescribeInstanceTypes",
-                vec![
-                    ("InstanceTypes.1".to_owned(), self.instance_type.clone()),
-                    (
-                        "AdditionalAttributes.1".to_owned(),
-                        "NetworkInfo.BandwidthWeighting".to_owned(),
-                    ),
-                ],
-            )
-            .await?;
-        let Some(info) = find_weighting_info(types, &self.instance_type, weighting.as_deref())
-        else {
-            return Ok((IoCapacity::default(), IoCapacity::default()));
-        };
-        Ok((
-            IoCapacity {
-                bytes_per_sec: IoDimension {
-                    aggregate: info.ebs_bandwidth.and_then(kbit_per_sec),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            IoCapacity {
-                bytes_per_sec: IoDimension {
-                    aggregate: info.ebs_burst_bandwidth.and_then(kbit_per_sec),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ))
     }
 
     fn disk_id(device: &LocalDevice, disks: &[Disk]) -> Option<String> {
@@ -167,19 +110,6 @@ impl AliyunIoCapacityProvider {
 #[async_trait]
 impl IoCapacityProvider for AliyunIoCapacityProvider {
     async fn detect(&self, devices: &[LocalDevice]) -> Result<IoCapacitySnapshot> {
-        let (instance_sustained, instance_burst, mut issues) =
-            match self.instance_capacities().await {
-                Ok((sustained, burst)) => (sustained, burst, Vec::new()),
-                Err(error) => (
-                    IoCapacity::default(),
-                    IoCapacity::default(),
-                    vec![CapacityProbeIssue::new(
-                        "instance",
-                        format!("instance capacity discovery failed: {error}"),
-                    )],
-                ),
-            };
-
         let disks: DescribeDisksResponse = self
             .rpc(
                 "DescribeDisks",
@@ -250,7 +180,7 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
                     ),
                 }
             };
-        issues.extend(modification_issues);
+        let issues = modification_issues;
         let mut volumes = Vec::new();
         for device in devices {
             let Some(disk_id) = Self::disk_id(device, &disks.disks.disk) else {
@@ -275,13 +205,6 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
         Ok(IoCapacitySnapshot {
             provider: "aliyun".to_owned(),
             observed_at: SystemTime::now(),
-            instance: InstanceCapacity {
-                instance_id: self.instance_id.clone(),
-                instance_type: self.instance_type.clone(),
-                baseline: instance_sustained.clone(),
-                sustained: instance_sustained,
-                burst: instance_burst,
-            },
             volumes,
             issues,
         })
@@ -332,85 +255,6 @@ fn rpc_failure_message(action: &str, status: hyper::StatusCode, body: &[u8]) -> 
         }
     }
     result
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct InstanceAttribute {
-    instance_type: String,
-    network_options: Option<NetworkOptions>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct NetworkOptions {
-    bandwidth_weighting: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct InstanceTypesResponse {
-    instance_types: InstanceTypes,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct InstanceTypes {
-    #[serde(default)]
-    instance_type: Vec<InstanceType>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct InstanceType {
-    instance_type_id: String,
-    network_info: Option<NetworkInfo>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct NetworkInfo {
-    bandwidth_weighting: Option<BandwidthWeighting>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct BandwidthWeighting {
-    weighting_infos: Option<WeightingInfos>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct WeightingInfos {
-    #[serde(default)]
-    weighting_info: Vec<WeightingInfo>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct WeightingInfo {
-    name: String,
-    ebs_bandwidth: Option<u64>,
-    ebs_burst_bandwidth: Option<u64>,
-}
-
-fn find_weighting_info(
-    types: InstanceTypesResponse,
-    instance_type: &str,
-    current_weighting: Option<&str>,
-) -> Option<WeightingInfo> {
-    let current_weighting = current_weighting?;
-    types
-        .instance_types
-        .instance_type
-        .into_iter()
-        .find(|value| value.instance_type_id == instance_type)?
-        .network_info?
-        .bandwidth_weighting?
-        .weighting_infos?
-        .weighting_info
-        .into_iter()
-        .find(|info| info.name.eq_ignore_ascii_case(current_weighting))
 }
 
 #[derive(Deserialize)]
@@ -545,10 +389,6 @@ fn decimal_mb_per_sec(value: u64) -> Option<u64> {
     value.checked_mul(DECIMAL_MB)
 }
 
-fn kbit_per_sec(value: u64) -> Option<u64> {
-    value.checked_mul(1_000)?.checked_div(8)
-}
-
 fn message(message: impl Into<String>) -> Error {
     Error::Other(message.into().into())
 }
@@ -633,28 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn weighting_must_match_exact_name() {
-        let response: InstanceTypesResponse = serde_json::from_str(
-            r#"{"InstanceTypes":{"InstanceType":[{"InstanceTypeId":"ecs.c8i.large","NetworkInfo":{"BandwidthWeighting":{"WeightingInfos":{"WeightingInfo":[{"Name":"Default","EbsBandwidth":10000000}]}}}}]}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            find_weighting_info(response, "ecs.c8i.large", Some("Default"))
-                .unwrap()
-                .ebs_bandwidth,
-            Some(10_000_000)
-        );
-
-        for weighting in [None, Some("Vpc-L1")] {
-            let response: InstanceTypesResponse = serde_json::from_str(
-                r#"{"InstanceTypes":{"InstanceType":[{"InstanceTypeId":"ecs.c8i.large","NetworkInfo":{"BandwidthWeighting":{"WeightingInfos":{"WeightingInfo":[{"Name":"Default","EbsBandwidth":10000000}]}}}}]}}"#,
-            )
-            .unwrap();
-            assert!(find_weighting_info(response, "ecs.c8i.large", weighting).is_none());
-        }
-    }
-
-    #[test]
     fn parses_describe_disks_units_and_iops_field_names() {
         let response: DescribeDisksResponse = serde_json::from_str(
             r#"{"Disks":{"Disk":[{"DiskId":"d-bp1","Category":"cloud_essd","Size":500,"IOPS":4000,"IOPSRead":3500,"IOPSWrite":3000,"Throughput":300,"ThroughputRead":275,"ThroughputWrite":250}]}}"#,
@@ -691,21 +509,17 @@ mod tests {
             "Code":"Forbidden.RAM",
             "Message":"not authorized",
             "AccessDeniedDetail":{
-                "AuthAction":"ecs:DescribeInstanceAttribute",
+                "AuthAction":"ecs:DescribeDisks",
                 "NoPermissionType":"ImplicitDeny",
                 "EncodedDiagnosticMessage":"large-sensitive-diagnostic"
             }
         }"#;
 
-        let error = rpc_failure_message(
-            "DescribeInstanceAttribute",
-            hyper::StatusCode::FORBIDDEN,
-            body,
-        );
+        let error = rpc_failure_message("DescribeDisks", hyper::StatusCode::FORBIDDEN, body);
 
         assert_eq!(
             error,
-            "Aliyun DescribeInstanceAttribute failed: http 403 Forbidden, code=Forbidden.RAM, message=not authorized, request_id=request-id, auth_action=ecs:DescribeInstanceAttribute, permission=ImplicitDeny"
+            "Aliyun DescribeDisks failed: http 403 Forbidden, code=Forbidden.RAM, message=not authorized, request_id=request-id, auth_action=ecs:DescribeDisks, permission=ImplicitDeny"
         );
         assert!(!error.contains("large-sensitive-diagnostic"));
     }

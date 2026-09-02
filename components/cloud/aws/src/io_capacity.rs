@@ -10,38 +10,29 @@ use async_trait::async_trait;
 use aws_config::{
     BehaviorVersion, Region, imds::client::Client as ImdsClient, provider_config::ProviderConfig,
 };
-use aws_sdk_ec2::{
-    Client,
-    config::HttpClient,
-    types::{Filter, InstanceBandwidthWeighting},
-};
+use aws_sdk_ec2::{Client, config::HttpClient, types::Filter};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use cloud::{
-    CapacityModificationState, CapacityProbeIssue, Error, InstanceCapacity, IoCapacity,
-    IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity,
-    VolumeStorageKind,
+    CapacityModificationState, CapacityProbeIssue, Error, IoCapacity, IoCapacityProvider,
+    IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity, VolumeStorageKind,
 };
 use serde::Deserialize;
 
 use crate::util::{new_credentials_provider, new_http_client};
 
 const MIB: u64 = 1024 * 1024;
-const MB: u64 = 1_000_000;
 const NO_VOLUME_MODIFICATION: &str = "InvalidVolumeModification.NotFound";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityDocument {
-    instance_id: String,
     region: String,
 }
 
-/// Discovers EBS and instance EBS capacity using the node role used by the
-/// existing AWS runtime. The provider reports cloud API facts without deriving
-/// a local policy.
+/// Discovers provisioned EBS volume capacity using the node role used by the
+/// existing AWS runtime.
 pub struct AwsIoCapacityProvider {
     client: Client,
-    instance_id: String,
 }
 
 impl AwsIoCapacityProvider {
@@ -61,7 +52,6 @@ impl AwsIoCapacityProvider {
             .await;
         Ok(Self {
             client: Client::new(&sdk_config),
-            instance_id: identity.instance_id,
         })
     }
 
@@ -142,75 +132,6 @@ fn new_imds_client(http_client: impl HttpClient + 'static) -> ImdsClient {
 #[async_trait]
 impl IoCapacityProvider for AwsIoCapacityProvider {
     async fn detect(&self, devices: &[LocalDevice]) -> Result<IoCapacitySnapshot> {
-        let instance_output = self
-            .client
-            .describe_instances()
-            .instance_ids(&self.instance_id)
-            .send()
-            .await
-            .map_err(other)?;
-        let instance = instance_output
-            .reservations()
-            .iter()
-            .flat_map(|reservation| reservation.instances())
-            .next()
-            .ok_or_else(|| message("DescribeInstances returned no current instance"))?;
-        let instance_type = instance
-            .instance_type()
-            .ok_or_else(|| message("current instance type is unavailable"))?;
-        let weighting = instance
-            .network_performance_options()
-            .and_then(|options| options.bandwidth_weighting());
-
-        let instance_type_output = self
-            .client
-            .describe_instance_types()
-            .instance_types(instance_type.clone())
-            .send()
-            .await
-            .map_err(other)?;
-        let type_info = instance_type_output
-            .instance_types()
-            .first()
-            .ok_or_else(|| message("DescribeInstanceTypes returned no matching type"))?;
-        let ebs = type_info
-            .ebs_info()
-            .and_then(|info| info.ebs_optimized_info())
-            .ok_or_else(|| message("instance EBS optimized capacity is unavailable"))?;
-        let allow_default_baseline = matches!(
-            weighting,
-            None | Some(InstanceBandwidthWeighting::Default)
-                | Some(InstanceBandwidthWeighting::Ebs1)
-        );
-        let baseline = IoCapacity {
-            bytes_per_sec: IoDimension {
-                aggregate: allow_default_baseline
-                    .then(|| ebs.baseline_throughput_in_m_bps())
-                    .flatten()
-                    .and_then(decimal_mb_per_sec),
-                ..Default::default()
-            },
-            iops: IoDimension {
-                aggregate: allow_default_baseline
-                    .then(|| ebs.baseline_iops())
-                    .flatten()
-                    .and_then(non_negative_i32),
-                ..Default::default()
-            },
-        };
-        let burst = IoCapacity {
-            bytes_per_sec: IoDimension {
-                aggregate: ebs
-                    .maximum_throughput_in_m_bps()
-                    .and_then(decimal_mb_per_sec),
-                ..Default::default()
-            },
-            iops: IoDimension {
-                aggregate: ebs.maximum_iops().and_then(non_negative_i32),
-                ..Default::default()
-            },
-        };
-
         let volume_ids: Vec<_> = devices.iter().filter_map(Self::volume_id).collect();
         let (volume_output, modifications, issues) = if volume_ids.is_empty() {
             (None, HashMap::new(), Vec::new())
@@ -257,13 +178,6 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
         Ok(IoCapacitySnapshot {
             provider: "aws".to_owned(),
             observed_at: SystemTime::now(),
-            instance: InstanceCapacity {
-                instance_id: self.instance_id.clone(),
-                instance_type: instance_type.as_str().to_owned(),
-                baseline: baseline.clone(),
-                sustained: baseline,
-                burst,
-            },
             volumes,
             issues,
         })
@@ -315,16 +229,8 @@ fn modification_probe_issue(
     )
 }
 
-fn decimal_mb_per_sec(value: f64) -> Option<u64> {
-    (value.is_finite() && value >= 0.0).then_some((value * MB as f64) as u64)
-}
-
 fn non_negative_i32(value: i32) -> Option<u64> {
     (value >= 0).then_some(value as u64)
-}
-
-fn message(message: impl Into<String>) -> Error {
-    Error::Other(message.into().into())
 }
 
 fn other(error: impl std::error::Error + Send + Sync + 'static) -> Error {
@@ -354,7 +260,6 @@ mod tests {
         (
             AwsIoCapacityProvider {
                 client: Client::from_conf(config),
-                instance_id: "i-test".to_owned(),
             },
             http_client,
         )
@@ -416,7 +321,6 @@ mod tests {
             .unwrap();
         let identity: IdentityDocument = serde_json::from_str(document.as_ref()).unwrap();
 
-        assert_eq!(identity.instance_id, "i-0123456789abcdef0");
         assert_eq!(identity.region, "us-west-2");
         http_client.assert_requests_match(&[]);
     }

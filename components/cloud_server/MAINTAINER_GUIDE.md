@@ -455,9 +455,10 @@ Two layers of IO control are initialized.
 - `StoreLimiter` enforces storage flow control (write throttling).
 
 Why two layers.
-- Complete cloud observations install provider IOPS and throughput capacity.
-  Incomplete cloud probes retain the last complete in-memory capacity for up to
-  30 minutes. Expiry switches each DATA device to
+- Complete cloud observations require IOPS and throughput for every mapped
+  cloud volume. Instance capacity is neither queried nor represented in the
+  admission plan. Incomplete cloud probes retain the last complete in-memory
+  volume capacity for up to 30 minutes. Expiry switches each DATA device to
   `storage.io-capacity.fallback-low-iops` and
   `fallback-low-bytes-per-sec` when both are configured; otherwise device-level
   Low pacing is disabled and the write proceeds unrestricted. These values are
@@ -472,18 +473,13 @@ Why two layers.
   manual rate when configured and otherwise admit Low unrestricted. On Linux,
   a local sampler reads total completed IOPS, bytes, and
   in-flight queue state every 200ms. Dynamic Low pacing borrows spare capacity
-  below 90% of provider capacity; when Low is active, 15% of that target is its
-  shared progress floor. DATA-capable budgets are statically scaled among
-  themselves only when their sum exceeds instance capacity. A RAFT-only device
-  reserves no idle Low share: each complete sample round distributes only its
-  usage beyond unused instance headroom across DATA observations, in proportion
-  to their targets. This keeps RAFT-idle capacity borrowable without adding
-  High-path accounting or an instance-level runtime bucket.
-- IOPS and throughput pressure are distributed independently. Every RAFT-only
-  device in the installed plan must have a current sample; otherwise dependent
-  DATA feedback pauses fail-closed and uses the existing 30-minute fallback
-  clock. A non-empty device queue suppresses Low growth, and a queue with no
-  completions pauses Low even below the floor.
+  below 90% of its provider volume capacity; when Low is active, 15% of that
+  target is its shared progress floor. Each DATA-capable physical device keeps
+  an independent IOPS and throughput budget. Instance-wide IOPS and throughput
+  are not used to scale or coordinate those budgets. A RAFT-only device gets no
+  Low budget and its observation does not affect a separate DATA device. A
+  non-empty device queue suppresses Low growth, and a queue with no completions
+  pauses Low even below the floor.
 - Device state is keyed by `st_dev`, so DATA and RAFT paths on one device share
   one observation and Low allowance. Missing or one-second-stale local feedback
   pauses Low fail-closed. If sampling remains unavailable for 30 minutes, the
@@ -494,10 +490,9 @@ Why two layers.
   Provider-capacity expiry is separate and uses the configured fixed Low rate
   because no trusted capacity remains; a fixed fallback is not a physical 15%
   guarantee and does not enforce an instance aggregate.
-- Cross-device feedback intentionally covers RAFT-only pressure. DATA budgets
-  remain statically divided when multiple DATA devices share a smaller instance
-  ceiling; reallocating a DATA device's unused share would require a shared
-  demand allocator and is outside this Low-only prototype.
+- Cross-device and instance-wide allocation are outside this prototype. Adding
+  them later requires deployment evidence that the sum of provisioned volume
+  capacities can reach the instance ceiling.
 - Cloud block volume IDs must be non-empty and map one-to-one to `st_dev`.
   Duplicate or ambiguous mappings reject the automatic refresh. Distinct
   partition or device-mapper aliases of one physical disk are not normalized
