@@ -369,10 +369,13 @@ Memtable storage invariants:
   must remain protected by the per-skiplist write mutex, and readers must acquire
   an owning `Arc` through `load_head`.
 - Crossbeam writes to one skiplist are serialized; reads and iterators remain
-  concurrent. Point reads and iterators own the value nodes backing their raw
-  `Value` views, so a removed chain can be reclaimed after its active readers
-  release it. Uniquely owned version tails are detached iteratively during
-  destruction to avoid recursive drops for hot keys with deep version chains.
+  concurrent. Point reads own the value nodes backing their raw `Value` views.
+  Iterators instead retain the Crossbeam map entry and borrow from its
+  append-only version chain; a replacement head owns the complete previous
+  suffix, so the iterator does not need an Arc increment/decrement per key.
+  A removed chain can be reclaimed after its active entry/value readers release
+  it. Uniquely owned version tails are detached iteratively during destruction
+  to avoid recursive drops for hot keys with deep version chains.
 - The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
   Its wrapper owns the same skiplist and explicitly drops the entry first. Its
   `Send` proof relies on the pinned Crossbeam revision keeping only an atomic

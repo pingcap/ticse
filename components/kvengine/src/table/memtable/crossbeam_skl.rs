@@ -5,7 +5,8 @@
 //! `SkipMap` stores one entry per inner key. Each entry owns a `VersionChain`
 //! whose immutable `ValueNode`s run newest to oldest from an atomic head.
 //! Writes are serialized per skiplist; point reads and iterators remain
-//! concurrent and own the nodes backing any returned raw `Value` view.
+//! concurrent. Point reads own the nodes backing their raw `Value` views;
+//! iterators keep the map entry and its append-only version chain alive.
 //!
 //! `size()` preserves deterministic submitted-work accounting for memtable
 //! switching. `memory_usage()` separately tracks retained objects until active
@@ -181,6 +182,15 @@ impl VersionChain {
         }
     }
 
+    fn head(&self) -> &ValueNode {
+        let head = self.head.load(Ordering::Acquire);
+        // SAFETY: the atomic owns the current head while `self` is alive. A
+        // replacement head is published only after it owns the previous head
+        // through `older`, so an observed node remains alive after a swap too.
+        // Version chains never prune suffixes.
+        unsafe { &*head }
+    }
+
     fn load_head(&self) -> Arc<ValueNode> {
         let head = self.head.load(Ordering::Acquire);
         // SAFETY: loading the pointer and incrementing its strong count are not
@@ -262,8 +272,6 @@ impl ValueGuard {
 }
 
 type MapEntry = Entry<'static, Bytes, VersionChain>;
-type ValueHeadGuard = Arc<ValueNode>;
-
 // Owns the map entry together with the map that its forged lifetime refers to.
 // Its narrow API prevents the embedded `'static` references from escaping.
 struct OwnedEntry {
@@ -292,6 +300,16 @@ impl OwnedEntry {
 
     fn value(&self) -> &VersionChain {
         self.entry.as_ref().unwrap().value()
+    }
+
+    fn value_head(&self) -> &'static ValueNode {
+        let head = self.value().head();
+        // SAFETY: `OwnedEntry` keeps the map node and its `VersionChain` alive.
+        // Head replacement is append-only: every new head owns the previous
+        // head through `ValueNode::older`, so a head observed here stays alive
+        // until this entry is released. `SkIterator` clears this reference
+        // before moving or dropping the entry, and never exposes it directly.
+        unsafe { mem::transmute::<&ValueNode, &'static ValueNode>(head) }
     }
 
     fn move_next(&mut self) -> bool {
@@ -346,8 +364,7 @@ impl SkipList {
     pub fn new_iterator(&self, reversed: bool) -> SkIterator {
         SkIterator {
             entry: None,
-            value_head: None,
-            older_value_node: None,
+            value_node: None,
             list: self.clone(),
             reversed,
         }
@@ -531,38 +548,33 @@ impl SkipListCore {
     }
 }
 
-// Owns all backing for the current key and value. Both the latest version and
-// older-version traversal hold an Arc for the selected suffix. Value guards
-// must drop before `OwnedEntry`.
+// Owns the map entry that keeps the current key's append-only version chain
+// alive. `value_node` borrows from that chain and must be cleared before
+// `OwnedEntry` moves or drops.
 pub struct SkIterator {
     entry: Option<OwnedEntry>,
-    value_head: Option<ValueHeadGuard>,
-    older_value_node: Option<Arc<ValueNode>>,
+    value_node: Option<&'static ValueNode>,
     list: SkipList,
     reversed: bool,
 }
 
 impl Drop for SkIterator {
     fn drop(&mut self) {
-        // Release value views before the entry and map that provide backing.
-        self.older_value_node.take();
-        self.value_head.take();
+        // Release the borrowed value view before its owning map entry.
+        self.value_node.take();
         self.entry.take();
     }
 }
 
 impl SkIterator {
     fn load_entry(&mut self, entry: Option<OwnedEntry>) {
-        self.older_value_node = None;
-        self.value_head = None;
+        self.value_node = None;
         self.entry = entry;
-        self.value_head = self.entry.as_ref().map(|entry| entry.value().load_head());
+        self.value_node = self.entry.as_ref().map(OwnedEntry::value_head);
     }
 
     fn current_value_node(&self) -> Option<&ValueNode> {
-        self.older_value_node
-            .as_deref()
-            .or_else(|| self.value_head.as_ref().map(|head| head.as_ref()))
+        self.value_node
     }
 
     fn seek_to_first(&mut self) {
@@ -610,8 +622,7 @@ impl SkIterator {
     }
 
     fn move_entry(&mut self, move_to_next: impl FnOnce(&mut OwnedEntry) -> bool) {
-        self.older_value_node = None;
-        self.value_head = None;
+        self.value_node = None;
         let Some(entry) = self.entry.as_mut() else {
             return;
         };
@@ -619,7 +630,7 @@ impl SkIterator {
             self.entry = None;
             return;
         }
-        self.value_head = Some(entry.value().load_head());
+        self.value_node = Some(entry.value_head());
     }
 }
 
@@ -633,11 +644,8 @@ impl Iterator for SkIterator {
     }
 
     fn next_version(&mut self) -> bool {
-        if let Some(older) = self
-            .current_value_node()
-            .and_then(|value| value.older.clone())
-        {
-            self.older_value_node = Some(older);
+        if let Some(older) = self.value_node.and_then(|value| value.older.as_deref()) {
+            self.value_node = Some(older);
             true
         } else {
             false
@@ -675,7 +683,7 @@ impl Iterator for SkIterator {
     }
 
     fn valid(&self) -> bool {
-        self.entry.is_some() && self.value_head.is_some()
+        self.entry.is_some() && self.value_node.is_some()
     }
 
     #[cfg(debug_assertions)]
@@ -752,11 +760,29 @@ mod tests {
     }
 
     #[test]
+    fn test_iterator_keeps_observed_head_during_version_update() {
+        let list = SkipList::new();
+        put(&list, b"key", 1, b"v1");
+
+        let mut old_iterator = list.new_iterator(false);
+        old_iterator.rewind();
+        put(&list, b"key", 2, b"v2");
+
+        assert_eq!(old_iterator.value().get_value(), b"v1");
+        assert!(!old_iterator.next_version());
+
+        let mut new_iterator = list.new_iterator(false);
+        new_iterator.rewind();
+        assert_eq!(new_iterator.value().get_value(), b"v2");
+        assert!(new_iterator.next_version());
+        assert_eq!(new_iterator.value().get_value(), b"v1");
+    }
+
+    #[test]
     fn test_iterator_owners_are_send() {
         fn assert_send<T: Send>() {}
 
         assert_send::<OwnedEntry>();
-        assert_send::<ValueHeadGuard>();
         assert_send::<SkIterator>();
     }
 
