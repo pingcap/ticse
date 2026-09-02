@@ -428,9 +428,12 @@ fn prepare_cluster(
     if switches.enable_oss_chaos {
         match rng.gen_range(0..=3) {
             0 => {
-                // To cover the scene of DFS worker exceed memory limit & get compacted WAL.
+                // Keep the limit small enough to exercise memory pressure, but leave
+                // room for WAL chunks rebuilt concurrently after a store restart.
+                // A limit equal to one target file can reject normal in-flight chunks
+                // and make the worker unhealthy before it can upload a recovery snapshot.
                 rfengine_target_file_size = ReadableSize::kb(512);
-                dfs_worker_memory_limit = ReadableSize::kb(512);
+                dfs_worker_memory_limit = rfengine_target_file_size * 8;
             }
             1 => {
                 // To cover the scene of DFS put object failure.
@@ -568,6 +571,10 @@ fn prepare_cluster(
             NativeBrConfig {
                 instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
                 backup_interval: ReadableDuration::ZERO,
+                // The on-demand client also has a 30s timeout. The default 15s batch
+                // tick needs two ticks when backup_delay is set, leaving no time for
+                // the backup itself or a retry after a concurrent store restart.
+                backup_batch_interval: ReadableDuration::secs(1),
                 backup_delay: ReadableDuration::secs(1),
                 backup_skip_keyspace_meta: true,
                 backup_tolerate_err: true,
