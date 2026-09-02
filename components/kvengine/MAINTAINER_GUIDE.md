@@ -1377,10 +1377,31 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- IA cache cap updates refresh the small/main queue max caps. Static live caps
-  change immediately. Dynamic cap reductions immediately clamp the current
-  live caps and schedule a queue trim; increases take effect on the next
-  total-data-size notification.
+- `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
+  periodic IA data-size reports derive the main target from data size and
+  `cache-cap-to-total-data-size-ratio`, then scale the small target
+  proportionally. When disabled, reports ignore data size and ratio and use the
+  configured memory and disk capacities as the queue targets. Cloud worker does
+  not run the reporting task and therefore keeps its fixed startup caps.
+- Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
+  `cache-capacity-shrink-step` updates publish one immutable desired
+  configuration snapshot. They do not immediately change live queue caps,
+  grow memory admission, schedule a trim, or persist the IA manifest. The
+  periodic data-size reporter loads one complete snapshot and is the sole
+  runtime writer that performs those effects. Multiple updates before a report
+  coalesce into the latest snapshot without a capacity-state mutex.
+- Capacity growth reaches the latest target in one report. Capacity shrink
+  moves the main live cap toward the latest target by at most
+  `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
+  queue uses the same step scaled by the configured small/main maximum-cap
+  ratio, with a one-segment minimum so it always makes progress. Repeated
+  reports converge to the latest target and each intermediate live-cap change
+  bounds the work submitted by the existing full trim.
+- The ratio-derived main queue target is rounded down to a `1 GiB` boundary
+  before the existing segment-count floor and disk-cap ceiling are applied.
+  Startup and online updates both reject non-finite or negative ratios. Online
+  ratio updates are retained but remain inert while `dynamic-capacity` is
+  disabled.
 - Online memory-cap updates must be at least `64 * segment-size`, matching the
   dynamic small-queue floor. Startup keeps the existing behavior, and a
   disk-only update does not revalidate an unchanged memory cap.
@@ -1388,16 +1409,16 @@ Why:
   disabled IA manager.
 - A new remote segment larger than the live small queue is rejected before
   its remote read starts. A read that already passed this check is allowed to
-  finish across an online shrink; S3-FIFO then trims it against the new live
-  cap. Existing and restart-restored main-store segments remain readable and
-  are governed by normal main-queue trimming.
+  finish across an applied online shrink; S3-FIFO then trims it against the new
+  live cap. Existing and restart-restored main-store segments remain readable
+  and are governed by normal main-queue trimming.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
   loading and trigger eviction even when the small queue is full. Admission
-  grows with online memory-cap increases but remains at its high-water mark
-  after decreases; active S3-FIFO trimming enforces the lower live cache cap
-  without revoking in-use permits.
+  grows when the periodic reporter applies a memory-cap increase but remains
+  at its high-water mark after decreases; active S3-FIFO trimming enforces the
+  lower live cache cap without revoking in-use permits.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
