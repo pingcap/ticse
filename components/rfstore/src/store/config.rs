@@ -78,6 +78,7 @@ pub(crate) fn validate_raft_batch_sizes(
     }
     Ok(())
 }
+const DISK_HANG_TIMEOUT_MIN: ReadableDuration = ReadableDuration::secs(30);
 
 /// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
 /// memory.
@@ -302,6 +303,17 @@ pub struct Config {
     // Old logs in Raft engine needs to be purged periodically.
     #[online_config(skip)]
     pub raft_engine_purge_interval: ReadableDuration,
+    /// If set, rfstore exits when a raft-disk probe cannot complete for this
+    /// long.
+    ///
+    /// The fail-fast monitor always probes the sync WAL directory and also
+    /// probes the rfengine data directory when it is on a different mount
+    /// point. Set this to `0s` to disable disk hang fail-fast explicitly.
+    /// Any non-zero value must be at least 30 seconds.
+    ///
+    /// This config is online-configurable. The monitor reads the latest value
+    /// on each check/probe loop, so updates take effect without restart.
+    pub disk_hang_timeout: Option<ReadableDuration>,
     // When a peer is not responding for this time, leader will not keep entry cache for it.
     #[online_config(skip)]
     pub raft_entry_cache_life_time: ReadableDuration,
@@ -785,6 +797,7 @@ impl Default for Config {
             raft_log_gc_count_limit: None,
             raft_log_reserve_max_ticks: 6,
             raft_engine_purge_interval: ReadableDuration::secs(10),
+            disk_hang_timeout: Some(ReadableDuration::minutes(1)),
             raft_entry_cache_life_time: ReadableDuration::secs(30),
             raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
             region_split_check_diff: None,
@@ -935,6 +948,18 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn validate_disk_hang_timeout(timeout: Option<ReadableDuration>) -> Result<()> {
+        if let Some(timeout) = timeout {
+            if !timeout.is_zero() && timeout < DISK_HANG_TIMEOUT_MIN {
+                return Err(box_err!(
+                    "raftstore.disk-hang-timeout must be at least {} ms",
+                    DISK_HANG_TIMEOUT_MIN.as_millis()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new() -> Config {
         Config::default()
     }
@@ -1134,6 +1159,8 @@ impl Config {
             ));
         }
         self.validate_cold_region()?;
+
+        Self::validate_disk_hang_timeout(self.disk_hang_timeout)?;
 
         let election_timeout =
             self.raft_base_tick_interval.as_millis() * self.raft_election_timeout_ticks as u64;
@@ -1811,6 +1838,56 @@ mod tests {
             err.to_string()
                 .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
         );
+    }
+
+    #[test]
+    fn test_validate_disk_hang_timeout() {
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::millis(999));
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("raftstore.disk-hang-timeout must be at least")
+        );
+
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::secs(0));
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::secs(29));
+        assert!(
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .is_err()
+        );
+
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::secs(30));
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
     }
 
     #[test]

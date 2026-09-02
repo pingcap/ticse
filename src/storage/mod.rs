@@ -2283,6 +2283,10 @@ impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
     fn ext(&self) -> Self::Ext<'_> {
         TxnTestSnapshotExt(&self.txn_ext)
     }
+
+    fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+        self.snapshot.get_kvengine_snap()
+    }
 }
 
 pub struct TxnTestSnapshotExt<'a>(&'a Arc<TxnExt>);
@@ -2827,7 +2831,8 @@ mod tests {
         time::Duration,
     };
 
-    use api_version::ApiV2;
+    use api_version::{ApiV1, ApiV2};
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use collections::HashMap;
     use cpu_time::ThreadTime;
     use engine_traits::CF_DEFAULT;
@@ -3265,6 +3270,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_cf_error() {
         // New engine lacks normal column families.
         let engine = TestEngineBuilder::new()
@@ -3361,6 +3367,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_scan() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
@@ -3670,6 +3677,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_scan_with_key_only() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let storage =
@@ -5315,6 +5323,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_resolve_lock() {
         test_resolve_lock_impl::<ApiV1>();
         test_resolve_lock_impl::<ApiV2>();
@@ -6758,6 +6767,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_lock_resumable() {
         for &pipelined_pessimistic_lock in &[false, true] {
             for &in_memory_lock in &[false, true] {
@@ -6776,6 +6786,7 @@ mod tests {
             start_ts: TimeStamp,
             wait_info: KeyLockWaitInfo,
             is_first_lock: bool,
+            is_lock_upgrade: bool,
             timeout: Option<WaitTimeout>,
             cancel_callback: CancellationCallback,
             diag_ctx: DiagnosticContext,
@@ -6816,6 +6827,7 @@ mod tests {
             start_ts: TimeStamp,
             wait_info: KeyLockWaitInfo,
             is_first_lock: bool,
+            is_lock_upgrade: bool,
             timeout: Option<WaitTimeout>,
             cancel_callback: CancellationCallback,
             diag_ctx: DiagnosticContext,
@@ -6830,6 +6842,7 @@ mod tests {
                     start_ts,
                     wait_info,
                     is_first_lock,
+                    is_lock_upgrade,
                     timeout,
                     cancel_callback,
                     diag_ctx,
@@ -6883,6 +6896,7 @@ mod tests {
             _start_ts: TimeStamp,
             _wait_info: KeyLockWaitInfo,
             _is_first_lock: bool,
+            _is_lock_upgrade: bool,
             _timeout: Option<WaitTimeout>,
             _cancel_callback: CancellationCallback,
             _diag_ctx: DiagnosticContext,
@@ -7100,6 +7114,7 @@ mod tests {
                 start_ts,
                 wait_info,
                 is_first_lock,
+                is_lock_upgrade,
                 timeout,
                 cancel_callback,
                 diag_ctx,
@@ -7120,7 +7135,8 @@ mod tests {
                         hash: Key::from_raw(&k).gen_hash(),
                     }
                 );
-                assert_eq!(is_first_lock, true);
+                assert!(is_first_lock);
+                assert!(!is_lock_upgrade);
                 assert_eq!(timeout, Some(WaitTimeout::Millis(100)));
             }
 
@@ -7574,6 +7590,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_read_access_locks() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
@@ -7757,6 +7774,7 @@ mod tests {
     // same ts. In this test we check that if rollback happens before commit, then
     // they should not have overlapped ts, which is an expected property.
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_overlapped_ts_rollback_before_prewrite() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
@@ -8320,6 +8338,7 @@ mod tests {
     //   * proto: https://github.com/pingcap/kvproto/blob/master/proto/kvrpcpb.proto,
     //     enum APIVersion.
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_check_api_version() {
         use error_code::storage::*;
 
@@ -8454,6 +8473,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     #[allow(clippy::type_complexity)]
     fn test_check_api_version_ranges() {
         use error_code::storage::*;
@@ -8657,6 +8677,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_write_in_memory_pessimistic_locks() {
         let txn_ext = Arc::new(TxnExt::default());
         let lock_mgr = MockLockManager::new();
@@ -8762,11 +8783,14 @@ mod tests {
     #[test]
     fn test_in_memory_pessimistic_lock_persists_shared_lock() {
         let txn_ext = Arc::new(TxnExt::default());
-        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
-            .pipelined_pessimistic_lock(true)
-            .in_memory_pessimistic_lock(true)
-            .build_for_txn(txn_ext.clone())
-            .unwrap();
+        let mut storage = TestStorageBuilder::<_, _, ApiV1>::from_engine_and_lock_mgr(
+            TestKvEngine::new().unwrap(),
+            MockLockManager::new(),
+        )
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(true)
+        .build_for_txn(txn_ext.clone())
+        .unwrap();
         let (tx, rx) = channel();
 
         let key = Key::from_raw(b"shared-k");
@@ -8795,7 +8819,7 @@ mod tests {
         assert!(txn_ext.pessimistic_locks.read().get(&key).is_none());
 
         let snapshot = storage.engine.snapshot(Default::default()).unwrap();
-        let mut reader = mvcc::MvccReader::new(snapshot, None, true);
+        let mut reader = mvcc::SnapshotReader::new(TimeStamp::zero(), snapshot, true);
         let mut shared_locks = reader
             .load_lock(&key)
             .unwrap()

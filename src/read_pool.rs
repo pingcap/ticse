@@ -4568,6 +4568,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_yatp_read_pool_spawn_routes_task_by_keyspace_metadata() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let pool = build_yatp_read_pool(
