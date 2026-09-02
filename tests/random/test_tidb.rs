@@ -91,6 +91,8 @@ const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
+const TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY: &str = "TIDB_CONN_ACQUIRE_TIMEOUT";
+const TIDB_CONN_ACQUIRE_TIMEOUT_DEFAULT: ReadableDuration = ReadableDuration::secs(30);
 pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // TODO: improve the efficiency of TiDB start up.
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 pub(crate) const TIDB_GC_INTERVAL: &str = "60s";
@@ -207,6 +209,10 @@ fn test_random_with_tidb() {
         running.stop();
         for handle in async_handles {
             handle.await.unwrap();
+        }
+        if switches.tpc_switch_on {
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            final_check_tpcc(&tc, &keyspace_manager, &tpc_bin, TPCC_WORKLOAD_CONCURRENCY).await;
         }
 
         // Make stats stable
@@ -997,12 +1003,15 @@ pub(crate) fn get_tidb_conn_params(
 #[derive(Clone, Copy)]
 pub(crate) struct ConnectTidbOptions {
     pub statements_log_level: log::LevelFilter,
+    acquire_timeout: Duration,
 }
 
 impl Default for ConnectTidbOptions {
     fn default() -> Self {
+        let acquire_timeout = std::env::var(TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY).ok();
         Self {
             statements_log_level: log::LevelFilter::Debug,
+            acquire_timeout: tidb_conn_acquire_timeout(acquire_timeout.as_deref()),
         }
     }
 }
@@ -1011,7 +1020,45 @@ impl ConnectTidbOptions {
     pub(crate) fn log_statements() -> Self {
         Self {
             statements_log_level: log::LevelFilter::Info,
+            ..Default::default()
         }
+    }
+}
+
+fn tidb_conn_acquire_timeout(value: Option<&str>) -> Duration {
+    value
+        .map(|value| value.parse::<ReadableDuration>().unwrap())
+        .unwrap_or(TIDB_CONN_ACQUIRE_TIMEOUT_DEFAULT)
+        .0
+}
+
+#[cfg(test)]
+mod connect_tidb_options_tests {
+    use super::*;
+
+    #[test]
+    fn test_tidb_conn_acquire_timeout_defaults_to_30_seconds() {
+        assert_eq!(tidb_conn_acquire_timeout(None), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_tidb_conn_acquire_timeout_accepts_readable_duration() {
+        assert_eq!(
+            tidb_conn_acquire_timeout(Some("45s")),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn test_log_statements_preserves_tidb_conn_acquire_timeout() {
+        let acquire_timeout = std::env::var(TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY).ok();
+        let opts = ConnectTidbOptions::log_statements();
+
+        assert_eq!(opts.statements_log_level, log::LevelFilter::Info);
+        assert_eq!(
+            opts.acquire_timeout,
+            tidb_conn_acquire_timeout(acquire_timeout.as_deref())
+        );
     }
 }
 
@@ -1031,7 +1078,7 @@ async fn connect_tidb_impl(
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
-        .acquire_timeout(Duration::from_secs(60))
+        .acquire_timeout(tidb_opts.acquire_timeout)
         .connect_with(opts)
         .await
         .unwrap()

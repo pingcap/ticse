@@ -9,6 +9,12 @@ use tokio::process::Command;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+fn append_ignore_error_arg(cmd: &mut Command, ignore_error: bool) {
+    if ignore_error {
+        cmd.arg("--ignore-error");
+    }
+}
+
 /// Wrapper of go-tpc https://github.com/pingcap/go-tpc
 pub struct Tpc {
     tag: String,
@@ -99,9 +105,7 @@ impl Tpc {
         if wait {
             cmd.arg("--wait");
         }
-        if ignore_error {
-            cmd.arg("--ignore-error");
-        }
+        append_ignore_error_arg(&mut cmd, ignore_error);
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
@@ -116,9 +120,10 @@ impl Tpc {
         Ok(get_trx_number_from_tpmc(tpmc, duration))
     }
 
-    pub async fn check(&self) -> Result<()> {
+    pub async fn check(&self, ignore_error: bool) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("check");
+        append_ignore_error_arg(&mut cmd, ignore_error);
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
@@ -144,12 +149,17 @@ impl Tpc {
         let output = cmd.output().await.unwrap();
         info!("{} tpc {} finished", self.tag, cmd_name; "output" => ?output);
 
-        // Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = stderr
-            .split('\n')
-            .filter(|x| !x.is_empty() && !x.contains("maxprocs"))
-            .collect::<Vec<_>>();
+        // go-sql-driver/mysql prints connection diagnostics directly to stderr even
+        // when go-tpc handles the returned network error through
+        // --ignore-error.
+        let (mysql_logs, stderr) = partition_tpc_stderr(&stderr);
+        if !mysql_logs.is_empty() {
+            warn!(
+                "{} tpc {} mysql driver warnings: {:?}",
+                self.tag, cmd_name, mysql_logs
+            );
+        }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         // "[DATA ERROR]" exists in https://github.com/pingyu/go-tpc/tree/small-size only.
@@ -186,6 +196,17 @@ impl Tpc {
             ))
         }
     }
+}
+
+fn partition_tpc_stderr(stderr: &str) -> (Vec<&str>, Vec<&str>) {
+    stderr
+        .lines()
+        .filter(|line| {
+            !(line.is_empty()
+                || line.contains("maxprocs: Leaving GOMAXPROCS=")
+                    && line.ends_with("CPU quota undefined"))
+        })
+        .partition(|line| line.starts_with("[mysql]"))
 }
 
 // E.g.: tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
@@ -251,5 +272,118 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         let duration = Duration::from_secs(10);
         let trx_number = get_trx_number_from_tpmc(tpmc, duration);
         assert_eq!(trx_number, 382);
+    }
+
+    #[test]
+    fn test_append_ignore_error_arg_when_enabled() {
+        let mut enabled = Command::new("go-tpc");
+        append_ignore_error_arg(&mut enabled, true);
+        assert_eq!(
+            enabled
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["--ignore-error"]
+        );
+    }
+
+    #[test]
+    fn test_append_ignore_error_arg_when_disabled() {
+        let mut disabled = Command::new("go-tpc");
+        append_ignore_error_arg(&mut disabled, false);
+        assert!(disabled.as_std().get_args().next().is_none());
+    }
+
+    #[test]
+    fn test_partition_tpc_stderr_classifies_mysql_logs_as_warnings() {
+        let stderr = "[mysql] 2026/09/02 packets.go:58 unexpected EOF\n";
+
+        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
+
+        assert_eq!(
+            mysql_logs,
+            vec!["[mysql] 2026/09/02 packets.go:58 unexpected EOF"]
+        );
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn test_partition_tpc_stderr_keeps_other_stderr_as_errors() {
+        let stderr = "[mysql] packets.go:58 unexpected EOF\nrequest failed\n";
+
+        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
+
+        assert_eq!(mysql_logs, vec!["[mysql] packets.go:58 unexpected EOF"]);
+        assert_eq!(errors, vec!["request failed"]);
+    }
+
+    #[test]
+    fn test_partition_tpc_stderr_requires_mysql_prefix() {
+        let stderr = "worker: [mysql] unexpected EOF\n";
+
+        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
+
+        assert!(mysql_logs.is_empty());
+        assert_eq!(errors, vec!["worker: [mysql] unexpected EOF"]);
+    }
+
+    #[test]
+    fn test_partition_tpc_stderr_ignores_only_known_automaxprocs_warning() {
+        let stderr = "maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\nfatal: maxprocs configuration invalid\n";
+
+        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
+
+        assert!(mysql_logs.is_empty());
+        assert_eq!(errors, vec!["fatal: maxprocs configuration invalid"]);
+    }
+
+    #[tokio::test]
+    async fn test_execute_accepts_mysql_driver_stderr_on_success() {
+        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf '[mysql] packets.go:58 unexpected EOF\\n' >&2");
+
+        tpc.execute("check", command)
+            .await
+            .expect("mysql driver stderr should be accepted on success");
+    }
+
+    #[tokio::test]
+    async fn test_execute_rejects_other_stderr() {
+        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("printf 'request failed\\n' >&2");
+
+        tpc.execute("check", command)
+            .await
+            .expect_err("non-mysql stderr should be rejected");
+    }
+
+    #[tokio::test]
+    async fn test_execute_rejects_nonzero_status_with_mysql_driver_stderr() {
+        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf '[mysql] packets.go:58 unexpected EOF\\n' >&2; exit 1");
+
+        tpc.execute("check", command)
+            .await
+            .expect_err("nonzero exit status should be rejected");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "data_errs")]
+    async fn test_execute_rejects_data_error_marker_on_stdout() {
+        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf '[DATA ERROR] inconsistent warehouse totals\\n'");
+
+        let _ = tpc.execute("check", command).await;
     }
 }
