@@ -2472,8 +2472,6 @@ impl Peer {
             .unwrap_or_default();
         if is_snapshot_ready {
             let restored_snapshot = self.mut_store().restored_snapshot.take().unwrap();
-            let io_type =
-                snapshot_materialization_io_type(restored_snapshot.target_was_initialized);
             self.apply_generation = self
                 .apply_generation
                 .checked_add(1)
@@ -2487,7 +2485,7 @@ impl Peer {
                 prepare_type: FilePrepareType::Local {
                     transit_from_ia: false,
                 }, // reset by snapshot
-                io_type,
+                io_type: IoType::ReplicaMovement,
             });
         }
     }
@@ -2614,14 +2612,6 @@ impl Peer {
         };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
-    }
-}
-
-fn snapshot_materialization_io_type(target_was_initialized: bool) -> IoType {
-    if target_was_initialized {
-        IoType::Replication
-    } else {
-        IoType::NewPeerSnapshot
     }
 }
 
@@ -3002,12 +2992,17 @@ impl PreprocessRef<'_> {
             }
         }
 
+        let io_type = if matches!(ctx.scene, PreprocessScene::Online { .. }) {
+            IoType::ReplicaMovement
+        } else {
+            IoType::Replication
+        };
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
             encryption_state: self.encryption_state.clone(),
             reload_snap,
             prepare_type,
-            io_type: IoType::Replication,
+            io_type,
         });
         PreprocessResult::Ok
     }
@@ -5936,16 +5931,6 @@ mod tests {
             check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap_err();
         assert!(matches!(err, Error::KeyNotInRegion(_, _)));
     }
-
-    #[test]
-    fn test_only_new_peer_snapshot_gets_explicit_materialization_type() {
-        assert_eq!(
-            snapshot_materialization_io_type(false),
-            IoType::NewPeerSnapshot
-        );
-        assert_eq!(snapshot_materialization_io_type(true), IoType::Replication);
-    }
-
     #[test]
     fn test_build_prepared_msg_for_replication_preserves_apply_generation() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();

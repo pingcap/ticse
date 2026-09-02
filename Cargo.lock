@@ -3796,7 +3796,6 @@ dependencies = [
 name = "file_system"
 version = "0.1.0"
 dependencies = [
- "arc-swap 1.7.1",
  "bcc",
  "collections",
  "crc32fast",
@@ -3806,13 +3805,11 @@ dependencies = [
  "lazy_static",
  "libc",
  "maligned",
- "online_config",
  "openssl",
  "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
  "rand 0.8.5",
- "serde",
  "slog",
  "slog-global",
  "strum 0.20.0",
@@ -3820,7 +3817,6 @@ dependencies = [
  "thread_local",
  "tikv_alloc",
  "tikv_util",
- "tokio",
  "workspace-hack",
 ]
 

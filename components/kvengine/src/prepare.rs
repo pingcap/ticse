@@ -961,7 +961,7 @@ impl EngineCore {
         } else {
             let mut file = std::fs::File::create(&tmp_file_name)
                 .table_ctx(id, "write_local_file.create_tmp")?;
-            let synced_data = file_system::write_all_with_rate_limiter(
+            file_system::write_all_with_rate_limiter(
                 &mut file,
                 data.chunk(),
                 &self.rate_limiter,
@@ -969,10 +969,6 @@ impl EngineCore {
                 256 * 1024,
             )
             .table_ctx(id, "write_local_file.write_tmp")?;
-            if synced_data < data.len() {
-                file.sync_data()
-                    .table_ctx(id, "write_local_file.sync_tmp")?;
-            }
         }
 
         fail_point!("before_rename_tmp_to_sst");

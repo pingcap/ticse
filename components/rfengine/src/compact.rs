@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use file_system::{IoRateLimiter, IoType};
+use file_system::FixedByteRateLimiter;
 use rfenginepb::{PeerMeta, RaftLogFile};
 use tikv_util::{
     sys::SysQuota,
@@ -62,7 +62,7 @@ impl SubCompactionPool {
     pub(crate) fn compact_epoch(
         &self,
         dir: &Path,
-        rate_limiter: Option<Arc<IoRateLimiter>>,
+        rate_limiter: Option<Arc<FixedByteRateLimiter>>,
         rlog_cache: Arc<RwLock<RlogCache>>,
         rlog_file_size: u32,
         epoch_id: u32,
@@ -155,7 +155,7 @@ impl SubCompactionPool {
 
 fn compact_peer_batches(
     dir: &Path,
-    rate_limiter: Option<Arc<IoRateLimiter>>,
+    rate_limiter: Option<Arc<FixedByteRateLimiter>>,
     rlog_cache: Arc<RwLock<RlogCache>>,
     rlog_file_size: u32,
     epoch_id: u32,
@@ -206,7 +206,7 @@ fn compact_peer_batches(
 
 fn write_raft_log_file(
     dir: &Path,
-    rate_limiter: Option<Arc<IoRateLimiter>>,
+    rate_limiter: Option<Arc<FixedByteRateLimiter>>,
     rlog_cache: Arc<RwLock<RlogCache>>,
     peer_id: u64,
     epoch_id: u32,
@@ -242,21 +242,12 @@ fn write_raft_log_file(
     }
     let mut file = File::create(filename)?;
     if let Some(rate_limiter) = &rate_limiter {
-        let synced_size = file_system::write_all_with_rate_limiter(
+        file_system::write_all_with_fixed_rate_limiter_and_sync_once(
             &mut file,
             &buf,
             rate_limiter,
-            IoType::Compaction,
             WRITE_RLOG_BATCH_SIZE,
         )?;
-        let remained_size = buf.len() - synced_size;
-        if remained_size > 0 {
-            // `write_all_with_rate_limiter(...)` has already persisted every
-            // full `WRITE_RLOG_BATCH_SIZE` chunk. Only the final short tail may
-            // remain unsynced, so finish durability here and let the caller
-            // keep a simple "write file -> return durable metadata" contract.
-            file.sync_data()?;
-        }
     } else {
         file.write_all(&buf)?;
         file.sync_data()?;
@@ -278,7 +269,7 @@ fn write_raft_log_file(
 // [RaftLogOp + checksum]
 pub(crate) fn write_raft_log_files(
     dir: &Path,
-    rate_limiter: Option<Arc<IoRateLimiter>>,
+    rate_limiter: Option<Arc<FixedByteRateLimiter>>,
     rlog_cache: Arc<RwLock<RlogCache>>,
     rlog_file_size: u32, // Max size is limited to 4GiB
     peer_batch: PeerBatch,
@@ -338,7 +329,7 @@ mod tests {
     #[test]
     fn test_compact_epoch_with_empty_batches() {
         let dir = tempdir().unwrap();
-        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rate_limiter = Arc::new(FixedByteRateLimiter::new(0));
         let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(1);
 
@@ -362,7 +353,7 @@ mod tests {
     fn test_compact_epoch_aggregates_parallel_batches() {
         init_logger();
         let dir = tempdir().unwrap();
-        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rate_limiter = Arc::new(FixedByteRateLimiter::new(0));
         let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
@@ -395,7 +386,7 @@ mod tests {
         init_logger();
         let dir = tempdir().unwrap();
         let missing_dir = dir.path().join("missing");
-        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rate_limiter = Arc::new(FixedByteRateLimiter::new(0));
         let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 

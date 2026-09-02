@@ -40,20 +40,16 @@ impl Default for EngineFileSystemInspector {
 impl FileSystemInspector for EngineFileSystemInspector {
     fn read(&self, len: usize) -> Result<usize> {
         if let Some(limiter) = &self.limiter {
-            let io_type = get_io_type();
-            Ok(limiter.request(io_type, IoOp::Read, len))
-        } else {
-            Ok(len)
+            limiter.record_io(get_io_type(), IoOp::Read, len);
         }
+        Ok(len)
     }
 
     fn write(&self, len: usize) -> Result<usize> {
         if let Some(limiter) = &self.limiter {
-            let io_type = get_io_type();
-            Ok(limiter.request(io_type, IoOp::Write, len))
-        } else {
-            Ok(len)
+            limiter.record_io(get_io_type(), IoOp::Write, len);
         }
+        Ok(len)
     }
 }
 

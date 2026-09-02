@@ -24,7 +24,7 @@ use std::{
 use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, BytesMut};
-use file_system::IoRateLimiter;
+use file_system::FixedByteRateLimiter;
 use kvengine::dfs::{Dfs, MultiPartUploader};
 use protobuf::Message;
 use rfenginepb::{
@@ -272,7 +272,7 @@ pub(crate) struct CompactWorker {
     snapshot_rlog_max_object_size: usize,
     snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
 
-    rate_limiter: Option<Arc<IoRateLimiter>>,
+    rate_limiter: Option<Arc<FixedByteRateLimiter>>,
 
     // Size limit (bytes) for splitting rlog files during WAL
     // compaction.
@@ -313,7 +313,7 @@ impl CompactWorker {
         snapshot_rlog_multipart_upload_concurrency: usize,
         snapshot_rlog_max_object_size: usize,
         snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
-        rate_limiter: Option<Arc<IoRateLimiter>>,
+        rate_limiter: Option<Arc<FixedByteRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
@@ -693,20 +693,12 @@ impl CompactWorker {
         }
         let mut file = fs::File::create(filename)?;
         if let Some(rate_limiter) = &self.rate_limiter {
-            let synced_size = file_system::write_all_with_rate_limiter(
+            file_system::write_all_with_fixed_rate_limiter_and_sync_once(
                 &mut file,
                 &self.buf,
                 rate_limiter,
-                file_system::IoType::Compaction,
                 WRITE_RLOG_BATCH_SIZE,
             )?;
-            let remained_size = self.buf.len() - synced_size;
-            if remained_size > 0 {
-                // `write_all_with_rate_limiter` syncs only full batches. Sync
-                // the remaining tail so returned metadata always points to a
-                // durable rlog file.
-                file.sync_data()?;
-            }
         } else {
             file.write_all(&self.buf)?;
             file.sync_data()?;

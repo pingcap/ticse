@@ -29,7 +29,7 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::MasterKey;
 use collections::{HashMap, HashMapExt, HashSet};
 pub use error::{Error, Result};
-use file_system::{IoRateLimitMode, IoRateLimiter};
+use file_system::IoRateLimiter;
 use kvengine::{
     IdVer, MetaIterator, Shard, ShardMeta, ShardTag, TERM_KEY,
     dfs::Dfs,
@@ -700,7 +700,7 @@ impl MergedEngine {
             preprocessors.insert(region_id, processor);
         }
         drop(recover_txn_file_locks_ctx);
-        let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
+        let io_rate_limiter = Arc::new(IoRateLimiter::new(true));
         let store_limiter = Arc::new(StoreLimiter::dummy());
         let mut meta_packer = if ctx.config.meta_pack.enabled {
             let path = ctx.local_dir.join("metas.pack");

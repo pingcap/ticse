@@ -723,13 +723,19 @@ Why:
   I/O type explicitly across async task boundaries and report logical DFS
   payload bytes and transport latency by I/O type. Do not use a thread-local
   I/O guard across an async await point.
-- Transaction-chunk local persistence uses the same I/O type for OS I/O
-  accounting. It does not request tokens from the shared `IoRateLimiter`;
-  enabling throttling is a separate policy change.
-- Raft snapshot restore classifies only a previously uninitialized receiver as
-  `NewPeerSnapshot`. The receiver captures this fact before replacing local
-  metadata and passes it through the in-memory apply message; it is not encoded
-  into the replicated snapshot and must not be inferred from `Replication`.
+- KVEngine-owned transaction-chunk local persistence uses the same I/O type for
+  OS accounting and the shared process `IoRateLimiter`. Only
+  `ReplicaMovement` enters automatic Low pacing; other I/O is recorded and
+  admitted immediately. The device's total completed block I/O drives the Low
+  feedback rate, so High paths need no request-level hot-path accounting.
+  Standalone `TxnChunkManager` users remain unbounded unless they explicitly
+  inject the limiter.
+- `ReplicaMovement` is assigned explicitly to online change-set
+  materialization, every receiver-side Raft snapshot, and commit-merge
+  preparation. Live transaction-file replication remains `Replication`, and
+  foreground-demand loading remains foreground I/O. Remote DFS reads retain the
+  classification for metrics; the device limiter controls the subsequent local
+  file write rather than the network read.
 
 Why:
 

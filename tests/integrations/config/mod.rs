@@ -6,7 +6,6 @@ use std::{fs::File, io::Read, iter::FromIterator, path::PathBuf};
 use batch_system::Config as BatchSystemConfig;
 use collections::{HashMap, HashSet};
 use encryption::{EncryptionConfig, FileConfig, MasterKeyConfig};
-use file_system::{IoPriority, IoRateLimitMode};
 use kvproto::encryptionpb::EncryptionMethod;
 use pd_client::Config as PdConfig;
 use raftstore::coprocessor::{Config as CopConfig, ConsistencyCheckMethod};
@@ -21,8 +20,7 @@ use tikv::{
         lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{
-        BlockCacheConfig, Config as StorageConfig, FlowControlConfig, IoCapacityConfig,
-        IoRateLimitConfig, MaxTsConfig,
+        BlockCacheConfig, Config as StorageConfig, FlowControlConfig, IoCapacityConfig, MaxTsConfig,
     },
 };
 use tikv_util::config::{AbsoluteOrPercentSize, LogFormat, ReadableDuration, ReadableSize};
@@ -708,22 +706,9 @@ fn test_serde_custom_tikv_config() {
             high_pri_pool_ratio: 0.8,
             memory_allocator: Some(String::from("nodump")),
         },
-        io_capacity: IoCapacityConfig { enabled: false },
-        io_rate_limit: IoRateLimitConfig {
-            max_bytes_per_sec: ReadableSize::mb(1000),
-            mode: IoRateLimitMode::AllIo,
-            strict: true,
-            foreground_read_priority: IoPriority::Low,
-            foreground_write_priority: IoPriority::Low,
-            flush_priority: IoPriority::Low,
-            level_zero_compaction_priority: IoPriority::Low,
-            compaction_priority: IoPriority::High,
-            replication_priority: IoPriority::Low,
-            load_balance_priority: IoPriority::Low,
-            gc_priority: IoPriority::High,
-            import_priority: IoPriority::High,
-            export_priority: IoPriority::High,
-            other_priority: IoPriority::Low,
+        io_capacity: IoCapacityConfig {
+            enabled: false,
+            ..Default::default()
         },
         background_error_recovery_window: ReadableDuration::hours(1),
         low_space_threshold: AbsoluteOrPercentSize::Percent(10.),

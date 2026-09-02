@@ -47,6 +47,12 @@ lazy_static! {
         "Whether cloud I/O capacity discovery is enabled"
     )
     .unwrap();
+    pub static ref IO_CAPACITY_CONTROLLER_STATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_io_capacity_controller_state",
+        "Active source of per-device Low I/O admission",
+        &["state"]
+    )
+    .unwrap();
     pub static ref IO_CAPACITY_DEVICE_INFO: IntGaugeVec = register_int_gauge_vec!(
         "tikv_io_capacity_device_info",
         "Resolved local device to cloud resource mapping",

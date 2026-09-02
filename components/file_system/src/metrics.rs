@@ -15,7 +15,7 @@ make_static_metric! {
         compaction,
         level_zero_compaction,
         replication,
-        new_peer_snapshot,
+        replica_movement,
         load_balance,
         gc,
         import,
@@ -25,12 +25,6 @@ make_static_metric! {
     pub label_enum IoOp {
         read,
         write,
-    }
-
-    pub label_enum IoPriority {
-        low,
-        medium,
-        high,
     }
 
     pub struct IoLatencyVec : Histogram {
@@ -43,9 +37,6 @@ make_static_metric! {
         "op" => IoOp,
     }
 
-    pub struct IoPriorityIntGaugeVec : IntGauge {
-        "type" => IoPriority,
-    }
 }
 
 lazy_static! {
@@ -72,12 +63,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref RATE_LIMITER_MAX_BYTES_PER_SEC: IoPriorityIntGaugeVec = register_static_int_gauge_vec!(
-        IoPriorityIntGaugeVec,
-        "tikv_rate_limiter_max_bytes_per_sec",
-        "Maximum IO bytes per second",
-        &["type"]
-    ).unwrap();
 }
 
 pub struct FileSystemLocalMetrics {
@@ -100,11 +85,11 @@ pub fn tls_flush() {
 }
 
 #[inline]
-pub fn tls_collect_rate_limiter_request_wait(priority: &str, duration: std::time::Duration) {
+pub fn tls_collect_rate_limiter_request_wait(limiter_type: &str, duration: std::time::Duration) {
     TLS_FILE_SYSTEM_METRICS.with(|m| {
         m.borrow_mut()
             .rate_limiter_request_wait_duration
-            .with_label_values(&[priority])
+            .with_label_values(&[limiter_type])
             .observe(tikv_util::time::duration_to_sec(duration))
     });
 }

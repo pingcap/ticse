@@ -1,8 +1,5 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::Arc;
-
-use file_system::IoRateLimiter;
 use tikv::{
     config::*,
     storage::{
@@ -47,7 +44,6 @@ fn test_storage_online_config() {
         Box::new(StorageConfigManager::new(
             storage.get_engine(),
             storage.get_concurrency_manager(),
-            Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
             runtime_config.clone(),
             use_separated_scheduler_pool,

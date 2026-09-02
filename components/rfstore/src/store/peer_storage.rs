@@ -137,8 +137,6 @@ pub struct RestoreSnapResult {
 pub(crate) struct RestoredSnapshot {
     pub(crate) change_set: kvenginepb::ChangeSet,
     pub(crate) ready_number: u64,
-    /// Receiver-local fact captured before snapshot restore replaces metadata.
-    pub(crate) target_was_initialized: bool,
 }
 
 /// Statistics for tracking different types of async fetch operations
@@ -814,8 +812,7 @@ impl PeerStorage {
         if let Some(parent_id) = self.parent_id() {
             ctx.remove_dependent(parent_id, self.get_region_id());
         }
-        let target_was_initialized = self.is_initialized();
-        if target_was_initialized {
+        if self.is_initialized() {
             // we can only delete the old data when the peer is initialized.
             self.clear_meta(&mut ctx.raft_wb, false);
         }
@@ -844,7 +841,6 @@ impl PeerStorage {
         self.restored_snapshot = Some(RestoredSnapshot {
             change_set,
             ready_number: ready.number(),
-            target_was_initialized,
         });
         Ok(())
     }

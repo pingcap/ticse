@@ -1015,8 +1015,11 @@ durability and retention implications.
 
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`
 
-- Rate limiting is applied to rlog file writes during compaction.
-- Useful when compaction IO interferes with foreground traffic.
+- These settings retain RFEngine's standalone manual byte limiter for rlog
+  compaction writes; cloud capacity discovery does not replace it with a
+  process-level automatic limiter.
+- RFEngine I/O still contributes to the sampled block-device total used by
+  Replica-Movement Low feedback, without adding RF hot-path accounting.
 - If enabled, monitor compaction lag and write throttle metrics.
 
 ### `write_throttle_duration`

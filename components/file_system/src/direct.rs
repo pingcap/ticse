@@ -32,10 +32,14 @@ impl DirectWriter {
 
     pub fn write_to_file(&mut self, buf: &[u8], filename: &PathBuf) -> io::Result<()> {
         let file = open_direct_file(filename, false)?;
-        let device_limiter = self.rate_limiter.device_limiter(file.metadata()?.dev());
-        let mut low_session = (self.io_type == IoType::NewPeerSnapshot)
-            .then(|| device_limiter.begin_low())
-            .flatten();
+        let device_limiter = if self.io_type == IoType::ReplicaMovement {
+            Some(self.rate_limiter.device_limiter(file.metadata()?.dev()))
+        } else {
+            None
+        };
+        let mut low_session = device_limiter
+            .as_ref()
+            .and_then(|limiter| limiter.begin_low());
         let origin_buf_len = buf.len();
         let mut cursor = 0usize;
         while cursor < buf.len() {
@@ -47,35 +51,25 @@ impl DirectWriter {
             self.aligned_buf.extend_from_slice(&buf[cursor..end]);
             let aligned_batch_len = aligned_len(self.aligned_buf.len());
             self.aligned_buf.resize(aligned_batch_len, 0);
-            if self.io_type == IoType::NewPeerSnapshot && low_session.is_none() {
-                low_session = device_limiter.begin_low();
+            if self.io_type == IoType::ReplicaMovement && low_session.is_none() {
+                low_session = device_limiter
+                    .as_ref()
+                    .and_then(|limiter| limiter.begin_low());
             }
-            let automatically_admitted = if let Some(low_session) = &low_session {
-                low_session.reserve(1, aligned_batch_len as u64);
-                true
-            } else if self.io_type == IoType::NewPeerSnapshot {
-                false
-            } else {
-                device_limiter.reserve_high(1, aligned_batch_len as u64)
-            };
-            if automatically_admitted {
-                self.rate_limiter
-                    .record_device_io(self.io_type, IoOp::Write, aligned_batch_len);
-            } else {
-                let mut granted = 0;
-                while granted < aligned_batch_len {
-                    granted += self.rate_limiter.request(
-                        self.io_type,
-                        IoOp::Write,
-                        aligned_batch_len - granted,
-                    );
-                }
+            if let Some(low_session) = &low_session {
+                let _ = low_session.reserve_low(1, aligned_batch_len as u64);
             }
             file.write_all_at(&self.aligned_buf, cursor as u64)?;
+            self.rate_limiter
+                .record_io(self.io_type, IoOp::Write, aligned_batch_len);
             cursor = end;
         }
-        file.set_len(origin_buf_len as u64)?;
-        file.sync_all()?;
+        let control_iops = 2; // set_len and sync_all
+        if let Some(low_session) = &low_session {
+            let _ = low_session.reserve_low(control_iops, 0);
+        }
+        file.set_len(origin_buf_len as u64)
+            .and_then(|_| file.sync_all())?;
         Ok(())
     }
 }
@@ -127,7 +121,45 @@ fn alloc_aligned(n_bytes: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::Duration,
+    };
+
     use super::*;
+
+    struct DeviceObservationHeartbeat {
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl DeviceObservationHeartbeat {
+        fn start(limiter: Arc<IoRateLimiter>, st_dev: u64) -> Self {
+            limiter.observe_device_io(st_dev, 0, 0, false, false);
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(50));
+                    if !thread_stop.load(Ordering::Relaxed) {
+                        limiter.observe_device_io(st_dev, 0, 0, false, false);
+                    }
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for DeviceObservationHeartbeat {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
 
     #[test]
     fn charges_the_aligned_length_of_each_physical_write() {
@@ -135,34 +167,15 @@ mod tests {
         let path = temp.path().join("direct-write");
         let limiter = Arc::new(IoRateLimiter::new_for_test());
         let stats = limiter.statistics().unwrap();
-        let mut writer = DirectWriter::new(limiter, IoType::NewPeerSnapshot);
+        let mut writer = DirectWriter::new(limiter, IoType::ReplicaMovement);
         let data = vec![7; WRITE_BATCH_SIZE + 1];
 
         writer.write_to_file(&data, &path).unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), data);
         assert_eq!(
-            stats.fetch(IoType::NewPeerSnapshot, IoOp::Write),
+            stats.fetch(IoType::ReplicaMovement, IoOp::Write),
             WRITE_BATCH_SIZE + ALIGN_SIZE
-        );
-    }
-
-    #[test]
-    fn accumulates_partial_grants_before_one_physical_write() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("partial-grant");
-        let limiter = Arc::new(IoRateLimiter::new_for_test());
-        // Two 2KiB grants are needed for the one aligned 4KiB write.
-        limiter.set_io_rate_limit(200 * 1024);
-        let stats = limiter.statistics().unwrap();
-        let mut writer = DirectWriter::new(limiter, IoType::NewPeerSnapshot);
-
-        writer.write_to_file(&[9], &path).unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), [9]);
-        assert_eq!(
-            stats.fetch(IoType::NewPeerSnapshot, IoOp::Write),
-            ALIGN_SIZE
         );
     }
 
@@ -175,14 +188,15 @@ mod tests {
         assert!(
             limiter.set_device_io_budget(st_dev, crate::IoBudget::new(10_000, 1_000_000).unwrap())
         );
+        let _heartbeat = DeviceObservationHeartbeat::start(Arc::clone(&limiter), st_dev);
         let stats = limiter.statistics().unwrap();
-        let mut writer = DirectWriter::new(limiter, IoType::NewPeerSnapshot);
+        let mut writer = DirectWriter::new(limiter, IoType::ReplicaMovement);
 
         writer.write_to_file(&[3; ALIGN_SIZE], &path).unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), [3; ALIGN_SIZE]);
         assert_eq!(
-            stats.fetch(IoType::NewPeerSnapshot, IoOp::Write),
+            stats.fetch(IoType::ReplicaMovement, IoOp::Write),
             ALIGN_SIZE
         );
     }

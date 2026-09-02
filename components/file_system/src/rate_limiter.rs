@@ -1,118 +1,30 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{HashMap, hash_map::Entry},
     fs::File,
     io,
     io::Write,
-    str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_utils::CachePadded;
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use strum::EnumCount;
-use tikv_util::time::Instant;
+use tikv_util::time::Limiter;
 
 use super::{
-    DeviceIoLimiter, IoBudget, IoOp, IoPriority, IoType,
-    metrics::{RATE_LIMITER_MAX_BYTES_PER_SEC, tls_collect_rate_limiter_request_wait},
+    DeviceIoLimiter, IoBudget, IoOp, IoType, metrics::tls_collect_rate_limiter_request_wait,
 };
 
 const DEFAULT_REFILL_PERIOD: Duration = Duration::from_millis(10);
-const DEFAULT_REFILLS_PER_SEC: usize = (1.0 / DEFAULT_REFILL_PERIOD.as_secs_f32()) as usize;
-const MAX_WAIT_DURATION_PER_REQUEST: Duration = Duration::from_millis(500);
-
-#[derive(Debug, Clone, PartialEq, Copy)]
-pub enum IoRateLimitMode {
-    WriteOnly,
-    ReadOnly,
-    AllIo,
-}
-
-impl IoRateLimitMode {
-    pub fn as_str(&self) -> &str {
-        match *self {
-            IoRateLimitMode::WriteOnly => "write-only",
-            IoRateLimitMode::ReadOnly => "read-only",
-            IoRateLimitMode::AllIo => "all-io",
-        }
-    }
-
-    #[inline]
-    pub fn contains(&self, op: IoOp) -> bool {
-        match *self {
-            IoRateLimitMode::WriteOnly => op == IoOp::Write,
-            IoRateLimitMode::ReadOnly => op == IoOp::Read,
-            _ => true,
-        }
-    }
-}
-
-impl FromStr for IoRateLimitMode {
-    type Err = String;
-    fn from_str(s: &str) -> Result<IoRateLimitMode, String> {
-        match s {
-            "write-only" => Ok(IoRateLimitMode::WriteOnly),
-            "read-only" => Ok(IoRateLimitMode::ReadOnly),
-            "all-io" => Ok(IoRateLimitMode::AllIo),
-            s => Err(format!(
-                "expect: write-only, read-only or all-io, got: {:?}",
-                s
-            )),
-        }
-    }
-}
-
-impl Serialize for IoRateLimitMode {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for IoRateLimitMode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        use serde::de::{Error, Unexpected, Visitor};
-        struct StrVistor;
-        impl Visitor<'_> for StrVistor {
-            type Value = IoRateLimitMode;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(formatter, "a IO rate limit mode")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<IoRateLimitMode, E>
-            where
-                E: Error,
-            {
-                let p = match IoRateLimitMode::from_str(&value.trim().to_lowercase()) {
-                    Ok(p) => p,
-                    _ => {
-                        return Err(E::invalid_value(
-                            Unexpected::Other("invalid IO rate limit mode"),
-                            &self,
-                        ));
-                    }
-                };
-                Ok(p)
-            }
-        }
-
-        deserializer.deserialize_str(StrVistor)
-    }
-}
 
 /// Record accumulated bytes through of different types.
 /// Used for testing and metrics.
@@ -164,355 +76,186 @@ impl Default for IoRateLimiterStatistics {
     }
 }
 
-/// Used to dynamically adjust the proportion of total budgets allocated for
-/// rate limited IO. This is needed when global IOs are only partially rate
-/// limited, e.g. when mode is IoRateLimitMode::WriteOnly.
-pub trait IoBudgetAdjustor: Send + Sync {
-    fn adjust(&self, threshold: usize) -> usize;
+/// A standalone fixed byte-throughput limiter.
+///
+/// This limiter is intentionally independent from device-aware I/O admission.
+/// A rate of zero means unlimited throughput.
+#[derive(Debug)]
+pub struct FixedByteRateLimiter {
+    limiter: Limiter,
 }
 
-/// Limit total IO flow below provided threshold by throttling lower-priority
-/// IOs. Rate limit is disabled when total IO threshold is set to zero.
-struct PriorityBasedIoRateLimiter {
-    // High-priority IOs are only limited when strict is true
-    strict: bool,
-    // Total bytes passed through during current epoch
-    bytes_through: [CachePadded<AtomicUsize>; IoPriority::COUNT],
-    // Maximum bytes permitted during current epoch
-    bytes_per_epoch: [CachePadded<AtomicUsize>; IoPriority::COUNT],
-    protected: Mutex<PriorityBasedIoRateLimiterProtected>,
-}
-
-struct PriorityBasedIoRateLimiterProtected {
-    next_refill_time: Instant,
-    // Bytes that can't be fulfilled in current epoch
-    pending_bytes: [usize; IoPriority::COUNT],
-    // Adjust low priority IO flow based on system backlog
-    adjustor: Option<Arc<dyn IoBudgetAdjustor>>,
-}
-
-impl PriorityBasedIoRateLimiterProtected {
-    fn new() -> Self {
-        PriorityBasedIoRateLimiterProtected {
-            next_refill_time: Instant::now_coarse() + DEFAULT_REFILL_PERIOD,
-            pending_bytes: [0; IoPriority::COUNT],
-            adjustor: None,
-        }
-    }
-}
-
-macro_rules! do_sleep {
-    ($duration:expr,sync) => {
-        std::thread::sleep($duration);
-    };
-    ($duration:expr,async) => {
-        tokio::time::sleep($duration).await;
-    };
-    ($duration:expr,skewed_sync) => {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let subtraction: bool = rng.gen();
-        let offset = std::cmp::min(Duration::from_millis(1), ($duration) / 100);
-        std::thread::sleep(if subtraction {
-            $duration - offset
-        } else {
-            $duration + offset
-        });
-    };
-}
-
-/// Actual implementation for requesting IOs from PriorityBasedIoRateLimiter.
-/// An attempt will first be recorded. If the attempted amount exceeds the
-/// available quotas of current epoch, the requester will be queued (logically)
-/// and sleep until served. Macro is necessary to de-dup codes used both in
-/// async/sync functions.
-macro_rules! request_imp {
-    ($limiter:ident, $priority:ident, $amount:ident, $mode:tt) => {{
-        debug_assert!($amount > 0);
-        let priority_idx = $priority as usize;
-        let cached_bytes_per_epoch = $limiter.bytes_per_epoch[priority_idx].load(Ordering::Relaxed);
-        // Flow control is disabled when limit is zero.
-        if cached_bytes_per_epoch == 0 {
-            return $amount;
-        }
-        let mut amount = std::cmp::min($amount, cached_bytes_per_epoch);
-        let bytes_through =
-            $limiter.bytes_through[priority_idx].fetch_add(amount, Ordering::Relaxed) + amount;
-        // We prefer not to partially return only a portion of requested bytes.
-        if bytes_through <= cached_bytes_per_epoch
-            || !$limiter.strict && $priority == IoPriority::High
-        {
-            return amount;
-        }
-        let wait = {
-            let now = Instant::now_coarse();
-            let mut locked = $limiter.protected.lock();
-            // The request is already partially fulfilled in current epoch when consumption
-            // overflow bytes are smaller than requested amount.
-            let remains = std::cmp::min(bytes_through - cached_bytes_per_epoch, amount);
-            // When there is a recent refill, double check if bytes consumption has been
-            // reset.
-            if now + DEFAULT_REFILL_PERIOD < locked.next_refill_time + Duration::from_millis(1)
-                && $limiter.bytes_through[priority_idx].fetch_add(remains, Ordering::Relaxed)
-                    + remains
-                    <= cached_bytes_per_epoch
-            {
-                return amount;
-            }
-            // Enqueue itself by adding to pending_bytes, whose current value denotes a
-            // position of logical queue to wait in.
-            locked.pending_bytes[priority_idx] += remains;
-            // Calculate wait duration by queue_len / served_per_epoch.
-            let wait = if locked.next_refill_time <= now {
-                $limiter.refill(&mut locked, now);
-                // Bytes served by next epoch (and skipped epochs) during refill are subtracted
-                // from pending_bytes, round up the rest.
-                DEFAULT_REFILL_PERIOD
-                    * locked.pending_bytes[priority_idx].div_ceil(cached_bytes_per_epoch) as u32
-            } else {
-                // `(a-1)/b` is equivalent to `roundup(a.saturating_sub(b)/b)`.
-                locked.next_refill_time - now
-                    + DEFAULT_REFILL_PERIOD
-                        * ((locked.pending_bytes[priority_idx] - 1) / cached_bytes_per_epoch) as u32
-            };
-            if wait > MAX_WAIT_DURATION_PER_REQUEST {
-                // Long wait duration could freeze request thread not to react to latest budgets
-                // adjustment. Exit early by returning partial quotas.
-                amount = std::cmp::max(
-                    (MAX_WAIT_DURATION_PER_REQUEST.as_secs_f32() * amount as f32
-                        / wait.as_secs_f32()) as usize,
-                    1,
-                );
-                // Subtracting redundant bytes requested before.
-                // In this situation, the prolonged wait is caused by accumulated pending-bytes,
-                // and bytes-through is always saturated.
-                // `saturating_sub`: Better safe than sorry.
-                locked.pending_bytes[priority_idx] = locked.pending_bytes[priority_idx]
-                    .saturating_sub(remains.saturating_sub(amount));
-                MAX_WAIT_DURATION_PER_REQUEST
-            } else {
-                wait
-            }
-        };
-        tls_collect_rate_limiter_request_wait($priority.as_str(), wait);
-        do_sleep!(wait, $mode);
-        amount
-    }};
-}
-
-impl PriorityBasedIoRateLimiter {
-    fn new(strict: bool) -> Self {
-        PriorityBasedIoRateLimiter {
-            strict,
-            bytes_through: Default::default(),
-            bytes_per_epoch: Default::default(),
-            protected: Mutex::new(PriorityBasedIoRateLimiterProtected::new()),
-        }
+impl FixedByteRateLimiter {
+    pub fn new(bytes_per_sec: usize) -> Self {
+        let limiter = Limiter::builder(fixed_speed(bytes_per_sec))
+            .refill(DEFAULT_REFILL_PERIOD)
+            .build();
+        Self { limiter }
     }
 
-    /// Dynamically changes the total IO flow threshold.
-    fn set_bytes_per_sec(&self, bytes_per_sec: usize) {
-        let now = if bytes_per_sec > 0 {
-            (bytes_per_sec as f64 * DEFAULT_REFILL_PERIOD.as_secs_f64()).max(1.0) as usize
-        } else {
+    pub fn set_bytes_per_sec(&self, bytes_per_sec: usize) {
+        self.limiter.set_speed_limit(fixed_speed(bytes_per_sec));
+    }
+
+    pub fn bytes_per_sec(&self) -> usize {
+        let speed = self.limiter.speed_limit();
+        if speed.is_infinite() {
             0
-        };
-        let before = self.bytes_per_epoch[IoPriority::High as usize].swap(now, Ordering::Relaxed);
-        RATE_LIMITER_MAX_BYTES_PER_SEC
-            .high
-            .set(bytes_per_sec as i64);
-        if now == 0 || before == 0 {
-            // Toggle on or off rate limit.
-            let _locked = self.protected.lock();
-            self.bytes_per_epoch[IoPriority::Medium as usize].store(now, Ordering::Relaxed);
-            RATE_LIMITER_MAX_BYTES_PER_SEC
-                .medium
-                .set(bytes_per_sec as i64);
-            self.bytes_per_epoch[IoPriority::Low as usize].store(now, Ordering::Relaxed);
-            RATE_LIMITER_MAX_BYTES_PER_SEC.low.set(bytes_per_sec as i64);
+        } else {
+            speed.clamp(0.0, usize::MAX as f64) as usize
         }
     }
 
-    fn get_bytes_per_sec(&self) -> usize {
-        self.bytes_per_epoch[IoPriority::High as usize].load(Ordering::Relaxed)
-            * DEFAULT_REFILLS_PER_SEC
+    pub fn consumed_bytes(&self) -> usize {
+        self.limiter.total_bytes_consumed()
     }
 
-    fn set_low_priority_io_adjustor(&self, adjustor: Option<Arc<dyn IoBudgetAdjustor>>) {
-        let mut locked = self.protected.lock();
-        locked.adjustor = adjustor;
-    }
-
-    fn request(&self, priority: IoPriority, amount: usize) -> usize {
-        request_imp!(self, priority, amount, sync)
-    }
-
-    async fn async_request(&self, priority: IoPriority, amount: usize) -> usize {
-        request_imp!(self, priority, amount, async)
-    }
-
-    #[cfg(test)]
-    fn request_with_skewed_clock(&self, priority: IoPriority, amount: usize) -> usize {
-        request_imp!(self, priority, amount, skewed_sync)
-    }
-
-    /// Updates and refills IO budgets for next epoch based on IO priority.
-    /// Here we provide best-effort priority control:
-    /// - Limited IO budget is assigned to lower priority to ensure higher
-    ///   priority can at least consume the same IO amount as the last few
-    ///   epochs without breaching global threshold.
-    /// - Higher priority may temporarily use lower priority's IO budgets. When
-    ///   this happens, total IO flow could exceed global threshold.
-    /// - Highest priority IO alone must not exceed global threshold (in strict
-    ///   mode).
-    fn refill(&self, locked: &mut PriorityBasedIoRateLimiterProtected, now: Instant) {
-        let mut total_budgets =
-            self.bytes_per_epoch[IoPriority::High as usize].load(Ordering::Relaxed);
-        if total_budgets == 0 {
-            // It's possible that rate limit is toggled off in the meantime.
+    pub fn blocking_consume(&self, bytes: usize) {
+        if bytes == 0 {
             return;
         }
-        debug_assert!(now >= locked.next_refill_time);
-        let skipped_epochs =
-            (now - locked.next_refill_time).as_secs_f32() / DEFAULT_REFILL_PERIOD.as_secs_f32();
-        locked.next_refill_time = now + DEFAULT_REFILL_PERIOD;
-
-        debug_assert!(
-            IoPriority::High as usize == IoPriority::Medium as usize + 1
-                && IoPriority::Medium as usize == IoPriority::Low as usize + 1
-        );
-        let mut remaining_budgets = total_budgets;
-        let mut used_budgets = 0;
-        for pri in &[IoPriority::High, IoPriority::Medium] {
-            let p = *pri as usize;
-            // Skipped epochs can only serve pending requests rather that in-coming ones,
-            // catch up by subtracting them from pending_bytes.
-            let served_by_skipped_epochs = std::cmp::min(
-                (remaining_budgets as f32 * skipped_epochs) as usize,
-                locked.pending_bytes[p],
-            );
-            locked.pending_bytes[p] -= served_by_skipped_epochs;
-            // Reserve some of new epoch's budgets to serve pending bytes.
-            let to_serve_pending_bytes = std::cmp::min(locked.pending_bytes[p], remaining_budgets);
-            locked.pending_bytes[p] -= to_serve_pending_bytes;
-            // Update throughput estimation over recent epochs.
-            let served_by_first_epoch = std::cmp::min(
-                self.bytes_through[p].swap(to_serve_pending_bytes, Ordering::Relaxed),
-                remaining_budgets,
-            );
-            used_budgets += ((served_by_first_epoch + served_by_skipped_epochs) as f32
-                / (skipped_epochs + 1.0)) as usize;
-            // Only apply rate limit adjustments on low-priority IOs.
-            if *pri == IoPriority::Medium {
-                if let Some(adjustor) = &locked.adjustor {
-                    total_budgets = adjustor.adjust(total_budgets);
-                }
-            }
-            remaining_budgets = if total_budgets > used_budgets {
-                total_budgets - used_budgets
-            } else {
-                1 // A small positive value so not to disable flow control.
-            };
-            if *pri == IoPriority::High {
-                RATE_LIMITER_MAX_BYTES_PER_SEC
-                    .medium
-                    .set((remaining_budgets * DEFAULT_REFILLS_PER_SEC) as i64);
-            } else {
-                RATE_LIMITER_MAX_BYTES_PER_SEC
-                    .low
-                    .set((remaining_budgets * DEFAULT_REFILLS_PER_SEC) as i64);
-            }
-            self.bytes_per_epoch[p - 1].store(remaining_budgets, Ordering::Relaxed);
+        let limited = self.bytes_per_sec() > 0;
+        let begin = Instant::now();
+        self.limiter.blocking_consume(bytes);
+        if limited {
+            tls_collect_rate_limiter_request_wait("fixed", begin.elapsed());
         }
-        let p = IoPriority::Low as usize;
-        let to_serve_pending_bytes = std::cmp::min(locked.pending_bytes[p], remaining_budgets);
-        locked.pending_bytes[p] -= to_serve_pending_bytes;
-        self.bytes_through[p].store(to_serve_pending_bytes, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    fn critical_section(&self, now: Instant) {
-        let mut locked = self.protected.lock();
-        locked.next_refill_time = now;
-        self.refill(&mut locked, now);
-    }
-
-    #[cfg(test)]
-    fn reset(&self) {
-        let mut locked = self.protected.lock();
-        for p in &[IoPriority::High, IoPriority::Medium] {
-            let p = *p as usize;
-            locked.pending_bytes[p] = 0;
+    pub async fn async_consume(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let limited = self.bytes_per_sec() > 0;
+        let begin = Instant::now();
+        self.limiter.consume(bytes).await;
+        if limited {
+            tls_collect_rate_limiter_request_wait("fixed", begin.elapsed());
         }
     }
 }
 
-/// A high-performance IO rate limiter used for prioritized flow control.
-/// An instance of `IoRateLimiter` can be safely shared between threads.
+impl Default for FixedByteRateLimiter {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+fn fixed_speed(bytes_per_sec: usize) -> f64 {
+    if bytes_per_sec == 0 {
+        f64::INFINITY
+    } else {
+        bytes_per_sec as f64
+    }
+}
+
+/// Coordinates Low admission per physical device and records completed I/O.
+///
+/// High I/O never waits here. Only explicit replica-movement write paths enter
+/// a device's Low scheduler.
 pub struct IoRateLimiter {
-    mode: IoRateLimitMode,
-    priority_map: [CachePadded<AtomicU32>; IoType::COUNT],
-    throughput_limiter: Arc<PriorityBasedIoRateLimiter>,
+    manual_low_rate: RwLock<Option<(u64, u64)>>,
     device_limiters: RwLock<HashMap<u64, Arc<DeviceIoLimiter>>>,
     stats: Option<Arc<IoRateLimiterStatistics>>,
 }
 
 impl IoRateLimiter {
-    pub fn new(mode: IoRateLimitMode, strict: bool, enable_statistics: bool) -> Self {
-        let priority_map: [CachePadded<AtomicU32>; IoType::COUNT] = Default::default();
-        for p in priority_map.iter() {
-            p.store(IoPriority::High as u32, Ordering::Relaxed);
-        }
-        IoRateLimiter {
-            mode,
-            priority_map,
-            throughput_limiter: Arc::new(PriorityBasedIoRateLimiter::new(strict)),
+    pub fn new(enable_statistics: bool) -> Self {
+        Self {
+            manual_low_rate: RwLock::new(None),
             device_limiters: RwLock::new(HashMap::new()),
-            stats: if enable_statistics {
-                Some(Arc::new(IoRateLimiterStatistics::new()))
-            } else {
-                None
-            },
+            stats: enable_statistics.then(|| Arc::new(IoRateLimiterStatistics::new())),
         }
     }
 
     pub fn new_for_test() -> Self {
-        IoRateLimiter::new(
-            IoRateLimitMode::AllIo,
-            true, // strict
-            true, // enable_statistics
-        )
+        Self::new(true)
     }
 
     pub fn statistics(&self) -> Option<Arc<IoRateLimiterStatistics>> {
         self.stats.clone()
     }
 
-    pub fn set_io_rate_limit(&self, rate: usize) {
-        self.throughput_limiter.set_bytes_per_sec(rate);
+    /// Records bytes completed by one logical I/O operation without waiting.
+    #[inline]
+    pub fn record_io(&self, io_type: IoType, io_op: IoOp, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(stats) = &self.stats {
+            stats.record(io_type, io_op, bytes);
+        }
     }
 
-    pub fn get_io_rate_limit(&self) -> usize {
-        self.throughput_limiter.get_bytes_per_sec()
+    /// Configures the fixed per-device Low rate used when provider capacity is
+    /// unavailable. This restart-only setting is installed before I/O starts.
+    /// Passing zero for both dimensions removes it. A partial
+    /// configuration is rejected without changing the current rate.
+    pub fn set_manual_low_rate(&self, iops_per_sec: u64, bytes_per_sec: u64) -> bool {
+        let rate = match (iops_per_sec, bytes_per_sec) {
+            (0, 0) => None,
+            (0, _) | (_, 0) => return false,
+            rate => Some(rate),
+        };
+        {
+            *self.manual_low_rate.write() = rate;
+        }
+        let limiters = self
+            .device_limiters
+            .read()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for limiter in limiters {
+            limiter.set_manual_low_rate(rate);
+        }
+        true
     }
 
-    pub fn set_io_priority(&self, io_type: IoType, io_priority: IoPriority) {
-        self.priority_map[io_type as usize].store(io_priority as u32, Ordering::Relaxed);
-    }
-
-    /// Installs or updates the composite budget for one physical device.
+    /// Installs or updates provider capacity for one physical device.
     ///
-    /// Device-aware admission covers both reads and writes. Files cache the
-    /// returned limiter handle, so updates modify the existing handle in place.
+    /// Automatic feedback pacing applies only to explicitly classified
+    /// `ReplicaMovement` Low I/O. Cached device handles observe updates in
+    /// place.
     pub fn set_device_io_budget(&self, st_dev: u64, budget: IoBudget) -> bool {
         self.device_limiter(st_dev).activate(budget)
     }
 
-    /// Deactivates automatic admission for one device. Existing file handles
-    /// immediately fall back to the legacy manually configured limiter.
+    /// Deactivates automatic Low feedback pacing for one device. Existing Low
+    /// sessions immediately use the fixed manual Low rate when configured, or
+    /// become unrestricted otherwise.
     pub fn clear_device_io_budget(&self, st_dev: u64) {
         if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
             limiter.deactivate();
+        }
+    }
+
+    /// Updates total completed I/O and queue pressure observed for one device.
+    pub fn observe_device_io(
+        &self,
+        st_dev: u64,
+        iops_per_sec: u64,
+        bytes_per_sec: u64,
+        backlogged: bool,
+        stalled: bool,
+    ) {
+        self.device_limiter(st_dev)
+            .observe(iops_per_sec, bytes_per_sec, backlogged, stalled);
+    }
+
+    /// Lets this device use the capacity-derived static Low floor after local
+    /// sampling has remained unavailable for the retry window. The next valid
+    /// observation restores dynamic pacing immediately.
+    pub fn fall_back_device_io_to_static_low(&self, st_dev: u64) {
+        if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
+            limiter.fall_back_to_static_low();
+        }
+    }
+
+    /// Invalidates local load feedback for one physical device.
+    pub fn clear_device_io_observation(&self, st_dev: u64) {
+        if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
+            limiter.clear_observation();
         }
     }
 
@@ -521,112 +264,167 @@ impl IoRateLimiter {
             return limiter;
         }
 
+        let manual_low_rate = self.manual_low_rate.read();
         let limiter = Arc::new(DeviceIoLimiter::new());
-        match self.device_limiters.write().entry(st_dev) {
+        limiter.set_manual_low_rate(*manual_low_rate);
+        let limiter = match self.device_limiters.write().entry(st_dev) {
             Entry::Vacant(entry) => entry.insert(limiter).clone(),
             Entry::Occupied(entry) => entry.get().clone(),
-        }
-    }
-
-    pub(crate) fn record_device_io(&self, io_type: IoType, io_op: IoOp, bytes: usize) {
-        if let Some(stats) = &self.stats {
-            stats.record(io_type, io_op, bytes);
-        }
-    }
-
-    pub fn set_low_priority_io_adjustor_if_needed(
-        &self,
-        adjustor: Option<Arc<dyn IoBudgetAdjustor>>,
-    ) {
-        if self.mode != IoRateLimitMode::AllIo {
-            self.throughput_limiter
-                .set_low_priority_io_adjustor(adjustor);
-        }
-    }
-
-    /// Requests for token for bytes and potentially update statistics. If this
-    /// request can not be satisfied, the call is blocked. Granted token can be
-    /// less than the requested bytes, but must be greater than zero.
-    pub fn request(&self, io_type: IoType, io_op: IoOp, mut bytes: usize) -> usize {
-        if self.mode.contains(io_op) {
-            bytes = self.throughput_limiter.request(
-                IoPriority::unsafe_from_u32(
-                    self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                ),
-                bytes,
-            );
-        }
-        if let Some(stats) = &self.stats {
-            stats.record(io_type, io_op, bytes);
-        }
-        bytes
-    }
-
-    /// Asynchronously requests for token for bytes and potentially update
-    /// statistics. If this request can not be satisfied, the call is blocked.
-    /// Granted token can be less than the requested bytes, but must be greater
-    /// than zero.
-    pub async fn async_request(&self, io_type: IoType, io_op: IoOp, mut bytes: usize) -> usize {
-        if self.mode.contains(io_op) {
-            bytes = self
-                .throughput_limiter
-                .async_request(
-                    IoPriority::unsafe_from_u32(
-                        self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                    ),
-                    bytes,
-                )
-                .await;
-        }
-        if let Some(stats) = &self.stats {
-            stats.record(io_type, io_op, bytes);
-        }
-        bytes
-    }
-
-    #[cfg(test)]
-    fn request_with_skewed_clock(&self, io_type: IoType, io_op: IoOp, mut bytes: usize) -> usize {
-        if self.mode.contains(io_op) {
-            bytes = self.throughput_limiter.request_with_skewed_clock(
-                IoPriority::unsafe_from_u32(
-                    self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                ),
-                bytes,
-            );
-        }
-        if let Some(stats) = &self.stats {
-            stats.record(io_type, io_op, bytes);
-        }
-        bytes
+        };
+        drop(manual_low_rate);
+        limiter
     }
 }
 
-/// Write data to a file with rate limiting and periodic sync, returns the
-/// synced size.
+#[derive(Clone, Copy)]
+enum BatchSync {
+    None,
+    EachBatch,
+    Once,
+}
+
+/// Writes and periodically syncs complete batches with rate limiting.
+///
+/// Replica-movement materialization makes one composite reservation per batch:
+/// the full byte cost plus one write operation and any sync attached to that
+/// batch. Active automatic capacity with missing or stale feedback pauses
+/// fail-closed. Other I/O, or Low I/O without an available device budget,
+/// proceeds without waiting.
 pub fn write_all_with_rate_limiter(
     file: &mut File,
     data: &[u8],
     rate_limiter: &IoRateLimiter,
     io_type: IoType,
     batch_size: usize,
-) -> io::Result<usize> {
+) -> io::Result<()> {
+    write_all_with_rate_limiter_inner(
+        file,
+        data,
+        rate_limiter,
+        io_type,
+        batch_size,
+        BatchSync::EachBatch,
+    )
+}
+
+/// Writes complete admitted batches without adding a durability barrier.
+pub fn write_all_with_rate_limiter_without_sync(
+    file: &mut File,
+    data: &[u8],
+    rate_limiter: &IoRateLimiter,
+    io_type: IoType,
+    batch_size: usize,
+) -> io::Result<()> {
+    write_all_with_rate_limiter_inner(
+        file,
+        data,
+        rate_limiter,
+        io_type,
+        batch_size,
+        BatchSync::None,
+    )
+}
+
+/// Writes complete admitted batches and performs one admitted sync at the end.
+pub fn write_all_with_rate_limiter_and_sync_once(
+    file: &mut File,
+    data: &[u8],
+    rate_limiter: &IoRateLimiter,
+    io_type: IoType,
+    batch_size: usize,
+) -> io::Result<()> {
+    write_all_with_rate_limiter_inner(
+        file,
+        data,
+        rate_limiter,
+        io_type,
+        batch_size,
+        BatchSync::Once,
+    )
+}
+
+fn write_all_with_rate_limiter_inner(
+    file: &mut File,
+    data: &[u8],
+    rate_limiter: &IoRateLimiter,
+    io_type: IoType,
+    batch_size: usize,
+    batch_sync: BatchSync,
+) -> io::Result<()> {
+    if batch_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "I/O batch size must be greater than zero",
+        ));
+    }
+
+    #[cfg(unix)]
+    let device_limiter = if io_type == IoType::ReplicaMovement {
+        file.metadata()
+            .ok()
+            .map(|metadata| rate_limiter.device_limiter(metadata.dev()))
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let device_limiter: Option<Arc<DeviceIoLimiter>> = None;
+
+    let mut low_session = (io_type == IoType::ReplicaMovement)
+        .then_some(device_limiter.as_ref())
+        .flatten()
+        .and_then(|limiter| limiter.begin_low());
     let mut start_off = 0;
-    let mut bytes_since_last_sync = 0;
     while start_off < data.len() {
-        let allowed = rate_limiter.request(
-            io_type,
-            IoOp::Write,
-            (data.len() - start_off).min(batch_size),
-        );
-        file.write_all(&data[start_off..start_off + allowed])?;
-        start_off += allowed;
-        bytes_since_last_sync += allowed;
-        if bytes_since_last_sync >= batch_size {
+        let batch_len = (data.len() - start_off).min(batch_size);
+        let end_off = start_off + batch_len;
+        let sync_with_batch = matches!(batch_sync, BatchSync::EachBatch)
+            || matches!(batch_sync, BatchSync::Once) && end_off == data.len();
+        let batch_iops = 1 + u64::from(sync_with_batch);
+        if io_type == IoType::ReplicaMovement && low_session.is_none() {
+            low_session = device_limiter
+                .as_ref()
+                .and_then(|limiter| limiter.begin_low());
+        }
+        if let Some(low_session) = &low_session {
+            let _ = low_session.reserve_low(batch_iops, batch_len as u64);
+        }
+        file.write_all(&data[start_off..end_off])?;
+        rate_limiter.record_io(io_type, IoOp::Write, batch_len);
+        start_off = end_off;
+        if matches!(batch_sync, BatchSync::EachBatch) {
             file.sync_data()?;
-            bytes_since_last_sync = 0;
         }
     }
-    Ok(data.len() - bytes_since_last_sync)
+    if matches!(batch_sync, BatchSync::Once) {
+        if data.is_empty() {
+            if let Some(low_session) = &low_session {
+                let _ = low_session.reserve_low(1, 0);
+            }
+        }
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
+/// Writes complete fixed-rate batches and performs one sync at the end.
+pub fn write_all_with_fixed_rate_limiter_and_sync_once(
+    file: &mut File,
+    data: &[u8],
+    rate_limiter: &FixedByteRateLimiter,
+    batch_size: usize,
+) -> io::Result<()> {
+    if batch_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "I/O batch size must be greater than zero",
+        ));
+    }
+
+    for batch in data.chunks(batch_size) {
+        rate_limiter.blocking_consume(batch.len());
+        file.write_all(batch)?;
+    }
+    file.sync_data()
 }
 
 lazy_static! {
@@ -644,305 +442,213 @@ pub fn get_io_rate_limiter() -> Option<Arc<IoRateLimiter>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::{
+        io::{Read, Seek, SeekFrom},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use super::*;
 
-    macro_rules! approximate_eq {
-        ($left:expr, $right:expr) => {
-            assert!(($left) >= ($right) * 0.75);
-            assert!(($right) >= ($left) * 0.75);
-        };
+    struct DeviceObservationHeartbeat {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    struct BackgroundContext {
-        threads: Vec<std::thread::JoinHandle<()>>,
-        stop: Option<Arc<AtomicBool>>,
-    }
-
-    impl Drop for BackgroundContext {
-        fn drop(&mut self) {
-            if let Some(stop) = &self.stop {
-                stop.store(true, Ordering::Relaxed);
-            }
-            for t in self.threads.drain(..) {
-                t.join().unwrap();
+    impl DeviceObservationHeartbeat {
+        fn start(limiter: Arc<IoRateLimiter>, st_dev: u64) -> Self {
+            limiter.observe_device_io(st_dev, 0, 0, false, false);
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if !thread_stop.load(Ordering::Relaxed) {
+                        limiter.observe_device_io(st_dev, 0, 0, false, false);
+                    }
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
             }
         }
     }
 
-    #[derive(Debug, Clone, Copy)]
-    struct Request(IoType, IoOp, usize);
+    impl Drop for DeviceObservationHeartbeat {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
 
     #[test]
-    fn test_write_all_uses_explicit_io_type() {
+    fn record_io_only_updates_enabled_statistics() {
+        let limiter = IoRateLimiter::new(true);
+        limiter.record_io(IoType::ForegroundRead, IoOp::Read, 7);
+        limiter.record_io(IoType::ForegroundWrite, IoOp::Write, 11);
+        let stats = limiter.statistics().unwrap();
+        assert_eq!(stats.fetch(IoType::ForegroundRead, IoOp::Read), 7);
+        assert_eq!(stats.fetch(IoType::ForegroundWrite, IoOp::Write), 11);
+
+        let limiter = IoRateLimiter::new(false);
+        limiter.record_io(IoType::ForegroundRead, IoOp::Read, 7);
+        assert!(limiter.statistics().is_none());
+    }
+
+    #[test]
+    fn write_all_uses_explicit_io_type() {
         let mut file = tempfile::tempfile().unwrap();
         let limiter = IoRateLimiter::new_for_test();
         let data = vec![0; 1024];
 
-        let synced_size =
-            write_all_with_rate_limiter(&mut file, &data, &limiter, IoType::Replication, 128)
-                .unwrap();
+        write_all_with_rate_limiter(&mut file, &data, &limiter, IoType::Replication, 128).unwrap();
 
         let stats = limiter.statistics().unwrap();
-        assert_eq!(synced_size, data.len());
         assert_eq!(stats.fetch(IoType::Replication, IoOp::Write), data.len());
         assert_eq!(stats.fetch(IoType::Compaction, IoOp::Write), 0);
     }
 
-    fn start_background_jobs(
-        limiter: &Arc<IoRateLimiter>,
-        job_count: usize,
-        request: Request,
-        interval: Option<Duration>,
-    ) -> BackgroundContext {
-        let mut threads = vec![];
-        let stop = Arc::new(AtomicBool::new(false));
-        for _ in 0..job_count {
-            let stop = stop.clone();
-            let limiter = limiter.clone();
-            let t = std::thread::spawn(move || {
-                let Request(io_type, op, len) = request;
-                while !stop.load(Ordering::Relaxed) {
-                    limiter.request_with_skewed_clock(io_type, op, len);
-                    if let Some(interval) = interval {
-                        std::thread::sleep(interval);
-                    }
-                }
-            });
-            threads.push(t);
-        }
-        BackgroundContext {
-            threads,
-            stop: Some(stop),
-        }
-    }
-
+    #[cfg(unix)]
     #[test]
-    fn test_rate_limit_toggle() {
-        let bytes_per_sec = 2000;
+    fn replica_movement_without_budget_proceeds_and_is_recorded() {
+        let mut file = tempfile::tempfile().unwrap();
         let limiter = IoRateLimiter::new_for_test();
-        limiter.set_io_priority(IoType::Compaction, IoPriority::Low);
-        let limiter = Arc::new(limiter);
-        let stats = limiter.statistics().unwrap();
-        // enable rate limit
-        limiter.set_io_rate_limit(bytes_per_sec);
-        let t0 = Instant::now();
-        let _write_context = start_background_jobs(
-            &limiter,
-            1, // job_count
-            Request(IoType::ForegroundWrite, IoOp::Write, 10),
-            None, // interval
-        );
-        let _compaction_context = start_background_jobs(
-            &limiter,
-            1, // job_count
-            Request(IoType::Compaction, IoOp::Write, 10),
-            None, // interval
-        );
-        std::thread::sleep(Duration::from_secs(1));
-        let t1 = Instant::now();
-        approximate_eq!(
-            stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64,
-            bytes_per_sec as f64 * (t1 - t0).as_secs_f64()
-        );
-        // disable rate limit
-        limiter.set_io_rate_limit(0);
-        stats.reset();
-        std::thread::sleep(Duration::from_secs(1));
-        let t2 = Instant::now();
-        assert!(
-            stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64
-                > bytes_per_sec as f64 * (t2 - t1).as_secs_f64() * 4.0
-        );
-        assert!(
-            stats.fetch(IoType::Compaction, IoOp::Write) as f64
-                > bytes_per_sec as f64 * (t2 - t1).as_secs_f64() * 4.0
-        );
-        // enable rate limit
-        limiter.set_io_rate_limit(bytes_per_sec);
-        stats.reset();
-        std::thread::sleep(Duration::from_secs(1));
-        let t3 = Instant::now();
-        approximate_eq!(
-            stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64,
-            bytes_per_sec as f64 * (t3 - t2).as_secs_f64()
-        );
+        let data = vec![3; 2 * 128 + 17];
 
-        // Rate of `1` will be rounded up to `100`.
-        limiter.set_io_rate_limit(1);
-        assert_eq!(limiter.get_io_rate_limit(), 100);
-        stats.reset();
-        std::thread::sleep(Duration::from_secs(1));
-        let t4 = Instant::now();
-        approximate_eq!(
-            stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64,
-            100.0 * (t4 - t3).as_secs_f64()
-        );
-    }
+        write_all_with_rate_limiter(&mut file, &data, &limiter, IoType::ReplicaMovement, 128)
+            .unwrap();
 
-    fn verify_rate_limit(limiter: &Arc<IoRateLimiter>, bytes_per_sec: usize, duration: Duration) {
-        let stats = limiter.statistics().unwrap();
-        limiter.set_io_rate_limit(bytes_per_sec);
-        stats.reset();
-        limiter.throughput_limiter.reset();
-        let actual_duration = {
-            let begin = Instant::now();
-            {
-                let _context = start_background_jobs(
-                    limiter,
-                    2, // job_count
-                    Request(IoType::ForegroundWrite, IoOp::Write, 10),
-                    None, // interval
-                );
-                std::thread::sleep(duration);
-            }
-            let end = Instant::now();
-            end.duration_since(begin)
-        };
-        approximate_eq!(
-            stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64,
-            bytes_per_sec as f64 * actual_duration.as_secs_f64()
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, data);
+        assert_eq!(
+            limiter
+                .statistics()
+                .unwrap()
+                .fetch(IoType::ReplicaMovement, IoOp::Write),
+            data.len()
         );
     }
 
     #[test]
-    fn test_rate_limit_dynamic_priority() {
-        let bytes_per_sec = 2000;
-        let limiter = Arc::new(IoRateLimiter::new(
-            IoRateLimitMode::AllIo,
-            false, // strict
-            true,  // enable_statistics
-        ));
-        limiter.set_io_priority(IoType::ForegroundWrite, IoPriority::Medium);
-        verify_rate_limit(&limiter, bytes_per_sec, Duration::from_secs(2));
-        limiter.set_io_priority(IoType::ForegroundWrite, IoPriority::High);
-        let stats = limiter.statistics().unwrap();
-        stats.reset();
-        let duration = {
-            let begin = Instant::now();
-            {
-                let _context = start_background_jobs(
-                    &limiter,
-                    2, // job_count
-                    Request(IoType::ForegroundWrite, IoOp::Write, 10),
-                    None, // interval
-                );
-                std::thread::sleep(Duration::from_secs(2));
-            }
-            let end = Instant::now();
-            end.duration_since(begin)
-        };
-        assert!(
-            stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64
-                > bytes_per_sec as f64 * duration.as_secs_f64() * 1.5
-        );
-    }
-
-    #[test]
-    fn test_rate_limited_heavy_flow() {
-        let low_bytes_per_sec = 2000;
-        let high_bytes_per_sec = 10000;
-        let limiter = Arc::new(IoRateLimiter::new_for_test());
-        verify_rate_limit(&limiter, low_bytes_per_sec, Duration::from_secs(2));
-        verify_rate_limit(&limiter, high_bytes_per_sec, Duration::from_secs(2));
-        verify_rate_limit(&limiter, low_bytes_per_sec, Duration::from_secs(2));
-    }
-
-    #[test]
-    fn test_rate_limited_light_flow() {
-        let kbytes_per_sec = 3;
-        let actual_kbytes_per_sec = 2;
-        let limiter = Arc::new(IoRateLimiter::new_for_test());
-        limiter.set_io_rate_limit(kbytes_per_sec * 1000);
-        let stats = limiter.statistics().unwrap();
-        let duration = {
-            let begin = Instant::now();
-            {
-                // each thread request at most 1000 bytes per second
-                let _context = start_background_jobs(
-                    &limiter,
-                    actual_kbytes_per_sec, // job_count
-                    Request(IoType::Compaction, IoOp::Write, 1),
-                    Some(Duration::from_millis(1)),
-                );
-                std::thread::sleep(Duration::from_secs(2));
-            }
-            let end = Instant::now();
-            end.duration_since(begin)
-        };
-        approximate_eq!(
-            stats.fetch(IoType::Compaction, IoOp::Write) as f64,
-            actual_kbytes_per_sec as f64 * duration.as_secs_f64() * 1000.0
-        );
-    }
-
-    #[test]
-    fn test_rate_limited_hybrid_flow() {
-        let bytes_per_sec = 100000;
-        let write_work = 50;
-        let compaction_work = 80;
-        let import_work = 50;
+    fn device_scheduler_is_shared_by_st_dev() {
         let limiter = IoRateLimiter::new_for_test();
-        limiter.set_io_rate_limit(bytes_per_sec);
-        limiter.set_io_priority(IoType::Compaction, IoPriority::Medium);
-        limiter.set_io_priority(IoType::Import, IoPriority::Low);
-        let stats = limiter.statistics().unwrap();
-        let limiter = Arc::new(limiter);
-        let begin = Instant::now();
-        {
-            let _write = start_background_jobs(
-                &limiter,
-                1, // job_count
-                Request(
-                    IoType::ForegroundWrite,
-                    IoOp::Write,
-                    write_work * bytes_per_sec / 100 / 1000,
-                ),
-                Some(Duration::from_millis(1)),
-            );
-            let _compaction = start_background_jobs(
-                &limiter,
-                1, // job_count
-                Request(
-                    IoType::Compaction,
-                    IoOp::Write,
-                    compaction_work * bytes_per_sec / 100 / 1000,
-                ),
-                Some(Duration::from_millis(1)),
-            );
-            let _import = start_background_jobs(
-                &limiter,
-                1, // job_count
-                Request(
-                    IoType::Import,
-                    IoOp::Write,
-                    import_work * bytes_per_sec / 100 / 1000,
-                ),
-                Some(Duration::from_millis(1)),
-            );
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        let end = Instant::now();
-        let duration = end.duration_since(begin);
-        let write_bytes = stats.fetch(IoType::ForegroundWrite, IoOp::Write);
-        approximate_eq!(
-            write_bytes as f64,
-            (write_work * bytes_per_sec / 100) as f64 * duration.as_secs_f64()
-        );
-        let compaction_bytes = stats.fetch(IoType::Compaction, IoOp::Write);
-        let import_bytes = stats.fetch(IoType::Import, IoOp::Write);
-        let total_bytes = write_bytes + import_bytes + compaction_bytes;
-        approximate_eq!((compaction_bytes + write_bytes) as f64, total_bytes as f64);
+        let data = limiter.device_limiter(7);
+        let raft = limiter.device_limiter(7);
+        let other = limiter.device_limiter(8);
+
+        assert!(Arc::ptr_eq(&data, &raft));
+        assert!(!Arc::ptr_eq(&data, &other));
+        assert!(!data.is_active());
+        assert!(!other.is_active());
+
+        assert!(limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap()));
+        assert!(data.is_active());
+        assert!(!other.is_active());
+
+        assert!(limiter.set_device_io_budget(8, IoBudget::new(200, 2_000).unwrap()));
+        limiter.clear_device_io_budget(7);
+        assert!(!data.is_active());
+        assert!(other.is_active());
     }
 
-    #[bench]
-    fn bench_critical_section(b: &mut test::Bencher) {
-        let inner_limiter = PriorityBasedIoRateLimiter::new(true /* strict */);
-        inner_limiter.set_bytes_per_sec(1024);
-        let now = Instant::now_coarse();
-        b.iter(|| {
-            inner_limiter.critical_section(now);
-        });
+    #[test]
+    fn manual_low_rate_updates_existing_and_new_device_limiters() {
+        let limiter = IoRateLimiter::new_for_test();
+        let existing = limiter.device_limiter(7);
+        assert!(!existing.is_active());
+
+        assert!(limiter.set_manual_low_rate(10, 100));
+        assert!(existing.is_active());
+        assert_eq!(*limiter.manual_low_rate.read(), Some((10, 100)));
+        assert_eq!(existing.test_low_rate(), (10, 100));
+
+        let new = limiter.device_limiter(8);
+        assert!(new.is_active());
+        assert_eq!(new.test_low_rate(), (10, 100));
+
+        assert!(!limiter.set_manual_low_rate(0, 100));
+        assert_eq!(*limiter.manual_low_rate.read(), Some((10, 100)));
+
+        assert!(limiter.set_manual_low_rate(0, 0));
+        assert!(!existing.is_active());
+        assert!(!new.is_active());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_all_uses_device_admission_for_complete_batches() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("device-aware-write-all");
+        let mut file = File::create(&path).unwrap();
+        let st_dev = file.metadata().unwrap().dev();
+        let limiter = Arc::new(IoRateLimiter::new_for_test());
+        assert!(limiter.set_device_io_budget(st_dev, IoBudget::new(10_000, 1_000_000).unwrap()));
+        let _heartbeat = DeviceObservationHeartbeat::start(Arc::clone(&limiter), st_dev);
+        let data = vec![7; 2 * 128 + 17];
+
+        write_all_with_rate_limiter(&mut file, &data, &limiter, IoType::ReplicaMovement, 128)
+            .unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), data);
+        assert_eq!(
+            limiter
+                .statistics()
+                .unwrap()
+                .fetch(IoType::ReplicaMovement, IoOp::Write),
+            data.len()
+        );
+    }
+
+    #[test]
+    fn fixed_byte_limiter_zero_is_unlimited_and_tracks_consumption() {
+        let limiter = FixedByteRateLimiter::new(0);
+        assert_eq!(limiter.bytes_per_sec(), 0);
+        limiter.blocking_consume(7);
+        assert_eq!(limiter.consumed_bytes(), 7);
+
+        limiter.set_bytes_per_sec(1234);
+        assert_eq!(limiter.bytes_per_sec(), 1234);
+        limiter.set_bytes_per_sec(0);
+        assert_eq!(limiter.bytes_per_sec(), 0);
+    }
+
+    #[test]
+    fn fixed_rate_write_all_writes_complete_batches() {
+        let mut file = tempfile::tempfile().unwrap();
+        let limiter = FixedByteRateLimiter::new(0);
+        let data = vec![5; 2 * 128 + 17];
+
+        write_all_with_fixed_rate_limiter_and_sync_once(&mut file, &data, &limiter, 128).unwrap();
+
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, data);
+        assert_eq!(limiter.consumed_bytes(), data.len());
+    }
+
+    #[test]
+    fn write_helpers_reject_zero_batch_size() {
+        let mut file = tempfile::tempfile().unwrap();
+        let io_limiter = IoRateLimiter::new_for_test();
+        assert_eq!(
+            write_all_with_rate_limiter(&mut file, b"x", &io_limiter, IoType::ReplicaMovement, 0,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let fixed_limiter = FixedByteRateLimiter::new(0);
+        assert_eq!(
+            write_all_with_fixed_rate_limiter_and_sync_once(&mut file, b"x", &fixed_limiter, 0,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

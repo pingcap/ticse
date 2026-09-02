@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
 use kvengine::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
     DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
@@ -392,8 +391,6 @@ pub struct Config {
     #[online_config(skip)]
     pub io_capacity: IoCapacityConfig,
     #[online_config(submodule)]
-    pub io_rate_limit: IoRateLimitConfig,
-    #[online_config(submodule)]
     pub max_ts: MaxTsConfig,
 }
 
@@ -432,7 +429,6 @@ impl Default for Config {
             flow_control: FlowControlConfig::default(),
             block_cache: BlockCacheConfig::default(),
             io_capacity: IoCapacityConfig::default(),
-            io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
             max_ts: MaxTsConfig::default(),
         }
@@ -511,7 +507,7 @@ impl Config {
             self.scheduler_low_priority_worker_pool_size = Some(pool_size);
         }
         self.flow_control.validate()?;
-        self.io_rate_limit.validate()?;
+        self.io_capacity.validate()?;
 
         if self.scheduler_background_worker_pool_size == 0
             || self.scheduler_background_worker_pool_size > max_pool_size
@@ -698,112 +694,46 @@ impl BlockCacheConfig {
     }
 }
 
-/// Configuration for read-only cloud I/O capacity observation.
+/// Configuration for cloud I/O capacity discovery and Low-only device feedback.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IoCapacityConfig {
-    /// Enables the observer at process startup. Changes require a restart.
+    /// Enables discovery and automatic Low pacing. Changes require a restart.
     pub enabled: bool,
+    /// Fixed per-DATA-device Low IOPS used when provider capacity is
+    /// unavailable.
+    pub fallback_low_iops: u64,
+    /// Fixed per-DATA-device Low throughput used when provider capacity is
+    /// unavailable.
+    pub fallback_low_bytes_per_sec: ReadableSize,
 }
 
 impl Default for IoCapacityConfig {
     fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-pub struct IoRateLimitConfig {
-    pub max_bytes_per_sec: ReadableSize,
-    #[online_config(skip)]
-    pub mode: IoRateLimitMode,
-    /// When this flag is off, high-priority IOs are counted but not limited.
-    /// Default set to false because the optimal throughput target provided
-    /// by user might not be the maximum available bandwidth. For
-    /// multi-tenancy use case, this flag should be turned on.
-    #[online_config(skip)]
-    pub strict: bool,
-    pub foreground_read_priority: IoPriority,
-    pub foreground_write_priority: IoPriority,
-    pub flush_priority: IoPriority,
-    pub level_zero_compaction_priority: IoPriority,
-    pub compaction_priority: IoPriority,
-    pub replication_priority: IoPriority,
-    pub load_balance_priority: IoPriority,
-    pub gc_priority: IoPriority,
-    pub import_priority: IoPriority,
-    pub export_priority: IoPriority,
-    pub other_priority: IoPriority,
-}
-
-impl Default for IoRateLimitConfig {
-    fn default() -> IoRateLimitConfig {
-        IoRateLimitConfig {
-            max_bytes_per_sec: ReadableSize::mb(0),
-            mode: IoRateLimitMode::WriteOnly,
-            strict: true,
-            foreground_read_priority: IoPriority::High,
-            foreground_write_priority: IoPriority::High,
-            flush_priority: IoPriority::High,
-            level_zero_compaction_priority: IoPriority::Medium,
-            compaction_priority: IoPriority::Low,
-            replication_priority: IoPriority::High,
-            load_balance_priority: IoPriority::High,
-            gc_priority: IoPriority::High,
-            import_priority: IoPriority::Medium,
-            export_priority: IoPriority::Medium,
-            other_priority: IoPriority::High,
+        Self {
+            enabled: true,
+            fallback_low_iops: 0,
+            fallback_low_bytes_per_sec: ReadableSize(0),
         }
     }
 }
 
-impl IoRateLimitConfig {
-    pub fn build(&self, enable_statistics: bool) -> IoRateLimiter {
-        let limiter = IoRateLimiter::new(self.mode, self.strict, enable_statistics);
-        limiter.set_io_rate_limit(self.max_bytes_per_sec.0 as usize);
-        limiter.set_io_priority(IoType::ForegroundRead, self.foreground_read_priority);
-        limiter.set_io_priority(IoType::ForegroundWrite, self.foreground_write_priority);
-        limiter.set_io_priority(IoType::Flush, self.flush_priority);
-        limiter.set_io_priority(
-            IoType::LevelZeroCompaction,
-            self.level_zero_compaction_priority,
-        );
-        limiter.set_io_priority(IoType::Compaction, self.compaction_priority);
-        limiter.set_io_priority(IoType::Replication, self.replication_priority);
-        limiter.set_io_priority(IoType::LoadBalance, self.load_balance_priority);
-        limiter.set_io_priority(IoType::Gc, self.gc_priority);
-        limiter.set_io_priority(IoType::Import, self.import_priority);
-        limiter.set_io_priority(IoType::Export, self.export_priority);
-        limiter.set_io_priority(IoType::Other, self.other_priority);
-        limiter
+impl IoCapacityConfig {
+    /// Returns the final fixed Low rate when both fallback dimensions are
+    /// configured.
+    pub fn fallback_low_rate(&self) -> Option<(u64, u64)> {
+        (self.fallback_low_iops > 0 && self.fallback_low_bytes_per_sec.0 > 0)
+            .then_some((self.fallback_low_iops, self.fallback_low_bytes_per_sec.0))
     }
 
-    fn validate(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.other_priority != IoPriority::High {
-            warn!(
-                "Occasionally some critical IO operations are tagged as IOType::Other, \
-                  e.g. IOs are fired from unmanaged threads, thread-local type storage exceeds \
-                  capacity. To be on the safe side, change priority for IOType::Other from \
-                  {:?} to {:?}",
-                self.other_priority,
-                IoPriority::High
-            );
-            self.other_priority = IoPriority::High;
-        }
-        if self.gc_priority != self.foreground_write_priority {
-            warn!(
-                "GC writes are merged with foreground writes. To avoid priority inversion, change \
-                  priority for IOType::Gc from {:?} to {:?}",
-                self.gc_priority, self.foreground_write_priority,
-            );
-            self.gc_priority = self.foreground_write_priority;
-        }
-        if self.mode != IoRateLimitMode::WriteOnly {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        let has_iops = self.fallback_low_iops > 0;
+        let has_bytes = self.fallback_low_bytes_per_sec.0 > 0;
+        if has_iops != has_bytes {
             return Err(
-                "storage.io-rate-limit.mode other than write-only is not supported.".into(),
+                "storage.io-capacity fallback-low-iops and fallback-low-bytes-per-sec must both be zero or both be non-zero"
+                    .into(),
             );
         }
         Ok(())
@@ -866,6 +796,7 @@ mod tests {
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
         assert!(cfg.io_capacity.enabled);
+        assert_eq!(cfg.io_capacity.fallback_low_rate(), None);
         assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
         assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
         cfg.validate().unwrap();
@@ -916,6 +847,26 @@ mod tests {
 
         cfg.extra_cf_scan_mode = "invalid".to_owned();
         cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_validate_io_capacity_fallback_low_rate() {
+        let mut cfg = IoCapacityConfig::default();
+        cfg.validate().unwrap();
+
+        cfg.fallback_low_iops = 100;
+        cfg.validate().unwrap_err();
+
+        cfg.fallback_low_bytes_per_sec = ReadableSize::mb(16);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.fallback_low_rate(), Some((100, ReadableSize::mb(16).0)));
+
+        cfg.fallback_low_iops = 0;
+        cfg.validate().unwrap_err();
+
+        cfg.fallback_low_bytes_per_sec = ReadableSize(0);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.fallback_low_rate(), None);
     }
 
     #[test]

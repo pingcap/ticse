@@ -2485,7 +2485,7 @@ impl Applier {
                 source,
                 PrepareOpts {
                     use_direct_io: !is_leader,
-                    io_type: IoType::Replication,
+                    io_type: IoType::ReplicaMovement,
                     prepare_type: FilePrepareType::Local {
                         transit_from_ia: false,
                     }, // reset by snapshot

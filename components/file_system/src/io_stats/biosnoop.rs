@@ -266,7 +266,7 @@ pub fn flush_io_latency_metrics() {
             flush_io_latency!(ctx.bpf, gc);
             flush_io_latency!(ctx.bpf, import);
             flush_io_latency!(ctx.bpf, export);
-            flush_io_latency!(ctx.bpf, new_peer_snapshot);
+            flush_io_latency!(ctx.bpf, replica_movement);
         }
     }
 }

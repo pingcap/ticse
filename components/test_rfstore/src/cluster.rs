@@ -186,11 +186,7 @@ impl<T: Simulator> Cluster<T> {
         };
         cfg.tikv.cfg_path = cfg_path;
 
-        let io_rate_limiter = Arc::new(
-            cfg.storage
-                .io_rate_limit
-                .build(true /* enable_statistics */),
-        );
+        let io_rate_limiter = Arc::new(IoRateLimiter::new(true));
 
         let security_manager = Arc::new(SecurityManager::new(&cfg.security).unwrap());
         // TODO: In the future, maybe it's better to test both case where

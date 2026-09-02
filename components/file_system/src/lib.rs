@@ -20,37 +20,33 @@ mod metrics;
 mod metrics_manager;
 mod rate_limiter;
 
-pub use std::{
-    convert::TryFrom,
-    fs::{
-        DirBuilder, DirEntry, FileType, Metadata, Permissions, ReadDir, canonicalize, create_dir,
-        create_dir_all, hard_link, metadata, read_dir, read_link, remove_dir, remove_dir_all,
-        remove_file, rename, set_permissions, symlink_metadata,
-    },
+pub use std::fs::{
+    DirBuilder, DirEntry, FileType, Metadata, Permissions, ReadDir, canonicalize, create_dir,
+    create_dir_all, hard_link, metadata, read_dir, read_link, remove_dir, remove_dir_all,
+    remove_file, rename, set_permissions, symlink_metadata,
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
     path::Path,
-    str::FromStr,
     sync::{Arc, Mutex},
 };
 
 pub use direct::{DirectWriter, open_direct_file};
 pub use file::{File, OpenOptions};
+pub(crate) use io_limiter::DeviceIoLimiter;
 pub use io_limiter::IoBudget;
-pub(crate) use io_limiter::{DeviceIoLimiter, LowIoSession};
 pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
 pub use metrics_manager::{BytesFetcher, MetricsManager};
-use online_config::ConfigValue;
 use openssl::{
     error::ErrorStack,
     hash::{self, Hasher, MessageDigest},
 };
 pub use rate_limiter::{
-    IoBudgetAdjustor, IoRateLimitMode, IoRateLimiter, IoRateLimiterStatistics, get_io_rate_limiter,
-    set_io_rate_limiter, write_all_with_rate_limiter,
+    FixedByteRateLimiter, IoRateLimiter, IoRateLimiterStatistics, get_io_rate_limiter,
+    set_io_rate_limiter, write_all_with_fixed_rate_limiter_and_sync_once,
+    write_all_with_rate_limiter, write_all_with_rate_limiter_and_sync_once,
+    write_all_with_rate_limiter_without_sync,
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use strum::{EnumCount, EnumIter};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,8 +73,8 @@ pub enum IoType {
     Gc = 8,
     Import = 9,
     Export = 10,
-    /// Materialization of a Raft snapshot into a previously uninitialized peer.
-    NewPeerSnapshot = 11,
+    /// Background file materialization performed for replica movement.
+    ReplicaMovement = 11,
 }
 
 impl IoType {
@@ -91,7 +87,7 @@ impl IoType {
             IoType::LevelZeroCompaction => "level_zero_compaction",
             IoType::Compaction => "compaction",
             IoType::Replication => "replication",
-            IoType::NewPeerSnapshot => "new_peer_snapshot",
+            IoType::ReplicaMovement => "replica_movement",
             IoType::LoadBalance => "load_balance",
             IoType::Gc => "gc",
             IoType::Import => "import",
@@ -132,101 +128,6 @@ impl std::ops::Sub for IoBytes {
         Self {
             read: self.read.saturating_sub(other.read),
             write: self.write.saturating_sub(other.write),
-        }
-    }
-}
-
-#[repr(u32)]
-#[derive(Debug, Clone, PartialEq, Copy, EnumCount)]
-pub enum IoPriority {
-    Low = 0,
-    Medium = 1,
-    High = 2,
-}
-
-impl IoPriority {
-    pub fn as_str(&self) -> &str {
-        match *self {
-            IoPriority::Low => "low",
-            IoPriority::Medium => "medium",
-            IoPriority::High => "high",
-        }
-    }
-
-    fn unsafe_from_u32(i: u32) -> Self {
-        unsafe { std::mem::transmute(i) }
-    }
-}
-
-impl std::str::FromStr for IoPriority {
-    type Err = String;
-    fn from_str(s: &str) -> Result<IoPriority, String> {
-        match s {
-            "low" => Ok(IoPriority::Low),
-            "medium" => Ok(IoPriority::Medium),
-            "high" => Ok(IoPriority::High),
-            s => Err(format!("expect: low, medium or high, got: {:?}", s)),
-        }
-    }
-}
-
-impl Serialize for IoPriority {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for IoPriority {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        use serde::de::{Error, Unexpected, Visitor};
-        struct StrVistor;
-        impl Visitor<'_> for StrVistor {
-            type Value = IoPriority;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(formatter, "a IO priority")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<IoPriority, E>
-            where
-                E: Error,
-            {
-                let p = match IoPriority::from_str(&value.trim().to_lowercase()) {
-                    Ok(p) => p,
-                    _ => {
-                        return Err(E::invalid_value(
-                            Unexpected::Other("invalid IO priority"),
-                            &self,
-                        ));
-                    }
-                };
-                Ok(p)
-            }
-        }
-
-        deserializer.deserialize_str(StrVistor)
-    }
-}
-
-impl From<IoPriority> for ConfigValue {
-    fn from(mode: IoPriority) -> ConfigValue {
-        ConfigValue::String(mode.as_str().to_owned())
-    }
-}
-
-impl TryFrom<ConfigValue> for IoPriority {
-    type Error = String;
-    fn try_from(c: ConfigValue) -> Result<IoPriority, Self::Error> {
-        if let ConfigValue::String(s) = c {
-            Self::from_str(s.as_str())
-        } else {
-            panic!("expect: ConfigValue::String, got: {:?}", c);
         }
     }
 }

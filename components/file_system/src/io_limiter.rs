@@ -2,21 +2,19 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
-    convert::TryFrom,
     num::NonZeroU64,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwapOption;
 use parking_lot::{Condvar, Mutex};
 
-const PROTOTYPE_LOW_GUARANTEE_PERCENT: u64 = 15;
+const PROTOTYPE_DEVICE_TARGET_PERCENT: u64 = 90;
+const PROTOTYPE_LOW_SHARE_PERCENT: u64 = 15;
+const OBSERVATION_TTL: Duration = Duration::from_secs(1);
+const NANOS_PER_SEC: u128 = 1_000_000_000;
 
-/// Sustained throughput and operation-rate budget for one physical device.
+/// Sustained throughput and operation-rate capacity for one physical device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IoBudget {
     pub iops_per_sec: NonZeroU64,
@@ -24,7 +22,7 @@ pub struct IoBudget {
 }
 
 impl IoBudget {
-    /// Creates a budget only when both dimensions are known and non-zero.
+    /// Creates a capacity only when both dimensions are known and non-zero.
     pub fn new(iops_per_sec: u64, bytes_per_sec: u64) -> Option<Self> {
         Some(Self {
             iops_per_sec: NonZeroU64::new(iops_per_sec)?,
@@ -32,289 +30,541 @@ impl IoBudget {
         })
     }
 
-    fn checked_sub(self, other: Self) -> Option<Self> {
-        Self::new(
-            self.iops_per_sec
-                .get()
-                .checked_sub(other.iops_per_sec.get())?,
-            self.bytes_per_sec
-                .get()
-                .checked_sub(other.bytes_per_sec.get())?,
-        )
-    }
-
-    fn prototype_low_guarantee(self) -> Self {
-        fn scale(value: NonZeroU64) -> NonZeroU64 {
-            let scaled = (u128::from(value.get()) * u128::from(PROTOTYPE_LOW_GUARANTEE_PERCENT))
-                .div_ceil(100);
-            NonZeroU64::new(u64::try_from(scaled).unwrap()).unwrap()
+    fn feedback_target(self) -> IoRate {
+        fn scale(value: NonZeroU64) -> u64 {
+            ((u128::from(value.get()) * u128::from(PROTOTYPE_DEVICE_TARGET_PERCENT)).div_ceil(100))
+                as u64
         }
-
-        Self {
+        IoRate {
             iops_per_sec: scale(self.iops_per_sec),
             bytes_per_sec: scale(self.bytes_per_sec),
         }
     }
 
-    fn prototype_shares(self) -> Option<(Self, Self)> {
-        let low = self.prototype_low_guarantee();
-        Some((self.checked_sub(low)?, low))
+    /// Returns the IOPS and bytes-per-second targets used by automatic
+    /// feedback for this physical capacity.
+    pub fn feedback_target_rates(self) -> (u64, u64) {
+        let target = self.feedback_target();
+        (target.iops_per_sec, target.bytes_per_sec)
+    }
+
+    fn low_floor(self) -> IoRate {
+        self.feedback_target().scale(PROTOTYPE_LOW_SHARE_PERCENT)
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IoClass {
-    High,
-    Low,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct IoRate {
+    iops_per_sec: u64,
+    bytes_per_sec: u64,
 }
 
-#[derive(Debug)]
-struct DimensionState {
-    rate_per_sec: f64,
-    capacity: f64,
-    available: f64,
-    last_refill: Instant,
-}
-
-impl DimensionState {
-    fn new(rate_per_sec: NonZeroU64, now: Instant) -> Self {
-        let rate_per_sec = rate_per_sec.get() as f64;
+impl IoRate {
+    fn scale(self, percent: u64) -> Self {
+        fn scale_dimension(value: u64, percent: u64) -> u64 {
+            ((u128::from(value) * u128::from(percent)).div_ceil(100)) as u64
+        }
         Self {
-            rate_per_sec,
-            capacity: rate_per_sec,
-            available: rate_per_sec,
-            last_refill: now,
+            iops_per_sec: scale_dimension(self.iops_per_sec, percent),
+            bytes_per_sec: scale_dimension(self.bytes_per_sec, percent),
         }
     }
 
-    fn reset(&mut self, now: Instant) {
-        self.available = self.rate_per_sec;
-        self.last_refill = now;
+    fn warm_up(target: Self, floor: Self, observed: Self) -> Self {
+        Self {
+            // Physical block completions and logical file batches have
+            // different IOPS units. The floor is therefore a nominal logical
+            // operation rate, while physical IOPS remains a feedback signal.
+            iops_per_sec: u64::from(observed.iops_per_sec < target.iops_per_sec)
+                .max(floor.iops_per_sec),
+            bytes_per_sec: target
+                .bytes_per_sec
+                .saturating_sub(observed.bytes_per_sec)
+                .max(floor.bytes_per_sec),
+        }
     }
 
-    fn set_rate(&mut self, rate_per_sec: NonZeroU64, now: Instant) {
-        self.refill(now);
-        self.rate_per_sec = rate_per_sec.get() as f64;
-        self.capacity = self.capacity.max(self.rate_per_sec);
-        self.available = self.available.min(self.capacity);
+    fn update(self, target: Self, floor: Self, observed: Self, waited: [bool; 2]) -> Self {
+        Self {
+            iops_per_sec: update_iops(
+                self.iops_per_sec,
+                target.iops_per_sec,
+                floor.iops_per_sec,
+                observed.iops_per_sec,
+                waited[0],
+            ),
+            bytes_per_sec: update_dimension(
+                self.bytes_per_sec,
+                target.bytes_per_sec,
+                floor.bytes_per_sec,
+                observed.bytes_per_sec,
+                waited[1],
+            ),
+        }
+    }
+}
+
+/// Uses physical completed IOPS only as a feedback signal for the logical
+/// batch rate; the two quantities are deliberately not subtracted.
+fn update_iops(current: u64, target: u64, floor: u64, observed: u64, waited: bool) -> u64 {
+    let next = if observed > target {
+        let scaled = ((u128::from(current) * u128::from(target)) / u128::from(observed)) as u64;
+        scaled.min(current.saturating_sub(1))
+    } else if observed < target && waited {
+        current.saturating_add((current / 2).max(1))
+    } else {
+        current
+    };
+    next.max(floor).min(target)
+}
+
+fn update_dimension(current: u64, target: u64, floor: u64, observed: u64, waited: bool) -> u64 {
+    let next = if observed > target {
+        current.saturating_sub(observed - target)
+    } else if waited {
+        current.saturating_add(target - observed)
+    } else {
+        current
+    };
+    next.max(floor).min(target)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeviceObservation {
+    rate: IoRate,
+    observed_at: Instant,
+    backlogged: bool,
+    stalled: bool,
+}
+
+#[derive(Debug)]
+struct LowPacer {
+    next_iops: Instant,
+    next_bytes: Instant,
+}
+
+impl LowPacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_iops: now,
+            next_bytes: now,
+        }
     }
 
-    fn wait_time(&mut self, amount: u64, now: Instant) -> Duration {
-        self.capacity = self.capacity.max(amount as f64);
-        self.refill(now);
+    fn rescale(&mut self, old_rate: IoRate, new_rate: IoRate, now: Instant) {
+        rescale_deadline(
+            &mut self.next_iops,
+            old_rate.iops_per_sec,
+            new_rate.iops_per_sec,
+            now,
+        );
+        rescale_deadline(
+            &mut self.next_bytes,
+            old_rate.bytes_per_sec,
+            new_rate.bytes_per_sec,
+            now,
+        );
+    }
 
-        let deficit = amount as f64 - self.available;
-        if deficit <= 0.0 {
+    fn wait_for(&self, iops: u64, bytes: u64, now: Instant) -> (Duration, [bool; 2]) {
+        let iops_wait = if iops == 0 {
             Duration::ZERO
         } else {
-            Duration::try_from_secs_f64(deficit / self.rate_per_sec).unwrap_or(Duration::MAX)
+            self.next_iops.saturating_duration_since(now)
+        };
+        let bytes_wait = if bytes == 0 {
+            Duration::ZERO
+        } else {
+            self.next_bytes.saturating_duration_since(now)
+        };
+        (
+            iops_wait.max(bytes_wait),
+            [!iops_wait.is_zero(), !bytes_wait.is_zero()],
+        )
+    }
+
+    fn commit(&mut self, iops: u64, bytes: u64, rate: IoRate, now: Instant) {
+        if iops > 0 {
+            self.next_iops = now + pacing_interval(iops, rate.iops_per_sec);
         }
-    }
-
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now
-            .checked_duration_since(self.last_refill)
-            .unwrap_or_default()
-            .as_secs_f64();
-        self.available = (self.available + elapsed * self.rate_per_sec).min(self.capacity);
-        self.last_refill = now;
-    }
-
-    fn consume(&mut self, amount: u64) {
-        debug_assert!(self.available >= amount as f64);
-        self.available -= amount as f64;
+        if bytes > 0 {
+            self.next_bytes = now + pacing_interval(bytes, rate.bytes_per_sec);
+        }
     }
 }
 
+fn rescale_deadline(deadline: &mut Instant, old_rate: u64, new_rate: u64, now: Instant) {
+    if new_rate == 0 {
+        return;
+    }
+    if old_rate == 0 {
+        // Keep debt from before a pause. A never-used pacer already has a
+        // deadline at or before now, so its first reservation stays immediate.
+        return;
+    }
+    let remaining_nanos = deadline.saturating_duration_since(now).as_nanos();
+    let scaled_nanos = (remaining_nanos * u128::from(old_rate))
+        .div_ceil(u128::from(new_rate))
+        .min(u128::from(u64::MAX));
+    *deadline = now + Duration::from_nanos(scaled_nanos as u64);
+}
+
+fn pacing_interval(amount: u64, rate_per_sec: u64) -> Duration {
+    debug_assert!(amount > 0);
+    debug_assert!(rate_per_sec > 0);
+    let nanos = (u128::from(amount) * NANOS_PER_SEC).div_ceil(u128::from(rate_per_sec));
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
 #[derive(Debug)]
-struct CompositeIoLimiterState {
+struct DeviceIoLimiterState {
+    capacity: Option<IoBudget>,
+    manual_low_rate: Option<IoRate>,
+    observed: Option<DeviceObservation>,
+    static_low_fallback: bool,
+    low_rate: IoRate,
     active_low_sessions: usize,
-    high_waiting: bool,
-    low_waiting: bool,
-    total_iops: DimensionState,
-    total_bytes: DimensionState,
-    high_iops: DimensionState,
-    high_bytes: DimensionState,
-    low_iops: DimensionState,
-    low_bytes: DimensionState,
+    waited_since_observation: [bool; 2],
+    pacer: LowPacer,
 }
 
-impl CompositeIoLimiterState {
-    fn reset(&mut self, now: Instant) {
-        self.high_waiting = false;
-        self.low_waiting = false;
-        self.total_iops.reset(now);
-        self.total_bytes.reset(now);
-        self.high_iops.reset(now);
-        self.high_bytes.reset(now);
-        self.low_iops.reset(now);
-        self.low_bytes.reset(now);
-    }
-
-    fn set_waiting(&mut self, class: IoClass, waiting: bool) {
-        match class {
-            IoClass::High => self.high_waiting = waiting,
-            IoClass::Low => self.low_waiting = waiting,
+impl DeviceIoLimiterState {
+    fn new(now: Instant) -> Self {
+        Self {
+            capacity: None,
+            manual_low_rate: None,
+            observed: None,
+            static_low_fallback: false,
+            low_rate: IoRate::default(),
+            active_low_sessions: 0,
+            waited_since_observation: [false; 2],
+            pacer: LowPacer::new(now),
         }
     }
 
-    fn set_budget(&mut self, total: IoBudget, high: IoBudget, low: IoBudget, now: Instant) {
-        self.total_iops.set_rate(total.iops_per_sec, now);
-        self.total_bytes.set_rate(total.bytes_per_sec, now);
-        self.high_iops.set_rate(high.iops_per_sec, now);
-        self.high_bytes.set_rate(high.bytes_per_sec, now);
-        self.low_iops.set_rate(low.iops_per_sec, now);
-        self.low_bytes.set_rate(low.bytes_per_sec, now);
+    fn set_low_rate(&mut self, rate: IoRate, now: Instant) {
+        self.pacer.rescale(self.low_rate, rate, now);
+        self.low_rate = rate;
     }
 
-    fn is_contended(&self, class: IoClass) -> bool {
-        match class {
-            IoClass::High => self.low_waiting,
-            IoClass::Low => self.high_waiting,
+    fn expire_observation(&mut self, now: Instant) -> bool {
+        let expired = self.observed.is_some_and(|observed| {
+            now.saturating_duration_since(observed.observed_at) >= OBSERVATION_TTL
+        });
+        if expired {
+            self.observed = None;
+            self.set_low_rate(IoRate::default(), now);
+            self.waited_since_observation = [false; 2];
         }
+        expired
     }
 
-    fn try_reserve(&mut self, class: IoClass, iops: u64, bytes: u64, now: Instant) -> Duration {
-        let contended = self.is_contended(class);
-        let mut wait = self
-            .total_iops
-            .wait_time(iops, now)
-            .max(self.total_bytes.wait_time(bytes, now));
-        if contended {
-            wait = wait.max(match class {
-                IoClass::High => self
-                    .high_iops
-                    .wait_time(iops, now)
-                    .max(self.high_bytes.wait_time(bytes, now)),
-                IoClass::Low => self
-                    .low_iops
-                    .wait_time(iops, now)
-                    .max(self.low_bytes.wait_time(bytes, now)),
-            });
-        }
-        if !wait.is_zero() {
-            return wait;
-        }
-
-        self.total_iops.consume(iops);
-        self.total_bytes.consume(bytes);
-        if contended {
-            match class {
-                IoClass::High => {
-                    self.high_iops.consume(iops);
-                    self.high_bytes.consume(bytes);
-                }
-                IoClass::Low => {
-                    self.low_iops.consume(iops);
-                    self.low_bytes.consume(bytes);
-                }
-            }
-        }
-        Duration::ZERO
-    }
-}
-
-/// Work-conserving throughput and IOPS limiter for one physical device.
-///
-/// High I/O is admitted immediately while no Low session is active. During a
-/// Low session, a class may use the entire device budget while the other class
-/// has no pending request. When both classes have demand, High and Low are also
-/// constrained by their 85% and 15% shares. Every request is admitted in full
-/// only after both dimensions are available; no partial grant is returned.
-#[derive(Debug)]
-pub struct CompositeIoLimiter {
-    low_active: AtomicBool,
-    high_gate: Mutex<()>,
-    low_gate: Mutex<()>,
-    state: Mutex<CompositeIoLimiterState>,
-    state_changed: Condvar,
-}
-
-impl CompositeIoLimiter {
-    /// Creates a limiter with an on-demand 15% minimum Low guarantee.
-    ///
-    /// Both IOPS and throughput guarantees are rounded up independently. The
-    /// total budget must be large enough to retain a non-zero High share.
-    pub fn new(total: IoBudget) -> Option<Self> {
-        Self::new_at(total, Instant::now())
-    }
-
-    fn new_at(total: IoBudget, now: Instant) -> Option<Self> {
-        Self::new_with_low_guarantee_at(total, total.prototype_low_guarantee(), now)
-    }
-
-    fn new_with_low_guarantee_at(
-        total: IoBudget,
-        low_guarantee: IoBudget,
-        now: Instant,
-    ) -> Option<Self> {
-        let high = total.checked_sub(low_guarantee)?;
-        Some(Self {
-            low_active: AtomicBool::new(false),
-            high_gate: Mutex::new(()),
-            low_gate: Mutex::new(()),
-            state: Mutex::new(CompositeIoLimiterState {
-                active_low_sessions: 0,
-                high_waiting: false,
-                low_waiting: false,
-                total_iops: DimensionState::new(total.iops_per_sec, now),
-                total_bytes: DimensionState::new(total.bytes_per_sec, now),
-                high_iops: DimensionState::new(high.iops_per_sec, now),
-                high_bytes: DimensionState::new(high.bytes_per_sec, now),
-                low_iops: DimensionState::new(low_guarantee.iops_per_sec, now),
-                low_bytes: DimensionState::new(low_guarantee.bytes_per_sec, now),
-            }),
-            state_changed: Condvar::new(),
+    fn observation_expires_in(&self, now: Instant) -> Option<Duration> {
+        self.observed.map(|observed| {
+            OBSERVATION_TTL.saturating_sub(now.saturating_duration_since(observed.observed_at))
         })
     }
 
-    /// Updates the total device budget while preserving the active queue.
-    pub fn set_budget(&self, total: IoBudget) -> bool {
-        let Some((high, low)) = total.prototype_shares() else {
-            return false;
+    fn warm_up(&mut self, now: Instant) {
+        if self.capacity.is_some() && !self.static_low_fallback {
+            self.expire_observation(now);
+        }
+        let rate = match self.capacity {
+            Some(capacity) if self.static_low_fallback => capacity.low_floor(),
+            Some(capacity) => match self.observed {
+                Some(observed) if observed.stalled => IoRate::default(),
+                Some(observed) if observed.backlogged => capacity.low_floor(),
+                Some(observed) => IoRate::warm_up(
+                    capacity.feedback_target(),
+                    capacity.low_floor(),
+                    observed.rate,
+                ),
+                None => IoRate::default(),
+            },
+            None => self.manual_low_rate.unwrap_or_default(),
         };
-        self.state
-            .lock()
-            .set_budget(total, high, low, Instant::now());
+        self.set_low_rate(rate, now);
+        self.waited_since_observation = [false; 2];
+    }
+
+    fn mark_waited(&mut self, iops: bool, bytes: bool) {
+        self.waited_since_observation[0] |= iops;
+        self.waited_since_observation[1] |= bytes;
+    }
+}
+
+/// A stable Low-only feedback limiter for one local device.
+///
+/// The state lock serializes each eligibility check and pacer commit. Waiters
+/// release it through the condition variable, so a request waiting on one
+/// dimension does not hold an unrelated available dimension behind it. Wake-up
+/// ordering is best effort rather than FIFO.
+#[derive(Debug)]
+pub(crate) struct DeviceIoLimiter {
+    state: Mutex<DeviceIoLimiterState>,
+    state_changed: Condvar,
+}
+
+impl DeviceIoLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(DeviceIoLimiterState::new(Instant::now())),
+            state_changed: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn set_manual_low_rate(&self, rate: Option<(u64, u64)>) {
+        let rate = rate.map(|(iops_per_sec, bytes_per_sec)| {
+            debug_assert!(iops_per_sec > 0);
+            debug_assert!(bytes_per_sec > 0);
+            IoRate {
+                iops_per_sec,
+                bytes_per_sec,
+            }
+        });
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        state.manual_low_rate = rate;
+        if state.capacity.is_none() {
+            state.observed = None;
+            state.static_low_fallback = false;
+            state.set_low_rate(rate.unwrap_or_default(), now);
+            state.waited_since_observation = [false; 2];
+        }
+        drop(state);
+        self.state_changed.notify_all();
+    }
+
+    pub(crate) fn activate(&self, capacity: IoBudget) -> bool {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let previous_capacity = state.capacity.replace(capacity);
+        if state.active_low_sessions > 0 {
+            if previous_capacity.is_none() {
+                state.warm_up(now);
+            } else if previous_capacity != Some(capacity) {
+                let target = capacity.feedback_target();
+                let floor = capacity.low_floor();
+                let rate = if state.static_low_fallback {
+                    floor
+                } else {
+                    match state.observed {
+                        Some(observed) if observed.stalled => IoRate::default(),
+                        Some(_) => IoRate {
+                            iops_per_sec: state
+                                .low_rate
+                                .iops_per_sec
+                                .max(floor.iops_per_sec)
+                                .min(target.iops_per_sec),
+                            bytes_per_sec: state
+                                .low_rate
+                                .bytes_per_sec
+                                .max(floor.bytes_per_sec)
+                                .min(target.bytes_per_sec),
+                        },
+                        None => IoRate::default(),
+                    }
+                };
+                state.set_low_rate(rate, now);
+            }
+        }
+        drop(state);
         self.state_changed.notify_all();
         true
     }
 
-    /// Starts a Low materialization session.
-    ///
-    /// The returned session must cover the complete materialization lifetime,
-    /// not an individual file operation or batch. A session without a pending
-    /// request does not reserve capacity or prevent High from borrowing it.
-    pub fn begin_low(self: &Arc<Self>) -> LowIoSession {
-        self.begin_low_at(Instant::now())
-    }
-
-    /// Admits one complete High request.
-    ///
-    /// The normal path performs only one atomic load. During a Low session the
-    /// request enters the work-conserving scheduler and may wait, but IOPS and
-    /// throughput are still handled by one composite admission call.
-    pub fn reserve_high(&self, iops: u64, bytes: u64) -> Duration {
-        if !self.low_active.load(Ordering::Acquire) {
-            return Duration::ZERO;
-        }
-        self.reserve_controlled(IoClass::High, iops, bytes)
-    }
-
-    fn begin_low_at(self: &Arc<Self>, now: Instant) -> LowIoSession {
+    /// Provider-capacity removal makes active Low sessions use the configured
+    /// fixed Low rate, or become unrestricted when none is set.
+    /// Persistent sampling failure uses a separate fallback flag so valid
+    /// feedback can restore automatic pacing immediately.
+    pub(crate) fn deactivate(&self) {
+        let now = Instant::now();
         let mut state = self.state.lock();
-        if state.active_low_sessions == 0 {
-            // Historical High traffic must not become debt for a snapshot that
-            // did not exist at the time. Start a fresh contention epoch.
-            state.reset(now);
-        }
-        state.active_low_sessions += 1;
-        self.low_active.store(true, Ordering::Release);
+        let manual_low_rate = state.manual_low_rate.unwrap_or_default();
+        state.capacity = None;
+        state.observed = None;
+        state.static_low_fallback = false;
+        state.set_low_rate(manual_low_rate, now);
+        state.waited_since_observation = [false; 2];
         drop(state);
         self.state_changed.notify_all();
+    }
 
-        LowIoSession {
+    pub(crate) fn observe(
+        &self,
+        iops_per_sec: u64,
+        bytes_per_sec: u64,
+        backlogged: bool,
+        stalled: bool,
+    ) {
+        debug_assert!(!stalled || backlogged);
+        self.observe_at(
+            iops_per_sec,
+            bytes_per_sec,
+            backlogged,
+            stalled,
+            Instant::now(),
+        );
+    }
+
+    fn observe_at(
+        &self,
+        iops_per_sec: u64,
+        bytes_per_sec: u64,
+        backlogged: bool,
+        stalled: bool,
+        now: Instant,
+    ) {
+        let observed = IoRate {
+            iops_per_sec,
+            bytes_per_sec,
+        };
+        let mut state = self.state.lock();
+        if state.capacity.is_none() {
+            return;
+        }
+        state.static_low_fallback = false;
+        state.expire_observation(now);
+        let had_observation = state.observed.is_some();
+        state.observed = Some(DeviceObservation {
+            rate: observed,
+            observed_at: now,
+            backlogged,
+            stalled,
+        });
+        if state.active_low_sessions > 0 {
+            if stalled {
+                state.set_low_rate(IoRate::default(), now);
+                state.waited_since_observation = [false; 2];
+            } else if had_observation {
+                if let Some(capacity) = state.capacity {
+                    let waited = if backlogged {
+                        [false; 2]
+                    } else {
+                        std::mem::take(&mut state.waited_since_observation)
+                    };
+                    let rate = state.low_rate.update(
+                        capacity.feedback_target(),
+                        capacity.low_floor(),
+                        observed,
+                        waited,
+                    );
+                    state.set_low_rate(rate, now);
+                }
+            } else {
+                state.warm_up(now);
+            }
+        } else {
+            state.waited_since_observation = [false; 2];
+        }
+        drop(state);
+        self.state_changed.notify_all();
+    }
+
+    /// Uses a static Low floor after local feedback has remained unavailable
+    /// for its retry window. A later valid observation restores dynamic pacing
+    /// without requiring another provider probe.
+    pub(crate) fn fall_back_to_static_low(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        state.static_low_fallback = state.capacity.is_some();
+        state.observed = None;
+        let rate = state
+            .capacity
+            .map(IoBudget::low_floor)
+            .or(state.manual_low_rate)
+            .unwrap_or_default();
+        state.set_low_rate(rate, now);
+        state.waited_since_observation = [false; 2];
+        drop(state);
+        self.state_changed.notify_all();
+    }
+
+    /// Missing local feedback pauses automatic Low pacing until it recovers.
+    pub(crate) fn clear_observation(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        state.observed = None;
+        let rate = match state.capacity {
+            Some(capacity) if state.static_low_fallback => capacity.low_floor(),
+            Some(_) => IoRate::default(),
+            None => state.manual_low_rate.unwrap_or_default(),
+        };
+        state.set_low_rate(rate, now);
+        state.waited_since_observation = [false; 2];
+        drop(state);
+        self.state_changed.notify_all();
+    }
+
+    /// Starts a Low session whenever provider capacity or a fixed manual Low
+    /// rate is available. Missing or stale automatic feedback is handled
+    /// fail-closed by `reserve_low`.
+    pub(crate) fn begin_low(self: &Arc<Self>) -> Option<LowIoSession> {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if state.capacity.is_none() && state.manual_low_rate.is_none() {
+            return None;
+        }
+        if state.capacity.is_some() && !state.static_low_fallback {
+            state.expire_observation(now);
+        }
+        if state.active_low_sessions == 0 {
+            state.warm_up(now);
+        }
+        state.active_low_sessions += 1;
+        drop(state);
+        Some(LowIoSession {
             limiter: Arc::clone(self),
+        })
+    }
+
+    fn reserve_low(&self, iops: u64, bytes: u64) -> bool {
+        let mut state = self.state.lock();
+        loop {
+            if state.capacity.is_none() && state.manual_low_rate.is_none() {
+                return false;
+            }
+
+            let now = Instant::now();
+            let expires_in = if state.capacity.is_none() || state.static_low_fallback {
+                None
+            } else {
+                state.expire_observation(now);
+                let Some(expires_in) = state.observation_expires_in(now) else {
+                    state.mark_waited(iops > 0, bytes > 0);
+                    self.state_changed.wait(&mut state);
+                    continue;
+                };
+                Some(expires_in)
+            };
+
+            let iops_paused = iops > 0 && state.low_rate.iops_per_sec == 0;
+            let bytes_paused = bytes > 0 && state.low_rate.bytes_per_sec == 0;
+            if iops_paused || bytes_paused {
+                state.mark_waited(iops_paused, bytes_paused);
+                if let Some(expires_in) = expires_in {
+                    self.state_changed.wait_for(&mut state, expires_in);
+                } else {
+                    self.state_changed.wait(&mut state);
+                }
+                continue;
+            }
+
+            let (pacing_wait, waited_dimensions) = state.pacer.wait_for(iops, bytes, now);
+            if !pacing_wait.is_zero() {
+                state.mark_waited(waited_dimensions[0], waited_dimensions[1]);
+                if let Some(expires_in) = expires_in {
+                    self.state_changed
+                        .wait_for(&mut state, pacing_wait.min(expires_in));
+                } else {
+                    self.state_changed.wait_for(&mut state, pacing_wait);
+                }
+                continue;
+            }
+
+            let rate = state.low_rate;
+            state.pacer.commit(iops, bytes, rate, now);
+            return true;
         }
     }
 
@@ -323,112 +573,43 @@ impl CompositeIoLimiter {
         debug_assert!(state.active_low_sessions > 0);
         state.active_low_sessions -= 1;
         if state.active_low_sessions == 0 {
-            self.low_active.store(false, Ordering::Release);
+            state.waited_since_observation = [false; 2];
         }
-        drop(state);
-        self.state_changed.notify_all();
-    }
-
-    fn reserve_controlled(&self, class: IoClass, iops: u64, bytes: u64) -> Duration {
-        let started_at = Instant::now();
-        let gate = match class {
-            IoClass::High => &self.high_gate,
-            IoClass::Low => &self.low_gate,
-        };
-        let _gate = gate.lock();
-        let mut state = self.state.lock();
-        if class == IoClass::High && state.active_low_sessions == 0 {
-            return Duration::ZERO;
-        }
-
-        state.set_waiting(class, true);
-        self.state_changed.notify_all();
-        loop {
-            if class == IoClass::High && state.active_low_sessions == 0 {
-                state.set_waiting(class, false);
-                self.state_changed.notify_all();
-                return started_at.elapsed();
-            }
-
-            let wait = state.try_reserve(class, iops, bytes, Instant::now());
-            if wait.is_zero() {
-                state.set_waiting(class, false);
-                self.state_changed.notify_all();
-                return started_at.elapsed();
-            }
-            self.state_changed.wait_for(&mut state, wait);
-        }
-    }
-}
-
-/// Stable per-device handle cached by open files.
-///
-/// Capacity discovery can activate, update, or deactivate the automatic
-/// limiter without reopening files. An inactive handle tells callers to use
-/// the legacy manually configured limiter.
-pub(crate) struct DeviceIoLimiter {
-    current: ArcSwapOption<CompositeIoLimiter>,
-    update_lock: Mutex<()>,
-}
-
-impl DeviceIoLimiter {
-    pub(crate) fn new() -> Self {
-        Self {
-            current: ArcSwapOption::empty(),
-            update_lock: Mutex::new(()),
-        }
-    }
-
-    pub(crate) fn activate(&self, budget: IoBudget) -> bool {
-        let _update = self.update_lock.lock();
-        if let Some(limiter) = self.current.load_full() {
-            return limiter.set_budget(budget);
-        }
-        let Some(limiter) = CompositeIoLimiter::new(budget).map(Arc::new) else {
-            return false;
-        };
-        self.current.store(Some(limiter));
-        true
-    }
-
-    pub(crate) fn deactivate(&self) {
-        let _update = self.update_lock.lock();
-        self.current.store(None);
     }
 
     #[cfg(test)]
     pub(crate) fn is_active(&self) -> bool {
-        self.current.load().is_some()
+        let state = self.state.lock();
+        state.capacity.is_some() || state.manual_low_rate.is_some()
     }
 
-    pub(crate) fn begin_low(&self) -> Option<LowIoSession> {
-        self.current.load_full().map(|limiter| limiter.begin_low())
+    #[cfg(test)]
+    pub(crate) fn test_low_rate(&self) -> (u64, u64) {
+        let state = self.state.lock();
+        (state.low_rate.iops_per_sec, state.low_rate.bytes_per_sec)
     }
 
-    /// Returns false when automatic admission is inactive and the caller must
-    /// use the legacy limiter instead.
-    pub(crate) fn reserve_high(&self, iops: u64, bytes: u64) -> bool {
-        let limiter = self.current.load();
-        let Some(limiter) = limiter.as_ref() else {
-            return false;
-        };
-        limiter.reserve_high(iops, bytes);
-        true
+    #[cfg(test)]
+    fn test_waited(&self) -> [bool; 2] {
+        self.state.lock().waited_since_observation
+    }
+
+    #[cfg(test)]
+    fn test_has_observation(&self) -> bool {
+        self.state.lock().observed.is_some()
     }
 }
 
-/// Active Low materialization session for one physical device.
-///
-/// Dropping the final session restores the mutex-free High admission path.
 #[derive(Debug)]
-pub struct LowIoSession {
-    limiter: Arc<CompositeIoLimiter>,
+pub(crate) struct LowIoSession {
+    limiter: Arc<DeviceIoLimiter>,
 }
 
 impl LowIoSession {
-    /// Admits one complete Low request against both device dimensions.
-    pub fn reserve(&self, iops: u64, bytes: u64) -> Duration {
-        self.limiter.reserve_controlled(IoClass::Low, iops, bytes)
+    /// Returns false only after provider capacity is deactivated and no fixed
+    /// manual Low rate is configured.
+    pub(crate) fn reserve_low(&self, iops: u64, bytes: u64) -> bool {
+        self.limiter.reserve_low(iops, bytes)
     }
 }
 
@@ -440,212 +621,373 @@ impl Drop for LowIoSession {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{mpsc, mpsc::TryRecvError},
+        thread,
+    };
+
     use super::*;
 
     fn budget(iops_per_sec: u64, bytes_per_sec: u64) -> IoBudget {
         IoBudget::new(iops_per_sec, bytes_per_sec).unwrap()
     }
 
-    fn limiter_at(now: Instant) -> Arc<CompositeIoLimiter> {
-        Arc::new(
-            CompositeIoLimiter::new_with_low_guarantee_at(budget(100, 1_000), budget(20, 200), now)
-                .unwrap(),
-        )
-    }
-
-    fn set_demand(state: &mut CompositeIoLimiterState, high: bool, low: bool) {
-        state.high_waiting = high;
-        state.low_waiting = low;
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "condition was not reached");
+            thread::yield_now();
+        }
     }
 
     #[test]
-    fn budget_requires_both_dimensions() {
-        assert!(IoBudget::new(0, 1).is_none());
-        assert!(IoBudget::new(1, 0).is_none());
+    fn target_and_low_floor_round_up_to_at_least_one() {
+        assert_eq!(
+            budget(1, 1).feedback_target(),
+            IoRate {
+                iops_per_sec: 1,
+                bytes_per_sec: 1,
+            }
+        );
+        assert_eq!(
+            budget(100, 1_000).feedback_target(),
+            IoRate {
+                iops_per_sec: 90,
+                bytes_per_sec: 900,
+            }
+        );
+        assert_eq!(
+            budget(1, 1).low_floor(),
+            IoRate {
+                iops_per_sec: 1,
+                bytes_per_sec: 1,
+            }
+        );
+        assert_eq!(
+            budget(200, 2_000).low_floor(),
+            IoRate {
+                iops_per_sec: 27,
+                bytes_per_sec: 270,
+            }
+        );
     }
 
     #[test]
-    fn low_guarantee_must_leave_high_capacity_in_both_dimensions() {
+    fn physical_iops_is_only_a_signal_for_logical_batch_rate() {
+        assert_eq!(
+            IoRate::warm_up(
+                IoRate {
+                    iops_per_sec: 90,
+                    bytes_per_sec: 900,
+                },
+                IoRate {
+                    iops_per_sec: 14,
+                    bytes_per_sec: 135,
+                },
+                IoRate {
+                    iops_per_sec: 70,
+                    bytes_per_sec: 700,
+                },
+            ),
+            IoRate {
+                iops_per_sec: 14,
+                bytes_per_sec: 200,
+            }
+        );
+        assert_eq!(update_iops(20, 90, 14, 180, false), 14);
+        assert_eq!(update_iops(20, 90, 14, 70, false), 20);
+        assert_eq!(update_iops(20, 90, 14, 70, true), 30);
+        assert_eq!(update_iops(80, 90, 14, 0, true), 90);
+    }
+
+    #[test]
+    fn byte_feedback_reduces_unconditionally_and_increases_only_after_wait() {
+        assert_eq!(update_dimension(80, 90, 14, 100, false), 70);
+        assert_eq!(update_dimension(20, 90, 14, 70, false), 20);
+        assert_eq!(update_dimension(20, 90, 14, 70, true), 40);
+        assert_eq!(update_dimension(80, 90, 14, 0, true), 90);
+        assert_eq!(update_dimension(20, 90, 14, 200, false), 14);
+    }
+
+    #[test]
+    fn rate_change_rescales_remaining_deadline() {
         let now = Instant::now();
+        let mut pacer = LowPacer::new(now);
+        let old = IoRate {
+            iops_per_sec: 10,
+            bytes_per_sec: 100,
+        };
+        pacer.commit(1, 10, old, now);
+        let changed_at = now + Duration::from_millis(20);
+        let new = IoRate {
+            iops_per_sec: 20,
+            bytes_per_sec: 200,
+        };
+        pacer.rescale(old, new, changed_at);
+        assert_eq!(
+            pacer.wait_for(1, 10, changed_at).0,
+            Duration::from_millis(40)
+        );
 
+        let paused = IoRate::default();
+        pacer.rescale(new, paused, changed_at);
+        let resumed_at = changed_at + Duration::from_millis(1);
+        pacer.rescale(paused, new, resumed_at);
+        assert_eq!(
+            pacer.wait_for(1, 10, resumed_at).0,
+            Duration::from_millis(39)
+        );
+    }
+
+    #[test]
+    fn warm_up_preserves_pacing_debt_across_sessions() {
+        let now = Instant::now();
+        let mut state = DeviceIoLimiterState::new(now);
+        state.capacity = Some(budget(100, 1_000));
+        state.observed = Some(DeviceObservation {
+            rate: IoRate::default(),
+            observed_at: now,
+            backlogged: false,
+            stalled: false,
+        });
+        state.warm_up(now);
+        state.pacer.commit(1, 0, state.low_rate, now);
+        let deadline = state.pacer.next_iops;
+
+        state.warm_up(now + Duration::from_millis(1));
+        assert_eq!(state.pacer.next_iops, deadline);
+    }
+
+    #[test]
+    fn first_session_uses_current_observed_headroom() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1_000)));
+        limiter.observe(70, 700, false, false);
+        let low = limiter.begin_low().unwrap();
+        assert_eq!(limiter.test_low_rate(), (14, 200));
+        drop(low);
+    }
+
+    #[test]
+    fn capacity_refresh_preserves_stable_low_rate() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        let capacity = budget(100, 1_000);
+        assert!(limiter.activate(capacity));
+        limiter.observe(0, 0, false, false);
+        let low = limiter.begin_low().unwrap();
+        limiter.observe(90, 900, false, false);
+        assert_eq!(limiter.test_low_rate(), (14, 900));
+
+        assert!(limiter.activate(capacity));
+        assert_eq!(limiter.test_low_rate(), (14, 900));
+
+        assert!(limiter.activate(budget(50, 500)));
+        assert_eq!(limiter.test_low_rate(), (14, 450));
+        drop(low);
+    }
+
+    #[test]
+    fn backlog_suppresses_growth_and_stall_pauses_low() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1_000)));
+        limiter.observe(0, 0, false, false);
+        let low = limiter.begin_low().unwrap();
+        assert_eq!(limiter.test_low_rate(), (14, 900));
+
+        limiter.observe(70, 700, true, false);
+        assert_eq!(limiter.test_low_rate(), (14, 900));
+        limiter.observe(70, 700, true, true);
+        assert_eq!(limiter.test_low_rate(), (0, 0));
+        limiter.observe(70, 700, true, false);
+        assert_eq!(limiter.test_low_rate(), (14, 135));
+        drop(low);
+    }
+
+    #[test]
+    fn static_low_fallback_keeps_progress_and_recovers_from_valid_feedback() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1_000)));
+        limiter.fall_back_to_static_low();
+        assert_eq!(limiter.test_low_rate(), (14, 135));
+        limiter.clear_observation();
+        assert_eq!(limiter.test_low_rate(), (14, 135));
+
+        let low = limiter.begin_low().unwrap();
+        assert!(low.reserve_low(1, 1));
+        assert!(limiter.activate(budget(200, 2_000)));
+        assert_eq!(limiter.test_low_rate(), (27, 270));
+
+        limiter.observe(0, 0, false, false);
+        assert_eq!(limiter.test_low_rate(), (27, 1_800));
+    }
+
+    #[test]
+    fn static_low_fallback_wakes_feedback_waiter() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1_000)));
+        let low = limiter.begin_low().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let thread_limiter = Arc::clone(&limiter);
+        let handle = thread::spawn(move || tx.send(low.reserve_low(1, 1)).unwrap());
+        wait_until(|| thread_limiter.test_waited() == [true, true]);
+
+        limiter.fall_back_to_static_low();
+
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert_eq!(limiter.test_low_rate(), (14, 135));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn static_low_reservations_are_paced_and_capacity_refresh_rescales_debt() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(1, 1_000)));
+        limiter.fall_back_to_static_low();
+        let low = limiter.begin_low().unwrap();
+        assert!(low.reserve_low(1, 0));
+        let deadline_before = limiter.state.lock().pacer.next_iops;
+
+        let (tx, rx) = mpsc::channel();
+        let thread_limiter = Arc::clone(&limiter);
+        let handle = thread::spawn(move || tx.send(low.reserve_low(1, 0)).unwrap());
+        wait_until(|| thread_limiter.test_waited()[0]);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        assert!(limiter.activate(budget(10, 1_000)));
+        let deadline_after = limiter.state.lock().pacer.next_iops;
         assert!(
-            CompositeIoLimiter::new_with_low_guarantee_at(
-                budget(100, 1_000),
-                budget(100, 200),
-                now
-            )
-            .is_none()
+            deadline_after < deadline_before,
+            "capacity increase should shorten pacing debt"
         );
-        assert!(
-            CompositeIoLimiter::new_with_low_guarantee_at(
-                budget(100, 1_000),
-                budget(20, 1_000),
-                now
-            )
-            .is_none()
-        );
+        assert_eq!(limiter.test_low_rate(), (2, 135));
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        handle.join().unwrap();
     }
 
     #[test]
-    fn default_contended_shares_are_eighty_five_and_fifteen_percent() {
-        let now = Instant::now();
+    fn eligible_iops_reservation_bypasses_bytes_waiter() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1)));
+        limiter.fall_back_to_static_low();
+        let bytes_low = limiter.begin_low().unwrap();
+        let iops_low = limiter.begin_low().unwrap();
 
-        let high_limiter = CompositeIoLimiter::new_at(budget(100, 1_000), now).unwrap();
-        let mut high_state = high_limiter.state.lock();
-        set_demand(&mut high_state, true, true);
-        assert_eq!(
-            high_state.try_reserve(IoClass::High, 85, 850, now),
-            Duration::ZERO
-        );
-        assert!(!high_state.try_reserve(IoClass::High, 1, 1, now).is_zero());
+        // Leave long-lived byte debt so the waiter cannot complete merely due
+        // to scheduler delay while the independent IOPS reservation is tested.
+        assert!(bytes_low.reserve_low(0, 10));
+        let (bytes_tx, bytes_rx) = mpsc::channel();
+        let thread_limiter = Arc::clone(&limiter);
+        let bytes_handle =
+            thread::spawn(move || bytes_tx.send(bytes_low.reserve_low(0, 1)).unwrap());
+        wait_until(|| thread_limiter.test_waited() == [false, true]);
 
-        let low_limiter = CompositeIoLimiter::new_at(budget(100, 1_000), now).unwrap();
-        let mut low_state = low_limiter.state.lock();
-        set_demand(&mut low_state, true, true);
-        assert_eq!(
-            low_state.try_reserve(IoClass::Low, 15, 150, now),
-            Duration::ZERO
-        );
-        assert!(!low_state.try_reserve(IoClass::Low, 1, 1, now).is_zero());
+        let (iops_tx, iops_rx) = mpsc::channel();
+        let iops_handle = thread::spawn(move || iops_tx.send(iops_low.reserve_low(1, 0)).unwrap());
+        assert!(iops_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(matches!(bytes_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        limiter.deactivate();
+        assert!(!bytes_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        bytes_handle.join().unwrap();
+        iops_handle.join().unwrap();
     }
 
     #[test]
-    fn budget_update_keeps_the_device_handle_and_recomputes_both_shares() {
-        let limiter = CompositeIoLimiter::new(budget(100, 1_000)).unwrap();
+    fn stale_observation_pauses_until_feedback_recovers() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1_000)));
+        let stale_at = Instant::now()
+            .checked_sub(OBSERVATION_TTL + Duration::from_millis(1))
+            .unwrap();
+        limiter.observe_at(0, 0, false, false, stale_at);
+        let low = limiter.begin_low().unwrap();
+        assert!(!limiter.test_has_observation());
 
-        assert!(limiter.set_budget(budget(200, 2_000)));
-
-        let state = limiter.state.lock();
-        assert_eq!(state.total_iops.rate_per_sec, 200.0);
-        assert_eq!(state.total_bytes.rate_per_sec, 2_000.0);
-        assert_eq!(state.high_iops.rate_per_sec, 170.0);
-        assert_eq!(state.high_bytes.rate_per_sec, 1_700.0);
-        assert_eq!(state.low_iops.rate_per_sec, 30.0);
-        assert_eq!(state.low_bytes.rate_per_sec, 300.0);
+        let (tx, rx) = mpsc::channel();
+        let thread_limiter = Arc::clone(&limiter);
+        let handle = thread::spawn(move || tx.send(low.reserve_low(1, 1)).unwrap());
+        wait_until(|| thread_limiter.test_waited() == [true, true]);
+        limiter.observe(0, 0, false, false);
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        handle.join().unwrap();
     }
 
     #[test]
-    fn stable_device_handle_can_activate_and_fall_back() {
-        let device = DeviceIoLimiter::new();
-        assert!(!device.is_active());
-        assert!(!device.reserve_high(1, 1));
+    fn missing_observation_keeps_low_waiting_and_deactivate_falls_back() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1_000)));
+        limiter.observe(90, 900, false, false);
+        let low = limiter.begin_low().unwrap();
+        limiter.clear_observation();
 
-        assert!(device.activate(budget(100, 1_000)));
-        assert!(device.is_active());
-        assert!(device.reserve_high(1, 1));
-
-        device.deactivate();
-        assert!(!device.is_active());
-        assert!(!device.reserve_high(1, 1));
+        let (tx, rx) = mpsc::channel();
+        let thread_limiter = Arc::clone(&limiter);
+        let handle = thread::spawn(move || tx.send(low.reserve_low(1, 1)).unwrap());
+        wait_until(|| thread_limiter.test_waited() == [true, true]);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        limiter.deactivate();
+        assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        handle.join().unwrap();
     }
 
     #[test]
-    fn low_borrows_the_entire_device_when_high_has_no_demand() {
-        let now = Instant::now();
-        let limiter = limiter_at(now);
-        let mut state = limiter.state.lock();
-        set_demand(&mut state, false, true);
+    fn observation_without_capacity_is_ignored() {
+        let limiter = DeviceIoLimiter::new();
+        limiter.observe(10, 100, false, false);
 
-        assert_eq!(
-            state.try_reserve(IoClass::Low, 100, 1_000, now),
-            Duration::ZERO
-        );
+        assert!(!limiter.test_has_observation());
     }
 
     #[test]
-    fn high_borrows_the_entire_device_when_low_has_no_demand() {
-        let now = Instant::now();
-        let limiter = limiter_at(now);
-        let mut state = limiter.state.lock();
-        set_demand(&mut state, true, false);
-
-        assert_eq!(
-            state.try_reserve(IoClass::High, 100, 1_000, now),
-            Duration::ZERO
-        );
+    fn capacity_without_observation_still_creates_fail_closed_session() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        assert!(limiter.activate(budget(100, 1_000)));
+        assert!(limiter.is_active());
+        assert!(limiter.begin_low().is_some());
     }
 
     #[test]
-    fn queued_high_does_not_consume_the_low_guarantee() {
-        let now = Instant::now();
-        let limiter = limiter_at(now);
-        let mut state = limiter.state.lock();
-        set_demand(&mut state, true, true);
+    fn manual_low_rate_works_without_provider_capacity() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        limiter.set_manual_low_rate(Some((100, 1_000)));
 
-        assert_eq!(
-            state.try_reserve(IoClass::High, 80, 800, now),
-            Duration::ZERO
-        );
-        assert!(!state.try_reserve(IoClass::High, 800, 8_000, now).is_zero());
-        assert_eq!(
-            state.try_reserve(IoClass::Low, 20, 200, now),
-            Duration::ZERO
-        );
+        assert!(limiter.is_active());
+        assert_eq!(limiter.test_low_rate(), (100, 1_000));
+        let low = limiter.begin_low().unwrap();
+        assert!(low.reserve_low(1, 1));
+
+        limiter.clear_observation();
+        assert_eq!(limiter.test_low_rate(), (100, 1_000));
+
+        limiter.fall_back_to_static_low();
+        assert_eq!(limiter.test_low_rate(), (100, 1_000));
+        assert!(low.reserve_low(1, 1));
+
+        limiter.set_manual_low_rate(None);
+        assert!(!limiter.is_active());
+        assert!(!low.reserve_low(1, 1));
     }
 
     #[test]
-    fn low_keeps_its_guarantee_during_sustained_high_traffic() {
-        let now = Instant::now();
-        let limiter = limiter_at(now);
-        let mut state = limiter.state.lock();
-        set_demand(&mut state, true, true);
+    fn provider_deactivation_resumes_manual_low_rate() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        limiter.set_manual_low_rate(Some((10, 100)));
+        assert!(limiter.activate(budget(100, 1_000)));
+        limiter.observe(90, 900, false, false);
+        let low = limiter.begin_low().unwrap();
+        assert_ne!(limiter.test_low_rate(), (10, 100));
+        limiter.clear_observation();
 
-        assert_eq!(
-            state.try_reserve(IoClass::High, 80, 800, now),
-            Duration::ZERO
-        );
-        assert_eq!(
-            state.try_reserve(IoClass::Low, 20, 200, now),
-            Duration::ZERO
-        );
+        let (tx, rx) = mpsc::channel();
+        let thread_limiter = Arc::clone(&limiter);
+        let handle = thread::spawn(move || tx.send(low.reserve_low(1, 1)).unwrap());
+        wait_until(|| thread_limiter.test_waited() == [true, true]);
 
-        let next_second = now + Duration::from_secs(1);
-        assert_eq!(
-            state.try_reserve(IoClass::High, 80, 800, next_second),
-            Duration::ZERO
-        );
-        assert_eq!(
-            state.try_reserve(IoClass::Low, 20, 200, next_second),
-            Duration::ZERO
-        );
-    }
+        limiter.deactivate();
 
-    #[test]
-    fn both_dimensions_use_the_later_deadline() {
-        let now = Instant::now();
-        let limiter = limiter_at(now);
-        let mut state = limiter.state.lock();
-        set_demand(&mut state, true, true);
-
-        assert_eq!(
-            state.try_reserve(IoClass::Low, 20, 200, now),
-            Duration::ZERO
-        );
-        assert_eq!(
-            state.try_reserve(IoClass::Low, 1, 20, now),
-            Duration::from_millis(100)
-        );
-    }
-
-    #[test]
-    fn high_is_not_charged_before_a_low_session_exists() {
-        let limiter = limiter_at(Instant::now());
-
-        assert_eq!(limiter.reserve_high(1_000, 10_000), Duration::ZERO);
-    }
-
-    #[test]
-    fn final_low_session_restores_the_high_fast_path() {
-        let now = Instant::now();
-        let limiter = limiter_at(now);
-        let low_a = limiter.begin_low_at(now);
-        let low_b = limiter.begin_low_at(now);
-
-        drop(low_a);
-        assert!(limiter.low_active.load(Ordering::Acquire));
-
-        drop(low_b);
-        assert!(!limiter.low_active.load(Ordering::Acquire));
-        assert_eq!(limiter.reserve_high(1_000, 10_000), Duration::ZERO);
+        assert!(limiter.is_active());
+        assert_eq!(limiter.test_low_rate(), (10, 100));
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        handle.join().unwrap();
     }
 }

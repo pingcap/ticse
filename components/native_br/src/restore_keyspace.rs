@@ -29,7 +29,7 @@ use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
 use engine_traits::ObjectCacheWithHook;
-use file_system::{IoRateLimitMode, IoRateLimiter, IoType};
+use file_system::{IoRateLimiter, IoType};
 use futures::{
     StreamExt,
     stream::{self, FuturesUnordered},
@@ -3077,10 +3077,7 @@ impl BackupCluster {
         table_filter: Option<LoadTableFilterFn>,
     ) -> Result<()> {
         if self.kv_engine.is_none() {
-            let io_rate_limiter =
-                Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
-            io_rate_limiter
-                .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+            let io_rate_limiter = Arc::new(IoRateLimiter::new(true));
             // TODO: enable flow control to avoid OOM during recovery.
             let store_limiter = Arc::new(StoreLimiter::dummy());
 

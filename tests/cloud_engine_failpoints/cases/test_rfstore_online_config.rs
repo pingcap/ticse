@@ -7,6 +7,7 @@ use std::{
 };
 
 use concurrency_manager::ConcurrencyManager;
+use file_system::IoRateLimiter;
 use health_controller::HealthController;
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
@@ -40,12 +41,7 @@ fn test_rfstore_online_config() {
     let test_cfg = new_test_config(dir.path(), 1, 1, 1.0);
     let pd_client = Arc::new(TestPdClient::new(1, false));
     let dfs = Arc::new(TempDirFs::default());
-    let io_rate_limiter = Arc::new(
-        test_cfg
-            .storage
-            .io_rate_limit
-            .build(true /* enable_statistics */),
-    );
+    let io_rate_limiter = Arc::new(IoRateLimiter::new(true));
     let master_key = dfs
         .get_runtime()
         .block_on(test_cfg.security.new_master_key())

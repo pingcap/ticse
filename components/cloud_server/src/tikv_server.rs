@@ -30,9 +30,7 @@ use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_traits::{CF_DEFAULT, CF_WRITE};
-use file_system::{
-    BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
-};
+use file_system::{BytesFetcher, IoRateLimiter, MetricsManager as IoMetricsManager};
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
@@ -419,13 +417,15 @@ impl TikvServer {
         let mut config = cfg_controller.get_current();
         report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
-        let io_rate_limiter = Arc::new(IoRateLimiter::new(
-            IoRateLimitMode::WriteOnly,
-            config.storage.io_rate_limit.strict,
-            true,
-        ));
-        io_rate_limiter
-            .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+        let io_rate_limiter = Arc::new(IoRateLimiter::new(true));
+        if config.storage.io_capacity.enabled {
+            if let Some((iops_per_sec, bytes_per_sec)) =
+                config.storage.io_capacity.fallback_low_rate()
+            {
+                let configured = io_rate_limiter.set_manual_low_rate(iops_per_sec, bytes_per_sec);
+                debug_assert!(configured);
+            }
+        }
         let master_key = dfs
             .get_runtime()
             .block_on(config.security.new_master_key())
@@ -456,6 +456,8 @@ impl TikvServer {
         crate::io_capacity::spawn(
             dfs.get_runtime(),
             config.storage.io_capacity.enabled,
+            config.storage.io_capacity.enabled
+                && config.storage.io_capacity.fallback_low_rate().is_some(),
             io_capacity_data_paths,
             io_capacity_raft_paths,
             io_rate_limiter.clone(),
@@ -1099,7 +1101,6 @@ impl TikvServer {
             Box::new(StorageConfigManager::new(
                 storage.get_engine(),
                 storage.get_concurrency_manager(),
-                self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
                 storage.get_runtime_config(),
                 self.config.storage.use_separated_scheduler_pool,

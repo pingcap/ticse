@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use file_system::IoType;
 use kvengine::{
     ShardMeta,
     table::{
@@ -3196,6 +3197,19 @@ fn test_preprocess_restore_shard_respects_scene() {
                 );
                 assert!(!ctx.raft_wb.is_empty(), "{}", case_name);
                 assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
+                let expected_io_type = if case_name == "online" {
+                    IoType::ReplicaMovement
+                } else {
+                    IoType::Replication
+                };
+                match ctx.apply_msgs.msgs.last() {
+                    Some(ApplyMsg::PrepareChangeSet { io_type, .. }) => {
+                        assert_eq!(*io_type, expected_io_type, "{case_name}");
+                    }
+                    other => {
+                        panic!("{} unexpected apply message: {:?}", case_name, other);
+                    }
+                }
                 assert_eq!(
                     preprocess_ref.shard_meta.as_ref().unwrap().data_sequence,
                     entry_index,

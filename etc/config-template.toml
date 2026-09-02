@@ -456,24 +456,19 @@
 # hard-pending-compaction-bytes-limit = "1024GB"
 
 [storage.io-capacity]
-## Periodically publish cloud-reported disk and instance I/O capacity.
+## Discover cloud-reported disk and instance I/O capacity. Automatic Low
+## replica-movement pacing uses sampled block-device I/O and an internal safety target;
+## all other I/O is observed but admitted immediately.
 ## This setting requires a restart.
 # enabled = true
 
-[storage.io-rate-limit]
-## Maximum I/O bytes that this server can write to or read from disk (determined by mode)
-## in one second. Internally it prefers throttling background operations over foreground
-## ones. This value should be set to the disk's optimal IO bandwidth, e.g. maximum IO
-## bandwidth specified by cloud disk vendors.
-##
-## When set to zero, disk IO operations are not limited.
-# max-bytes-per-sec = "0MB"
+## Optional fixed Low rate used per physical DATA device while provider
+## capacity is unavailable. These are final admission rates: the automatic 90%
+## target and 15% Low share are not applied again. Configure both dimensions or
+## leave both at zero. Multiple DATA devices each receive this rate.
+# fallback-low-iops = 0
+# fallback-low-bytes-per-sec = "0MB"
 
-## Determine which types of IO operations are counted and restrained below threshold.
-## Three different modes are: write-only, read-only, all-io.
-##
-## Only write-only mode is supported for now.
-# mode = "write-only"
 
 [pd]
 ## PD endpoints.

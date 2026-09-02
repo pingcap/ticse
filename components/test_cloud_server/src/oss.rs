@@ -21,7 +21,7 @@ use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use engine_traits::ListObjectContent;
-use file_system::{IoOp, IoRateLimitMode, IoRateLimiter, IoType};
+use file_system::FixedByteRateLimiter;
 use filetime::FileTime;
 use futures::{StreamExt, TryStreamExt, future::ok};
 use glob::glob;
@@ -56,9 +56,6 @@ struct MultipartUploadState {
 // creating hundreds of mock-server threads across parallel test processes.
 const OSS_SERVER_THREADS: usize = 16;
 
-const READ_IO_TYPE: IoType = IoType::ForegroundRead;
-const WRITE_IO_TYPE: IoType = IoType::ForegroundWrite;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct InitiateMultipartUploadResult {
@@ -91,8 +88,8 @@ struct ServiceContext {
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
-    read_limiter: Arc<IoRateLimiter>,
-    write_limiter: Arc<IoRateLimiter>,
+    read_limiter: Arc<FixedByteRateLimiter>,
+    write_limiter: Arc<FixedByteRateLimiter>,
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns HTTP 429 (Too Many Requests).
     throttle_count: Arc<AtomicU32>,
@@ -261,8 +258,8 @@ pub struct ObjectStorageService {
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
-    read_limiter: Arc<IoRateLimiter>,
-    write_limiter: Arc<IoRateLimiter>,
+    read_limiter: Arc<FixedByteRateLimiter>,
+    write_limiter: Arc<FixedByteRateLimiter>,
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns 429.
     throttle_count: Arc<AtomicU32>,
@@ -288,8 +285,8 @@ impl ObjectStorageService {
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
             as_if_date: Arc::new(Mutex::new(None)),
-            read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
-            write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
+            read_limiter: Arc::new(FixedByteRateLimiter::new(0)),
+            write_limiter: Arc::new(FixedByteRateLimiter::new(0)),
             fail_all: Arc::new(AtomicBool::new(false)),
             throttle_count: Default::default(),
             copy_error_count: Default::default(),
@@ -393,34 +390,28 @@ impl ObjectStorageService {
 
     // Set rate as `0` to disable rate limit.
     pub fn set_max_read_bytes_per_sec(&self, rate: usize) {
-        self.read_limiter.set_io_rate_limit(rate);
+        self.read_limiter.set_bytes_per_sec(rate);
     }
 
     // Set rate as `0` to disable rate limit.
     pub fn set_max_write_bytes_per_sec(&self, rate: usize) {
-        self.write_limiter.set_io_rate_limit(rate);
+        self.write_limiter.set_bytes_per_sec(rate);
     }
 
-    pub fn read_limiter(&self) -> Arc<IoRateLimiter> {
+    pub fn read_limiter(&self) -> Arc<FixedByteRateLimiter> {
         self.read_limiter.clone()
     }
 
-    pub fn write_limiter(&self) -> Arc<IoRateLimiter> {
+    pub fn write_limiter(&self) -> Arc<FixedByteRateLimiter> {
         self.write_limiter.clone()
     }
 
     pub fn read_bytes_stats(&self) -> usize {
-        self.read_limiter
-            .statistics()
-            .unwrap()
-            .fetch(READ_IO_TYPE, IoOp::Read)
+        self.read_limiter.consumed_bytes()
     }
 
     pub fn written_bytes_stats(&self) -> usize {
-        self.write_limiter
-            .statistics()
-            .unwrap()
-            .fetch(WRITE_IO_TYPE, IoOp::Write)
+        self.write_limiter.consumed_bytes()
     }
 
     fn make_file_path(store_path: &Path, uri: &str) -> PathBuf {
@@ -469,19 +460,9 @@ impl ObjectStorageService {
         let mut total_len = 0;
         while let Some(chunk) = body.next().await {
             let chunk = chunk?;
-            let mut remains = chunk.len();
-            total_len += remains;
-            let mut pos = 0;
-            while remains > 0 {
-                let allowed = ctx
-                    .write_limiter
-                    .async_request(WRITE_IO_TYPE, IoOp::Write, remains)
-                    .await;
-                file.write_all(&chunk.slice(pos..pos + allowed))
-                    .context("write_all")?;
-                pos += allowed;
-                remains -= allowed;
-            }
+            total_len += chunk.len();
+            ctx.write_limiter.async_consume(chunk.len()).await;
+            file.write_all(&chunk).context("write_all")?;
         }
         drop(file);
         fs::rename(&tmp_file_path, &file_path).context("rename")?;
@@ -616,19 +597,10 @@ impl ObjectStorageService {
             if start > 0 {
                 file.seek(SeekFrom::Start(start)).context("seek")?;
             }
-            let mut remains = (end - start) as usize;
-            let mut pos = 0;
-            let mut buf = vec![0; remains];
-            while remains > 0 {
-                let allowed = ctx
-                    .read_limiter
-                    .async_request(READ_IO_TYPE, IoOp::Read, remains)
-                    .await;
-                file.read_exact(&mut buf[pos..pos + allowed])
-                    .context("read_exact")?;
-                pos += allowed;
-                remains -= allowed;
-            }
+            let read_len = (end - start) as usize;
+            let mut buf = vec![0; read_len];
+            ctx.read_limiter.async_consume(read_len).await;
+            file.read_exact(&mut buf).context("read_exact")?;
 
             info!(
                 "handle_get_object: file_path {}, len {}, range [{:?}, {:?}), takes {:?}",

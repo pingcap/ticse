@@ -22,7 +22,7 @@ typedef enum {
   Gc,
   Import,
   Export,
-  NewPeerSnapshot,
+  ReplicaMovement,
 } io_type;
 
 struct info_t {
@@ -48,7 +48,7 @@ BPF_HISTOGRAM(load_balance_read_latency, int, 25);
 BPF_HISTOGRAM(gc_read_latency, int, 25);
 BPF_HISTOGRAM(import_read_latency, int, 25);
 BPF_HISTOGRAM(export_read_latency, int, 25);
-BPF_HISTOGRAM(new_peer_snapshot_read_latency, int, 25);
+BPF_HISTOGRAM(replica_movement_read_latency, int, 25);
 
 BPF_HISTOGRAM(other_write_latency, int, 25);
 BPF_HISTOGRAM(foreground_read_write_latency, int, 25);
@@ -61,7 +61,7 @@ BPF_HISTOGRAM(load_balance_write_latency, int, 25);
 BPF_HISTOGRAM(gc_write_latency, int, 25);
 BPF_HISTOGRAM(import_write_latency, int, 25);
 BPF_HISTOGRAM(export_write_latency, int, 25);
-BPF_HISTOGRAM(new_peer_snapshot_write_latency, int, 25);
+BPF_HISTOGRAM(replica_movement_write_latency, int, 25);
 
 // cache PID by req
 int trace_req_start(struct pt_regs *ctx, struct request *req) {
@@ -212,11 +212,11 @@ int trace_req_completion(struct pt_regs *ctx, struct request *req) {
       export_read_latency.increment(bpf_log2l(delta));
     }
     break;
-  case NewPeerSnapshot:
+  case ReplicaMovement:
     if (rwflag == 1) {
-      new_peer_snapshot_write_latency.increment(bpf_log2l(delta));
+      replica_movement_write_latency.increment(bpf_log2l(delta));
     } else {
-      new_peer_snapshot_read_latency.increment(bpf_log2l(delta));
+      replica_movement_read_latency.increment(bpf_log2l(delta));
     }
     break;
   }

@@ -2,17 +2,12 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! Storage online config manager.
 
-use std::{
-    convert::TryInto,
-    sync::{Arc, Mutex},
-};
+use std::{convert::TryInto, sync::Mutex};
 
 use concurrency_manager::ConcurrencyManager;
-use file_system::{IoPriority, IoRateLimiter, IoType};
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
-use strum::IntoEnumIterator;
 use tikv_kv::Engine;
-use tikv_util::config::{ReadableDuration, ReadableSize};
+use tikv_util::config::ReadableDuration;
 
 use crate::storage::{
     TxnScheduler,
@@ -23,7 +18,6 @@ use crate::storage::{
 pub struct StorageConfigManager<E: Engine, L: LockManager> {
     engine: Mutex<E>,
     concurrency_manager: ConcurrencyManager,
-    io_rate_limiter: Arc<IoRateLimiter>,
     scheduler: Mutex<TxnScheduler<E, L>>,
     runtime_config: StorageRuntimeConfig,
     // whether scheduler worker pool shares unified read pool.
@@ -34,7 +28,6 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
     pub fn new(
         engine: E,
         concurrency_manager: ConcurrencyManager,
-        io_rate_limiter: Arc<IoRateLimiter>,
         scheduler: TxnScheduler<E, L>,
         runtime_config: StorageRuntimeConfig,
         use_separated_scheduler_pool: bool,
@@ -42,7 +35,6 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
         StorageConfigManager {
             engine: Mutex::new(engine),
             concurrency_manager,
-            io_rate_limiter,
             scheduler: Mutex::new(scheduler),
             runtime_config,
             use_separated_scheduler_pool,
@@ -73,20 +65,6 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             }
         } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
             // TODO: support OnlineConfig for kvengine's flow_control
-        }
-        if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
-            if let Some(limit) = io_rate_limit.remove("max_bytes_per_sec") {
-                let limit: ReadableSize = limit.into();
-                self.io_rate_limiter.set_io_rate_limit(limit.0 as usize);
-            }
-
-            for t in IoType::iter() {
-                if let Some(priority) = io_rate_limit.remove(&(t.as_str().to_owned() + "_priority"))
-                {
-                    let priority: IoPriority = priority.try_into()?;
-                    self.io_rate_limiter.set_io_priority(t, priority);
-                }
-            }
         }
         if let Some(v) = change.get("scheduler_worker_pool_size") {
             if self.use_separated_scheduler_pool {
@@ -158,6 +136,8 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::config::ReadableSize;
+
     use super::*;
     use crate::{
         config::{ConfigController, Module, TikvConfig},
@@ -183,7 +163,6 @@ mod tests {
         let mut mgr = StorageConfigManager::new(
             storage.get_engine(),
             storage.get_concurrency_manager(),
-            Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
             storage.get_runtime_config(),
             false,
@@ -242,7 +221,6 @@ mod tests {
             Box::new(StorageConfigManager::new(
                 storage.get_engine(),
                 storage.get_concurrency_manager(),
-                Arc::new(IoRateLimiter::new_for_test()),
                 scheduler.clone(),
                 storage.get_runtime_config(),
                 use_separated_scheduler_pool,

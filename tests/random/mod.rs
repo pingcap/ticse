@@ -486,7 +486,7 @@ pub(crate) fn spawn_oss_chaos(
     running: Running,
 ) -> JoinHandle<()> {
     let write_limiter = oss.write_limiter();
-    let origin_rate = write_limiter.get_io_rate_limit();
+    let origin_rate = write_limiter.bytes_per_sec();
     let rates = [
         origin_rate / 10,
         origin_rate / 4,
@@ -501,11 +501,11 @@ pub(crate) fn spawn_oss_chaos(
             thread::sleep(Duration::from_secs(interval_secs));
 
             let rate = *rates.choose(&mut rng).unwrap();
-            write_limiter.set_io_rate_limit(rate);
+            write_limiter.set_bytes_per_sec(rate);
             info!("spawn_oss_chao: set write rate {} bytes/sec", rate);
         }
 
-        write_limiter.set_io_rate_limit(origin_rate);
+        write_limiter.set_bytes_per_sec(origin_rate);
     })
 }
 

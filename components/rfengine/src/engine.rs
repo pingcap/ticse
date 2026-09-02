@@ -23,7 +23,7 @@ use api_version::ApiV2;
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
 use chrono::Utc;
-use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
+use file_system::{FixedByteRateLimiter, open_direct_file};
 use futures::{Future, FutureExt};
 use kvengine::dfs::Dfs;
 use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
@@ -327,9 +327,9 @@ impl RfEngineCore {
                     None
                 };
             let compact_rate_limiter = if cfg.enable_compact_rate_limiter {
-                let rate_limiter =
-                    Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, false));
-                rate_limiter.set_io_rate_limit(cfg.compact_bytes_per_sec.0 as usize);
+                let rate_limiter = Arc::new(FixedByteRateLimiter::new(
+                    cfg.compact_bytes_per_sec.0 as usize,
+                ));
                 Some(rate_limiter)
             } else {
                 None

@@ -1936,20 +1936,6 @@ def IOBreakdown() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="IO threshold",
-                description="The threshold of disk IOs per priority",
-                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
-                targets=[
-                    target(
-                        expr=expr_avg(
-                            "tikv_rate_limiter_max_bytes_per_sec",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
                 title="Rate Limiter Request Wait Duration",
                 description="IO rate limiter request wait duration.",
                 yaxes=yaxes(left_format=UNITS.SECONDS),

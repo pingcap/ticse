@@ -14,7 +14,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use file_system::IoRateLimiter;
+use file_system::FixedByteRateLimiter;
 use kvengine::dfs::Dfs;
 use rfenginepb::StoreBackupMeta;
 use slog_global::{error, info};
@@ -151,7 +151,7 @@ impl ServiceWorker {
         lightweight_backup: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)>,
         lightweight: Arc<AtomicBool>,
         healthy: Healthy,
-        compact_rate_limiter: Option<Arc<IoRateLimiter>>,
+        compact_rate_limiter: Option<Arc<FixedByteRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
