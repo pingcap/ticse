@@ -1102,7 +1102,10 @@ Message drop reasons.
 - Stale or missing region epoch.
 - Tombstone peers or stale peer ids.
 - Blacklist filters.
-- Paused or full transport channels (backpressure).
+- Bounded raft-message queue pressure in the main router channel. This drop
+  path is intentionally limited to `PeerMsg::RaftMessage` and increments both
+  `tikv_rfstore_router_raft_message_dropped_total{type="full"}` and the
+  compatibility metric `tikv_channel_full_total{type="normal"}`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
@@ -1219,6 +1222,8 @@ Why some defaults differ from upstream raftstore.
 rfstore uses metrics to capture performance and health.
 
 Key rfstore specific metrics.
+- `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
+  the shared `tikv_util` response-construction metric.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.

@@ -73,6 +73,7 @@ use tikv_util::{
     cpu_observe::CpuObserveFuture,
     deadline::set_deadline_exceeded_busy_error,
     memory::{MemoryQuota, OwnedAllocated},
+    metrics::{ServerIsBusyType, new_server_is_busy},
     quota_limiter::QuotaLimiter,
     store::find_peer,
     sys::SysQuota,
@@ -2690,11 +2691,13 @@ macro_rules! make_error_response_common {
             }
             Error::MaxPendingTasksExceeded => {
                 $tag = "max_pending_tasks_exceeded";
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason($e.to_string());
+                let reason = $e.to_string();
                 let mut errorpb = errorpb::Error::default();
-                errorpb.set_message($e.to_string());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_message(reason.clone());
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::CoprocessorMaxPendingTasks,
+                    reason,
+                ));
                 $resp.set_region_error(errorpb);
             }
             Error::OverloadProtection(_) => {
@@ -2717,20 +2720,24 @@ macro_rules! make_error_response_common {
             }
             Error::CpuThrottled(_) => {
                 $tag = "cpu_throttled";
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason($e.to_string());
+                let reason = $e.to_string();
                 let mut errorpb = errorpb::Error::default();
-                errorpb.set_message($e.to_string());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_message(reason.clone());
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::CoprocessorCpuThrottled,
+                    reason,
+                ));
                 $resp.set_region_error(errorpb);
             }
             Error::MemoryQuotaExceeded => {
                 $tag = "memory_quota_exceeded";
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason($e.to_string());
+                let reason = $e.to_string();
                 let mut errorpb = errorpb::Error::default();
-                errorpb.set_message($e.to_string());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_message(reason.clone());
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::CoprocessorMemoryQuota,
+                    reason,
+                ));
                 $resp.set_region_error(errorpb);
             }
             Error::Other(_) => {
@@ -2787,11 +2794,13 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::MaxPendingTasksExceeded => {
             tag = "max_pending_tasks_exceeded";
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(e.to_string());
+            let reason = e.to_string();
             let mut errorpb = errorpb::Error::default();
-            errorpb.set_message(e.to_string());
-            errorpb.set_server_is_busy(server_is_busy_err);
+            errorpb.set_message(reason.clone());
+            errorpb.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CoprocessorMaxPendingTasks,
+                reason,
+            ));
             resp.set_region_error(errorpb);
         }
         Error::OverloadProtection(_) => {
@@ -2808,11 +2817,13 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::CpuThrottled(_) => {
             tag = "cpu_throttled";
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(e.to_string());
+            let reason = e.to_string();
             let mut errorpb = errorpb::Error::default();
-            errorpb.set_message(e.to_string());
-            errorpb.set_server_is_busy(server_is_busy_err);
+            errorpb.set_message(reason.clone());
+            errorpb.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CoprocessorCpuThrottled,
+                reason,
+            ));
             resp.set_region_error(errorpb);
         }
         Error::Other(_) => {
@@ -2825,11 +2836,13 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::MemoryQuotaExceeded => {
             tag = "memory_quota_exceeded";
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(e.to_string());
+            let reason = e.to_string();
             let mut errorpb = errorpb::Error::default();
-            errorpb.set_message(e.to_string());
-            errorpb.set_server_is_busy(server_is_busy_err);
+            errorpb.set_message(reason.clone());
+            errorpb.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CoprocessorMemoryQuota,
+                reason,
+            ));
             resp.set_region_error(errorpb);
         }
     };

@@ -7,7 +7,11 @@ use error_code::{self, ErrorCode, ErrorCodeExt};
 use kvproto::{errorpb, metapb, raft_serverpb};
 use protobuf::ProtobufError;
 use thiserror::Error;
-use tikv_util::{codec, deadline::DeadlineError};
+use tikv_util::{
+    codec,
+    deadline::DeadlineError,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 
 use super::coprocessor::Error as CopError;
 
@@ -212,9 +216,10 @@ impl From<Error> for errorpb::Error {
                     .set_region_id(region_id);
             }
             Error::Transport(DiscardReason::Full) => {
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason(RAFTSTORE_IS_BUSY.to_owned());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::Raftstore,
+                    RAFTSTORE_IS_BUSY,
+                ));
             }
             Error::Engine(engine_traits::Error::NotInRange {
                 key,
