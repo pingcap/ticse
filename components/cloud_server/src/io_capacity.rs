@@ -471,7 +471,7 @@ fn spawn_device_io_sampler(
         let mut previous = HashMap::<u64, (BlockIoCounters, Instant)>::new();
         let mut rates = HashMap::<u64, DeviceIoRate>::new();
         let mut failures = SamplingFailures::default();
-        let mut pending_round = None;
+        let mut pending_round: Option<tokio::task::JoinHandle<DeviceIoSampleRound>> = None;
         let mut interval = tokio::time::interval(DEVICE_IO_SAMPLE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sampler_unavailable = false;
