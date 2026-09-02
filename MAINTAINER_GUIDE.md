@@ -1029,6 +1029,9 @@ rfengine failures:
 - WAL corruption in non-last file implies storage corruption or mis-rotation.
 - Async WAL corruption is tolerated; sync WAL is authoritative.
 - Persistent compaction lag leads to WAL write throttling.
+- rfstore now self-terminates when a dedicated sync-WAL probe stays stuck past
+  `raftstore.disk-hang-timeout`; recent successful WAL persists veto that
+  signal to avoid killing a store that is still making sync-backed progress.
 
 kvengine failures:
 - ChangeSet apply errors usually indicate stale metadata or version mismatch.
@@ -1065,6 +1068,14 @@ Key rfstore signals:
 - Raft ready batching and persistence timing indicate IO pressure.
 - `tikv_rfstore_router_raft_message_dropped_total{type=full}` indicates pressure in the
   main router -> raft worker queue when raft-message backlog is being bounded.
+- `tikv_channel_full_total{type=normal}` preserves the cross-engine channel-full
+  signal for that same bounded peer-sender rejection.
+
+Cross-component error signals:
+- Every `ServerIsBusy` response intended for a client is constructed with
+  `tikv_util::metrics::new_server_is_busy`, which records
+  `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
+  detail rather than complete response totals.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.

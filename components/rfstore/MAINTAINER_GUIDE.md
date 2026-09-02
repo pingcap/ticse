@@ -1186,12 +1186,33 @@ Message drop reasons.
 - Blacklist filters.
 - Paused or full transport channels (backpressure).
 - Bounded raft-message queue pressure in the main router channel. This drop
-  path is intentionally limited to `PeerMsg::RaftMessage` and should be
-  diagnosed with `tikv_rfstore_router_raft_message_dropped_total`.
+  path is intentionally limited to `PeerMsg::RaftMessage` and increments both
+  `tikv_rfstore_router_raft_message_dropped_total{type="full"}` and the
+  compatibility metric `tikv_channel_full_total{type="normal"}`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
 - Explicit counters and logs help diagnose unexpected drops.
+- rfstore also treats a stuck rfengine sync-WAL probe as a fatal zombie-store
+  condition.
+- Without a secondary WAL, all fail-fast targets share one probe thread. With
+  a secondary WAL, both sync WAL dirs are probed serially on one WAL thread,
+  while raft-data and kv targets share a second thread. Successful sync-WAL
+  persistence from either the main or idle Raft worker vetoes either WAL probe
+  because either writer can preserve availability.
+- When kvengine local dirs live on mounts independent from rfengine, rfstore
+  also probes those kv dirs separately with a write+sync pattern, and only
+  accepts recent same-dir local publish progress as a veto.
+- Fail-fast target wiring is intentionally symmetric at the monitor boundary:
+  each target carries a probe kind, probe dir, and an optional recent-progress
+  veto timestamp. The timestamp source itself is still target-specific:
+  raft WAL uses successful main/idle Raft persistence, kv uses same-dir local
+  temp-file publish progress, and raft data uses successful async WAL sync.
+- A target cannot trigger fail-fast until its synthetic probe has succeeded at
+  least once. Disabling and re-enabling the monitor clears that eligibility, so
+  stale success or failure state cannot cross the disabled period.
+- Instead of attempting graceful shutdown, the fail-fast monitor panics so the
+  panic hook can terminate the process promptly.
 
 ## Stale peer handling and membership safety
 rfstore contains logic to avoid resurrecting stale peers.
@@ -1265,6 +1286,10 @@ Split and merge behavior.
 - `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
+- `disk_hang_timeout` controls rfstore fail-fast on stuck local sync-backed IO.
+  `0s` disables it explicitly, any other value must be `>= 30s`, and it is
+  online configurable because the monitor re-reads the live config on each
+  probe/check loop.
 
 Peer idling and cold regions.
 - `cold_region.policy` is `disabled`, `enable-follower`, or `enabled`.
@@ -1304,6 +1329,8 @@ Why some defaults differ from upstream raftstore.
 rfstore uses metrics to capture performance and health.
 
 Key rfstore specific metrics.
+- `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
+  the shared `tikv_util` response-construction metric.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.
@@ -1338,11 +1365,17 @@ Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.
 - IO worker logs slow raft db writes and large batch sizes.
 - Raft worker logs slow batch loops with top slow peers.
+- `tikv_rfstore_disk_probe_duration_seconds` tracks fail-fast probe latency for
+  the raft WAL mount, the rfengine data mount when different, and independent
+  kvengine local dirs.
 
 How to use these metrics.
 - A high idle peer count with low throughput can be normal.
 - Repeated slow raft ready logs often indicate expensive preprocessing or IO backpressure.
 - Spikes in lock cache metrics can hint at transaction or lock cleanup issues.
+- Repeated fail-fast veto logs mean the direct disk probe looks bad but recent
+  sync-backed work is still completing for that target or redundant WAL group,
+  so the node has not yet crossed the "no forward progress" threshold.
 
 ## Detailed event sequences
 This section provides step by step flows for complex operations.

@@ -554,6 +554,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_inherit_last_change_info_from_lock() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
 
@@ -583,6 +584,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_2pc_with_txn_source() {
         for source in [0x1, 0x85] {
             let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -599,6 +601,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_commit_rollback_pessimistic_lock() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
 
