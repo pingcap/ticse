@@ -898,10 +898,8 @@ impl EngineCore {
         for shard in shards_to_resync {
             self.update_keyspace_shard_registry_locked(&shard, None);
         }
-        for shard_id in &removed_ids {
-            self.encryption_key_manager
-                .deregister_current_key_for_shard(*shard_id);
-        }
+        self.encryption_key_manager
+            .deregister_current_keys_for_shards(&removed_ids);
         Some(removed_ids)
     }
 

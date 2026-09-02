@@ -1464,7 +1464,8 @@ impl EncryptionKeyManager {
                 data_key_id: k.get_key_id()?,
                 unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
             },
-        )
+        );
+        Ok(())
     }
 
     /// Registers the current encryption key state used by a shard (region).
@@ -1492,30 +1493,40 @@ impl EncryptionKeyManager {
             })?,
             unencrypted: false,
         };
-        self.register_current_key_ref_for_shard_inner(shard_id, registered_ref)
+        self.register_current_key_ref_for_shard_inner(shard_id, registered_ref);
+        Ok(())
     }
 
     fn register_current_key_ref_for_shard_inner(
         &self,
         shard_id: u64,
         key_state: EncryptionKeyRef,
-    ) -> Result<()> {
+    ) -> bool {
         let keyspace_id = key_state.keyspace_id;
-        match self
-            .shard_to_current_key
-            .insert(shard_id, key_state.clone())
-        {
-            Some(previous) if previous.keyspace_id == keyspace_id => {}
-            Some(previous) => {
-                if self.decrement_keyspace_active_shard_count(previous.keyspace_id) {
-                    self.clear_master_key_cache_for_inactive_keyspace(previous.keyspace_id);
+        let previous_keyspace_id = match self.shard_to_current_key.entry(shard_id) {
+            Entry::Occupied(mut entry) => {
+                if entry.get() == &key_state {
+                    return false;
+                }
+                Some(entry.insert(key_state).keyspace_id)
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(key_state);
+                None
+            }
+        };
+        match previous_keyspace_id {
+            Some(previous_keyspace_id) if previous_keyspace_id == keyspace_id => {}
+            Some(previous_keyspace_id) => {
+                if self.decrement_keyspace_active_shard_count(previous_keyspace_id) {
+                    self.clear_master_key_cache_for_inactive_keyspace(previous_keyspace_id);
                 }
                 self.increment_keyspace_active_shard_count(keyspace_id);
             }
             None => self.increment_keyspace_active_shard_count(keyspace_id),
         }
         self.update_encryption_stats();
-        Ok(())
+        true
     }
 
     /// Returns the current encryption key for the given shard, if available.
@@ -1551,12 +1562,30 @@ impl EncryptionKeyManager {
 
     /// Deregisters the encryption key associated with a shard.
     pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
+        if self.deregister_current_key_for_shard_inner(shard_id) {
+            self.update_encryption_stats();
+        }
+    }
+
+    /// Deregisters the encryption keys associated with a batch of shards.
+    pub fn deregister_current_keys_for_shards(&self, shard_ids: &[u64]) {
+        let mut changed = false;
+        for shard_id in shard_ids {
+            changed |= self.deregister_current_key_for_shard_inner(*shard_id);
+        }
+        if changed {
+            self.update_encryption_stats();
+        }
+    }
+
+    fn deregister_current_key_for_shard_inner(&self, shard_id: u64) -> bool {
         if let Some((_, key_ref)) = self.shard_to_current_key.remove(&shard_id) {
             if self.decrement_keyspace_active_shard_count(key_ref.keyspace_id) {
                 self.clear_master_key_cache_for_inactive_keyspace(key_ref.keyspace_id);
             }
-            self.update_encryption_stats();
+            return true;
         }
+        false
     }
 
     fn increment_keyspace_active_shard_count(&self, keyspace_id: u32) {
@@ -3498,6 +3527,76 @@ mod tests {
             .register_current_key_for_shard(9, encryption_key)
             .expect_err("missing keyspace id should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_register_current_key_ref_for_shard_skips_unchanged_state() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mgr = EncryptionKeyManager::new_for_test();
+        let initial = EncryptionKeyRef {
+            keyspace_id: 42,
+            data_key_id: 1,
+            unencrypted: false,
+        };
+
+        assert!(mgr.register_current_key_ref_for_shard_inner(7, initial.clone()));
+        assert!(!mgr.register_current_key_ref_for_shard_inner(7, initial));
+        assert_eq!(*mgr.keyspace_active_shard_counts.get(&42).unwrap(), 1);
+
+        let rotated = EncryptionKeyRef {
+            keyspace_id: 42,
+            data_key_id: 2,
+            unencrypted: false,
+        };
+        assert!(mgr.register_current_key_ref_for_shard_inner(7, rotated.clone()));
+        assert_eq!(mgr.shard_to_current_key.get(&7).unwrap().value(), &rotated);
+        assert_eq!(*mgr.keyspace_active_shard_counts.get(&42).unwrap(), 1);
+
+        let unencrypted = EncryptionKeyRef {
+            keyspace_id: 42,
+            data_key_id: 2,
+            unencrypted: true,
+        };
+        assert!(mgr.register_current_key_ref_for_shard_inner(7, unencrypted));
+        assert!(mgr.shard_to_current_key.get(&7).unwrap().unencrypted);
+        assert_eq!(*mgr.keyspace_active_shard_counts.get(&42).unwrap(), 1);
+
+        let moved = EncryptionKeyRef {
+            keyspace_id: 43,
+            data_key_id: 3,
+            unencrypted: false,
+        };
+        assert!(mgr.register_current_key_ref_for_shard_inner(7, moved));
+        assert!(!mgr.keyspace_active_shard_counts.contains_key(&42));
+        assert_eq!(*mgr.keyspace_active_shard_counts.get(&43).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_deregister_current_keys_for_shards_updates_all_registry_state() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mgr = EncryptionKeyManager::new_for_test();
+        for (shard_id, keyspace_id) in [(1, 10), (2, 10), (3, 20)] {
+            assert!(mgr.register_current_key_ref_for_shard_inner(
+                shard_id,
+                EncryptionKeyRef {
+                    keyspace_id,
+                    data_key_id: shard_id as u32,
+                    unencrypted: false,
+                },
+            ));
+        }
+
+        mgr.deregister_current_keys_for_shards(&[1, 999, 2]);
+
+        assert!(!mgr.shard_to_current_key.contains_key(&1));
+        assert!(!mgr.shard_to_current_key.contains_key(&2));
+        assert!(mgr.shard_to_current_key.contains_key(&3));
+        assert!(!mgr.keyspace_active_shard_counts.contains_key(&10));
+        assert_eq!(*mgr.keyspace_active_shard_counts.get(&20).unwrap(), 1);
     }
 
     #[test]
