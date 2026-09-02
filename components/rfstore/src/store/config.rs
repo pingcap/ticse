@@ -940,7 +940,7 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             enable_raft_log_export: false,
-            raft_log_export_segment_size: ReadableSize::mb(256),
+            raft_log_export_segment_size: ReadableSize::mb(200),
             raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
             raft_log_export_max_bytes_per_baseline: None,
             cold_region: ColdRegionConfig::default(),

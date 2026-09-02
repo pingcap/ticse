@@ -503,17 +503,20 @@ Optional committed-log export.
   committed-log backup explicitly publishes the current partial group.
 - A committed-log backup request names Regions by ID and range version;
   membership-only epoch changes do not invalidate it. `ExportCommittedLogs`
-  resolves every matching local Peer and exports through its current Raft
-  commit index before publishing the partial segment. If a publish is already
-  active and this operation stages another partial segment, its callback waits
-  for that segment to be published and accepted by its owning Peer as well. The
-  response returns only requested states that still match their ID and range
-  version and reached their current commit index.
+  resolves every matching local Peer, captures one Raft commit index after the
+  coordinator obtained `backup_ts`, and exports through that captured index
+  before publishing the partial segment. If a publish is already active and
+  this operation stages another partial segment, its callback waits for that
+  segment to be published and accepted by its owning Peer as well. The response
+  validates the captured index, Region ID, and range version. It must not read a
+  newer commit index after export or require the Region log to become idle.
+  Adding another completion condition requires explicit approval from a
+  non-agent developer.
 - Region preparation runs serially on the export worker. Segment and data-file
   PUTs run as an async DFS job, so neither path blocks the Raft loop.
 - Segment objects are garbage-collected by an external service. The exporter
   does not own their GC lifecycle.
-- `raft_log_export_segment_size` is restart-only and defaults to 256 MiB.
+- `raft_log_export_segment_size` is restart-only and defaults to 200 MiB.
   After the immutable PUT succeeds, the worker sends each completed
   `RegionExportState` to the exact Peer and waits for its reply. The Peer owns
   lifecycle and monotonicity checks, then stores the state as opaque rfengine

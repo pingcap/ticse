@@ -392,15 +392,18 @@ temporary rfengine:
   not request committed-log export or return export positions.
 - A committed-log backup scans one exact Region tree from PD, groups Regions by
   their reported leader Store, and requests each Region with its ID and range
-  version. A Store exports each matching Region through its current Raft commit
-  index, publishes the partial segment, and returns only states that reached
-  their current commit index. Membership-only epoch changes do not invalidate
-  the request.
+  version. A Store captures one Raft commit index after the coordinator obtained
+  `backup_ts`, exports through that index, and publishes the partial segment.
+  Normal commit progress after that capture does not invalidate the result; the
+  backup never requires Region logs to become idle. Membership-only epoch
+  changes do not invalidate the request. Adding another completion condition
+  requires explicit approval from a non-agent developer.
 - The coordinator retains completed range coverage. If a Store omits Regions,
   it rescans PD and exports only current Regions overlapping the remaining
-  gaps. A merge can replace an overlapping completed state; incompatible
-  overlaps force a full-range refresh. The manifest is published only after the
-  collected states select one exact, gap-free Region tree.
+  gaps. A returned Region from a new topology replaces only previously collected
+  states that overlap its range, so later retries remain limited to uncovered
+  ranges. The manifest is published only after the collected states select one
+  exact, gap-free Region tree.
 - Restore reads only that committed-log meta. The region manifest directly
   preserves each selected `RegionExportState`, including its embedded baseline,
   segment range, replay ceiling, and per-Region object dependencies. Restore

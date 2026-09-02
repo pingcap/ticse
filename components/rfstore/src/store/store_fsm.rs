@@ -1805,20 +1805,22 @@ impl<'a> StoreMsgHandler<'a> {
                 self.on_get_region_by_id(region_id, callback);
             }
             StoreMsg::ExportCommittedLogs { regions, callback } => {
+                let advances =
+                    committed_log_export_advances(&self.ctx.global.engines.raft, &regions);
                 let Some(scheduler) = &self.ctx.global.raft_log_export_scheduler else {
                     callback(load_committed_log_export_states(
                         &self.ctx.global.engines.raft,
                         &regions,
+                        &advances,
                     ));
                     return apply_region;
                 };
-                let advances =
-                    committed_log_export_advances(&self.ctx.global.engines.raft, &regions);
+                let completion_advances = advances.clone();
                 let raft = self.ctx.global.engines.raft.clone();
                 let export_callback = Box::new(move |result: crate::Result<()>| {
-                    callback(
-                        result.and_then(|()| load_committed_log_export_states(&raft, &regions)),
-                    );
+                    callback(result.and_then(|()| {
+                        load_committed_log_export_states(&raft, &regions, &completion_advances)
+                    }));
                 });
                 let task = RaftLogExportTask::ExportCommittedLogs(advances, export_callback);
                 if let Err(err) = scheduler.schedule_force(task) {

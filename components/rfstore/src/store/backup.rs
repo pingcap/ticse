@@ -90,10 +90,11 @@ pub(crate) fn committed_log_export_advances(
 }
 
 /// Returns requested Region states that still match their ID and range version
-/// and have reached the current committed Raft log position.
+/// and have reached the commit positions captured for this request.
 pub(crate) fn load_committed_log_export_states(
     raft: &rfengine::RfEngine,
     requested_regions: &[CommittedLogBackupRegion],
+    advances: &[ExportAdvance],
 ) -> Result<Vec<rfenginepb::RegionExportState>> {
     let region_peers = raft.get_region_peer_map();
     let mut states = Vec::with_capacity(requested_regions.len());
@@ -102,16 +103,17 @@ pub(crate) fn load_committed_log_export_states(
             continue;
         };
         let region = region_state.get_region();
-        let Some(raft_state) = load_peer_raft_state(raft, peer_id, requested.epoch_version) else {
+        let Some(target_index) = advances
+            .iter()
+            .find(|advance| advance.region_id == requested.region_id && advance.peer_id == peer_id)
+            .map(|advance| advance.commit_index)
+        else {
             continue;
         };
         let Some(state) = load_export_state(raft, peer_id)? else {
             continue;
         };
-        let minimum_index = raft_state
-            .get_commit()
-            .max(raft.get_truncated_index(peer_id).unwrap_or_default());
-        if export_state_is_valid(&state, region, minimum_index) {
+        if export_state_is_valid(&state, region, target_index) {
             states.push(state);
         }
     }
@@ -175,7 +177,7 @@ mod tests {
         apply_export_state(&engines.raft, 1, &state).unwrap();
 
         assert_eq!(
-            load_committed_log_export_states(&engines.raft, &requested_regions).unwrap(),
+            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap(),
             vec![state]
         );
 
@@ -188,18 +190,23 @@ mod tests {
         let stale_regions = vec![stale_request];
         assert!(committed_log_export_advances(&engines.raft, &stale_regions).is_empty());
         assert!(
-            load_committed_log_export_states(&engines.raft, &stale_regions)
+            load_committed_log_export_states(&engines.raft, &stale_regions, &[])
                 .unwrap()
                 .is_empty()
         );
     }
 
     #[test]
-    fn test_finish_requires_current_commit_index() {
+    fn test_finish_uses_commit_index_captured_for_request() {
         let (engines, _dir) = new_test_engines();
         let region_state = load_last_peer_state(&engines.raft, 1).unwrap();
         let region = region_state.get_region();
         let requested = CommittedLogBackupRegion::from_region(region);
+        let requested_regions = vec![requested];
+        let advances = committed_log_export_advances(&engines.raft, &requested_regions);
+        assert_eq!(advances.len(), 1);
+        assert_eq!(advances[0].commit_index, RAFT_INIT_LOG_INDEX);
+
         let mut state = rfenginepb::RegionExportState::new();
         state.region_id = region.get_id();
         state.epoch_version = region.get_region_epoch().get_version();
@@ -232,12 +239,15 @@ mod tests {
         );
         engines.raft.write(wb).unwrap();
 
-        let requested_regions = vec![requested];
-        let advances = committed_log_export_advances(&engines.raft, &requested_regions);
-        assert_eq!(advances.len(), 1);
-        assert_eq!(advances[0].commit_index, RAFT_INIT_LOG_INDEX + 1);
+        assert_eq!(
+            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap(),
+            vec![state]
+        );
+
+        let later_advances = committed_log_export_advances(&engines.raft, &requested_regions);
+        assert_eq!(later_advances[0].commit_index, RAFT_INIT_LOG_INDEX + 1);
         assert!(
-            load_committed_log_export_states(&engines.raft, &requested_regions)
+            load_committed_log_export_states(&engines.raft, &requested_regions, &later_advances,)
                 .unwrap()
                 .is_empty()
         );

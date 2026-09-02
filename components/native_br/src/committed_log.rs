@@ -164,11 +164,6 @@ async fn reconcile_region_tree(
             return states;
         }
         missing_ranges = missing_region_ranges(&candidates, &keyspace_start, &keyspace_end);
-        if missing_ranges.is_empty() {
-            // Overlapping candidates can cover every byte without forming one
-            // valid Region tree. Refresh the complete range to resolve it.
-            missing_ranges.push((keyspace_start.clone(), keyspace_end.clone()));
-        }
         tokio::time::sleep(REGION_RECONCILE_INTERVAL).await;
     }
 }
@@ -251,19 +246,22 @@ fn insert_region_export_candidate(
     candidates: &mut Vec<RegionExportState>,
     state: RegionExportState,
 ) {
-    let existing = candidates.iter_mut().find(|candidate| {
+    if let Some(existing) = candidates.iter_mut().find(|candidate| {
         candidate.region_id == state.region_id
             && candidate.epoch_version == state.epoch_version
             && candidate.start_key == state.start_key
             && candidate.end_key == state.end_key
-    });
-    let Some(existing) = existing else {
-        candidates.push(state);
+    }) {
+        if state.exported_index >= existing.exported_index {
+            *existing = state;
+        }
         return;
-    };
-    if state.exported_index >= existing.exported_index {
-        *existing = state;
     }
+
+    candidates.retain(|candidate| {
+        candidate.end_key <= state.start_key || state.end_key <= candidate.start_key
+    });
+    candidates.push(state);
 }
 
 fn missing_region_ranges(
@@ -1019,13 +1017,27 @@ mod tests {
     }
 
     #[test]
-    fn test_overlapping_candidates_without_a_tree_refresh_full_range() {
-        let candidates = vec![
-            candidate(1, b"a".to_vec(), b"n".to_vec(), 10, 10),
+    fn test_new_topology_replaces_only_overlapping_candidates() {
+        let mut candidates = vec![
+            candidate(1, b"a".to_vec(), b"m".to_vec(), 10, 10),
             candidate(2, b"m".to_vec(), b"z".to_vec(), 10, 10),
         ];
-        assert!(missing_region_ranges(&candidates, b"a", b"z").is_empty());
-        assert!(select_region_tree(candidates, b"a", b"z").is_none());
+        insert_region_export_candidate(
+            &mut candidates,
+            candidate(3, b"a".to_vec(), b"f".to_vec(), 20, 20),
+        );
+
+        assert_eq!(
+            missing_region_ranges(&candidates, b"a", b"z"),
+            vec![(b"f".to_vec(), b"m".to_vec())]
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.region_id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([2, 3])
+        );
     }
 
     #[test]
