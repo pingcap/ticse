@@ -124,6 +124,14 @@ impl SkipList {
         }
     }
 
+    /// Permanently marks the backing map immutable. Arena needs no transition;
+    /// Crossbeam uses this to enable refcount-free iteration while flushing.
+    pub(crate) fn seal(&self) {
+        if let SkipListInner::Crossbeam(list) = &self.inner {
+            list.seal();
+        }
+    }
+
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         match &self.inner {
             SkipListInner::Arena(list) => list.has_over_bound_data(start, end),

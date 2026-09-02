@@ -180,6 +180,11 @@ impl Engine {
             mem_table.set_force_switch();
         }
 
+        // No write may reach this generation after it leaves the writable
+        // slot. Crossbeam uses the permanent seal for refcount-free flush
+        // iteration; Arena treats it as a no-op.
+        mem_table.seal();
+
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
             debug::trace_switch_mem_table(&shard, &mem_table, write_sequence);

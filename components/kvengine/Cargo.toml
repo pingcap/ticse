@@ -45,6 +45,7 @@ collections = { workspace = true }
 crc32c = { workspace = true }
 crc32fast = { workspace = true }
 crossbeam = { workspace = true }
+crossbeam-epoch = { workspace = true }
 crossbeam-queue = { workspace = true }
 crossbeam-skiplist = { workspace = true }
 dashmap = { workspace = true }

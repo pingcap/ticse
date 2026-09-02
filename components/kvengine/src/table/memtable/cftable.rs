@@ -68,6 +68,21 @@ impl CfTable {
         self.core.implementation
     }
 
+    /// Permanently marks every in-memory column family immutable before this
+    /// generation leaves the writable slot.
+    pub(crate) fn seal(&self) {
+        for table in &self.core.tbls {
+            table.seal();
+        }
+    }
+
+    /// Exposes the production sealing transition to benchmarks.
+    #[cfg(feature = "testexport")]
+    #[doc(hidden)]
+    pub fn seal_for_test(&self) {
+        self.seal();
+    }
+
     pub fn new_split(&self) -> Self {
         let tbls = self.core.tbls.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());

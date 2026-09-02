@@ -17,13 +17,14 @@ use std::{
     ops::{Bound::Included, Deref},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
 
 use bytes::Bytes;
-use crossbeam_skiplist::{SkipMap, map::Entry};
+use crossbeam_epoch as epoch;
+use crossbeam_skiplist::base::{Entry as GuardedEntry, RefEntry, SkipList as CrossbeamSkipList};
 
 use super::{WriteBatch, WriteBatchEntry};
 use crate::{
@@ -196,9 +197,9 @@ impl VersionChain {
         // SAFETY: loading the pointer and incrementing its strong count are not
         // one atomic operation. The pointer cannot be freed between them because:
         //
-        // 1. `self` stays alive for this call. Callers obtain it from a Crossbeam
-        //    `Entry` (directly or through `OwnedEntry`), which at the pinned Crossbeam
-        //    revision retains the map node even after removal.
+        // 1. `self` stays alive for this call. Active-map callers retain the node with
+        //    a Crossbeam `RefEntry`; sealed-map callers own the map and the permanent
+        //    seal prevents node removal.
         // 2. Head replacements are serialized by `write_lock`. Before swapping, `put`
         //    makes the new head own the previous head through `older`; only then does
         //    `store_head` release the atomic's previous reference.
@@ -271,7 +272,18 @@ impl ValueGuard {
     }
 }
 
-type MapEntry = Entry<'static, Bytes, VersionChain>;
+type PinnedMapEntry = RefEntry<'static, Bytes, VersionChain>;
+type SealedMapEntry = GuardedEntry<'static, 'static, Bytes, VersionChain>;
+
+enum MapEntry {
+    // Active memtables retain the current node with Crossbeam's reference
+    // count, so deletes remain safe while the iterator moves between calls.
+    Pinned(PinnedMapEntry),
+    // Sealed memtables cannot mutate. Their entries borrow the map under the
+    // static unprotected guard and need no per-key refcount traffic.
+    Sealed(SealedMapEntry),
+}
+
 // Owns the map entry together with the map that its forged lifetime refers to.
 // Its narrow API prevents the embedded `'static` references from escaping.
 struct OwnedEntry {
@@ -280,26 +292,39 @@ struct OwnedEntry {
 }
 
 impl OwnedEntry {
-    fn new(list: &SkipList, entry: Entry<'_, Bytes, VersionChain>) -> Self {
+    fn new_pinned(list: &SkipList, entry: RefEntry<'_, Bytes, VersionChain>) -> Self {
         let list = list.clone();
-        // SAFETY: at pinned Crossbeam revision c4abd1b9, Entry owns an atomic
-        // reference to its node independently of epoch guards. The cloned list
-        // keeps the borrowed map alive, and Drop releases entry before list.
-        // The forged lifetime stays encapsulated behind methods that borrow
-        // OwnedEntry. Re-audit these invariants before changing the revision.
-        let entry = unsafe { mem::transmute::<Entry<'_, Bytes, VersionChain>, MapEntry>(entry) };
+        // SAFETY: `RefEntry` owns an atomic reference to its node. The cloned
+        // list keeps the borrowed map alive, and Drop releases the entry before
+        // the list. The forged lifetime remains encapsulated here.
+        let entry =
+            unsafe { mem::transmute::<RefEntry<'_, Bytes, VersionChain>, PinnedMapEntry>(entry) };
         Self {
-            entry: Some(entry),
+            entry: Some(MapEntry::Pinned(entry)),
+            _list: list,
+        }
+    }
+
+    fn new_sealed(list: SkipList, entry: SealedMapEntry) -> Self {
+        debug_assert!(list.is_sealed());
+        Self {
+            entry: Some(MapEntry::Sealed(entry)),
             _list: list,
         }
     }
 
     fn key(&self) -> &Bytes {
-        self.entry.as_ref().unwrap().key()
+        match self.entry.as_ref().unwrap() {
+            MapEntry::Pinned(entry) => entry.key(),
+            MapEntry::Sealed(entry) => entry.key(),
+        }
     }
 
     fn value(&self) -> &VersionChain {
-        self.entry.as_ref().unwrap().value()
+        match self.entry.as_ref().unwrap() {
+            MapEntry::Pinned(entry) => entry.value(),
+            MapEntry::Sealed(entry) => entry.value(),
+        }
     }
 
     fn value_head(&self) -> &'static ValueNode {
@@ -313,25 +338,31 @@ impl OwnedEntry {
     }
 
     fn move_next(&mut self) -> bool {
-        self.entry.as_mut().unwrap().move_next()
+        match self.entry.as_mut().unwrap() {
+            MapEntry::Pinned(entry) => entry.move_next(&epoch::pin()),
+            MapEntry::Sealed(entry) => entry.move_next(),
+        }
     }
 
     fn move_prev(&mut self) -> bool {
-        self.entry.as_mut().unwrap().move_prev()
+        match self.entry.as_mut().unwrap() {
+            MapEntry::Pinned(entry) => entry.move_prev(&epoch::pin()),
+            MapEntry::Sealed(entry) => entry.move_prev(),
+        }
     }
 }
 
-// SAFETY: at pinned Crossbeam revision c4abd1b9, map::Entry contains only a map
-// reference and an atomically reference-counted node pointer, not an epoch
-// Guard or LocalHandle. Navigation and Drop pin whichever thread calls them;
-// key and value are Send + Sync; and OwnedEntry's cloned map outlives entry.
-// Re-audit Entry/RefEntry, navigation, release, and these tests before changing
-// the pinned Crossbeam revision.
+// SAFETY: pinned entries own a node reference and pin only within navigation or
+// Drop. Sealed entries use the static unprotected guard and the permanent seal
+// prevents reclamation. Neither variant carries a thread-local Guard, and the
+// cloned list outlives its entry. Re-audit this before changing Crossbeam.
 unsafe impl Send for OwnedEntry {}
 
 impl Drop for OwnedEntry {
     fn drop(&mut self) {
-        self.entry.take();
+        if let Some(MapEntry::Pinned(entry)) = self.entry.take() {
+            entry.release_with_pin(epoch::pin);
+        }
     }
 }
 
@@ -370,6 +401,105 @@ impl SkipList {
         }
     }
 
+    /// Permanently marks this memtable immutable. Subsequent iterators can
+    /// borrow Crossbeam nodes directly because no writer can unlink them.
+    pub(crate) fn seal(&self) {
+        self.core.seal();
+    }
+
+    fn is_sealed(&self) -> bool {
+        self.core.sealed.load(Ordering::Acquire)
+    }
+
+    fn sealed_data(&self) -> (&'static CrossbeamSkipList<Bytes, VersionChain>, SkipList) {
+        debug_assert!(self.is_sealed());
+        let list = self.clone();
+        // SAFETY: the returned owner keeps `data` alive, and sealing is
+        // permanent and synchronized with the final writer. The reference is
+        // consumed immediately to build an entry encapsulated in an
+        // `OwnedEntry` containing that owner.
+        let data = unsafe {
+            mem::transmute::<
+                &CrossbeamSkipList<Bytes, VersionChain>,
+                &'static CrossbeamSkipList<Bytes, VersionChain>,
+            >(&list.core.data)
+        };
+        (data, list)
+    }
+
+    fn front_entry(&self) -> Option<OwnedEntry> {
+        if self.is_sealed() {
+            // SAFETY: `seal` is permanent and synchronized with the last
+            // writer, so nodes cannot be removed while this list is alive.
+            let guard = unsafe { epoch::unprotected() };
+            let (data, list) = self.sealed_data();
+            return data
+                .front(guard)
+                .map(|entry| OwnedEntry::new_sealed(list, entry));
+        }
+        let guard = epoch::pin();
+        loop {
+            let entry = self.data.front(&guard)?;
+            if let Some(entry) = entry.pin() {
+                return Some(OwnedEntry::new_pinned(self, entry));
+            }
+        }
+    }
+
+    fn back_entry(&self) -> Option<OwnedEntry> {
+        if self.is_sealed() {
+            // SAFETY: see `front_entry`.
+            let guard = unsafe { epoch::unprotected() };
+            let (data, list) = self.sealed_data();
+            return data
+                .back(guard)
+                .map(|entry| OwnedEntry::new_sealed(list, entry));
+        }
+        let guard = epoch::pin();
+        loop {
+            let entry = self.data.back(&guard)?;
+            if let Some(entry) = entry.pin() {
+                return Some(OwnedEntry::new_pinned(self, entry));
+            }
+        }
+    }
+
+    fn lower_bound_entry(&self, key: &[u8]) -> Option<OwnedEntry> {
+        if self.is_sealed() {
+            // SAFETY: see `front_entry`.
+            let guard = unsafe { epoch::unprotected() };
+            let (data, list) = self.sealed_data();
+            return data
+                .lower_bound(Included(key), guard)
+                .map(|entry| OwnedEntry::new_sealed(list, entry));
+        }
+        let guard = epoch::pin();
+        loop {
+            let entry = self.data.lower_bound(Included(key), &guard)?;
+            if let Some(entry) = entry.pin() {
+                return Some(OwnedEntry::new_pinned(self, entry));
+            }
+        }
+    }
+
+    fn upper_bound_entry(&self, key: &[u8]) -> Option<OwnedEntry> {
+        if self.is_sealed() {
+            // SAFETY: see `front_entry`.
+            let guard = unsafe { epoch::unprotected() };
+            let (data, list) = self.sealed_data();
+            return data
+                .upper_bound(Included(key), guard)
+                .map(|entry| OwnedEntry::new_sealed(list, entry));
+        }
+        let guard = epoch::pin();
+        loop {
+            let entry = self.data.upper_bound(Included(key), &guard)?;
+            if let Some(entry) = entry.pin() {
+                return Some(OwnedEntry::new_pinned(self, entry));
+            }
+        }
+    }
+
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         let mut iter = self.new_iterator(false);
         iter.rewind();
@@ -383,7 +513,10 @@ impl SkipList {
 }
 
 pub struct SkipListCore {
-    data: SkipMap<Bytes, VersionChain>,
+    data: CrossbeamSkipList<Bytes, VersionChain>,
+    // Sealing is permanent. It is synchronized with writers and enables
+    // refcount-free iteration under Crossbeam's unprotected guard.
+    sealed: AtomicBool,
     // Monotonic upper bound used to reject `get_newer` without a map lookup.
     data_max_ts: AtomicU64,
     // Writes are serialized so publishing a new version needs one atomic swap.
@@ -400,13 +533,19 @@ pub struct SkipListCore {
 impl SkipListCore {
     fn new() -> Self {
         Self {
-            data: SkipMap::new(),
+            data: CrossbeamSkipList::new(epoch::default_collector().clone()),
+            sealed: AtomicBool::new(false),
             data_max_ts: AtomicU64::new(0),
             write_lock: Mutex::new(()),
             memory_tracker: Arc::new(MemoryTracker::default()),
             user_data_size: AtomicU64::new(0),
             user_data_entries: AtomicUsize::new(0),
         }
+    }
+
+    fn seal(&self) {
+        let _write_guard = self.write_lock.lock().unwrap();
+        self.sealed.store(true, Ordering::Release);
     }
 
     pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
@@ -426,6 +565,10 @@ impl SkipListCore {
         preserve_tombstones: bool,
     ) {
         let write_guard = self.write_lock.lock().unwrap();
+        assert!(
+            !self.sealed.load(Ordering::Acquire),
+            "cannot write a sealed Crossbeam memtable"
+        );
         let mut operations = metrics::MemtableBatchOperations::default();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
@@ -476,33 +619,40 @@ impl SkipListCore {
     fn put_entry(&self, batch: &WriteBatch, entry: &WriteBatchEntry) -> bool {
         let key = entry.key(&batch.buf);
         let mut inserted = false;
+        let guard = epoch::pin();
         // write_lock prevents the closure from being discarded after a
         // competing insertion, so closure execution identifies a new key.
-        let map_entry = self
-            .data
-            .get_or_insert_with(Bytes::copy_from_slice(key), || {
+        let map_entry = self.data.get_or_insert_with(
+            Bytes::copy_from_slice(key),
+            || {
                 inserted = true;
                 VersionChain::new(batch, entry, key.len(), self.memory_tracker.clone())
-            });
+            },
+            &guard,
+        );
         if !inserted {
             map_entry.value().put(batch, entry);
         }
+        map_entry.release(&guard);
         inserted
     }
 
     fn delete(&self, key: &[u8]) -> bool {
         // Removing the map's ownership does not invalidate readers. Their entry
         // and value guards keep data and memory charges alive until reclamation.
-        let Some(_entry) = self.data.remove(key) else {
+        let guard = epoch::pin();
+        let Some(entry) = self.data.remove(key, &guard) else {
             return false;
         };
+        entry.release(&guard);
         true
     }
 
     pub fn get(&self, key: &[u8], version: u64) -> ValueGuard {
+        let guard = epoch::pin();
         ValueGuard::new(
             self.data
-                .get(key)
+                .get(key, &guard)
                 .and_then(|entry| entry.value().get(version)),
         )
     }
@@ -578,38 +728,22 @@ impl SkIterator {
     }
 
     fn seek_to_first(&mut self) {
-        let entry = self
-            .list
-            .data
-            .front()
-            .map(|entry| OwnedEntry::new(&self.list, entry));
+        let entry = self.list.front_entry();
         self.load_entry(entry);
     }
 
     fn seek_to_last(&mut self) {
-        let entry = self
-            .list
-            .data
-            .back()
-            .map(|entry| OwnedEntry::new(&self.list, entry));
+        let entry = self.list.back_entry();
         self.load_entry(entry);
     }
 
     fn seek_for_next(&mut self, key: &[u8]) {
-        let entry = self
-            .list
-            .data
-            .lower_bound(Included(key))
-            .map(|entry| OwnedEntry::new(&self.list, entry));
+        let entry = self.list.lower_bound_entry(key);
         self.load_entry(entry);
     }
 
     fn seek_for_prev(&mut self, key: &[u8]) {
-        let entry = self
-            .list
-            .data
-            .upper_bound(Included(key))
-            .map(|entry| OwnedEntry::new(&self.list, entry));
+        let entry = self.list.upper_bound_entry(key);
         self.load_entry(entry);
     }
 
@@ -784,6 +918,43 @@ mod tests {
 
         assert_send::<OwnedEntry>();
         assert_send::<SkIterator>();
+    }
+
+    #[test]
+    fn test_sealed_iterator_uses_guarded_entries_across_threads() {
+        let list = SkipList::new();
+        for key in [b"a", b"b", b"c"] {
+            put(&list, key, 1, key);
+        }
+        list.seal();
+
+        let mut iterator = list.new_iterator(false);
+        iterator.seek(InnerKey::from_inner_buf(b"b"));
+        assert!(matches!(
+            iterator.entry.as_ref().unwrap().entry.as_ref().unwrap(),
+            MapEntry::Sealed(_)
+        ));
+        std::thread::spawn(move || {
+            assert_eq!(iterator.key().deref(), b"b");
+            iterator.next();
+            assert_eq!(iterator.key().deref(), b"c");
+        })
+        .join()
+        .unwrap();
+
+        let mut reverse = list.new_iterator(true);
+        reverse.seek(InnerKey::from_inner_buf(b"b"));
+        assert_eq!(reverse.key().deref(), b"b");
+        reverse.next();
+        assert_eq!(reverse.key().deref(), b"a");
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot write a sealed Crossbeam memtable")]
+    fn test_sealed_memtable_rejects_writes() {
+        let list = SkipList::new();
+        list.seal();
+        put(&list, b"key", 1, b"value");
     }
 
     fn assert_iterator_moves_threads_while_current_entry_is_replaced(reversed: bool) {

@@ -731,6 +731,7 @@ fn main() {
     group.throughput(Throughput::Elements(SCAN_ENTRY_COUNT as u64));
     for backend in [Backend::Arena, Backend::Crossbeam] {
         let table = populated_table(backend, &scan_keys, 16);
+        table.seal_for_test();
         group.bench_function(backend.name(), |bencher| {
             bencher.iter_with_large_drop(|| build_l0(&table));
         });

@@ -356,6 +356,7 @@ collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager", default-features = false }
 crc32c = { version = "=0.6.8" }
 crossbeam = { version = "0.8", default-features = true }
+crossbeam-epoch = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 encryption = { path = "components/encryption", default-features = false }
 encryption_export = { path = "components/encryption/export", default-features = false }
 encryption_conf_change = { path = "components/encryption_conf_change" }

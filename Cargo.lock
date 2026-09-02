@@ -5457,6 +5457,7 @@ dependencies = [
  "crc32fast",
  "criterion 0.3.6",
  "crossbeam",
+ "crossbeam-epoch 0.9.18 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
  "crossbeam-queue",
  "crossbeam-skiplist",
  "dashmap 5.5.3",

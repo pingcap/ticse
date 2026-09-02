@@ -98,6 +98,10 @@ impl SkipListExt {
         new_merge_iterator(iterators, reverse)
     }
 
+    pub(crate) fn seal(&self) {
+        self.skl.seal();
+    }
+
     pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn Iterator> {
         let skl_iter = self.skl.new_iterator(false);
         if self.txn_files.is_empty() {
