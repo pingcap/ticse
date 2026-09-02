@@ -4201,13 +4201,41 @@ mod tests {
         req
     }
 
+    // Keep the full shard range and legacy request context so these cache tests
+    // still exercise the remote dispatch policy on a cache miss.
     fn make_remote_cache_test_dag_request(
         engine: &TestKvEngine,
         cache_version: u64,
     ) -> coppb::Request {
-        let mut req = make_remote_test_dag_request(engine, ExecType::TypeTableScan);
+        let mut scan = Executor::default();
+        scan.set_tp(ExecType::TypeTableScan);
+        scan.mut_tbl_scan().set_table_id(1);
+        let mut col = tipb::ColumnInfo::new();
+        col.set_column_id(1);
+        scan.mut_tbl_scan().mut_columns().push(col);
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(scan);
+
+        let (start, end) = db9_test_snapshot_range(engine);
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_start_ts(u64::MAX);
         req.set_is_cache_enabled(true);
         req.set_cache_if_match_version(cache_version);
+        req.mut_context().set_isolation_level(IsolationLevel::Si);
+        req.mut_context().set_region_id(DB9_TEST_REGION_ID);
+        req.mut_context().set_peer(metapb::Peer {
+            id: DB9_TEST_PEER_ID,
+            store_id: DB9_TEST_STORE_ID,
+            ..Default::default()
+        });
+
+        let mut key_range = coppb::KeyRange::default();
+        key_range.set_start(start);
+        key_range.set_end(end);
+        req.mut_ranges().push(key_range);
+        req.set_data(dag.write_to_bytes().unwrap());
         req
     }
 
