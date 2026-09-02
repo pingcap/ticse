@@ -142,45 +142,25 @@ fn append_repeated<T>(target: &mut protobuf::RepeatedField<T>, mut values: Vec<T
 }
 
 /// Reconstructs the original Raft entry from a `RaftEntryRecord`.
-pub fn restore_entry(record: &RaftEntryRecord) -> Result<Entry> {
-    let entry_type =
-        eraftpb::EntryType::from_i32(record.entry_type as i32).ok_or_else(|| -> crate::Error {
-            box_err!("invalid raft entry type {}", record.entry_type)
-        })?;
+pub fn restore_entry(record: &RaftEntryRecord) -> Entry {
+    let entry_type = eraftpb::EntryType::from_i32(record.entry_type as i32).unwrap();
     let mut entry = Entry::default();
     entry.index = record.index;
     entry.term = record.term;
     entry.set_entry_type(entry_type);
     if record.proposal_context != 0 {
-        if record.proposal_context > u8::MAX as u32 {
-            return Err(box_err!(
-                "invalid raft proposal context {}",
-                record.proposal_context
-            ));
-        }
         entry.context = vec![record.proposal_context as u8].into();
     }
     entry.data = record.data.clone().into();
-    Ok(entry)
+    entry
 }
 
-fn baseline_from_snapshot(
-    region_id: u64,
-    index: u64,
-    snapshot_data: Bytes,
-) -> Result<RaftLogBaseline> {
-    let (region, _) = decode_snap_data(&snapshot_data)?;
-    if region.id != region_id {
-        return Err(box_err!(
-            "snapshot region {} does not match {}",
-            region.id,
-            region_id
-        ));
-    }
+fn baseline_from_snapshot(snapshot_data: Bytes) -> Result<RaftLogBaseline> {
+    let (region, change_set) = decode_snap_data(&snapshot_data)?;
     let mut baseline = RaftLogBaseline::new();
-    baseline.region_id = region_id;
+    baseline.region_id = region.id;
     baseline.epoch_version = region.get_region_epoch().version;
-    baseline.index = index;
+    baseline.index = change_set.get_snapshot().data_sequence;
     baseline.snapshot_data = snapshot_data.to_vec();
     Ok(baseline)
 }
@@ -902,7 +882,7 @@ impl RaftLogExportRunner {
         shard_meta: &ShardMeta,
     ) -> Result<RaftLogBaseline> {
         let snapshot_data = encode_snap_data(region, &shard_meta.to_change_set());
-        baseline_from_snapshot(region.id, shard_meta.data_sequence, snapshot_data)
+        baseline_from_snapshot(snapshot_data)
     }
 
     fn create_baseline(
@@ -1017,8 +997,6 @@ impl RaftLogExportRunner {
     }
 
     fn start_publish(&mut self, callbacks: Vec<Callback<Result<()>>>) {
-        debug_assert!(self.publish.is_none());
-        debug_assert!(!self.progress_buffer.is_empty());
         let staged_segment = self.progress_buffer.freeze();
         self.publish = Some(PublishLifecycle {
             callbacks,
@@ -1206,10 +1184,6 @@ fn load_export_shard_meta(
     let initial_flushed = shard_meta.initial_flushed();
     let reason = if !initial_flushed {
         Some("not_initial_flushed")
-    } else if shard_meta.id != advance.region_id {
-        Some("region_id_mismatch")
-    } else if shard_meta.data_sequence < truncated_index {
-        Some("data_sequence_behind_truncated_index")
     } else if shard_meta.seq > advance.commit_index {
         Some("shard_meta_seq_ahead_of_commit")
     } else if shard_meta.data_sequence > advance.commit_index {
@@ -1526,7 +1500,9 @@ mod tests {
         });
         region.start_key = b"a".to_vec();
         region.end_key = b"z".to_vec();
-        let snapshot_data = encode_snap_data(&region, &ChangeSet::default());
+        let mut change_set = ChangeSet::default();
+        change_set.mut_snapshot().data_sequence = 10;
+        let snapshot_data = encode_snap_data(&region, &change_set);
 
         let mut entry = Entry::default();
         entry.index = 12;
@@ -1540,13 +1516,13 @@ mod tests {
         segment.cluster_id = 7;
         segment
             .baselines
-            .push(baseline_from_snapshot(7, 10, snapshot_data).unwrap());
+            .push(baseline_from_snapshot(snapshot_data).unwrap());
         segment.entries.push(record_entry(7, &entry));
         let encoded = encode_segment(&mut segment).unwrap();
         let decoded = decode_segment(&encoded).unwrap();
         assert_eq!(decoded.segment_id, 42);
         assert_eq!(decoded.cluster_id, 7);
-        assert_eq!(restore_entry(&decoded.entries[0]).unwrap(), entry);
+        assert_eq!(restore_entry(&decoded.entries[0]), entry);
 
         segment.version = RAFT_ENTRY_SEGMENT_VERSION + 1;
         decode_segment(&encode_segment(&mut segment).unwrap()).unwrap_err();

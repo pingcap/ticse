@@ -1349,29 +1349,16 @@ pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::Change
 }
 
 pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
-    if data.len() < std::mem::size_of::<u32>() {
-        return Err(box_err!("snapshot data is missing the region length"));
-    }
-    let mut offset = std::mem::size_of::<u32>();
+    let mut offset = 0;
     let size1 = LittleEndian::read_u32(data) as usize;
-    let region_end = offset
-        .checked_add(size1)
-        .filter(|end| *end <= data.len())
-        .ok_or_else(|| -> Error { box_err!("snapshot region length is out of bounds") })?;
+    offset += 4;
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..region_end])?;
-    offset = region_end;
-    if data.len().saturating_sub(offset) < std::mem::size_of::<u32>() {
-        return Err(box_err!("snapshot data is missing the change set length"));
-    }
+    region.merge_from_bytes(&data[offset..(offset + size1)])?;
+    offset += size1;
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
-    offset += std::mem::size_of::<u32>();
-    let change_set_end = offset
-        .checked_add(size2)
-        .filter(|end| *end == data.len())
-        .ok_or_else(|| -> Error { box_err!("snapshot change set length is out of bounds") })?;
+    offset += 4;
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&data[offset..change_set_end])?;
+    change_set.merge_from_bytes(&data[offset..(offset + size2)])?;
     Ok((region, change_set))
 }
 

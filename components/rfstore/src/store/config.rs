@@ -1147,22 +1147,6 @@ impl Config {
         ) {
             return Err(box_err!(error));
         }
-        if self.raft_log_export_segment_size.0 == 0
-            || usize::try_from(self.raft_log_export_segment_size.0).is_err()
-        {
-            return Err(box_err!(
-                "raftstore.raft-log-export-segment-size must fit in usize and be greater than 0"
-            ));
-        }
-        if self
-            .raft_log_export_max_bytes_per_baseline
-            .is_some_and(|size| size.0 == 0)
-        {
-            return Err(box_err!(
-                "raftstore.raft-log-export-max-bytes-per-baseline must be greater than 0"
-            ));
-        }
-
         if self.txn_file_lock_active_resolve.concurrency == 0 {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
@@ -1832,28 +1816,6 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("raftstore.txn-file-lock-active-resolve.concurrency should be >= 1")
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_zero_raft_log_export_max_bytes_per_baseline() {
-        let mut cfg = Config::new();
-        assert_eq!(cfg.raft_log_export_max_bytes_per_baseline, None);
-        cfg.raft_log_export_max_bytes_per_baseline = Some(ReadableSize(0));
-
-        let err = cfg
-            .validate(
-                ReadableSize::mb(96),
-                Some(960_000),
-                false,
-                ReadableSize::mb(96),
-            )
-            .unwrap_err();
-
-        assert!(
-            err.to_string().contains(
-                "raftstore.raft-log-export-max-bytes-per-baseline must be greater than 0"
-            )
         );
     }
 

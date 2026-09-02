@@ -1,7 +1,5 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::HashSet;
-
 use kvproto::metapb;
 use serde::{Deserialize, Serialize};
 use tikv_util::{box_err, future::paired_future_callback};
@@ -74,12 +72,8 @@ pub(crate) fn committed_log_export_advances(
     requested_regions: &[CommittedLogBackupRegion],
 ) -> Vec<ExportAdvance> {
     let region_peers = raft.get_region_peer_map();
-    let mut seen_region_ids = HashSet::with_capacity(requested_regions.len());
     let mut advances = Vec::with_capacity(requested_regions.len());
     for requested in requested_regions {
-        if !seen_region_ids.insert(requested.region_id) {
-            continue;
-        }
         let Some((peer_id, _)) = matching_peer(raft, &region_peers, requested) else {
             continue;
         };
@@ -102,12 +96,8 @@ pub(crate) fn load_committed_log_export_states(
     requested_regions: &[CommittedLogBackupRegion],
 ) -> Result<Vec<rfenginepb::RegionExportState>> {
     let region_peers = raft.get_region_peer_map();
-    let mut seen_region_ids = HashSet::with_capacity(requested_regions.len());
     let mut states = Vec::with_capacity(requested_regions.len());
     for requested in requested_regions {
-        if !seen_region_ids.insert(requested.region_id) {
-            continue;
-        }
         let Some((peer_id, region_state)) = matching_peer(raft, &region_peers, requested) else {
             continue;
         };

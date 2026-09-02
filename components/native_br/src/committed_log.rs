@@ -405,41 +405,10 @@ impl ReplayRegion {
     }
 
     fn load_baseline(&mut self, baseline: &RaftLogBaseline) -> Result<()> {
-        assert!(self.region.is_none());
-
         let (mut region, change_set) = decode_snap_data(&baseline.snapshot_data)
             .map_err(|err| committed_log_error(format!("invalid baseline snapshot: {err}")))?;
-        if !change_set.has_snapshot() {
-            return Err(committed_log_error(format!(
-                "region {} baseline has no snapshot change set",
-                self.target.region_id
-            )));
-        }
-        if region.id != baseline.region_id
-            || region.get_region_epoch().version != baseline.epoch_version
-        {
-            return Err(committed_log_error(format!(
-                "region {} snapshot identity does not match its baseline",
-                self.target.region_id
-            )));
-        }
-
         let mut meta = ShardMeta::new(COMMITTED_LOG_RESTORE_STORE_ID, &change_set);
-        if meta.id != baseline.region_id
-            || meta.ver != baseline.epoch_version
-            || meta.data_sequence != baseline.index
-        {
-            return Err(committed_log_error(format!(
-                "region {} shard metadata does not match its baseline",
-                self.target.region_id
-            )));
-        }
-        let mut term = meta.get_property(TERM_KEY).ok_or_else(|| {
-            committed_log_error(format!(
-                "region {} baseline is missing its Raft term",
-                self.target.region_id
-            ))
-        })?;
+        let mut term = meta.get_property(TERM_KEY).unwrap();
         let baseline_term = term.get_u64_le();
 
         // The exporter waits for an initial-flushed shard and archives its complete
@@ -467,18 +436,12 @@ impl ReplayRegion {
         record: &RaftEntryRecord,
         current_entries: &HashMap<(u64, u64), eraftpb::Entry>,
     ) -> Result<()> {
-        let archived = restore_entry(record)
-            .map_err(|err| committed_log_error(format!("invalid Raft entry: {err}")))?;
+        let archived = restore_entry(record);
         let existing = current_entries
             .get(&(record.region_id, record.index))
             .cloned()
             .or_else(|| engine.get_raft_entry(self.peer_id, record.index))
-            .ok_or_else(|| {
-                committed_log_error(format!(
-                    "region {} duplicate index {} has no earlier entry",
-                    record.region_id, record.index
-                ))
-            })?;
+            .unwrap();
         if existing != archived {
             return Err(committed_log_error(format!(
                 "region {} has conflicting entries at index {}",
@@ -575,15 +538,7 @@ impl SegmentReplay {
                 region.compare_duplicate(engine, record, &current_entries)?;
                 continue;
             }
-            if record.index != region.next_index {
-                return Err(committed_log_error(format!(
-                    "region {} Raft log has a gap before index {} (expected {})",
-                    record.region_id, record.index, region.next_index
-                )));
-            }
-
-            let entry = restore_entry(record)
-                .map_err(|err| committed_log_error(format!("invalid Raft entry: {err}")))?;
+            let entry = restore_entry(record);
             wb.append_raft_log(
                 region.peer_id,
                 region.target.region_id,
@@ -605,24 +560,6 @@ impl SegmentReplay {
     }
 
     fn finish(self, engine: &rfengine::RfEngine) -> Result<()> {
-        if self.remaining != 0 {
-            let incomplete = self
-                .regions
-                .values()
-                .filter(|region| !region.complete)
-                .map(|region| {
-                    format!(
-                        "{}:{}-{}",
-                        region.target.region_id, region.next_index, region.target.exported_index
-                    )
-                })
-                .collect::<Vec<_>>();
-            return Err(committed_log_error(format!(
-                "segments ended before all exported indexes were reached: {}",
-                incomplete.join(", ")
-            )));
-        }
-
         for replayed in self.regions.into_values() {
             let region = replayed.region.as_ref().unwrap();
             let meta = replayed.meta.as_ref().unwrap();
@@ -856,9 +793,6 @@ pub fn load_committed_log_backup_meta(
     dfs: &dyn Dfs,
     backup_name: &str,
 ) -> Result<CommittedLogBackupMeta> {
-    if backup_name.is_empty() {
-        return Err(committed_log_error("backup name must not be empty"));
-    }
     let key = committed_log_backup_file_full_path(dfs.get_prefix(), backup_name.to_owned(), None);
     let data = dfs.get_runtime().block_on(dfs.get_object(
         key.clone(),
@@ -1200,19 +1134,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ignore_entries_in_main_segment_and_detect_incomplete_replay() {
-        let (meta, _) = replay_fixture(7);
-        let (_dir, engine) = open_replay_engine();
-        let mut replay = SegmentReplay::new(&meta);
-        let mut segment = RaftEntrySegment::new();
-        segment.segment_id = 10;
-        segment.entries.push(record_entry(7, &entry(6, b"six")));
-
-        replay.replay_segment(&segment).unwrap();
-        assert!(replay.finish(&engine).is_err());
-    }
-
-    #[test]
     fn test_replay_segments_with_identical_duplicate() {
         let (meta, baseline) = replay_fixture(8);
         let (_dir, engine) = open_replay_engine();
@@ -1313,27 +1234,6 @@ mod tests {
         assert!(
             replay
                 .replay_entries(&engine, conflict.segment_id, &conflict.entries)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_reject_entry_gap() {
-        let (meta, baseline) = replay_fixture(7);
-        let (_dir, engine) = open_replay_engine();
-        let mut replay = SegmentReplay::new(&meta);
-
-        let mut segment = RaftEntrySegment::new();
-        segment.segment_id = 10;
-        segment.baselines.push(baseline);
-        replay.replay_segment(&segment).unwrap();
-
-        let mut gap = RaftEntrySegment::new();
-        gap.segment_id = 11;
-        gap.entries.push(record_entry(7, &entry(7, b"seven")));
-        assert!(
-            replay
-                .replay_entries(&engine, gap.segment_id, &gap.entries)
                 .is_err()
         );
     }

@@ -118,13 +118,6 @@ fn summarize_base_segment(
     segment: &RaftEntrySegment,
     selectors: HashSet<BaselineSelector>,
 ) -> Result<BaseSegmentSummary> {
-    if segment.segment_id != segment_id {
-        return Err(committed_log_error(format!(
-            "segment object {segment_id} contains segment {}",
-            segment.segment_id
-        )));
-    }
-
     let mut summary = BaseSegmentSummary::default();
     for selector in selectors {
         let baseline = select_baseline(
@@ -151,12 +144,6 @@ fn summarize_base_segment(
 
         let (_, change_set) = decode_snap_data(&baseline.snapshot_data)
             .map_err(|err| committed_log_error(format!("invalid baseline snapshot: {err}")))?;
-        if !change_set.has_snapshot() {
-            return Err(committed_log_error(format!(
-                "region {} baseline has no snapshot change set",
-                baseline.region_id
-            )));
-        }
         let shard_meta = ShardMeta::new(COMMITTED_LOG_RESTORE_STORE_ID, &change_set);
         summary.sst_ids.extend(
             shard_meta
@@ -266,12 +253,6 @@ pub async fn collect_committed_log_storage_stats(
                 let segment = decode_segment(&data).map_err(|err| {
                     committed_log_error(format!("invalid segment {segment_id}: {err}"))
                 })?;
-                if segment.segment_id != segment_id {
-                    return Err(committed_log_error(format!(
-                        "segment object {segment_id} contains segment {}",
-                        segment.segment_id
-                    )));
-                }
                 let summary = selectors
                     .map(|selectors| summarize_base_segment(segment_id, &segment, selectors))
                     .transpose()?;

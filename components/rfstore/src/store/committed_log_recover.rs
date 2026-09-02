@@ -287,10 +287,6 @@ pub fn write_synthetic_recovery_peer(
     final_index: u64,
     final_term: u64,
 ) {
-    assert_eq!(region.id, meta.id);
-    assert_eq!(region.get_region_epoch().version, meta.ver);
-    assert!(final_index >= meta.data_sequence);
-
     write_peer_state(write_batch, peer_id, region, PeerState::Normal, None);
     write_engine_meta(write_batch, peer_id, meta);
 
@@ -312,10 +308,7 @@ pub fn write_synthetic_recovery_peer(
 
     let truncated_state = RaftTruncatedState {
         truncated_index: meta.data_sequence,
-        truncated_index_term: meta
-            .get_property(TERM_KEY)
-            .expect("baseline is missing raft term")
-            .get_u64_le(),
+        truncated_index_term: meta.get_property(TERM_KEY).unwrap().get_u64_le(),
     };
     write_batch.set_state(
         peer_id,

@@ -272,7 +272,7 @@ impl RaftBatchSystem {
                 scheduler.clone(),
                 self.router.clone(),
             );
-            assert!(worker.start_with_timer(runner));
+            worker.start_with_timer(runner);
             raft_log_export_worker = Some(worker);
             Some(scheduler)
         } else {
