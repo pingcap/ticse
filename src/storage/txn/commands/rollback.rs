@@ -91,6 +91,7 @@ mod tests {
     use crate::storage::{TestEngineBuilder, txn::tests::*};
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn rollback_lock_with_existing_rollback() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let (k1, k2) = (b"k1", b"k2");

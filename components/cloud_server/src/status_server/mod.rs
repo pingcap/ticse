@@ -5167,9 +5167,10 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
     }
 }
 
-// check if the client allow return response with gzip compression
-// the following logic is port from prometheus's golang:
-// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
+// Reports whether the client accepts gzip compression. Adapted from Prometheus:
+// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L367-L378
+// Copyright 2016 The Prometheus Authors
+// Modifications Copyright 2022 PingCAP, Inc.
 fn client_accept_gzip(req: &Request<Body>) -> bool {
     let encoding = req
         .headers()

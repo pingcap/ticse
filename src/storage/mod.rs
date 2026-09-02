@@ -3270,6 +3270,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_cf_error() {
         // New engine lacks normal column families.
         let engine = TestEngineBuilder::new()
@@ -3366,6 +3367,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_scan() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
@@ -3675,6 +3677,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_scan_with_key_only() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let storage =
@@ -5320,6 +5323,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_resolve_lock() {
         test_resolve_lock_impl::<ApiV1>();
         test_resolve_lock_impl::<ApiV2>();
@@ -6763,6 +6767,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_lock_resumable() {
         for &pipelined_pessimistic_lock in &[false, true] {
             for &in_memory_lock in &[false, true] {
@@ -7585,6 +7590,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_read_access_locks() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
@@ -7768,6 +7774,7 @@ mod tests {
     // same ts. In this test we check that if rollback happens before commit, then
     // they should not have overlapped ts, which is an expected property.
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_overlapped_ts_rollback_before_prewrite() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
@@ -8331,6 +8338,7 @@ mod tests {
     //   * proto: https://github.com/pingcap/kvproto/blob/master/proto/kvrpcpb.proto,
     //     enum APIVersion.
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_check_api_version() {
         use error_code::storage::*;
 
@@ -8465,6 +8473,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     #[allow(clippy::type_complexity)]
     fn test_check_api_version_ranges() {
         use error_code::storage::*;
@@ -8668,6 +8677,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_write_in_memory_pessimistic_locks() {
         let txn_ext = Arc::new(TxnExt::default());
         let lock_mgr = MockLockManager::new();

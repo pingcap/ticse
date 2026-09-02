@@ -21,6 +21,7 @@ The manager retrieves all store status addresses from the Placement Driver (PD).
 The manager then fetches shard statistics from the store status server using the `/kvengine/active_lite` endpoint.
 To minimize unnecessary shard statistics data, the manager uses `ShardStatsLite` for serialization and deserialization, focusing only on the leader's active shard statistics.
 If some shards do not have a leader during the data fetch, it has no adverse effects; the process will retry in the next update cycle.
+Requests to all TiKV stores use a shared HTTP client and bounded concurrency. Healthy responses are retained when individual stores fail, and only an all-store failure aborts the cycle. A keyspace is processed only when the latest observed leader shards exactly cover its transactional range; the same all-store stats support coverage, restore, and rebroadcast checks.
 
 - Filtering and Estimating Keyspace Data Size:
 
