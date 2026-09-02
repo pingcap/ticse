@@ -171,6 +171,14 @@ impl ScalableTokioHandle {
         *self.active_thread_count.lock().unwrap()
     }
 
+    /// Returns the number of tasks currently pending in Tokio's global queue.
+    ///
+    /// Tasks spawned or notified outside this runtime use the global queue.
+    /// Tasks pending in a worker's local queue are not included.
+    pub fn global_queue_depth(&self) -> usize {
+        self.handle.metrics().global_queue_depth()
+    }
+
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where

@@ -748,6 +748,56 @@ lazy_static! {
         "Total number of tasks polled for first time in scheduler tokio pool"
     )
     .unwrap();
+    pub static ref SCHED_TOKIO_POOL_FIRST_POLL_DELAY: Counter = register_counter!(
+        "tikv_scheduler_tokio_pool_first_poll_delay_seconds_total",
+        "Total time scheduler tokio pool tasks waited for their first poll"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_SCHEDULED_COUNT: IntCounter = register_int_counter!(
+        "tikv_scheduler_tokio_pool_scheduled_total",
+        "Total number of scheduler tokio pool task wakeups followed by another poll"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_SCHEDULED_DURATION: Counter = register_counter!(
+        "tikv_scheduler_tokio_pool_scheduled_duration_seconds_total",
+        "Total time scheduler tokio pool tasks spent waiting to be polled after being woken"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_POLL_COUNT: IntCounter = register_int_counter!(
+        "tikv_scheduler_tokio_pool_poll_total",
+        "Total number of scheduler tokio pool task polls"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_POLL_DURATION: Counter = register_counter!(
+        "tikv_scheduler_tokio_pool_poll_duration_seconds_total",
+        "Total time spent polling scheduler tokio pool tasks"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_SLOW_POLL_COUNT: IntCounter = register_int_counter!(
+        "tikv_scheduler_tokio_pool_slow_poll_total",
+        "Total number of scheduler tokio pool task polls at least 50 microseconds long"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_SLOW_POLL_DURATION: Counter = register_counter!(
+        "tikv_scheduler_tokio_pool_slow_poll_duration_seconds_total",
+        "Total time spent in scheduler tokio pool task polls at least 50 microseconds long"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_PENDING_FIRST_POLL_TASKS: IntGauge = register_int_gauge!(
+        "tikv_scheduler_tokio_pool_pending_first_poll_tasks",
+        "Number of instrumented scheduler tokio pool tasks not yet polled for the first time"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_ACTIVE_THREAD_COUNT: IntGauge = register_int_gauge!(
+        "tikv_scheduler_tokio_pool_active_thread_count",
+        "Configured number of active scheduler tokio pool worker threads"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_GLOBAL_QUEUE_DEPTH: IntGauge = register_int_gauge!(
+        "tikv_scheduler_tokio_pool_global_queue_depth",
+        "Number of tasks pending in the scheduler Tokio runtime global queue"
+    )
+    .unwrap();
     pub static ref SCHED_TOKIO_POOL_MEAN_IDLE_DURATION: Gauge = register_gauge!(
         "tikv_scheduler_tokio_pool_mean_idle_duration_seconds",
         "Mean time tasks spent idle waiting on external events (I/O) for scheduler tokio pool"

@@ -3,11 +3,13 @@
 
 use std::{
     cell::RefCell,
+    convert::TryFrom,
     mem,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use collections::HashMap;
@@ -65,6 +67,41 @@ pub enum SchedPool {
 #[derive(Clone)]
 pub struct SchedTicker<R: FlowStatsReporter> {
     reporter: R,
+}
+
+const SCHED_TOKIO_POOL_SLOW_POLL_THRESHOLD: Duration = Duration::from_micros(50);
+
+// Keep interval totals as Prometheus counters so scrape-aligned means preserve
+// all work between scrapes. The current first-poll backlog needs the cumulative
+// snapshot because an interval delta cannot represent outstanding tasks.
+fn record_tokio_pool_metrics(
+    metrics: tokio_metrics::TaskMetrics,
+    cumulative: tokio_metrics::TaskMetrics,
+    active_thread_count: usize,
+    global_queue_depth: usize,
+) {
+    SCHED_TOKIO_POOL_MEAN_FIRST_POLL_DELAY.set(metrics.mean_first_poll_delay().as_secs_f64());
+    SCHED_TOKIO_POOL_FIRST_POLL_COUNT.inc_by(metrics.first_poll_count);
+    SCHED_TOKIO_POOL_FIRST_POLL_DELAY.inc_by(metrics.total_first_poll_delay.as_secs_f64());
+    SCHED_TOKIO_POOL_MEAN_IDLE_DURATION.set(metrics.mean_idle_duration().as_secs_f64());
+    SCHED_TOKIO_POOL_MEAN_SCHEDULED_DURATION.set(metrics.mean_scheduled_duration().as_secs_f64());
+    SCHED_TOKIO_POOL_MEAN_POLL_DURATION.set(metrics.mean_poll_duration().as_secs_f64());
+
+    SCHED_TOKIO_POOL_SCHEDULED_COUNT.inc_by(metrics.total_scheduled_count);
+    SCHED_TOKIO_POOL_SCHEDULED_DURATION.inc_by(metrics.total_scheduled_duration.as_secs_f64());
+    SCHED_TOKIO_POOL_POLL_COUNT.inc_by(metrics.total_poll_count);
+    SCHED_TOKIO_POOL_POLL_DURATION.inc_by(metrics.total_poll_duration.as_secs_f64());
+    SCHED_TOKIO_POOL_SLOW_POLL_COUNT.inc_by(metrics.total_slow_poll_count);
+    SCHED_TOKIO_POOL_SLOW_POLL_DURATION.inc_by(metrics.total_slow_poll_duration.as_secs_f64());
+
+    let pending_first_poll = cumulative
+        .instrumented_count
+        .saturating_sub(cumulative.first_poll_count);
+    SCHED_TOKIO_POOL_PENDING_FIRST_POLL_TASKS
+        .set(i64::try_from(pending_first_poll).unwrap_or(i64::MAX));
+    SCHED_TOKIO_POOL_ACTIVE_THREAD_COUNT
+        .set(i64::try_from(active_thread_count).unwrap_or(i64::MAX));
+    SCHED_TOKIO_POOL_GLOBAL_QUEUE_DEPTH.set(i64::try_from(global_queue_depth).unwrap_or(i64::MAX));
 }
 
 impl<R: FlowStatsReporter> PoolTicker for SchedTicker<R> {
@@ -177,26 +214,22 @@ impl SchedPool {
             });
         let handle = scalable_runtime.handle().unwrap();
         // Create TaskMonitor for schedule wait time metrics
-        let task_monitor = tokio_metrics::TaskMonitor::new();
-
-        // Spawn background task to collect and export metrics
-        let metrics_task_monitor = task_monitor.clone();
-        handle.spawn(async move {
-            use std::time::Duration;
-            let mut intervals = metrics_task_monitor.intervals();
+        let task_monitor = tokio_metrics::TaskMonitor::with_slow_poll_threshold(
+            SCHED_TOKIO_POOL_SLOW_POLL_THRESHOLD,
+        );
+        let initial_metrics = task_monitor.cumulative();
+        record_tokio_pool_metrics(
+            initial_metrics,
+            initial_metrics,
+            handle.get_pool_size(),
+            handle.global_queue_depth(),
+        );
+        // Keep scheduler-local metrics moving even when application traffic is
+        // idle. Pool health metrics are collected by an independent worker.
+        handle.spawn(async {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if let Some(metrics) = intervals.next() {
-                    SCHED_TOKIO_POOL_MEAN_FIRST_POLL_DELAY
-                        .set(metrics.mean_first_poll_delay().as_secs_f64());
-                    SCHED_TOKIO_POOL_FIRST_POLL_COUNT.inc_by(metrics.first_poll_count);
-                    SCHED_TOKIO_POOL_MEAN_IDLE_DURATION
-                        .set(metrics.mean_idle_duration().as_secs_f64());
-                    SCHED_TOKIO_POOL_MEAN_SCHEDULED_DURATION
-                        .set(metrics.mean_scheduled_duration().as_secs_f64());
-                    SCHED_TOKIO_POOL_MEAN_POLL_DURATION
-                        .set(metrics.mean_poll_duration().as_secs_f64());
-                }
+                try_tick_sched_ticker();
             }
         });
 
@@ -207,6 +240,32 @@ impl SchedPool {
             },
             scalable_runtime,
         )
+    }
+
+    /// Returns a callback that exports Tokio scheduler metrics.
+    ///
+    /// Run it outside the scheduler runtime so starvation of that runtime does
+    /// not also prevent its metrics from being refreshed.
+    pub fn tokio_metrics_flusher(&self) -> Option<impl FnMut() + Send + 'static> {
+        let SchedPool::Tokio {
+            handle,
+            task_monitor,
+        } = self
+        else {
+            return None;
+        };
+        let handle = handle.clone();
+        let task_monitor = task_monitor.clone();
+        let mut intervals = task_monitor.intervals();
+        Some(move || {
+            let metrics = intervals.next().expect("task metrics iterator is infinite");
+            record_tokio_pool_metrics(
+                metrics,
+                task_monitor.cumulative(),
+                handle.get_pool_size(),
+                handle.global_queue_depth(),
+            );
+        })
     }
 
     pub fn spawn<F>(&self, future: F) -> Result<(), yatp_pool::Full>
@@ -334,18 +393,21 @@ pub fn set_tls_feature_gate(feature_gate: FeatureGate) {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{Arc, mpsc},
+        sync::{Arc, Mutex, mpsc},
+        task::Poll,
         thread,
         time::{Duration, Instant},
     };
 
     use engine_traits::CF_LOCK;
+    use futures::{executor::block_on, future::poll_fn};
     use raftstore::store::ReadStats;
 
     use super::*;
     use crate::storage::TestEngineBuilder;
 
     const TEST_CMD: &str = "sched_tokio_tls_flush_test";
+    static TOKIO_POOL_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[derive(Clone, Default)]
     struct TestReporter {
@@ -363,6 +425,7 @@ mod tests {
 
     #[test]
     fn test_tokio_pool_flushes_scheduler_tls_metrics_while_running() {
+        let _guard = TOKIO_POOL_METRIC_TEST_LOCK.lock().unwrap();
         let engine = TestEngineBuilder::new().build().unwrap();
         let reporter = TestReporter::default();
         let (pool, mut runtime) = SchedPool::new_tokio(
@@ -400,5 +463,102 @@ mod tests {
         );
 
         runtime.shutdown();
+    }
+
+    #[test]
+    fn test_tokio_metrics_flusher_observes_starved_scheduler() {
+        let _guard = TOKIO_POOL_METRIC_TEST_LOCK.lock().unwrap();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let (pool, mut runtime) = SchedPool::new_tokio(
+            engine,
+            1,
+            TestReporter::default(),
+            latest_feature_gate(),
+            "sched-tokio-metrics-test",
+        );
+        let mut flush_metrics = pool.tokio_metrics_flusher().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        pool.spawn(async move {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+        .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        pool.spawn(async move { done_tx.send(()).unwrap() })
+            .unwrap();
+        flush_metrics();
+
+        assert_eq!(SCHED_TOKIO_POOL_PENDING_FIRST_POLL_TASKS.get(), 1);
+        assert!(SCHED_TOKIO_POOL_GLOBAL_QUEUE_DEPTH.get() >= 1);
+
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn test_record_tokio_pool_metrics_exports_cause_signals() {
+        let _guard = TOKIO_POOL_METRIC_TEST_LOCK.lock().unwrap();
+        let monitor = tokio_metrics::TaskMonitor::with_slow_poll_threshold(Duration::ZERO);
+        let mut intervals = monitor.intervals();
+        intervals.next().unwrap();
+
+        let mut first_poll = true;
+        block_on(monitor.instrument(poll_fn(move |cx| {
+            if first_poll {
+                first_poll = false;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })));
+        let _pending_task = monitor.instrument(async {});
+
+        let metrics = intervals.next().unwrap();
+        let scheduled_count_before = SCHED_TOKIO_POOL_SCHEDULED_COUNT.get();
+        let first_poll_delay_before = SCHED_TOKIO_POOL_FIRST_POLL_DELAY.get();
+        let scheduled_duration_before = SCHED_TOKIO_POOL_SCHEDULED_DURATION.get();
+        let poll_count_before = SCHED_TOKIO_POOL_POLL_COUNT.get();
+        let poll_duration_before = SCHED_TOKIO_POOL_POLL_DURATION.get();
+        let slow_poll_count_before = SCHED_TOKIO_POOL_SLOW_POLL_COUNT.get();
+        let slow_poll_duration_before = SCHED_TOKIO_POOL_SLOW_POLL_DURATION.get();
+
+        record_tokio_pool_metrics(metrics, monitor.cumulative(), 3, 5);
+
+        assert_eq!(
+            SCHED_TOKIO_POOL_SCHEDULED_COUNT.get() - scheduled_count_before,
+            metrics.total_scheduled_count
+        );
+        assert_eq!(
+            SCHED_TOKIO_POOL_POLL_COUNT.get() - poll_count_before,
+            metrics.total_poll_count
+        );
+        assert_eq!(
+            SCHED_TOKIO_POOL_SLOW_POLL_COUNT.get() - slow_poll_count_before,
+            metrics.total_slow_poll_count
+        );
+        assert_eq!(
+            SCHED_TOKIO_POOL_FIRST_POLL_DELAY.get() - first_poll_delay_before,
+            metrics.total_first_poll_delay.as_secs_f64()
+        );
+        assert_eq!(
+            SCHED_TOKIO_POOL_SCHEDULED_DURATION.get() - scheduled_duration_before,
+            metrics.total_scheduled_duration.as_secs_f64()
+        );
+        assert_eq!(
+            SCHED_TOKIO_POOL_POLL_DURATION.get() - poll_duration_before,
+            metrics.total_poll_duration.as_secs_f64()
+        );
+        assert_eq!(
+            SCHED_TOKIO_POOL_SLOW_POLL_DURATION.get() - slow_poll_duration_before,
+            metrics.total_slow_poll_duration.as_secs_f64()
+        );
+        assert_eq!(SCHED_TOKIO_POOL_PENDING_FIRST_POLL_TASKS.get(), 1);
+        assert_eq!(SCHED_TOKIO_POOL_ACTIVE_THREAD_COUNT.get(), 3);
+        assert_eq!(SCHED_TOKIO_POOL_GLOBAL_QUEUE_DEPTH.get(), 5);
     }
 }
