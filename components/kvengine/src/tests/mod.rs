@@ -15,7 +15,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Barrier, mpsc as std_mpsc},
     thread,
     time::Duration,
     vec,
@@ -26,6 +26,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
 use kvenginepb as pb;
+use protobuf::Message;
 use rand::prelude::*;
 use rstest::rstest;
 use tikv_util::{config::ReadableDuration, mpsc, time::Instant};
@@ -48,6 +49,41 @@ const EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_KVENGINE_FUZZ_DU
 const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+fn set_test_encryption_state(engine: &Engine, shard: &Shard, keyspace_id: u32, data_key_id: u32) {
+    let key_id = format!("test-keyspace-{keyspace_id}");
+    let mut master_key_bytes = key_id.as_bytes().to_vec();
+    master_key_bytes.resize(32, 11);
+    let master_key = MasterKey::new(&master_key_bytes);
+    let data_key = master_key
+        .generate_encryption_key_v2()
+        .with_key_id(data_key_id)
+        .unwrap();
+
+    let mut encryption_meta = pb::EncryptionMeta::default();
+    encryption_meta.set_keyspace_id(keyspace_id);
+    let mut master_key_meta = pb::MasterKey::default();
+    master_key_meta.set_vendor("test".to_owned());
+    master_key_meta.set_cmek_id(key_id);
+    encryption_meta.set_master_key(master_key_meta);
+    encryption_meta.mut_current().set_data_key_id(data_key_id);
+    let mut data_key_meta = pb::DataKey::default();
+    data_key_meta.set_ciphertext(data_key.export());
+    encryption_meta
+        .mut_data_keys()
+        .insert(data_key_id, data_key_meta);
+
+    let encryption_state = cloud_encryption::encryption_state_from_meta_bytes(
+        engine.get_encryption_key_manager(),
+        &encryption_meta.write_to_bytes().unwrap(),
+        Some(keyspace_id),
+    );
+    shard.set_encryption_state(encryption_state.clone());
+    engine
+        .get_encryption_key_manager()
+        .register_current_encryption_state_for_shard(shard.id, &encryption_state)
+        .unwrap();
+}
 
 // NOTE: In async test, access underlying file with async methods is not
 // checked, as `load_data` can only generate tables with `LocalFile`.
@@ -570,6 +606,156 @@ fn test_remove_keyspace_shards_ignores_stale_registry_membership() {
             .get_keyspace_shards(live_keyspace_id)
             .unwrap()
             .contains(&1)
+    );
+}
+
+#[test]
+fn test_concurrent_shard_replacements_keep_registry_membership_consistent() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let old_shard = engine.get_shard(1).unwrap();
+
+    let make_replacement = |keyspace_id: u32, sequence: u64| {
+        let range = ShardRange::new(
+            &ApiV2::get_txn_keyspace_prefix(keyspace_id),
+            &ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+        );
+        Arc::new(engine.new_shard_version_with_range(&old_shard, sequence, range))
+    };
+    let replacement_a = make_replacement(100, 2);
+    let replacement_b = make_replacement(200, 3);
+    set_test_encryption_state(&engine, &old_shard, 1, 11);
+    set_test_encryption_state(&engine, &replacement_a, 100, 12);
+    set_test_encryption_state(&engine, &replacement_b, 200, 13);
+
+    // Keep both operations queued behind the lifecycle lock, then release them
+    // together. Whichever replacement wins, its canonical and secondary state
+    // must describe the same shard.
+    let lifecycle_guard = engine.shard_lifecycle_lock.lock().unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let (started_tx, started_rx) = std_mpsc::channel();
+    let (finished_tx, finished_rx) = std_mpsc::channel();
+    let first_engine = engine.clone();
+    let first_barrier = barrier.clone();
+    let first_started = started_tx.clone();
+    let first_finished = finished_tx.clone();
+    let first = thread::spawn(move || {
+        first_barrier.wait();
+        first_started.send(()).unwrap();
+        first_engine.insert_shard(replacement_a);
+        first_finished.send(()).unwrap();
+    });
+    let second_engine = engine.clone();
+    let second_barrier = barrier.clone();
+    let second_started = started_tx;
+    let second_finished = finished_tx;
+    let second = thread::spawn(move || {
+        second_barrier.wait();
+        second_started.send(()).unwrap();
+        second_engine.insert_shard(replacement_b);
+        second_finished.send(()).unwrap();
+    });
+    barrier.wait();
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(finished_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    drop(lifecycle_guard);
+    finished_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    finished_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+
+    let current = engine.get_shard(1).unwrap();
+    let current_keyspace_id = current.keyspace_id;
+    assert!(matches!(current_keyspace_id, 100 | 200));
+    for keyspace_id in [1, 100, 200] {
+        let contains = engine
+            .get_keyspace_shards(keyspace_id)
+            .is_some_and(|shards| shards.contains(&1));
+        assert_eq!(contains, keyspace_id == current_keyspace_id);
+    }
+    assert_eq!(
+        engine
+            .get_encryption_key_manager()
+            .current_key_by_shard(1)
+            .unwrap()
+            .keyspace_id,
+        Some(current_keyspace_id)
+    );
+}
+
+#[test]
+fn test_concurrent_remove_and_replacement_keep_live_shard_registered() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let old_shard = engine.get_shard(1).unwrap();
+    let replacement_range = ShardRange::new(
+        &ApiV2::get_txn_keyspace_prefix(100),
+        &ApiV2::get_txn_keyspace_prefix(101),
+    );
+    let replacement = Arc::new(engine.new_shard_version_with_range(
+        &old_shard,
+        old_shard.get_write_sequence() + 1,
+        replacement_range,
+    ));
+    set_test_encryption_state(&engine, &old_shard, 1, 21);
+    set_test_encryption_state(&engine, &replacement, 100, 22);
+
+    // Queue keyspace removal and replacement behind the same lifecycle lock.
+    // The replacement must survive regardless of which queued operation runs
+    // first.
+    let lifecycle_guard = engine.shard_lifecycle_lock.lock().unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let (started_tx, started_rx) = std_mpsc::channel();
+    let (finished_tx, finished_rx) = std_mpsc::channel();
+    let remove_engine = engine.clone();
+    let remove_barrier = barrier.clone();
+    let remove_started = started_tx.clone();
+    let remove_finished = finished_tx.clone();
+    let remove = thread::spawn(move || {
+        remove_barrier.wait();
+        remove_started.send(()).unwrap();
+        remove_engine.remove_keyspace_shards(1);
+        remove_finished.send(()).unwrap();
+    });
+    let insert_engine = engine.clone();
+    let insert_barrier = barrier.clone();
+    let insert_started = started_tx;
+    let insert_finished = finished_tx;
+    let insert = thread::spawn(move || {
+        insert_barrier.wait();
+        insert_started.send(()).unwrap();
+        insert_engine.insert_shard(replacement);
+        insert_finished.send(()).unwrap();
+    });
+    barrier.wait();
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(finished_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    drop(lifecycle_guard);
+    finished_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    finished_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    remove.join().unwrap();
+    insert.join().unwrap();
+
+    assert_eq!(engine.get_shard(1).unwrap().keyspace_id, 100);
+    assert!(
+        !engine
+            .get_keyspace_shards(1)
+            .is_some_and(|shards| shards.contains(&1))
+    );
+    assert!(
+        engine
+            .get_keyspace_shards(100)
+            .is_some_and(|shards| shards.contains(&1))
+    );
+    assert_eq!(
+        engine
+            .get_encryption_key_manager()
+            .current_key_by_shard(1)
+            .unwrap()
+            .keyspace_id,
+        Some(100)
     );
 }
 

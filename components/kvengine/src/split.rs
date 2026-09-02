@@ -256,6 +256,7 @@ impl Engine {
         for shard in new_shards.drain(..) {
             let id = shard.id;
             if id != old_shard.id {
+                let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
                 let shards = self.shards.pin();
                 // If the shard already exists, it must be created by ingest, and it maybe
                 // newer than this one, we avoid insert it.
@@ -265,7 +266,7 @@ impl Engine {
                         Err(existing) => (existing.current.clone(), Some(shard.keyspace_id)),
                     };
                 drop(shards);
-                self.update_keyspace_shard_registry(&current_shard, previous_keyspace_id);
+                self.update_keyspace_shard_registry_locked(&current_shard, previous_keyspace_id);
             } else {
                 // The original Region ID may move to another keyspace at a boundary split, so
                 // use the registry-aware replacement path for this child as well.

@@ -205,6 +205,10 @@ Why:
 - Owns global caches (block cache, fd cache, value cache).
 - Owns DFS handle and compaction client.
 - Owns shard registry and keyspace -> shard mapping.
+- Serializes shard lifecycle changes with `shard_lifecycle_lock`. A lifecycle
+  operation updates the canonical shard map, keyspace membership, and
+  encryption registry while holding this lock. KV reads and writes do not take
+  the lock.
 - Runs background workers: flush, compaction, free-mem.
 
 ### 5.2 Shard Structure
