@@ -167,6 +167,11 @@ mod tests {
         state.base_segment_id = 10;
         state.end_segment_id = 10;
         state.exported_index = RAFT_INIT_LOG_INDEX;
+        let mut baseline = rfenginepb::RaftLogBaseline::new();
+        baseline.region_id = state.region_id;
+        baseline.epoch_version = state.epoch_version;
+        baseline.index = state.exported_index;
+        state.set_baseline(baseline);
         apply_export_state(&engines.raft, 1, &state).unwrap();
 
         assert_eq!(
@@ -203,6 +208,11 @@ mod tests {
         state.base_segment_id = 10;
         state.end_segment_id = 10;
         state.exported_index = RAFT_INIT_LOG_INDEX;
+        let mut baseline = rfenginepb::RaftLogBaseline::new();
+        baseline.region_id = state.region_id;
+        baseline.epoch_version = state.epoch_version;
+        baseline.index = state.exported_index;
+        state.set_baseline(baseline);
         apply_export_state(&engines.raft, 1, &state).unwrap();
 
         let mut raft_state =

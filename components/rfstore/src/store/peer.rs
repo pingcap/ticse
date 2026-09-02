@@ -2342,10 +2342,11 @@ impl Peer {
                 .ok()
                 .flatten()
         });
-        if current
-            .as_ref()
-            .is_some_and(|current| current.exported_index > state.exported_index)
-        {
+        if current.as_ref().is_some_and(|current| {
+            current.exported_index > state.exported_index
+                || current.has_baseline()
+                    && current.get_baseline().index > state.get_baseline().index
+        }) {
             return None;
         }
 

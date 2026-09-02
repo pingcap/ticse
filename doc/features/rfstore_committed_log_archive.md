@@ -8,7 +8,7 @@
 
 每个 region 的恢复起点是一份 <u>数据基线（baseline）</u>。baseline 使用正常 Raft snapshot 的 payload，也就是 rfstore 为落后 replica 生成的状态快照内容。它在一个 Raft index 上保存 `Region`、冻结的 `ShardMeta` 和对应的 term，即 Raft leader 的任期编号。`ShardMeta` 是 kvengine 用于描述 region range、版本、文件组成和数据持久化位置的元数据。
 
-baseline 与后续的已提交 Raft 日志条目（committed Raft entries）都写入不可变的 <u><code>RaftEntrySegment</code></u>。备份为每个 region 记录包含 baseline 的起始 segment，以及已经连续发布的最高 Raft index。恢复从起始 segment 向后读取，加载 baseline 后回放至记录的终点。
+baseline 直接保存在 region 的 <u><code>RegionExportState</code></u> 中. 后续的已提交 Raft 日志条目(committed Raft entries)写入不可变的 <u><code>RaftEntrySegment</code></u>. 备份为每个 region 记录 baseline, 日志起始 segment, 以及已经连续发布的最高 Raft index. 恢复先加载 baseline, 再从起始 segment 向后回放至记录的终点.
 
 region epoch 中的 version 表示一次 range 拓扑版本。一次备份使用各 baseline 的 epoch version 和 key range 选择一组 regions，使这些 ranges 首尾相接并完整覆盖目标 keyspace，也就是需要恢复的键空间；本文将这样的覆盖称为 <u>完整的 region tree</u>。恢复在这棵 tree 上只回放会改变用户数据的操作，包括事务写入、事务文件引用（`TxnFileRef`）和外部文件导入（ingest）。
 
@@ -24,9 +24,9 @@ region epoch 中的 version 表示一次 range 拓扑版本。一次备份使用
 
 split 或 merge 产生新的 epoch version 后，rfstore 在新 region 的第一次 initial flush 完成时生成 baseline。initial flush 是拓扑变化后的首次 flush；它把继承的数据物化到当前 region，使 `ShardMeta` 成为自包含的数据描述。后续版本还可以在两个 epoch 变化之间按导出数据量或经过时间生成新 baseline，以缩短回放区间。
 
-snapshot payload 作为 <u>baseline record</u> 写入 `RaftEntrySegment`。正常 snapshot 中的 peer set 和 `ConfState` 描述原 Raft 副本组的成员；恢复会创建新的 region tree 和 Raft groups，因此使用 baseline 中的 region identity、epoch version、key range、index、term 和 `ShardMeta` 数据。
+snapshot payload 作为 <u>baseline record</u> 直接写入 `RegionExportState`. 正常 snapshot 中的 peer set 和 `ConfState` 描述原 Raft 副本组的成员. 恢复会创建新的 region tree 和 Raft groups, 因此使用 baseline 中的 region identity, epoch version, key range, index, term 和 `ShardMeta` 数据.
 
-baseline record 进入 segment 后，rfstore 还需要记住它在导出流中的位置、已经连续导出的终点，以及这段恢复区间所依赖的外部对象。这些信息共同构成 <u>导出状态（export state）</u>。
+baseline record 进入 export state 后, rfstore 还需要记住增量日志在导出流中的位置, 已经连续导出的终点, 以及这段恢复区间所依赖的外部对象. 这些信息共同构成 <u>导出状态(export state)</u>.
 
 ### export state
 
@@ -37,6 +37,7 @@ RegionExportState {
     region_id,
     epoch_version,
     key_range,
+    baseline,
     base_segment_id,
     end_segment_id,
     exported_index,
@@ -45,11 +46,11 @@ RegionExportState {
 }
 ```
 
-`base_segment_id` 是包含当前 baseline record 的 segment ID。`exported_index` 是从 baseline 开始已经连续发布的最高 Raft index。`dependency_objects` 是从 baseline 到该 index 恢复 region 时需要的分布式文件系统（DFS）对象引用，它包括 baseline 的 `ShardMeta` 所指向的文件，以及 `TxnFileRef` 和 ingest 等后续数据操作引入的外部文件。
+`baseline` 保存 snapshot payload 及其 region, epoch version 和 index. `base_segment_id` 是增量日志的扫描起点; 当 baseline 已经覆盖 `exported_index` 且没有增量 segment 时, 起止 segment ID 均为 0. `exported_index` 是从 baseline 开始已经连续发布的最高 Raft index. `dependency_objects` 记录增量日志中的 `TxnFileRef` 和 ingest 等数据操作引入的外部文件. baseline 的 `ShardMeta` 所指向的文件直接从 baseline snapshot 取得.
 
-当包含 baseline record 的 segment 成功发布后，worker 把 `base_segment_id` 切换到新 baseline，以 snapshot 的数据边界初始化 `exported_index`，并用 baseline 的文件依赖重建 `dependency_objects`。baseline 的 region、epoch version、key range、index 和 term 均以 segment 中的 snapshot payload 为准。
+生成新的 baseline 时, worker 首先确认当前已经发布的 `exported_index` 达到 baseline index. rotate 随即把替换 baseline 后的完整 export state 发给对应 Peer, 由 Peer 立即广播给整个 Raft group. 新 baseline 会替换旧 baseline, 不在 segment 中保留历史 baseline records.
 
-当 region 进入新的 epoch version 后，当前 export state 暂不作为备份候选。第一次 initial flush 产生的 baseline record 发布后，worker 再切换 export state。这样，一个候选位置中的 baseline 和回放区间始终属于同一 epoch version。
+当 region 进入新的 epoch version 后, 当前 export state 暂不作为备份候选. 第一次 initial flush 产生的 baseline record 发布后, worker 再切换 export state. 这样, 一个候选位置中的 baseline 和回放区间始终属于同一 epoch version.
 
 export state 给出了已确认的边界，但这条边界还需要随新的 committed entries 持续向前推进。
 
@@ -69,14 +70,13 @@ worker 按 index 顺序读取当前 export state 之后的 committed entries。�
 
 这份状态也传播给 region 的其他 replicas，使新 leader 可以从已知的连续位置继续导出。主动 transfer leader 时，目标 replica 在回复 pre-transfer request 前先应用其中携带的 export state。如果进程在 segment 发布前退出，重启后从原 `exported_index + 1` 重新读取。如果 segment 已发布而 export state 尚未随 truncation 持久化，重启可能重新导出相同的 entries；恢复按 `(region_id, index)` 识别这些重叠。
 
-至此，export state 记录导出结果，`RaftEntrySegment` 则承载 baseline 和日志本身。下面先描述恢复所依赖的逻辑内容，再说明 segment ID 如何支持顺序读取。
+至此, export state 记录 baseline 和导出结果, `RaftEntrySegment` 只承载日志本身. 下面先描述恢复所依赖的逻辑内容, 再说明 segment ID 如何支持顺序读取.
 
 ### RaftEntrySegment
 
 `RaftEntrySegment` 是一段 <u>有序导出流</u> 的不可变容器。segment IDs 确定恢复时向后读取的顺序；一个 segment 可以同时保存多个 regions 的记录。其逻辑内容包括：
 
 - 用于识别导出流、segment 顺序和编码版本的信息；
-- baseline records，每条包含一个 region 的 snapshot payload、index 和 term；
 - <u>entry records</u>，每条保留 region ID、index、term、entry type、proposal context 和原始 data；
 - 按 region ID 和 Raft index 找到记录所需的索引与完整性信息。
 
@@ -88,13 +88,14 @@ entry record 可以沿用 rfengine rlog 对 `RaftLogOp` 的逻辑编码。`RaftL
 
 ## 备份
 
-选择从每个 store 当前能够提供的恢复位置开始. rfstore 的 backup 接口从 rfengine 的通用 peer state 取得当前各 region 的 export state, 并根据 `base_segment_id` 对应的 baseline record 校验 region, epoch version 和 key range. rfengine 不解析或解释这份状态. 每个 <u>候选恢复位置</u> 直接使用一份 <u><code>RegionExportState</code></u> 表示:
+选择从每个 store 当前能够提供的恢复位置开始. rfstore 的 backup 接口从 rfengine 的通用 peer state 取得当前各 region 的 export state, 并根据其中直接保存的 baseline 校验 region, epoch version 和 key range. rfengine 不解析或解释这份状态. 每个 <u>候选恢复位置</u> 直接使用一份 <u><code>RegionExportState</code></u> 表示:
 
 ```text
 RegionExportState {
     region_id,
     epoch_version,
     key_range,
+    baseline,
     base_segment_id,
     end_segment_id,
     exported_index,
@@ -103,7 +104,7 @@ RegionExportState {
 }
 ```
 
-`key_range` 使用 `[start_key, end_key)` 表示。`base_segment_id` 给出 baseline 所在的导出流位置；回放起点由该 segment 中的 snapshot payload 给出，`exported_index` 是回放终点。这段日志与 baseline 使用相同的 region ID、epoch version 和 key range。
+`key_range` 使用 `[start_key, end_key)` 表示. `baseline` 直接给出回放起点. `base_segment_id` 给出 baseline 之后第一段增量日志的位置, `exported_index` 是回放终点. 这段日志与 baseline 使用相同的 region ID, epoch version 和 key range.
 
 单个候选位置只覆盖一段 key range。要得到可恢复的备份，还需要在 cluster 层将它们拼成完整的 region tree。
 
@@ -111,7 +112,7 @@ cloud backup worker 是 cluster 级的备份协调者。它汇总各 stores 返�
 
 完整的 region tree 确定之后，备份协调者再把 cluster backup metadata、这次选择以及恢复所需的对象引用固定到 `CommittedLogBackupMeta`。
 
-`CommittedLogBackupMeta` 记录选中的 `RegionExportState`, 包括每个 region 的 range 身份, 导出流起点, 回放终点和对象依赖. 恢复端从 `base_segment_id` 开始, 沿有序导出流向后读取到 `exported_index`.
+`CommittedLogBackupMeta` 记录选中的 `RegionExportState`, 包括每个 region 的 baseline, range 身份, 导出流起点, 回放终点和对象依赖. baseline 覆盖回放终点时无需读取 segment; 否则恢复端从 `base_segment_id` 开始, 沿有序导出流向后读取到 `exported_index`.
 
 选中 export states 的 `dependency_objects` 随各自的 region 状态直接保存在 `CommittedLogBackupMeta` 中. 这些引用使 baseline 文件, 事务文件和 ingest 文件都能在恢复时取得. 构建 manifest 时使用的 per-store export positions 不保留在内嵌的 `ClusterBackupMeta` 中.
 
@@ -123,7 +124,7 @@ cloud backup worker 是 cluster 级的备份协调者。它汇总各 stores 返�
 
 ### 加载 baseline 与日志
 
-对于每个 region，恢复端从 `base_segment_id` 开始向后读取 `RaftEntrySegment`，先找到与 `region_id`、`epoch_version` 和 `key_range` 一致的 baseline record。它使用正常 Raft snapshot 的文件准备流程加载 `ShardMeta` 所引用的数据文件，并将 snapshot 物化为可读的 region 数据。
+对于每个 region, 恢复端先从 `RegionExportState.baseline` 取得 snapshot payload. 它使用正常 Raft snapshot 的文件准备流程加载 `ShardMeta` 所引用的数据文件, 并将 snapshot 物化为可读的 region 数据. 若 `exported_index` 已由 baseline 覆盖, 则不需要读取 segment; 否则从 `base_segment_id` 开始读取增量日志.
 
 随后，恢复端继续沿 segment 顺序读取该 region 的 entries，直到 `exported_index`。同一 segment 中其他 regions 的记录可以直接跳过。读取过程校验 Raft index 连续；遇到相同的 `(region_id, index)` 时，其原始 entry 内容也应当一致。
 

@@ -1,9 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    num::NonZeroUsize,
-};
+use std::{collections::HashSet, num::NonZeroUsize};
 
 use engine_traits::GetObjectOptions;
 use futures::{StreamExt, stream};
@@ -11,7 +8,6 @@ use kvengine::{
     ShardMeta,
     dfs::{Dfs, FileType, Options},
 };
-use rfenginepb::{RaftEntrySegment, RegionExportState};
 use rfstore::store::{
     peer_storage::decode_snap_data,
     worker::raft_log_export::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment},
@@ -19,7 +15,7 @@ use rfstore::store::{
 
 use super::{
     COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_RESTORE_STORE_ID, committed_log_error,
-    decode_committed_log_backup_meta, segment_id_from_object_key, select_baseline,
+    decode_committed_log_backup_meta, segment_id_from_object_key,
 };
 use crate::error::Result;
 
@@ -43,26 +39,8 @@ pub struct CommittedLogStorageStats {
     pub referenced_segment_bytes: u64,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct BaselineSelector {
-    region_id: u64,
-    epoch_version: u64,
-    exported_index: u64,
-}
-
-impl From<&RegionExportState> for BaselineSelector {
-    fn from(state: &RegionExportState) -> Self {
-        Self {
-            region_id: state.region_id,
-            epoch_version: state.epoch_version,
-            exported_index: state.exported_index,
-        }
-    }
-}
-
 #[derive(Eq, Hash, PartialEq)]
 struct BaselineIdentity {
-    segment_id: u64,
     region_id: u64,
     epoch_version: u64,
     index: u64,
@@ -72,30 +50,42 @@ struct BaselineIdentity {
 struct ManifestInventory {
     manifest_count: u64,
     region_epochs: HashSet<(u64, u64)>,
-    baseline_selectors: BTreeMap<u64, HashSet<BaselineSelector>>,
+    baselines: HashSet<BaselineIdentity>,
+    sst_ids: HashSet<u64>,
     segment_ranges: Vec<(u64, u64)>,
 }
 
 impl ManifestInventory {
-    fn add_manifest(&mut self, meta: &rfenginepb::CommittedLogBackupMeta) {
+    fn add_manifest(&mut self, meta: &rfenginepb::CommittedLogBackupMeta) -> Result<()> {
         self.manifest_count += 1;
         for region in &meta.regions {
             self.region_epochs
                 .insert((region.region_id, region.epoch_version));
-            self.baseline_selectors
-                .entry(region.base_segment_id)
-                .or_default()
-                .insert(region.into());
-            self.segment_ranges
-                .push((region.base_segment_id, region.end_segment_id));
+            let baseline = region.get_baseline();
+            let identity = BaselineIdentity {
+                region_id: baseline.region_id,
+                epoch_version: baseline.epoch_version,
+                index: baseline.index,
+            };
+            if self.baselines.insert(identity) {
+                let (_, change_set) = decode_snap_data(&baseline.snapshot_data).map_err(|err| {
+                    committed_log_error(format!("invalid baseline snapshot: {err}"))
+                })?;
+                let shard_meta = ShardMeta::new(COMMITTED_LOG_RESTORE_STORE_ID, &change_set);
+                self.sst_ids.extend(
+                    shard_meta
+                        .all_files()
+                        .iter()
+                        .filter_map(|(id, file)| file.is_sst_file().then_some(*id)),
+                );
+            }
+            if region.base_segment_id != 0 {
+                self.segment_ranges
+                    .push((region.base_segment_id, region.end_segment_id));
+            }
         }
+        Ok(())
     }
-}
-
-#[derive(Default)]
-struct BaseSegmentSummary {
-    baselines: HashSet<BaselineIdentity>,
-    sst_ids: HashSet<u64>,
 }
 
 fn merge_segment_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
@@ -111,48 +101,6 @@ fn merge_segment_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
         merged.push((start, end));
     }
     merged
-}
-
-fn summarize_base_segment(
-    segment_id: u64,
-    segment: &RaftEntrySegment,
-    selectors: HashSet<BaselineSelector>,
-) -> Result<BaseSegmentSummary> {
-    let mut summary = BaseSegmentSummary::default();
-    for selector in selectors {
-        let baseline = select_baseline(
-            &segment.baselines,
-            selector.region_id,
-            selector.epoch_version,
-            selector.exported_index,
-        )
-        .ok_or_else(|| {
-            committed_log_error(format!(
-                "segment {segment_id} has no eligible baseline for region {}",
-                selector.region_id
-            ))
-        })?;
-        let identity = BaselineIdentity {
-            segment_id,
-            region_id: baseline.region_id,
-            epoch_version: baseline.epoch_version,
-            index: baseline.index,
-        };
-        if !summary.baselines.insert(identity) {
-            continue;
-        }
-
-        let (_, change_set) = decode_snap_data(&baseline.snapshot_data)
-            .map_err(|err| committed_log_error(format!("invalid baseline snapshot: {err}")))?;
-        let shard_meta = ShardMeta::new(COMMITTED_LOG_RESTORE_STORE_ID, &change_set);
-        summary.sst_ids.extend(
-            shard_meta
-                .all_files()
-                .iter()
-                .filter_map(|(id, file)| file.is_sst_file().then_some(*id)),
-        );
-    }
-    Ok(summary)
 }
 
 /// Collects committed-log storage statistics with paginated listing and
@@ -183,7 +131,7 @@ pub async fn collect_committed_log_storage_stats(
         })
         .buffer_unordered(concurrency);
         while let Some(meta) = reads.next().await {
-            inventory.add_manifest(&meta?);
+            inventory.add_manifest(&meta?)?;
         }
 
         let Some(next_start_after) = next_start_after else {
@@ -195,13 +143,12 @@ pub async fn collect_committed_log_storage_stats(
     let ManifestInventory {
         manifest_count,
         region_epochs,
-        mut baseline_selectors,
+        baselines,
+        sst_ids,
         segment_ranges,
     } = inventory;
     let segment_ranges = merge_segment_ranges(segment_ranges);
     let mut range_index = 0;
-    let mut baseline_ids = HashSet::new();
-    let mut sst_ids = HashSet::new();
     let mut referenced_data_file_ids = HashSet::new();
     let mut stats = CommittedLogStorageStats {
         committed_log_backup_manifest_count: manifest_count,
@@ -239,42 +186,30 @@ pub async fn collect_committed_log_storage_stats(
                 stats.referenced_segment_bytes =
                     stats.referenced_segment_bytes.saturating_add(object.size);
             }
-            let selectors = baseline_selectors.remove(&segment_id);
-            if referenced || selectors.is_some() {
-                segment_reads.push((segment_id, object.key, selectors, referenced));
+            if referenced {
+                segment_reads.push((segment_id, object.key));
             }
         }
 
         let mut reads = stream::iter(segment_reads)
-            .map(|(segment_id, key, selectors, referenced)| async move {
+            .map(|(segment_id, key)| async move {
                 let data = dfs
                     .get_object(key.clone(), key, GetObjectOptions::default())
                     .await?;
                 let segment = decode_segment(&data).map_err(|err| {
                     committed_log_error(format!("invalid segment {segment_id}: {err}"))
                 })?;
-                let summary = selectors
-                    .map(|selectors| summarize_base_segment(segment_id, &segment, selectors))
-                    .transpose()?;
-                let data_file_ids = if referenced {
+                Ok::<_, crate::error::Error>(
                     segment
                         .segment_data
                         .iter()
                         .flat_map(|data| data.data_files.iter().map(|file| file.id))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                Ok::<_, crate::error::Error>((summary, data_file_ids))
+                        .collect::<Vec<_>>(),
+                )
             })
             .buffer_unordered(concurrency);
         while let Some(result) = reads.next().await {
-            let (summary, data_file_ids) = result?;
-            if let Some(summary) = summary {
-                baseline_ids.extend(summary.baselines);
-                sst_ids.extend(summary.sst_ids);
-            }
-            referenced_data_file_ids.extend(data_file_ids);
+            referenced_data_file_ids.extend(result?);
         }
 
         let Some(next_start_after) = next_start_after else {
@@ -283,13 +218,7 @@ pub async fn collect_committed_log_storage_stats(
         start_after = next_start_after;
     }
 
-    if let Some(segment_id) = baseline_selectors.keys().next() {
-        return Err(committed_log_error(format!(
-            "missing baseline segment {segment_id}"
-        )));
-    }
-
-    stats.referenced_baseline_count = baseline_ids.len() as u64;
+    stats.referenced_baseline_count = baselines.len() as u64;
     let mut size_reads = stream::iter(sst_ids)
         .map(|file_id| async move {
             dfs.size(file_id, Options::default().with_type(FileType::Sst))
@@ -317,7 +246,7 @@ mod tests {
     use kvengine::{FileMeta, ShardRange};
     use kvenginepb::L0Create;
     use kvproto::metapb::Region;
-    use rfenginepb::RaftLogBaseline;
+    use rfenginepb::{RaftLogBaseline, RegionExportState};
     use rfstore::store::peer_storage::encode_snap_data;
 
     use super::*;
@@ -353,14 +282,6 @@ mod tests {
         baseline
     }
 
-    fn selector(region_id: u64, epoch_version: u64, exported_index: u64) -> BaselineSelector {
-        BaselineSelector {
-            region_id,
-            epoch_version,
-            exported_index,
-        }
-    }
-
     #[test]
     fn test_merge_segment_ranges() {
         assert_eq!(
@@ -370,34 +291,20 @@ mod tests {
     }
 
     #[test]
-    fn test_summarize_distinct_selected_baselines_and_ssts() {
-        let mut segment = RaftEntrySegment::new();
-        segment.segment_id = 10;
-        segment.baselines.push(baseline(1, 2, 5, &[100, 101]));
-        segment.baselines.push(baseline(1, 2, 7, &[101, 102]));
-
-        let selectors = [selector(1, 2, 6), selector(1, 2, 8), selector(1, 2, 9)]
-            .into_iter()
-            .collect();
-        let summary = summarize_base_segment(10, &segment, selectors).unwrap();
-
-        assert_eq!(summary.baselines.len(), 2);
-        assert_eq!(summary.sst_ids, HashSet::from([100, 101, 102]));
-    }
-
-    #[test]
-    fn test_manifest_inventory_deduplicates_region_epochs_and_selectors() {
+    fn test_manifest_inventory_deduplicates_region_epochs_and_baselines() {
         let mut first = RegionExportState::new();
         first.region_id = 1;
         first.epoch_version = 2;
         first.base_segment_id = 10;
         first.end_segment_id = 20;
         first.exported_index = 5;
+        first.set_baseline(baseline(1, 2, 5, &[100, 101]));
 
         let mut second_epoch = first.clone();
         second_epoch.epoch_version = 3;
         second_epoch.base_segment_id = 30;
         second_epoch.end_segment_id = 40;
+        second_epoch.set_baseline(baseline(1, 3, 5, &[101, 102]));
 
         let mut meta = rfenginepb::CommittedLogBackupMeta::new();
         meta.regions.push(first.clone());
@@ -405,11 +312,12 @@ mod tests {
         meta.regions.push(second_epoch);
 
         let mut inventory = ManifestInventory::default();
-        inventory.add_manifest(&meta);
+        inventory.add_manifest(&meta).unwrap();
 
         assert_eq!(inventory.manifest_count, 1);
         assert_eq!(inventory.region_epochs.len(), 2);
-        assert_eq!(inventory.baseline_selectors[&10].len(), 1);
+        assert_eq!(inventory.baselines.len(), 2);
+        assert_eq!(inventory.sst_ids, HashSet::from([100, 101, 102]));
         assert_eq!(
             merge_segment_ranges(inventory.segment_ranges),
             vec![(10, 20), (30, 40)]

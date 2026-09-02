@@ -401,18 +401,15 @@ temporary rfengine:
   gaps. A merge can replace an overlapping completed state; incompatible
   overlaps force a full-range refresh. The manifest is published only after the
   collected states select one exact, gap-free Region tree.
-- Restore reads only that committed-log meta. Its embedded `ClusterBackupMeta`
-  drives the shared native BR pipeline; the region manifest directly preserves
-  each selected `RegionExportState`, including its exact baseline and end
-  segment, replay ceiling, and per-Region object dependencies.
-- A base segment may contain multiple baselines for the same Region. Restore
-  selects the matching baseline with the greatest index not exceeding that
-  Region's exported index.
+- Restore reads only that committed-log meta. The region manifest directly
+  preserves each selected `RegionExportState`, including its embedded baseline,
+  segment range, replay ceiling, and per-Region object dependencies. Restore
+  loads the baseline from the state before streaming any log segments.
 - Restore validates the embedded cluster identity and segment checksums while
   streaming segments into the temporary rfengine. Entries-only data files are
   decompressed according to their per-file metadata, including legacy
-  uncompressed files. Restore rejects conflicting duplicate entries. Missing
-  baselines or log entries terminate when
+  uncompressed files. Restore rejects conflicting duplicate entries. Invalid
+  baselines or missing log entries terminate when
   materialization or synthetic-engine recovery consumes the required range.
 - Manifest construction validates only that the selected Region states form one
   exact, gap-free tree covering the keyspace. It must not read segments or add

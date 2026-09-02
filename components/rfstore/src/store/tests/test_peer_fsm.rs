@@ -123,6 +123,11 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     state.base_segment_id = 10;
     state.end_segment_id = 10;
     state.exported_index = RAFT_INIT_LOG_INDEX + 2;
+    let mut baseline = rfenginepb::RaftLogBaseline::new();
+    baseline.region_id = state.region_id;
+    baseline.epoch_version = state.epoch_version;
+    baseline.index = RAFT_INIT_LOG_INDEX;
+    state.set_baseline(baseline);
     assert!(
         fsm.peer
             .broadcast_raft_log_export_state(&mut raft_ctx, state.clone())
@@ -134,6 +139,15 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     assert!(
         !fsm.peer
             .broadcast_raft_log_export_state(&mut raft_ctx, lower)
+    );
+    assert_eq!(sent_messages.lock().unwrap().len(), 2);
+
+    let mut lower_baseline = state.clone();
+    lower_baseline.mut_baseline().index -= 1;
+    lower_baseline.exported_index += 1;
+    assert!(
+        !fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, lower_baseline)
     );
     assert_eq!(sent_messages.lock().unwrap().len(), 2);
 

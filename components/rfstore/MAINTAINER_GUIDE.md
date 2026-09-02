@@ -492,11 +492,12 @@ Optional committed-log export.
 - `enable_raft_log_export` starts one store-level worker for single-replica PITR.
 - Only commit indexes confirmed by `Persisted` are exported; leader activation
   resends the last durable boundary so restart and leadership changes resume.
-- The worker-owned Region progress stages baselines in a multi-Region main
-  segment and entries in per-keyspace data segments. A publish writes one
+- The worker-owned Region progress keeps the current baseline directly in
+  `RegionExportState` and stages entries in per-keyspace data segments. A publish writes one
   data file per populated keyspace, each encoded as an entries-only
   `RaftEntrySegment` and compressed according to the configured type, then
   publishes the main segment containing their IDs and compression types. A
+  baseline-only state does not create an empty segment object. A
   publish freezes only that group while
   later `Advance` tasks stage the next one. A full group publishes automatically;
   committed-log backup explicitly publishes the current partial group.
@@ -523,18 +524,17 @@ Optional committed-log export.
   `ShardMeta`. Export state is bound to epoch and range and is
   invalidated while a new baseline is pending. When the optional
   `raft_log_export_max_bytes_per_baseline` is set, export state also
-  persists estimated serialized entry bytes since the baseline. An `Advance`
-  that includes a Region flush and exceeds the limit may append a newer
-  baseline from the newly flushed `ShardMeta`. Rotation keeps all older
-  baselines and staged log records, and is skipped unless the snapshot index
-  has caught up with the continuous log tail from before that `Advance`; this
-  avoids both a continuity gap and log refetching. Restore selects the greatest
-  eligible baseline index in the base segment. Other advances never rebuild
-  the same snapshot solely because the byte count remains over the limit.
+  persists estimated serialized entry bytes since the baseline. Once the limit
+  is exceeded and `ShardMeta` provides a newer baseline, rotation first requires
+  the currently published exported index to have reached the baseline index.
+  Rotation replaces the baseline in `RegionExportState`, resets the estimate,
+  and immediately sends the updated state to the owning Peer for whole-group
+  broadcast. Other advances never rebuild the same snapshot solely because the
+  byte count remains over the limit.
 - Any local Peer, including a follower, can install a published export state
   and propagate it to the other Peers. Receivers accept propagation from any
-  member. Only a state whose `exported_index` is lower than the locally known
-  value is discarded; an equal-index state may replace the stored artifact.
+  member. A state whose `exported_index` or baseline index is lower than the
+  locally known value is discarded; equal indexes may replace the stored artifact.
   Planned leader transfer also carries export state in the pre-transfer request,
   and the target applies it before acknowledging the transfer.
 - Do not use the in-memory Raft role as the coordinator for export state. Role
@@ -545,7 +545,7 @@ Optional committed-log export.
   backup, committed-log export, and export-state collection. The rfengine backup
   task has no committed-log mode or export-state knowledge.
 - The complete dependency set is the union of `dependency_objects` and the
-  snapshot objects directly referenced by the baseline. These two sources
+  snapshot objects directly referenced by the embedded baseline. These two sources
   generally should not overlap. Dependency metadata retains the original
   cluster file IDs.
 - Dependencies will be exposed to the external GC service through an interface

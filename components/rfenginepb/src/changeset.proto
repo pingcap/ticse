@@ -113,6 +113,7 @@ message FileDependency {
 
 message RegionExportState {
     uint64 region_id = 1;
+    RaftLogBaseline baseline = 2;
     uint64 base_segment_id = 3;
     uint64 exported_index = 4;
     repeated FileDependency dependency_objects = 5;
@@ -153,11 +154,10 @@ message RaftEntrySegmentData {
 message RaftEntrySegment {
     uint32 version = 1;
     uint64 segment_id = 2;
-    repeated RaftLogBaseline baselines = 3;
-    repeated RaftEntryRecord entries = 4;
-    uint32 checksum = 5;
-    uint64 cluster_id = 6;
-    repeated RaftEntrySegmentData segment_data = 7;
+    repeated RaftEntryRecord entries = 3;
+    uint32 checksum = 4;
+    uint64 cluster_id = 5;
+    repeated RaftEntrySegmentData segment_data = 6;
 }
 
 message CommittedLogBackupMeta {
