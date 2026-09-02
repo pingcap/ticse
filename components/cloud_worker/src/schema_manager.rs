@@ -16,7 +16,7 @@ use api_version::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all, stream};
 use http::Request;
 use hyper::Body;
 use kvengine::{
@@ -31,17 +31,19 @@ use kvengine::{
     },
 };
 use kvproto::metapb::Store;
-use native_br::common::send_request_to_store_with_retry;
+use native_br::common::{send_request_to_store_with_retry, send_request_to_store_with_retry_opt};
 use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
 use schema::{DEFAULT_SCAN_BATCH_SIZE, SchemaSyncResult, schema::TableInfo};
-use security::{SecurityConfig, SecurityManager};
+use security::{HttpClient, SecurityConfig, SecurityManager};
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
     BoundRange, Key, KvPair, TimestampExt, TransactionClient as TxnClient, TransactionOptions,
     Value,
 };
-use tikv_util::{AsyncSafeRuntime, box_err, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{
+    AsyncSafeRuntime, Either, box_err, config::ReadableDuration, debug, error, info, warn,
+};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -55,18 +57,19 @@ const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const DEFAULT_SCHEMA_UPLOAD_CONCURRENCY: usize = 16;
+const STORE_STATS_CONCURRENCY: usize = 16;
 
 const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
 const META_FILE_FORMAT_VER: u16 = 1;
 const META_FILE_FORMAT_VER_V2: u16 = 2;
 const META_FILE_NAME: &str = "schemas.meta";
 
-const TIKV_STORE_LABEL_TIER_KEY: &str = "serverless.tidbcloud.com/tier";
-
 // Default number of historical schema file versions to keep per keyspace
 const DEFAULT_SCHEMA_FILE_HISTORY_VERSIONS: usize = 3;
 // GC interval for schema files (once per day)
 const SCHEMA_FILE_GC_INTERVAL: ReadableDuration = ReadableDuration::hours(24);
+
+type StoreStatsFetchResult<'a> = (&'a Store, Result<Vec<ShardStatsLite>>);
 
 struct SyncedSchemaChanges {
     schema_version: i64,
@@ -371,8 +374,6 @@ pub struct SchemaManagerConfig {
     pub enabled: bool,
     // `blacklist_file` is a json file contains a list of keyspace_id.
     pub blacklist_file: PathBuf,
-    // The tier of TiKV stores to push schema file. Used for canary release.
-    pub tikv_stores_tier: String,
     // Maximum concurrent schema upload tasks
     pub schema_upload_concurrency: usize,
     // Number of historical schema file versions to keep per keyspace (0 means keep all)
@@ -388,7 +389,6 @@ impl Default for SchemaManagerConfig {
             scan_batch_size: DEFAULT_SCAN_BATCH_SIZE,
             enabled: false,
             blacklist_file: PathBuf::new(), // Empty means no blacklist filtering.
-            tikv_stores_tier: "".to_string(), // Empty means match all stores.
             schema_upload_concurrency: DEFAULT_SCHEMA_UPLOAD_CONCURRENCY,
             schema_file_history_versions: DEFAULT_SCHEMA_FILE_HISTORY_VERSIONS,
         }
@@ -474,12 +474,11 @@ impl SchemaManager {
 
             loop {
                 // Get all keyspaces stats from store.
-                let (stores, _) = self_clone.get_tikv_stores();
+                let stores = self_clone.get_tikv_stores();
                 if stores.is_empty() {
                     tokio::time::sleep(self_clone.config.keyspace_refresh_interval.0).await;
                     continue;
                 }
-
                 let mut keyspace_stats = HashMap::new();
                 if let Err(e) = self_clone
                     .refresh_keyspace_stats(&mut keyspace_stats, &stores)
@@ -524,25 +523,87 @@ impl SchemaManager {
         });
     }
 
+    /// Refreshes leader shard stats from every reachable store.
     pub async fn refresh_keyspace_stats(
         &self,
         keyspace_stats: &mut HashMap<u32, Vec<ShardStatsLite>>,
         stores: &[Store],
     ) -> Result<()> {
-        let mut all_shard_stats = vec![];
-        for store in stores.iter() {
-            let shard_stats = get_keyspace_stats_from_store(
-                store,
-                self.security_mgr.clone(),
-                self.config.http_timeout.0,
-            )
-            .await?;
-            all_shard_stats.extend(shard_stats);
+        let store_results = self.fetch_keyspace_stats(stores).await;
+        Self::collect_keyspace_stats(keyspace_stats, store_results)
+    }
+
+    async fn fetch_keyspace_stats<'a>(
+        &self,
+        stores: &'a [Store],
+    ) -> Vec<StoreStatsFetchResult<'a>> {
+        let timeout = self.config.http_timeout.0;
+        stream::iter(0..stores.len())
+            .map(|store_index| {
+                let store = &stores[store_index];
+                let security_mgr = self.security_mgr.as_ref();
+                let http_client = &self.http_client;
+                async move {
+                    let result = get_keyspace_stats_from_store_with_client(
+                        store,
+                        security_mgr,
+                        http_client,
+                        timeout,
+                    )
+                    .await;
+                    (store, result)
+                }
+            })
+            .buffer_unordered(STORE_STATS_CONCURRENCY)
+            .collect()
+            .await
+    }
+
+    /// Collects successful store responses.
+    ///
+    /// A store failure must not prevent unrelated keyspaces from refreshing.
+    /// Shards led by an unavailable store are omitted and retried after
+    /// their leaders become reachable. If every store request fails, there
+    /// is no usable cluster view and the refresh is aborted.
+    fn collect_keyspace_stats(
+        keyspace_stats: &mut HashMap<u32, Vec<ShardStatsLite>>,
+        store_results: Vec<StoreStatsFetchResult<'_>>,
+    ) -> Result<()> {
+        let store_count = store_results.len();
+        let mut succeeded_store_count = 0;
+
+        for (store, result) in store_results {
+            let shards_stats = match result {
+                Ok(shards_stats) => {
+                    succeeded_store_count += 1;
+                    shards_stats
+                }
+                Err(err) => {
+                    warn!(
+                        "schema manager: get keyspace stats from store failed";
+                        "store_id" => store.id,
+                        "status_address" => store.get_status_address(),
+                        "err" => ?err,
+                    );
+                    SCHEMA_MANAGER_SYNC_LOOP_ERROR_COUNT
+                        .with_label_values(&["get_keyspace_stats_from_store"])
+                        .inc();
+                    continue;
+                }
+            };
+
+            for shard_stats in shards_stats {
+                Self::update_keyspace_stats(keyspace_stats, shard_stats);
+            }
         }
 
-        for shard_stats in all_shard_stats {
-            Self::update_keyspace_stats(keyspace_stats, shard_stats)
+        if succeeded_store_count == 0 {
+            return Err(Error::Other(box_err!(
+                "failed to get keyspace stats from all {} stores",
+                store_count
+            )));
         }
+
         Ok(())
     }
 
@@ -573,6 +634,61 @@ impl SchemaManager {
             .push(shard_stats);
     }
 
+    /// Returns whether the latest observed leader shards form an exact
+    /// partition of the keyspace's full transactional key range.
+    fn keyspace_stats_cover_full_range(
+        keyspace_id: u32,
+        keyspace_shard_stats: &[ShardStatsLite],
+    ) -> bool {
+        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut latest_shards = HashMap::with_capacity(keyspace_shard_stats.len());
+
+        for shard_stats in keyspace_shard_stats {
+            match latest_shards.entry(shard_stats.id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(shard_stats);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let current = entry.get();
+                    if shard_stats.ver > current.ver {
+                        entry.insert(shard_stats);
+                    } else if shard_stats.ver == current.ver
+                        && (shard_stats.start != current.start || shard_stats.end != current.end)
+                    {
+                        warn!(
+                            "schema manager: conflicting shard ranges at the same epoch";
+                            "keyspace_id" => keyspace_id,
+                            "shard_id" => shard_stats.id,
+                            "shard_epoch" => shard_stats.ver,
+                            "current" => ?current,
+                            "conflicting" => ?shard_stats,
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let mut latest_shards = latest_shards.into_values().collect::<Vec<_>>();
+        latest_shards.sort_unstable_by(|a, b| a.start.cmp(&b.start));
+
+        let mut covered_end = keyspace_start.as_slice();
+        for shard_stats in latest_shards {
+            // The observed leaders must form one exact partition. Both gaps and
+            // overlaps indicate an incomplete or internally inconsistent view.
+            let shard_end = shard_stats.end.as_ref();
+            if shard_stats.start.as_ref() != covered_end
+                || shard_end <= covered_end
+                || shard_end > keyspace_end.as_slice()
+            {
+                return false;
+            }
+            covered_end = shard_end;
+        }
+
+        covered_end == keyspace_end.as_slice()
+    }
+
     /// Validates if a keyspace should be processed for schema refresh
     /// Returns None if keyspace should be skipped, Some(write_sequence) if
     /// should continue
@@ -596,6 +712,18 @@ impl SchemaManager {
                     keyspace_id
                 );
             }
+            return None;
+        }
+
+        if !Self::keyspace_stats_cover_full_range(keyspace_id, keyspace_shard_stats) {
+            SCHEMA_MANAGER_SYNC_LOOP_ERROR_COUNT
+                .with_label_values(&["incomplete_keyspace_stats"])
+                .inc();
+            debug!(
+                "{}: incomplete keyspace stats, skip schema refresh",
+                keyspace_id;
+                "keyspace_shard_stats" => ?keyspace_shard_stats,
+            );
             return None;
         }
 
@@ -633,7 +761,7 @@ impl SchemaManager {
         }
 
         // Check if keyspace restore is in progress
-        if self.check_if_keyspace_restore_in_progress(keyspace_shard_stats) {
+        if Self::check_if_keyspace_restore_in_progress(keyspace_shard_stats) {
             info!("{}: keyspace restore in progress, skip", keyspace_id);
             return None;
         }
@@ -1290,10 +1418,7 @@ impl SchemaManager {
         false
     }
 
-    fn check_if_keyspace_restore_in_progress(
-        &self,
-        keyspace_shard_stats: &[ShardStatsLite],
-    ) -> bool {
+    fn check_if_keyspace_restore_in_progress(keyspace_shard_stats: &[ShardStatsLite]) -> bool {
         let first_restore_version = keyspace_shard_stats
             .first()
             .map(|s| s.schema_restore_version)
@@ -1312,7 +1437,6 @@ impl SchemaManager {
         keyspace_shard_stats: &[ShardStatsLite],
         stores: &[Store],
     ) -> bool {
-        let mut need_broadcast = false;
         for shard_stats in keyspace_shard_stats {
             if cur_schema_version <= shard_stats.schema_version {
                 // Schema version fallback will happen in production env, e.g. re-deploy the
@@ -1336,26 +1460,21 @@ impl SchemaManager {
                     "{}: store has stale schema version", keyspace_id;
                     "shard_ver" => shard_stats.schema_version, "cur_ver" => cur_schema_version, "shard" => ?shard_stats,
                 );
-                need_broadcast = true;
-                break;
+                let file_id = schema_file.get_file_id();
+                broadcast_schema_update_to_all_stores(
+                    stores,
+                    self.security_mgr.clone(),
+                    self.config.http_timeout.0,
+                    keyspace_id,
+                    file_id,
+                )
+                .await;
+                info!(
+                    "broadcast schema update to all stores, keyspace_id: {} file_id: {}",
+                    keyspace_id, file_id
+                );
+                return true;
             }
-        }
-        // Broadcast schema update to stores without building schema again.
-        if need_broadcast {
-            let file_id = schema_file.get_file_id();
-            broadcast_schema_update_to_all_stores(
-                stores,
-                self.security_mgr.clone(),
-                self.config.http_timeout.0,
-                keyspace_id,
-                file_id,
-            )
-            .await;
-            info!(
-                "broadcast schema update to all stores, keyspace_id: {} file_id: {}",
-                keyspace_id, file_id
-            );
-            return true;
         }
         false
     }
@@ -1507,6 +1626,7 @@ struct BlacklistKeyspace {
 pub struct SchemaManagerCore {
     ctx: Arc<SchemaMgrContext>,
     security_mgr: Arc<SecurityManager>,
+    http_client: HttpClient,
     config: SchemaManagerConfig,
     txn_client: TxnClient,
     meta_file: MetaFile,
@@ -1548,27 +1668,19 @@ impl SchemaManagerCore {
             DEFAULT_SCHEMA_UPLOAD_CONCURRENCY
         };
         let schema_upload_semaphore = Arc::new(Semaphore::new(concurrency));
+        let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
 
-        let mgr = Self {
+        Self {
             ctx,
             security_mgr,
+            http_client,
             config,
             txn_client,
             meta_file,
             id_allocator,
             blacklist_keyspaces,
             schema_upload_semaphore,
-        };
-
-        if !mgr.config.tikv_stores_tier.is_empty() {
-            let (stores, stores_not_match) = mgr.get_tikv_stores();
-            info!("schema manager: TiKV stores with matched tier: {:?}", stores_status_addr(&stores);
-                "tier" => &mgr.config.tikv_stores_tier,
-                "not_match" => ?stores_status_addr(&stores_not_match),
-            );
         }
-
-        mgr
     }
 
     // Return whether the keyspace_id is in the blacklist, return false if blacklist
@@ -1579,26 +1691,13 @@ impl SchemaManagerCore {
             .is_some_and(|blacklist| blacklist.contains(&keyspace_id))
     }
 
-    pub fn get_tikv_stores(&self) -> (Vec<Store>, Vec<Store> /* stores_not_match */) {
-        let all_stores = match get_all_stores_except_tiflash(&self.ctx.pd) {
+    pub fn get_tikv_stores(&self) -> Vec<Store> {
+        match get_all_stores_except_tiflash(&self.ctx.pd) {
             Ok(stores) => stores,
             Err(err) => {
                 warn!("schema manager: get stores failed: {:?}", err);
-                return (vec![], vec![]);
+                vec![]
             }
-        };
-
-        if !self.config.tikv_stores_tier.is_empty() {
-            all_stores.into_iter().partition(|store| {
-                store.get_labels().iter().any(|label| {
-                    label.key.eq_ignore_ascii_case(TIKV_STORE_LABEL_TIER_KEY)
-                        && label
-                            .value
-                            .eq_ignore_ascii_case(&self.config.tikv_stores_tier)
-                })
-            })
-        } else {
-            (all_stores, vec![])
         }
     }
 
@@ -1904,9 +2003,23 @@ pub async fn broadcast_schema_update_to_all_stores(
     join_all(handles).await;
 }
 
+#[cfg(feature = "testexport")]
 pub async fn get_keyspace_stats_from_store(
     store: &Store,
     security_mgr: Arc<SecurityManager>,
+    timeout: Duration,
+) -> Result<Vec<ShardStatsLite>> {
+    let http_client = security_mgr
+        .http_client(hyper::Client::builder())
+        .map_err(|err| Error::NativeBackupRestoreError(err.into()))?;
+    get_keyspace_stats_from_store_with_client(store, security_mgr.as_ref(), &http_client, timeout)
+        .await
+}
+
+async fn get_keyspace_stats_from_store_with_client(
+    store: &Store,
+    security_mgr: &SecurityManager,
+    http_client: &HttpClient,
     timeout: Duration,
 ) -> Result<Vec<ShardStatsLite>> {
     let status_addr = store.get_status_address();
@@ -1915,7 +2028,8 @@ pub async fn get_keyspace_stats_from_store(
         .unwrap();
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
     let resp_bytes =
-        send_request_to_store_with_retry(req, store, security_mgr.as_ref(), timeout).await?;
+        send_request_to_store_with_retry_opt(req, store, Either::Right(http_client), timeout)
+            .await?;
     let resp: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)?;
     Ok(resp)
 }
@@ -1936,11 +2050,6 @@ fn get_stats_schema_version(keyspace_shard_stats: &[ShardStatsLite]) -> Option<i
         // No valid schema version found, return 0.
         Some(0)
     }
-}
-
-#[inline]
-fn stores_status_addr(stores: &[Store]) -> Vec<&str> {
-    stores.iter().map(|s| s.get_status_address()).collect()
 }
 
 #[cfg(test)]
@@ -1966,6 +2075,29 @@ mod tests {
     use tikv_util::info;
 
     use super::*;
+
+    fn make_store(id: u64) -> Store {
+        let mut store = Store::default();
+        store.set_id(id);
+        store.set_status_address(format!("store-{id}"));
+        store
+    }
+
+    fn make_shard_stats(id: u64, start: Vec<u8>, end: Vec<u8>) -> ShardStatsLite {
+        ShardStatsLite {
+            id,
+            ver: 1,
+            start: start.into(),
+            end: end.into(),
+            inner_key_off: 0,
+            total_size: 0,
+            schema_version: 1000,
+            schema_restore_version: 0,
+            write_sequence: 0,
+            storage_class_spec: Default::default(),
+            columnar_tables: 0,
+        }
+    }
 
     fn open_schema_file(keyspace_id: u32, schema_version: i64, table_ids: &[i64]) -> SchemaFile {
         let schemas = table_ids
@@ -2126,21 +2258,6 @@ mod tests {
 
     #[test]
     fn test_update_shard_stats() {
-        let make_shard_stats = |id: u64, start: Vec<u8>, end: Vec<u8>| -> ShardStatsLite {
-            ShardStatsLite {
-                id,
-                ver: 1,
-                start: start.into(),
-                end: end.into(),
-                inner_key_off: 0,
-                total_size: 0,
-                schema_version: 1000,
-                schema_restore_version: 0,
-                write_sequence: 0,
-                storage_class_spec: Default::default(),
-                columnar_tables: 0,
-            }
-        };
         let mut keyspace_stats = HashMap::new();
         let shard_stats = make_shard_stats(1, vec![120, 255, 255, 255], vec![]);
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
@@ -2164,6 +2281,157 @@ mod tests {
         let shard_stats = make_shard_stats(3, vec![120, 0, 0, 3, 3], vec![120, 0, 0, 4]);
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
         assert_eq!(keyspace_stats.len(), 3);
+    }
+
+    #[test]
+    fn test_collect_keyspace_stats_tolerates_store_failure() {
+        let healthy_store = make_store(1);
+        let failed_store = make_store(2);
+        let (start, end) = ApiV2::get_txn_keyspace_range(1);
+        let mut stats = make_shard_stats(10, start, end);
+        stats.total_size = 100;
+        let store_results = vec![
+            (&healthy_store, Ok(vec![stats])),
+            (
+                &failed_store,
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "temporary network failure",
+                )
+                .into()),
+            ),
+        ];
+        let mut keyspace_stats = HashMap::new();
+
+        SchemaManager::collect_keyspace_stats(&mut keyspace_stats, store_results).unwrap();
+
+        assert_eq!(keyspace_stats.len(), 1);
+        assert_eq!(keyspace_stats.get(&1).unwrap()[0].id, 10);
+        assert!(SchemaManager::keyspace_stats_cover_full_range(
+            1,
+            keyspace_stats.get(&1).unwrap(),
+        ));
+    }
+
+    #[test]
+    fn test_collect_keyspace_stats_fails_if_all_stores_fail() {
+        let stores = [make_store(1), make_store(2)];
+        let store_results = stores
+            .iter()
+            .map(|store| {
+                (
+                    store,
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "temporary network failure",
+                    )
+                    .into()),
+                )
+            })
+            .collect();
+        let mut keyspace_stats = HashMap::new();
+
+        let result = SchemaManager::collect_keyspace_stats(&mut keyspace_stats, store_results);
+
+        result.unwrap_err();
+        assert!(keyspace_stats.is_empty());
+    }
+
+    #[test]
+    fn test_keyspace_stats_require_full_range_coverage() {
+        let keyspace_id = 1;
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut middle = start.clone();
+        middle.push(100);
+        let mut beyond_keyspace_end = end.clone();
+        beyond_keyspace_end.push(0);
+        let mut before_middle = start.clone();
+        before_middle.push(50);
+        let mut after_middle = start.clone();
+        after_middle.push(150);
+        let covers =
+            |stats: Vec<_>| SchemaManager::keyspace_stats_cover_full_range(keyspace_id, &stats);
+
+        assert!(covers(vec![make_shard_stats(
+            10,
+            start.clone(),
+            end.clone()
+        )]));
+        assert!(!covers(vec![make_shard_stats(10, start.clone(), vec![])]));
+        assert!(!covers(vec![make_shard_stats(
+            10,
+            start.clone(),
+            beyond_keyspace_end
+        )]));
+        assert!(!covers(vec![make_shard_stats(
+            10,
+            start.clone(),
+            middle.clone()
+        )]));
+        assert!(covers(vec![
+            make_shard_stats(10, start.clone(), middle.clone()),
+            make_shard_stats(11, middle.clone(), end.clone()),
+        ]));
+        assert!(!covers(vec![
+            make_shard_stats(10, start.clone(), middle.clone()),
+            make_shard_stats(11, start.clone(), end.clone()),
+        ]));
+        assert!(!covers(vec![
+            make_shard_stats(10, start.clone(), middle.clone()),
+            make_shard_stats(11, before_middle, end.clone()),
+        ]));
+        assert!(!covers(vec![
+            make_shard_stats(10, start, middle),
+            make_shard_stats(11, after_middle, end),
+        ]));
+    }
+
+    #[test]
+    fn test_keyspace_stats_use_latest_shard_epoch() {
+        let keyspace_id = 1;
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut middle = start.clone();
+        middle.push(100);
+        let mut stale = make_shard_stats(10, start.clone(), end.clone());
+        stale.ver = 1;
+        let mut latest = make_shard_stats(10, start.clone(), middle.clone());
+        latest.ver = 2;
+
+        assert!(!SchemaManager::keyspace_stats_cover_full_range(
+            keyspace_id,
+            &[stale, latest.clone()],
+        ));
+
+        let right = make_shard_stats(11, middle, end);
+        assert!(SchemaManager::keyspace_stats_cover_full_range(
+            keyspace_id,
+            &[latest, right],
+        ));
+    }
+
+    #[test]
+    fn test_partial_restore_stats_do_not_establish_safe_coverage() {
+        let keyspace_id = 1;
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut middle = start.clone();
+        middle.push(100);
+        let mut old_restore = make_shard_stats(10, start, middle.clone());
+        old_restore.schema_restore_version = 100;
+        let mut stats = vec![old_restore];
+
+        assert!(!SchemaManager::keyspace_stats_cover_full_range(
+            keyspace_id,
+            &stats
+        ));
+
+        let mut new_restore = make_shard_stats(11, middle, end);
+        new_restore.schema_restore_version = 200;
+        stats.push(new_restore);
+        assert!(SchemaManager::keyspace_stats_cover_full_range(
+            keyspace_id,
+            &stats
+        ));
+        assert!(SchemaManager::check_if_keyspace_restore_in_progress(&stats));
     }
 
     #[test]

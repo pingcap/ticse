@@ -5758,6 +5758,7 @@ fn can_retry_restore_snapshot_batch(err: &Error) -> bool {
         err,
         Error::StoreDiskFull(_)
             | Error::RegionVerNotMatch { .. }
+            | Error::RegionConfChangePending(_)
             | Error::RegionNotFoundOrNoLeader(_)
             | Error::PdError(_)
     )
@@ -6070,20 +6071,23 @@ async fn request_restore_snapshot(
                     }
                 }
             }
-
-            if estimated_restore_size > 0 {
-                reporter.report_pending_restore_data_size(estimated_restore_size as i64);
-                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
-                limiter.consume_restore_size(estimated_restore_size).await;
-            }
-        } else {
+        }
+        if estimated_restore_size > 0 {
             reporter.report_pending_restore_data_size(estimated_restore_size as i64);
             NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
         }
         tikv_util::defer!({
-            reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
-            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            if estimated_restore_size > 0 {
+                reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
+                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            }
         });
+        let restore_size_charge = match limiter.as_ref() {
+            Some(limiter) if estimated_restore_size > 0 => {
+                Some(limiter.consume_restore_size(estimated_restore_size).await)
+            }
+            _ => None,
+        };
 
         if let Some(guard) = &scheduling_guard {
             guard.check_healthy()?;
@@ -6106,6 +6110,9 @@ async fn request_restore_snapshot(
         };
         match send_request_to_store(req, &store, &client, request_timeout).await {
             Ok((_, resp)) => {
+                if let Some(charge) = restore_size_charge {
+                    charge.commit();
+                }
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 metrics::NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES.inc_by(resp.restore_bytes);
                 debug!("{} request_restore_snapshot succeed", tag);
@@ -6154,11 +6161,7 @@ async fn request_restore_snapshot(
                     warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
-                }
+                drop(restore_size_charge);
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
                 continue 'retry;
@@ -6172,11 +6175,7 @@ async fn request_restore_snapshot(
                 metrics::NATIVE_BR_RESTORE_ERROR
                     .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
-                }
+                drop(restore_size_charge);
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
             }
