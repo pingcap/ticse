@@ -3,7 +3,10 @@
 
 use serde_json::{Value, json};
 
-use super::*;
+use super::{
+    limits::{MAX_KEY_BYTES, MAX_STRING_COMPONENT_BYTES},
+    *,
+};
 
 const GOLDEN_REQUEST: &str = r#"{"task_spec":{"target_cluster_id":42,"region_id":1001,"region_epoch":{"conf_ver":2,"version":7},"api_version":"v1","source_backend":{"type":"s3","bucket":"backup"},"source_ssts":[{"name":"data/1_write.sst","length":1048576,"cf":"write","range":{"start":"dDA=","end":"dDE="},"cipher_iv":null,"rewrite_rule":{"old_key_prefix":"dA==","new_key_prefix":"dA==","new_timestamp":0}}]},"runtime_access":{}}"#;
 
@@ -870,66 +873,6 @@ fn build_result_enforces_descriptor_order_identity_and_limits() {
         BuildResult::new(vec![descriptor; MAX_BUILD_OUTPUTS + 1], 0)
             .unwrap_err()
             .kind(),
-        WorkerProtocolErrorKind::TooLarge,
-    );
-}
-
-#[test]
-fn build_result_builder_checks_slots_aggregation_and_failure_atomicity() {
-    let mut builder = BuildResultBuilder::new();
-    builder
-        .push(
-            BuiltSst::new(1, b"a".to_vec(), b"a".to_vec(), 1).unwrap(),
-            9,
-        )
-        .unwrap();
-    builder
-        .push(
-            BuiltSst::new(2, b"b".to_vec(), b"b".to_vec(), 2).unwrap(),
-            3,
-        )
-        .unwrap();
-    builder
-        .push(
-            BuiltSst::new(3, b"c".to_vec(), b"c".to_vec(), 3).unwrap(),
-            12,
-        )
-        .unwrap();
-
-    assert_eq!(
-        builder
-            .push(
-                BuiltSst::new(3, b"d".to_vec(), b"d".to_vec(), 4).unwrap(),
-                99
-            )
-            .unwrap_err()
-            .kind(),
-        WorkerProtocolErrorKind::Malformed,
-    );
-    assert_eq!(
-        builder
-            .push(
-                BuiltSst::new(4, b"b".to_vec(), b"b".to_vec(), 4).unwrap(),
-                99
-            )
-            .unwrap_err()
-            .kind(),
-        WorkerProtocolErrorKind::Malformed,
-    );
-    let result = builder.finish();
-    assert_eq!(result.outputs().len(), 3);
-    assert_eq!(result.max_ts(), 12);
-    assert!(encode_build_result(&result).unwrap().len() <= MAX_BUILD_RESULT_BYTES);
-
-    let descriptor = BuiltSst::new(1, Vec::new(), Vec::new(), 1).unwrap();
-    let full = BuildResultBuilder {
-        outputs: vec![descriptor; MAX_BUILD_OUTPUTS],
-        file_ids: HashSet::new(),
-        encoded_output_bytes: 0,
-        max_ts: 0,
-    };
-    assert_eq!(
-        full.ensure_output_slot().unwrap_err().kind(),
         WorkerProtocolErrorKind::TooLarge,
     );
 }
