@@ -18,7 +18,6 @@ failpoints = ["tikv/failpoints"]
 [dependencies]
 api_version = { workspace = true }
 bitflags = { workspace = true }
-causal_ts = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
