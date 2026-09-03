@@ -12,7 +12,6 @@
 //! readers and Crossbeam epoch reclamation release them.
 
 use std::{
-    marker::PhantomData,
     mem::{self, size_of},
     ops::{Bound::Included, Deref},
     ptr,
@@ -726,7 +725,6 @@ pub struct FlushIterator<'a> {
     list: &'a SkipListCore,
     entry: Option<Entry<'a, Bytes, VersionChain>>,
     current: *const ValueNode,
-    _current_lifetime: PhantomData<&'a ValueNode>,
 }
 
 impl<'a> FlushIterator<'a> {
@@ -735,7 +733,6 @@ impl<'a> FlushIterator<'a> {
             list,
             entry: None,
             current: ptr::null(),
-            _current_lifetime: PhantomData,
         }
     }
 
@@ -987,20 +984,28 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_iterator_is_send() {
+    fn test_positioned_flush_iterator_is_send() {
         fn assert_send<T: Send>() {}
 
         assert_send::<FlushIterator<'static>>();
 
         let list = SkipList::new();
-        put(&list, b"key", 1, b"value");
+        put(&list, b"a", 1, b"a1");
+        put(&list, b"a", 2, b"a2");
+        put(&list, b"b", 1, b"b1");
         list.seal();
         let mut iterator = list.new_flush_iterator();
+        iterator.rewind();
+        assert_eq!(iterator.key().deref(), b"a");
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
-                    iterator.rewind();
-                    assert_eq!(iterator.value().get_value(), b"value");
+                    assert_eq!(iterator.value().get_value(), b"a2");
+                    assert!(iterator.next_version());
+                    assert_eq!(iterator.value().get_value(), b"a1");
+                    iterator.next();
+                    assert_eq!(iterator.key().deref(), b"b");
+                    assert_eq!(iterator.value().get_value(), b"b1");
                 })
                 .join()
                 .unwrap();

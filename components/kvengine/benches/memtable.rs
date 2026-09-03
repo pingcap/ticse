@@ -484,23 +484,28 @@ fn run_flush_build_profile(backend: Backend, iterator_kind: FlushIteratorKind) {
     let key_size = env_usize("MEMTABLE_PROFILE_KEY_SIZE", 32);
     let value_size = env_usize("MEMTABLE_PROFILE_VALUE_SIZE", 256);
     let batch_entries = env_usize("MEMTABLE_PROFILE_BATCH_ENTRIES", 1_024);
+    let versions_per_key = env_usize("MEMTABLE_PROFILE_VERSIONS_PER_KEY", 1);
     let repeats = env_usize("MEMTABLE_PROFILE_REPEATS", 5);
     assert!(batch_entries > 0);
+    assert!(versions_per_key > 0);
     let iterator = iterator_kind.name();
     println!(
-        "CONFIG,mode=flush-build,backend={},iterator={iterator},entries={entry_count},key_size={key_size},value_size={value_size},batch_entries={batch_entries},repeats={repeats}",
+        "CONFIG,mode=flush-build,backend={},iterator={iterator},keys={entry_count},key_size={key_size},value_size={value_size},versions_per_key={versions_per_key},batch_entries={batch_entries},repeats={repeats}",
         backend.name(),
     );
 
     for repeat in 1..=repeats {
         let table = backend.new_table();
         let mut write_ns = 0;
-        for first_id in (0..entry_count).step_by(batch_entries) {
-            let chunk_entries = batch_entries.min(entry_count - first_id);
-            let mut batch = memory_overhead_batch(first_id, chunk_entries, key_size, value_size, 1);
-            let start = Instant::now();
-            table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
-            write_ns += elapsed_ns(start);
+        for version in 1..=versions_per_key as u64 {
+            for first_id in (0..entry_count).step_by(batch_entries) {
+                let chunk_entries = batch_entries.min(entry_count - first_id);
+                let mut batch =
+                    memory_overhead_batch(first_id, chunk_entries, key_size, value_size, version);
+                let start = Instant::now();
+                table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
+                write_ns += elapsed_ns(start);
+            }
         }
         table.seal_for_test();
 
@@ -517,7 +522,7 @@ fn run_flush_build_profile(backend: Backend, iterator_kind: FlushIteratorKind) {
 fn main() {
     let flush_mode = std::env::args().find_map(|argument| match argument.as_str() {
         "flush-build-arena" => Some((Backend::Arena, FlushIteratorKind::Flush)),
-        "flush-build-crossbeam-base" => Some((Backend::Crossbeam, FlushIteratorKind::Regular)),
+        "flush-build-crossbeam-regular" => Some((Backend::Crossbeam, FlushIteratorKind::Regular)),
         "flush-build-crossbeam" => Some((Backend::Crossbeam, FlushIteratorKind::Flush)),
         _ => None,
     });
