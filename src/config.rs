@@ -4520,6 +4520,32 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(disk_cap, config::AbsoluteOrPercentSize::Percent(42.0));
+
+        cfg_controller
+            .update_config("kvengine.ia.cache-cap-to-total-data-size-ratio", "0.5")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        assert_eq!(
+            ia_change.get("cache_cap_to_total_data_size_ratio"),
+            Some(&ConfigValue::F64(0.5))
+        );
+
+        cfg_controller
+            .update_config("kvengine.ia.cache-capacity-shrink-step", "2GiB")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        assert_eq!(
+            ia_change.get("cache_capacity_shrink_step"),
+            Some(&ConfigValue::Size(ReadableSize::gb(2).0))
+        );
     }
 
     #[test]

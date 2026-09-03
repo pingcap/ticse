@@ -1186,8 +1186,9 @@ Message drop reasons.
 - Blacklist filters.
 - Paused or full transport channels (backpressure).
 - Bounded raft-message queue pressure in the main router channel. This drop
-  path is intentionally limited to `PeerMsg::RaftMessage` and should be
-  diagnosed with `tikv_rfstore_router_raft_message_dropped_total`.
+  path is intentionally limited to `PeerMsg::RaftMessage` and increments both
+  `tikv_rfstore_router_raft_message_dropped_total{type="full"}` and the
+  compatibility metric `tikv_channel_full_total{type="normal"}`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
@@ -1328,6 +1329,8 @@ Why some defaults differ from upstream raftstore.
 rfstore uses metrics to capture performance and health.
 
 Key rfstore specific metrics.
+- `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
+  the shared `tikv_util` response-construction metric.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.
@@ -1346,6 +1349,11 @@ Key rfstore specific metrics.
   `raftstore.ia-kv-size-discount` key remains parseable for configuration
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
+- The storage-stats task runs once before the first store heartbeat and then
+  periodically. Its IA size report is the sole runtime path that reconciles
+  the desired IA cache configuration into live queue caps. Dynamic-capacity
+  mode uses the reported IA size and configured ratio; fixed-capacity mode
+  ignores both and reconciles to the configured memory and disk capacities.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
