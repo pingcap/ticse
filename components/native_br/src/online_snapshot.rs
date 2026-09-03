@@ -258,139 +258,111 @@ fn source_region_versions(regions: &[(Region, Peer)]) -> Vec<SourceRegionVersion
         .collect()
 }
 
-fn validate_source_region_version_transition(
-    previous: &[SourceRegionVersion],
-    current: &[SourceRegionVersion],
+fn invalid_source_region_version_transition(detail: impl std::fmt::Display) -> Error {
+    box_err!(
+        "source Region version did not follow a split-only transition during online snapshot branching; RestoreShard or a merge was observed: {}",
+        detail
+    )
+}
+
+fn validate_source_region_descendants(
+    parent: &SourceRegionVersion,
+    descendants: &[SourceRegionVersion],
 ) -> Result<()> {
-    if previous == current {
-        return Ok(());
-    }
-    let invalid_transition = |detail| {
-        box_err!(
-            "source Region version did not follow a split-only transition during online snapshot branching; RestoreShard or a merge was observed: {}",
-            detail
-        )
-    };
-    let (Some(previous_first), Some(previous_last), Some(current_first), Some(current_last)) = (
-        previous.first(),
-        previous.last(),
-        current.first(),
-        current.last(),
-    ) else {
-        return Err(invalid_transition(format!(
-            "Region count changed from {} to {}",
-            previous.len(),
-            current.len()
-        )));
-    };
-    if current_first.start_key != previous_first.start_key
-        || current_last.end_key != previous_last.end_key
-    {
-        return Err(invalid_transition(
-            "the source keyspace range boundary changed".to_string(),
-        ));
-    }
-
-    let mut current_index = 0;
-    let mut current_ids = HashSet::with_capacity(current.len());
-    for region in current {
-        if !current_ids.insert(region.id) {
-            return Err(invalid_transition(format!(
-                "Region {} appeared more than once",
-                region.id
-            )));
-        }
-    }
-
-    for parent in previous {
-        let first_child = current_index;
-        if current
-            .get(current_index)
-            .is_none_or(|child| child.start_key != parent.start_key)
+    match descendants {
+        [] => Err(invalid_source_region_version_transition(format!(
+            "Region {}:{} has no descendants",
+            parent.id, parent.version
+        ))),
+        [region] if region == parent => Ok(()),
+        [region] => Err(invalid_source_region_version_transition(format!(
+            "expected Region {}:{} [{}, {}), got Region {}:{} [{}, {})",
+            parent.id,
+            parent.version,
+            log_wrappers::hex_encode_upper(&parent.start_key),
+            log_wrappers::hex_encode_upper(&parent.end_key),
+            region.id,
+            region.version,
+            log_wrappers::hex_encode_upper(&region.start_key),
+            log_wrappers::hex_encode_upper(&region.end_key),
+        ))),
+        [first, .., last]
+            if first.start_key != parent.start_key || last.end_key != parent.end_key =>
         {
-            return Err(invalid_transition(format!(
+            Err(invalid_source_region_version_transition(format!(
                 "Region {}:{} boundary [{}, {}) was not preserved",
                 parent.id,
                 parent.version,
                 log_wrappers::hex_encode_upper(&parent.start_key),
                 log_wrappers::hex_encode_upper(&parent.end_key),
-            )));
+            )))
         }
-
-        loop {
-            let Some(child) = current.get(current_index) else {
-                return Err(invalid_transition(format!(
-                    "Region {}:{} descendants do not cover its range",
-                    parent.id, parent.version
+        [_, .., last] => {
+            // RFStore batch split creates N-1 new Regions, increments every
+            // resulting Region version by N-1, and keeps the parent Region ID
+            // on the rightmost derived Region.
+            let split_increment = u64::try_from(descendants.len() - 1).map_err(|_| {
+                invalid_source_region_version_transition("split child count overflowed u64")
+            })?;
+            let expected_version =
+                parent.version.checked_add(split_increment).ok_or_else(|| {
+                    invalid_source_region_version_transition("split Region version overflowed u64")
+                })?;
+            if last.id != parent.id {
+                return Err(invalid_source_region_version_transition(format!(
+                    "Region {} was not the rightmost derived Region after split",
+                    parent.id
                 )));
-            };
-            if current_index > first_child && current[current_index - 1].end_key != child.start_key
+            }
+            if let Some(descendant) = descendants
+                .iter()
+                .find(|region| region.version != expected_version)
             {
-                return Err(invalid_transition(format!(
-                    "Region {}:{} descendants are not contiguous",
-                    parent.id, parent.version
-                )));
-            }
-            current_index += 1;
-            if child.end_key == parent.end_key {
-                break;
-            }
-        }
-
-        let children = &current[first_child..current_index];
-        if children.len() == 1 {
-            if children[0] != *parent {
-                return Err(invalid_transition(format!(
-                    "expected Region {}:{} [{}, {}), got Region {}:{} [{}, {})",
+                return Err(invalid_source_region_version_transition(format!(
+                    "Region {}:{} split into {} Regions, so child Region {} expected version {}, got {}",
                     parent.id,
                     parent.version,
-                    log_wrappers::hex_encode_upper(&parent.start_key),
-                    log_wrappers::hex_encode_upper(&parent.end_key),
-                    children[0].id,
-                    children[0].version,
-                    log_wrappers::hex_encode_upper(&children[0].start_key),
-                    log_wrappers::hex_encode_upper(&children[0].end_key),
+                    descendants.len(),
+                    descendant.id,
+                    expected_version,
+                    descendant.version
                 )));
             }
-            continue;
-        }
-
-        // RFStore batch split creates N-1 new Regions, increments every
-        // resulting Region version by N-1, and keeps the parent Region ID on
-        // the rightmost derived Region. These three facts distinguish one
-        // observed split transition from RestoreShard's same-range +1.
-        let split_increment = u64::try_from(children.len() - 1)
-            .map_err(|_| invalid_transition("split child count overflowed u64".to_string()))?;
-        let expected_version = parent
-            .version
-            .checked_add(split_increment)
-            .ok_or_else(|| invalid_transition("split Region version overflowed u64".to_string()))?;
-        if children.last().unwrap().id != parent.id {
-            return Err(invalid_transition(format!(
-                "Region {} was not the rightmost derived Region after split",
-                parent.id
-            )));
-        }
-        if let Some(child) = children
-            .iter()
-            .find(|child| child.version != expected_version)
-        {
-            return Err(invalid_transition(format!(
-                "Region {}:{} split into {} Regions, so child Region {} expected version {}, got {}",
-                parent.id,
-                parent.version,
-                children.len(),
-                child.id,
-                expected_version,
-                child.version
-            )));
+            Ok(())
         }
     }
+}
 
-    if current_index != current.len() {
-        return Err(invalid_transition(format!(
-            "{} source Regions remain outside the previous topology",
-            current.len() - current_index
+/// Both topologies must come from `scan_source_regions`, which guarantees an
+/// ordered, contiguous keyspace cover with unique Region IDs.
+fn validate_source_region_version_transition(
+    baseline: &[SourceRegionVersion],
+    observed: &[SourceRegionVersion],
+) -> Result<()> {
+    if baseline == observed {
+        return Ok(());
+    }
+
+    let mut remaining = observed;
+    for parent in baseline {
+        let Some(last_descendant) = remaining
+            .iter()
+            .position(|region| region.end_key.as_slice() >= parent.end_key.as_slice())
+        else {
+            return Err(invalid_source_region_version_transition(format!(
+                "Region {}:{} descendants do not cover its range",
+                parent.id, parent.version
+            )));
+        };
+        let (descendants, rest) = remaining.split_at(last_descendant + 1);
+        validate_source_region_descendants(parent, descendants)?;
+        remaining = rest;
+    }
+
+    if !remaining.is_empty() {
+        return Err(invalid_source_region_version_transition(format!(
+            "{} source Regions remain outside the baseline topology",
+            remaining.len()
         )));
     }
     Ok(())
@@ -1325,11 +1297,17 @@ mod tests {
 
     #[test]
     fn test_source_region_version_transition_accepts_batch_split() {
-        let initial = vec![source_region_with_version(1, 7, b"a", b"z")];
+        let initial = vec![
+            source_region_with_version(1, 5, b"a", b"g"),
+            source_region_with_version(2, 7, b"g", b"t"),
+            source_region_with_version(3, 11, b"t", b"z"),
+        ];
         let current = vec![
-            source_region_with_version(2, 9, b"a", b"g"),
-            source_region_with_version(3, 9, b"g", b"m"),
-            source_region_with_version(1, 9, b"m", b"z"),
+            source_region_with_version(1, 5, b"a", b"g"),
+            source_region_with_version(4, 9, b"g", b"m"),
+            source_region_with_version(5, 9, b"m", b"q"),
+            source_region_with_version(2, 9, b"q", b"t"),
+            source_region_with_version(3, 11, b"t", b"z"),
         ];
 
         validate_source_region_version_transition(&versions(&initial), &versions(&current))
