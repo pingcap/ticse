@@ -2387,7 +2387,6 @@ pub mod v1x {
                             pd_client: pd_cli,
                             pd_control: Some(pd_control),
                             master_key: Some(br_cx.master_key.clone()),
-                            object_cache: br_cx.object_cache.clone(),
                             limiter,
                         },
                         &br_cx.runtime,

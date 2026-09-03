@@ -14,7 +14,7 @@ use rfstore::store::{
 };
 
 use super::{
-    COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_RESTORE_STORE_ID, committed_log_error,
+    COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error,
     decode_committed_log_backup_meta, segment_id_from_object_key,
 };
 use crate::error::Result;
@@ -71,7 +71,7 @@ impl ManifestInventory {
                 let (_, change_set) = decode_snap_data(&baseline.snapshot_data).map_err(|err| {
                     committed_log_error(format!("invalid baseline snapshot: {err}"))
                 })?;
-                let shard_meta = ShardMeta::new(COMMITTED_LOG_RESTORE_STORE_ID, &change_set);
+                let shard_meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
                 self.sst_ids.extend(
                     shard_meta
                         .all_files()

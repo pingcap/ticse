@@ -375,8 +375,9 @@ Important invariants:
 - `sorted_shards` must cover the keyspace range without gaps.
 - `raw_metas` is consumed when initializing kvengine and must be
   reconstructed if the keyspace changes.
-- `shards_need_flush` and `shards_need_truncate` are computed only
-  after shards are loaded and raft state is known.
+- `shards_need_flush` and `shards_need_truncate` are computed only after shards
+  are loaded. Rfengine-backed restore derives them from Raft state; direct
+  snapshot sources derive them from their captured data or replay boundaries.
 - The master key is resolved once for a restore path when `BackupCluster` is
   built. If the caller already has a resolved key, `BackupCluster` reuses it;
   otherwise it decrypts from `restore_conf.security`.
@@ -386,8 +387,8 @@ Important invariants:
 
 ### Committed-log restore source
 
-Committed-log PITR reuses the keyspace restore pipeline through a prebuilt
-temporary rfengine:
+Committed-log PITR loads its snapshot baselines directly into the restore-side
+temporary KVEngine, then reuses the keyspace restore pipeline:
 - Committed-log backup is an explicit backup type. Ordinary backup requests do
   not request committed-log export or return export positions.
 - A committed-log backup scans one exact Region tree from PD, groups Regions by
@@ -409,11 +410,12 @@ temporary rfengine:
   segment range, replay ceiling, and per-Region object dependencies. Restore
   loads the baseline from the state before streaming any log segments.
 - Restore validates the embedded cluster identity and segment checksums while
-  streaming segments into the temporary rfengine. Entries-only data files are
-  decompressed according to their per-file metadata, including legacy
-  uncompressed files. Restore rejects conflicting duplicate entries. Invalid
-  baselines or missing log entries terminate when
-  materialization or synthetic-engine recovery consumes the required range.
+  streaming segments directly into KVEngine recovery. Entries-only data files
+  are decompressed according to their per-file metadata, including legacy
+  uncompressed files. For each Region, indexes below the next expected index
+  are duplicate delivery and are skipped, the exact next index is consumed,
+  and a greater selected index fails as a hole. Completion also verifies that
+  every Region reached its exported index.
 - Manifest construction validates only that the selected Region states form one
   exact, gap-free tree covering the keyspace. It must not read segments or add
   per-Region content preflight checks unless a concrete end-to-end failure can
@@ -422,6 +424,10 @@ temporary rfengine:
 - Recovery applies user writes, transaction-file references, ingest, and
   property changes. It skips Raft admin and physical layout records and fails
   closed on unexpected topology or encryption state.
+- Committed-log and online-snapshot restore share the snapshot-shard KVEngine
+  initialization path. They provide static Region metadata for lock resolution
+  instead of reconstructing rfengine state. Online snapshot then installs its
+  captured memtables, while committed-log restore applies streamed entries.
 - Logically replayed engine metadata changes are merged into `MetaApplier`'s
   shard metadata before flush, so the temporary KVEngine and the restore
   snapshots are generated from the same file inventory.

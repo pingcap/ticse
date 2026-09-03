@@ -3,15 +3,14 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 use api_version::ApiV2;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use cloud_encryption::MasterKey;
-use collections::HashMap as TiKvHashMap;
 use engine_traits::GetObjectOptions;
 use futures::{StreamExt, stream};
 use http::Request;
@@ -23,17 +22,14 @@ use kvengine::{
 use kvproto::metapb::{self, Store};
 use pd_client::{PdClient, pd_control::PdControl};
 use protobuf::Message;
-use raft::eraftpb;
-use rfenginepb::{
-    ClusterBackupMeta, CommittedLogBackupMeta, RaftEntryRecord, RaftLogBaseline, RegionExportState,
-};
+use rfenginepb::{CommittedLogBackupMeta, RaftEntryRecord, RaftLogBaseline, RegionExportState};
 use rfstore::store::{
-    CommittedLogBackupRegion, CommittedLogBackupRequest, TERM_KEY,
+    CommittedLogBackupRegion, CommittedLogBackupRequest, CommittedLogReplayTarget,
+    CommittedLogReplayer,
     peer_storage::decode_snap_data,
     worker::raft_log_export::{
         RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, decode_segment_data_file, restore_entry,
     },
-    write_synthetic_recovery_peer,
 };
 use security::SecurityManager;
 use slog_global::{info, warn};
@@ -50,7 +46,7 @@ use crate::{
     metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
     restore::RestoreConfig,
     restore_keyspace::{
-        BackupCluster, BackupClusterOptions, ObjectCache, ReportRestoreStepTrait, RestoreStep,
+        BackupCluster, CommittedLogBaselineShard, ReportRestoreStepTrait, RestoreStep,
         RestoredKeyspace, resolve_flush_and_restore_cluster, scan_keyspace_regions,
     },
 };
@@ -60,8 +56,7 @@ mod stats;
 pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
 
 pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
-/// Store ID used by the temporary rfengine built for committed-log restore.
-pub const COMMITTED_LOG_RESTORE_STORE_ID: u64 = 1;
+pub(super) const COMMITTED_LOG_SHARD_META_ENGINE_ID: u64 = 0;
 const REGION_RECONCILE_INTERVAL: Duration = Duration::from_millis(200);
 
 fn committed_log_backup_file_full_path(
@@ -366,12 +361,7 @@ fn keyspace_region_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
 
 struct ReplayRegion {
     target: RegionExportState,
-    peer_id: u64,
-    region: Option<metapb::Region>,
-    meta: Option<ShardMeta>,
-    next_index: u64,
-    last_term: u64,
-    complete: bool,
+    baseline: CommittedLogBaselineShard,
 }
 
 impl ReplayRegion {
@@ -392,165 +382,131 @@ impl ReplayRegion {
                 target.region_id
             )));
         }
-        let mut replay = Self {
-            peer_id: target.region_id,
-            target,
-            region: None,
-            meta: None,
-            next_index: 0,
-            last_term: 0,
-            complete: false,
-        };
-        replay.load_baseline(&baseline)?;
-        if !replay.complete
-            && (replay.target.base_segment_id == 0
-                || replay.target.end_segment_id < replay.target.base_segment_id)
+        let baseline = Self::load_baseline(&baseline)?;
+        if target.get_baseline().index < target.exported_index
+            && (target.base_segment_id == 0 || target.end_segment_id < target.base_segment_id)
         {
             return Err(committed_log_error(format!(
                 "region {} has no segment for indexes {} through {}",
-                replay.target.region_id, replay.next_index, replay.target.exported_index
+                target.region_id,
+                target.get_baseline().index.saturating_add(1),
+                target.exported_index
             )));
         }
-        Ok(replay)
+        Ok(Self { target, baseline })
     }
 
-    fn load_baseline(&mut self, baseline: &RaftLogBaseline) -> Result<()> {
-        let (mut region, change_set) = decode_snap_data(&baseline.snapshot_data)
+    fn load_baseline(baseline: &RaftLogBaseline) -> Result<CommittedLogBaselineShard> {
+        let (region, change_set) = decode_snap_data(&baseline.snapshot_data)
             .map_err(|err| committed_log_error(format!("invalid baseline snapshot: {err}")))?;
-        let mut meta = ShardMeta::new(COMMITTED_LOG_RESTORE_STORE_ID, &change_set);
-        let mut term = meta.get_property(TERM_KEY).unwrap();
-        let baseline_term = term.get_u64_le();
+        let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
 
         // The exporter waits for an initial-flushed shard and archives its complete
         // current snapshot. Its lineage parent is only needed to reconstruct an
         // unflushed child in the source engine. Keeping that parent in the synthetic
-        // engine would make recovery look for historical epoch state that is outside
-        // this region's self-contained baseline.
+        // restore shard would make recovery look for historical epoch state that is
+        // outside this region's self-contained baseline.
         meta.parent = None;
-
-        let mut peer = metapb::Peer::default();
-        peer.id = self.peer_id;
-        peer.store_id = COMMITTED_LOG_RESTORE_STORE_ID;
-        region.peers = vec![peer].into();
-        self.next_index = baseline.index.saturating_add(1);
-        self.last_term = baseline_term;
-        self.complete = baseline.index == self.target.exported_index;
-        self.region = Some(region);
-        self.meta = Some(meta);
-        Ok(())
-    }
-
-    fn compare_duplicate(
-        &self,
-        engine: &rfengine::RfEngine,
-        record: &RaftEntryRecord,
-        current_entries: &HashMap<(u64, u64), eraftpb::Entry>,
-    ) -> Result<()> {
-        let archived = restore_entry(record);
-        let existing = current_entries
-            .get(&(record.region_id, record.index))
-            .cloned()
-            .or_else(|| engine.get_raft_entry(self.peer_id, record.index))
-            .unwrap();
-        if existing != archived {
-            return Err(committed_log_error(format!(
-                "region {} has conflicting entries at index {}",
-                record.region_id, record.index
-            )));
-        }
-        Ok(())
+        Ok(CommittedLogBaselineShard {
+            region,
+            change_set: meta.to_change_set(),
+        })
     }
 }
 
-struct SegmentReplay {
+struct SegmentReplayPlan {
     regions: HashMap<u64, ReplayRegion>,
-    remaining: usize,
 }
 
-impl SegmentReplay {
+impl SegmentReplayPlan {
     fn new(meta: &CommittedLogBackupMeta) -> Result<Self> {
         let mut regions = HashMap::with_capacity(meta.regions.len());
-        let mut remaining = 0;
         for state in meta.regions.iter().cloned() {
             let region_id = state.region_id;
             let replay = ReplayRegion::new(state)?;
-            if !replay.complete {
-                remaining += 1;
-            }
             regions.insert(region_id, replay);
         }
-        Ok(Self { regions, remaining })
+        Ok(Self { regions })
     }
 
-    fn region_progress(&self) -> (u64, u64) {
-        let total = self.regions.len() as u64;
-        (total - self.remaining as u64, total)
+    fn baselines(&self) -> impl Iterator<Item = &CommittedLogBaselineShard> {
+        self.regions.values().map(|region| &region.baseline)
     }
 
-    fn replay_entries(
-        &mut self,
-        engine: &rfengine::RfEngine,
-        segment_id: u64,
-        entries: &[RaftEntryRecord],
-    ) -> Result<()> {
-        let mut wb = rfengine::WriteBatch::new();
-        let mut current_entries = HashMap::new();
+    fn shards_need_flush(&self) -> Vec<u64> {
+        self.regions
+            .values()
+            .filter(|region| region.target.get_baseline().index < region.target.exported_index)
+            .map(|region| region.target.region_id)
+            .collect()
+    }
+
+    fn start(self, engine: kvengine::Engine) -> Result<SegmentReplay> {
+        let engine_id = engine.get_engine_id();
+        let mut targets = Vec::with_capacity(self.regions.len());
+        let mut segment_ranges = HashMap::with_capacity(self.regions.len());
+        for (region_id, region) in self.regions {
+            let shard_ver = region.target.epoch_version;
+            let shard = engine.get_shard_with_ver(region_id, shard_ver)?;
+            let meta = ShardMeta::new(engine_id, &region.baseline.change_set);
+            let mut region_meta = region.baseline.region;
+            let mut peer = metapb::Peer::default();
+            peer.set_id(region_id);
+            peer.set_store_id(engine_id);
+            region_meta.set_peers(vec![peer].into());
+            targets.push(CommittedLogReplayTarget::new(
+                region_meta,
+                shard,
+                meta,
+                region.target.exported_index,
+            ));
+            segment_ranges.insert(
+                region_id,
+                SegmentRange {
+                    start: region.target.base_segment_id,
+                    end: region.target.end_segment_id,
+                },
+            );
+        }
+        let replayer = CommittedLogReplayer::new(engine, targets)?;
+        Ok(SegmentReplay {
+            segment_ranges,
+            replayer,
+        })
+    }
+}
+
+struct SegmentRange {
+    start: u64,
+    end: u64,
+}
+
+struct SegmentReplay {
+    segment_ranges: HashMap<u64, SegmentRange>,
+    replayer: CommittedLogReplayer,
+}
+
+impl SegmentReplay {
+    fn replay_entries(&mut self, segment_id: u64, entries: &[RaftEntryRecord]) -> Result<()> {
         for record in entries {
-            let Some(region) = self.regions.get_mut(&record.region_id) else {
+            let Some(segment_range) = self.segment_ranges.get(&record.region_id) else {
                 continue;
             };
-            if segment_id < region.target.base_segment_id
-                || segment_id > region.target.end_segment_id
-            {
-                continue;
-            }
-            let Some(meta) = region.meta.as_ref() else {
-                continue;
-            };
-            if record.index <= meta.data_sequence || record.index > region.target.exported_index {
-                continue;
-            }
-            if record.index < region.next_index {
-                region.compare_duplicate(engine, record, &current_entries)?;
+            if segment_id < segment_range.start || segment_id > segment_range.end {
                 continue;
             }
             let entry = restore_entry(record);
-            wb.append_raft_log(
-                region.peer_id,
-                region.target.region_id,
-                meta.range.keyspace_id,
-                &entry,
-            );
-            current_entries.insert((record.region_id, record.index), entry);
-            region.next_index = region.next_index.saturating_add(1);
-            region.last_term = record.term;
-            if !region.complete && record.index == region.target.exported_index {
-                region.complete = true;
-                self.remaining -= 1;
-            }
-        }
-        if !wb.is_empty() {
-            engine.write(wb)?;
+            self.replayer.replay_entry(record.region_id, &entry)?;
         }
         Ok(())
     }
 
-    fn finish(self, engine: &rfengine::RfEngine) -> Result<()> {
-        for replayed in self.regions.into_values() {
-            let region = replayed.region.as_ref().unwrap();
-            let meta = replayed.meta.as_ref().unwrap();
-            let mut wb = rfengine::WriteBatch::new();
-            write_synthetic_recovery_peer(
-                &mut wb,
-                replayed.peer_id,
-                region,
-                meta,
-                replayed.target.exported_index,
-                replayed.last_term,
-            );
-            engine.write(wb)?;
-        }
-        Ok(())
+    fn region_progress(&self) -> (u64, u64) {
+        self.replayer.region_progress()
+    }
+
+    fn finish(self) -> Result<Vec<kvenginepb::ChangeSet>> {
+        Ok(self.replayer.finish()?)
     }
 }
 
@@ -571,10 +527,10 @@ fn segment_id_from_object_key(key: &str) -> Result<u64> {
 
 fn replay_listed_segments(
     dfs: &dyn Dfs,
-    engine: &rfengine::RfEngine,
     meta: &CommittedLogBackupMeta,
+    mut replay: SegmentReplay,
     mut report_progress: impl FnMut(u64, u64),
-) -> Result<()> {
+) -> Result<Vec<kvenginepb::ChangeSet>> {
     let cluster_id = meta.cluster_id;
     let minimum_segment_id = meta
         .regions
@@ -591,11 +547,10 @@ fn replay_listed_segments(
         .unwrap();
     let keyspace_id =
         ApiV2::get_u32_keyspace_id_by_key(&meta.regions[0].start_key).unwrap_or_default();
-    let mut replay = SegmentReplay::new(meta)?;
     let (mut completed_regions, total_regions) = replay.region_progress();
     report_progress(completed_regions, total_regions);
     if completed_regions == total_regions {
-        return replay.finish(engine);
+        return replay.finish();
     }
     let mut start_after = format!(
         "{:016x}.{}",
@@ -656,7 +611,7 @@ fn replay_listed_segments(
                         data_file.id
                     )));
                 }
-                replay.replay_entries(engine, segment_id, &data_segment.entries)?;
+                replay.replay_entries(segment_id, &data_segment.entries)?;
             }
             let (current_completed, _) = replay.region_progress();
             if current_completed != completed_regions {
@@ -664,42 +619,14 @@ fn replay_listed_segments(
                 report_progress(completed_regions, total_regions);
             }
             if segment_id == maximum_segment_id {
-                return replay.finish(engine);
+                return replay.finish();
             }
         }
         let Some(next) = next_start_after else {
-            return replay.finish(engine);
+            return replay.finish();
         };
         start_after = next;
     }
-}
-
-/// Streams the immutable segments selected by `meta` into a temporary
-/// rfengine. At most one segment and its write batch are retained in memory.
-pub fn materialize_raft_log_engine(
-    dfs: &dyn Dfs,
-    meta: &CommittedLogBackupMeta,
-    engine_path: &Path,
-) -> Result<rfengine::RfEngine> {
-    materialize_raft_log_engine_with_progress(dfs, meta, engine_path, |_, _| {})
-}
-
-fn materialize_raft_log_engine_with_progress(
-    dfs: &dyn Dfs,
-    meta: &CommittedLogBackupMeta,
-    engine_path: &Path,
-    report_progress: impl FnMut(u64, u64),
-) -> Result<rfengine::RfEngine> {
-    fs::create_dir_all(engine_path).map_err(|err| Error::Other(Box::new(err)))?;
-    let engine = rfengine::RfEngine::open(
-        engine_path,
-        &rfengine::RfEngineConfig::default(),
-        Some(engine_path),
-        None,
-    )?;
-    engine.set_engine_id(COMMITTED_LOG_RESTORE_STORE_ID);
-    replay_listed_segments(dfs, &engine, meta, report_progress)?;
-    Ok(engine)
 }
 
 /// Builds a self-contained committed-log backup meta from the durable
@@ -796,13 +723,12 @@ pub struct CommittedLogRestoreContext {
     pub pd_client: Arc<dyn PdClient>,
     pub pd_control: Option<PdControl>,
     pub master_key: Option<MasterKey>,
-    pub object_cache: Option<ObjectCache>,
     pub limiter: Option<Arc<ThroughputLimiter>>,
 }
 
 /// Restores one keyspace from a self-contained committed-log backup meta.
 ///
-/// Segment replay first creates a bounded temporary rfengine. The remaining
+/// Segment replay applies directly to the restore-side KVEngine. The remaining
 /// lock resolution, flush, region alignment, snapshot delivery, and file
 /// retention stages are shared with normal native BR restoration.
 pub fn restore_keyspace_from_committed_log(
@@ -838,26 +764,8 @@ pub fn restore_keyspace_from_committed_log(
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let backup_meta = load_committed_log_backup_meta(context.dfs.as_ref(), backup_name)?;
     let backup_ts = backup_meta.backup_ts;
-
-    let engine_dir = TempDirBuilder::new()
-        .prefix("committed-log-rfengine")
-        .tempdir_in(&working_path)
-        .map_err(|err| Error::Other(Box::new(err)))?;
-    reporter.report_step(RestoreStep::ReplayCommittedLog);
-    let raft_engine = materialize_raft_log_engine_with_progress(
-        context.dfs.as_ref(),
-        &backup_meta,
-        engine_dir.path(),
-        |finished, total| {
-            reporter.report_step_progress(
-                RestoreStep::ReplayCommittedLog,
-                crate::restore_keyspace::RestoreStepProgress::Regions { total, finished },
-            );
-        },
-    )?;
-    let mut raft_engines = TiKvHashMap::default();
-    raft_engines.insert(COMMITTED_LOG_RESTORE_STORE_ID, raft_engine);
-    let prebuilt_txn_chunk_ids = backup_meta
+    let replay_plan = SegmentReplayPlan::new(&backup_meta)?;
+    let txn_chunk_ids = backup_meta
         .regions
         .iter()
         .flat_map(|region| region.dependency_objects.iter())
@@ -866,33 +774,41 @@ pub fn restore_keyspace_from_committed_log(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut cluster_meta = ClusterBackupMeta::new();
-    cluster_meta.cluster_id = backup_meta.cluster_id;
-    cluster_meta.backup_ts = backup_ts;
+    let shards_need_flush = replay_plan.shards_need_flush();
 
-    reporter.report_step(RestoreStep::ExtractBackupShards);
-    let mut cluster = BackupCluster::new_opt(BackupClusterOptions {
-        cluster_meta,
-        path: working_path,
-        pd_client: context.pd_client,
-        pd_control: context.pd_control,
-        dfs: context.dfs,
-        restore_conf: context.config.clone(),
-        object_cache: context.object_cache,
-        rfengine_cache: None,
+    // Baseline initialization is the first part of direct replay. Keep the
+    // externally visible replay/extract step order monotonic.
+    reporter.report_step(RestoreStep::ReplayCommittedLog);
+    let mut cluster = BackupCluster::of_committed_log_baselines(
+        backup_meta.cluster_id,
         keyspace_id,
+        replay_plan.baselines(),
+        txn_chunk_ids,
+        working_path,
+        context.pd_client,
+        context.pd_control,
+        context.dfs.clone(),
+        context.config.clone(),
         target_keyspace_id,
-        truncate_ts: backup_ts,
-        archiving: false,
-        archive_reader: None,
-        load_all_tables: false,
-        override_dfs: None,
-        offline_packing: false,
-        prebuilt_raft_engines: Some(raft_engines),
-        prebuilt_txn_chunk_ids: Some(prebuilt_txn_chunk_ids),
-        logical_replay_only: true,
-        master_key: context.master_key,
-    })?;
+        backup_ts,
+        context.master_key,
+    )?;
+
+    cluster.add_shards_need_flush(&shards_need_flush);
+    let replay = replay_plan.start(cluster.get_kvengine())?;
+    let replayed_change_sets = replay_listed_segments(
+        context.dfs.as_ref(),
+        &backup_meta,
+        replay,
+        |finished, total| {
+            reporter.report_step_progress(
+                RestoreStep::ReplayCommittedLog,
+                crate::restore_keyspace::RestoreStepProgress::Regions { total, finished },
+            );
+        },
+    )?;
+    cluster.apply_replayed_change_sets(replayed_change_sets);
+    reporter.report_step(RestoreStep::ExtractBackupShards);
 
     resolve_flush_and_restore_cluster(
         &mut cluster,
@@ -909,9 +825,7 @@ pub fn restore_keyspace_from_committed_log(
 mod tests {
     use kvengine::ShardRange;
     use kvproto::metapb::RegionEpoch;
-    use raft::eraftpb::{Entry, EntryType};
-    use rfenginepb::RaftEntrySegment;
-    use rfstore::store::{load_raft_engine_meta, peer_storage::encode_snap_data};
+    use rfstore::store::{TERM_KEY, peer_storage::encode_snap_data};
 
     use super::*;
 
@@ -1069,7 +983,7 @@ mod tests {
         region.end_key = end_key.clone();
 
         let mut shard_meta = ShardMeta::default();
-        shard_meta.engine_id = COMMITTED_LOG_RESTORE_STORE_ID;
+        shard_meta.engine_id = COMMITTED_LOG_SHARD_META_ENGINE_ID;
         shard_meta.id = region_id;
         shard_meta.ver = epoch_version;
         shard_meta.range = ShardRange::new(&raw_start_key, &raw_end_key);
@@ -1101,118 +1015,22 @@ mod tests {
         backup_meta
     }
 
-    fn entry(index: u64, data: &[u8]) -> Entry {
-        let mut entry = Entry::default();
-        entry.index = index;
-        entry.term = 4;
-        entry.set_entry_type(EntryType::EntryNormal);
-        entry.data = data.to_vec().into();
-        entry
-    }
-
-    fn record_entry(region_id: u64, entry: &Entry) -> RaftEntryRecord {
-        let mut record = RaftEntryRecord::new();
-        record.region_id = region_id;
-        record.index = entry.index;
-        record.term = entry.term;
-        record.entry_type = entry.get_entry_type() as u32;
-        record.proposal_context = entry.context.first().copied().unwrap_or_default() as u32;
-        record.data = entry.data.to_vec();
-        record
-    }
-
-    fn open_replay_engine() -> (tempfile::TempDir, rfengine::RfEngine) {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = rfengine::RfEngine::open(
-            dir.path(),
-            &rfengine::RfEngineConfig::default(),
-            Some(dir.path()),
-            None,
-        )
-        .unwrap();
-        engine.set_engine_id(COMMITTED_LOG_RESTORE_STORE_ID);
-        (dir, engine)
-    }
-
     #[test]
-    fn test_replay_segments_with_identical_duplicate() {
+    fn test_replay_plan_clears_parent_and_marks_delta_for_flush() {
         let meta = replay_fixture(8);
-        let (_dir, engine) = open_replay_engine();
-        let mut replay = SegmentReplay::new(&meta).unwrap();
-        assert_eq!(replay.region_progress(), (0, 1));
-
-        let entry6 = entry(6, b"six");
-        let entry7 = entry(7, b"seven");
-        let mut first_entries = RaftEntrySegment::new();
-        first_entries.segment_id = 11;
-        first_entries.entries.push(record_entry(7, &entry6));
-        first_entries.entries.push(record_entry(7, &entry7));
-        replay
-            .replay_entries(&engine, first_entries.segment_id, &first_entries.entries)
-            .unwrap();
-        assert_eq!(replay.region_progress(), (0, 1));
-
-        let entry8 = entry(8, b"eight");
-        let mut overlapping_entries = RaftEntrySegment::new();
-        overlapping_entries.segment_id = 12;
-        overlapping_entries.entries.push(record_entry(7, &entry6));
-        overlapping_entries.entries.push(record_entry(7, &entry7));
-        overlapping_entries.entries.push(record_entry(7, &entry8));
-        replay
-            .replay_entries(
-                &engine,
-                overlapping_entries.segment_id,
-                &overlapping_entries.entries,
-            )
-            .unwrap();
-        assert_eq!(replay.region_progress(), (1, 1));
-        replay.finish(&engine).unwrap();
-
-        assert_eq!(engine.get_raft_entry(7, 6).unwrap(), entry6);
-        assert_eq!(engine.get_raft_entry(7, 8).unwrap(), entry8);
-        let recovered_meta = load_raft_engine_meta(&engine, 7).unwrap();
-        assert_eq!(recovered_meta.get_snapshot().data_sequence, 5);
-        assert!(!recovered_meta.has_parent());
+        let plan = SegmentReplayPlan::new(&meta).unwrap();
+        let baseline = &plan.regions.get(&7).unwrap().baseline.change_set;
+        assert_eq!(baseline.get_snapshot().get_data_sequence(), 5);
+        assert!(!baseline.has_parent());
+        assert_eq!(plan.shards_need_flush(), vec![7]);
     }
 
     #[test]
-    fn test_replay_baseline_only_region() {
+    fn test_replay_plan_accepts_baseline_only_region() {
         let mut meta = replay_fixture(5);
         meta.mut_regions()[0].base_segment_id = 0;
         meta.mut_regions()[0].end_segment_id = 0;
-        let (_dir, engine) = open_replay_engine();
-        let replay = SegmentReplay::new(&meta).unwrap();
-        assert_eq!(replay.region_progress(), (1, 1));
-        replay.finish(&engine).unwrap();
-        assert_eq!(
-            load_raft_engine_meta(&engine, 7)
-                .unwrap()
-                .get_snapshot()
-                .data_sequence,
-            5
-        );
-    }
-
-    #[test]
-    fn test_reject_conflicting_duplicate_entry() {
-        let meta = replay_fixture(7);
-        let (_dir, engine) = open_replay_engine();
-        let mut replay = SegmentReplay::new(&meta).unwrap();
-
-        let mut first_entry = RaftEntrySegment::new();
-        first_entry.segment_id = 11;
-        first_entry.entries.push(record_entry(7, &entry(6, b"a")));
-        replay
-            .replay_entries(&engine, first_entry.segment_id, &first_entry.entries)
-            .unwrap();
-
-        let mut conflict = RaftEntrySegment::new();
-        conflict.segment_id = 12;
-        conflict.entries.push(record_entry(7, &entry(6, b"b")));
-        assert!(
-            replay
-                .replay_entries(&engine, conflict.segment_id, &conflict.entries)
-                .is_err()
-        );
+        let plan = SegmentReplayPlan::new(&meta).unwrap();
+        assert!(plan.shards_need_flush().is_empty());
     }
 }

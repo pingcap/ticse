@@ -261,7 +261,6 @@ pub(crate) fn spawn_committed_log_restore(
                     pd_client: pd_client.clone(),
                     pd_control: None,
                     master_key: None,
-                    object_cache: None,
                     limiter: None,
                 },
                 &runtime,

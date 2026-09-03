@@ -636,9 +636,6 @@ pub fn restore_keyspace(
         load_all_tables: false,
         override_dfs: None,
         offline_packing: false,
-        prebuilt_raft_engines: None,
-        prebuilt_txn_chunk_ids: None,
-        logical_replay_only: false,
         master_key,
         object_cache,
         rfengine_cache,
@@ -1037,6 +1034,13 @@ pub(crate) struct OnlineSnapshotShard {
     pub(crate) mem_table_data: Vec<u8>,
 }
 
+/// One committed-log baseline used to initialize the restore-side KVEngine.
+#[derive(Clone)]
+pub(crate) struct CommittedLogBaselineShard {
+    pub(crate) region: metapb::Region,
+    pub(crate) change_set: pb::ChangeSet,
+}
+
 impl fmt::Debug for BackupShard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackupShard")
@@ -1276,13 +1280,6 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
-    /// Temporary rfengines that have already been materialized by a restore
-    /// source such as committed-log archive replay.
-    pub prebuilt_raft_engines: Option<HashMap<u64, RfEngine>>,
-    /// Transaction chunks already enumerated by a prebuilt restore source.
-    pub prebuilt_txn_chunk_ids: Option<Vec<u64>>,
-    /// Replays only logical user-data operations during kvengine recovery.
-    pub logical_replay_only: bool,
     /// A runtime-resolved master key to reuse for restore setup.
     ///
     /// When this is `Some`, `BackupCluster` must use it directly instead of
@@ -1322,7 +1319,7 @@ pub struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id -> StorePeer{store_id, peer_id}. Used to resolve locks.
     shards_store_map: Option<Arc<HashMap<u64 /* shard_id */, StorePeer>>>,
-    // Static source Region metadata used by online snapshot lock resolution.
+    // Static source Region metadata used by direct snapshot lock resolution.
     static_region_metas: HashMap<u64, (metapb::Region, metapb::Peer)>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
@@ -1354,8 +1351,6 @@ pub struct BackupCluster {
     // `false` for restoration.
     // `true` for "check_table" to read data from backup directly.
     load_all_tables: bool,
-
-    logical_replay_only: bool,
 
     id_allocator: Arc<dyn IdAllocator>,
 
@@ -1478,9 +1473,6 @@ impl BackupCluster {
             load_all_tables,
             override_dfs: None,
             offline_packing: false,
-            prebuilt_raft_engines: None,
-            prebuilt_txn_chunk_ids: None,
-            logical_replay_only: false,
             master_key: None,
         })
     }
@@ -1503,9 +1495,6 @@ impl BackupCluster {
             load_all_tables,
             override_dfs,
             offline_packing,
-            prebuilt_raft_engines,
-            prebuilt_txn_chunk_ids,
-            logical_replay_only,
             master_key: injected_master_key,
         } = options;
 
@@ -1552,32 +1541,11 @@ impl BackupCluster {
             tolerated_err: 0,
             txn_chunk_ids_in_wal: None,
             load_all_tables,
-            logical_replay_only,
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             override_dfs,
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
-        if let Some(raft_engines) = prebuilt_raft_engines {
-            for (&store_id, engine) in &raft_engines {
-                engine.set_engine_id(store_id);
-                store_configs.insert(store_id, cluster.generate_store_config(store_id));
-            }
-            cluster.raft_engines = raft_engines;
-            cluster.store_configs = store_configs;
-            cluster.load_shards()?;
-            if let Some(txn_chunk_ids) = prebuilt_txn_chunk_ids {
-                cluster.txn_chunk_ids_in_wal = Some(txn_chunk_ids);
-            } else {
-                cluster.collect_txn_chunks_in_wal()?;
-            }
-            cluster.check_all_shard_files()?;
-            for store_id in cluster.get_all_stores_id() {
-                cluster.setup_kv_engine(store_id)?;
-            }
-            return Ok(cluster);
-        }
-
         // If the cluster backup already has tolerate error, we can't tolerate more
         // errors in restoration.
         let mut tolerate_err = if cluster_meta.get_tolerated_err() > 0 {
@@ -1777,7 +1745,6 @@ impl BackupCluster {
             tolerated_err: 0,
             txn_chunk_ids_in_wal: Some(vec![]),
             load_all_tables: false,
-            logical_replay_only: false,
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             override_dfs: None,
         })
@@ -1829,6 +1796,28 @@ impl BackupCluster {
         Ok(())
     }
 
+    fn initialize_static_region_metas(
+        &mut self,
+        regions: impl IntoIterator<Item = (u64, metapb::Region, metapb::Peer)>,
+    ) {
+        let regions = regions.into_iter();
+        let capacity = regions.size_hint().0;
+        let mut shard_store_map = HashMap::with_capacity(capacity);
+        let mut static_region_metas = HashMap::with_capacity(capacity);
+        for (shard_id, region, leader) in regions {
+            shard_store_map.insert(
+                shard_id,
+                StorePeer {
+                    store_id: leader.get_store_id(),
+                    peer_id: leader.get_id(),
+                },
+            );
+            static_region_metas.insert(shard_id, (region, leader));
+        }
+        self.shards_store_map = Some(Arc::new(shard_store_map));
+        self.static_region_metas = static_region_metas;
+    }
+
     pub fn of_packed(
         packed_backup: &PackedBackup,
         path: PathBuf,
@@ -1871,6 +1860,62 @@ impl BackupCluster {
         Ok(cluster)
     }
 
+    /// Builds the restore-side KVEngine directly from committed-log baselines.
+    pub(crate) fn of_committed_log_baselines<'a>(
+        source_cluster_id: u64,
+        keyspace_id: u32,
+        baselines: impl IntoIterator<Item = &'a CommittedLogBaselineShard>,
+        txn_chunk_ids: Vec<u64>,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+    ) -> Result<Self> {
+        let baselines = baselines.into_iter().collect::<Vec<_>>();
+        let mut cluster = Self::new_snapshot_restore_cluster(
+            source_cluster_id,
+            keyspace_id,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
+        )?;
+        cluster
+            .initialize_snapshot_shards(baselines.iter().map(|baseline| &baseline.change_set))?;
+        cluster.verify_snapshot_shards()?;
+
+        cluster.initialize_static_region_metas(baselines.into_iter().map(|baseline| {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(SNAPSHOT_RESTORE_PEER_ID);
+            peer.set_store_id(SNAPSHOT_RESTORE_STORE_ID);
+            (
+                baseline.change_set.get_shard_id(),
+                baseline.region.clone(),
+                peer,
+            )
+        }));
+        cluster.txn_chunk_ids_in_wal = Some(txn_chunk_ids);
+        cluster.check_all_shard_files()?;
+
+        let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
+        let table_filter = cluster.lock_resolving_restore_table_filter();
+        cluster.setup_kv_engine_with(
+            SNAPSHOT_RESTORE_STORE_ID,
+            &config,
+            SnapshotNoopRecovery,
+            table_filter,
+        )?;
+        Ok(cluster)
+    }
+
     /// Builds the normal restore-side temporary KVEngine directly from online
     /// source snapshots, without reconstructing per-Store rfengines.
     fn of_online_snapshots(
@@ -1906,22 +1951,13 @@ impl BackupCluster {
             .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
         cluster.verify_snapshot_shards()?;
 
-        let mut shard_store_map = HashMap::with_capacity(snapshots.len());
-        let mut static_region_metas = HashMap::with_capacity(snapshots.len());
-        for snapshot in &snapshots {
-            let shard_id = snapshot.change_set.get_shard_id();
-            shard_store_map.insert(
-                shard_id,
-                StorePeer {
-                    store_id: snapshot.leader.get_store_id(),
-                    peer_id: snapshot.leader.get_id(),
-                },
-            );
-            static_region_metas
-                .insert(shard_id, (snapshot.region.clone(), snapshot.leader.clone()));
-        }
-        cluster.shards_store_map = Some(Arc::new(shard_store_map));
-        cluster.static_region_metas = static_region_metas;
+        cluster.initialize_static_region_metas(snapshots.iter().map(|snapshot| {
+            (
+                snapshot.change_set.get_shard_id(),
+                snapshot.region.clone(),
+                snapshot.leader.clone(),
+            )
+        }));
 
         let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
         let table_filter = cluster.lock_resolving_restore_table_filter();
@@ -2120,18 +2156,8 @@ impl BackupCluster {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let table_filter = self.lock_resolving_restore_table_filter();
-        if self.logical_replay_only {
-            let recoverer = rfstore::store::CommittedLogRecoverHandler::new(rf_engine.clone());
-            self.setup_kv_engine_with(store_id, &conf, recoverer.clone(), table_filter)?;
-            self.meta_applier
-                .as_ref()
-                .unwrap()
-                .apply_replayed_change_sets(recoverer.take_replayed_change_sets());
-        } else {
-            let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-            self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)?;
-        }
-        Ok(())
+        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)
     }
 
     fn packed_restore_table_filter(&self) -> Option<LoadTableFilterFn> {
@@ -3133,6 +3159,13 @@ impl BackupCluster {
 
     pub fn add_shards_need_flush(&mut self, shard_ids: &[u64]) {
         self.shards_need_flush.extend(shard_ids);
+    }
+
+    pub(crate) fn apply_replayed_change_sets(&self, change_sets: Vec<pb::ChangeSet>) {
+        self.meta_applier
+            .as_ref()
+            .unwrap()
+            .apply_replayed_change_sets(change_sets);
     }
 
     pub fn flush_shards(
