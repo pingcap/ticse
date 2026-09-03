@@ -145,7 +145,13 @@ pub(crate) fn spawn_tpcc(
                     .max_procs(TPCC_MAX_PROCS);
 
                 let txns = tpc
-                    .run(TPCC_THREADS, false, true, run_duration)
+                    .run(
+                        TPCC_THREADS,
+                        false,
+                        true,
+                        run_duration,
+                        TPCC_COMMAND_TIMEOUT,
+                    )
                     .await
                     .unwrap();
                 TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);

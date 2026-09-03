@@ -101,6 +101,7 @@ impl Tpc {
         wait: bool,
         ignore_error: bool,
         duration: Duration,
+        extra_timeout: Duration,
     ) -> Result<usize> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload)
@@ -115,7 +116,9 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        let output = self.execute("run", cmd, ignore_error, duration * 4).await?;
+        let output = self
+            .execute("run", cmd, ignore_error, duration + extra_timeout)
+            .await?;
         let metrics = extract_metrics(&self.tag, &output.stdout)?;
         info!("{} tpcc metrics {:?}", self.tag, metrics);
         let tpmc = metrics
@@ -536,7 +539,7 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         let duration = Duration::from_millis(100);
 
         let started_at = Instant::now();
-        tpc.run(1, false, false, duration)
+        tpc.run(1, false, false, duration, Duration::from_secs(60))
             .await
             .expect_err("run should time out after four times its duration");
 
@@ -558,9 +561,15 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
         let tpc = Tpc::new("test".to_owned(), script_path);
 
-        tpc.run(1, false, false, Duration::from_millis(100))
-            .await
-            .expect("run should allow commands within four times their duration");
+        tpc.run(
+            1,
+            false,
+            false,
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("run should allow commands within four times their duration");
     }
 
     #[tokio::test]

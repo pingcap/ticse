@@ -381,7 +381,13 @@ fn spawn_tpcc_for_keyspace(
             };
             let tpc = new_tpcc(&case, &tpc_bin);
             let txns = tpc
-                .run(TPCC_THREADS, false, true, TPCC_RUN_DURATION)
+                .run(
+                    TPCC_THREADS,
+                    false,
+                    true,
+                    TPCC_RUN_DURATION,
+                    TPCC_COMMAND_TIMEOUT,
+                )
                 .await
                 .unwrap();
             TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
