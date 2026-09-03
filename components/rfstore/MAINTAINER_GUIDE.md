@@ -92,6 +92,8 @@ Start here if you are new to the code.
 - `components/rfstore/src/store/worker/gc.rs` for local file GC.
 - `components/rfstore/src/store/worker/schema.rs` for schema and storage class tasks.
 - `components/rfstore/src/store/bootstrap.rs` for bootstrap and initial change set.
+- `components/rfstore/src/store/classic_restore/worker_protocol.rs` for the
+  transport-independent Store-to-Worker Classic Restore JSON contract.
 - `components/rfstore/src/store/recover.rs` for offline recovery flows and blacklist.
 - `components/rfstore/src/store/config.rs` for configuration and defaults.
 - `components/rfstore/src/router.rs` and `components/rfstore/src/store/transport.rs` for routing.
@@ -1011,6 +1013,20 @@ Restore shard flow (runtime).
 - `learner_skip_idx` is advanced to avoid sending restore to learners.
 - Preprocess sets `pending_truncate` to trigger later log truncation.
 - Region epoch is bumped to invalidate older change sets.
+
+Region-orchestrated Classic Restore protocol.
+- `store::classic_restore::worker_protocol` is the single source of truth for
+  the strict, bounded JSON exchanged between rfstore and `cloud_worker`; it is
+  deliberately independent of HTTP, Worker runtime types, Raft, and restore
+  completion state.
+- Public protocol values are valid by construction. Untrusted JSON enters only
+  through the bounded decoders, which reject unknown, duplicate, missing, and
+  non-canonical Base64 fields. Test-only Local source access is selected by a
+  trusted caller capability, never by the wire payload.
+- Request and result `Debug` implementations redact credentials, source object
+  names, cipher material, and key bounds. Protocol errors retain only a stable
+  category and fixed safe text; dependency error strings must not cross this
+  boundary.
 
 Why blacklist exists.
 - Recovery sometimes needs to skip corrupted or irrelevant ranges.

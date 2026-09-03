@@ -3,6 +3,7 @@
 
 pub mod apply;
 pub mod bootstrap;
+pub mod classic_restore;
 pub mod cmd_resp;
 pub mod config;
 pub mod config_manager;
