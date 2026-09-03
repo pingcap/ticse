@@ -96,8 +96,20 @@ impl IoType {
     }
 }
 
+static IO_STATS_COLLECTOR_INITIALIZED: Mutex<bool> = Mutex::new(false);
+
+/// Initializes the process-wide I/O stats collector serially and caches
+/// success.
 pub fn init_io_stats_collector() -> Result<(), String> {
-    let result = io_stats::init();
+    let mut initialized = IO_STATS_COLLECTOR_INITIALIZED.lock().unwrap();
+    let result = if *initialized {
+        Ok(())
+    } else {
+        io_stats::init()
+    };
+    if result.is_ok() {
+        *initialized = true;
+    }
     metrics::IO_STATS_COLLECTOR_AVAILABLE.set(i64::from(result.is_ok()));
     result
 }
