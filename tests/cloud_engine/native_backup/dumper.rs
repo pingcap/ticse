@@ -83,7 +83,6 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
             pd_client: offline_pd,
             dfs: content_dfs.clone(),
             tmpfs,
-            offline: true,
             work_path: work_dir.path().to_owned(),
             _temp_dir: None,
             restore_conf: Default::default(),

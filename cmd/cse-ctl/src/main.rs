@@ -185,9 +185,6 @@ fn init_logger() {
                 .unwrap();
             init_logger_impl(f, level);
         }
-        None if std::env::args().any(|arg| arg == "dumper") => {
-            init_logger_impl(io::stderr(), level)
-        }
         None => init_logger_impl(io::stdout(), level),
     };
 }
