@@ -1016,13 +1016,20 @@ Restore shard flow (runtime).
 
 Region-orchestrated Classic Restore protocol.
 - `store::classic_restore::worker_protocol` is the single source of truth for
-  the strict, bounded JSON exchanged between rfstore and `cloud_worker`; it is
+  the bounded JSON exchanged between rfstore and `cloud_worker`; it is
   deliberately independent of HTTP, Worker runtime types, Raft, and restore
   completion state.
-- Public protocol values are valid by construction. Untrusted JSON enters only
-  through the bounded decoders, which reject unknown, duplicate, missing, and
-  non-canonical Base64 fields. Test-only Local source access is selected by a
-  trusted caller capability, never by the wire payload.
+- The protocol uses one set of ordinary Serde DTOs and validates each complete
+  request or result once at its trust boundary. Unknown fields are ignored for
+  forward compatibility, known duplicate and missing required fields retain
+  Serde's normal behavior, and byte fields use standard Base64 without a
+  canonical-spelling requirement.
+- Backend configuration remains a thin wire description. The Worker adapter
+  converts it to the existing `brpb::StorageBackend`, and the external-storage
+  and importer paths remain authoritative for backend and download semantics.
+  Test-only Local source access is selected by a trusted caller capability,
+  never by the wire payload; Local object names receive a small traversal check
+  before they are joined to the configured fixture path.
 - Request and result `Debug` implementations redact credentials, source object
   names, cipher material, and key bounds. Protocol errors retain only a stable
   category and fixed safe text; dependency error strings must not cross this

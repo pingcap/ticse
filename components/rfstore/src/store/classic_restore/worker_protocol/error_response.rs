@@ -1,20 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Bounded diagnostic response returned by the Worker.
+//! Diagnostic response returned by the Worker.
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::{
-    codec::{ErrorSubject, ensure_encoded_size},
-    error::WorkerProtocolError,
-    limits::MAX_ERROR_RESPONSE_BYTES,
-};
+use super::error::WorkerProtocolError;
 
 /// Small diagnostic response. Its text is never a machine-readable category.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ErrorResponse {
     error: String,
 }
@@ -31,24 +27,22 @@ impl ErrorResponse {
     /// Dynamic dependency errors must be mapped to a redacted static message
     /// before crossing this boundary.
     pub fn from_safe_message(error: &'static str) -> Result<Self, WorkerProtocolError> {
-        Self::from_wire(error.to_owned())
-    }
-
-    pub(super) fn from_wire(error: String) -> Result<Self, WorkerProtocolError> {
-        if error.is_empty() {
-            return Err(WorkerProtocolError::malformed_error_response());
-        }
-        let value = Self { error };
-        ensure_encoded_size(
-            &value,
-            MAX_ERROR_RESPONSE_BYTES,
-            ErrorSubject::ErrorResponse,
-        )?;
-        Ok(value)
+        let response = Self {
+            error: error.to_owned(),
+        };
+        response.validate()?;
+        Ok(response)
     }
 
     /// Returns the human-readable diagnostic message.
     pub fn error(&self) -> &str {
         &self.error
+    }
+
+    pub(super) fn validate(&self) -> Result<(), WorkerProtocolError> {
+        if self.error.is_empty() {
+            return Err(WorkerProtocolError::malformed_error_response());
+        }
+        Ok(())
     }
 }
