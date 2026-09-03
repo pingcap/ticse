@@ -30,7 +30,6 @@ use crate::{
     MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
-    encryption_meta_backup::EncryptionMetaBackupState,
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     write_batch::PeerBatch,
@@ -140,7 +139,6 @@ pub(crate) struct ServiceWorker {
     // DFS upload statistics collected by the DFS worker.
     statistics: Arc<DfsMeter>,
     async_wal_sync_success_at_millis: Arc<AtomicU64>,
-    encryption_meta_backup_state: EncryptionMetaBackupState,
 }
 
 impl ServiceWorker {
@@ -158,7 +156,6 @@ impl ServiceWorker {
         async_wal_sync_success_at_millis: Arc<AtomicU64>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
-        encryption_meta_backup_state: EncryptionMetaBackupState,
     ) -> Self {
         // Create a statistic object for the DFS worker.
         let statistic = Arc::new(DfsMeter::default());
@@ -263,7 +260,6 @@ impl ServiceWorker {
             lightweight,
             statistics: statistic,
             async_wal_sync_success_at_millis,
-            encryption_meta_backup_state,
         }
     }
 
@@ -366,8 +362,6 @@ impl ServiceWorker {
                 self.dfs_worker_handle.as_ref().unwrap().try_send(task);
             }
         }
-
-        self.encryption_meta_backup_state.apply(&wb);
 
         let _ = self
             .compact_worker_handle
@@ -615,16 +609,6 @@ impl ServiceWorker {
         backup_meta.set_store_id(self.engine_id.load(Ordering::SeqCst));
         backup_meta.set_epoch(async_writer.epoch_id);
         backup_meta.set_offset(task.file_off);
-        let encryption_metas = match self
-            .encryption_meta_backup_state
-            .canonical_metas(backup_meta.store_id)
-        {
-            Ok(metas) => metas,
-            Err(err) => {
-                return backup_callback(task, Err(err), "light_fail", Instant::now());
-            }
-        };
-        backup_meta.set_keyspace_encryption_meta(encryption_metas);
 
         backup_callback(task, Ok(backup_meta), "light_success", Instant::now());
     }

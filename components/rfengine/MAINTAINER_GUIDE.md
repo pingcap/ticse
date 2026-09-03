@@ -777,14 +777,6 @@ The backup endpoint returns a minimal `StoreBackupMeta` with:
 
 - `store_id`
 - current WAL epoch and offset
-- one canonical V2 `EncryptionMeta` per encrypted keyspace observed at that
-  boundary
-
-The service worker reconstructs each peer's encryption property at startup,
-then tracks non-serialized write-batch sidecars in async-WAL task order.
-Identical metas are interned across peers. A `Write` updates this view only
-after its async WAL append, so a later `Backup` summary and its returned WAL
-epoch/offset describe the same Store cut; do not read live engine state here.
 
 Other fields (e.g., keyspace sizing) are filled by higher-level components
 outside rfengine.

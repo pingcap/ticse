@@ -16,7 +16,6 @@ extern crate serde_derive;
 
 mod config;
 mod config_manager;
-mod encryption_meta_backup;
 
 pub use config::{Config as RfEngineConfig, WAL_BATCH_SIZE_LIMIT};
 pub use config_manager::RfEngineConfigManager;

@@ -54,7 +54,7 @@ message StoreBackupMeta {
     // The estimated size each keyspace used.
     map<uint32, BackupSize> keyspace_size = 7;
     bool has_missing_commit_record = 8;
-    // Canonical V2 EncryptionMeta derived from this Store backup cut.
+    // Canonical V2 EncryptionMeta derived from this Store's live shards.
     map<uint32, bytes> keyspace_encryption_meta = 9;
 }
 
@@ -80,7 +80,7 @@ message ClusterBackupMeta {
     bool is_lightweight = 8;
     uint32 tolerated_err = 9;
     repeated uint64 tolerated_err_stores = 10;
-    // Canonical V2 EncryptionMeta validated across all included Store cuts.
+    // Canonical V2 EncryptionMeta validated across all included Store summaries.
     map<uint32, bytes> keyspace_encryption_meta = 11;
 }
 

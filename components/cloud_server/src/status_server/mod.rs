@@ -21,6 +21,7 @@ use std::{
 use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use cloud_encryption::select_max_compatible_meta;
 use collections::{HashMap, HashMapExt, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use encryption_conf_change::{
@@ -3665,11 +3666,22 @@ impl StatusServer {
             Ok(resp) => match resp {
                 Ok(mut meta) => {
                     info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
-                    estimate_backup_size_by(&ctx.kvengine, meta.mut_keyspace_size());
-                    meta.set_has_missing_commit_record(!wait_backup_ts_ok);
-                    Response::builder()
-                        .body(Body::from(meta.write_to_bytes().unwrap()))
-                        .unwrap()
+                    match populate_store_backup_meta(&ctx.kvengine, &mut meta) {
+                        Ok(()) => {
+                            meta.set_has_missing_commit_record(!wait_backup_ts_ok);
+                            Response::builder()
+                                .body(Body::from(meta.write_to_bytes().unwrap()))
+                                .unwrap()
+                        }
+                        Err(err) => {
+                            error!("{}: failed to summarize backup metadata", meta.store_id;
+                                "err" => %err);
+                            make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Internal Server Error {err}"),
+                            )
+                        }
+                    }
                 }
                 Err(err) => {
                     error!("{}: backup failed {:?}", store_ident.store_id, &err);
@@ -5564,14 +5576,71 @@ pub struct TrackWalProgressRequest {
     pub ts: u64,
 }
 
-fn estimate_backup_size_by(
+fn populate_store_backup_meta(
     engine: &kvengine::Engine,
-    result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
-) {
+    backup_meta: &mut rfenginepb::StoreBackupMeta,
+) -> std::result::Result<(), String> {
+    let mut metas_by_keyspace = std::collections::HashMap::<
+        u32,
+        std::collections::HashMap<Bytes, kvenginepb::EncryptionMeta>,
+    >::new();
     for shard in engine.shards() {
-        let size = result.entry(shard.keyspace_id).or_default();
+        let size = backup_meta
+            .mut_keyspace_size()
+            .entry(shard.keyspace_id)
+            .or_default();
         size.size += shard.get_estimated_size();
+
+        let Some(meta_bytes) = shard.get_property(ENCRYPTION_META_KEY) else {
+            continue;
+        };
+        if meta_bytes.is_empty() {
+            return Err(format!(
+                "store {} Region {} has empty {ENCRYPTION_META_KEY}",
+                backup_meta.get_store_id(),
+                shard.id,
+            ));
+        }
+        let unique_metas = metas_by_keyspace.entry(shard.keyspace_id).or_default();
+        if unique_metas.contains_key(&meta_bytes) {
+            continue;
+        }
+        let mut encryption_meta = kvenginepb::EncryptionMeta::default();
+        encryption_meta
+            .merge_from_bytes(&meta_bytes)
+            .map_err(|err| {
+                format!(
+                    "store {} Region {} has invalid {ENCRYPTION_META_KEY}: {err}",
+                    backup_meta.get_store_id(),
+                    shard.id,
+                )
+            })?;
+        unique_metas.insert(meta_bytes, encryption_meta);
     }
+
+    let mut canonical_metas = std::collections::HashMap::with_capacity(metas_by_keyspace.len());
+    for (keyspace_id, unique_metas) in metas_by_keyspace {
+        let metas = unique_metas.into_values().collect::<Vec<_>>();
+        let canonical = select_max_compatible_meta(&metas)
+            .map_err(|err| {
+                format!(
+                    "store {} keyspace {keyspace_id} has incompatible encryption metas: {err}",
+                    backup_meta.get_store_id(),
+                )
+            })?
+            .expect("a non-empty meta group must have a candidate");
+        canonical_metas.insert(
+            keyspace_id,
+            canonical.write_to_bytes().map_err(|err| {
+                format!(
+                    "store {} keyspace {keyspace_id} failed to encode encryption meta: {err}",
+                    backup_meta.get_store_id(),
+                )
+            })?,
+        );
+    }
+    backup_meta.set_keyspace_encryption_meta(canonical_metas);
+    Ok(())
 }
 
 fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTag {

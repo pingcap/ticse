@@ -2405,6 +2405,7 @@ impl BackupCluster {
         self.shards_need_reset_columnar.clear();
         self.restored_schema = None;
         self.derived_metadata_retention = None;
+        self.source_encryption_meta = None;
         self.restore_encryption_meta = None;
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
@@ -5284,15 +5285,6 @@ impl BackupCluster {
                 self.keyspace_id, err
             ))
         })?;
-        if let Some(stored) = stored_meta.as_ref() {
-            if Some(stored) != selected {
-                return Err(Error::BackupError(format!(
-                    "keyspace {} ClusterBackupMeta encryption meta does not cover reconstructed source shards",
-                    self.keyspace_id
-                )));
-            }
-            return Ok(());
-        }
         self.source_encryption_meta = selected
             .map(|meta| {
                 meta.write_to_bytes().map_err(|err| {
@@ -7141,8 +7133,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cluster_encryption_meta_must_cover_reconstructed_shards() {
-        let (_dir, mut cluster) = new_full_range_test_cluster("stale-cluster-encryption-meta");
+    fn test_restore_selects_latest_meta_across_cluster_summary_and_shards() {
+        let (_dir, mut cluster) = new_full_range_test_cluster("mixed-encryption-meta-cuts");
         let old_meta = new_test_encryption_meta(1, 100, 7);
         let mut latest_meta = new_test_encryption_meta(1, 200, 8);
         latest_meta
@@ -7151,13 +7143,13 @@ mod tests {
         cluster.source_encryption_meta = Some(old_meta.write_to_bytes().unwrap());
         insert_backup_shard_encryption_meta(&mut cluster, 1, Some(&latest_meta));
 
-        let error = cluster.prepare_source_encryption_meta().unwrap_err();
+        cluster.prepare_source_encryption_meta().unwrap();
 
-        assert!(
-            error
-                .to_string()
-                .contains("does not cover reconstructed source shards")
-        );
+        let selected = BackupCluster::parse_source_encryption_meta(
+            cluster.get_restore_encryption_meta().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selected, latest_meta);
     }
 
     #[test]

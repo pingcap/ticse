@@ -13,9 +13,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionState;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{
-    ENCRYPTION_META_KEY, ShardMeta, encryption_state_from_shard_properties, get_shard_property,
-};
+use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -1063,13 +1061,12 @@ pub fn write_peer_state(
 // `KV_ENGINE_META_DIFF_KEY` will be cleared.
 pub fn write_engine_meta(raft_wb: &mut rfengine::WriteBatch, peer_id: u64, meta: &ShardMeta) {
     info!("{} write_engine_meta, sequence: {}", meta.tag(), meta.seq);
-    write_engine_meta_bytes_inner(
+    write_engine_meta_bytes(
         raft_wb,
         peer_id,
         meta.id,
         meta.range.keyspace_id,
         &meta.marshal(),
-        meta.get_property(ENCRYPTION_META_KEY),
     );
 }
 
@@ -1080,29 +1077,6 @@ pub fn write_engine_meta_bytes(
     region_id: u64,
     keyspace_id: u32,
     meta: &[u8],
-) {
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(meta).unwrap();
-    let snapshot = kvenginepb::get_any_snap_from_changeset(&change_set).unwrap();
-    let encryption_meta =
-        get_shard_property(ENCRYPTION_META_KEY, snapshot.get_properties()).map(Bytes::from);
-    write_engine_meta_bytes_inner(
-        raft_wb,
-        peer_id,
-        region_id,
-        keyspace_id,
-        meta,
-        encryption_meta,
-    );
-}
-
-fn write_engine_meta_bytes_inner(
-    raft_wb: &mut rfengine::WriteBatch,
-    peer_id: u64,
-    region_id: u64,
-    keyspace_id: u32,
-    meta: &[u8],
-    encryption_meta: Option<Bytes>,
 ) {
     raft_wb.set_state(peer_id, region_id, keyspace_id, KV_ENGINE_META_KEY, meta);
     raft_wb.set_state(
@@ -1119,7 +1093,6 @@ fn write_engine_meta_bytes_inner(
         KV_ENGINE_META_SNAP_DIFF_KEY,
         &[],
     );
-    raft_wb.set_encryption_meta(peer_id, encryption_meta);
 }
 
 pub fn write_engine_meta_diff(
@@ -1148,9 +1121,6 @@ pub fn write_engine_meta_diff(
     let Some(cs) = cs else {
         return;
     };
-    if change_set_updates_encryption_meta(cs) {
-        raft_wb.set_encryption_meta(peer_id, shard_meta.get_property(ENCRYPTION_META_KEY));
-    }
 
     let mut merged_diffs = get_engine_meta_diffs(raft, Some(raft_wb), peer_id);
     merged_diffs.change_sets.push(cs.clone());
@@ -1177,10 +1147,6 @@ pub fn write_engine_meta_diff(
             &merged_diffs.write_to_bytes().unwrap(),
         );
     }
-}
-
-fn change_set_updates_encryption_meta(cs: &kvenginepb::ChangeSet) -> bool {
-    cs.get_property_key() == ENCRYPTION_META_KEY || cs.has_restore_shard()
 }
 
 fn get_states_from_wb_or_engine(

@@ -93,16 +93,6 @@ impl WriteBatch {
         peer_batch.set_state_bytes(key, val);
     }
 
-    /// Attaches the effective `EncryptionMeta` to this peer update for the
-    /// ordered backup worker. This sidecar is intentionally not serialized;
-    /// recovery rebuilds it from persisted engine metadata.
-    pub fn set_encryption_meta(&mut self, peer_id: u64, encryption_meta: Option<Bytes>) {
-        self.peers
-            .get_mut(&peer_id)
-            .expect("encryption meta must accompany persisted peer state")
-            .encryption_meta = Some(encryption_meta);
-    }
-
     pub fn get_state(&self, peer_id: u64, key: &[u8]) -> Option<&[u8]> {
         self.get_peer(peer_id)?.get_state(key)
     }
@@ -203,7 +193,6 @@ pub(crate) struct PeerBatch {
     pub(crate) meta: PeerMeta,
     pub(crate) raft_logs: VecDeque<RaftLogOp>,
     pub(crate) raft_logs_encoded_len: usize,
-    pub(crate) encryption_meta: Option<Option<Bytes>>,
 }
 
 impl Deref for PeerBatch {
@@ -226,7 +215,6 @@ impl PeerBatch {
             meta: PeerMeta::new(region_id, keyspace_id),
             raft_logs: Default::default(),
             raft_logs_encoded_len: 0,
-            encryption_meta: None,
         }
     }
 
@@ -278,19 +266,10 @@ impl PeerBatch {
         debug_assert_eq!(self.peer_id, other.peer_id);
         self.meta.merge(&other.meta, true);
         let truncated_idx = other.truncated_idx;
-        if other.encryption_meta.is_some() {
-            self.encryption_meta = other.encryption_meta;
-        }
         for op in other.raft_logs {
             self.append_raft_log(op);
         }
         self.truncate(truncated_idx);
-    }
-
-    pub(crate) fn encryption_meta_update(&self) -> Option<Option<&[u8]>> {
-        self.encryption_meta
-            .as_ref()
-            .map(|encryption_meta| encryption_meta.as_deref())
     }
 
     pub(crate) fn encoded_len(&self) -> usize {

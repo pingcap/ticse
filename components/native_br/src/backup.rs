@@ -774,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn test_populate_cluster_encryption_meta_selects_latest_store_cut() {
+    fn test_populate_cluster_encryption_meta_selects_latest_store_summary() {
         let mut cluster_meta = ClusterBackupMeta::new();
         for (store_id, meta) in [
             (1, encryption_meta(10, 1, &[1])),
@@ -821,11 +821,18 @@ mod tests {
     }
 
     #[test]
-    fn test_populate_cluster_encryption_meta_rejects_incompatible_store_cuts() {
+    fn test_populate_cluster_encryption_meta_rejects_disjoint_store_lineages() {
         let mut cluster_meta = ClusterBackupMeta::new();
+        let mut other_lineage = kvenginepb::EncryptionMeta::default();
+        other_lineage
+            .merge_from_bytes(&encryption_meta(20, 2, &[1, 2]))
+            .unwrap();
+        other_lineage
+            .mut_master_key()
+            .set_cmek_id("other-cmk".to_owned());
         for (store_id, meta) in [
             (1, encryption_meta(10, 1, &[1])),
-            (2, encryption_meta(20, 2, &[2])),
+            (2, other_lineage.write_to_bytes().unwrap()),
         ] {
             let mut store = StoreBackupMeta::new();
             store.set_store_id(store_id);
