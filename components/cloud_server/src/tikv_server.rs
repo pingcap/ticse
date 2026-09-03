@@ -26,7 +26,6 @@ use std::{
 };
 
 use api_version::{KvFormat, dispatch_api_version};
-use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_traits::{CF_DEFAULT, CF_WRITE};
@@ -47,8 +46,7 @@ use kvengine::{
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
     diagnosticspb_grpc::create_diagnostics, import_sstpb_grpc::create_import_sst,
-    kvrpcpb::ApiVersion, raft_serverpb::StoreIdent,
-    resource_usage_agent::create_resource_metering_pub_sub,
+    raft_serverpb::StoreIdent, resource_usage_agent::create_resource_metering_pub_sub,
 };
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadConfigManager, OverloadProtector, OverloadProtectorWorker};
@@ -289,8 +287,6 @@ pub struct TikvServer {
     resource_controller: ResourceController,
     legacy_admission: LegacyAdmissionRuntime,
     dfs: Arc<dyn Dfs>,
-    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
-
     #[cfg(feature = "testexport")]
     pub test_export: TestExport,
 }
@@ -512,23 +508,6 @@ impl TikvServer {
             config.storage.check_backup_ts,
         );
 
-        let mut causal_ts_provider = None;
-        // Currently, casual ts is only used in cdc.
-        if config.cdc.enable && config.storage.api_version() == ApiVersion::V2 {
-            let causal_ts_cfg = causal_ts::Config::default();
-            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
-                pd_client.clone(),
-                causal_ts_cfg.renew_interval.0,
-                causal_ts_cfg.alloc_ahead_buffer.0,
-                causal_ts_cfg.renew_batch_min_size,
-                causal_ts_cfg.renew_batch_max_size,
-            ));
-            if let Err(e) = tso {
-                fatal!("Causal timestamp provider initialize failed: {:?}", e);
-            }
-            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
-            info!("Causal timestamp provider startup.");
-        }
         let mut resource_controller = Self::init_resource_controller(&config);
         let legacy_admission = LegacyAdmissionRuntime::new(&config);
 
@@ -607,7 +586,6 @@ impl TikvServer {
             resource_controller,
             legacy_admission,
             dfs,
-            causal_ts_provider,
 
             #[cfg(feature = "testexport")]
             test_export: TestExport::default(),
@@ -1271,7 +1249,6 @@ impl TikvServer {
                 server.env(),
                 self.security_mgr.clone(),
                 cdc_memory_quota.clone(),
-                self.causal_ts_provider.clone(),
                 self.config.raft_store.local_file_gc_timeout.0,
             );
             #[cfg(feature = "testexport")]
@@ -1571,10 +1548,6 @@ impl TikvServer {
 
     pub fn get_concurrency_manager(&self) -> &ConcurrencyManager {
         &self.concurrency_manager
-    }
-
-    pub fn get_causal_ts_provider(&self) -> Option<&Arc<CausalTsProviderImpl>> {
-        self.causal_ts_provider.as_ref()
     }
 }
 
