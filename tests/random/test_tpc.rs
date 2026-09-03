@@ -5,11 +5,12 @@ use std::{future::Future, path::PathBuf, str::FromStr, sync::atomic::Ordering, t
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, tpc::Tpc};
 use tikv_util::{info, time::Instant};
 
-use crate::{Running, TPCC_COUNTER, env_param};
+use crate::{Running, TPCC_COUNTER, env_param, test_tidb::tidb_pool_options};
 
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
+const TPCC_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const FINAL_CHECK_RETRY_LIMIT: usize = 30;
 const FINAL_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -62,7 +63,7 @@ pub(crate) async fn prepare_tpcc(
                     .max_procs(TPCC_MAX_PROCS);
 
                 let conn_string = params.conn_string("test");
-                let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+                let pool = tidb_pool_options().connect(&conn_string).await.unwrap();
 
                 info!("{} prepare_tpcc", tag; "use_txn_file" => use_txn_file);
 
@@ -75,8 +76,10 @@ pub(crate) async fn prepare_tpcc(
                     crate::sql_util::query(&sql).execute(&pool).await.unwrap();
                 }
 
-                tpc.prepare(TPCC_THREADS).await.unwrap();
-                tpc.check(false).await.unwrap();
+                tpc.prepare(TPCC_THREADS, TPCC_COMMAND_TIMEOUT)
+                    .await
+                    .unwrap();
+                tpc.check(false, TPCC_COMMAND_TIMEOUT).await.unwrap();
 
                 // Use txn file during preparation only. As using optimistic transaction for
                 // TPC-C will meet lots of write conflicts.
@@ -146,7 +149,7 @@ pub(crate) fn spawn_tpcc(
                     .await
                     .unwrap();
                 TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-                tpc.check(true).await.unwrap();
+                tpc.check(true, TPCC_COMMAND_TIMEOUT).await.unwrap();
             }
         }
         info!("tpcc workload exit"; "dur" => ?start_time.saturating_elapsed());
@@ -180,7 +183,7 @@ pub(crate) async fn final_check_tpcc(
             .warehouses(TPCC_WAREHOUSES)
             .max_procs(TPCC_MAX_PROCS);
 
-        retry_final_check(&tag, || tpc.check(false)).await;
+        retry_final_check(&tag, || tpc.check(false, TPCC_COMMAND_TIMEOUT)).await;
     }
 }
 

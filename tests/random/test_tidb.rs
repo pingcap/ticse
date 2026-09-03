@@ -1032,6 +1032,11 @@ fn tidb_conn_acquire_timeout(value: Option<&str>) -> Duration {
         .0
 }
 
+pub(crate) fn tidb_pool_options() -> sqlx::mysql::MySqlPoolOptions {
+    sqlx::mysql::MySqlPoolOptions::new()
+        .acquire_timeout(ConnectTidbOptions::default().acquire_timeout)
+}
+
 #[cfg(test)]
 mod connect_tidb_options_tests {
     use super::*;
@@ -1057,6 +1062,17 @@ mod connect_tidb_options_tests {
         assert_eq!(opts.statements_log_level, log::LevelFilter::Info);
         assert_eq!(
             opts.acquire_timeout,
+            tidb_conn_acquire_timeout(acquire_timeout.as_deref())
+        );
+    }
+
+    #[test]
+    fn test_tidb_pool_options_uses_configured_acquire_timeout() {
+        let acquire_timeout = std::env::var(TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY).ok();
+        let opts = tidb_pool_options();
+
+        assert_eq!(
+            opts.get_acquire_timeout(),
             tidb_conn_acquire_timeout(acquire_timeout.as_deref())
         );
     }

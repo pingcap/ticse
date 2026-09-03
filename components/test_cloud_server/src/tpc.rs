@@ -1,11 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
 
-use std::{collections::HashMap, path::PathBuf, process, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    process::{self, Stdio},
+    time::Duration,
+};
 
 use lazy_static::lazy_static;
 use regex::Regex;
 use tikv_util::{box_err, info, warn};
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::Command};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -76,7 +81,7 @@ impl Tpc {
         self
     }
 
-    pub async fn prepare(&self, threads: usize) -> Result<()> {
+    pub async fn prepare(&self, threads: usize, timeout: Duration) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload)
             .arg("prepare")
@@ -85,7 +90,7 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("prepare", cmd).await?;
+        self.execute("prepare", cmd, false, timeout).await?;
         Ok(())
     }
 
@@ -110,7 +115,7 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        let output = self.execute("run", cmd).await?;
+        let output = self.execute("run", cmd, ignore_error, duration * 4).await?;
         let metrics = extract_metrics(&self.tag, &output.stdout)?;
         info!("{} tpcc metrics {:?}", self.tag, metrics);
         let tpmc = metrics
@@ -120,7 +125,7 @@ impl Tpc {
         Ok(get_trx_number_from_tpmc(tpmc, duration))
     }
 
-    pub async fn check(&self, ignore_error: bool) -> Result<()> {
+    pub async fn check(&self, ignore_error: bool, timeout: Duration) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("check");
         append_ignore_error_arg(&mut cmd, ignore_error);
@@ -128,27 +133,42 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("check", cmd).await?;
+        self.execute("check", cmd, ignore_error, timeout).await?;
         Ok(())
     }
 
-    pub async fn cleanup(&self) -> Result<()> {
+    pub async fn cleanup(&self, timeout: Duration) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("cleanup");
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("cleanup", cmd).await?;
+        self.execute("cleanup", cmd, false, timeout).await?;
         Ok(())
     }
 
-    async fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<process::Output> {
+    async fn execute(
+        &self,
+        cmd_name: &str,
+        cmd: Command,
+        ignore_error: bool,
+        timeout: Duration,
+    ) -> Result<process::Output> {
         // Log for both start & finished to help looking for relevant txn requests.
         info!("{} tpc {} start", self.tag, cmd_name; "cmd" => ?cmd);
-        let output = cmd.output().await.unwrap();
+        let output = output_with_deadline(cmd, timeout).await?;
         info!("{} tpc {} finished", self.tag, cmd_name; "output" => ?output);
 
+        self.validate_output(cmd_name, output, ignore_error)
+    }
+
+    fn validate_output(
+        &self,
+        cmd_name: &str,
+        output: process::Output,
+        ignore_error: bool,
+    ) -> Result<process::Output> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // go-sql-driver/mysql prints connection diagnostics directly to stderr even
         // when go-tpc handles the returned network error through
@@ -179,7 +199,13 @@ impl Tpc {
             );
         }
 
-        if output.status.success() && data_errs.is_empty() && stderr.is_empty() {
+        let ignored_errors_are_empty =
+            ignore_error || (mysql_logs.is_empty() && stdout_failed.is_empty());
+        if output.status.success()
+            && data_errs.is_empty()
+            && stderr.is_empty()
+            && ignored_errors_are_empty
+        {
             Ok(output)
         } else if !data_errs.is_empty() {
             #[cfg(feature = "debug-trace-txn-tasks")]
@@ -189,13 +215,54 @@ impl Tpc {
             panic!("{} tpc {} data_errs: {:?}", self.tag, cmd_name, data_errs);
         } else {
             Err(box_err!(
-                "{} tpc {} stderr: {:?}",
+                "{} tpc {} failed output: {:?}, mysql stderr: {:?}, stderr: {:?}",
                 self.tag,
                 cmd_name,
+                stdout_failed,
+                mysql_logs,
                 stderr
             ))
         }
     }
+}
+
+async fn output_with_deadline(mut cmd: Command, deadline: Duration) -> Result<process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        return Err(box_err!("go-tpc stdout pipe is unavailable"));
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        return Err(box_err!("go-tpc stderr pipe is unavailable"));
+    };
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let collect_output = async {
+        let (_, _, status) = tokio::try_join!(
+            stdout.read_to_end(&mut stdout_bytes),
+            stderr.read_to_end(&mut stderr_bytes),
+            child.wait(),
+        )?;
+        Ok::<_, std::io::Error>(status)
+    };
+
+    let status = match tokio::time::timeout(deadline, collect_output).await {
+        Ok(result) => result?,
+        Err(_) => {
+            if let Err(err) = child.start_kill() {
+                if child.try_wait()?.is_none() {
+                    return Err(err.into());
+                }
+            }
+            child.wait().await?;
+            return Err(box_err!("go-tpc timed out after {:?}", deadline));
+        }
+    };
+    Ok(process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
 }
 
 // Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
@@ -336,16 +403,29 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
     }
 
     #[tokio::test]
-    async fn test_execute_accepts_mysql_driver_stderr_on_success() {
+    async fn test_execute_accepts_failed_output_and_mysql_stderr_when_ignored() {
+        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            "printf 'execute check failed\\n'; printf '[mysql] packets.go:58 unexpected EOF\\n' >&2",
+        );
+
+        tpc.execute("check", command, true, Duration::from_secs(1))
+            .await
+            .expect("failed output and mysql stderr should be accepted when ignored");
+    }
+
+    #[tokio::test]
+    async fn test_execute_rejects_failed_output_and_mysql_stderr_in_strict_mode() {
         let tpc = Tpc::new("test".to_owned(), PathBuf::new());
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg("printf '[mysql] packets.go:58 unexpected EOF\\n' >&2");
+            .arg("printf 'execute check failed\n'; printf '[mysql] unexpected EOF\n' >&2");
 
-        tpc.execute("check", command)
+        tpc.execute("check", command, false, Duration::from_secs(1))
             .await
-            .expect("mysql driver stderr should be accepted on success");
+            .expect_err("strict check should reject compatible older go-tpc failure output");
     }
 
     #[tokio::test]
@@ -354,7 +434,7 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         let mut command = Command::new("sh");
         command.arg("-c").arg("printf 'request failed\\n' >&2");
 
-        tpc.execute("check", command)
+        tpc.execute("check", command, false, Duration::from_secs(1))
             .await
             .expect_err("non-mysql stderr should be rejected");
     }
@@ -367,9 +447,120 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
             .arg("-c")
             .arg("printf '[mysql] packets.go:58 unexpected EOF\\n' >&2; exit 1");
 
-        tpc.execute("check", command)
+        tpc.execute("check", command, false, Duration::from_secs(1))
             .await
             .expect_err("nonzero exit status should be rejected");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_check_kills_and_reaps_process_after_deadline() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let pid_path = temp_dir.path().join("go-tpc.pid");
+        let script_path = temp_dir.path().join("go-tpc");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s' $$ > '{}'\nexec sleep 30\n",
+                pid_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let tpc = Tpc::new("test".to_owned(), script_path);
+
+        let started_at = Instant::now();
+        tpc.check(false, Duration::from_millis(200))
+            .await
+            .expect_err("sleeping check should exceed its deadline");
+
+        assert!(started_at.elapsed() < Duration::from_secs(1));
+        let pid = fs::read_to_string(pid_path).unwrap();
+        assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prepare_uses_explicit_deadline() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let script_path = temp_dir.path().join("go-tpc");
+        fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let tpc = Tpc::new("test".to_owned(), script_path);
+
+        let started_at = Instant::now();
+        tpc.prepare(1, Duration::from_millis(200))
+            .await
+            .expect_err("prepare should use its explicit deadline");
+
+        assert!(started_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cleanup_uses_explicit_deadline() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let script_path = temp_dir.path().join("go-tpc");
+        fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let tpc = Tpc::new("test".to_owned(), script_path);
+
+        let started_at = Instant::now();
+        tpc.cleanup(Duration::from_millis(200))
+            .await
+            .expect_err("cleanup should use its explicit deadline");
+
+        assert!(started_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_times_out_after_four_times_duration() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let script_path = temp_dir.path().join("go-tpc");
+        fs::write(
+            &script_path,
+            "#!/bin/sh\nsleep 0.5\nprintf 'tpmC: 1.0, tpmTotal: 1.0, efficiency: 1.0%%\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let tpc = Tpc::new("test".to_owned(), script_path);
+        let duration = Duration::from_millis(100);
+
+        let started_at = Instant::now();
+        tpc.run(1, false, false, duration)
+            .await
+            .expect_err("run should time out after four times its duration");
+
+        assert!(started_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_allows_command_to_exceed_duration_within_four_times_duration() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let script_path = temp_dir.path().join("go-tpc");
+        fs::write(
+            &script_path,
+            "#!/bin/sh\nsleep 0.2\nprintf 'tpmC: 1.0, tpmTotal: 1.0, efficiency: 1.0%%\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let tpc = Tpc::new("test".to_owned(), script_path);
+
+        tpc.run(1, false, false, Duration::from_millis(100))
+            .await
+            .expect("run should allow commands within four times their duration");
     }
 
     #[tokio::test]
@@ -381,6 +572,8 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
             .arg("-c")
             .arg("printf '[DATA ERROR] inconsistent warehouse totals\\n'");
 
-        let _ = tpc.execute("check", command).await;
+        let _ = tpc
+            .execute("check", command, false, Duration::from_secs(1))
+            .await;
     }
 }

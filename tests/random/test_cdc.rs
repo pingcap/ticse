@@ -28,6 +28,7 @@ const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10);
+const TPCC_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_DURATION: u64 = 120;
 
 #[test]
@@ -345,8 +346,10 @@ async fn prepare_tpcc_for_keyspace(
     crate::sql_util::query(&sql).execute(&pool).await.unwrap();
 
     let tpc = new_tpcc(case, tpc_bin);
-    tpc.prepare(TPCC_THREADS).await.unwrap();
-    tpc.check(false).await.unwrap();
+    tpc.prepare(TPCC_THREADS, TPCC_COMMAND_TIMEOUT)
+        .await
+        .unwrap();
+    tpc.check(false, TPCC_COMMAND_TIMEOUT).await.unwrap();
 }
 
 async fn check_tpcc_for_keyspace(
@@ -356,7 +359,10 @@ async fn check_tpcc_for_keyspace(
 ) {
     let lock = keyspace_manager.get_keyspace_lock(case.keyspace_id);
     let _guard = lock.shared_lock().await;
-    new_tpcc(case, tpc_bin).check(false).await.unwrap();
+    new_tpcc(case, tpc_bin)
+        .check(false, TPCC_COMMAND_TIMEOUT)
+        .await
+        .unwrap();
 }
 
 fn spawn_tpcc_for_keyspace(
@@ -379,7 +385,7 @@ fn spawn_tpcc_for_keyspace(
                 .await
                 .unwrap();
             TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-            tpc.check(true).await.unwrap();
+            tpc.check(true, TPCC_COMMAND_TIMEOUT).await.unwrap();
         }
         info!("cdc tpcc workload exit"; "keyspace_id" => case.keyspace_id, "dur" => ?start_time.saturating_elapsed());
     })
@@ -395,7 +401,7 @@ async fn connect_upstream_pool(case: &CdcKeyspaceCase) -> sqlx::MySqlPool {
         opts = opts.password(&case.upstream_conn.password);
     }
     let opts = opts.log_statements(log::LevelFilter::Info);
-    sqlx::mysql::MySqlPoolOptions::new()
+    tidb_pool_options()
         .max_connections(8)
         .connect_with(opts)
         .await
