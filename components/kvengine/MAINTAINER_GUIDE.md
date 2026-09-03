@@ -715,17 +715,11 @@ Why:
 - When prepared, the ChangeSet contains actual table objects.
 - PrepareType can limit loading to row or columnar files.
 - Table filters can skip files during restore or partial recovery.
-- The semantic caller selects `PrepareOpts::io_type`; its default is `Other` so
-  startup and recovery paths are not implicitly classified as replication.
-- Generic on-demand loaders also require a caller-selected I/O type. Foreground
-  apply uses `ForegroundWrite`, while native restore uses `Import`.
-- Remote table, schema, and transaction-chunk materialization reads carry that
-  I/O type explicitly across async task boundaries and report logical DFS
-  payload bytes and transport latency by I/O type. Do not use a thread-local
-  I/O guard across an async await point.
-- Transaction-chunk local persistence uses the same I/O type for OS I/O
-  accounting. It does not request tokens from the shared `IoRateLimiter`;
-  enabling throttling is a separate policy change.
+- `PrepareOpts::io_type` defaults to `Other` and is passed explicitly through
+  asynchronous table, schema, and transaction-chunk loading. It labels
+  remote-read metrics and synchronous local OS I/O; rate-limiter scheduling
+  remains unchanged.
+- Thread-local I/O guards stay within the synchronous I/O scope.
 
 Why:
 
