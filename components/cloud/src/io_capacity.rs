@@ -138,6 +138,40 @@ pub enum CapacityModificationState {
     Failed,
 }
 
+impl CapacityModificationState {
+    /// Returns whether the provider still considers the capacity change active.
+    pub fn in_progress(self) -> bool {
+        matches!(self, Self::Modifying | Self::Optimizing)
+    }
+}
+
+/// Provider-reported details of a volume specification change.
+///
+/// AWS exposes both endpoints of a change, while Aliyun currently exposes
+/// only that an asynchronous disk-spec task is in progress. Keeping those
+/// cases distinct prevents callers from treating an unknown transition as a
+/// capacity that is safe to install.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CapacityModification {
+    WithCapacities {
+        state: CapacityModificationState,
+        original: IoCapacity,
+        target: IoCapacity,
+    },
+    StateOnly {
+        state: CapacityModificationState,
+    },
+}
+
+impl CapacityModification {
+    /// Returns the provider-reported lifecycle state.
+    pub fn state(&self) -> CapacityModificationState {
+        match self {
+            Self::WithCapacities { state, .. } | Self::StateOnly { state } => *state,
+        }
+    }
+}
+
 /// Capacity and device identity facts for one provider volume.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeCapacity {
@@ -149,7 +183,7 @@ pub struct VolumeCapacity {
     pub baseline: IoCapacity,
     pub sustained: IoCapacity,
     pub burst: IoCapacity,
-    pub modification: Option<CapacityModificationState>,
+    pub modification: Option<CapacityModification>,
 }
 
 /// One provider observation of the resolved volumes.
@@ -182,12 +216,10 @@ impl CapacityProbeIssue {
 impl IoCapacitySnapshot {
     pub fn modification_in_progress(&self) -> bool {
         self.volumes.iter().any(|volume| {
-            volume.modification.is_some_and(|modification| {
-                matches!(
-                    modification,
-                    CapacityModificationState::Modifying | CapacityModificationState::Optimizing
-                )
-            })
+            volume
+                .modification
+                .as_ref()
+                .is_some_and(|modification| modification.state().in_progress())
         })
     }
 }

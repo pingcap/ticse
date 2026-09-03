@@ -5,8 +5,9 @@ use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
 use cloud::{
-    CapacityModificationState, CapacityProbeIssue, Error, IoCapacity, IoCapacityProvider,
-    IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity, VolumeStorageKind,
+    CapacityModification, CapacityModificationState, CapacityProbeIssue, Error, IoCapacity,
+    IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity,
+    VolumeStorageKind,
 };
 use hyper::{Body, Client, client::HttpConnector};
 use hyper_tls::HttpsConnector;
@@ -140,46 +141,50 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
         for (index, disk) in disks.disks.disk.iter().enumerate() {
             task_params.push((format!("ResourceIds.{}", index + 1), disk.disk_id.clone()));
         }
-        let (modifying_disks, modification_issues): (HashMap<String, ()>, Vec<CapacityProbeIssue>) =
-            if task_params.len() == 3 {
-                (HashMap::new(), Vec::new())
-            } else {
-                match self
-                    .rpc::<DescribeTasksResponse>("DescribeTasks", task_params)
-                    .await
+        let (modifying_disks, modification_issues): (
+            HashMap<String, CapacityModification>,
+            Vec<CapacityProbeIssue>,
+        ) = if task_params.len() == 3 {
+            (HashMap::new(), Vec::new())
+        } else {
+            match self
+                .rpc::<DescribeTasksResponse>("DescribeTasks", task_params)
+                .await
+            {
+                Ok(tasks)
+                    if tasks
+                        .total_count
+                        .is_none_or(|total| total <= tasks.task_set.task.len() as u64) =>
                 {
-                    Ok(tasks)
-                        if tasks
-                            .total_count
-                            .is_none_or(|total| total <= tasks.task_set.task.len() as u64) =>
-                    {
-                        (
-                            tasks
-                                .task_set
-                                .task
-                                .into_iter()
-                                .filter(|task| task.task_status == "Processing")
-                                .map(|task| (task.resource_id, ()))
-                                .collect(),
-                            Vec::new(),
-                        )
-                    }
-                    Ok(_) => (
-                        HashMap::new(),
-                        vec![CapacityProbeIssue::new(
-                            "modification",
-                            "DescribeTasks returned a truncated page",
-                        )],
-                    ),
-                    Err(error) => (
-                        HashMap::new(),
-                        vec![CapacityProbeIssue::new(
-                            "modification",
-                            format!("DescribeTasks failed: {error}"),
-                        )],
-                    ),
+                    (
+                        tasks
+                            .task_set
+                            .task
+                            .into_iter()
+                            .filter_map(|task| {
+                                task_modification(&task)
+                                    .map(|modification| (task.resource_id, modification))
+                            })
+                            .collect(),
+                        Vec::new(),
+                    )
                 }
-            };
+                Ok(_) => (
+                    HashMap::new(),
+                    vec![CapacityProbeIssue::new(
+                        "modification",
+                        "DescribeTasks returned a truncated page",
+                    )],
+                ),
+                Err(error) => (
+                    HashMap::new(),
+                    vec![CapacityProbeIssue::new(
+                        "modification",
+                        format!("DescribeTasks failed: {error}"),
+                    )],
+                ),
+            }
+        };
         let issues = modification_issues;
         let mut volumes = Vec::new();
         for device in devices {
@@ -188,9 +193,7 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
             };
             let disk = disks_by_id[&disk_id];
             let (baseline, sustained, burst) = disk_capacities(disk);
-            let modification = modifying_disks
-                .contains_key(&disk_id)
-                .then_some(CapacityModificationState::Modifying);
+            let modification = modifying_disks.get(&disk_id).cloned();
             volumes.push(VolumeCapacity {
                 st_dev: device.st_dev,
                 volume_id: disk_id,
@@ -283,6 +286,12 @@ struct TaskSet {
 struct DiskTask {
     task_status: String,
     resource_id: String,
+}
+
+fn task_modification(task: &DiskTask) -> Option<CapacityModification> {
+    (task.task_status == "Processing").then_some(CapacityModification::StateOnly {
+        state: CapacityModificationState::Modifying,
+    })
 }
 
 #[derive(Deserialize)]
@@ -500,6 +509,26 @@ mod tests {
         .unwrap();
         assert_eq!(tasks.total_count, Some(2));
         assert_eq!(tasks.task_set.task.len(), 1);
+    }
+
+    #[test]
+    fn marks_only_processing_tasks_as_state_only_modifications() {
+        let processing = DiskTask {
+            task_status: "Processing".into(),
+            resource_id: "d-1".into(),
+        };
+        assert_eq!(
+            task_modification(&processing),
+            Some(CapacityModification::StateOnly {
+                state: CapacityModificationState::Modifying,
+            })
+        );
+
+        let finished = DiskTask {
+            task_status: "Finished".into(),
+            resource_id: "d-1".into(),
+        };
+        assert_eq!(task_modification(&finished), None);
     }
 
     #[test]

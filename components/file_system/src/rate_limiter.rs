@@ -21,7 +21,8 @@ use strum::EnumCount;
 use tikv_util::time::Limiter;
 
 use super::{
-    DeviceIoLimiter, IoBudget, IoOp, IoType, metrics::tls_collect_rate_limiter_request_wait,
+    DeviceIoLimiter, IoBudget, IoOp, IoType,
+    metrics::{init_device_io_limiter_wait_metrics, tls_collect_rate_limiter_request_wait},
 };
 
 const DEFAULT_REFILL_PERIOD: Duration = Duration::from_millis(10);
@@ -161,6 +162,7 @@ pub struct IoRateLimiter {
 
 impl IoRateLimiter {
     pub fn new(enable_statistics: bool) -> Self {
+        init_device_io_limiter_wait_metrics();
         Self {
             manual_low_rate: RwLock::new(None),
             device_limiters: RwLock::new(HashMap::new()),
@@ -230,6 +232,24 @@ impl IoRateLimiter {
         }
     }
 
+    /// Returns a point-in-time snapshot of `st_dev` values with an installed
+    /// automatic I/O budget. Cached and manual-only device limiters are
+    /// omitted.
+    pub fn devices_with_io_budget(&self) -> Vec<u64> {
+        let limiters = self
+            .device_limiters
+            .read()
+            .iter()
+            .map(|(&st_dev, limiter)| (st_dev, Arc::clone(limiter)))
+            .collect::<Vec<_>>();
+        let mut devices = limiters
+            .into_iter()
+            .filter_map(|(st_dev, limiter)| limiter.has_provider_capacity().then_some(st_dev))
+            .collect::<Vec<_>>();
+        devices.sort_unstable();
+        devices
+    }
+
     /// Updates total completed I/O and queue pressure observed for one device.
     pub fn observe_device_io(
         &self,
@@ -243,20 +263,15 @@ impl IoRateLimiter {
             .observe(iops_per_sec, bytes_per_sec, backlogged, stalled);
     }
 
-    /// Lets this device use the capacity-derived static Low floor after local
-    /// sampling has remained unavailable for the retry window. The next valid
-    /// observation restores dynamic pacing immediately.
-    pub fn fall_back_device_io_to_static_low(&self, st_dev: u64) {
+    /// Lets this device use the capacity-derived static Low floor after
+    /// repeated local sampling failures. The next valid observation
+    /// restores dynamic pacing immediately. Returns whether this call enabled
+    /// the fallback.
+    pub fn fall_back_device_io_to_static_low(&self, st_dev: u64) -> bool {
         if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
-            limiter.fall_back_to_static_low();
+            return limiter.fall_back_to_static_low();
         }
-    }
-
-    /// Invalidates local load feedback for one physical device.
-    pub fn clear_device_io_observation(&self, st_dev: u64) {
-        if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
-            limiter.clear_observation();
-        }
+        false
     }
 
     pub(crate) fn device_limiter(&self, st_dev: u64) -> Arc<DeviceIoLimiter> {
@@ -554,6 +569,18 @@ mod tests {
         limiter.clear_device_io_budget(7);
         assert!(!data.is_active());
         assert!(other.is_active());
+    }
+
+    #[test]
+    fn lists_only_devices_with_automatic_io_budgets() {
+        let limiter = IoRateLimiter::new_for_test();
+        let _cached = limiter.device_limiter(6);
+        assert!(limiter.set_manual_low_rate(10, 100));
+        assert!(limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap()));
+        assert!(limiter.set_device_io_budget(8, IoBudget::new(200, 2_000).unwrap()));
+        limiter.clear_device_io_budget(8);
+
+        assert_eq!(limiter.devices_with_io_budget(), vec![7]);
     }
 
     #[test]

@@ -3,22 +3,6 @@ import sys
 
 sys.path.append(os.path.dirname(__file__))
 
-from grafanalib import formatunits as UNITS
-from grafanalib.core import (
-    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
-    HIDE_VARIABLE,
-    NULL_AS_NULL,
-    SHOW,
-    Dashboard,
-    GraphThreshold,
-    Panel,
-    RowPanel,
-    SeriesOverride,
-    StatValueMappingItem,
-    StatValueMappings,
-    Templating,
-)
-
 from common import (
     DATASOURCE,
     DATASOURCE_INPUT,
@@ -51,6 +35,21 @@ from common import (
     template,
     yaxes,
     yaxis,
+)
+from grafanalib import formatunits as UNITS
+from grafanalib.core import (
+    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
+    HIDE_VARIABLE,
+    NULL_AS_NULL,
+    SHOW,
+    Dashboard,
+    GraphThreshold,
+    Panel,
+    RowPanel,
+    SeriesOverride,
+    StatValueMappingItem,
+    StatValueMappings,
+    Templating,
 )
 
 #### Metrics Definition Start ####
@@ -1974,6 +1973,52 @@ def IOBreakdown() -> RowPanel:
                             by_labels=[],  # override default by instance.
                         ),
                         legend_format="avg",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Device Low I/O Wait Duration",
+                description=(
+                    "Total wait duration of blocked device Low reservations, "
+                    "grouped by their initial dominant blocking reason."
+                ),
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_io_rate_limiter_low_wait_duration_seconds",
+                            by_labels=["reason"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format=r"{{reason}}-" + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_io_rate_limiter_low_wait_duration_seconds",
+                            by_labels=["reason"],
+                        ),
+                        legend_format=r"{{reason}}-avg",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Device Low I/O Waiters",
+                description=(
+                    "Current device Low reservations grouped by the latest "
+                    "dominant reason: feedback, IOPS, bandwidth, or both."
+                ),
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_io_rate_limiter_low_waiters",
+                            by_labels=["reason"],
+                        ),
+                        legend_format=r"{{reason}}",
                         additional_groupby=True,
                     ),
                 ],

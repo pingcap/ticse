@@ -13,9 +13,6 @@ import argparse
 import json
 from dataclasses import dataclass
 
-from grafanalib._gen import DashboardEncoder
-from grafanalib.core import GridPos, Panel, Target
-
 from common import (
     Layout,
 )
@@ -26,6 +23,8 @@ from common import (
     timeseries_panel,
     yaxis,
 )
+from grafanalib._gen import DashboardEncoder
+from grafanalib.core import GridPos, Panel, Target
 
 DS = "${DS_TEST-CLUSTER}"
 DATASOURCE = DS

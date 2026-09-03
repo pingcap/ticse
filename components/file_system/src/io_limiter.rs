@@ -9,6 +9,8 @@ use std::{
 
 use parking_lot::{Condvar, Mutex};
 
+use super::metrics::{DeviceIoLimiterWaitGuard, DeviceIoLimiterWaitReason};
+
 const PROTOTYPE_DEVICE_TARGET_PERCENT: u64 = 90;
 const PROTOTYPE_LOW_SHARE_PERCENT: u64 = 15;
 const OBSERVATION_TTL: Duration = Duration::from_secs(1);
@@ -137,6 +139,47 @@ struct DeviceObservation {
     stalled: bool,
 }
 
+impl DeviceIoLimiterWaitReason {
+    fn from_dimensions(iops: bool, bandwidth: bool) -> Option<Self> {
+        match (iops, bandwidth) {
+            (true, false) => Some(Self::Iops),
+            (false, true) => Some(Self::Bandwidth),
+            (true, true) => Some(Self::Both),
+            (false, false) => None,
+        }
+    }
+
+    fn from_pacing_waits(iops: Duration, bandwidth: Duration) -> Option<Self> {
+        if iops.is_zero() && bandwidth.is_zero() {
+            None
+        } else if iops > bandwidth {
+            Some(Self::Iops)
+        } else if bandwidth > iops {
+            Some(Self::Bandwidth)
+        } else {
+            Some(Self::Both)
+        }
+    }
+}
+
+fn track_low_wait(
+    guard: &mut Option<DeviceIoLimiterWaitGuard>,
+    reason: DeviceIoLimiterWaitReason,
+    now: Instant,
+) {
+    match guard {
+        Some(guard) => guard.update_reason(reason),
+        None => *guard = Some(DeviceIoLimiterWaitGuard::new(reason, now)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LowPacerWait {
+    duration: Duration,
+    waited_dimensions: [bool; 2],
+    reason: DeviceIoLimiterWaitReason,
+}
+
 #[derive(Debug)]
 struct LowPacer {
     next_iops: Instant,
@@ -166,7 +209,7 @@ impl LowPacer {
         );
     }
 
-    fn wait_for(&self, iops: u64, bytes: u64, now: Instant) -> (Duration, [bool; 2]) {
+    fn wait_for(&self, iops: u64, bytes: u64, now: Instant) -> Option<LowPacerWait> {
         let iops_wait = if iops == 0 {
             Duration::ZERO
         } else {
@@ -177,10 +220,11 @@ impl LowPacer {
         } else {
             self.next_bytes.saturating_duration_since(now)
         };
-        (
-            iops_wait.max(bytes_wait),
-            [!iops_wait.is_zero(), !bytes_wait.is_zero()],
-        )
+        Some(LowPacerWait {
+            duration: iops_wait.max(bytes_wait),
+            waited_dimensions: [!iops_wait.is_zero(), !bytes_wait.is_zero()],
+            reason: DeviceIoLimiterWaitReason::from_pacing_waits(iops_wait, bytes_wait)?,
+        })
     }
 
     fn commit(&mut self, iops: u64, bytes: u64, rate: IoRate, now: Instant) {
@@ -390,6 +434,10 @@ impl DeviceIoLimiter {
         self.state_changed.notify_all();
     }
 
+    pub(crate) fn has_provider_capacity(&self) -> bool {
+        self.state.lock().capacity.is_some()
+    }
+
     pub(crate) fn observe(
         &self,
         iops_per_sec: u64,
@@ -461,26 +509,28 @@ impl DeviceIoLimiter {
         self.state_changed.notify_all();
     }
 
-    /// Uses a static Low floor after local feedback has remained unavailable
-    /// for its retry window. A later valid observation restores dynamic pacing
-    /// without requiring another provider probe.
-    pub(crate) fn fall_back_to_static_low(&self) {
+    /// Uses a static Low floor after repeated local feedback failures. A later
+    /// valid observation restores dynamic pacing without requiring another
+    /// provider probe. Returns whether this call enabled the fallback.
+    pub(crate) fn fall_back_to_static_low(&self) -> bool {
         let now = Instant::now();
         let mut state = self.state.lock();
-        state.static_low_fallback = state.capacity.is_some();
+        let Some(capacity) = state.capacity else {
+            return false;
+        };
+        if state.static_low_fallback {
+            return false;
+        }
+        state.static_low_fallback = true;
         state.observed = None;
-        let rate = state
-            .capacity
-            .map(IoBudget::low_floor)
-            .or(state.manual_low_rate)
-            .unwrap_or_default();
-        state.set_low_rate(rate, now);
+        state.set_low_rate(capacity.low_floor(), now);
         state.waited_since_observation = [false; 2];
         drop(state);
         self.state_changed.notify_all();
+        true
     }
 
-    /// Missing local feedback pauses automatic Low pacing until it recovers.
+    #[cfg(test)]
     pub(crate) fn clear_observation(&self) {
         let now = Instant::now();
         let mut state = self.state.lock();
@@ -497,8 +547,8 @@ impl DeviceIoLimiter {
     }
 
     /// Starts a Low session whenever provider capacity or a fixed manual Low
-    /// rate is available. Missing or stale automatic feedback is handled
-    /// fail-closed by `reserve_low`.
+    /// rate is available. Missing or stale automatic feedback waits unless the
+    /// sampler has enabled the static Low fallback.
     pub(crate) fn begin_low(self: &Arc<Self>) -> Option<LowIoSession> {
         let now = Instant::now();
         let mut state = self.state.lock();
@@ -520,8 +570,10 @@ impl DeviceIoLimiter {
 
     fn reserve_low(&self, iops: u64, bytes: u64) -> bool {
         let mut state = self.state.lock();
+        let mut wait_guard = None;
         loop {
             if state.capacity.is_none() && state.manual_low_rate.is_none() {
+                drop(state);
                 return false;
             }
 
@@ -532,6 +584,7 @@ impl DeviceIoLimiter {
                 state.expire_observation(now);
                 let Some(expires_in) = state.observation_expires_in(now) else {
                     state.mark_waited(iops > 0, bytes > 0);
+                    track_low_wait(&mut wait_guard, DeviceIoLimiterWaitReason::Feedback, now);
                     self.state_changed.wait(&mut state);
                     continue;
                 };
@@ -542,6 +595,11 @@ impl DeviceIoLimiter {
             let bytes_paused = bytes > 0 && state.low_rate.bytes_per_sec == 0;
             if iops_paused || bytes_paused {
                 state.mark_waited(iops_paused, bytes_paused);
+                track_low_wait(
+                    &mut wait_guard,
+                    DeviceIoLimiterWaitReason::from_dimensions(iops_paused, bytes_paused).unwrap(),
+                    now,
+                );
                 if let Some(expires_in) = expires_in {
                     self.state_changed.wait_for(&mut state, expires_in);
                 } else {
@@ -550,20 +608,25 @@ impl DeviceIoLimiter {
                 continue;
             }
 
-            let (pacing_wait, waited_dimensions) = state.pacer.wait_for(iops, bytes, now);
-            if !pacing_wait.is_zero() {
-                state.mark_waited(waited_dimensions[0], waited_dimensions[1]);
+            if let Some(pacing_wait) = state.pacer.wait_for(iops, bytes, now) {
+                state.mark_waited(
+                    pacing_wait.waited_dimensions[0],
+                    pacing_wait.waited_dimensions[1],
+                );
+                track_low_wait(&mut wait_guard, pacing_wait.reason, now);
                 if let Some(expires_in) = expires_in {
                     self.state_changed
-                        .wait_for(&mut state, pacing_wait.min(expires_in));
+                        .wait_for(&mut state, pacing_wait.duration.min(expires_in));
                 } else {
-                    self.state_changed.wait_for(&mut state, pacing_wait);
+                    self.state_changed
+                        .wait_for(&mut state, pacing_wait.duration);
                 }
                 continue;
             }
 
             let rate = state.low_rate;
             state.pacer.commit(iops, bytes, rate, now);
+            drop(state);
             return true;
         }
     }
@@ -710,6 +773,52 @@ mod tests {
     }
 
     #[test]
+    fn wait_reason_identifies_the_binding_dimension() {
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_dimensions(true, false),
+            Some(DeviceIoLimiterWaitReason::Iops)
+        );
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_dimensions(false, true),
+            Some(DeviceIoLimiterWaitReason::Bandwidth)
+        );
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_dimensions(true, true),
+            Some(DeviceIoLimiterWaitReason::Both)
+        );
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_dimensions(false, false),
+            None
+        );
+
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_pacing_waits(
+                Duration::from_millis(2),
+                Duration::from_millis(1)
+            ),
+            Some(DeviceIoLimiterWaitReason::Iops)
+        );
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_pacing_waits(
+                Duration::from_millis(1),
+                Duration::from_millis(2)
+            ),
+            Some(DeviceIoLimiterWaitReason::Bandwidth)
+        );
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_pacing_waits(
+                Duration::from_millis(1),
+                Duration::from_millis(1)
+            ),
+            Some(DeviceIoLimiterWaitReason::Both)
+        );
+        assert_eq!(
+            DeviceIoLimiterWaitReason::from_pacing_waits(Duration::ZERO, Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
     fn rate_change_rescales_remaining_deadline() {
         let now = Instant::now();
         let mut pacer = LowPacer::new(now);
@@ -725,7 +834,7 @@ mod tests {
         };
         pacer.rescale(old, new, changed_at);
         assert_eq!(
-            pacer.wait_for(1, 10, changed_at).0,
+            pacer.wait_for(1, 10, changed_at).unwrap().duration,
             Duration::from_millis(40)
         );
 
@@ -734,7 +843,7 @@ mod tests {
         let resumed_at = changed_at + Duration::from_millis(1);
         pacer.rescale(paused, new, resumed_at);
         assert_eq!(
-            pacer.wait_for(1, 10, resumed_at).0,
+            pacer.wait_for(1, 10, resumed_at).unwrap().duration,
             Duration::from_millis(39)
         );
     }
@@ -807,7 +916,8 @@ mod tests {
     fn static_low_fallback_keeps_progress_and_recovers_from_valid_feedback() {
         let limiter = Arc::new(DeviceIoLimiter::new());
         assert!(limiter.activate(budget(100, 1_000)));
-        limiter.fall_back_to_static_low();
+        assert!(limiter.fall_back_to_static_low());
+        assert!(!limiter.fall_back_to_static_low());
         assert_eq!(limiter.test_low_rate(), (14, 135));
         limiter.clear_observation();
         assert_eq!(limiter.test_low_rate(), (14, 135));
@@ -831,7 +941,7 @@ mod tests {
         let handle = thread::spawn(move || tx.send(low.reserve_low(1, 1)).unwrap());
         wait_until(|| thread_limiter.test_waited() == [true, true]);
 
-        limiter.fall_back_to_static_low();
+        assert!(limiter.fall_back_to_static_low());
 
         assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
         assert_eq!(limiter.test_low_rate(), (14, 135));
@@ -842,7 +952,7 @@ mod tests {
     fn static_low_reservations_are_paced_and_capacity_refresh_rescales_debt() {
         let limiter = Arc::new(DeviceIoLimiter::new());
         assert!(limiter.activate(budget(1, 1_000)));
-        limiter.fall_back_to_static_low();
+        assert!(limiter.fall_back_to_static_low());
         let low = limiter.begin_low().unwrap();
         assert!(low.reserve_low(1, 0));
         let deadline_before = limiter.state.lock().pacer.next_iops;
@@ -868,7 +978,7 @@ mod tests {
     fn eligible_iops_reservation_bypasses_bytes_waiter() {
         let limiter = Arc::new(DeviceIoLimiter::new());
         assert!(limiter.activate(budget(100, 1)));
-        limiter.fall_back_to_static_low();
+        assert!(limiter.fall_back_to_static_low());
         let bytes_low = limiter.begin_low().unwrap();
         let iops_low = limiter.begin_low().unwrap();
 
@@ -959,7 +1069,7 @@ mod tests {
         limiter.clear_observation();
         assert_eq!(limiter.test_low_rate(), (100, 1_000));
 
-        limiter.fall_back_to_static_low();
+        assert!(!limiter.fall_back_to_static_low());
         assert_eq!(limiter.test_low_rate(), (100, 1_000));
         assert!(low.reserve_low(1, 1));
 

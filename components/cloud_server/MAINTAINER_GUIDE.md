@@ -457,17 +457,30 @@ Two layers of IO control are initialized.
 Why two layers.
 - Complete cloud observations require IOPS and throughput for every mapped
   cloud volume. Instance capacity is neither queried nor represented in the
-  admission plan. Incomplete cloud probes retain the last complete in-memory
-  volume capacity for up to 30 minutes. Expiry switches each DATA device to
+  admission plan. Provider initialization, local-device discovery, and capacity
+  probe failures retry every five minutes. The last complete in-memory volume
+  capacity survives five consecutive unusable refreshes; the sixth switches
+  each DATA device to
   `storage.io-capacity.fallback-low-iops` and
   `fallback-low-bytes-per-sec` when both are configured; otherwise device-level
   Low pacing is disabled and the write proceeds unrestricted. These values are
   final per-device Low admission rates and are not scaled by the automatic 90%
   target or 15% share. Multiple DATA devices each receive the same fixed rate.
+- A successfully observed volume transition is not an incomplete probe. Each
+  such observation resets the unusable-refresh count, so an hours-long
+  transition remains usable while polling succeeds. AWS reports both endpoint
+  capacities, so each IOPS and
+  throughput dimension uses the lower endpoint while the change is active or
+  failed; a completed change uses its target. Aliyun reports only that a
+  disk-spec task is processing, so the affected DATA device preserves its
+  existing pre-transition budget while other devices refresh normally. If no
+  prior budget exists, startup retains the manual or unrestricted fallback
+  until a stable observation supplies capacity.
 - In steady state, `tikv_io_capacity_controller_state` exposes one of
-  `provider_fresh`, `provider_lkg`, `manual`, or `unrestricted`, so a newly
-  observed but incomplete snapshot cannot be mistaken for the budget currently
-  in force. `manual` means both fixed dimensions are configured;
+  `provider_fresh`, `provider_transition`, `provider_lkg`, `manual`, or
+  `unrestricted`, so a newly observed but incomplete snapshot cannot be
+  mistaken for the budget currently in force. `manual` means both fixed
+  dimensions are configured;
   `unrestricted` means neither provider nor manual capacity is active.
 - Automatic per-device pacing requires Linux; other platforms use the fixed
   manual rate when configured and otherwise admit Low unrestricted. On Linux,
@@ -481,15 +494,26 @@ Why two layers.
   non-empty device queue suppresses Low growth, and a queue with no completions
   pauses Low even below the floor.
 - Device state is keyed by `st_dev`, so DATA and RAFT paths on one device share
-  one observation and Low allowance. Missing or one-second-stale local feedback
-  pauses Low fail-closed. If sampling remains unavailable for 30 minutes, the
-  same device limiter uses a static IOPS-and-throughput floor derived from the
-  retained provider capacity; the next valid sample restores dynamic pacing.
-  This floor prevents the scheduler itself from starving Low, but it cannot
-  guarantee physical service when unthrottled High traffic saturates the disk.
-  Provider-capacity expiry is separate and uses the configured fixed Low rate
-  because no trusted capacity remains; a fixed fallback is not a physical 15%
-  guarantee and does not enforce an instance aggregate.
+  one observation and Low allowance. The first failed round retains the previous
+  observation, which is never trusted for longer than one second. The fifth
+  unavailable round in the same failure streak switches the device once to a
+  static IOPS-and-throughput floor derived from its provider capacity. An
+  expected initial counter baseline does not start a failure streak; a baseline
+  rebuilt during recovery does not clear one. The next valid rate restores
+  dynamic pacing. Failure counting follows installed provider budgets, not the
+  last successful sampler target set, so it also covers a first round that never
+  finishes and resets when a budget is removed.
+  `tikv_io_rate_limiter_low_wait_duration_seconds{reason}` records the complete
+  wall time of each blocked Low reservation under its initial dominant reason, while
+  `tikv_io_rate_limiter_low_waiters{reason}` exposes current waiters under their
+  latest dominant reason. Reasons are the fixed set `feedback`, `iops`,
+  `bandwidth`, and `both`; for pacing debt, the longer wait is dominant and an
+  equal wait is `both`. Neither metric uses a device label.
+  The static floor prevents the scheduler itself from starving Low, but it
+  cannot guarantee physical service when unthrottled High traffic saturates the
+  disk. Provider-capacity expiry is separate and uses the configured fixed Low
+  rate because no trusted capacity remains; a fixed fallback is not a physical
+  15% guarantee and does not enforce an instance aggregate.
 - Cross-device and instance-wide allocation are outside this prototype. Adding
   them later requires deployment evidence that the sum of provisioned volume
   capacities can reach the instance ceiling.

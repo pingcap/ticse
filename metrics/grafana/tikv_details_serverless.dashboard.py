@@ -6,8 +6,6 @@ import attr
 
 sys.path.append(os.path.dirname(__file__))
 
-from grafanalib.core import HIDE_VARIABLE, SHOW, DataSourceInput, Templating
-
 from common import (
     DATASOURCE,
     DATASOURCE_INPUT,
@@ -16,6 +14,7 @@ from common import (
     template,
     use_promql_policy,
 )
+from grafanalib.core import HIDE_VARIABLE, SHOW, DataSourceInput, Templating
 
 VARIABLES_DATASOURCE_INPUT = DataSourceInput(
     name="DS_TEST-CLUSTER-VARIABLES",
