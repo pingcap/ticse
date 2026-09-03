@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import unittest
@@ -39,6 +40,9 @@ SERVERLESS_WORKER_JSON = ROOT / "tikv_worker_serverless.json"
 
 
 def setUpModule() -> None:
+    if os.environ.get("TIKV_DASHBOARD_FIXTURES_READY") == "1":
+        return
+
     for output in (SERVERLESS_DETAILS_JSON, SERVERLESS_WORKER_JSON):
         output.unlink(missing_ok=True)
     _ = subprocess.run(
