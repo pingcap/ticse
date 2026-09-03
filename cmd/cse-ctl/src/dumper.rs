@@ -49,6 +49,11 @@ pub struct DumperArgs {
     #[clap(long)]
     pub unix_socket: PathBuf,
 
+    /// Decrypt legacy-encrypted content using the CSE_MASTER_KEY_* environment
+    /// configuration.
+    #[clap(long)]
+    pub legacy_encryption: bool,
+
     /// Maximum number of packed shards scanned concurrently. Each active
     /// shard owns one snapshot, so lower this value to reduce peak memory.
     #[clap(long, default_value_t = DEFAULT_PACKED_SCAN_CONCURRENCY)]
@@ -137,7 +142,7 @@ fn initialize_service(args: &DumperArgs, perf: &mut DumperPerfContext) -> Result
     perf.record_manifest(manifest_bytes);
 
     let legacy_master_key = perf.measure(DumperPerfStep::LegacyKey, || {
-        load_legacy_master_key(dfs.as_ref())
+        load_legacy_master_key(dfs.as_ref(), args.legacy_encryption)
     })?;
 
     let reader = perf.measure(DumperPerfStep::Reader, || {
@@ -313,7 +318,10 @@ fn text_response(status: StatusCode, message: &str) -> Response<Body> {
         .expect("static text response must be valid")
 }
 
-fn load_legacy_master_key(dfs: &dyn Dfs) -> Result<MasterKey> {
+fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
+    if !enabled {
+        return Ok(MasterKey::new(&[]));
+    }
     let mut config = MasterKeyConfig::default();
     config.override_from_env();
     let master_key = dfs
@@ -323,7 +331,7 @@ fn load_legacy_master_key(dfs: &dyn Dfs) -> Result<MasterKey> {
     if !master_key.is_valid() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "legacy encryption requires CSE_MASTER_KEY_* environment configuration",
+            "--legacy-encryption requires CSE_MASTER_KEY_* environment configuration",
         )
         .into());
     }
@@ -555,6 +563,7 @@ mod tests {
         let err = execute_dumper(DumperArgs {
             metadata_url: "bucket/backup.meta".to_owned(),
             unix_socket: PathBuf::from("/tmp/cse-packed-test.sock"),
+            legacy_encryption: false,
             scan_concurrency: 0,
         })
         .unwrap_err();
