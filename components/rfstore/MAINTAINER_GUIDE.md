@@ -1349,6 +1349,11 @@ Key rfstore specific metrics.
   `raftstore.ia-kv-size-discount` key remains parseable for configuration
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
+- The storage-stats task runs once before the first store heartbeat and then
+  periodically. Its IA size report is the sole runtime path that reconciles
+  the desired IA cache configuration into live queue caps. Dynamic-capacity
+  mode uses the reported IA size and configured ratio; fixed-capacity mode
+  ignores both and reconciles to the configured memory and disk capacities.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
