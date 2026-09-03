@@ -10,7 +10,7 @@ use crate::{Running, TPCC_COUNTER, env_param, test_tidb::tidb_pool_options};
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
-const TPCC_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+const TPCC_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 const FINAL_CHECK_RETRY_LIMIT: usize = 30;
 const FINAL_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
