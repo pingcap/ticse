@@ -16,6 +16,7 @@ arc-swap = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+cloud_encryption = { workspace = true }
 crc32c = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
@@ -24,6 +25,7 @@ file_system = { workspace = true }
 fslock = { workspace = true }
 futures = { workspace = true }
 kvengine = { workspace = true }
+kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 libc = { workspace = true }

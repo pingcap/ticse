@@ -1,12 +1,17 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, error::Error as StdError, fs, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, Utc};
-use cloud::kms::{DataKeyPair, EncryptedKey, PlainKey};
+use cloud::{
+    Error as CloudError,
+    error::KmsError,
+    kms::{DataKeyPair, EncryptedKey, PlainKey},
+};
 use hmac::{Hmac, Mac};
+use http::StatusCode;
 use hyper::{Body, Client, Method, Request, client::HttpConnector, header::HeaderValue};
 use hyper_tls::HttpsConnector;
 use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
@@ -532,15 +537,17 @@ pub async fn decrypt_master_key(
     region: &str,
     endpoint_override: &str,
     encryption_context: &BTreeMap<String, String>,
-) -> Result<Vec<u8>, CredentialsError> {
-    let credential_provider = new_credential_provider()?;
-    let cred = credential_provider.credentials().await?;
+) -> cloud::Result<Vec<u8>> {
+    let credential_provider = new_credential_provider().map_err(retryable_kms_error)?;
+    let cred = credential_provider
+        .credentials()
+        .await
+        .map_err(retryable_kms_error)?;
     let fallback_region;
     let region = if !region.is_empty() {
         region
     } else {
-        fallback_region = std::env::var(REGION_ID)
-            .map_err(|_| CredentialsError::new("failed to get region id from env"))?;
+        fallback_region = std::env::var(REGION_ID).map_err(invalid_kms_request)?;
         fallback_region.as_str()
     };
     let resp = decrypt_key_with_credential(
@@ -551,7 +558,7 @@ pub async fn decrypt_master_key(
         encryption_context,
     )
     .await?;
-    base64::decode(resp.plaintext).map_err(|_| CredentialsError::new("failed to decode base64"))
+    base64::decode(resp.plaintext).map_err(retryable_kms_error)
 }
 
 async fn decrypt_key_with_credential(
@@ -560,39 +567,57 @@ async fn decrypt_key_with_credential(
     cred: &AwsCredentials,
     region: &str,
     encryption_context: &BTreeMap<String, String>,
-) -> Result<DecryptResponse, CredentialsError> {
+) -> cloud::Result<DecryptResponse> {
     let mut params = vec![
         ("Action".to_owned(), "Decrypt".to_owned()),
         ("CiphertextBlob".to_owned(), cipher_text_blob.to_owned()),
         ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
     ];
     if !encryption_context.is_empty() {
-        let encryption_context_json = serde_json::to_string(encryption_context)
-            .map_err(|e| CredentialsError::new(format!("serialize EncryptionContext: {e}")))?;
+        let encryption_context_json =
+            serde_json::to_string(encryption_context).map_err(invalid_kms_request)?;
         params.push(("EncryptionContext".to_owned(), encryption_context_json));
     }
     let signed_query = build_signed_query_owned("GET", params, cred);
-    let uri = build_aliyun_kms_uri_with_endpoint(region, endpoint_override, &signed_query)?;
+    let uri = build_aliyun_kms_uri_with_endpoint(region, endpoint_override, &signed_query)
+        .map_err(invalid_kms_request)?;
     let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
-    let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
-    let resp = client.request(request).await?;
+    let request = hyper::Request::get(uri)
+        .body(hyper::Body::empty())
+        .map_err(invalid_kms_request)?;
+    let resp = client.request(request).await.map_err(retryable_kms_error)?;
     let status = resp.status();
-    let body = match hyper::body::to_bytes(resp.into_body()).await {
-        Ok(body) => body,
-        Err(err) => {
-            return Err(CredentialsError::new(format!(
-                "failed to decrypt: httpStatus={status}, readBodyError={err}",
-            )));
-        }
-    };
+    let body = hyper::body::to_bytes(resp.into_body())
+        .await
+        .map_err(retryable_kms_error)?;
     if !status.is_success() {
-        return Err(CredentialsError::new(format!(
-            "failed to decrypt: httpStatus={status}, body={}",
-            String::from_utf8_lossy(&body)
-        )));
+        return Err(classify_kms_http_error(status));
     }
-    let resp: DecryptResponse = serde_json::from_slice(&body)?;
+    let resp: DecryptResponse = serde_json::from_slice(&body).map_err(retryable_kms_error)?;
     Ok(resp)
+}
+
+fn classify_kms_http_error(status: StatusCode) -> CloudError {
+    let error = std::io::Error::other(format!("Aliyun KMS returned HTTP {status}"));
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        CloudError::ApiAuthentication(Box::new(error))
+    } else if matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+    ) || status.is_server_error()
+    {
+        CloudError::ApiInternal(Box::new(error))
+    } else {
+        CloudError::KmsError(KmsError::InvalidRequest(Box::new(error)))
+    }
+}
+
+fn retryable_kms_error(error: impl StdError + Send + Sync + 'static) -> CloudError {
+    CloudError::Other(Box::new(error))
+}
+
+fn invalid_kms_request(error: impl StdError + Send + Sync + 'static) -> CloudError {
+    CloudError::KmsError(KmsError::InvalidRequest(Box::new(error)))
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -818,5 +843,29 @@ mod tests {
             plaintext: base64::encode(plaintext),
         };
         decode_generate_data_key_response(resp).unwrap_err();
+    }
+
+    #[test]
+    fn test_classify_kms_http_error() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            assert!(matches!(
+                classify_kms_http_error(status),
+                CloudError::ApiAuthentication(_)
+            ));
+        }
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(matches!(
+                classify_kms_http_error(status),
+                CloudError::ApiInternal(_)
+            ));
+        }
+        assert!(matches!(
+            classify_kms_http_error(StatusCode::BAD_REQUEST),
+            CloudError::KmsError(KmsError::InvalidRequest(_))
+        ));
     }
 }

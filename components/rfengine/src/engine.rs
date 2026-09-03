@@ -43,6 +43,7 @@ use tikv_util::{
 
 use crate::{
     config::Config,
+    encryption_meta_backup::EncryptionMetaBackupState,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
@@ -356,6 +357,7 @@ impl RfEngineCore {
             } else {
                 None
             };
+            let encryption_meta_backup_state = EncryptionMetaBackupState::from_peers(&en.peers);
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
                 cfg,
@@ -371,6 +373,7 @@ impl RfEngineCore {
                 #[cfg(any(test, feature = "testexport"))]
                 compact_force_stop,
                 peer_rlog_files,
+                encryption_meta_backup_state,
             );
             if let Some(dfs_statistic) = service_worker.dfs_statistic() {
                 en.dfs_statistics = dfs_statistic

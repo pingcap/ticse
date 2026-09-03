@@ -24,7 +24,8 @@ use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
 use tikv_util::{
-    AsyncSafeRuntime, backoff::ExponentialBackoff, defer, metrics::CRITICAL_ERROR, time::Instant,
+    AsyncSafeRuntime, backoff::ExponentialBackoff, defer, metrics::CRITICAL_ERROR,
+    stream::RetryError, time::Instant,
 };
 use tokio::sync::watch;
 use zeroize::Zeroize;
@@ -223,13 +224,15 @@ impl KeyspaceEncryptionConfig {
 
 impl EncryptionKeyError {
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
-        )
+        match self {
+            EncryptionKeyError::Cloud(err) => err.is_retryable(),
+            EncryptionKeyError::MasterKeyUnavailable(_) => true,
+            _ => false,
+        }
     }
 
-    fn reason_label(&self) -> &'static str {
+    /// Returns a stable, non-sensitive reason suitable for logs and responses.
+    pub fn reason_label(&self) -> &'static str {
         match self {
             EncryptionKeyError::InvalidMasterKey => "invalid_master_key",
             EncryptionKeyError::InvalidExportedKey(_) => "invalid_exported_key",
@@ -241,7 +244,17 @@ impl EncryptionKeyError {
             }
             EncryptionKeyError::MasterKeyUnavailable(_) => "master_key_unavailable",
             EncryptionKeyError::UnsupportedVendor(_) => "unsupported_vendor",
-            EncryptionKeyError::Cloud(_) => "cloud",
+            EncryptionKeyError::Cloud(err) => match err {
+                cloud::Error::ApiAuthentication(_) => "kms_authentication",
+                cloud::Error::ApiTimeout(_) => "kms_timeout",
+                cloud::Error::ApiInternal(_) => "kms_internal",
+                cloud::Error::ApiNotFound(_) => "kms_not_found",
+                cloud::Error::KmsError(KmsError::WrongMasterKey(_)) => "wrong_master_key",
+                cloud::Error::KmsError(KmsError::EmptyKey(_)) => "empty_master_key",
+                cloud::Error::KmsError(KmsError::InvalidRequest(_)) => "kms_invalid_request",
+                cloud::Error::KmsError(KmsError::Other(_)) => "kms_error",
+                cloud::Error::Other(_) | cloud::Error::Io(_) | cloud::Error::Proto(_) => "cloud",
+            },
         }
     }
 }
@@ -938,8 +951,7 @@ impl MasterKeyConfig {
                         &self.endpoint,
                         &self.encryption_context,
                     )
-                    .await
-                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    .await?;
                     Ok(MasterKey::new_with_kms_vendor(
                         &master_key_plain_text,
                         KmsVendor::Aliyun,
@@ -1025,6 +1037,102 @@ pub fn set_master_key_encryption_context(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     );
+}
+
+fn validate_master_lineage(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
+    if !older.has_master_key() || !newer.has_master_key() {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(
+            "master-key lineage validation requires both master keys".to_owned(),
+        ));
+    }
+
+    let older = older.get_master_key();
+    let newer = newer.get_master_key();
+    let mut mismatches = Vec::new();
+    if older.get_vendor() != newer.get_vendor() {
+        mismatches.push("vendor");
+    }
+    if older.get_cmek_id() != newer.get_cmek_id() {
+        mismatches.push("cmek_id");
+    }
+    if older.get_region() != newer.get_region() {
+        mismatches.push("region");
+    }
+    if older.get_endpoint() != newer.get_endpoint() {
+        mismatches.push("endpoint");
+    }
+    if master_key_encryption_context(older) != master_key_encryption_context(newer) {
+        mismatches.push("encryption_context");
+    }
+    if older.get_ciphertext() != newer.get_ciphertext() {
+        mismatches.push("ciphertext");
+    }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+            "master-key lineage mismatch: fields={mismatches:?}"
+        )))
+    }
+}
+
+/// Validates that `older` is a ciphertext-identical data-key subset of
+/// `newer`. A keyspace ID change is allowed only as part of advancing to a
+/// newer file ID, which supports restored keyspaces without weakening lineage
+/// checks.
+pub fn validate_meta_subset(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
+    validate_encryption_meta(older)?;
+    validate_encryption_meta(newer)?;
+
+    let older_file_id = older.get_current().get_file_id();
+    let newer_file_id = newer.get_current().get_file_id();
+    if older_file_id > newer_file_id {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+            "encryption meta file ID regressed from {older_file_id} to {newer_file_id}"
+        )));
+    }
+    if older_file_id == newer_file_id && older != newer {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+            "encryption metas with file ID {older_file_id} have different content"
+        )));
+    }
+
+    validate_master_lineage(older, newer)?;
+
+    let mut missing = Vec::new();
+    let mut ciphertext_mismatch = Vec::new();
+    for (&data_key_id, older_key) in older.get_data_keys() {
+        match newer.get_data_keys().get(&data_key_id) {
+            None => missing.push(data_key_id),
+            Some(newer_key) if older_key.get_ciphertext() != newer_key.get_ciphertext() => {
+                ciphertext_mismatch.push(data_key_id);
+            }
+            Some(_) => {}
+        }
+    }
+    if missing.is_empty() && ciphertext_mismatch.is_empty() {
+        return Ok(());
+    }
+    missing.sort_unstable();
+    ciphertext_mismatch.sort_unstable();
+    Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+        "incompatible data-key lineage: missing={missing:?}, ciphertext_mismatch={ciphertext_mismatch:?}"
+    )))
+}
+
+/// Selects the meta with the greatest current file ID after proving every
+/// other meta is its compatible subset.
+pub fn select_max_compatible_meta(metas: &[EncryptionMeta]) -> Result<Option<&EncryptionMeta>> {
+    let Some(candidate) = metas
+        .iter()
+        .max_by_key(|meta| meta.get_current().get_file_id())
+    else {
+        return Ok(None);
+    };
+    for meta in metas {
+        validate_meta_subset(meta, candidate)?;
+    }
+    Ok(Some(candidate))
 }
 
 fn observe_master_key_failure(
@@ -2261,6 +2369,107 @@ mod tests {
     use rand::Rng;
 
     use super::*;
+
+    fn lineage_meta(
+        keyspace_id: u32,
+        file_id: u64,
+        current_data_key_id: u32,
+        data_key_ids: &[u32],
+    ) -> EncryptionMeta {
+        let mut meta = EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        meta.mut_current().set_file_id(file_id);
+        meta.mut_current().set_data_key_id(current_data_key_id);
+        let master_key = meta.mut_master_key();
+        master_key.set_vendor("aws".to_owned());
+        master_key.set_cmek_id("cmk".to_owned());
+        master_key.set_region("region".to_owned());
+        master_key.set_endpoint("endpoint".to_owned());
+        master_key.set_ciphertext(b"master-ciphertext".to_vec());
+        set_master_key_encryption_context(
+            master_key,
+            &BTreeMap::from([("tenant".to_owned(), "test".to_owned())]),
+        );
+        for &data_key_id in data_key_ids {
+            let mut data_key = kvenginepb::DataKey::default();
+            data_key.set_ciphertext(format!("key-{data_key_id}").into_bytes());
+            meta.mut_data_keys().insert(data_key_id, data_key);
+        }
+        meta
+    }
+
+    #[test]
+    fn test_select_max_compatible_meta_preserves_rotation_lineage() {
+        let meta1 = lineage_meta(7, 10, 1, &[1]);
+        let meta2 = lineage_meta(7, 20, 2, &[1, 2]);
+        let meta3 = lineage_meta(7, 30, 3, &[1, 2, 3]);
+
+        let metas = [meta2, meta1, meta3.clone()];
+        let selected = select_max_compatible_meta(&metas).unwrap().unwrap();
+        assert_eq!(selected, &meta3);
+    }
+
+    #[test]
+    fn test_select_max_compatible_meta_allows_restored_keyspace_id() {
+        let source = lineage_meta(7, 10, 1, &[1]);
+        let restored = lineage_meta(42, 20, 2, &[1, 2]);
+
+        assert_eq!(
+            select_max_compatible_meta(&[source, restored.clone()])
+                .unwrap()
+                .unwrap(),
+            &restored
+        );
+    }
+
+    #[test]
+    fn test_select_max_compatible_meta_rejects_same_file_id_with_different_content() {
+        let meta1 = lineage_meta(7, 10, 1, &[1]);
+        let mut meta2 = meta1.clone();
+        meta2
+            .mut_data_keys()
+            .get_mut(&1)
+            .unwrap()
+            .set_ciphertext(b"different".to_vec());
+
+        select_max_compatible_meta(&[meta1, meta2]).unwrap_err();
+    }
+
+    #[test]
+    fn test_select_max_compatible_meta_rejects_missing_historical_key() {
+        let older = lineage_meta(7, 10, 1, &[1]);
+        let newer = lineage_meta(7, 20, 2, &[2]);
+
+        select_max_compatible_meta(&[older, newer]).unwrap_err();
+    }
+
+    #[test]
+    fn test_select_max_compatible_meta_rejects_master_lineage_change() {
+        let older = lineage_meta(7, 10, 1, &[1]);
+        let mut newer = lineage_meta(7, 20, 2, &[1, 2]);
+        newer.mut_master_key().set_cmek_id("other-cmk".to_owned());
+
+        select_max_compatible_meta(&[older, newer]).unwrap_err();
+    }
+
+    #[test]
+    fn test_encryption_key_error_uses_cloud_retry_classification() {
+        let auth_error = EncryptionKeyError::Cloud(cloud::Error::ApiAuthentication(Box::new(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        )));
+        assert!(!auth_error.is_retryable());
+
+        let timeout_error = EncryptionKeyError::Cloud(cloud::Error::ApiTimeout(Box::new(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
+        )));
+        assert!(timeout_error.is_retryable());
+
+        let invalid_request = EncryptionKeyError::Cloud(cloud::Error::KmsError(
+            KmsError::InvalidRequest(Box::new(std::io::Error::other("invalid request"))),
+        ));
+        assert!(!invalid_request.is_retryable());
+        assert_eq!(invalid_request.reason_label(), "kms_invalid_request");
+    }
 
     lazy_static! {
         static ref METRICS_TEST_LOCK: StdMutex<()> = StdMutex::new(());

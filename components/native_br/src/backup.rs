@@ -7,6 +7,7 @@ use std::{
 
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use cloud_encryption::select_max_compatible_meta;
 use fail::fail_point;
 use futures::{StreamExt, compat::Stream01CompatExt, executor::block_on};
 use http::Request;
@@ -347,6 +348,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
             }
         }
     };
+    populate_cluster_encryption_meta(&mut cluster_backup_meta)?;
 
     let alloc_id = pd_client.alloc_id()?;
     let safe_ts = runtime.block_on(pd_client.get_gc_safe_point())?;
@@ -500,6 +502,46 @@ fn merge_store_backup_meta(
         cluster_backup_meta.stores.remove(index);
     }
     cluster_backup_meta.mut_stores().push(store_backup_meta);
+}
+
+fn populate_cluster_encryption_meta(cluster_backup_meta: &mut ClusterBackupMeta) -> Result<()> {
+    let mut metas_by_keyspace =
+        std::collections::HashMap::<u32, Vec<kvenginepb::EncryptionMeta>>::new();
+    for store in cluster_backup_meta.get_stores() {
+        for (&keyspace_id, meta_bytes) in store.get_keyspace_encryption_meta() {
+            let mut meta = kvenginepb::EncryptionMeta::default();
+            meta.merge_from_bytes(meta_bytes).map_err(|err| {
+                Error::BackupError(format!(
+                    "store {} keyspace {} has invalid encryption meta: {}",
+                    store.get_store_id(),
+                    keyspace_id,
+                    err
+                ))
+            })?;
+            metas_by_keyspace.entry(keyspace_id).or_default().push(meta);
+        }
+    }
+
+    let mut canonical_metas = std::collections::HashMap::with_capacity(metas_by_keyspace.len());
+    for (keyspace_id, metas) in metas_by_keyspace {
+        let canonical = select_max_compatible_meta(&metas)
+            .map_err(|err| {
+                Error::BackupError(format!(
+                    "keyspace {keyspace_id} has incompatible Store encryption metas: {err}"
+                ))
+            })?
+            .expect("a non-empty meta group must have a candidate");
+        canonical_metas.insert(
+            keyspace_id,
+            canonical.write_to_bytes().map_err(|err| {
+                Error::BackupError(format!(
+                    "failed to encode keyspace {keyspace_id} encryption meta: {err}"
+                ))
+            })?,
+        );
+    }
+    cluster_backup_meta.set_keyspace_encryption_meta(canonical_metas);
+    Ok(())
 }
 
 fn get_rf_backup_config(
@@ -677,6 +719,23 @@ mod tests {
 
     use super::*;
 
+    fn encryption_meta(file_id: u64, current_key_id: u32, key_ids: &[u32]) -> Vec<u8> {
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(7);
+        meta.mut_current().set_file_id(file_id);
+        meta.mut_current().set_data_key_id(current_key_id);
+        meta.mut_master_key().set_vendor("test".to_owned());
+        meta.mut_master_key().set_cmek_id("cmk".to_owned());
+        meta.mut_master_key()
+            .set_ciphertext(b"master-ciphertext".to_vec());
+        for &key_id in key_ids {
+            let mut key = kvenginepb::DataKey::default();
+            key.set_ciphertext(format!("key-{key_id}").into_bytes());
+            meta.mut_data_keys().insert(key_id, key);
+        }
+        meta.write_to_bytes().unwrap()
+    }
+
     #[test]
     fn test_merge_store_backup_meta() {
         let mut cluster_meta = ClusterBackupMeta::new();
@@ -712,6 +771,76 @@ mod tests {
         merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
+    }
+
+    #[test]
+    fn test_populate_cluster_encryption_meta_selects_latest_store_cut() {
+        let mut cluster_meta = ClusterBackupMeta::new();
+        for (store_id, meta) in [
+            (1, encryption_meta(10, 1, &[1])),
+            (2, encryption_meta(20, 2, &[1, 2])),
+        ] {
+            let mut store = StoreBackupMeta::new();
+            store.set_store_id(store_id);
+            store.mut_keyspace_encryption_meta().insert(7, meta);
+            cluster_meta.mut_stores().push(store);
+        }
+
+        populate_cluster_encryption_meta(&mut cluster_meta).unwrap();
+
+        let mut selected = kvenginepb::EncryptionMeta::default();
+        selected
+            .merge_from_bytes(&cluster_meta.get_keyspace_encryption_meta()[&7])
+            .unwrap();
+        assert_eq!(selected.get_current().get_file_id(), 20);
+        assert_eq!(selected.get_data_keys().len(), 2);
+    }
+
+    #[test]
+    fn test_populate_cluster_encryption_meta_recomputes_after_store_retry() {
+        let mut cluster_meta = ClusterBackupMeta::new();
+        let mut store = StoreBackupMeta::new();
+        store.set_store_id(1);
+        store
+            .mut_keyspace_encryption_meta()
+            .insert(7, encryption_meta(10, 1, &[1]));
+        merge_store_backup_meta(&mut cluster_meta, store.clone());
+        populate_cluster_encryption_meta(&mut cluster_meta).unwrap();
+
+        store
+            .mut_keyspace_encryption_meta()
+            .insert(7, encryption_meta(20, 2, &[1, 2]));
+        merge_store_backup_meta(&mut cluster_meta, store);
+        populate_cluster_encryption_meta(&mut cluster_meta).unwrap();
+
+        let mut selected = kvenginepb::EncryptionMeta::default();
+        selected
+            .merge_from_bytes(&cluster_meta.get_keyspace_encryption_meta()[&7])
+            .unwrap();
+        assert_eq!(selected.get_current().get_file_id(), 20);
+    }
+
+    #[test]
+    fn test_populate_cluster_encryption_meta_rejects_incompatible_store_cuts() {
+        let mut cluster_meta = ClusterBackupMeta::new();
+        for (store_id, meta) in [
+            (1, encryption_meta(10, 1, &[1])),
+            (2, encryption_meta(20, 2, &[2])),
+        ] {
+            let mut store = StoreBackupMeta::new();
+            store.set_store_id(store_id);
+            store.mut_keyspace_encryption_meta().insert(7, meta);
+            cluster_meta.mut_stores().push(store);
+        }
+
+        let error = populate_cluster_encryption_meta(&mut cluster_meta).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible Store encryption metas")
+        );
+        assert!(cluster_meta.get_keyspace_encryption_meta().is_empty());
     }
 
     #[test]
