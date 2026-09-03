@@ -326,7 +326,7 @@ fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
     config.override_from_env();
     let master_key = dfs
         .get_runtime()
-        .block_on(config.decrypt())
+        .block_on(config.decrypt(true))
         .map_err(|err| io::Error::other(format!("decrypt legacy master key: {err}")))?;
     if !master_key.is_valid() {
         return Err(io::Error::new(
