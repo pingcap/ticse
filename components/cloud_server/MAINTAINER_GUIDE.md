@@ -1182,6 +1182,9 @@ Online snapshot control endpoints:
   lease gap is therefore reported to the branch attempt instead of silently
   creating a new fence. Caller-controlled waits are capped at ten minutes and
   TTLs at one day; fence expiration uses checked timer arithmetic.
+- Online `POST /restore-shard` requests carry `expected_conf_ver`; the status
+  server preserves it when routing to the Region leader, while legacy restore
+  requests omit it and retain their existing version-only behavior.
 
 Successful prepare and fence control requests use the HTTP status as their
 complete acknowledgement and return an empty body. Capture responses likewise
@@ -1258,6 +1261,8 @@ Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
 
 Key metric groups.
+- Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients
+  when service and lower storage layers construct them.
 - gRPC request latency and failure counts.
 - Raft message batching and flush counters.
 - Async write and snapshot counters.

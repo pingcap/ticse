@@ -202,7 +202,7 @@ lazy_static! {
     ).unwrap();
     pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_remote_decision_total",
-        "Total number of remote coprocessor offload decisions",
+        "Total number of remote coprocessor routing decisions by result and reason",
         &["result", "reason"],
     )
     .unwrap();

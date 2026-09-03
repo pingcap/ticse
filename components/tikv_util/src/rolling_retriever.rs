@@ -1,4 +1,5 @@
-// Copyright 2026 PingCAP, Inc.
+// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
     ops::Deref,
@@ -16,8 +17,8 @@ use parking_lot::{Mutex, RwLock};
 /// Writes will block each other, and fast and frequent writes may also block or
 /// be blocked by slow reads.
 ///
-/// This is ported from the HealthController module from the opensource
-/// repository: https://github.com/tikv/tikv/blob/43e63b5614c96119e4126d8c2a29342e47b95d3d/components/health_controller/src/lib.rs#L275
+/// This is ported from the HealthController module in the upstream repository:
+/// https://github.com/tikv/tikv/blob/43e63b5614c96119e4126d8c2a29342e47b95d3d/components/health_controller/src/lib.rs#L267-L319
 pub struct RollingRetriever<T> {
     content: [RwLock<T>; 2],
     current_index: AtomicUsize,

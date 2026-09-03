@@ -1720,39 +1720,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
-name = "causal_ts"
-version = "0.0.1"
-dependencies = [
- "api_version",
- "async-trait",
- "criterion 0.3.6",
- "engine_traits",
- "enum_dispatch",
- "error_code",
- "fail 0.5.0",
- "futures 0.3.28",
- "kvproto",
- "lazy_static",
- "log_wrappers",
- "parking_lot 0.12.5",
- "pd_client",
- "prometheus",
- "prometheus-static-metric",
- "raft",
- "serde",
- "serde_derive",
- "slog",
- "slog-global",
- "test_pd_client",
- "thiserror 1.0.69",
- "tikv_alloc",
- "tikv_util",
- "tokio",
- "txn_types",
- "workspace-hack",
-]
-
-[[package]]
 name = "cbor-diag"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1790,7 +1757,6 @@ dependencies = [
  "api_version",
  "bitflags 1.3.2",
  "bytes",
- "causal_ts",
  "cloud_encryption",
  "cloud_server",
  "collections",
@@ -2188,7 +2154,6 @@ dependencies = [
  "backup",
  "builtin_dfs",
  "bytes",
- "causal_ts",
  "cdc",
  "chrono",
  "clap 2.34.0",
@@ -2329,7 +2294,6 @@ dependencies = [
  "rand 0.8.5",
  "replication_worker",
  "resource_metering",
- "rfengine",
  "rfenginepb",
  "rfstore",
  "schema",
@@ -3448,18 +3412,6 @@ dependencies = [
  "tracker",
  "txn_types",
  "workspace-hack",
-]
-
-[[package]]
-name = "enum_dispatch"
-version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
-dependencies = [
- "once_cell",
- "proc-macro2",
- "quote",
- "syn 2.0.104",
 ]
 
 [[package]]
@@ -5549,7 +5501,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/Connor1996/kvproto?rev=6d7b39c2ef2d418ac614bacf60d327164b77066e#6d7b39c2ef2d418ac614bacf60d327164b77066e"
+source = "git+https://github.com/pingcap/kvproto.git?rev=107095f#107095f1d2508bb8b9aaba877a9e2450ff7d0ab0"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10375,7 +10327,6 @@ dependencies = [
  "bstr",
  "builtin_dfs",
  "bytes",
- "causal_ts",
  "chrono",
  "cloud_server",
  "cloud_worker",
@@ -10494,6 +10445,7 @@ dependencies = [
  "fail 0.5.0",
  "futures 0.3.28",
  "grpcio",
+ "hex 0.4.3",
  "http 0.2.9",
  "hyper 0.14.26",
  "keys",
@@ -10502,6 +10454,7 @@ dependencies = [
  "pd_client",
  "raft",
  "security",
+ "serde",
  "serde_json",
  "slog",
  "slog-global",
@@ -11044,7 +10997,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "8.5.4"
+version = "26.3.99"
 dependencies = [
  "anyhow",
  "api_version",
@@ -11057,7 +11010,6 @@ dependencies = [
  "byteorder",
  "bytes",
  "case_macros",
- "causal_ts",
  "chrono",
  "cloud_server",
  "codec",
@@ -12050,7 +12002,7 @@ version = "1.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
- "cfg-if 1.0.0",
+ "cfg-if 0.1.10",
  "rand 0.8.5",
  "static_assertions",
 ]

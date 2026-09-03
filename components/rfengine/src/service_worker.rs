@@ -22,7 +22,7 @@ use tikv_util::{
     DFS_WORKER_THREAD_NAME,
     mpsc::{Receiver, SendError, Sender},
     sys::thread::StdThreadBuildWrapper,
-    time::Instant,
+    time::{Instant, monotonic_raw_now_millis},
 };
 
 use crate::{
@@ -138,6 +138,7 @@ pub(crate) struct ServiceWorker {
     lightweight: Arc<AtomicBool>,
     // DFS upload statistics collected by the DFS worker.
     statistics: Arc<DfsMeter>,
+    async_wal_sync_success_at_millis: Arc<AtomicU64>,
 }
 
 impl ServiceWorker {
@@ -152,6 +153,7 @@ impl ServiceWorker {
         lightweight: Arc<AtomicBool>,
         healthy: Healthy,
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
+        async_wal_sync_success_at_millis: Arc<AtomicU64>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
@@ -257,6 +259,7 @@ impl ServiceWorker {
             dfs_worker_healthy: healthy,
             lightweight,
             statistics: statistic,
+            async_wal_sync_success_at_millis,
         }
     }
 
@@ -335,18 +338,23 @@ impl ServiceWorker {
     }
 
     fn handle_write(&mut self, wb: Arc<Vec<PeerBatch>>) {
+        let async_wal_sync_success_at_millis = self.async_wal_sync_success_at_millis.clone();
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
             let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false).unwrap();
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
+                async_wal_sync_success_at_millis
+                    .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
             } else {
                 self.bytes_since_last_sync += file_off - old_file_off;
             }
             if self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
                 wal_writer.file().sync_data().unwrap();
                 self.bytes_since_last_sync = 0;
+                async_wal_sync_success_at_millis
+                    .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
             }
             if self.is_lightweight_enabled() {
                 // Send write task to object storage worker.

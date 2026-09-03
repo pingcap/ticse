@@ -32,6 +32,7 @@ use crate::{
     apply::ChangeSet,
     context::IaCtx,
     dfs::FileType,
+    disk_sync_progress::record_local_dir_sync_success,
     error::IoContext,
     ia::{
         ia_auto_file::IaAutoFile,
@@ -191,6 +192,7 @@ impl EngineCore {
             managed_safe_ts: AtomicU64::new(0),
             meta_pack_scheduler: None,
             available_space_bytes: AtomicU64::new(0),
+            local_disk_sync_progress: std::sync::OnceLock::new(),
             worker_handles: Default::default(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
         }
@@ -928,6 +930,9 @@ impl EngineCore {
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         let end_time = Instant::now_coarse();
+        if let Some(local_dir) = file_path.parent() {
+            record_local_dir_sync_success(local_dir);
+        }
         let takes_msg = format!(
             "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
             end_time.saturating_duration_since(start_time),

@@ -362,6 +362,13 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CHANNEL_FULL_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_channel_full_total",
+        "Total number of channel full errors.",
+        &["type"]
+    )
+    .unwrap();
+
     pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
         register_static_int_counter_vec!(
             RaftRouterDroppedCounterVec,
@@ -369,6 +376,13 @@ lazy_static! {
             "Total raft messages dropped by the bounded raft router peer channel",
             &["type"]
         ).unwrap();
+
+    pub static ref DISK_PROBE_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_rfstore_disk_probe_duration_seconds",
+        "Bucketed histogram of rfstore fail-fast disk probe duration.",
+        &["disk", "outcome"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    ).unwrap();
 
 }
 
