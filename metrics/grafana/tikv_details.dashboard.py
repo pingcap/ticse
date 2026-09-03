@@ -4148,37 +4148,6 @@ def SchedulerWorkerPool() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Scheduler Poll Pressure",
-                description="Poll execution time normalized by configured active threads, and the fraction of polls lasting at least 50 microseconds.",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "tikv_scheduler_tokio_pool_poll_duration_seconds_total",
-                            ),
-                            "/",
-                            expr_sum(
-                                "tikv_scheduler_tokio_pool_active_thread_count",
-                            ),
-                        ),
-                        legend_format="poll-utilization-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "tikv_scheduler_tokio_pool_slow_poll_total",
-                            ),
-                            "/",
-                            expr_sum_rate(
-                                "tikv_scheduler_tokio_pool_poll_total",
-                            ),
-                        ),
-                        legend_format="slow-poll-ratio-{{instance}}",
-                    ),
-                ],
-            ),
         ]
     )
 
