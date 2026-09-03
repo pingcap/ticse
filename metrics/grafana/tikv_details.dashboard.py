@@ -6639,11 +6639,13 @@ def KvEngineStartup() -> RowPanel:
     def separate_process_lifetimes(expr):
         return f"({expr}) and on(instance) ({stable_process})"
 
-    def startup_milestone_after_process_start(metric):
+    def startup_milestone_after_process_start(metric, by_labels=None):
+        if by_labels is None:
+            by_labels = ["instance"]
         milestone = expr_max(
             metric,
             label_selectors=instance_selector,
-            by_labels=["instance"],
+            by_labels=by_labels,
             skip_default_instance=True,
         )
         return separate_process_lifetimes(
@@ -6820,6 +6822,13 @@ def KvEngineStartup() -> RowPanel:
                         ),
                         legend_format="{{instance}} Sync Recovery Returned After Process Start",
                     ),
+                    target(
+                        expr=startup_milestone_after_process_start(
+                            "tikv_raftstore_startup_apply_gate_release_timestamp_seconds",
+                            by_labels=["instance", "reason"],
+                        ),
+                        legend_format="{{instance}} Apply Gate Released ({{reason}})",
+                    ),
                 ],
                 null_point_mode=NULL_AS_NULL,
             ),
@@ -6843,6 +6852,101 @@ def KvEngineStartup() -> RowPanel:
                             f"and on(instance) ({io_collector_available} == 1)"
                         ),
                         legend_format="{{instance}}",
+                    ),
+                ],
+                null_point_mode=NULL_AS_NULL,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Raft Apply Gate and Leader Return",
+                description=(
+                    "Current Leader count, follower peers still above the startup apply-gap "
+                    "limit, peers counted complete by the existing gate, and process-total "
+                    "Leader bypass events classified by their committed-applied gap. Leader "
+                    "count shows actual placement; the apply-gate release only makes the Store "
+                    f"eligible as a PD Leader target. {process_gap_description}"
+                ),
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_sum(
+                                "tikv_raftstore_region_count",
+                                label_selectors=[*instance_selector, 'type="leader"'],
+                                by_labels=["instance"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Leaders",
+                    ),
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_max(
+                                "tikv_raftstore_busy_on_apply_region_total",
+                                label_selectors=[
+                                    *instance_selector,
+                                    'type="busy_apply_peers"',
+                                ],
+                                by_labels=["instance"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Busy Follower Peers",
+                    ),
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_max(
+                                "tikv_raftstore_busy_on_apply_region_total",
+                                label_selectors=[
+                                    *instance_selector,
+                                    'type="completed_apply_peers"',
+                                ],
+                                by_labels=["instance"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Completed Apply Peers",
+                    ),
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_sum(
+                                "tikv_raftstore_startup_leader_apply_bypass_total",
+                                label_selectors=instance_selector,
+                                by_labels=["instance", "gap"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Leader Bypass {{gap}}",
+                    ),
+                ],
+                null_point_mode=NULL_AS_NULL,
+            ),
+            graph_panel(
+                title="Leader Apply Gap at Startup Bypass",
+                description=(
+                    "Largest local committed-applied gap observed when the existing startup "
+                    "catch-up check counted a Leader peer complete without applying the follower "
+                    "gap threshold. This is a process-lifetime diagnostic maximum, not the "
+                    "Store-wide gap at apply-gate release. "
+                    f"{process_gap_description}"
+                ),
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_max(
+                                "tikv_raftstore_startup_leader_apply_gap_max",
+                                label_selectors=instance_selector,
+                                by_labels=["instance"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Max Leader Apply Gap",
                     ),
                 ],
                 null_point_mode=NULL_AS_NULL,

@@ -1089,6 +1089,17 @@ PD tasks issued by rfstore.
 - Role change notifications.
 - Safe ts updates and sync region queries.
 
+Startup apply-busy reporting.
+- Followers are busy until their leader-committed/applied gap falls below
+  `leader_transfer_max_log_lag`; leaders retain the existing immediate-complete
+  behavior, with their local committed/applied gap recorded for diagnosis.
+- The Store heartbeat releases the apply-busy gate after the existing
+  completion thresholds are met or the check window expires. The release
+  timestamp is labeled by this fixed reason and does not alter the decision.
+- `StoreStats::is_busy=false` makes the Store eligible for PD Leader-target
+  selection. It is an admission boundary, not proof that every peer has zero
+  apply gap or that the serving path is stable.
+
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
