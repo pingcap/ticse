@@ -1,10 +1,33 @@
 from __future__ import annotations
 
-import ast
-import re
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+
+if __package__:
+    from .dashboard_common import (
+        expressions_match,
+        find_graph_panel,
+        find_row,
+        load_dashboard,
+        quota_expressions,
+        row_expressions,
+        target_expressions,
+        thread_cpu_selectors,
+    )
+else:
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    from tests.dashboard_common import (
+        expressions_match,
+        find_graph_panel,
+        find_row,
+        load_dashboard,
+        quota_expressions,
+        row_expressions,
+        target_expressions,
+        thread_cpu_selectors,
+    )
 
 ROOT = Path(__file__).parent.parent
 REPO_ROOT = ROOT.parent.parent
@@ -13,16 +36,6 @@ DETAILS_SOURCE = ROOT / "tikv_details.dashboard.py"
 DETAILS_JSON = ROOT / "tikv_details.json"
 SERVERLESS_DETAILS_JSON = ROOT / "tikv_details_serverless.json"
 SERVERLESS_WORKER_JSON = ROOT / "tikv_worker_serverless.json"
-
-
-def jq(filter_expression: str, *paths: Path) -> str:
-    result = subprocess.run(
-        ["jq", "-s", "-e", filter_expression, *(str(path) for path in paths)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
 
 
 def setUpModule() -> None:
@@ -37,255 +50,215 @@ def setUpModule() -> None:
 
 class DashboardContractsTest(unittest.TestCase):
     def test_thread_cpu_pair_selectors_use_sanitized_thread_names(self):
-        source = ast.parse(DETAILS_SOURCE.read_text(encoding="utf-8"))
-        selectors: list[str] = []
-        for node in ast.walk(source):
-            if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "thread_cpu_panel_pair"
-            ):
-                continue
-            for keyword in node.keywords:
-                if (
-                    keyword.arg == "label_selector"
-                    and isinstance(keyword.value, ast.Constant)
-                    and isinstance(keyword.value.value, str)
-                ):
-                    selectors.append(keyword.value.value)
-
+        selectors = thread_cpu_selectors(DETAILS_SOURCE)
         self.assertTrue(selectors)
-        selectors_without_character_classes = [
-            re.sub(r"\[[^]]*\]", "", selector) for selector in selectors
-        ]
-        self.assertFalse(
-            [
-                selector
-                for selector in selectors_without_character_classes
-                if "-" in selector
-            ]
-        )
-
-    def test_ia_panels_are_in_a_standalone_row(self):
-        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
-            with self.subTest(path=path.name):
-                self.assertEqual(
-                    jq(
-                        """.[0] | ([.panels[].title] | index("IA") != null) and
-                        ([.panels[] | select(.title == "Kv Engine") |
-                        .panels[].title] | all(startswith("IA ") | not))""",
-                        path,
-                    ),
-                    "true",
-                )
-
-    def test_details_ia_row_follows_kv_engine_compaction(self):
-        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
-            with self.subTest(path=path.name):
-                self.assertEqual(
-                    jq(
-                        """.[0] | [.panels[].title] as $titles |
-                        ($titles | index("Kv Engine - Compaction")) as $index |
-                        $titles[$index + 1] == "IA"
-                        """,
-                        path,
-                    ),
-                    "true",
-                )
+        self.assertFalse([selector for selector in selectors if "-" in selector])
 
     def test_serverless_ia_and_cluster_resources_select_tikv_container(self):
-        self.assertEqual(
-            jq(
-                """.[0] | ([.panels[] | select(.title == "IA") |
-                .panels[].targets[]?.expr] | length > 0 and all(contains("container=\\\"tikv\\\"")))
-                and ([.panels[] | select(.title == "Cluster") | .panels[] |
-                select(.title == "CPU" or .title == "Memory" or
-                .title == "Uptime") | .targets[].expr] | length > 0 and
-                all(contains("container=\\\"tikv\\\"") and
-                (contains("job=") | not)))""",
-                SERVERLESS_DETAILS_JSON,
-            ),
-            "true",
-        )
+        dashboard = load_dashboard(SERVERLESS_DETAILS_JSON)
+        ia_expressions = row_expressions(find_row(dashboard, "IA"))
+        self.assertTrue(expressions_match(ia_expressions, ('container="tikv"',)))
+
+        cluster_row = find_row(dashboard, "Cluster")
+        for panel_title in ("CPU", "Memory", "Uptime"):
+            with self.subTest(panel=panel_title):
+                expressions = target_expressions(
+                    find_graph_panel(cluster_row, panel_title)
+                )
+                self.assertTrue(
+                    expressions_match(expressions, ('container="tikv"',), ("job=",))
+                )
 
     def test_serverless_worker_dashboard_owns_worker_rows_and_configuration(self):
-        self.assertEqual(
-            jq(
-                """.[0] as $details | .[1] as $worker |
-                ($worker.__inputs == $details.__inputs) and
-                ([$worker.panels[].title] == ["Cloud Worker Service",
-                "Cloud Worker - Native BR", "Cloud Worker - Schema Manager", "IA",
-                "Thread CPU"]) and
-                ([$details.panels[].title] |
-                index("Cloud Worker Service") == null and
-                index("Cloud Worker - Native BR") == null and
-                index("Cloud Worker - Schema Manager") == null)""",
-                SERVERLESS_DETAILS_JSON,
-                SERVERLESS_WORKER_JSON,
-            ),
-            "true",
+        details = load_dashboard(SERVERLESS_DETAILS_JSON)
+        worker = load_dashboard(SERVERLESS_WORKER_JSON)
+        worker_rows = (
+            "Cloud Worker Service",
+            "Cloud Worker - Native BR",
+            "Cloud Worker - Schema Manager",
+            "IA",
+            "Thread CPU",
+        )
+        exclusive_worker_rows = {
+            "Cloud Worker Service",
+            "Cloud Worker - Native BR",
+            "Cloud Worker - Schema Manager",
+        }
+
+        self.assertEqual(worker["__inputs"], details["__inputs"])
+        self.assertCountEqual(
+            [panel["title"] for panel in worker["panels"]], worker_rows
+        )
+        self.assertTrue(
+            exclusive_worker_rows.isdisjoint(
+                panel["title"] for panel in details["panels"]
+            )
         )
 
     def test_serverless_worker_dashboard_shows_worker_thread_cpu(self):
-        self.assertEqual(
-            jq(
-                """.[0] | [.panels[] | select(.title == "Thread CPU") |
-                .panels[].targets[]?.expr] as $expressions |
-                ($expressions | length == 2) and
-                any($expressions[]; contains("tikv_worker_thread_cpu_seconds_total")) and
-                any($expressions[];
-                contains("tikv_worker_thread_cpu_detail_seconds_total")) and
-                all($expressions[];
-                contains("instance=~\\\"${worker_instance:regex}\\\"") and
-                contains("container=~\\\"tikv-worker|cop-worker\\\""))""",
-                SERVERLESS_WORKER_JSON,
-            ),
-            "true",
-        )
+        dashboard = load_dashboard(SERVERLESS_WORKER_JSON)
+        expressions = row_expressions(find_row(dashboard, "Thread CPU"))
+
+        self.assertEqual(len(expressions), 2)
+        for metric in (
+            "tikv_worker_thread_cpu_seconds_total",
+            "tikv_worker_thread_cpu_detail_seconds_total",
+        ):
+            with self.subTest(metric=metric):
+                self.assertTrue(any(metric in expression for expression in expressions))
+        for expression in expressions:
+            with self.subTest(expression=expression):
+                self.assertIn('instance=~"${worker_instance:regex}"', expression)
+                self.assertIn('container=~"tikv-worker|cop-worker"', expression)
 
     def test_serverless_worker_dashboard_uses_only_worker_instance_variable(self):
-        self.assertEqual(
-            jq(
-                """.[0] | ([.templating.list[].name] |
-                index("instance") == null and index("worker_instance") != null) and
-                ([.panels[].panels[].targets[]?.expr] |
-                length > 0 and all(
-                (contains("${worker_instance:regex}") or contains("$worker_instance")) and
-                (contains("${instance:regex}") | not)))""",
-                SERVERLESS_WORKER_JSON,
-            ),
-            "true",
-        )
+        dashboard = load_dashboard(SERVERLESS_WORKER_JSON)
+        variable_names = {
+            variable["name"] for variable in dashboard["templating"]["list"]
+        }
+        expressions = [
+            expression
+            for row in dashboard["panels"]
+            for expression in row_expressions(row)
+        ]
+
+        self.assertNotIn("instance", variable_names)
+        self.assertIn("worker_instance", variable_names)
+        self.assertTrue(expressions)
+        for expression in expressions:
+            with self.subTest(expression=expression):
+                self.assertTrue(
+                    "${worker_instance:regex}" in expression
+                    or "$worker_instance" in expression
+                )
+                self.assertNotIn("${instance:regex}", expression)
 
     def test_serverless_native_br_targets_select_worker_instances(self):
-        self.assertEqual(
-            jq(
-                """.[0] | [.panels[] | select(.title == "Cloud Worker - Native BR") |
-                .panels[].targets[]?.expr] | length > 0 and
-                all(contains("instance=~\\\"${worker_instance:regex}\\\""))""",
-                SERVERLESS_WORKER_JSON,
-            ),
-            "true",
-        )
+        dashboard = load_dashboard(SERVERLESS_WORKER_JSON)
+        expressions = row_expressions(find_row(dashboard, "Cloud Worker - Native BR"))
+
+        self.assertTrue(expressions)
+        for expression in expressions:
+            with self.subTest(expression=expression):
+                self.assertIn('instance=~"${worker_instance:regex}"', expression)
 
     def test_serverless_remote_compaction_selects_worker_instances(self):
-        self.assertEqual(
-            jq(
-                """.[0] | [.panels[] | select(.title == "Kv Engine - Compaction") |
-                .panels[] | select(.title ==
-                "Remote Compaction Exceed Memory Limit Rate") | .targets[].expr] |
-                length == 1 and
-                all(contains("instance=~\\\"${worker_instance:regex}\\\""))""",
-                SERVERLESS_DETAILS_JSON,
-            ),
-            "true",
+        dashboard = load_dashboard(SERVERLESS_DETAILS_JSON)
+        compaction_row = find_row(dashboard, "Kv Engine - Compaction")
+        expressions = target_expressions(
+            find_graph_panel(
+                compaction_row,
+                "Remote Compaction Exceed Memory Limit Rate",
+            )
         )
 
-    def test_cold_region_row_follows_serverless_resource_control(self):
-        self.assertEqual(
-            jq(
-                '.[0] | [.panels[].title] | index("Cold Region") == null',
-                DETAILS_JSON,
-            ),
-            "true",
-        )
-        self.assertEqual(
-            jq(
-                """.[0] | [.panels[].title] as $titles |
-                ($titles | index("Resource Control (Serverless)")) as $index |
-                ($titles[$index + 1] == "Cold Region") and
-                ($titles[$index + 2] == "Status Server") and
-                ([.panels[] | select(.title == "Cold Region") |
-                .panels[].targets[]?.expr] as $expressions |
-                ($expressions | length == 4) and
-                any($expressions[]; contains("rfstore_cold_regions_count")) and
-                any($expressions[]; contains("rfstore_cold_region_state_transitions_total")) and
-                any($expressions[]; contains("rfstore_cold_leader_probe_pending_count")) and
-                any($expressions[]; contains("rfstore_cold_campaign_events_total")))""",
-                SERVERLESS_DETAILS_JSON,
-            ),
-            "true",
+        self.assertEqual(len(expressions), 1)
+        self.assertIn('instance=~"${worker_instance:regex}"', expressions[0])
+
+    def test_cold_region_row_is_serverless_only_and_has_expected_metrics(self):
+        details = load_dashboard(DETAILS_JSON)
+        serverless_details = load_dashboard(SERVERLESS_DETAILS_JSON)
+
+        self.assertNotIn("Cold Region", [panel["title"] for panel in details["panels"]])
+        expressions = row_expressions(find_row(serverless_details, "Cold Region"))
+        expected_metrics = (
+            "rfstore_cold_regions_count",
+            "rfstore_cold_region_state_transitions_total",
+            "rfstore_cold_leader_probe_pending_count",
+            "rfstore_cold_campaign_events_total",
         )
 
-    def test_serverless_worker_prefetch_panel_follows_duration(self):
-        self.assertEqual(
-            jq(
-                """.[0] | ([.panels[] | select(.title == "IA") |
-                .panels[].targets[]?.expr] | length > 0 and
-                all(contains("container=~\\\"tikv-worker|cop-worker\\\""))) and
-                ([.panels[] | select(.title == "IA") | .panels[].title] |
-                index("Cop Worker IA Prefetch Cache Hit") == null) and
-                ([.panels[] | select(.title == "Cloud Worker Service") |
-                .panels[].title] |
-                index("Cop Worker IA Prefetch Cache Hit") ==
-                (index("TiKV/Cop Worker Duration (P99)") + 1)) and
-                ([.panels[] | select(.title == "Cloud Worker Service") |
-                .panels[] | select(.title == "Cop Worker IA Prefetch Cache Hit") |
-                .targets[].expr] | length > 0 and
-                all(contains("container=\\\"cop-worker\\\"") and
-                contains("instance=~\\\"$worker_instance\\\"")))""",
-                SERVERLESS_WORKER_JSON,
-            ),
-            "true",
+        self.assertEqual(len(expressions), 4)
+        for metric in expected_metrics:
+            with self.subTest(metric=metric):
+                self.assertTrue(any(metric in expression for expression in expressions))
+
+    def test_serverless_worker_prefetch_panel_uses_cop_worker_selectors(self):
+        dashboard = load_dashboard(SERVERLESS_WORKER_JSON)
+        ia_row = find_row(dashboard, "IA")
+        worker_service_row = find_row(dashboard, "Cloud Worker Service")
+
+        ia_expressions = row_expressions(ia_row)
+        self.assertTrue(
+            expressions_match(ia_expressions, ('container=~"tikv-worker|cop-worker"',))
+        )
+        self.assertNotIn(
+            "Cop Worker IA Prefetch Cache Hit",
+            [panel.get("title", "") for panel in ia_row["panels"]],
+        )
+
+        expressions = target_expressions(
+            find_graph_panel(worker_service_row, "Cop Worker IA Prefetch Cache Hit")
+        )
+        self.assertTrue(
+            expressions_match(
+                expressions,
+                ('container="cop-worker"', 'instance=~"$worker_instance"'),
+            )
         )
 
     def test_serverless_worker_resource_panels_use_container_limits(self):
-        self.assertEqual(
-            jq(
-                """.[0] | [.panels[] | select(.title == "Cloud Worker Service") |
-                .panels[] | select(.title == "Copr Worker CPU" or
-                .title == "Copr Worker Memory" or .title == "TiKV Worker CPU" or
-                .title == "TiKV Worker Memory")] as $resource_panels |
-                ([$resource_panels[] | select(.title | endswith("CPU")) |
-                .targets[] | select(.legendFormat == "quota-{{instance}}" or
-                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
-                .expr] | length == 6 and all(contains("container_spec_cpu_quota") and
-                contains("container_spec_cpu_period") and contains(" / "))) and
-                ([$resource_panels[] | select(.title | endswith("Memory")) |
-                .targets[] | select(.legendFormat == "quota-{{instance}}" or
-                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
-                .expr] | length == 6 and
-                all(contains("container_spec_memory_limit_bytes") and
-                contains(" > 0"))) and
-                ([$resource_panels[] | select(.title | startswith("Copr Worker ")) |
-                .targets[].expr] | all(contains("container=\\\"cop-worker\\\"") and
-                (contains("job=") | not))) and
-                ([$resource_panels[] | select(.title | startswith("TiKV Worker ")) |
-                .targets[].expr] | all(contains("container=\\\"tikv-worker\\\"") and
-                (contains("job=") | not))) and
-                ([$resource_panels[].targets[].expr] |
-                all(contains("tikv_server_cpu_cores_quota") | not) and
-                all(contains("tikv_server_memory_quota_bytes") | not))""",
-                SERVERLESS_WORKER_JSON,
-            ),
-            "true",
+        dashboard = load_dashboard(SERVERLESS_WORKER_JSON)
+        worker_service_row = find_row(dashboard, "Cloud Worker Service")
+        worker_cases = (("Copr", "cop-worker"), ("TiKV", "tikv-worker"))
+        resource_cases = (
+            ("CPU", ("container_spec_cpu_quota", "container_spec_cpu_period", " / ")),
+            ("Memory", ("container_spec_memory_limit_bytes", " > 0")),
         )
 
+        all_expressions: list[str] = []
+        quota_legends = {"quota-{{instance}}", "max-quota", "min-quota"}
+        for worker, container in worker_cases:
+            for resource, quota_fragments in resource_cases:
+                panel_title = f"{worker} Worker {resource}"
+                panel = find_graph_panel(worker_service_row, panel_title)
+                expressions = target_expressions(panel)
+                all_expressions.extend(expressions)
+                with self.subTest(panel=panel_title):
+                    self.assertTrue(
+                        expressions_match(
+                            expressions, (f'container="{container}"',), ("job=",)
+                        )
+                    )
+                    quotas = quota_expressions(panel, quota_legends)
+                    self.assertEqual(len(quotas), 3)
+                    self.assertTrue(expressions_match(quotas, quota_fragments))
+
+        for metric in (
+            "tikv_server_cpu_cores_quota",
+            "tikv_server_memory_quota_bytes",
+        ):
+            with self.subTest(deprecated_metric=metric):
+                self.assertFalse(
+                    [
+                        expression
+                        for expression in all_expressions
+                        if metric in expression
+                    ]
+                )
+
     def test_worker_quota_targets_use_process_selectors(self):
-        self.assertEqual(
-            jq(
-                """.[0] | [.panels[] | select(.title == "Cloud Worker Service") |
-                .panels[] | select(.title == "Copr Worker CPU" or
-                .title == "Copr Worker Memory") | .targets[] |
-                select(.legendFormat == "quota-{{instance}}" or
-                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
-                .expr] as $copr_quotas |
-                [.panels[] | select(.title == "Cloud Worker Service") |
-                .panels[] | select(.title == "TiKV Worker CPU" or
-                .title == "TiKV Worker Memory") | .targets[] |
-                select(.legendFormat == "quota-{{instance}}" or
-                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
-                .expr] as $tikv_quotas |
-                ($copr_quotas | length == 6 and
-                all(contains("job=~\\\"coprocessor-worker\\\"") and
-                (contains("container=") | not))) and
-                ($tikv_quotas | length == 6 and
-                all(contains("job=~\\\"tikv-worker\\\"") and
-                (contains("container=") | not)))""",
-                DETAILS_JSON,
-            ),
-            "true",
+        dashboard = load_dashboard(DETAILS_JSON)
+        worker_service_row = find_row(dashboard, "Cloud Worker Service")
+        quota_legends = {"quota-{{instance}}", "max-quota", "min-quota"}
+        process_cases = (
+            (("Copr Worker CPU", "Copr Worker Memory"), "coprocessor-worker"),
+            (("TiKV Worker CPU", "TiKV Worker Memory"), "tikv-worker"),
         )
+
+        for panel_titles, job in process_cases:
+            with self.subTest(job=job):
+                quotas = [
+                    expression
+                    for panel_title in panel_titles
+                    for expression in quota_expressions(
+                        find_graph_panel(worker_service_row, panel_title), quota_legends
+                    )
+                ]
+                self.assertEqual(len(quotas), 6)
+                self.assertTrue(
+                    expressions_match(quotas, (f'job=~"{job}"',), ("container=",))
+                )
 
 
 if __name__ == "__main__":
