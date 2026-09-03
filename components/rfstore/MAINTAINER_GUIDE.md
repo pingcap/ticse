@@ -1246,9 +1246,9 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
-- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
-  core reserved for sidecar components before applying their original
-  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+- CPU-derived apply, auxiliary, and schema worker defaults use the shared
+  default-config CPU tier policy, which restores the core reserved for sidecars
+  before floor division. This preserves the intended 8/16/32-core sizing tiers
   without promoting arbitrary fractional CPU quotas to the next tier.
 - The flattened `apply-*` and `store-*` sections merge explicit values into
   rfstore's outer defaults. Omitting one of these keys must not fall back to the

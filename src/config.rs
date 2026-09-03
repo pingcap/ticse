@@ -68,19 +68,21 @@ pub use rocksdb_config::{
 
 pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
 
-/// By default, block cache size will be set to 35% of system memory.
+/// By default, block cache size is 35% of the process-visible memory quota.
+/// A separate fixed reserve is intentionally not subtracted: the default
+/// process memory limit already leaves 25% for the OS and page cache.
 pub const BLOCK_CACHE_RATE: f64 = 0.35;
-/// By default, TiKV will try to limit its overall memory usage to 75% of
-/// system memory. This is the primary soft limit that other components
-/// should respect when sizing their own memory usage.
+/// By default, TiKV will try to limit its overall memory usage to 75% of the
+/// process-visible memory quota. This is the primary soft limit that other
+/// components should respect when sizing their own memory usage.
 pub const MEMORY_USAGE_LIMIT_RATE: f64 = 0.75;
 /// By default, TiKV will enable additional throttling once memory usage
-/// reaches 90% of system memory. Note that this threshold is intentionally
-/// higher than `MEMORY_USAGE_LIMIT_RATE` and is meant to act as a last-resort
-/// safeguard close to the OOM boundary, not as the main memory control knob.
-/// Other mechanisms are expected to take effect before this level is reached,
-/// and operators should tune both values together with that interaction in
-/// mind.
+/// reaches 90% of the process-visible memory quota. Note that this threshold is
+/// intentionally higher than `MEMORY_USAGE_LIMIT_RATE` and is meant to act as a
+/// last-resort safeguard close to the OOM boundary, not as the main memory
+/// control knob. Other mechanisms are expected to take effect before this level
+/// is reached, and operators should tune both values together with that
+/// interaction in mind.
 pub const MEMORY_USAGE_THROTTLING_RATE: f64 = 0.9;
 
 /// Min block cache shard's size. If a shard is too small, the index/filter data
@@ -3009,23 +3011,27 @@ impl TikvConfig {
                 )
                 .into());
             }
-        } else {
-            // Adjust `memory_usage_limit` if necessary.
-            if self.storage.block_cache.shared {
-                if let Some(cap) = self.storage.block_cache.capacity {
-                    let limit = (cap.0 as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64;
-                    self.memory_usage_limit = Some(ReadableSize(limit));
-                } else {
-                    self.memory_usage_limit = Some(Self::suggested_memory_usage_limit());
+        } else if self.storage.block_cache.shared {
+            self.memory_usage_limit = Some(match self.storage.block_cache.capacity {
+                // Preserve the legacy behavior for multiple TiKV processes sharing
+                // a host without individual memory quotas.
+                Some(config::AbsoluteOrPercentSize::Abs(capacity)) => ReadableSize(
+                    (capacity.0 as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64,
+                ),
+                // A percentage capacity is already relative to the process quota.
+                // Keep the overall limit independent so lowering the cache leaves
+                // memory available to other TiKV components.
+                Some(config::AbsoluteOrPercentSize::Percent(_)) | None => {
+                    Self::suggested_memory_usage_limit()
                 }
-            } else {
-                let cap = self.rocksdb.defaultcf.block_cache_size.0
-                    + self.rocksdb.writecf.block_cache_size.0
-                    + self.rocksdb.lockcf.block_cache_size.0
-                    + self.raftdb.defaultcf.block_cache_size.0;
-                let limit = (cap as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64;
-                self.memory_usage_limit = Some(ReadableSize(limit));
-            }
+            });
+        } else {
+            let cap = self.rocksdb.defaultcf.block_cache_size.0
+                + self.rocksdb.writecf.block_cache_size.0
+                + self.rocksdb.lockcf.block_cache_size.0
+                + self.raftdb.defaultcf.block_cache_size.0;
+            let limit = (cap as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64;
+            self.memory_usage_limit = Some(ReadableSize(limit));
         }
 
         let mut limit = self.memory_usage_limit.unwrap();
@@ -5085,19 +5091,15 @@ mod tests {
         cfg.memory_usage_limit = Some(ReadableSize(SysQuota::memory_limit_in_bytes() * 2));
         cfg.validate().unwrap_err();
 
-        // Test memory_usage_limit is based on block cache size if it's not configured.
+        // An absolute shared block cache preserves the legacy derived process
+        // memory limit.
         cfg.memory_usage_limit = None;
-        cfg.storage.block_cache.capacity = Some(ReadableSize(3 * GIB));
+        cfg.storage.block_cache.capacity = Some(ReadableSize(3 * GIB).into());
         cfg.validate().unwrap();
-        assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(5 * GIB));
-
-        // Test memory_usage_limit will fallback to system memory capacity with huge
-        // block cache.
-        cfg.memory_usage_limit = None;
-        let system = SysQuota::memory_limit_in_bytes();
-        cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
-        cfg.validate().unwrap();
-        assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+        assert_eq!(
+            cfg.memory_usage_limit.unwrap(),
+            ReadableSize(((3 * GIB) as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64)
+        );
     }
 
     #[test]
@@ -5378,6 +5380,59 @@ mod tests {
     }
 
     #[test]
+    fn test_explicit_resource_config_overrides() {
+        let content = r#"
+            [import]
+            num-threads = 13
+
+            [rfengine]
+            rlog-soft-memory-limit = "1536MiB"
+            compaction-concurrency = 7
+            snapshot-rlog-multipart-upload-concurrency = 7
+        "#;
+        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+
+        cfg.import.validate().unwrap();
+        let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
+        cfg.rfengine
+            .validate(tmp_dir.path().to_str().unwrap())
+            .unwrap();
+
+        assert_eq!(cfg.import.num_threads, 13);
+        assert_eq!(cfg.rfengine.rlog_soft_memory_limit, ReadableSize::mb(1536));
+        assert_eq!(cfg.rfengine.compaction_concurrency, 7);
+        assert_eq!(cfg.rfengine.snapshot_rlog_multipart_upload_concurrency, 7);
+    }
+
+    #[test]
+    fn test_shared_block_cache_memory_usage_limit() {
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = None;
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(20.0));
+
+        cfg.validate().unwrap();
+
+        assert_eq!(
+            cfg.memory_usage_limit,
+            Some(TikvConfig::suggested_memory_usage_limit())
+        );
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = None;
+        let capacity = ReadableSize::gb(2);
+        cfg.storage.block_cache.capacity = Some(capacity.into());
+
+        cfg.validate().unwrap();
+
+        assert_eq!(
+            cfg.memory_usage_limit,
+            Some(ReadableSize(
+                (capacity.0 as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64
+            ))
+        );
+    }
+
+    #[test]
     #[ignore = "CSE incompatibility; see #6158"]
     fn test_config_template_matches_default() {
         let template_config = std::include_str!("../etc/config-template.toml")
@@ -5418,6 +5473,7 @@ mod tests {
         cfg.raftdb.titan.max_background_gc = default_cfg.raftdb.titan.max_background_gc;
         cfg.backup.num_threads = default_cfg.backup.num_threads;
         cfg.backup_stream.num_threads = default_cfg.backup_stream.num_threads;
+        cfg.import.num_threads = default_cfg.import.num_threads;
 
         // There is another set of config values that we can't directly compare:
         // When the default values are `None`, but are then resolved to `Some(_)` later
@@ -5438,7 +5494,6 @@ mod tests {
 
         // Other special cases.
         cfg.pd.retry_max_count = default_cfg.pd.retry_max_count; // Both -1 and isize::MAX are the same.
-        cfg.storage.block_cache.capacity = None; // Either `None` and a value is computed or `Some(_)` fixed value.
         cfg.memory_usage_limit = None;
         cfg.rocksdb.defaultcf.level0_slowdown_writes_trigger = None;
         cfg.rocksdb.defaultcf.level0_stop_writes_trigger = None;

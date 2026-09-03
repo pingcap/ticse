@@ -1611,10 +1611,7 @@ impl TikvServer {
         let kv_engine_path = Self::kv_engine_path(conf);
         let mut kv_opts = kvengine::Options::default();
         let total_mem = SysQuota::memory_limit_in_bytes();
-        let capacity = match conf.storage.block_cache.capacity {
-            None => ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize,
-            Some(c) => c.0 as usize,
-        };
+        let capacity = conf.storage.block_cache.capacity_in_bytes() as usize;
         let dfs_load_memory_limit = {
             let ratio = conf.kvengine.dfs_load_memory_ratio;
             ((total_mem as f64) * ratio) as u64

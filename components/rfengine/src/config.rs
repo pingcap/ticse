@@ -4,7 +4,8 @@ use std::path::Path;
 
 use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use tikv_util::{
-    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize, cpu_tier_for_default_config},
+    sys::SysQuota,
     warn,
 };
 
@@ -20,6 +21,33 @@ use crate::{
 /// Tests can override the corresponding private config field with a smaller
 /// value.
 pub const WAL_BATCH_SIZE_LIMIT: ReadableSize = ReadableSize::mb(256);
+
+const CPU_CORES_PER_COMPACTION_WORKER: usize = 8;
+const MIN_DEFAULT_COMPACTION_CONCURRENCY: usize = 2;
+const MAX_DEFAULT_COMPACTION_CONCURRENCY: usize = 4;
+const CPU_CORES_PER_SNAPSHOT_UPLOAD: usize = 4;
+const MAX_DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY: usize = 4;
+const MIN_DEFAULT_RLOG_SOFT_MEMORY_LIMIT: u64 = ReadableSize::gb(2).0;
+const MAX_DEFAULT_RLOG_SOFT_MEMORY_LIMIT: u64 = ReadableSize::gb(4).0;
+
+fn default_compaction_concurrency(cpu_cores_quota: f64) -> usize {
+    cpu_tier_for_default_config(cpu_cores_quota, CPU_CORES_PER_COMPACTION_WORKER).clamp(
+        MIN_DEFAULT_COMPACTION_CONCURRENCY,
+        MAX_DEFAULT_COMPACTION_CONCURRENCY,
+    )
+}
+
+fn default_snapshot_rlog_multipart_upload_concurrency(cpu_cores_quota: f64) -> usize {
+    cpu_tier_for_default_config(cpu_cores_quota, CPU_CORES_PER_SNAPSHOT_UPLOAD)
+        .clamp(1, MAX_DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY)
+}
+
+fn default_rlog_soft_memory_limit(memory_limit_in_bytes: u64) -> ReadableSize {
+    ReadableSize((memory_limit_in_bytes / 16).clamp(
+        MIN_DEFAULT_RLOG_SOFT_MEMORY_LIMIT,
+        MAX_DEFAULT_RLOG_SOFT_MEMORY_LIMIT,
+    ))
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -78,7 +106,8 @@ pub struct Config {
 
     /// Max concurrent part uploads for snapshot rlog multipart upload.
     ///
-    /// Default: 4
+    /// The default follows the nominal 4-core CPU tier after restoring the core
+    /// reserved for sidecars, clamped to [1, 4].
     pub snapshot_rlog_multipart_upload_concurrency: usize,
 
     /// Maximum snapshot rlog object size.
@@ -133,6 +162,9 @@ pub struct Config {
     /// The number of threads to compact WAL concurrently.
     ///
     /// Must be non-zero.
+    /// The default follows the nominal 8-core CPU tier after restoring the core
+    /// reserved for sidecars, clamped to [2, 4] to preserve the previous
+    /// minimum default.
     pub compaction_concurrency: usize,
 
     /// The target peer count of each balanced subcompaction task when
@@ -180,7 +212,7 @@ pub struct Config {
     /// Smaller values are allowed, but rlog offloading may be delayed until the
     /// corresponding rlog files are generated (i.e., after WAL compaction).
     ///
-    /// Default: "4GB"
+    /// The default is 1/16 of process-visible memory, clamped to [2GB, 4GB].
     pub rlog_soft_memory_limit: ReadableSize,
 
     /// When set, ensure at least one WAL rotation and snapshot upload happens
@@ -229,6 +261,8 @@ impl<'a> OnlineConfig<'a> for Config {
 #[allow(deprecated)]
 impl Default for Config {
     fn default() -> Self {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let memory_limit_in_bytes = SysQuota::memory_limit_in_bytes();
         Self {
             batch_compression_threshold: ReadableSize::kb(8),
             target_file_size: ReadableSize::mb(512),
@@ -244,7 +278,8 @@ impl Default for Config {
             snapshot_rlog_multipart_upload_part_size: ReadableSize(
                 DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE as u64,
             ),
-            snapshot_rlog_multipart_upload_concurrency: 4,
+            snapshot_rlog_multipart_upload_concurrency:
+                default_snapshot_rlog_multipart_upload_concurrency(cpu_cores_quota),
             snapshot_rlog_max_object_size: ReadableSize(MAX_SNAPSHOT_RLOG_OBJECT_SIZE),
             cli_mode: false,
             disable_compaction: false,
@@ -253,7 +288,7 @@ impl Default for Config {
             dfs_worker_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
             write_throttle_duration: ReadableDuration::millis(10),
             rlog_file_size: ReadableSize::mb(256),
-            compaction_concurrency: 2,
+            compaction_concurrency: default_compaction_concurrency(cpu_cores_quota),
             compaction_batch_size: 64,
             compact_bytes_per_sec: ReadableSize::mb(200),
             enable_compact_rate_limiter: false,
@@ -261,7 +296,7 @@ impl Default for Config {
             delay_compaction_epoches: 0,
             max_wal_chunk_gap_duration: None,
             max_batch_size: WAL_BATCH_SIZE_LIMIT,
-            rlog_soft_memory_limit: ReadableSize::gb(4),
+            rlog_soft_memory_limit: default_rlog_soft_memory_limit(memory_limit_in_bytes),
             force_rotate_interval: None,
         }
     }
@@ -401,8 +436,59 @@ mod tests {
             cfg.snapshot_rlog_multipart_upload_part_size,
             ReadableSize::mb(64)
         );
-        assert_eq!(cfg.snapshot_rlog_multipart_upload_concurrency, 4);
+        assert_eq!(
+            cfg.snapshot_rlog_multipart_upload_concurrency,
+            default_snapshot_rlog_multipart_upload_concurrency(SysQuota::cpu_cores_quota())
+        );
+        assert_eq!(
+            cfg.compaction_concurrency,
+            default_compaction_concurrency(SysQuota::cpu_cores_quota())
+        );
+        assert_eq!(
+            cfg.rlog_soft_memory_limit,
+            default_rlog_soft_memory_limit(SysQuota::memory_limit_in_bytes())
+        );
         assert_eq!(cfg.snapshot_rlog_max_object_size, ReadableSize::gb(10));
+    }
+
+    #[test]
+    fn test_cpu_adaptive_defaults() {
+        let cases = [(3.0, 2, 1), (7.0, 2, 2), (15.0, 2, 4), (31.0, 4, 4)];
+        for (cpu_cores, compaction, snapshot_upload) in cases {
+            assert_eq!(
+                default_compaction_concurrency(cpu_cores),
+                compaction,
+                "CPU quota: {cpu_cores}"
+            );
+            assert_eq!(
+                default_snapshot_rlog_multipart_upload_concurrency(cpu_cores),
+                snapshot_upload,
+                "CPU quota: {cpu_cores}"
+            );
+        }
+
+        assert_eq!(default_compaction_concurrency(0.5), 2);
+        assert_eq!(default_compaction_concurrency(8.1), 2);
+        assert_eq!(default_compaction_concurrency(128.0), 4);
+        assert_eq!(default_snapshot_rlog_multipart_upload_concurrency(0.5), 1);
+        assert_eq!(default_snapshot_rlog_multipart_upload_concurrency(4.1), 1);
+        assert_eq!(default_snapshot_rlog_multipart_upload_concurrency(128.0), 4);
+    }
+
+    #[test]
+    fn test_memory_adaptive_rlog_soft_limit() {
+        for (memory_gib, expected_gib) in [(16, 2), (32, 2), (48, 3), (64, 4), (128, 4)] {
+            assert_eq!(
+                default_rlog_soft_memory_limit(memory_gib * ReadableSize::gb(1).0),
+                ReadableSize::gb(expected_gib),
+                "memory quota: {memory_gib} GiB"
+            );
+        }
+
+        assert_eq!(
+            default_rlog_soft_memory_limit(8 * ReadableSize::gb(1).0),
+            ReadableSize::gb(2)
+        );
     }
 
     #[test]

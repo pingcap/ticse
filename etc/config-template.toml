@@ -25,17 +25,19 @@
 # abort-on-panic = false
 
 ## Memory usage limit for the TiKV instance. Generally it's unnecessary to configure it
-## explicitly, in which case it will be set to 75% of total available system memory.
-## Considering the behavior of `block-cache.capacity`, it means 25% memory is reserved for
-## OS page cache.
+## explicitly, in which case it will be set to 75% of the process-visible memory quota.
+## This leaves 25% memory for the OS and page cache. A percentage block-cache capacity is
+## independent of this limit, so reducing the cache does not reduce memory available to other
+## TiKV components.
 ##
 ## It's still unnecessary to configure it for deploying multiple TiKV nodes on a single
-## physical machine. It will be calculated as `5/3 * block-cache.capacity`.
+## physical machine when an absolute block-cache capacity is used. In that case it will be
+## calculated as `15/7 * block-cache.capacity`.
 ##
 ## For different system memory capacity, the default memory quota will be:
-## * system=8G    block-cache=3.6G    memory-usage-limit=6G   page-cache=2G.
-## * system=16G   block-cache=7.2G    memory-usage-limit=12G  page-cache=4G
-## * system=32G   block-cache=14.4G   memory-usage-limit=24G  page-cache=8G
+## * system=8G    block-cache=2.8G    memory-usage-limit=6G   page-cache=2G.
+## * system=16G   block-cache=5.6G    memory-usage-limit=12G  page-cache=4G
+## * system=32G   block-cache=11.2G   memory-usage-limit=24G  page-cache=8G
 ##
 ## So how can `memory-usage-limit` influence TiKV? When a TiKV's memory usage almost reaches
 ## this threshold, it can squeeze some internal components (e.g. evicting cached Raft entries)
@@ -417,19 +419,17 @@
 ## is on.
 # shared = true
 
-## Size of the shared block cache. Normally it should be tuned to 30%-50% of system's total memory.
-## When the config is not set, it is decided by the sum of the following fields or their default
-## value:
-##   * rocksdb.defaultcf.block-cache-size or 25% of system's total memory
-##   * rocksdb.writecf.block-cache-size   or 15% of system's total memory
-##   * rocksdb.lockcf.block-cache-size    or  2% of system's total memory
-##   * raftdb.defaultcf.block-cache-size  or  2% of system's total memory
+## Size of the shared block cache. It accepts either an absolute size such as "8GiB" or a
+## percentage of the process-visible memory quota such as "20%". Percentage capacities are
+## resolved when the configuration is applied; an existing cache is not automatically resized
+## after a later cgroup quota change. Normally this setting should be tuned according to the
+## workload. To deploy multiple TiKV nodes without per-process memory quotas on a single physical
+## machine, configure an absolute size to avoid overcommitting memory.
+## Percentage values must be finite and between 0% and 100%, inclusive.
 ##
-## To deploy multiple TiKV nodes on a single physical machine, configure this parameter explicitly.
-## Otherwise, the OOM problem might occur in TiKV.
-##
-## If it's not set, 45% of available system memory will be used.
-# capacity = "1GB"
+## The default is 35% of the process-visible memory quota. The default memory-usage-limit
+## separately reserves 25% for the OS and page cache.
+# capacity = "35%"
 
 [storage.flow-control]
 ## Flow controller is used to throttle the write rate at scheduler level, aiming
@@ -1592,6 +1592,9 @@
 
 [import]
 ## Number of threads to handle RPC requests.
+## When omitted, the default restores the CPU core reserved for sidecars, then selects one
+## thread per nominal two-core tier, limited to [1, 8]. An explicitly configured value overrides
+## this default.
 # num-threads = 8
 
 ## Stream channel window size, stream will be blocked on channel full.

@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::with_prefix;
 use tikv_util::{
     box_err,
-    config::{ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize, cpu_tier_for_default_config},
     sys::{SysQuota, path_in_diff_mount_point},
     warn,
 };
@@ -84,21 +84,18 @@ const DISK_HANG_TIMEOUT_MIN: ReadableDuration = ReadableDuration::secs(30);
 /// memory.
 const NOTIFY_CAPACITY_DEF: usize = 262144;
 const RAFT_ENTRY_MAX_SIZE_DEFAULT: ReadableSize = ReadableSize::mb(16);
-// For example, a 16-core TiDB X machine reserves one core for sidecars,
-// leaving a 15-core quota for TiKV.
-const RESERVED_CPU_CORES: f64 = 1.0;
 
 fn default_aux_worker_count(cpu_quota: f64) -> usize {
-    ((cpu_quota + RESERVED_CPU_CORES) / 8.0).floor() as usize
+    cpu_tier_for_default_config(cpu_quota, 8)
 }
 
 fn default_schema_worker_count(cpu_quota: f64) -> usize {
-    (((cpu_quota + RESERVED_CPU_CORES) / 16.0).floor() as usize).max(1)
+    cpu_tier_for_default_config(cpu_quota, 16).max(1)
 }
 
 fn default_apply_batch_system(cpu_quota: f64) -> BatchSystemConfig {
     BatchSystemConfig {
-        pool_size: (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).max(2),
+        pool_size: cpu_tier_for_default_config(cpu_quota, 2).max(2),
         ..Default::default()
     }
 }
