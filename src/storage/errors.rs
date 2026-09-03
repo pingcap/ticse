@@ -12,7 +12,10 @@ use std::{
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use kvproto::{errorpb, kvrpcpb, kvrpcpb::ApiVersion};
 use thiserror::Error;
-use tikv_util::deadline::{DeadlineError, set_deadline_exceeded_busy_error};
+use tikv_util::{
+    deadline::{DeadlineError, set_deadline_exceeded_busy_error},
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 use txn_types::{KvPair, TimeStamp};
 
 use crate::storage::{
@@ -285,16 +288,18 @@ pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
         }
         Error(box ErrorInner::SchedTooBusy) => {
             let mut err = errorpb::Error::default();
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(SCHEDULER_IS_BUSY.to_owned());
-            err.set_server_is_busy(server_is_busy_err);
+            err.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::Scheduler,
+                SCHEDULER_IS_BUSY,
+            ));
             Some(err)
         }
         Error(box ErrorInner::GcWorkerTooBusy) => {
             let mut err = errorpb::Error::default();
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(GC_WORKER_IS_BUSY.to_owned());
-            err.set_server_is_busy(server_is_busy_err);
+            err.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::GcWorker,
+                GC_WORKER_IS_BUSY,
+            ));
             Some(err)
         }
         Error(box ErrorInner::Closed) => {
@@ -562,6 +567,18 @@ mod test {
     use kvproto::kvrpcpb::{LockUpgradeConflictReason, WriteConflictReason};
 
     use super::*;
+
+    #[test]
+    fn test_extract_region_error_server_is_busy() {
+        for (error, reason) in [
+            (ErrorInner::SchedTooBusy, SCHEDULER_IS_BUSY),
+            (ErrorInner::GcWorkerTooBusy, GC_WORKER_IS_BUSY),
+        ] {
+            let region_error = extract_region_error_from_error(&error.into()).unwrap();
+
+            assert_eq!(region_error.get_server_is_busy().reason, reason);
+        }
+    }
 
     #[test]
     fn test_extract_key_error_write_conflict() {

@@ -2814,7 +2814,7 @@ impl<'a> DagTest<'a> {
                     )
                     .await;
                     drop(mem_limiter_guard);
-                    res.map(|mut data| data.consume())
+                    res.map(|mut result| result.response.consume())
                 })
                 .await;
             GLOBAL_TRACKERS.remove(tracker);

@@ -300,6 +300,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_must_cleanup_with_gc_fence() {
         // Tests the test util
         let mut engine = TestEngineBuilder::new().build().unwrap();

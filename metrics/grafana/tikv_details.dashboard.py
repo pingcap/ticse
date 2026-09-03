@@ -709,15 +709,29 @@ def Errors() -> RowPanel:
             graph_panel(
                 title="Server is busy",
                 description="""
-Indicates occurrences of events that make the TiKV instance unavailable
-temporarily, such as Write Stall, Channel Full, Scheduler Busy, and Coprocessor
-Full""",
+Shows ServerIsBusy responses constructed for clients and subsystem pressure signals
+that can make a TiKV instance temporarily unavailable.""",
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_scheduler_too_busy_total",
+                            "tikv_server_is_busy_total",
+                            by_labels=["instance", "type"],
                         ),
-                        legend_format=r"scheduler-{{instance}}",
+                        legend_format=r"server-is-busy-{{instance}}-{{type}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_too_busy_total",
+                            by_labels=["instance", "type"],
+                        ),
+                        legend_format=r"scheduler-{{instance}}-{{type}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_unified_read_pool_rejected_tasks_total",
+                            by_labels=["instance", "name", "reason"],
+                        ),
+                        legend_format=r"read-pool-{{instance}}-{{name}}-{{reason}}",
                     ),
                     target(
                         expr=expr_sum_rate(
@@ -729,9 +743,12 @@ Full""",
                     target(
                         expr=expr_sum_rate(
                             "tikv_coprocessor_request_error",
-                            label_selectors=['type="full"'],
+                            label_selectors=[
+                                'reason=~"deadline_exceeded|max_pending_tasks_exceeded|cpu_throttled|memory_quota_exceeded|server_is_busy"'
+                            ],
+                            by_labels=["instance", "reason"],
                         ),
-                        legend_format=r"coprocessor-{{instance}}",
+                        legend_format=r"coprocessor-{{instance}}-{{reason}}",
                     ),
                     target(
                         expr=expr_avg(
@@ -3373,41 +3390,34 @@ def UnifiedReadPool() -> RowPanel:
     return layout.row_panel
 
 
-def YatpPool(
-    title: str,
-    pool_name_prefix: str,
-    running_task_metric: str,
-    running_task_metric_label: str,
-) -> RowPanel:
-    layout = Layout(title)
+def Yatp() -> RowPanel:
+    layout = Layout(title="YATP")
     layout.row(
         [
             graph_panel(
-                title="Time used by level",
-                description="The time used by each level in the yatp thread pool per second. Level 0 refers to small queries.",
+                title="Time Used by Level",
+                description="The execution time used by each level in YATP thread pools per second. Level 0 refers to small queries.",
                 yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "tikv_multilevel_level_elapsed",
-                            label_selectors=[f'name=~"{pool_name_prefix}.*"'],
-                            by_labels=["level"],
+                            by_labels=["name", "level"],
                         ),
                         additional_groupby=True,
                     ),
                 ],
             ),
             graph_panel(
-                title="Level 0 chance",
-                description="The chance that level 0 (small) tasks are scheduled in the yatp thread pool.",
+                title="Level 0 Chance",
+                description="The chance that level 0 (small) tasks are scheduled in YATP thread pools.",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
                 targets=[
                     target(
                         expr=expr_simple(
                             "tikv_multilevel_level0_chance",
-                            label_selectors=[f'name=~"{pool_name_prefix}.*"'],
                         ),
-                        legend_format="{{instance}}",
+                        legend_format="{{name}}-{{instance}}",
                     ),
                 ],
             ),
@@ -3415,26 +3425,21 @@ def YatpPool(
     )
     layout.row(
         [
-            graph_panel(
-                title="Running tasks",
-                description="The number of concurrently running tasks in the yatp thread pool.",
-                targets=[
-                    target(
-                        expr=expr_sum_aggr_over_time(
-                            running_task_metric,
-                            "avg",
-                            "1m",
-                            by_labels=[running_task_metric_label],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
+            graph_panel_histogram_quantiles(
+                title="Task Wait Duration",
+                description="Time a completed task spent waiting in a YATP thread pool.",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="tikv_yatp_task_wait_duration",
+                by_labels=["name"],
+                hide_count=True,
             ),
-            heatmap_panel(
-                title="Wait Duration",
-                y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
-                metric="tikv_yatp_pool_schedule_wait_duration_bucket",
-                label_selectors=[f'name=~"{pool_name_prefix}.*"'],
+            graph_panel_histogram_quantiles(
+                title="Task Execute Duration",
+                description="Total execution time across all polls of a completed YATP task.",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="tikv_yatp_task_exec_duration",
+                by_labels=["name"],
+                hide_count=True,
             ),
         ]
     )
@@ -3442,30 +3447,18 @@ def YatpPool(
         [
             graph_panel_histogram_quantiles(
                 title="Duration of One Time Slice",
-                description="Task execution time during one schedule.",
+                description="Execution time of a single YATP task poll at each level.",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="tikv_yatp_task_poll_duration",
-                label_selectors=[f'name=~"{pool_name_prefix}.*"'],
+                by_labels=["name", "level"],
                 hide_count=True,
             ),
-            graph_panel_histogram_quantiles(
-                title="Task Execute Duration",
-                description="Task total execution duration.",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
-                metric="tikv_yatp_task_exec_duration",
-                label_selectors=[f'name=~"{pool_name_prefix}.*"'],
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
             graph_panel_histogram_quantiles(
                 title="Task Schedule Times",
-                description="Task schedule number of times.",
+                description="Number of times a completed YATP task was polled before completion.",
                 yaxes=yaxes(left_format=UNITS.NONE_FORMAT, log_base=2),
                 metric="tikv_yatp_task_execute_times",
-                label_selectors=[f'name=~"{pool_name_prefix}.*"'],
+                by_labels=["name"],
                 hide_count=True,
             ),
         ]
@@ -3819,7 +3812,7 @@ def Scheduler() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_scheduler_too_busy_total",
-                            by_labels=["stage"],
+                            by_labels=["type"],
                         ),
                         additional_groupby=True,
                     ),
@@ -4162,14 +4155,6 @@ def GC() -> RowPanel:
                             by_labels=["task"],
                         ),
                         legend_format="failed-{{task}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gc_worker_too_busy",
-                            by_labels=[],
-                        ),
-                        legend_format="gcworker-too-busy",
                         additional_groupby=True,
                     ),
                 ],
@@ -4964,6 +4949,26 @@ def CoprocessorDetail() -> RowPanel:
                             "tikv_coprocessor_executor_count",
                             by_labels=["type"],
                         ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Copr Offload Reasons",
+                description="The QPS of remote execution decisions by primary reason: size/range eligibility, long-query or lazy-pattern eligibility, load-aware force thresholds, or CPU state",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_decision_total",
+                            label_selectors=['result="remote"'],
+                            by_labels=["reason"],
+                        ),
+                        legend_format="{{reason}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7234,7 +7239,7 @@ def CloudWorkerService() -> RowPanel:
             ),
             graph_panel(
                 title="Remote Requests Failures",
-                description="The number of remote requests that failed to acquire permit, by failure reason",
+                description="The number of remote requests that failed, by low-cardinality failure reason",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
@@ -7338,8 +7343,28 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Remote Copr Request Operations",
+                description="The QPS of completed remote coprocessor requests, including successful and failed outcomes, by top-level request type",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_requests_total",
+                            label_selectors=[
+                                'instance=~"$worker_instance"',
+                                'outcome=~"success|failure"',
+                            ],
+                            by_labels=["request_type"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{request_type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Remote Copr Response Size",
-                description="The size of remote coprocessor response",
+                description="The size of successful remote coprocessor responses",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -7374,70 +7399,40 @@ def CloudWorkerService() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Remote Copr Request Operations",
-                description="The qps of remote coprocessor requests",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_dag_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="dag",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_analyze_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="analyze",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_checksum_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="checksum",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(
         [
             graph_panel(
-                title="Remote Copr Processed Size",
-                description="The speed of remote coprocessor requests processed size",
+                title="Remote Copr Scan Bytes",
+                description="Processed and total bytes scanned by completed remote coprocessor requests",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_coprocessor_remote_processed_size",
+                            "tikv_worker_remote_cop_scan_bytes_total",
                             label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
+                            by_labels=["kind"],
                             skip_default_instance=True,
                         ),
-                        legend_format="processed",
+                        legend_format="{{kind}}",
                         additional_groupby=True,
                     ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Copr Scan Keys",
+                description="Processed and total keys scanned by completed remote coprocessor requests, split by request kind",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_coprocessor_remote_total_size",
+                            "tikv_worker_remote_cop_scan_keys_total",
                             label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
+                            by_labels=["request_kind", "kind"],
                             skip_default_instance=True,
                         ),
-                        legend_format="total",
+                        legend_format="{{request_kind}}-{{kind}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -10520,6 +10515,7 @@ dashboard = Dashboard(
         FlowControl(),
         Scheduler(),
         SchedulerWorkerPool(),
+        Yatp(),
         SchedulerCommands(),
         CoprocessorOverview(),
         CoprocessorDetail(),
