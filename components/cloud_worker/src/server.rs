@@ -84,6 +84,7 @@ use crate::{
     metrics::*,
     native_br::{self, NativeBrManager},
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
+    remote_cop_batch::handle_remote_coprocessor_batch,
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::{Permit, WorkerLimiter},
@@ -209,6 +210,7 @@ where
                                 .await
                         }
                         "/coprocessor" => handle_coprocessor(ctx, req).await,
+                        "/coprocessor/batch" => handle_remote_coprocessor_batch(ctx, req).await,
                         "/load_data" => handle_load_data(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         "/debug/pprof/profile" => {
@@ -592,7 +594,7 @@ async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Respo
 }
 
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
-const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Records one terminal outcome and its failure reason across fair execution
 /// and HTTP cancellation. OFF keeps its existing direct accounting.
@@ -1176,7 +1178,7 @@ fn set_topn_paging_size(
     false
 }
 
-fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
+pub(crate) fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
     parts
         .headers
         .get(DFS_REMOTE_CACHE_ADDR_HEADER)?
@@ -1250,7 +1252,7 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 //
 // TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
 // `coprocessor::Error`.
-fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
+pub(crate) fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     format!("{}", err).contains("strict file memory quota wait timeout")
 }
 
