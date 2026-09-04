@@ -4,6 +4,14 @@ services:
     # by a debug build because it enables an unauthenticated test endpoint.
     image: ${TIKV_COMPOSE_IMAGE:?set TIKV_COMPOSE_IMAGE to a local debug image}
     command: ["-ec", "mkdir -p /var/lib/tikv-worker /var/log/tikv-worker && exec /tikv-worker --config /etc/tikv-worker/classic-restore.toml --log-file /var/log/tikv-worker/tikv-worker.log"]
+    # Source access must come from PrepareTaskRequest. Keep ambient AWS values
+    # unusable while the explicit [dfs] target configuration remains valid.
+    environment:
+      AWS_ACCESS_KEY_ID: ambient-must-not-be-used
+      AWS_SECRET_ACCESS_KEY: ambient-must-not-be-used
+      AWS_ENDPOINT_URL: http://127.0.0.1:1
+      AWS_REGION: invalid-region-1
+      AWS_DEFAULT_REGION: invalid-region-1
     ports:
       - "127.0.0.1:${CLASSIC_RESTORE_WORKER_PORT:-19000}:19000"
     volumes:

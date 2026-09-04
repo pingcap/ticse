@@ -113,6 +113,14 @@ source: classic-restore-smoke/<unique-run>/...
 target: cse/...
 ```
 
+The Classic Restore override replaces only `tikv-worker`'s ambient AWS
+endpoint, credentials, and region with unusable sentinel values. The target DFS
+continues to use the explicit settings in
+`configs/tikv-worker-classic-restore.toml`, while source access must use the
+valid S3 settings carried by the JSON request. The smoke script verifies the
+sentinels are active before it sends the request, so a successful source
+download cannot be explained by ambient AWS fallback.
+
 The script waits for the one-shot MinIO bucket initializer, verifies that the
 Worker leaves no non-directory entries under either importer staging
 directory, and scans only the log lines appended during the request. It fails

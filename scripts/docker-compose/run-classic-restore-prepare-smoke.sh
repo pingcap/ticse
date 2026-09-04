@@ -89,6 +89,16 @@ for service in tikv-1 tikv-2 tikv-3 tikv-worker copr-worker; do
     fi
 done
 
+if ! compose exec -T tikv-worker sh -ec '
+    test "$AWS_ACCESS_KEY_ID" = ambient-must-not-be-used
+    test "$AWS_SECRET_ACCESS_KEY" = ambient-must-not-be-used
+    test "$AWS_ENDPOINT_URL" = http://127.0.0.1:1
+    test "$AWS_REGION" = invalid-region-1
+    test "$AWS_DEFAULT_REGION" = invalid-region-1
+'; then
+    die "tikv-worker ambient AWS sentinels are not active; recreate the Classic Restore stack"
+fi
+
 worker_url="http://127.0.0.1:${CLASSIC_RESTORE_WORKER_PORT}"
 curl -fsS "$worker_url/metrics" >/dev/null || die "tikv-worker metrics endpoint is unavailable"
 curl -fsS "$CLASSIC_RESTORE_COMPOSE_MINIO_ENDPOINT/minio/health/live" >/dev/null ||
@@ -123,7 +133,7 @@ fi
 pd_members="$(compose exec -T pd /pd-ctl -u http://pd:2379 member)" ||
     die "cannot query PD members"
 # Do not use jq for this uint64: jq's number representation can round a large
-# cluster ID before it reaches the protobuf fixture.
+# cluster ID before it reaches the JSON request fixture.
 cluster_id="$(
     printf '%s\n' "$pd_members" |
         sed -nE '/"cluster_id"[[:space:]]*:/ {
