@@ -28,7 +28,7 @@ use tikv::config::TikvConfig;
 use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
 
 const NODES_SIZE: usize = 3;
-const KEYSPACE_ID: u32 = 42;
+pub(super) const KEYSPACE_ID: u32 = 42;
 
 /// Test cluster context that owns all necessary resources.
 /// Fields are ordered to ensure correct destruction order - later fields drop
@@ -98,7 +98,11 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
 }
 
 /// Prepare SST data for a key range.
-fn prepare_sst_data(start: usize, end: usize, value_offset: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(super) fn prepare_sst_data(
+    start: usize,
+    end: usize,
+    value_offset: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
     let i_to_key = i_to_key_with_keyspace(KEYSPACE_ID);
     (start..end)
         .map(|i| (i_to_key(i), i_to_val(i + value_offset)))
@@ -106,7 +110,7 @@ fn prepare_sst_data(start: usize, end: usize, value_offset: usize) -> Vec<(Vec<u
 }
 
 /// Verify data correctness by reading and comparing values.
-fn verify_data(tikv_client: &mut crate::ClusterClient, kvs: &[(Vec<u8>, Vec<u8>)]) {
+pub(super) fn verify_data(tikv_client: &mut crate::ClusterClient, kvs: &[(Vec<u8>, Vec<u8>)]) {
     for (key, expected_val) in kvs {
         let (val, _) = tikv_client.must_get_key(key, tikv_util::time::Instant::now());
         assert_eq!(val, *expected_val);
@@ -155,7 +159,7 @@ fn check_and_assert_no_overlap(engine: &Engine, region_id: u64) {
 }
 
 // Helper: write SST via tikv-worker /write_sst endpoint
-fn write_sst(
+pub(super) fn write_sst(
     cluster: &test_cloud_server::ServerCluster,
     kvs: &[(Vec<u8>, Vec<u8>)],
     commit_ts: u64,
@@ -204,7 +208,7 @@ fn write_sst(
 }
 
 // Helper: ingest SST via TiKV status server /ingest_s3 endpoint
-fn ingest_sst(
+pub(super) fn ingest_sst(
     cluster: &test_cloud_server::ServerCluster,
     nodes: &[u16],
     sst_meta: &SstMeta,

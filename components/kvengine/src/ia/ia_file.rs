@@ -53,6 +53,7 @@ pub struct IaFile {
     pub(crate) table_meta_file: Arc<dyn File>,
     pub(crate) mgr: IaManager,
     pub(crate) from_ia_region: bool,
+    pub(crate) repack_required: bool,
 }
 
 impl fmt::Debug for IaFile {
@@ -160,11 +161,11 @@ impl IaFile {
             table_meta_file,
             mgr,
             from_ia_region,
+            repack_required: false,
         };
 
         match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
-            Some(segment_offsets) if segment_offsets.len() >= 2 => {
-                // Require at least two offsets to avoid out-of-bounds in align_to_segment.
+            Some(segment_offsets) if valid_cached_segment_offsets(&footer, segment_offsets) => {
                 PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
                 f.segment_offsets = segment_offsets
                     .iter()
@@ -176,8 +177,11 @@ impl IaFile {
                     "{} open for sst: invalid tiny meta segment offsets: {:?}",
                     id, segment_offsets
                 );
-                debug_assert!(false);
                 f.generate_segment_offsets_for_sst(&footer)?;
+                f.repack_required = true;
+                crate::metrics::META_PACK_ACTION_COUNTER_VEC
+                    .regenerated_ia_offsets
+                    .inc();
             }
             None => {
                 f.generate_segment_offsets_for_sst(&footer)?;
@@ -249,6 +253,7 @@ impl IaFile {
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
+            repack_required: false,
         };
 
         // Generate segment offsets.
@@ -318,6 +323,7 @@ impl IaFile {
             table_meta_file,
             mgr,
             from_ia_region,
+            repack_required: false,
         };
 
         debug!("{} ia open for vector: {:?}", id, f);
@@ -350,6 +356,7 @@ impl IaFile {
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
+            repack_required: false,
         };
 
         // A correct table_meta_off must be set before feed into PackedFile, otherwise
@@ -394,6 +401,7 @@ impl IaFile {
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
+            repack_required: false,
         };
 
         // A correct table_meta_off must be set before feed into DedicatedFile,
@@ -441,6 +449,7 @@ impl IaFile {
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
+            repack_required: false,
         };
 
         let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
@@ -622,6 +631,16 @@ impl IaFile {
         };
         Ok((sliced, source))
     }
+}
+
+fn valid_cached_segment_offsets(footer: &sstable::Footer, offsets: &[u32]) -> bool {
+    let endpoint = footer.meta_offset();
+    offsets.len() >= 2
+        && offsets.first() == Some(&0)
+        && offsets.last() == Some(&endpoint)
+        && offsets.windows(2).all(|pair| pair[0] < pair[1])
+        && offsets.iter().all(|offset| *offset <= endpoint)
+        && (footer.old_data_len() == 0 || offsets.binary_search(&footer.old_data_offset).is_ok())
 }
 
 #[async_trait]

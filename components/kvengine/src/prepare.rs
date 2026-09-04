@@ -40,7 +40,7 @@ use crate::{
     },
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
     meta::FileMeta,
-    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC},
+    metrics::{ENGINE_LEVEL_WRITE_VEC, META_PACK_ACTION_COUNTER_VEC, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, Error as TableError,
         file::{FdCache, File, InMemFile, LocalFile},
@@ -491,14 +491,7 @@ impl EngineCore {
                 }
             };
 
-            let tiny_meta = meta_pack_reader
-                .as_ref()
-                .and_then(|reader| reader.get(id))
-                .map(|tm| tm.try_convert_to(fm.file_type))
-                .inspect(|_| {
-                    PREPARE_COUNTER_VEC.tiny_meta_hit.inc();
-                })
-                .unwrap_or_default();
+            let mut tiny_meta = lookup_tiny_meta(meta_pack_reader, id, fm);
 
             // Try open local file first.
             let mut table_meta_file = None;
@@ -510,12 +503,23 @@ impl EngineCore {
                         Arc::new(f) as _
                     })
                 }
-                FilePrepareType::Ia => self
-                    .try_open_local_ia_file(tag, id, fm, use_direct_io, &tiny_meta)?
-                    .map(|f| {
+                FilePrepareType::Ia => {
+                    let local = retry_cached_local_ia_open(&tiny_meta, |meta| {
+                        self.try_open_local_ia_file(tag, id, fm, use_direct_io, meta)
+                    })?;
+                    match local {
+                        LocalIaOpen::Miss => None,
+                        LocalIaOpen::Cached(file) => Some(file),
+                        LocalIaOpen::Uncached(file) => {
+                            tiny_meta = TypedTinyMeta::None;
+                            Some(file)
+                        }
+                    }
+                    .map(|file| {
                         PREPARE_COUNTER_VEC.local_ia_files.inc();
-                        Arc::new(f) as _
-                    }),
+                        Arc::new(file) as _
+                    })
+                }
                 FilePrepareType::AutoIa(spec) => {
                     let (ia_auto_f, table_meta_f) = self.try_open_local_auto_ia_file(
                         tag,
@@ -1548,6 +1552,43 @@ enum PreparedFileResult {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LocalIaOpen<T> {
+    Miss,
+    Cached(T),
+    Uncached(T),
+}
+
+fn retry_cached_local_ia_open<T>(
+    tiny_meta: &TypedTinyMeta,
+    mut open: impl FnMut(&TypedTinyMeta) -> Result<Option<T>>,
+) -> Result<LocalIaOpen<T>> {
+    match open(tiny_meta)? {
+        Some(file) => return Ok(LocalIaOpen::Cached(file)),
+        None if !matches!(tiny_meta, TypedTinyMeta::Sst(_)) => {
+            return Ok(LocalIaOpen::Miss);
+        }
+        None => {}
+    }
+    META_PACK_ACTION_COUNTER_VEC.uncached_retry.inc();
+    Ok(match open(&TypedTinyMeta::None)? {
+        Some(file) => LocalIaOpen::Uncached(file),
+        None => LocalIaOpen::Miss,
+    })
+}
+
+fn lookup_tiny_meta(
+    reader: Option<&MetaPackReader>,
+    file_id: u64,
+    file_meta: &FileMeta,
+) -> TypedTinyMeta {
+    let Some(meta) = reader.and_then(|reader| reader.get(file_id)) else {
+        return TypedTinyMeta::None;
+    };
+    PREPARE_COUNTER_VEC.tiny_meta_hit.inc();
+    meta.try_convert_to(file_meta)
+}
+
 struct LoadRemoteResult {
     id: u64,
     fm: FileMeta,
@@ -1560,7 +1601,13 @@ struct LoadRemoteResult {
 mod tests {
     #[cfg(feature = "failpoints")]
     use std::time::Duration;
-    use std::{str::FromStr, sync::Arc};
+    use std::{
+        str::FromStr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use bytes::Bytes;
     use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, FieldTypeTp};
@@ -1568,10 +1615,369 @@ mod tests {
     use super::*;
     #[cfg(feature = "failpoints")]
     use crate::limiter::DfsLoadLimiter;
-    use crate::table::{
-        columnar::{new_common_handle_column_info, new_version_column_info},
-        schema_file::{Schema, SchemaBuf, build_schema_file},
+    use crate::{
+        ia::{
+            manager::{IaManager, QueueOptions},
+            util::{IaCapacity, IaManagerOptionsBuilder},
+        },
+        metrics::META_PACK_ACTION_COUNTER_TEST_LOCK,
+        table::{
+            InnerKey, Value,
+            columnar::{new_common_handle_column_info, new_version_column_info},
+            schema_file::{Schema, SchemaBuf, build_schema_file},
+            sstable::{
+                BlockCache, Footer, SsTable, builder::FOOTER_SIZE,
+                test_util::new_table_builder_for_test,
+            },
+            tiny_meta::{MetaPackReader, SstTinyMeta, TinyMeta},
+        },
     };
+
+    fn cached_sst_tiny_meta(file_id: u64) -> TypedTinyMeta {
+        TypedTinyMeta::Sst(SstTinyMeta {
+            inner: Arc::new(TinyMeta {
+                file_id,
+                footer_and_properties: Bytes::new(),
+                segment_offsets: None,
+            }),
+            footer: Footer::default(),
+        })
+    }
+
+    #[test]
+    fn test_cached_local_ia_none_retries_once_without_tiny_meta() {
+        let _guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let tiny_meta = cached_sst_tiny_meta(1);
+        let mut attempts = Vec::new();
+
+        let result = retry_cached_local_ia_open(&tiny_meta, |meta| {
+            attempts.push(matches!(meta, TypedTinyMeta::Sst(_)));
+            Ok((attempts.len() == 2).then_some("physical"))
+        })
+        .unwrap();
+
+        assert_eq!(result, LocalIaOpen::Uncached("physical"));
+        assert_eq!(attempts, [true, false]);
+    }
+
+    #[test]
+    fn test_tiny_meta_hit_counts_raw_lookup_before_semantic_rejection() {
+        let _guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let reader = MetaPackReader::from_tiny_meta(TinyMeta {
+            file_id: 3,
+            footer_and_properties: Bytes::new(),
+            segment_offsets: None,
+        });
+        let file_meta = FileMeta {
+            file_type: FileType::Blob,
+            ..Default::default()
+        };
+        let hits_before = PREPARE_COUNTER_VEC.tiny_meta_hit.get();
+
+        let result = lookup_tiny_meta(Some(&reader), 3, &file_meta);
+
+        assert!(matches!(result, TypedTinyMeta::None));
+        assert_eq!(PREPARE_COUNTER_VEC.tiny_meta_hit.get(), hits_before + 1);
+    }
+
+    #[test]
+    fn test_load_tables_by_ids_retries_cached_ia_locally_before_remote() {
+        let _guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_id = 10;
+        let (table_data, file_meta, tiny_meta) = build_prepare_sst(file_id);
+        let mut physical_footer = Footer::default();
+        physical_footer.unmarshal(&table_data[table_data.len() - FOOTER_SIZE..]);
+        let dfs = Arc::new(CountingDfs::new(table_data.clone()));
+        let engine = new_ia_engine(&temp_dir, dfs.clone());
+        engine
+            .write_local_file_if_not_exists(file_id, table_data, FileType::Sst)
+            .unwrap();
+        let reader = MetaPackReader::from_tiny_meta(tiny_meta);
+        let mut files = HashMap::default();
+        files.insert(file_id, file_meta);
+        let mut change_set = ChangeSet::new(kvenginepb::ChangeSet::default());
+        let tag = ShardTag::new(engine.get_engine_id(), IdVer::new(1, 1));
+        let retries_before = META_PACK_ACTION_COUNTER_VEC.uncached_retry.get();
+
+        engine
+            .load_tables_by_ids(
+                tag,
+                1,
+                1,
+                &files,
+                &mut change_set,
+                false,
+                FilePrepareType::Ia,
+                EncryptionState::Disabled,
+                Some(&reader),
+            )
+            .unwrap();
+
+        let installed = change_set.ln_tables.get(&file_id).unwrap();
+        assert_eq!(dfs.reads(), 0);
+        let mut owned_value = vec![];
+        let value = installed.get(
+            InnerKey::from_inner_buf(b"key"),
+            u64::MAX,
+            farmhash::fingerprint64(b"key"),
+            &mut owned_value,
+            1,
+        );
+
+        assert_eq!(installed.footer(), physical_footer);
+        assert_eq!(value.get_value(), b"value");
+        assert_eq!(dfs.reads(), 1);
+        assert_eq!(
+            META_PACK_ACTION_COUNTER_VEC.uncached_retry.get(),
+            retries_before + 1
+        );
+    }
+
+    #[test]
+    fn test_load_tables_by_ids_uses_remote_after_two_local_ia_misses() {
+        let _guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_id = 11;
+        let (table_data, file_meta, tiny_meta) = build_prepare_sst(file_id);
+        let dfs = Arc::new(CountingDfs::new(table_data));
+        let engine = new_ia_engine(&temp_dir, dfs.clone());
+        let reader = MetaPackReader::from_tiny_meta(tiny_meta);
+        let mut files = HashMap::default();
+        files.insert(file_id, file_meta);
+        let mut change_set = ChangeSet::new(kvenginepb::ChangeSet::default());
+        let tag = ShardTag::new(engine.get_engine_id(), IdVer::new(1, 1));
+
+        engine
+            .load_tables_by_ids(
+                tag,
+                1,
+                1,
+                &files,
+                &mut change_set,
+                false,
+                FilePrepareType::Ia,
+                EncryptionState::Disabled,
+                Some(&reader),
+            )
+            .unwrap();
+
+        assert!(change_set.ln_tables.contains_key(&file_id));
+        assert_eq!(dfs.reads(), 1);
+    }
+
+    fn build_prepare_sst(file_id: u64) -> (Bytes, FileMeta, TinyMeta) {
+        let mut builder = new_table_builder_for_test(file_id);
+        let value_buf = Value::encode_buf(0, &[0], 0, b"value");
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key"),
+                &Value::decode(&value_buf),
+                None,
+            )
+            .unwrap();
+        let mut data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut data).unwrap();
+        let table_data = Bytes::from(data);
+        let table = SsTable::new(
+            Arc::new(InMemFile::new(file_id, table_data.clone())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let footer_offset = table_data.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&table_data[footer_offset..]);
+        let properties_offset = footer.properties_offset as usize;
+        let mut footer_and_properties = table_data[properties_offset..].to_vec();
+        footer.properties_offset += 1;
+        footer_and_properties.truncate(footer_and_properties.len() - FOOTER_SIZE);
+        footer.marshal(&mut footer_and_properties);
+        let file_meta = FileMeta {
+            cf: 0,
+            level: 1,
+            file_type: FileType::Sst,
+            smallest: Bytes::copy_from_slice(table.smallest().as_ref()),
+            biggest: Bytes::copy_from_slice(table.biggest().as_ref()),
+            table_meta_off: footer.meta_offset(),
+            ..Default::default()
+        };
+        let tiny_meta = TinyMeta {
+            file_id,
+            footer_and_properties: footer_and_properties.into(),
+            segment_offsets: None,
+        };
+        (table_data, file_meta, tiny_meta)
+    }
+
+    fn new_ia_engine(temp_dir: &tempfile::TempDir, dfs: Arc<CountingDfs>) -> EngineCore {
+        let local_dir = temp_dir.path().join("local");
+        let meta_dir = temp_dir.path().join("meta");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&meta_dir).unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![local_dir];
+        let opts = Arc::new(opts);
+        let limiter = DfsLoadLimiter::new(&KvEngineConfig::default(), &opts);
+        let mut engine = EngineCore::new_for_test(dfs.clone(), limiter, opts);
+        let ia_options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1 << 20,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1 << 20,
+                },
+            })
+            .segment_size(4096)
+            .dfs_concurrency(1, 1)
+            .build()
+            .unwrap();
+        let ia_runtime = tokio::runtime::Runtime::new().unwrap();
+        let ia_manager = IaManager::new(ia_options, dfs, None, ia_runtime.into()).unwrap();
+        engine.ia_ctx = IaCtx::Enabled(ia_manager, Arc::new(vec![meta_dir]));
+        engine
+    }
+
+    struct CountingDfs {
+        data: Bytes,
+        reads: AtomicUsize,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    impl CountingDfs {
+        fn new(data: Bytes) -> Self {
+            Self {
+                data,
+                reads: AtomicUsize::new(0),
+                runtime: tokio::runtime::Runtime::new().unwrap(),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dfs::Dfs for CountingDfs {
+        fn get_prefix(&self) -> String {
+            "counting_dfs".to_owned()
+        }
+
+        async fn size(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        async fn read_file(&self, _file_id: u64, opts: dfs::Options) -> dfs::Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self.data.slice(opts.start_off as usize..))
+        }
+
+        async fn exists(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<bool> {
+            Ok(true)
+        }
+
+        async fn create(
+            &self,
+            _file_id: u64,
+            _data: Bytes,
+            _opts: dfs::Options,
+        ) -> dfs::Result<()> {
+            Ok(())
+        }
+
+        async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: dfs::Options) {}
+
+        async fn permanently_remove(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<()> {
+            Ok(())
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            &self.runtime
+        }
+    }
+
+    #[test]
+    fn test_cached_local_ia_error_is_not_retried() {
+        let tiny_meta = cached_sst_tiny_meta(2);
+        let mut attempts = 0;
+
+        let result: Result<LocalIaOpen<()>> = retry_cached_local_ia_open(&tiny_meta, |_| {
+            attempts += 1;
+            Err(Error::ApplyChangeSet("cached open failed".to_owned()))
+        });
+
+        assert!(matches!(result, Err(Error::ApplyChangeSet(_))));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn test_cached_local_ia_success_reports_cached_metadata() {
+        let tiny_meta = cached_sst_tiny_meta(3);
+        let mut attempts = 0;
+
+        let result = retry_cached_local_ia_open(&tiny_meta, |_| {
+            attempts += 1;
+            Ok(Some("cached"))
+        })
+        .unwrap();
+
+        assert_eq!(result, LocalIaOpen::Cached("cached"));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn test_cached_local_ia_second_none_reports_miss() {
+        let _guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let tiny_meta = cached_sst_tiny_meta(4);
+        let mut attempts = 0;
+
+        let result = retry_cached_local_ia_open(&tiny_meta, |_| {
+            attempts += 1;
+            Ok(None::<()>)
+        })
+        .unwrap();
+
+        assert_eq!(result, LocalIaOpen::Miss);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn test_cached_local_ia_second_error_is_propagated() {
+        let _guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let tiny_meta = cached_sst_tiny_meta(5);
+        let mut attempts = 0;
+
+        let result: Result<LocalIaOpen<()>> = retry_cached_local_ia_open(&tiny_meta, |_| {
+            attempts += 1;
+            if attempts == 1 {
+                Ok(None)
+            } else {
+                Err(Error::ApplyChangeSet("uncached open failed".to_owned()))
+            }
+        });
+
+        assert!(matches!(result, Err(Error::ApplyChangeSet(_))));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn test_uncached_local_ia_none_preserves_remote_fallback_policy() {
+        let mut attempts = 0;
+
+        let result = retry_cached_local_ia_open(&TypedTinyMeta::None, |meta| {
+            attempts += 1;
+            assert!(matches!(meta, TypedTinyMeta::None));
+            Ok(None::<()>)
+        })
+        .unwrap();
+
+        assert_eq!(result, LocalIaOpen::Miss);
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn test_tmp_file_path() {

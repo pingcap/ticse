@@ -9,6 +9,10 @@ use prometheus_static_metric::*;
 
 use crate::*;
 
+#[cfg(test)]
+pub(crate) static META_PACK_ACTION_COUNTER_TEST_LOCK: std::sync::Mutex<()> =
+    std::sync::Mutex::new(());
+
 pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
     let kv_all_shard_stats = kv_engine.get_all_shard_stats();
     Engine::update_region_huge_table_bytes_metrics(
@@ -778,6 +782,7 @@ make_static_metric! {
         remote_ia_files,
         remote_auto_ia_files,
         tiny_meta_hit,
+        tiny_meta_used,
         tiny_meta_segment_offsets_hit,
         load_parent_shards,
         load_shards,
@@ -790,6 +795,13 @@ make_static_metric! {
     pub label_enum MetaPackActionMetric {
         pack,
         compact,
+        reader_limit_rejection,
+        pending_count_drop,
+        pending_byte_drop,
+        read_only_transition,
+        uncached_retry,
+        regenerated_ia_offsets,
+        corrected_record_repack,
     }
 
     pub struct MetaPackActionCounterVec: IntCounter {
@@ -816,6 +828,16 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+    pub static ref META_PACKER_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_meta_packer_bytes",
+        "Current size of the meta pack file in bytes",
+    )
+    .unwrap();
+    pub static ref META_PACKER_PENDING_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_meta_packer_pending_bytes",
+        "Encoded bytes currently admitted to the meta pack writer queue",
     )
     .unwrap();
     pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(

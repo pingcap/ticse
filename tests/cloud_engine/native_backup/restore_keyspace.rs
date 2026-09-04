@@ -1,16 +1,18 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use kvengine::{
-    KvEnginePerKeyspaceConfig, WRITE_CF,
+    Engine, KvEnginePerKeyspaceConfig, WRITE_CF,
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
+    metrics::PREPARE_COUNTER_VEC,
     table::{
         file::InMemFile,
         schema_file::{SchemaFile, build_schema_file, schema_from_table_info},
+        tiny_meta::MetaPackReader,
     },
 };
 use kvproto::{kvrpcpb, metapb};
@@ -127,8 +129,8 @@ fn put_raw_kv_pairs(
     client.kv_mutate(mutations).unwrap();
 }
 
-#[test]
-fn test_restore_keyspace() {
+#[rstest]
+fn test_restore_keyspace(#[values(false, true)] meta_pack_enabled: bool) {
     let loop_count = std::env::var("LOOP")
         .unwrap_or_default()
         .parse::<usize>()
@@ -141,12 +143,14 @@ fn test_restore_keyspace() {
     test_restore_keyspace_opt(TestRestoreKeyspaceOptions {
         loop_count,
         target_regions,
+        meta_pack_enabled,
     });
 }
 
 struct TestRestoreKeyspaceOptions {
     loop_count: usize,
     target_regions: usize,
+    meta_pack_enabled: bool,
 }
 
 impl Default for TestRestoreKeyspaceOptions {
@@ -154,6 +158,7 @@ impl Default for TestRestoreKeyspaceOptions {
         TestRestoreKeyspaceOptions {
             loop_count: DEFAULT_LOOP_COUNT,
             target_regions: DEFAULT_TARGET_REGIONS,
+            meta_pack_enabled: false,
         }
     }
 }
@@ -186,6 +191,7 @@ fn test_restore_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.lightweight_backup = true;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
             conf.memory.enable_heap_profiling = false;
+            conf.kvengine.meta_pack.enabled = options.meta_pack_enabled;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1173,8 +1179,8 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
     oss.shutdown();
 }
 
-#[test]
-fn test_restore_keyspace_restore_on_restore() {
+#[rstest]
+fn test_restore_keyspace_restore_on_restore(#[values(false, true)] meta_pack_enabled: bool) {
     test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const SPLIT_KEY: usize = 100;
@@ -1193,6 +1199,7 @@ fn test_restore_keyspace_restore_on_restore() {
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
         conf.rfengine.lightweight_backup = true;
         conf.memory.enable_heap_profiling = false;
+        conf.kvengine.meta_pack.enabled = meta_pack_enabled;
     });
     cluster.wait_region_replicated(&[], 3);
 
@@ -2070,6 +2077,23 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32, expect_blob_file: b
     client.put_kv(2020..2048, &i_to_key, i_to_val(BASIC_DATA_LEN));
 }
 
+fn keyspace_sst_file_ids(engine: &Engine, keyspace_id: u32) -> Vec<u64> {
+    let mut file_ids = engine
+        .get_all_shard_id_vers()
+        .into_iter()
+        .filter_map(|id_ver| engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok())
+        .filter(|shard| shard.range.keyspace_id == keyspace_id)
+        .flat_map(|shard| shard.get_all_sst_files())
+        .collect::<Vec<_>>();
+    file_ids.sort_unstable();
+    file_ids.dedup();
+    file_ids
+}
+
+fn meta_pack_path(cluster: &ServerCluster, node_id: u16) -> std::path::PathBuf {
+    Path::new(&cluster.get_node_config(node_id).storage.data_dir).join("metas.pack")
+}
+
 #[fixture]
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -2122,14 +2146,19 @@ fn test_restore_packed_backup(
     #[case] backup_type: BackupType,
     #[case] target_keyspace: u32,
     #[case] copy_to_elsewhere: bool,
+    #[values(false, true)] meta_pack_enabled: bool,
     runtime: Runtime,
     dfs: TestDfs,
 ) {
     run_test_restore_packed_backup(
-        backup_type,
-        target_keyspace,
-        copy_to_elsewhere,
-        false,
+        PackedRestoreOptions {
+            backup_type,
+            target_keyspace,
+            copy_to_elsewhere,
+            enable_cmek: false,
+            meta_pack_enabled,
+            verify_provenance: false,
+        },
         runtime,
         dfs,
     );
@@ -2137,24 +2166,67 @@ fn test_restore_packed_backup(
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, false, true, runtime, dfs);
+    run_test_restore_packed_backup(
+        PackedRestoreOptions {
+            backup_type: BackupType::Lightweight,
+            target_keyspace: 2,
+            copy_to_elsewhere: false,
+            enable_cmek: true,
+            meta_pack_enabled: false,
+            verify_provenance: false,
+        },
+        runtime,
+        dfs,
+    );
 }
 
-fn run_test_restore_packed_backup(
+#[rstest]
+fn test_restore_meta_pack_provenance(runtime: Runtime, dfs: TestDfs) {
+    run_test_restore_packed_backup(
+        PackedRestoreOptions {
+            backup_type: BackupType::Lightweight,
+            target_keyspace: 2,
+            copy_to_elsewhere: false,
+            enable_cmek: false,
+            meta_pack_enabled: true,
+            verify_provenance: true,
+        },
+        runtime,
+        dfs,
+    );
+}
+
+struct PackedRestoreOptions {
     backup_type: BackupType,
     target_keyspace: u32,
     copy_to_elsewhere: bool,
     enable_cmek: bool,
+    meta_pack_enabled: bool,
+    verify_provenance: bool,
+}
+
+fn run_test_restore_packed_backup(
+    options: PackedRestoreOptions,
     runtime: Runtime,
     mut dfs: TestDfs,
 ) {
     use uuid::Uuid;
+
+    let PackedRestoreOptions {
+        backup_type,
+        target_keyspace,
+        copy_to_elsewhere,
+        enable_cmek,
+        meta_pack_enabled,
+        verify_provenance,
+    } = options;
 
     info!("Running case test_restore_packed_backup";
         "backup_type" => ?backup_type,
         "target_keyspace" => target_keyspace,
         "copied_to_elsewhere" => copy_to_elsewhere,
         "enable_cmek" => enable_cmek,
+        "meta_pack_enabled" => meta_pack_enabled,
     );
     const KEYSPACE_ID: u32 = 1;
 
@@ -2178,6 +2250,7 @@ fn run_test_restore_packed_backup(
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
+        conf.kvengine.meta_pack.enabled = meta_pack_enabled;
         conf.kvengine
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
@@ -2211,10 +2284,11 @@ fn run_test_restore_packed_backup(
         skip_keyspace_meta: true,
         ..Default::default()
     };
+    let backup_name = generate_backup_name();
     let (path, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         backup_type,
-        "".to_owned(),
+        backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
         None,
@@ -2222,6 +2296,65 @@ fn run_test_restore_packed_backup(
     .expect("backup::backup_cluster");
     let mut ref_store = client.dump_ref_store();
     client.del_kv(0..2048, i_to_key);
+
+    let provenance_pack = if verify_provenance {
+        // Restore in place so the backup's original SST IDs remain authoritative.
+        restore_keyspace::restore_keyspace(
+            KEYSPACE_ID,
+            KEYSPACE_ID,
+            &backup_name,
+            None,
+            s3fs.clone(),
+            RestoreConfig::default_for_test(),
+            cluster.get_pd_client(),
+            None,
+            &runtime,
+            None,
+            None,
+            Arc::new(DummyStepReporter::default()),
+            None,
+            None,
+        )
+        .unwrap();
+        client
+            .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
+            .unwrap();
+
+        // Reopen one store and prove a still-referenced ID consumes its packed record.
+        let (node_id, referenced_ids) = cluster
+            .get_nodes()
+            .into_iter()
+            .find_map(|node_id| {
+                let file_ids = keyspace_sst_file_ids(&cluster.get_kvengine(node_id), KEYSPACE_ID);
+                (!file_ids.is_empty()).then_some((node_id, file_ids))
+            })
+            .expect("restored keyspace should reference an SST");
+        cluster.stop_node(node_id);
+        let pack_path = meta_pack_path(&cluster, node_id);
+        let pack_reader = MetaPackReader::open(&pack_path, false).unwrap();
+        let preserved_id = referenced_ids
+            .iter()
+            .copied()
+            .find(|file_id| pack_reader.get(*file_id).is_some())
+            .expect("a restored referenced SST should have a packed record");
+        let pack_bytes = std::fs::read(&pack_path).unwrap();
+        let hits_before = PREPARE_COUNTER_VEC.tiny_meta_hit.get();
+        cluster.start_node(node_id, |_, conf| {
+            conf.kvengine.meta_pack.enabled = true;
+        });
+        cluster.wait_region_replicated(&[], 3);
+        must_wait(
+            || PREPARE_COUNTER_VEC.tiny_meta_hit.get() > hits_before,
+            10,
+            || format!("packed metadata for restored SST {preserved_id} was not consumed"),
+        );
+        client
+            .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
+            .unwrap();
+        Some((pack_bytes, preserved_id))
+    } else {
+        None
+    };
 
     let work_dir = TempDir::new().unwrap();
 
@@ -2293,6 +2426,7 @@ fn run_test_restore_packed_backup(
             conf.rfengine.lightweight_backup = true;
             conf.raft_store.enable_inner_key_offset = true;
             conf.security = security_conf.clone();
+            conf.kvengine.meta_pack.enabled = meta_pack_enabled;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -2343,6 +2477,44 @@ fn run_test_restore_packed_backup(
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
         .unwrap();
+
+    if let Some((source_pack, preserved_id)) = provenance_pack {
+        // Seed a target store with only source-ID records. Unpack remaps SST IDs,
+        // so every restored target reference must miss this otherwise valid pack.
+        let (node_id, remapped_ids) = cluster
+            .get_nodes()
+            .into_iter()
+            .find_map(|node_id| {
+                let file_ids =
+                    keyspace_sst_file_ids(&cluster.get_kvengine(node_id), target_keyspace);
+                (!file_ids.is_empty()).then_some((node_id, file_ids))
+            })
+            .expect("restored target keyspace should reference an SST");
+        let before_restart = keyspace_sst_file_ids(&cluster.get_kvengine(node_id), target_keyspace);
+        cluster.stop_node(node_id);
+        let pack_path = meta_pack_path(&cluster, node_id);
+        std::fs::write(&pack_path, source_pack).unwrap();
+        let source_reader = MetaPackReader::open(&pack_path, false).unwrap();
+        assert!(source_reader.get(preserved_id).is_some());
+        assert!(
+            remapped_ids
+                .iter()
+                .all(|file_id| source_reader.get(*file_id).is_none()),
+            "remapped target IDs must not consume source-ID packed records"
+        );
+
+        cluster.start_node(node_id, |_, conf| {
+            conf.kvengine.meta_pack.enabled = true;
+        });
+        cluster.wait_region_replicated(&[], 3);
+        assert_eq!(
+            keyspace_sst_file_ids(&cluster.get_kvengine(node_id), target_keyspace),
+            before_restart
+        );
+        client
+            .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
+            .unwrap();
+    }
     if enable_cmek {
         assert_test_cmek(cluster.get_pd_client().as_ref(), target_keyspace);
     }

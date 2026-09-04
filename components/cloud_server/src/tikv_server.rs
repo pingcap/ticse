@@ -38,11 +38,12 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    IoContext, KvEngineConfig,
+    IoContext, KvEngineConfig, MetaPackInitErrorKind,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
+    table::tiny_meta::MetaPacker,
 };
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
@@ -155,6 +156,32 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
+enum MetaPackStartupState {
+    Disabled,
+    Ready(MetaPacker),
+    InitFailed(kvengine::Error),
+}
+
+enum MetaPackStartupResult {
+    Disabled,
+    Active,
+    InitFailed(MetaPackInitErrorKind),
+    WriterStartError,
+}
+
+const fn meta_pack_startup_outcome(result: MetaPackStartupResult) -> &'static str {
+    match result {
+        MetaPackStartupResult::Disabled => "disabled",
+        MetaPackStartupResult::Active => "active",
+        MetaPackStartupResult::InitFailed(MetaPackInitErrorKind::UnsafeFile) => {
+            "skipped_unsafe_file"
+        }
+        MetaPackStartupResult::InitFailed(MetaPackInitErrorKind::Limit) => "skipped_limit",
+        MetaPackStartupResult::InitFailed(MetaPackInitErrorKind::OpenIo) => "skipped_open_error",
+        MetaPackStartupResult::WriterStartError => "writer_start_error",
+    }
+}
 
 /// Startup-fixed compatibility runtime for admission mechanisms that predate
 /// read-pool keyspace fairness.
@@ -279,6 +306,7 @@ pub struct TikvServer {
     coprocessor_host: Option<CoprocessorHost>,
     to_stop: Vec<Box<dyn Stop>>,
     lock_files: Vec<File>,
+    meta_pack_startup: MetaPackStartupState,
     concurrency_manager: ConcurrencyManager,
     env: Arc<Environment>,
     // is Some when config.cdc.enable.
@@ -414,8 +442,9 @@ impl TikvServer {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
     ) -> TikvServer {
-        // Initialize and check config
-        let cfg_controller = Self::init_config(config);
+        let store_path = Self::prepare_root(&config);
+        let lock_files = Self::acquire_root_locks(&config, &store_path);
+        let cfg_controller = Self::init_config_after_root_prepared(config);
         let mut config = cfg_controller.get_current();
         report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
@@ -431,7 +460,7 @@ impl TikvServer {
             .block_on(config.security.new_master_key())
             .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
         let engine_init_instant = std::time::Instant::now();
-        let raw_engines = Self::init_raw_engines(
+        let (raw_engines, meta_pack_startup) = Self::init_raw_engines(
             pd_client.clone(),
             &config,
             dfs.clone(),
@@ -449,8 +478,6 @@ impl TikvServer {
                 std::thread::sleep(delay);
             }
         }
-
-        let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         config
             .raft_store
@@ -597,7 +624,8 @@ impl TikvServer {
             region_info_accessor,
             coprocessor_host,
             to_stop,
-            lock_files: vec![],
+            lock_files,
+            meta_pack_startup,
             concurrency_manager,
             env,
             check_leader_worker,
@@ -619,8 +647,6 @@ impl TikvServer {
         let high_water = (self.config.memory_usage_high_water * memory_limit as f64) as u64;
         register_memory_usage_high_water(high_water);
 
-        self.check_conflict_addr();
-        self.init_fs();
         self.init_yatp();
         let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
         self.init_raftkv(&store_meta);
@@ -630,6 +656,7 @@ impl TikvServer {
             { self.init_servers::<API>(store_meta) },
             unreachable!("API V3 is not supported on the cloud-engine branch")
         );
+        self.start_meta_packer();
 
         self.register_services();
         let fetcher = self.init_io_utility();
@@ -690,15 +717,23 @@ impl TikvServer {
     /// - If the config can't pass `validate()`
     /// - If the open file descriptor limit cannot cover descriptors reserved by
     ///   the server.
-    pub fn init_config(mut config: TikvConfig) -> ConfigController {
+    pub fn init_config(config: TikvConfig) -> ConfigController {
+        Self::prepare_root(&config);
+        Self::init_config_after_root_prepared(config)
+    }
+
+    fn prepare_root(config: &TikvConfig) -> PathBuf {
+        ensure_dir_exist(&config.storage.data_dir).unwrap();
+        tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
+        Path::new(&config.storage.data_dir).to_owned()
+    }
+
+    fn init_config_after_root_prepared(mut config: TikvConfig) -> ConfigController {
         validate_and_persist_config(&mut config, true);
 
-        ensure_dir_exist(&config.storage.data_dir).unwrap();
         ensure_dir_exist(&config.raft_store.raftdb_path).unwrap();
 
         check_system_config(&config);
-
-        tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
 
         // Init memory related settings.
         config.memory.init();
@@ -742,9 +777,15 @@ impl TikvServer {
         pd_client
     }
 
-    fn check_conflict_addr(&mut self) {
-        let cur_addr: SocketAddr = self
-            .config
+    fn acquire_root_locks(config: &TikvConfig, store_path: &Path) -> Vec<File> {
+        let mut lock_files = Vec::with_capacity(2);
+        Self::check_conflict_addr(config, &mut lock_files);
+        Self::init_fs(config, store_path, &mut lock_files);
+        lock_files
+    }
+
+    fn check_conflict_addr(config: &TikvConfig, lock_files: &mut Vec<File>) {
+        let cur_addr: SocketAddr = config
             .server
             .addr
             .parse()
@@ -756,6 +797,21 @@ impl TikvServer {
         let search_base = env::temp_dir().join(lock_dir);
         std::fs::create_dir_all(&search_base)
             .unwrap_or_else(|_| panic!("create {} failed", search_base.display()));
+        let scan_guard_path = search_base.join("ADDRESS_LOCK_GUARD");
+        let scan_guard = File::create(&scan_guard_path).unwrap_or_else(|e| {
+            fatal!(
+                "failed to create address lock guard at {}: {}",
+                scan_guard_path.display(),
+                e
+            )
+        });
+        scan_guard.lock_exclusive().unwrap_or_else(|e| {
+            fatal!(
+                "failed to acquire address lock guard at {}: {}",
+                scan_guard_path.display(),
+                e
+            )
+        });
 
         for entry in fs::read_dir(&search_base).unwrap().flatten() {
             if !entry.file_type().unwrap().is_file() {
@@ -781,34 +837,103 @@ impl TikvServer {
             }
         }
 
+        fail::fail_point!("cloud_server::address_lock_before_exact");
         let cur_path = search_base.join(cur_addr.to_string().replace(':', "_"));
         let cur_file = try_lock_conflict_addr(cur_path);
-        self.lock_files.push(cur_file);
+        lock_files.push(cur_file);
+        if let Err(e) = scan_guard.unlock() {
+            warn!("unlock failed: {:?}", e; "path" => scan_guard_path.display())
+        }
     }
 
-    fn init_fs(&mut self) {
-        let lock_path = self.store_path.join(Path::new("LOCK"));
+    fn init_fs(config: &TikvConfig, store_path: &Path, lock_files: &mut Vec<File>) {
+        let lock_path = store_path.join(Path::new("LOCK"));
 
         let f = File::create(lock_path.as_path())
             .unwrap_or_else(|e| fatal!("failed to create lock at {}: {}", lock_path.display(), e));
         if f.try_lock_exclusive().is_err() {
             fatal!(
                 "lock {} failed, maybe another instance is using this directory.",
-                self.store_path.display()
+                store_path.display()
             );
         }
-        self.lock_files.push(f);
+        lock_files.push(f);
 
-        if tikv_util::panic_mark_file_exists(&self.config.storage.data_dir) {
+        if tikv_util::panic_mark_file_exists(&config.storage.data_dir) {
             fatal!(
                 "panic_mark_file {} exists, there must be something wrong with the db. \
                      Do not remove the panic_mark_file and force the TiKV node to restart. \
                      Please contact TiKV maintainers to investigate the issue. \
                      If needed, use scale in and scale out to replace the TiKV node. \
                      https://docs.pingcap.com/tidb/stable/scale-tidb-using-tiup",
-                tikv_util::panic_mark_file_path(&self.config.storage.data_dir).display()
+                tikv_util::panic_mark_file_path(&config.storage.data_dir).display()
             );
         }
+    }
+
+    fn start_meta_packer(&mut self) {
+        let config = &self.config.kvengine.meta_pack;
+        let path = Path::new(&self.config.storage.data_dir).join("metas.pack");
+        let state = std::mem::replace(&mut self.meta_pack_startup, MetaPackStartupState::Disabled);
+        let (result, observed_size, error) = match state {
+            MetaPackStartupState::Disabled => (MetaPackStartupResult::Disabled, None, None),
+            MetaPackStartupState::InitFailed(error) => {
+                let result = MetaPackStartupResult::InitFailed(
+                    error
+                        .meta_pack_init_kind()
+                        .unwrap_or(MetaPackInitErrorKind::OpenIo),
+                );
+                let observed_size = error.meta_pack_observed_size();
+                (result, observed_size, Some(error))
+            }
+            MetaPackStartupState::Ready(mut meta_packer) => {
+                let observed_size = Some(meta_packer.initial_pack_size());
+                match meta_packer.start_worker(self.raw_engines.kv.clone()) {
+                    Ok(()) => {
+                        self.meta_pack_startup = MetaPackStartupState::Ready(meta_packer);
+                        (MetaPackStartupResult::Active, observed_size, None)
+                    }
+                    Err(error) => (
+                        MetaPackStartupResult::WriterStartError,
+                        observed_size,
+                        Some(error),
+                    ),
+                }
+            }
+        };
+        let failed = matches!(
+            result,
+            MetaPackStartupResult::InitFailed(_) | MetaPackStartupResult::WriterStartError
+        );
+        let outcome = meta_pack_startup_outcome(result);
+        if failed {
+            warn!("MetaPacker startup outcome";
+                "path" => path.display(),
+                "observed_size_bytes" => ?observed_size,
+                "max_pending_bytes" => config.max_pending_bytes.0,
+                "max_pack_size" => config.max_pack_size.0,
+                "max_live_metas" => config.max_live_metas,
+                "outcome" => outcome,
+                "error" => ?error,
+            );
+        } else {
+            info!("MetaPacker startup outcome";
+                "path" => path.display(),
+                "observed_size_bytes" => ?observed_size,
+                "max_pending_bytes" => config.max_pending_bytes.0,
+                "max_pack_size" => config.max_pack_size.0,
+                "max_live_metas" => config.max_live_metas,
+                "outcome" => outcome,
+                "error" => ?error,
+            );
+        }
+    }
+
+    fn fence_meta_pack_producers(meta_packer: &MetaPacker) {
+        fail::fail_point!("cloud_server::meta_pack_producer_fence", |_| {
+            warn!("MetaPacker outer producer fence skipped after injected failure");
+        });
+        meta_packer.get_scheduler().close_and_wait_for_inflight();
     }
 
     fn init_yatp(&self) {
@@ -1526,6 +1651,12 @@ impl TikvServer {
         self.legacy_admission.stop();
         self.resource_controller.stop();
         self.background_worker.stop();
+        if let MetaPackStartupState::Ready(meta_packer) = self.meta_pack_startup {
+            Self::fence_meta_pack_producers(&meta_packer);
+            if let Err(err) = meta_packer.stop() {
+                warn!("MetaPacker stop failed"; "err" => ?err);
+            }
+        }
         self.raw_engines.kv.close();
 
         for f in self.lock_files {
@@ -1759,7 +1890,7 @@ impl TikvServer {
         store_limiter: Arc<StoreLimiter>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
-    ) -> Engines {
+    ) -> (Engines, MetaPackStartupState) {
         Self::check_disk_capacity_on_k8s(&conf.storage.data_dir);
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let panic_region_ids = panic_regions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
@@ -1779,7 +1910,23 @@ impl TikvServer {
             "auto blacklisted table_ids: {:?}, keyspace_ids: {:?}, by black_list_regons: {:?}",
             black_list_tables, black_list_keyspaces, black_list_regions
         );
-        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        let mut meta_pack_startup = if conf.kvengine.meta_pack.enabled {
+            let path = Path::new(&conf.storage.data_dir).join("metas.pack");
+            match MetaPacker::new(path, conf.kvengine.meta_pack.clone()) {
+                Ok(meta_packer) => MetaPackStartupState::Ready(meta_packer),
+                Err(err) => MetaPackStartupState::InitFailed(err),
+            }
+        } else {
+            MetaPackStartupState::Disabled
+        };
+        let (meta_pack_scheduler, meta_pack_reader) = match &mut meta_pack_startup {
+            MetaPackStartupState::Ready(meta_packer) => {
+                (Some(meta_packer.get_scheduler()), meta_packer.take_reader())
+            }
+            MetaPackStartupState::Disabled | MetaPackStartupState::InitFailed(_) => (None, None),
+        };
+        let mut recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        recoverer.set_meta_pack(meta_pack_scheduler, meta_pack_reader);
         let mut meta_iter = recoverer.clone();
         if let Some(mut black_list) = load_black_list(conf) {
             black_list.add_regions(black_list_regions);
@@ -1808,11 +1955,14 @@ impl TikvServer {
             security_mgr,
         )
         .unwrap();
-        Engines::new(
-            kv_engine,
-            rf_engine,
-            (sender, receiver),
-            meta_iter.take_black_list(),
+        (
+            Engines::new(
+                kv_engine,
+                rf_engine,
+                (sender, receiver),
+                meta_iter.take_black_list(),
+            ),
+            meta_pack_startup,
         )
     }
 
@@ -2342,6 +2492,40 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_meta_pack_startup_outcome_mapping() {
+        assert_eq!(
+            meta_pack_startup_outcome(MetaPackStartupResult::Disabled),
+            "disabled"
+        );
+        assert_eq!(
+            meta_pack_startup_outcome(MetaPackStartupResult::Active),
+            "active"
+        );
+        assert_eq!(
+            meta_pack_startup_outcome(MetaPackStartupResult::InitFailed(
+                MetaPackInitErrorKind::UnsafeFile,
+            )),
+            "skipped_unsafe_file"
+        );
+        assert_eq!(
+            meta_pack_startup_outcome(MetaPackStartupResult::InitFailed(
+                MetaPackInitErrorKind::Limit,
+            )),
+            "skipped_limit"
+        );
+        assert_eq!(
+            meta_pack_startup_outcome(MetaPackStartupResult::InitFailed(
+                MetaPackInitErrorKind::OpenIo,
+            )),
+            "skipped_open_error"
+        );
+        assert_eq!(
+            meta_pack_startup_outcome(MetaPackStartupResult::WriterStartError),
+            "writer_start_error"
+        );
+    }
 
     #[test]
     fn test_legacy_admission_runtime_available_without_fairness() {

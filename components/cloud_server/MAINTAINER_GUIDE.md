@@ -242,7 +242,10 @@ Important design note.
 It does config validation and initializes resource controllers.
 
 Key steps.
-- Validate config and persist it (`init_config`).
+- Create the storage root and install its panic hook, then acquire the
+  advertised-address lock and data-directory lock. Root ownership is established
+  before config persistence or any engine is opened.
+- Validate and persist config only after both root locks are held.
 - Probe the effective advertised store and status endpoints before opening
   engines. Hostname resolution waits up to the shared network-inspection
   threshold per endpoint. A timeout is advisory and does not cancel the
@@ -263,6 +266,8 @@ Key steps.
   `init_keyspace_size_metric` before any emit.
 
 Design rationale.
+- Lock ownership precedes config persistence and engine open so a losing process
+  cannot mutate a live Store's persisted configuration or storage state.
 - Config validation happens before engine open to prevent wrong path usage.
 - Flow control and rate limiting must be ready before storage starts.
 - Concurrency manager must use a recent PD TSO for lock correctness.
@@ -273,11 +278,10 @@ It should be called only after `setup` has completed.
 
 Key steps in run order.
 - Register memory usage high water thresholds.
-- Check for conflicting addresses in lock dir.
-- Acquire file locks and check for panic mark files.
 - Initialize Yatp metrics (one time global).
 - Build `RaftKv` wrapper and local reader.
 - Build servers, storage, and Raft node (`init_servers`).
+- Start MetaPack after engine and producer initialization.
 - Register gRPC services (`register_services`).
 - Start metrics flushing background task.
 - Bind and start the gRPC server.
@@ -302,7 +306,9 @@ Key shutdown steps.
 - Close rfengine writer and stop its worker.
 - Stop the legacy overload protector worker when it exists.
 - Stop resource controller.
-- Release lock files (best effort).
+- After all producer services stop, fence MetaPack producers and stop the packer,
+  which flushes and syncs accepted records.
+- Close kvengine, then release address and data-directory locks (best effort).
 
 Important invariant.
 - Never close engines before stopping components that may access them.
@@ -422,6 +428,13 @@ Why DFS matters for rfengine.
 ### kvengine
 kvengine is opened by `init_kv_engine`.
 It needs DFS, multiple local directories, and config options.
+
+MetaPack is a local, non-authoritative startup cache. `init_raw_engines` is the
+only server path that opens it, and only when `kvengine.meta_pack.enabled` is
+set. Its reader and scheduler accelerate reconstruction from authoritative
+metadata; neither changes recovery semantics. An open failure or worker-start
+failure logs once, disables MetaPack for that process, and lets engine startup
+continue.
 
 Key initialization steps.
 - Compute block cache capacity from total memory or config.

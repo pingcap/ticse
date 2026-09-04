@@ -1581,7 +1581,11 @@ fn try_pack_sstable_meta(
     };
 
     let tiny_meta = SstTinyMeta::from_sstable(sstable, footer, &props_data);
-    meta_pack_scheduler.try_pack(tiny_meta.into());
+    if meta_pack_scheduler.try_pack(tiny_meta.into()) && ctx.repack_required {
+        crate::metrics::META_PACK_ACTION_COUNTER_VEC
+            .corrected_record_repack
+            .inc();
+    }
 }
 
 #[cfg(test)]

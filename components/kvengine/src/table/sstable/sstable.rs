@@ -24,7 +24,9 @@ use super::{builder::*, iterator::TableIterator};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
-    metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
+    metrics::{
+        ENGINE_SST_CRYPT_DURATION_STATIC, META_PACK_ACTION_COUNTER_VEC, PREPARE_COUNTER_VEC,
+    },
     next_version, next_version_async,
     table::{
         file::File,
@@ -107,8 +109,41 @@ impl SsTable {
         encryption_state: EncryptionState,
         ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
+        let repack_required = file
+            .clone()
+            .as_any()
+            .downcast::<IaFile>()
+            .map(|file| file.repack_required)
+            .or_else(|_| {
+                file.clone()
+                    .as_any()
+                    .downcast::<IaAutoFile>()
+                    .map(|file| file.ia_file.repack_required)
+            })
+            .unwrap_or(false);
+        ctx.repack_required = repack_required;
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_state, ctx)?;
+        let has_tiny_meta = ctx.tiny_meta.is_some();
+        let core = if has_tiny_meta {
+            match SsTableCore::new(
+                file.clone(),
+                0,
+                size,
+                cache.clone(),
+                encryption_state.clone(),
+                ctx,
+            ) {
+                Ok(core) => core,
+                Err(_) => {
+                    META_PACK_ACTION_COUNTER_VEC.uncached_retry.inc();
+                    *ctx = NewSsTableCtx::default();
+                    ctx.repack_required = repack_required;
+                    SsTableCore::new(file, 0, size, cache, encryption_state, ctx)?
+                }
+            }
+        } else {
+            SsTableCore::new(file, 0, size, cache, encryption_state, ctx)?
+        };
         Ok(Self {
             core: Arc::new(core),
         })
@@ -357,8 +392,14 @@ impl SsTableCore {
             .checked_sub(start_off)
             .ok_or(table::Error::InvalidFileSize)?;
 
-        let (footer, props_data) = match ctx.take_footer_and_properties() {
-            Some(x) => x,
+        let used_tiny_meta = ctx.tiny_meta.is_some();
+        let (footer, props_data) = match ctx.take_footer_and_properties()? {
+            Some((footer, props_data)) => {
+                if ctx.repack_required {
+                    ctx.put_footer_and_properties(footer, props_data.clone());
+                }
+                (footer, props_data)
+            }
             None => {
                 let (footer, props_data) = Self::read_footer_and_properties_from_file(
                     file.as_ref(),
@@ -438,6 +479,9 @@ impl SsTableCore {
             snap_version,
             keyspace_id,
         };
+        if used_tiny_meta {
+            PREPARE_COUNTER_VEC.tiny_meta_used.inc();
+        }
         Ok(core)
     }
 
@@ -1545,6 +1589,35 @@ fn parse_u64_property(val: &[u8]) -> Result<u64> {
     Ok(LittleEndian::read_u64(val))
 }
 
+pub(crate) fn validate_property_records(prop_data: &[u8]) -> Result<(Bytes, Bytes)> {
+    let mut remaining = prop_data;
+    let mut smallest = None;
+    let mut biggest = None;
+    while !remaining.is_empty() {
+        let (key, value, rest) = parse_prop_data(remaining)?;
+        remaining = rest;
+        match key {
+            PROP_KEY_SMALLEST => smallest = Some(Bytes::copy_from_slice(value)),
+            PROP_KEY_BIGGEST => biggest = Some(Bytes::copy_from_slice(value)),
+            PROP_KEY_MAX_TS
+            | PROP_KEY_MAX_LOCK_TS
+            | PROP_KEY_KV_SIZE
+            | PROP_KEY_IN_USE_TOTAL_BLOB_SIZE
+            | PROP_KEY_SNAP_VERSION => {
+                parse_u64_property(value)?;
+            }
+            PROP_KEY_ENTRIES | PROP_KEY_OLD_ENTRIES | PROP_KEY_TOMBS | PROP_KEY_ENCRYPTION_VER => {
+                parse_u32_property(value)?;
+            }
+            _ => {}
+        }
+    }
+    Ok((
+        smallest.ok_or(table::Error::InvalidFileSize)?,
+        biggest.ok_or(table::Error::InvalidFileSize)?,
+    ))
+}
+
 pub fn id_to_filename(id: u64) -> String {
     format!("{:016x}.sst", id)
 }
@@ -1560,13 +1633,15 @@ pub struct NewSsTableCtx {
 
     // Output
     pub(crate) footer_and_properties_data: Option<(Footer, Bytes)>,
+    pub(crate) repack_required: bool,
 }
 
 impl NewSsTableCtx {
-    pub fn take_footer_and_properties(&mut self) -> Option<(Footer, Bytes)> {
+    pub fn take_footer_and_properties(&mut self) -> Result<Option<(Footer, Bytes)>> {
         self.tiny_meta
             .take()
-            .and_then(|x| x.get_footer_and_properties().ok())
+            .map(|meta| meta.get_footer_and_properties())
+            .transpose()
     }
 
     pub fn put_footer_and_properties(&mut self, footer: Footer, props_data: Bytes) {
@@ -1720,7 +1795,10 @@ mod tests {
     use rstest::rstest;
 
     use super::{test_util::*, *};
-    use crate::{Iterator, next, next_async};
+    use crate::{
+        Iterator, metrics::META_PACK_ACTION_COUNTER_TEST_LOCK, next, next_async,
+        table::tiny_meta::TinyMeta,
+    };
 
     fn new_test_filter() -> BinaryFuse8 {
         let hashes: Vec<u64> = (0..100).collect();
@@ -1845,6 +1923,108 @@ mod tests {
             SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
             Err(crate::table::Error::InvalidFileSize)
         ));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_cached_context_failure_retries_physical_metadata() {
+        let file = build_test_table_file(&generate_key_values("cached-retry", 4)).await;
+        let mut physical_ctx = NewSsTableCtx::default();
+        let physical_table = SsTable::new_with_ctx(
+            file.clone(),
+            BlockCache::None,
+            EncryptionState::Disabled,
+            &mut physical_ctx,
+        )
+        .unwrap();
+        let footer = physical_table.footer();
+        let properties_len = physical_ctx
+            .footer_and_properties_data
+            .as_ref()
+            .unwrap()
+            .1
+            .len();
+        let cached = malformed_cached_tiny_meta(file.id(), footer, properties_len);
+        let mut cached_ctx = NewSsTableCtx {
+            tiny_meta: Some(cached),
+            footer_and_properties_data: Some((Footer::default(), Bytes::from_static(b"stale"))),
+            ..Default::default()
+        };
+
+        let _retry_guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let retries_before = META_PACK_ACTION_COUNTER_VEC.uncached_retry.get();
+        let recovered = SsTable::new_with_ctx(
+            file,
+            BlockCache::None,
+            EncryptionState::Disabled,
+            &mut cached_ctx,
+        )
+        .unwrap();
+
+        assert_eq!(recovered.smallest(), physical_table.smallest());
+        assert_eq!(recovered.biggest(), physical_table.biggest());
+        assert_eq!(
+            META_PACK_ACTION_COUNTER_VEC.uncached_retry.get(),
+            retries_before + 1
+        );
+        assert_eq!(cached_ctx.footer_and_properties_data.unwrap().0, footer);
+        println!("cached metadata failure -> physical metadata recovery: success");
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_physical_checksum_error_wins_after_cached_failure() {
+        let valid_file = build_test_table_file(&generate_key_values("physical-error", 4)).await;
+        let valid_data = valid_file
+            .read_async(0, valid_file.size() as usize)
+            .await
+            .unwrap();
+        let footer_offset = valid_data.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&valid_data[footer_offset..]);
+        let mut corrupted = valid_data.to_vec();
+        corrupted[footer.properties_offset as usize + 4] ^= 0xFF;
+        let corrupted_file =
+            Arc::new(file::InMemFile::new(valid_file.id(), corrupted.into()).await);
+        let mut ctx = NewSsTableCtx {
+            tiny_meta: Some(malformed_cached_tiny_meta(
+                valid_file.id(),
+                footer,
+                footer_offset - footer.properties_offset as usize,
+            )),
+            ..Default::default()
+        };
+
+        let _retry_guard = META_PACK_ACTION_COUNTER_TEST_LOCK.lock().unwrap();
+        let result = SsTable::new_with_ctx(
+            corrupted_file,
+            BlockCache::None,
+            EncryptionState::Disabled,
+            &mut ctx,
+        );
+
+        assert!(matches!(
+            result,
+            Err(crate::table::Error::InvalidChecksum(_))
+        ));
+        println!("cached metadata failure -> physical metadata recovery: InvalidChecksum");
+    }
+
+    fn malformed_cached_tiny_meta(
+        file_id: u64,
+        footer: Footer,
+        properties_len: usize,
+    ) -> SstTinyMeta {
+        let mut properties = vec![0; properties_len];
+        let checksum = ChecksumType::from(footer.checksum_type).checksum(&properties[4..]);
+        LittleEndian::write_u32(&mut properties, checksum);
+        footer.marshal(&mut properties);
+        SstTinyMeta {
+            inner: Arc::new(TinyMeta {
+                file_id,
+                footer_and_properties: properties.into(),
+                segment_offsets: None,
+            }),
+            footer,
+        }
     }
 
     #[maybe_async::test]

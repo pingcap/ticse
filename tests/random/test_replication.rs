@@ -211,6 +211,7 @@ fn test_random_replication() {
         max_pending: 1000,
         try_compact_threshold: ReadableSize::kb(2),
         compact_ratio: 2.0,
+        ..Default::default()
     };
     rep_config.lazy_load = LazyLoadConfig {
         enabled: switches.rep_lazy_load_shards,

@@ -39,6 +39,7 @@ mod load_data;
 mod major_compaction;
 mod merge;
 mod merged_engine;
+mod meta_pack;
 mod native_backup;
 mod replica_read;
 mod rfengine;

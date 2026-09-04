@@ -18,6 +18,7 @@ mod test_compaction;
 mod test_disk_usage;
 mod test_load_data;
 mod test_merge;
+mod test_meta_pack;
 mod test_native_br;
 mod test_raft_router_liveness;
 mod test_read_pool_task_details;

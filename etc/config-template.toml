@@ -497,6 +497,17 @@
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
+## Local best-effort SST metadata cache used during startup. Changes require a
+## restart. The cache is disabled unless enabled is explicitly set to true.
+[kvengine.meta-pack]
+# enabled = false
+# max-pending = 1000000
+# try-compact-threshold = "1MB"
+# compact-ratio = 4.0
+# max-pack-size = "256MB"
+# max-live-metas = 1000000
+# max-pending-bytes = "128MB"
+
 [raftstore]
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase

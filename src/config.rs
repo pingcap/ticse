@@ -5359,6 +5359,34 @@ mod tests {
     }
 
     #[test]
+    fn test_meta_pack_requires_explicit_enablement() {
+        let absent: TikvConfig = toml::from_str("").unwrap();
+        assert!(!absent.kvengine.meta_pack.enabled);
+
+        let tuning_only: TikvConfig =
+            toml::from_str("[kvengine.meta-pack]\nmax-pending = 8").unwrap();
+        assert!(!tuning_only.kvengine.meta_pack.enabled);
+
+        let enabled: TikvConfig = toml::from_str("[kvengine.meta-pack]\nenabled = true").unwrap();
+        assert!(enabled.kvengine.meta_pack.enabled);
+    }
+
+    #[test]
+    fn test_meta_pack_unknown_key_remains_visible() {
+        let mut deserializer = toml::Deserializer::new("[kvengine.meta-pack]\nunknown-limit = 1");
+        let mut unrecognized_keys = Vec::new();
+        let _: TikvConfig = serde_ignored::deserialize(&mut deserializer, |key| {
+            unrecognized_keys.push(key.to_string())
+        })
+        .unwrap();
+
+        assert_eq!(
+            unrecognized_keys,
+            vec!["kvengine.meta-pack.unknown-limit".to_owned()]
+        );
+    }
+
+    #[test]
     #[ignore = "CSE incompatibility; see #6158"]
     fn test_config_template_no_superfluous_keys() {
         let template_config = std::include_str!("../etc/config-template.toml")

@@ -15,7 +15,7 @@ use crate::{
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
         columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
-        vector_index::VectorIndexBuildOptions,
+        tiny_meta::MetaPackConfig, vector_index::VectorIndexBuildOptions,
     },
 };
 
@@ -269,6 +269,10 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
+    /// Local best-effort SST metadata cache used during engine recovery.
+    #[online_config(skip)]
+    pub meta_pack: MetaPackConfig,
+
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     #[online_config(submodule)]
     pub ia: IaConfig,
@@ -334,6 +338,7 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
+            meta_pack: MetaPackConfig::default(),
             ia: IaConfig {
                 mem_cap: AbsoluteOrPercentSize::Percent(15.0),
                 disk_cap: AbsoluteOrPercentSize::Percent(70.0),
@@ -356,6 +361,7 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.meta_pack.validate()?;
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -456,6 +462,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_meta_pack_is_disabled_by_default() {
+        assert!(!Config::default().meta_pack.enabled);
+    }
+
+    #[test]
+    fn test_validate_meta_pack_limits() {
+        let mut config = Config::default();
+        config.meta_pack.max_pending_bytes = ReadableSize(0);
+        assert!(config.validate().is_err());
+
+        config.meta_pack.max_pending_bytes = ReadableSize::mb(1);
+        config.validate().unwrap();
+    }
 
     #[test]
     fn test_remote_coprocessor_topn_max_pushdown_rows_default() {
