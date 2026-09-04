@@ -77,14 +77,6 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--test-duration" "$2")
 		shift
 		;;
-	--tidb-conn-acquire-timeout)
-		RUN_ARGS+=("--tidb-conn-acquire-timeout" "$2")
-		shift
-		;;
-	--tpcc-command-timeout)
-		RUN_ARGS+=("--tpcc-command-timeout" "$2")
-		shift
-		;;
 	--serverless)
 		RUN_ARGS+=("--serverless" "$2")
 		shift
@@ -134,6 +126,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--tpcc-txns-threshold)
 		RUN_ARGS+=("--tpcc-txns-threshold" "$2")
+		shift
+		;;
+	--tpcc-command-timeout)
+		RUN_ARGS+=("--tpcc-command-timeout" "$2")
 		shift
 		;;
 	--no-jepsen)
@@ -213,6 +209,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--tidb-next-gen)
 		RUN_ARGS+=("--tidb-next-gen")
+		;;
+	--tidb-conn-acquire-timeout)
+		RUN_ARGS+=("--tidb-conn-acquire-timeout" "$2")
+		shift
 		;;
 	--rep-debug-log)
 		RUN_ARGS+=("--rep-debug-log")

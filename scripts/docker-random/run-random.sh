@@ -93,6 +93,7 @@ USE_REMOTE_COP=1
 
 TPC_WORKLOAD=1
 TPCC_TXNS_THRESHOLD=100
+TPCC_COMMAND_TIMEOUT="30s"
 
 JEPSEN_WORKLOAD=1
 JEPSEN_TXN_FILE=1
@@ -124,10 +125,6 @@ ENABLE_CMEK=1
 
 TIDB_NEXT_GEN=0
 TIDB_CONN_ACQUIRE_TIMEOUT="30s"
-# Unset instead of assigning an empty value, so an inherited exported empty
-# value cannot leak into the tests; exported later only when the flag is given,
-# so the tests' own default applies otherwise.
-unset TPCC_COMMAND_TIMEOUT
 REP_LOG_LEVEL="info"
 REP_LAZY_LOAD_SHARDS_RATIO=0.5
 REP_CDC_NEWARCH=0
@@ -167,6 +164,10 @@ while [ $# -gt 0 ]; do
         ;;
     --tpcc-txns-threshold)
         TPCC_TXNS_THRESHOLD="$2"
+        shift
+        ;;
+    --tpcc-command-timeout)
+        TPCC_COMMAND_TIMEOUT="$2"
         shift
         ;;
     --no-jepsen)
@@ -251,10 +252,6 @@ while [ $# -gt 0 ]; do
         TIDB_CONN_ACQUIRE_TIMEOUT="$2"
         shift
         ;;
-    --tpcc-command-timeout)
-        TPCC_COMMAND_TIMEOUT="$2"
-        shift
-        ;;
     --rep-debug-log)
         RUST_LOG="info,merged_engine=debug,replication_worker=debug"
         REP_LOG_LEVEL="debug"
@@ -292,6 +289,7 @@ export USE_REMOTE_COP
 
 export TPC_WORKLOAD
 export TPCC_TXNS_THRESHOLD
+export TPCC_COMMAND_TIMEOUT
 
 export JEPSEN_WORKLOAD
 export JEPSEN_TXN_FILE
@@ -326,9 +324,6 @@ export ENABLE_BLOB
 export ENABLE_CMEK
 export TIDB_NEXT_GEN
 export TIDB_CONN_ACQUIRE_TIMEOUT
-if [ -n "${TPCC_COMMAND_TIMEOUT:-}" ]; then
-    export TPCC_COMMAND_TIMEOUT
-fi
 export REP_LOG_LEVEL
 export REP_LAZY_LOAD_SHARDS_RATIO
 export REP_CDC_NEWARCH

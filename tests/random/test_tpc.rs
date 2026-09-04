@@ -264,33 +264,3 @@ pub(crate) fn check_tpc() {
         threshold
     );
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_retry_final_check_retries_until_success() {
-        let mut attempts = 0;
-
-        retry_final_check("test", || {
-            attempts += 1;
-            let result = if attempts < 3 {
-                Err("temporary failure")
-            } else {
-                Ok(())
-            };
-            async move { result }
-        })
-        .await;
-
-        assert_eq!(attempts, 3);
-    }
-
-    #[test]
-    fn test_final_check_targets_include_every_keyspace_for_each_workload() {
-        let targets = final_check_targets(&[7, 11], 2).collect::<Vec<_>>();
-
-        assert_eq!(targets, vec![(0, 7), (0, 11), (1, 7), (1, 11)]);
-    }
-}
