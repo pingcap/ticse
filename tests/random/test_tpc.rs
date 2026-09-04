@@ -60,7 +60,8 @@ pub(crate) async fn prepare_tpcc(
                     .password(&params.password)
                     .db(&db)
                     .warehouses(TPCC_WAREHOUSES)
-                    .max_procs(TPCC_MAX_PROCS);
+                    .max_procs(TPCC_MAX_PROCS)
+                    .command_timeout(tpcc_command_timeout());
 
                 let conn_string = params.conn_string("test");
                 let pool = tidb_pool_options().connect(&conn_string).await.unwrap();
@@ -76,10 +77,8 @@ pub(crate) async fn prepare_tpcc(
                     crate::sql_util::query(&sql).execute(&pool).await.unwrap();
                 }
 
-                tpc.prepare(TPCC_THREADS, tpcc_command_timeout())
-                    .await
-                    .unwrap();
-                tpc.check(false, tpcc_command_timeout()).await.unwrap();
+                tpc.prepare(TPCC_THREADS).await.unwrap();
+                tpc.check(false).await.unwrap();
 
                 // Use txn file during preparation only. As using optimistic transaction for
                 // TPC-C will meet lots of write conflicts.
@@ -142,20 +141,15 @@ pub(crate) fn spawn_tpcc(
                     .password(&params.password)
                     .db(&db)
                     .warehouses(TPCC_WAREHOUSES)
-                    .max_procs(TPCC_MAX_PROCS);
+                    .max_procs(TPCC_MAX_PROCS)
+                    .command_timeout(tpcc_command_timeout());
 
                 let txns = tpc
-                    .run(
-                        TPCC_THREADS,
-                        false,
-                        true,
-                        run_duration,
-                        tpcc_command_timeout(),
-                    )
+                    .run(TPCC_THREADS, false, true, run_duration)
                     .await
                     .unwrap();
                 TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-                tpc.check(true, tpcc_command_timeout()).await.unwrap();
+                tpc.check(true).await.unwrap();
             }
         }
         info!("tpcc workload exit"; "dur" => ?start_time.saturating_elapsed());
@@ -187,9 +181,10 @@ pub(crate) async fn final_check_tpcc(
             .password(&params.password)
             .db(&db)
             .warehouses(TPCC_WAREHOUSES)
-            .max_procs(TPCC_MAX_PROCS);
+            .max_procs(TPCC_MAX_PROCS)
+            .command_timeout(tpcc_command_timeout());
 
-        retry_final_check(&tag, || tpc.check(false, tpcc_command_timeout())).await;
+        retry_final_check(&tag, || tpc.check(false)).await;
     }
 }
 

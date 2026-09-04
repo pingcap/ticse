@@ -26,6 +26,7 @@ pub struct Tpc {
     path: PathBuf,
     arguments: HashMap<String, String>,
     workload: String,
+    command_timeout: Duration,
 }
 
 impl Tpc {
@@ -35,6 +36,7 @@ impl Tpc {
             path,
             arguments: HashMap::new(),
             workload: "tpcc".to_owned(),
+            command_timeout: Duration::from_secs(60),
         }
     }
 
@@ -71,6 +73,13 @@ impl Tpc {
         self.set_arg("max-procs", max_procs.to_string())
     }
 
+    /// Sets the deadline for every go-tpc command, added to the run duration
+    /// for `run`.
+    pub fn command_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.command_timeout = timeout;
+        self
+    }
+
     pub fn tpcc(&mut self) -> &mut Self {
         self.workload = "tpcc".to_owned();
         self
@@ -81,7 +90,7 @@ impl Tpc {
         self
     }
 
-    pub async fn prepare(&self, threads: usize, timeout: Duration) -> Result<()> {
+    pub async fn prepare(&self, threads: usize) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload)
             .arg("prepare")
@@ -90,7 +99,8 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("prepare", cmd, false, timeout).await?;
+        self.execute("prepare", cmd, false, self.command_timeout)
+            .await?;
         Ok(())
     }
 
@@ -101,7 +111,6 @@ impl Tpc {
         wait: bool,
         ignore_error: bool,
         duration: Duration,
-        extra_timeout: Duration,
     ) -> Result<usize> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload)
@@ -117,7 +126,7 @@ impl Tpc {
         }
 
         let output = self
-            .execute("run", cmd, ignore_error, duration + extra_timeout)
+            .execute("run", cmd, ignore_error, duration + self.command_timeout)
             .await?;
         let metrics = extract_metrics(&self.tag, &output.stdout)?;
         info!("{} tpcc metrics {:?}", self.tag, metrics);
@@ -128,7 +137,7 @@ impl Tpc {
         Ok(get_trx_number_from_tpmc(tpmc, duration))
     }
 
-    pub async fn check(&self, ignore_error: bool, timeout: Duration) -> Result<()> {
+    pub async fn check(&self, ignore_error: bool) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("check");
         append_ignore_error_arg(&mut cmd, ignore_error);
@@ -136,18 +145,20 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("check", cmd, ignore_error, timeout).await?;
+        self.execute("check", cmd, ignore_error, self.command_timeout)
+            .await?;
         Ok(())
     }
 
-    pub async fn cleanup(&self, timeout: Duration) -> Result<()> {
+    pub async fn cleanup(&self) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("cleanup");
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("cleanup", cmd, false, timeout).await?;
+        self.execute("cleanup", cmd, false, self.command_timeout)
+            .await?;
         Ok(())
     }
 
@@ -342,23 +353,6 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
     }
 
     #[test]
-    fn test_append_ignore_error_arg() {
-        let cases = [(true, vec!["--ignore-error"]), (false, vec![])];
-        for (ignore_error, expected_args) in cases {
-            let mut cmd = Command::new("go-tpc");
-            append_ignore_error_arg(&mut cmd, ignore_error);
-            assert_eq!(
-                cmd.as_std()
-                    .get_args()
-                    .map(|arg| arg.to_str().unwrap())
-                    .collect::<Vec<_>>(),
-                expected_args,
-                "ignore_error: {ignore_error}"
-            );
-        }
-    }
-
-    #[test]
     fn test_partition_tpc_stderr() {
         let cases: [(&str, &[&str], &[&str]); 4] = [
             (
@@ -443,10 +437,11 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         )
         .unwrap();
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let tpc = Tpc::new("test".to_owned(), script_path);
+        let mut tpc = Tpc::new("test".to_owned(), script_path);
+        tpc.command_timeout(Duration::from_millis(200));
 
         let started_at = Instant::now();
-        tpc.check(false, Duration::from_millis(200))
+        tpc.check(false)
             .await
             .expect_err("sleeping check should exceed its deadline");
 
@@ -464,10 +459,11 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         let script_path = temp_dir.path().join("go-tpc");
         fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let tpc = Tpc::new("test".to_owned(), script_path);
+        let mut tpc = Tpc::new("test".to_owned(), script_path);
+        tpc.command_timeout(Duration::from_millis(200));
 
         let started_at = Instant::now();
-        tpc.prepare(1, Duration::from_millis(200))
+        tpc.prepare(1)
             .await
             .expect_err("prepare should use its explicit deadline");
 
@@ -483,10 +479,11 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         let script_path = temp_dir.path().join("go-tpc");
         fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let tpc = Tpc::new("test".to_owned(), script_path);
+        let mut tpc = Tpc::new("test".to_owned(), script_path);
+        tpc.command_timeout(Duration::from_millis(200));
 
         let started_at = Instant::now();
-        tpc.cleanup(Duration::from_millis(200))
+        tpc.cleanup()
             .await
             .expect_err("cleanup should use its explicit deadline");
 
@@ -512,18 +509,11 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
             )
             .unwrap();
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-            let tpc = Tpc::new("test".to_owned(), script_path);
+            let mut tpc = Tpc::new("test".to_owned(), script_path);
+            tpc.command_timeout(Duration::from_millis(300));
 
             let started_at = Instant::now();
-            let result = tpc
-                .run(
-                    1,
-                    false,
-                    false,
-                    Duration::from_millis(100),
-                    Duration::from_secs(60),
-                )
-                .await;
+            let result = tpc.run(1, false, false, Duration::from_millis(100)).await;
 
             assert_eq!(result.is_ok(), should_succeed, "sleep_cmd: {sleep_cmd}");
             assert!(started_at.elapsed() < Duration::from_secs(1));

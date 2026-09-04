@@ -1008,10 +1008,9 @@ pub(crate) struct ConnectTidbOptions {
 
 impl Default for ConnectTidbOptions {
     fn default() -> Self {
-        let acquire_timeout = std::env::var(TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY).ok();
         Self {
             statements_log_level: log::LevelFilter::Debug,
-            acquire_timeout: tidb_conn_acquire_timeout(acquire_timeout.as_deref()),
+            acquire_timeout: tidb_conn_acquire_timeout(),
         }
     }
 }
@@ -1025,8 +1024,8 @@ impl ConnectTidbOptions {
     }
 }
 
-fn tidb_conn_acquire_timeout(value: Option<&str>) -> Duration {
-    value
+fn tidb_conn_acquire_timeout() -> Duration {
+    std::env::var(TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY)
         .map(|value| value.parse::<ReadableDuration>().unwrap())
         .unwrap_or(TIDB_CONN_ACQUIRE_TIMEOUT_DEFAULT)
         .0
