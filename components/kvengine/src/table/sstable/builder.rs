@@ -450,6 +450,7 @@ impl Builder {
             meta_offset: footer.meta_offset(),
             smallest: self.smallest.clone(),
             biggest: self.biggest.clone(),
+            max_ts: self.max_ts,
             #[cfg(test)]
             tiny_meta_offset: footer.tiny_meta_offset(),
         })
@@ -953,6 +954,8 @@ pub struct BuildResult {
     pub meta_offset: u32,
     pub smallest: Vec<u8>,
     pub biggest: Vec<u8>,
+    /// Maximum value version encoded in the completed SST.
+    pub max_ts: u64,
 
     #[cfg(test)]
     pub tiny_meta_offset: u32,
@@ -1621,7 +1624,8 @@ mod tests {
         for i in 0..10 {
             let raw_key = format!("key{}", i).into_bytes();
             let key = InnerKey::from_inner_buf(&raw_key);
-            let value = create_test_value(100, format!("value{}", i).as_bytes());
+            let version = if i == 5 { 200 } else { 100 };
+            let value = create_test_value(version, format!("value{}", i).as_bytes());
             builder.add(key, &value, None).unwrap();
         }
 
@@ -1629,6 +1633,7 @@ mod tests {
         let result = builder.finish(0, &mut buf).unwrap();
 
         assert_eq!(result.id, 123);
+        assert_eq!(result.max_ts, 200);
         assert!(!buf.is_empty());
     }
 

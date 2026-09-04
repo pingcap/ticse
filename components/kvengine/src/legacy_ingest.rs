@@ -62,6 +62,8 @@ pub struct BuiltCseSst {
     pub biggest: Vec<u8>,
     /// SST metadata offset used by regular table descriptors.
     pub meta_offset: u32,
+    /// Maximum value version encoded in this file.
+    pub max_ts: u64,
     /// Physical layout and target level selected for this file.
     pub kind: CseSstKind,
 }
@@ -82,6 +84,8 @@ pub struct BuiltRegularCseSst {
     pub biggest: Vec<u8>,
     /// SST metadata offset used by regular table descriptors.
     pub meta_offset: u32,
+    /// Maximum value version encoded in this table.
+    pub max_ts: u64,
 }
 
 /// Pull-based builder for regular CSE SSTs from one legacy restore entry
@@ -166,6 +170,7 @@ impl<'a> LegacyIngestTableStream<'a> {
                     smallest: result.smallest,
                     biggest: result.biggest,
                     meta_offset: result.meta_offset,
+                    max_ts: result.max_ts,
                 });
             }
         }
@@ -179,6 +184,7 @@ fn finish_file_kind(file: BuiltRegularCseSst, kind: CseSstKind) -> BuiltCseSst {
         smallest,
         biggest,
         meta_offset,
+        max_ts,
     } = file;
     if let CseSstKind::L0 { snap_version } = kind {
         let mut offsets = vec![data.len() as u32; NUM_CFS];
@@ -196,6 +202,7 @@ fn finish_file_kind(file: BuiltRegularCseSst, kind: CseSstKind) -> BuiltCseSst {
         smallest,
         biggest,
         meta_offset,
+        max_ts,
         kind,
     }
 }
@@ -255,17 +262,17 @@ mod tests {
     }
 
     struct TestIterator {
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        entries: Vec<(Vec<u8>, Vec<u8>, u64)>,
         index: usize,
         events: Arc<Mutex<Vec<Event>>>,
     }
 
     impl TestIterator {
-        fn new(entries: &[(&[u8], &[u8])], events: Arc<Mutex<Vec<Event>>>) -> Self {
+        fn new(entries: &[(&[u8], &[u8], u64)], events: Arc<Mutex<Vec<Event>>>) -> Self {
             Self {
                 entries: entries
                     .iter()
-                    .map(|(key, value)| (key.to_vec(), value.to_vec()))
+                    .map(|(key, value, version)| (key.to_vec(), value.to_vec(), *version))
                     .collect(),
                 index: 0,
                 events,
@@ -300,7 +307,7 @@ mod tests {
         }
 
         fn value(&self) -> Value {
-            Value::new_with_version(&self.entries[self.index].1, 42)
+            Value::new_with_version(&self.entries[self.index].1, self.entries[self.index].2)
         }
 
         fn valid(&self) -> bool {
@@ -358,9 +365,9 @@ mod tests {
     #[test]
     fn test_regular_stream_matches_table_wrapper_layout_and_contents() {
         let entries = [
-            (b"key-1".as_slice(), b"value-1".as_slice()),
-            (b"key-2".as_slice(), b"value-2".as_slice()),
-            (b"key-3".as_slice(), b"value-3".as_slice()),
+            (b"key-1".as_slice(), b"value-1".as_slice(), 90),
+            (b"key-2".as_slice(), b"value-2".as_slice(), 20),
+            (b"key-3".as_slice(), b"value-3".as_slice(), 60),
         ];
         let file_ids = [101, 102, 103];
         let options = build_options(0);
@@ -400,6 +407,15 @@ mod tests {
             assert_eq!(regular.smallest, wrapped.smallest);
             assert_eq!(regular.biggest, wrapped.biggest);
             assert_eq!(regular.meta_offset, wrapped.meta_offset);
+            assert_eq!(regular.max_ts, wrapped.max_ts);
+            assert_eq!(
+                wrapped.max_ts,
+                read_built_rows(wrapped)
+                    .iter()
+                    .map(|(_, _, version)| *version)
+                    .max()
+                    .unwrap()
+            );
             assert_eq!(wrapped.kind, CseSstKind::Table { level: 3 });
             // BinaryFuse8 chooses a randomized seed during each independent
             // build, so physical bytes are not a valid cross-build golden.
@@ -408,6 +424,13 @@ mod tests {
                 read_table_rows(wrapped.id, wrapped.data.clone())
             );
         }
+        assert_eq!(
+            wrapped_files
+                .iter()
+                .map(|file| file.max_ts)
+                .collect::<Vec<_>>(),
+            [90, 20, 60]
+        );
         assert_eq!(
             *stream_events.lock().unwrap(),
             [
@@ -431,8 +454,8 @@ mod tests {
     #[test]
     fn test_wrapper_preserves_callback_order_and_l0_footer() {
         let input = [
-            (b"key-1".as_slice(), b"value-1".as_slice()),
-            (b"key-2".as_slice(), b"value-2".as_slice()),
+            (b"key-1".as_slice(), b"value-1".as_slice(), 42),
+            (b"key-2".as_slice(), b"value-2".as_slice(), 42),
         ];
         let options = build_options(0);
         let baseline_events = Arc::new(Mutex::new(Vec::new()));
@@ -557,6 +580,7 @@ mod tests {
             assert_eq!(output.smallest, finished.smallest);
             assert_eq!(output.biggest, finished.biggest);
             assert_eq!(output.meta_offset, finished.meta_offset);
+            assert_eq!(output.max_ts, finished.max_ts);
             assert_eq!(read_built_rows(output), read_built_rows(finished));
         }
     }
@@ -596,8 +620,10 @@ mod tests {
     #[test]
     fn test_build_next_rejects_eof_without_advancing_stream() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let mut entries =
-            TestIterator::new(&[(b"key".as_slice(), b"value".as_slice())], events.clone());
+        let mut entries = TestIterator::new(
+            &[(b"key".as_slice(), b"value".as_slice(), 42)],
+            events.clone(),
+        );
         let mut stream = LegacyIngestTableStream::new(&mut entries, &build_options(0));
         stream.build_next(301).unwrap();
         assert!(!stream.has_next());

@@ -116,6 +116,7 @@ fn test_characterize_regular_cse_sst_and_prepare_local_hit() {
     assert_eq!(built.id, FILE_ID);
     assert_eq!(built.smallest, expected_smallest);
     assert_eq!(built.biggest, expected_biggest);
+    assert_eq!(built.max_ts, expected_max_ts);
 
     let table = SsTable::new(
         Arc::new(InMemFile::new(FILE_ID, Bytes::from(built.data.clone()))),

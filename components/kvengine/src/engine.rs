@@ -1095,6 +1095,7 @@ impl EngineCore {
                     smallest,
                     biggest,
                     meta_offset,
+                    max_ts: _,
                     kind,
                 } = file;
                 match kind {
