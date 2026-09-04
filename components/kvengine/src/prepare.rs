@@ -13,7 +13,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Instant as StdInstant,
 };
 
 use api_version::ApiV2;
@@ -229,9 +228,10 @@ impl EngineCore {
     pub fn prepare_change_set_for_engine_startup(
         &self,
         cs: kvenginepb::ChangeSet,
-        opts: PrepareOpts<'_>,
+        mut opts: PrepareOpts<'_>,
         startup: &StartupRecovery,
     ) -> Result<ChangeSet> {
+        opts.io_type = IoType::KvEngineStartup;
         self.prepare_change_set_impl(cs, opts, Some(startup))
     }
 
@@ -599,9 +599,6 @@ impl EngineCore {
                         fm.file_type,
                     )
                 });
-                let startup_call = startup_load
-                    .as_ref()
-                    .map(|_| (StdInstant::now(), file.size()));
                 let add_result = cs.add_file(
                     id,
                     file,
@@ -615,10 +612,8 @@ impl EngineCore {
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 );
-                if let (Some(load), Some((started_at, logical_bytes))) =
-                    (startup_load.as_mut(), startup_call)
-                {
-                    load.record_call(started_at, &add_result, logical_bytes);
+                if let Some(load) = startup_load.as_mut() {
+                    load.record_result(&add_result);
                     load.complete(&add_result);
                 }
                 match add_result {
@@ -875,9 +870,6 @@ impl EngineCore {
                 fm.file_type,
             )
         });
-        let startup_call = startup_load
-            .as_ref()
-            .map(|_| (StdInstant::now(), file.size()));
         let result = cs.add_file(
             file.id(),
             file,
@@ -891,10 +883,8 @@ impl EngineCore {
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
         );
-        if let (Some(load), Some((started_at, logical_bytes))) =
-            (startup_load.as_mut(), startup_call)
-        {
-            load.record_call(started_at, &result, logical_bytes);
+        if let Some(load) = startup_load.as_mut() {
+            load.record_result(&result);
             load.complete(&result);
         }
         result?;
@@ -1268,16 +1258,14 @@ impl EngineCore {
         startup_load: Option<&mut StartupLoadGuard>,
     ) -> Result<Bytes> {
         let io_started_at = Instant::now_coarse();
-        let started_at = startup_load.as_ref().map(|_| StdInstant::now());
         let result = fs.read_file(id, opts).await.map_err(Into::into);
         observe_materialization_remote_read(
             io_type,
             result.as_ref().ok().map(Bytes::len),
             io_started_at.saturating_elapsed(),
         );
-        if let (Some(load), Some(started_at)) = (startup_load, started_at) {
-            let bytes = result.as_ref().map_or(0, |data| data.len() as u64);
-            load.record_call(started_at, &result, bytes);
+        if let Some(load) = startup_load {
+            load.record_result(&result);
         }
         result
     }
@@ -2035,6 +2023,10 @@ mod tests {
             .with_label_values(&dfs_success_labels)
             .get();
         let (data, build) = build_file(101);
+        let startup_materialized_bytes = ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[IoType::KvEngineStartup.as_str()]);
+        let before_startup_materialized_bytes = startup_materialized_bytes.get();
+        let data_len = data.len() as u64;
         dfs.get_runtime()
             .block_on(dfs.create(101, data, dfs::Options::default()))
             .unwrap();
@@ -2049,6 +2041,10 @@ mod tests {
                 .with_label_values(&dfs_success_labels)
                 .get(),
             before_success + 1
+        );
+        assert_eq!(
+            startup_materialized_bytes.get(),
+            before_startup_materialized_bytes + data_len
         );
 
         let (runtime_data, runtime_build) = build_file(102);

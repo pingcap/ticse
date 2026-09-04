@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant as StdInstant},
+    time::Duration,
 };
 
 use bytes::{Buf, Bytes};
@@ -374,16 +374,14 @@ impl TxnChunkManagerCore {
                     )
                 });
                 let io_started_at = Instant::now_coarse();
-                let started_at = startup_load.as_ref().map(|_| StdInstant::now());
                 let file_data = dfs.read_file(chunk_id, opts).await;
                 observe_materialization_remote_read(
                     io_type,
                     file_data.as_ref().ok().map(Bytes::len),
                     io_started_at.saturating_elapsed(),
                 );
-                if let (Some(load), Some(started_at)) = (startup_load.as_mut(), started_at) {
-                    let bytes = file_data.as_ref().map_or(0, |data| data.len() as u64);
-                    load.record_call(started_at, &file_data, bytes);
+                if let Some(load) = startup_load.as_mut() {
+                    load.record_result(&file_data);
                     load.complete(&file_data);
                 }
                 if let Err(err) = tx.send((chunk_id, file_data, guard)) {
@@ -469,11 +467,9 @@ impl TxnChunkManagerCore {
                 FileType::TxnChunk,
             )
         });
-        let started_at = startup_load.as_ref().map(|_| StdInstant::now());
         let result = self.load_txn_chunk(txn_chunk_id, path, encryption_state);
-        if let (Some(load), Some(started_at)) = (startup_load.as_mut(), started_at) {
-            let bytes = result.as_ref().map_or(0, |chunk| chunk.size() as u64);
-            load.record_call(started_at, &result, bytes);
+        if let Some(load) = startup_load.as_mut() {
+            load.record_result(&result);
             load.complete(&result);
         }
         result

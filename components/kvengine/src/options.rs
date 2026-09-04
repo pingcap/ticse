@@ -440,6 +440,27 @@ pub trait RecoverHandler: Clone + Send {
     }
 }
 
+#[cfg(test)]
+mod startup_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn test_startup_recovery_aggregates_deferred_shards() {
+        let startup = StartupRecovery::new();
+        let completed: Result<StartupRecoveryOutcome> = Ok(StartupRecoveryOutcome::Completed);
+        assert!(!startup.record_result(&completed));
+        assert!(!startup.was_deferred());
+
+        let deferred: Result<StartupRecoveryOutcome> = Ok(StartupRecoveryOutcome::Deferred);
+        assert!(startup.record_result(&deferred));
+        assert!(startup.was_deferred());
+
+        let later_completed: Result<StartupRecoveryOutcome> = Ok(StartupRecoveryOutcome::Completed);
+        assert!(!startup.record_result(&later_completed));
+        assert!(startup.was_deferred());
+    }
+}
+
 pub trait MetaIterator {
     fn iterate<F>(&mut self, f: F) -> Result<()>
     where

@@ -3929,7 +3929,7 @@ def Scheduler() -> RowPanel:
         [
             graph_panel(
                 title="Scheduler Pool Wait Duration",
-                description="Time tasks wait to be scheduled (YATP or Tokio backend)",
+                description="Store-level scheduler pool mean wait and per-instance Prewrite P99 waits before first poll or after snapshot/write wakeups.",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
@@ -3940,10 +3940,27 @@ def Scheduler() -> RowPanel:
                         legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_first_poll_delay_seconds_total",
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_first_poll_total",
+                            ),
                         ),
-                        legend_format="mean-tokio-{{instance}}",
+                        legend_format="window-mean-tokio-first-poll-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_scheduler_prewrite_phase_duration_seconds",
+                            label_selectors=[
+                                'phase=~"scheduler_first_poll_wait|snapshot_callback_to_scheduler_poll|write_finished_to_scheduler_poll"'
+                            ],
+                            by_labels=["instance", "phase"],
+                        ),
+                        legend_format="p99-{{instance}}-{{phase}}",
                     ),
                 ],
             ),
@@ -4030,12 +4047,12 @@ def Scheduler() -> RowPanel:
 def SchedulerWorkerPool() -> RowPanel:
     layout = Layout(title="Scheduler Worker Pool")
 
-    # Row 1: Wait/Schedule Duration + Running Tasks
+    # Row 1: Wait/Schedule Duration + Task State
     layout.row(
         [
             graph_panel(
                 title="Schedule Wait Duration",
-                description="Time from task spawn to first poll",
+                description="Time from task spawn to first poll and from a wakeup to the next poll. Counter-derived window means retain wait mass across Prometheus scrapes.",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
@@ -4046,25 +4063,58 @@ def SchedulerWorkerPool() -> RowPanel:
                         legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_first_poll_delay_seconds_total",
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_first_poll_total",
+                            ),
                         ),
-                        legend_format="mean-tokio-{{instance}}",
+                        legend_format="window-mean-tokio-first-poll-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_scheduled_duration_seconds_total",
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_scheduled_total",
+                            ),
+                        ),
+                        legend_format="window-mean-tokio-repoll-{{instance}}",
                     ),
                 ],
             ),
             graph_panel(
-                title="Running Tasks",
-                description="Number of tasks being executed in the scheduler pool (excludes tasks not yet polled)",
+                title="Scheduler Task State",
+                description="Tasks waiting for their first poll, tasks in Tokio's global queue, already-polled in-flight tasks, and configured active threads. The global queue includes tasks spawned or notified outside this runtime, but excludes worker-local queues.",
                 targets=[
                     target(
-                        expr=expr_sum_aggr_over_time(
-                            "tikv_scheduler_pool_running_tasks",
-                            "avg",
-                            "1m",
-                            by_labels=["instance"],
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_pending_first_poll_tasks",
                         ),
-                        additional_groupby=True,
+                        legend_format="pending-first-poll-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_global_queue_depth",
+                        ),
+                        legend_format="global-queue-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_pool_running_tasks",
+                        ),
+                        legend_format="polled-inflight-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_active_thread_count",
+                        ),
+                        legend_format="active-threads-{{instance}}",
                     ),
                 ],
             ),
@@ -4090,27 +4140,38 @@ def SchedulerWorkerPool() -> RowPanel:
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_poll_duration_seconds",
                         ),
-                        legend_format="mean-tokio-{{instance}}",
+                        legend_format="last-interval-mean-tokio-{{instance}}",
                     ),
-                ],
-            ),
-            graph_panel(
-                title="Task Scheduled Duration",
-                description="Time tasks wait to be polled after being woken",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
                     target(
-                        expr=expr_simple(
-                            "tikv_scheduler_tokio_pool_mean_scheduled_duration_seconds",
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_poll_duration_seconds_total",
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_poll_total",
+                            ),
                         ),
-                        legend_format="mean-tokio-{{instance}}",
+                        legend_format="window-mean-tokio-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_slow_poll_duration_seconds_total",
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "tikv_scheduler_tokio_pool_slow_poll_total",
+                            ),
+                        ),
+                        legend_format="window-mean-slow-tokio-{{instance}}",
                     ),
                 ],
             ),
         ]
     )
 
-    # Row 3: Idle Duration and First Poll Count
+    # Row 3: Idle Duration and Poll Event Rates
     layout.row(
         [
             graph_panel(
@@ -4127,15 +4188,33 @@ def SchedulerWorkerPool() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="First Poll Count",
-                description="Rate of tasks polled for first time",
+                title="Scheduler Poll Event Rate",
+                description="Rates of first polls, wakeup-driven polls, all polls, and polls lasting at least 50 microseconds.",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "tikv_scheduler_tokio_pool_first_poll_total",
                         ),
-                        legend_format="tokio-{{instance}}",
+                        legend_format="first-poll-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_tokio_pool_scheduled_total",
+                        ),
+                        legend_format="repoll-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_tokio_pool_poll_total",
+                        ),
+                        legend_format="all-poll-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_tokio_pool_slow_poll_total",
+                        ),
+                        legend_format="slow-poll-{{instance}}",
                     ),
                 ],
             ),

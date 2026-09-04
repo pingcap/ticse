@@ -1018,6 +1018,10 @@ impl TikvServer {
                     self.pd_client.feature_gate().clone(),
                     "sched-tokio-pool",
                 );
+                self.background_worker.spawn_interval_task(
+                    Duration::from_secs(1),
+                    pool.tokio_metrics_flusher().unwrap(),
+                );
                 scheduler_runtime = Some(runtime);
                 pool
             } else {

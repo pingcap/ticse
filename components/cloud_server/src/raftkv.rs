@@ -110,6 +110,13 @@ fn get_status_kind_from_engine_error(e: &kv::Error) -> RequestStatusKind {
     }
 }
 
+#[inline]
+fn observe_prewrite_snapshot_callback_to_scheduler_poll(wait: Duration) {
+    PREWRITE_PHASE_DURATION_STATIC
+        .snapshot_callback_to_scheduler_poll
+        .observe(wait.as_secs_f64());
+}
+
 pub type Result<T> = result::Result<T, Error>;
 
 impl From<Error> for kv::Error {
@@ -169,6 +176,7 @@ struct WriteResCore {
     ev: AtomicU8,
     result: UnsafeCell<Option<kv::Result<()>>>,
     wake: AtomicWaker,
+    prewrite_diagnostic: Option<Arc<tikv_kv::PrewriteCommandDiagnostic>>,
 }
 
 struct WriteResSub {
@@ -200,10 +208,24 @@ impl Stream for WriteResSub {
             WriteEvent::EVENT_PROPOSED => Poll::Ready(Some(WriteEvent::Proposed)),
             WriteEvent::EVENT_COMMITTED => Poll::Ready(Some(WriteEvent::Committed)),
             u8::MAX => {
+                s.observe_finished_poll();
                 let result = unsafe { (*s.core.result.get()).take().unwrap() };
                 Poll::Ready(Some(WriteEvent::Finished(result)))
             }
             e => panic!("unexpected event {}", e),
+        }
+    }
+}
+
+impl WriteResSub {
+    #[inline]
+    fn observe_finished_poll(&self) {
+        if let Some(diagnostic) = self.core.prewrite_diagnostic.as_ref() {
+            if let Some(wait) = diagnostic.mark_write_finished_polled() {
+                PREWRITE_PHASE_DURATION_STATIC
+                    .write_finished_to_scheduler_poll
+                    .observe(wait.as_secs_f64());
+            }
         }
     }
 }
@@ -216,11 +238,14 @@ struct WriteResFeed {
 unsafe impl Send for WriteResFeed {}
 
 impl WriteResFeed {
-    fn pair() -> (Self, WriteResSub) {
+    fn pair(
+        prewrite_diagnostic: Option<Arc<tikv_kv::PrewriteCommandDiagnostic>>,
+    ) -> (Self, WriteResSub) {
         let core = Arc::new(WriteResCore {
             ev: AtomicU8::new(0),
             result: UnsafeCell::new(None),
             wake: AtomicWaker::new(),
+            prewrite_diagnostic,
         });
         (
             Self { core: core.clone() },
@@ -248,6 +273,9 @@ impl WriteResFeed {
     fn notify(&self, result: kv::Result<()>) {
         unsafe {
             (*self.core.result.get()) = Some(result);
+        }
+        if let Some(diagnostic) = self.core.prewrite_diagnostic.as_ref() {
+            diagnostic.mark_write_finished();
         }
         self.core.ev.store(u8::MAX, Ordering::Release);
         self.core.wake.wake();
@@ -440,6 +468,7 @@ impl Engine for RaftKv {
             })();
         }
 
+        let prewrite_diagnostic = batch.prewrite_diagnostic.take();
         let req = modifies_to_requests(ctx, &mut batch);
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
@@ -455,7 +484,7 @@ impl Engine for RaftKv {
 
         let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
-        let (tx, rx) = WriteResFeed::pair();
+        let (tx, rx) = WriteResFeed::pair(prewrite_diagnostic);
         if res.is_ok() {
             let region_id = ctx.get_region_id();
             let create_cb_for_logging =
@@ -571,6 +600,7 @@ impl Engine for RaftKv {
 
     type SnapshotRes = impl Future<Output = kv::Result<Self::Snap>> + Send;
     fn async_snapshot(&mut self, mut ctx: SnapContext<'_>) -> Self::SnapshotRes {
+        let prewrite_diagnostic = ctx.prewrite_diagnostic.take();
         let res: kv::Result<()> = (|| {
             fail_point!("raftkv_async_snapshot_err", |_| {
                 Err(box_err!("injected error for async_snapshot"))
@@ -588,7 +618,14 @@ impl Engine for RaftKv {
         }
         ASYNC_REQUESTS_COUNTER_VEC.snapshot.all.inc();
         let begin_instant = Instant::now_coarse();
-        let (cb, f) = paired_must_called_future_callback(drop_snapshot_callback);
+        let dropped_callback_diagnostic = prewrite_diagnostic.clone();
+        let (cb, f) = paired_must_called_future_callback(move || {
+            let result = drop_snapshot_callback();
+            if let Some(diagnostic) = dropped_callback_diagnostic.as_ref() {
+                diagnostic.mark_snapshot_callback();
+            }
+            result
+        });
 
         let mut header = new_request_header(ctx.pb_ctx, ctx.extra_region_override.as_ref());
         let mut flags = 0;
@@ -607,6 +644,7 @@ impl Engine for RaftKv {
         cmd.set_requests(vec![req].into());
         let tracker = get_tls_tracker_token();
         if res.is_ok() {
+            let callback_diagnostic = prewrite_diagnostic.clone();
             self.reader.read(
                 ctx.read_id,
                 cmd,
@@ -640,15 +678,26 @@ impl Engine for RaftKv {
                         ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
                         ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
                     }
+                    if let Some(diagnostic) = callback_diagnostic.as_ref() {
+                        diagnostic.mark_snapshot_callback();
+                    }
                     cb(res);
                 })),
             );
         }
         async move {
             let res = match res {
-                Ok(()) => f
-                    .await
-                    .map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?,
+                Ok(()) => {
+                    let res = f
+                        .await
+                        .map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?;
+                    if let Some(diagnostic) = prewrite_diagnostic.as_ref() {
+                        if let Some(wait) = diagnostic.mark_snapshot_polled() {
+                            observe_prewrite_snapshot_callback_to_scheduler_poll(wait);
+                        }
+                    }
+                    res
+                }
                 Err(e) => Err(e),
             };
             match res {
@@ -1283,8 +1332,10 @@ mod tests {
     use std::{
         iter::FromIterator,
         sync::{Mutex, mpsc},
+        task::Context as TaskContext,
     };
 
+    use futures::task::noop_waker_ref;
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::BTreeEngine;
     use tracker::TrackerToken;
@@ -1292,6 +1343,163 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    static WRITE_EVENT_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_write_event_metric_test() -> std::sync::MutexGuard<'static, ()> {
+        WRITE_EVENT_METRIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_finished_poll_metric_count() -> u64 {
+        PREWRITE_PHASE_DURATION_STATIC
+            .write_finished_to_scheduler_poll
+            .flush();
+        PREWRITE_PHASE_DURATION
+            .with_label_values(&["write_finished_to_scheduler_poll"])
+            .get_sample_count()
+    }
+
+    fn poll_write_event(rx: &mut WriteResSub) -> WriteEvent {
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        match Pin::new(rx).poll_next(&mut cx) {
+            Poll::Ready(Some(event)) => event,
+            _ => panic!("write event should be ready"),
+        }
+    }
+
+    #[test]
+    fn test_async_apply_prewrite_observes_only_finished_poll() {
+        let _guard = lock_write_event_metric_test();
+        let before = write_finished_poll_metric_count();
+        let diagnostic = Arc::new(tikv_kv::PrewriteCommandDiagnostic::new());
+        diagnostic.mark_async_write_started();
+        let (tx, mut rx) = WriteResFeed::pair(Some(diagnostic));
+        tx.notify_committed();
+        assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
+        assert_eq!(write_finished_poll_metric_count(), before);
+
+        tx.notify(Ok(()));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+        assert!(write_finished_poll_metric_count() > before);
+    }
+
+    #[test]
+    fn test_async_apply_prewrite_observes_finished_when_events_are_coalesced() {
+        let _guard = lock_write_event_metric_test();
+        let before = write_finished_poll_metric_count();
+        let diagnostic = Arc::new(tikv_kv::PrewriteCommandDiagnostic::new());
+        diagnostic.mark_async_write_started();
+        let (tx, mut rx) = WriteResFeed::pair(Some(diagnostic));
+        tx.notify_committed();
+        tx.notify(Ok(()));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+        assert!(write_finished_poll_metric_count() > before);
+    }
+
+    #[test]
+    fn test_normal_prewrite_observes_finished_poll() {
+        let _guard = lock_write_event_metric_test();
+        let before = write_finished_poll_metric_count();
+        let diagnostic = Arc::new(tikv_kv::PrewriteCommandDiagnostic::new());
+        diagnostic.mark_async_write_started();
+        let (tx, mut rx) = WriteResFeed::pair(Some(diagnostic));
+        tx.notify(Ok(()));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+        assert!(write_finished_poll_metric_count() > before);
+    }
+
+    #[test]
+    fn test_prewrite_early_error_observes_finished_poll() {
+        let _guard = lock_write_event_metric_test();
+        let before = write_finished_poll_metric_count();
+        let diagnostic = Arc::new(tikv_kv::PrewriteCommandDiagnostic::new());
+        diagnostic.mark_async_write_started();
+        let (tx, mut rx) = WriteResFeed::pair(Some(diagnostic));
+        tx.notify(Err(Error::InvalidRequest("early error".to_string()).into()));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Err(_))
+        ));
+        assert!(write_finished_poll_metric_count() > before);
+    }
+
+    #[test]
+    fn test_dropped_applied_callback_observes_finished_poll() {
+        let _guard = lock_write_event_metric_test();
+        let before = write_finished_poll_metric_count();
+        let diagnostic = Arc::new(tikv_kv::PrewriteCommandDiagnostic::new());
+        diagnostic.mark_async_write_started();
+        let (tx, mut rx) = WriteResFeed::pair(Some(diagnostic));
+        let callback = must_call(
+            move |_resp: WriteResponse| {
+                tx.notify(Err(kv::Error::from(Error::Undetermined(
+                    ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string(),
+                ))));
+            },
+            drop_on_applied_callback,
+        );
+        tikv_util::thread_group::set_properties(Some(Default::default()));
+        drop(callback);
+        tikv_util::thread_group::set_properties(None);
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Err(_))
+        ));
+        assert!(write_finished_poll_metric_count() > before);
+    }
+
+    #[test]
+    fn test_dropped_prewrite_consumer_does_not_observe_poll_metrics() {
+        let diagnostic = Arc::new(tikv_kv::PrewriteCommandDiagnostic::new());
+        diagnostic.mark_async_write_started();
+        let (tx, rx) = WriteResFeed::pair(Some(diagnostic.clone()));
+        drop(rx);
+        tx.notify_committed();
+        tx.notify(Ok(()));
+        let snapshot = diagnostic.finish().unwrap();
+        assert_eq!(snapshot.write_finished_to_scheduler_poll, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_non_prewrite_write_event_does_not_record_response_timing() {
+        let (tx, mut rx) = WriteResFeed::pair(None);
+        assert!(rx.core.prewrite_diagnostic.is_none());
+        tx.notify_committed();
+        assert!(matches!(poll_write_event(&mut rx), WriteEvent::Committed));
+        tx.notify(Ok(()));
+        assert!(matches!(
+            poll_write_event(&mut rx),
+            WriteEvent::Finished(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn test_snapshot_callback_to_poll_timing_is_prewrite_only() {
+        let diagnostic = tikv_kv::PrewriteCommandDiagnostic::new();
+        diagnostic.mark_snapshot_started();
+        diagnostic.mark_snapshot_callback();
+        assert!(diagnostic.mark_snapshot_polled().is_some());
+
+        let histogram =
+            PREWRITE_PHASE_DURATION.with_label_values(&["snapshot_callback_to_scheduler_poll"]);
+        let before = histogram.get_sample_count();
+        observe_prewrite_snapshot_callback_to_scheduler_poll(Duration::from_millis(17));
+        PREWRITE_PHASE_DURATION_STATIC
+            .snapshot_callback_to_scheduler_poll
+            .flush();
+        assert!(histogram.get_sample_count() > before);
+    }
 
     // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
     // index.

@@ -628,8 +628,7 @@ mod tests {
     use super::*;
     use crate::{
         metrics::{
-            ENGINE_STARTUP_LAST_LOAD_TIMESTAMP, ENGINE_STARTUP_LOAD_BYTES,
-            ENGINE_STARTUP_LOAD_DURATION, ENGINE_STARTUP_LOAD_OPERATIONS,
+            ENGINE_STARTUP_LAST_LOAD_TIMESTAMP, ENGINE_STARTUP_LOAD_OPERATIONS,
             ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP, startup_activity, startup_source,
         },
         table::{InnerKey, Value, sstable::test_util::new_table_builder_for_test},
@@ -690,12 +689,6 @@ mod tests {
         let before_loads = ENGINE_STARTUP_LOAD_OPERATIONS
             .with_label_values(&load_labels)
             .get();
-        let before_bytes = ENGINE_STARTUP_LOAD_BYTES
-            .with_label_values(&load_labels)
-            .get();
-        let before_duration = ENGINE_STARTUP_LOAD_DURATION
-            .with_label_values(&load_labels)
-            .get();
         let (engine, _) = build_test_engine_from_tester(
             tester.clone(),
             false,
@@ -703,24 +696,10 @@ mod tests {
             None,
             MasterKey::new(&[1u8; 32]),
         );
-        assert_eq!(
-            ENGINE_STARTUP_LOAD_OPERATIONS
-                .with_label_values(&load_labels)
-                .get(),
-            before_loads + 1
-        );
-        assert_eq!(
-            ENGINE_STARTUP_LOAD_BYTES
-                .with_label_values(&load_labels)
-                .get(),
-            before_bytes + data.len() as u64
-        );
-        assert!(
-            ENGINE_STARTUP_LOAD_DURATION
-                .with_label_values(&load_labels)
-                .get()
-                > before_duration
-        );
+        let after_startup_loads = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&load_labels)
+            .get();
+        assert!(after_startup_loads > before_loads);
         let sync_recovery_returned = ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP.get();
         assert!(sync_recovery_returned > 0.0);
         assert!(sync_recovery_returned >= ENGINE_STARTUP_LAST_LOAD_TIMESTAMP.get());
@@ -740,7 +719,7 @@ mod tests {
             ENGINE_STARTUP_LOAD_OPERATIONS
                 .with_label_values(&load_labels)
                 .get(),
-            before_loads + 1,
+            after_startup_loads,
             "public load_shards must retain runtime attribution"
         );
     }

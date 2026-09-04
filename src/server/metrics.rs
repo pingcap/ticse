@@ -523,6 +523,15 @@ make_auto_flush_static_metric! {
         snapshot_read_index_confirm,
     }
 
+    pub label_enum PrewritePhase {
+        // Starts after latches are acquired, immediately before scheduler-pool spawn.
+        scheduler_first_poll_wait,
+        // Starts when the RaftKv snapshot callback has produced its result.
+        snapshot_callback_to_scheduler_poll,
+        // Starts when Finished is notified and ends when the scheduler observes it.
+        write_finished_to_scheduler_poll,
+    }
+
     pub struct AsyncRequestsCounterVec: LocalIntCounter {
         "type" => RequestTypeKind,
         "status" => RequestStatusKind,
@@ -530,6 +539,10 @@ make_auto_flush_static_metric! {
 
     pub struct AsyncRequestsDurationVec: LocalHistogram {
         "type" => RequestTypeKind,
+    }
+
+    pub struct PrewritePhaseDurationVec: LocalHistogram {
+        "phase" => PrewritePhase,
     }
 }
 
@@ -573,6 +586,15 @@ lazy_static! {
         auto_flush_from!(ASYNC_REQUESTS_COUNTER, AsyncRequestsCounterVec);
     pub static ref ASYNC_REQUESTS_DURATIONS_VEC: AsyncRequestsDurationVec =
         auto_flush_from!(ASYNC_REQUESTS_DURATIONS, AsyncRequestsDurationVec);
+    pub static ref PREWRITE_PHASE_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_scheduler_prewrite_phase_duration_seconds",
+        "Coarse-clock histogram of non-txn-file Prewrite scheduler poll waits. Per-phase counts are independent and phases may overlap.",
+        &["phase"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref PREWRITE_PHASE_DURATION_STATIC: PrewritePhaseDurationVec =
+        auto_flush_from!(PREWRITE_PHASE_DURATION, PrewritePhaseDurationVec);
 }
 
 struct LocalRequestSourceMetrics {

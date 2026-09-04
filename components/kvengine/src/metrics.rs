@@ -880,18 +880,6 @@ lazy_static! {
         &["activity", "source", "file_type", "result"]
     )
     .unwrap();
-    pub static ref ENGINE_STARTUP_LOAD_BYTES: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_startup_load_bytes_total",
-        "Logical bytes loaded while Engine::open is recovering; local values are file lengths and DFS values are returned payload bytes",
-        &["activity", "source", "file_type", "result"]
-    )
-    .unwrap();
-    pub static ref ENGINE_STARTUP_LOAD_DURATION: CounterVec = register_counter_vec!(
-        "kv_engine_startup_load_duration_seconds_total",
-        "Summed wall time of kvengine local add_file and DFS read calls performed while Engine::open is recovering",
-        &["activity", "source", "file_type", "result"]
-    )
-    .unwrap();
     pub static ref ENGINE_STARTUP_LOAD_INFLIGHT: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_startup_load_inflight",
         "Logical kvengine startup file loads currently in flight",
@@ -952,15 +940,11 @@ pub(crate) fn startup_file_type(file_type: dfs::FileType) -> &'static str {
 
 /// Records one logical startup load without changing table-reader APIs.
 ///
-/// A caller records only the concrete local add_file or DFS read calls. Waiting
-/// for permits and unrelated recovery work therefore do not inflate this
-/// duration.
+/// A caller records only the concrete local add_file or DFS read result.
 pub(crate) struct StartupLoadGuard {
     activity: &'static str,
     source: &'static str,
     file_type: &'static str,
-    bytes: u64,
-    duration: Duration,
     failed: bool,
     completed: bool,
 }
@@ -979,25 +963,13 @@ impl StartupLoadGuard {
             activity,
             source,
             file_type,
-            bytes: 0,
-            duration: Duration::ZERO,
             failed: false,
             completed: false,
         }
     }
 
-    pub(crate) fn record_call<T, E>(
-        &mut self,
-        started_at: Instant,
-        result: &std::result::Result<T, E>,
-        bytes: u64,
-    ) {
-        self.duration += started_at.elapsed();
-        if result.is_ok() {
-            self.bytes = self.bytes.saturating_add(bytes);
-        } else {
-            self.failed = true;
-        }
+    pub(crate) fn record_result<T, E>(&mut self, result: &std::result::Result<T, E>) {
+        self.failed |= result.is_err();
     }
 
     pub(crate) fn complete<T, E>(&mut self, result: &std::result::Result<T, E>) {
@@ -1019,12 +991,6 @@ impl Drop for StartupLoadGuard {
         ENGINE_STARTUP_LOAD_OPERATIONS
             .with_label_values(&labels)
             .inc();
-        ENGINE_STARTUP_LOAD_BYTES
-            .with_label_values(&labels)
-            .inc_by(self.bytes);
-        ENGINE_STARTUP_LOAD_DURATION
-            .with_label_values(&labels)
-            .inc_by(self.duration.as_secs_f64());
         ENGINE_STARTUP_LOAD_INFLIGHT
             .with_label_values(&[self.activity, self.source, self.file_type])
             .dec();
@@ -1121,7 +1087,7 @@ mod startup_tests {
             );
             assert_eq!(inflight.get(), before_inflight + 1);
             let result: std::result::Result<(), ()> = Ok(());
-            guard.record_call(Instant::now(), &result, 42);
+            guard.record_result(&result);
             guard.complete(&result);
         }
         assert_eq!(
@@ -1143,7 +1109,7 @@ mod startup_tests {
                 dfs::FileType::Sst,
             );
             let result: std::result::Result<(), ()> = Err(());
-            guard.record_call(Instant::now(), &result, 0);
+            guard.record_result(&result);
             guard.complete(&result);
         }
         assert_eq!(

@@ -24,6 +24,7 @@
 //! which is transparent to the scheduler.
 
 use std::{
+    convert::TryFrom,
     future::Future,
     marker::PhantomData,
     mem,
@@ -59,12 +60,15 @@ use resource_metering::{
     record_network_in_bytes,
 };
 use smallvec::{SmallVec, smallvec};
-use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
+use tikv_kv::{
+    Modify, PrewriteCommandDiagnostic, PrewriteCommandDiagnosticSnapshot, Snapshot, SnapshotExt,
+    WriteData, WriteEvent,
+};
 use tikv_util::{
     deadline::Deadline,
     quota_limiter::QuotaLimiter,
     sys::thread::ThreadBuildWrapper,
-    time::{Instant, duration_to_sec},
+    time::{Instant, duration_to_sec, monotonic_coarse_now, timespec_to_ns},
     timer::GLOBAL_TIMER_HANDLE,
     txn_debug,
 };
@@ -79,7 +83,7 @@ use txn_types::{Key, LockInfoExt, TimeStamp};
 use crate::{
     command_process_read, command_process_write,
     read_pool::{ReadPoolError, ReadPoolHandle},
-    server::lock_manager::waiter_manager,
+    server::{lock_manager::waiter_manager, metrics::PREWRITE_PHASE_DURATION_STATIC},
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
         PessimisticLockKeyResult, PessimisticLockResults,
@@ -177,6 +181,129 @@ impl SchedulerPool {
     }
 }
 
+#[inline]
+fn observe_prewrite_scheduler_first_poll(wait: Duration) {
+    PREWRITE_PHASE_DURATION_STATIC
+        .scheduler_first_poll_wait
+        .observe(wait.as_secs_f64());
+}
+
+// This branch is used only for #5774 reproduction images. Keep correlated
+// timings for every non-txn-file Prewrite that reaches an explicit terminal
+// path, but emit only qualifying events and rate-limit them to avoid perturbing
+// the scheduler under widespread stalls.
+const PREWRITE_DIAGNOSTIC_SLOW_THRESHOLD: Duration = Duration::from_millis(50);
+const PREWRITE_DIAGNOSTIC_RESIDUAL_THRESHOLD: Duration = Duration::from_millis(20);
+const PREWRITE_DIAGNOSTIC_TARGET_TAIL_THRESHOLD: Duration = Duration::from_millis(500);
+const PREWRITE_DIAGNOSTIC_REGULAR_LOG_INTERVAL_NS: u64 = 100_000_000;
+const PREWRITE_DIAGNOSTIC_TARGET_TAIL_LOG_INTERVAL_NS: u64 = 1_000_000_000;
+const PREWRITE_DIAGNOSTIC_PHASE_ORDER: &str = "latch_wait,scheduler_first_poll_wait,snapshot_core,snapshot_callback_to_scheduler_poll,async_write_engine,write_finished_to_scheduler_poll";
+const PREWRITE_DIAGNOSTIC_RESIDUAL_INCLUDES: &str =
+    "scheduler_inline,command_processing,flow_control_and_lock_bookkeeping";
+
+struct PrewriteDiagnosticLogLimiter {
+    interval_ns: u64,
+    next_log_at_ns: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl PrewriteDiagnosticLogLimiter {
+    const fn new(interval_ns: u64) -> Self {
+        Self {
+            interval_ns,
+            next_log_at_ns: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    fn try_acquire_at(&self, now_ns: u64) -> Option<u64> {
+        let mut next_log_at_ns = self.next_log_at_ns.load(Ordering::Relaxed);
+        loop {
+            if now_ns < next_log_at_ns {
+                self.suppressed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let new_next_log_at_ns = now_ns.saturating_add(self.interval_ns);
+            match self.next_log_at_ns.compare_exchange_weak(
+                next_log_at_ns,
+                new_next_log_at_ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(self.suppressed.swap(0, Ordering::Relaxed)),
+                Err(actual) => next_log_at_ns = actual,
+            }
+        }
+    }
+}
+
+static PREWRITE_DIAGNOSTIC_REGULAR_LOG_LIMITER: PrewriteDiagnosticLogLimiter =
+    PrewriteDiagnosticLogLimiter::new(PREWRITE_DIAGNOSTIC_REGULAR_LOG_INTERVAL_NS);
+static PREWRITE_DIAGNOSTIC_TARGET_TAIL_LOG_LIMITER: PrewriteDiagnosticLogLimiter =
+    PrewriteDiagnosticLogLimiter::new(PREWRITE_DIAGNOSTIC_TARGET_TAIL_LOG_INTERVAL_NS);
+
+#[inline]
+fn prewrite_diagnostic_now_ns() -> u64 {
+    timespec_to_ns(monotonic_coarse_now()).max(1)
+}
+
+fn should_emit_prewrite_diagnostic(snapshot: &PrewriteCommandDiagnosticSnapshot) -> bool {
+    snapshot.full_command >= PREWRITE_DIAGNOSTIC_SLOW_THRESHOLD
+        || snapshot.residual >= PREWRITE_DIAGNOSTIC_RESIDUAL_THRESHOLD
+        || snapshot.accounting_violation
+}
+
+fn duration_micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn finish_prewrite_diagnostic(
+    diagnostic: Option<&Arc<PrewriteCommandDiagnostic>>,
+    result: &'static str,
+) {
+    let Some(diagnostic) = diagnostic else {
+        return;
+    };
+    diagnostic.mark_latch_wait_finished();
+    let Some(snapshot) = diagnostic.finish() else {
+        return;
+    };
+    if !should_emit_prewrite_diagnostic(&snapshot) {
+        return;
+    }
+    let (limiter, rate_limit_lane) =
+        if snapshot.full_command >= PREWRITE_DIAGNOSTIC_TARGET_TAIL_THRESHOLD {
+            (&PREWRITE_DIAGNOSTIC_TARGET_TAIL_LOG_LIMITER, "target_tail")
+        } else {
+            (&PREWRITE_DIAGNOSTIC_REGULAR_LOG_LIMITER, "regular")
+        };
+    let Some(suppressed_since_last) = limiter.try_acquire_at(prewrite_diagnostic_now_ns()) else {
+        PREWRITE_FULL_COMMAND_DIAGNOSTIC_SUPPRESSED_COUNTER.inc();
+        return;
+    };
+
+    info!(
+        "issue5774 prewrite full-command diagnostic";
+        "event" => "prewrite_full_command_diagnostic",
+        "diagnostic_schema_version" => 3,
+        "result" => result,
+        "rate_limit_lane" => rate_limit_lane,
+        "suppressed_since_last" => suppressed_since_last,
+        "full_command_us" => duration_micros(snapshot.full_command),
+        "latch_wait_us" => duration_micros(snapshot.latch_wait),
+        "scheduler_first_poll_wait_us" => duration_micros(snapshot.scheduler_first_poll_wait),
+        "snapshot_core_us" => duration_micros(snapshot.snapshot_core),
+        "snapshot_callback_to_scheduler_poll_us" => duration_micros(snapshot.snapshot_callback_to_scheduler_poll),
+        "async_write_engine_us" => duration_micros(snapshot.async_write_engine),
+        "write_finished_to_scheduler_poll_us" => duration_micros(snapshot.write_finished_to_scheduler_poll),
+        "full_exclusive_sum_us" => duration_micros(snapshot.exclusive_sum),
+        "full_residual_us" => duration_micros(snapshot.residual),
+        "accounting_violation" => snapshot.accounting_violation,
+        "phase_order" => PREWRITE_DIAGNOSTIC_PHASE_ORDER,
+        "residual_includes" => PREWRITE_DIAGNOSTIC_RESIDUAL_INCLUDES,
+    );
+}
+
 /// Task is a running command.
 pub(super) struct Task {
     pub(super) cid: u64,
@@ -184,6 +311,7 @@ pub(super) struct Task {
     pub(super) trace_ctx: TraceContext,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
+    prewrite_diagnostic: Option<Arc<PrewriteCommandDiagnostic>>,
 }
 
 impl Task {
@@ -194,12 +322,15 @@ impl Task {
         trace_ctx: TraceContext,
         cmd: Command,
     ) -> Task {
+        let prewrite_diagnostic = (cmd.tag() == CommandKind::prewrite)
+            .then(|| Arc::new(PrewriteCommandDiagnostic::new()));
         Task {
             cid,
             tracker,
             trace_ctx,
             cmd,
             extra_op: ExtraOp::Noop,
+            prewrite_diagnostic,
         }
     }
 }
@@ -273,6 +404,11 @@ impl TaskContext {
             0
         };
 
+        let latch_timer = Instant::now();
+        if let Some(diagnostic) = task.prewrite_diagnostic.as_ref() {
+            diagnostic.mark_latch_wait_started();
+        }
+
         TaskContext {
             task: Some(task),
             lock,
@@ -283,7 +419,7 @@ impl TaskContext {
             write_bytes,
             keyspace_id,
             tag,
-            latch_timer: Instant::now(),
+            latch_timer,
             _cmd_timer: CmdTimer {
                 tag,
                 begin: Instant::now(),
@@ -292,9 +428,17 @@ impl TaskContext {
     }
 
     fn on_schedule(&mut self) {
+        let latch_wait = self.latch_timer.saturating_elapsed();
         SCHED_LATCH_HISTOGRAM_VEC
             .get(self.tag)
-            .observe(self.latch_timer.saturating_elapsed_secs());
+            .observe(latch_wait.as_secs_f64());
+        if let Some(diagnostic) = self
+            .task
+            .as_ref()
+            .and_then(|task| task.prewrite_diagnostic.as_ref())
+        {
+            diagnostic.mark_latch_wait_finished();
+        }
     }
 
     // Try to own this TaskContext by setting `owned` from false to true.
@@ -1092,7 +1236,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, keyspace_id: u32, cid: u64, tag: CommandKind)
+    fn try_spawn<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        cid: u64,
+        tag: CommandKind,
+    ) -> bool
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -1100,7 +1251,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
+            return false;
         }
+        true
     }
 
     pub fn force_spawn<F>(&self, f: F, keyspace_id: u32, cid: u64)
@@ -1127,8 +1280,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
-        self.try_spawn(TrackedFuture::new(
+        let spawn_diagnostic = task.prewrite_diagnostic.clone();
+        if let Some(diagnostic) = task.prewrite_diagnostic.as_ref() {
+            diagnostic.mark_scheduler_submitted();
+        }
+        let spawned = self.try_spawn(TrackedFuture::new(
             async move {
+                if let Some(wait) = task
+                    .prewrite_diagnostic
+                    .as_ref()
+                    .and_then(|diagnostic| diagnostic.mark_scheduler_first_polled())
+                {
+                    observe_prewrite_scheduler_first_poll(wait);
+                }
                 fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
                     return;
@@ -1147,8 +1311,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                 let snap_ctx = SnapContext {
                     pb_ctx: task.cmd.ctx(),
+                    prewrite_diagnostic: task.prewrite_diagnostic.clone(),
                     ..Default::default()
                 };
+                if let Some(diagnostic) = task.prewrite_diagnostic.as_ref() {
+                    diagnostic.mark_snapshot_started();
+                }
                 // The program is currently in scheduler worker threads.
                 // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
                 match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
@@ -1166,6 +1334,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             .try_own()
                         {
                             sched.finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
+                            finish_prewrite_diagnostic(
+                                task.prewrite_diagnostic.as_ref(),
+                                "error",
+                            );
                             return;
                         }
 
@@ -1186,6 +1358,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                         txn_debug!(trace_event::types::Category::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
                         sched.finish_with_err(task.cid, Error::from(err));
+                        finish_prewrite_diagnostic(task.prewrite_diagnostic.as_ref(), "error");
                     }
                 }
             }),
@@ -1194,6 +1367,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             cid,
             tag,
         );
+        if !spawned {
+            finish_prewrite_diagnostic(spawn_diagnostic.as_ref(), "error");
+        }
     }
 
     /// Calls the callback with an error.
@@ -1221,6 +1397,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let tctx = self.inner.dequeue_task_context(cid);
         let tracker = tctx.task.as_ref().map(|t| t.tracker);
+        let prewrite_diagnostic = tctx
+            .task
+            .as_ref()
+            .and_then(|task| task.prewrite_diagnostic.clone());
         txn_debug!(
             trace_event::types::Category::ReqResp,
             "write command finished with error";
@@ -1240,6 +1420,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if release_latch {
             self.release_latches(tctx.lock, cid, None);
         }
+        finish_prewrite_diagnostic(prewrite_diagnostic.as_ref(), "error");
     }
 
     /// Event handler for the success of read.
@@ -1785,6 +1966,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let tag = task.cmd.tag();
         let cid = task.cid;
         let tracker = task.tracker;
+        let prewrite_diagnostic = task.prewrite_diagnostic.clone();
         let scheduler = self.clone();
         let pessimistic_lock_mode = self.pessimistic_lock_mode();
         let pipelined =
@@ -1854,6 +2036,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 SCHED_STAGE_COUNTER_VEC.get(tag).prepare_write_err.inc();
                 txn_debug!(trace_event::types::Category::WriteDetails, "write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
                 scheduler.finish_with_err(cid, err);
+                finish_prewrite_diagnostic(prewrite_diagnostic.as_ref(), "error");
                 return;
             }
             // Initiates an async write operation on the storage engine, there'll be a
@@ -1928,6 +2111,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 known_txn_status,
                 tag,
             );
+            finish_prewrite_diagnostic(prewrite_diagnostic.as_ref(), "success");
             return;
         }
 
@@ -2033,6 +2217,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                 if deadline_exceeded || after_delay >= deadline.inner() {
                     scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
+                    finish_prewrite_diagnostic(prewrite_diagnostic.as_ref(), "error");
                     if !deadline_exceeded {
                         flow_control.unconsume();
                     }
@@ -2042,6 +2227,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let (version, term) = (ctx.get_region_epoch().get_version(), ctx.get_term());
+        to_be_write.prewrite_diagnostic = prewrite_diagnostic.clone();
 
         // Mutations on the lock CF should overwrite the memory locks.
         // We only set a deleted flag here, and the lock will be finally removed when it
@@ -2132,6 +2318,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             });
 
+            if let Some(diagnostic) = prewrite_diagnostic.as_ref() {
+                diagnostic.mark_async_write_started();
+            }
             let new_res = unsafe {
                 with_tls_engine(|e: &mut E| {
                     tikv_util::set_current_region(region_id);
@@ -2205,7 +2394,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 WriteEvent::Finished(res) => {
                     fail_point!("scheduler_async_write_finish");
                     let ok = res.is_ok();
-
                     sched.on_write_finished(
                         cid,
                         pr,
@@ -2216,6 +2404,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         new_acquired_locks,
                         known_txn_status,
                         tag,
+                    );
+                    finish_prewrite_diagnostic(
+                        prewrite_diagnostic.as_ref(),
+                        if ok { "success" } else { "error" },
                     );
                     KV_COMMAND_KEYWRITE_HISTOGRAM_VEC
                         .get(tag)
@@ -2236,6 +2428,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // A closed stream without `Finished` leaves the write outcome unknown.
         // Keep the task context and its latches in place so any speculative
         // callback-triggered request remains serialized behind this write.
+        if prewrite_diagnostic.is_some() {
+            PREWRITE_COMMAND_DIAGNOSTIC_INCOMPLETE_COUNTER.inc();
+        }
     }
 
     /// Returns whether it succeeds to write pessimistic locks to the in-memory
@@ -2290,6 +2485,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn check_task_deadline_exceeded(&self, task: &Task) -> bool {
         if let Err(e) = task.cmd.deadline().check() {
             self.finish_with_err(task.cid, e);
+            finish_prewrite_diagnostic(task.prewrite_diagnostic.as_ref(), "error");
             true
         } else {
             false
@@ -2791,6 +2987,59 @@ mod tests {
             SchedulerPool::Merged(new_read_pool_handle(engine)),
             None,
         )
+    }
+
+    #[test]
+    fn test_observe_prewrite_scheduler_first_poll() {
+        let histogram = crate::server::metrics::PREWRITE_PHASE_DURATION
+            .with_label_values(&["scheduler_first_poll_wait"]);
+        let before = histogram.get_sample_count();
+
+        observe_prewrite_scheduler_first_poll(Duration::from_millis(17));
+        PREWRITE_PHASE_DURATION_STATIC
+            .scheduler_first_poll_wait
+            .flush();
+
+        assert!(histogram.get_sample_count() > before);
+    }
+
+    #[test]
+    fn test_prewrite_diagnostic_thresholds() {
+        let mut snapshot = PrewriteCommandDiagnosticSnapshot {
+            full_command: PREWRITE_DIAGNOSTIC_SLOW_THRESHOLD - Duration::from_nanos(1),
+            latch_wait: Duration::ZERO,
+            scheduler_first_poll_wait: Duration::ZERO,
+            snapshot_core: Duration::ZERO,
+            snapshot_callback_to_scheduler_poll: Duration::ZERO,
+            async_write_engine: Duration::ZERO,
+            write_finished_to_scheduler_poll: Duration::ZERO,
+            exclusive_sum: Duration::ZERO,
+            residual: PREWRITE_DIAGNOSTIC_RESIDUAL_THRESHOLD - Duration::from_nanos(1),
+            accounting_violation: false,
+        };
+        assert!(!should_emit_prewrite_diagnostic(&snapshot));
+
+        snapshot.full_command = PREWRITE_DIAGNOSTIC_SLOW_THRESHOLD;
+        assert!(should_emit_prewrite_diagnostic(&snapshot));
+        snapshot.full_command = Duration::ZERO;
+        snapshot.residual = PREWRITE_DIAGNOSTIC_RESIDUAL_THRESHOLD;
+        assert!(should_emit_prewrite_diagnostic(&snapshot));
+        snapshot.residual = Duration::ZERO;
+        snapshot.accounting_violation = true;
+        assert!(should_emit_prewrite_diagnostic(&snapshot));
+    }
+
+    #[test]
+    fn test_prewrite_diagnostic_log_limiter_tracks_suppressed_events() {
+        let limiter =
+            PrewriteDiagnosticLogLimiter::new(PREWRITE_DIAGNOSTIC_REGULAR_LOG_INTERVAL_NS);
+        assert_eq!(limiter.try_acquire_at(1), Some(0));
+        assert_eq!(limiter.try_acquire_at(2), None);
+        assert_eq!(limiter.try_acquire_at(3), None);
+        assert_eq!(
+            limiter.try_acquire_at(1 + PREWRITE_DIAGNOSTIC_REGULAR_LOG_INTERVAL_NS),
+            Some(2)
+        );
     }
 
     // TODO(cosven): use this in the following test cases to reduce duplicate code.

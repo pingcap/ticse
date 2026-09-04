@@ -30,7 +30,7 @@ use std::{
     ptr, result,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -52,7 +52,11 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use raftstore::store::{PessimisticLockPair, TxnExt};
 use thiserror::Error;
-use tikv_util::{deadline::Deadline, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{
+    deadline::Deadline,
+    time::{ThreadReadId, monotonic_coarse_now, timespec_to_ns},
+    timer::GLOBAL_TIMER_HANDLE,
+};
 pub use tracker::TrackerToken;
 use tracker::with_tls_tracker;
 use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
@@ -108,6 +112,283 @@ pub fn populate_old_values_probe_cache(
 pub const SEEK_BOUND: u64 = 8;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const TXN_FILE_WRITE_BYTES_DISCOUNT: usize = 2; // 1/2 of the write bytes is counted for flow control.
+
+#[inline]
+fn diagnostic_now_ns() -> u64 {
+    timespec_to_ns(monotonic_coarse_now()).max(1)
+}
+
+/// Fixed-cardinality timing state used to correlate one non-txn-file Prewrite.
+///
+/// The state records only phase durations. It carries no key, transaction,
+/// Region, or request identifier and publishes nothing by itself.
+#[derive(Debug)]
+pub struct PrewriteCommandDiagnostic {
+    started_at_ns: u64,
+    latch_wait_started_at_ns: AtomicU64,
+    latch_wait_finished_at_ns: AtomicU64,
+    scheduler_submitted_at_ns: AtomicU64,
+    scheduler_first_poll_wait_ns: AtomicU64,
+    snapshot_started_at_ns: AtomicU64,
+    snapshot_core_ns: AtomicU64,
+    snapshot_callback_at_ns: AtomicU64,
+    snapshot_callback_to_poll_ns: AtomicU64,
+    async_write_started_at_ns: AtomicU64,
+    async_write_engine_ns: AtomicU64,
+    write_finished_at_ns: AtomicU64,
+    write_finished_to_poll_ns: AtomicU64,
+    finished: AtomicBool,
+}
+
+/// Completed timings for one observed non-txn-file Prewrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrewriteCommandDiagnosticSnapshot {
+    /// Time from scheduler admission through terminal completion.
+    pub full_command: Duration,
+    /// Time spent waiting to acquire scheduler latches.
+    pub latch_wait: Duration,
+    /// Time from scheduler-pool submission to the first poll.
+    pub scheduler_first_poll_wait: Duration,
+    /// Time inside snapshot acquisition through result notification.
+    pub snapshot_core: Duration,
+    /// Time from snapshot result notification to the consuming scheduler poll.
+    pub snapshot_callback_to_scheduler_poll: Duration,
+    /// Time from async-write invocation through `Finished` notification.
+    pub async_write_engine: Duration,
+    /// Time from `Finished` notification to the consuming scheduler poll.
+    pub write_finished_to_scheduler_poll: Duration,
+    /// Sum of the non-overlapping phases above.
+    pub exclusive_sum: Duration,
+    /// Full-command time not covered by the explicitly measured phases.
+    pub residual: Duration,
+    /// Whether measured exclusive phases exceeded the full-command duration.
+    pub accounting_violation: bool,
+}
+
+impl PrewriteCommandDiagnostic {
+    /// Starts timing a Prewrite command before latch acquisition.
+    pub fn new() -> Self {
+        Self::new_at(diagnostic_now_ns())
+    }
+
+    fn new_at(started_at_ns: u64) -> Self {
+        Self {
+            started_at_ns,
+            latch_wait_started_at_ns: AtomicU64::new(0),
+            latch_wait_finished_at_ns: AtomicU64::new(0),
+            scheduler_submitted_at_ns: AtomicU64::new(0),
+            scheduler_first_poll_wait_ns: AtomicU64::new(0),
+            snapshot_started_at_ns: AtomicU64::new(0),
+            snapshot_core_ns: AtomicU64::new(0),
+            snapshot_callback_at_ns: AtomicU64::new(0),
+            snapshot_callback_to_poll_ns: AtomicU64::new(0),
+            async_write_started_at_ns: AtomicU64::new(0),
+            async_write_engine_ns: AtomicU64::new(0),
+            write_finished_at_ns: AtomicU64::new(0),
+            write_finished_to_poll_ns: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks the start of latch waiting after command lock construction.
+    pub fn mark_latch_wait_started(&self) {
+        self.mark_latch_wait_started_at(diagnostic_now_ns());
+    }
+
+    fn mark_latch_wait_started_at(&self, now_ns: u64) {
+        self.latch_wait_started_at_ns
+            .store(now_ns, Ordering::Release);
+    }
+
+    /// Marks the end of latch waiting, either after acquisition or on an early
+    /// terminal error. Only the first mark is retained.
+    pub fn mark_latch_wait_finished(&self) -> Duration {
+        self.mark_latch_wait_finished_at(diagnostic_now_ns())
+    }
+
+    fn mark_latch_wait_finished_at(&self, now_ns: u64) -> Duration {
+        let _ = self.latch_wait_finished_at_ns.compare_exchange(
+            0,
+            now_ns,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        let started_at_ns = self.latch_wait_started_at_ns.load(Ordering::Acquire);
+        let finished_at_ns = self.latch_wait_finished_at_ns.load(Ordering::Relaxed);
+        let wait_ns = if started_at_ns == 0 {
+            0
+        } else {
+            finished_at_ns.saturating_sub(started_at_ns)
+        };
+        Duration::from_nanos(wait_ns)
+    }
+
+    /// Marks submission to the scheduler pool.
+    pub fn mark_scheduler_submitted(&self) {
+        self.scheduler_submitted_at_ns
+            .store(diagnostic_now_ns(), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn mark_scheduler_submitted_at(&self, now_ns: u64) {
+        self.scheduler_submitted_at_ns
+            .store(now_ns, Ordering::Release);
+    }
+
+    /// Marks the first scheduler poll and returns its wait from submission.
+    pub fn mark_scheduler_first_polled(&self) -> Option<Duration> {
+        self.mark_scheduler_first_polled_at(diagnostic_now_ns())
+    }
+
+    fn mark_scheduler_first_polled_at(&self, now_ns: u64) -> Option<Duration> {
+        let submitted_at_ns = self.scheduler_submitted_at_ns.load(Ordering::Acquire);
+        if submitted_at_ns == 0 {
+            return None;
+        }
+        let wait_ns = now_ns.saturating_sub(submitted_at_ns);
+        self.scheduler_first_poll_wait_ns
+            .store(wait_ns, Ordering::Relaxed);
+        Some(Duration::from_nanos(wait_ns))
+    }
+
+    /// Marks the start of snapshot acquisition immediately before the engine
+    /// call.
+    pub fn mark_snapshot_started(&self) {
+        self.snapshot_started_at_ns
+            .store(diagnostic_now_ns(), Ordering::Relaxed);
+    }
+
+    /// Marks a completed snapshot callback immediately before waking its
+    /// future.
+    pub fn mark_snapshot_callback(&self) {
+        self.mark_snapshot_callback_at(diagnostic_now_ns());
+    }
+
+    fn mark_snapshot_callback_at(&self, now_ns: u64) {
+        let started_at_ns = self.snapshot_started_at_ns.load(Ordering::Relaxed);
+        if started_at_ns != 0 {
+            self.snapshot_core_ns
+                .store(now_ns.saturating_sub(started_at_ns), Ordering::Relaxed);
+        }
+        self.snapshot_callback_at_ns
+            .store(now_ns, Ordering::Release);
+    }
+
+    /// Marks the scheduler poll that consumes the completed snapshot callback.
+    pub fn mark_snapshot_polled(&self) -> Option<Duration> {
+        self.mark_snapshot_polled_at(diagnostic_now_ns())
+    }
+
+    fn mark_snapshot_polled_at(&self, now_ns: u64) -> Option<Duration> {
+        let callback_at_ns = self.snapshot_callback_at_ns.load(Ordering::Acquire);
+        if callback_at_ns == 0 {
+            return None;
+        }
+        let wait_ns = now_ns.saturating_sub(callback_at_ns);
+        self.snapshot_callback_to_poll_ns
+            .store(wait_ns, Ordering::Relaxed);
+        Some(Duration::from_nanos(wait_ns))
+    }
+
+    /// Marks the start of the async engine write before invoking the engine.
+    pub fn mark_async_write_started(&self) {
+        self.async_write_started_at_ns
+            .store(diagnostic_now_ns(), Ordering::Relaxed);
+    }
+
+    /// Marks `WriteEvent::Finished` notification immediately before wakeup.
+    pub fn mark_write_finished(&self) {
+        self.mark_write_finished_at(diagnostic_now_ns());
+    }
+
+    fn mark_write_finished_at(&self, now_ns: u64) {
+        let started_at_ns = self.async_write_started_at_ns.load(Ordering::Relaxed);
+        if started_at_ns != 0 {
+            self.async_write_engine_ns
+                .store(now_ns.saturating_sub(started_at_ns), Ordering::Relaxed);
+        }
+        self.write_finished_at_ns.store(now_ns, Ordering::Release);
+    }
+
+    /// Marks the scheduler poll that consumes `WriteEvent::Finished`.
+    pub fn mark_write_finished_polled(&self) -> Option<Duration> {
+        self.mark_write_finished_polled_at(diagnostic_now_ns())
+    }
+
+    fn mark_write_finished_polled_at(&self, now_ns: u64) -> Option<Duration> {
+        let finished_at_ns = self.write_finished_at_ns.load(Ordering::Acquire);
+        if finished_at_ns == 0 {
+            return None;
+        }
+        let wait_ns = now_ns.saturating_sub(finished_at_ns);
+        self.write_finished_to_poll_ns
+            .store(wait_ns, Ordering::Relaxed);
+        Some(Duration::from_nanos(wait_ns))
+    }
+
+    /// Completes the observation once and returns its accounting snapshot.
+    pub fn finish(&self) -> Option<PrewriteCommandDiagnosticSnapshot> {
+        self.finish_at(diagnostic_now_ns())
+    }
+
+    fn finish_at(&self, finished_at_ns: u64) -> Option<PrewriteCommandDiagnosticSnapshot> {
+        if self
+            .finished
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+
+        let full_ns = finished_at_ns.saturating_sub(self.started_at_ns);
+        let latch_wait_started_at_ns = self.latch_wait_started_at_ns.load(Ordering::Relaxed);
+        let latch_wait_ns = if latch_wait_started_at_ns == 0 {
+            0
+        } else {
+            self.latch_wait_finished_at_ns
+                .load(Ordering::Relaxed)
+                .saturating_sub(latch_wait_started_at_ns)
+        };
+        let scheduler_first_poll_wait_ns =
+            self.scheduler_first_poll_wait_ns.load(Ordering::Relaxed);
+        let snapshot_core_ns = self.snapshot_core_ns.load(Ordering::Relaxed);
+        let snapshot_callback_to_poll_ns =
+            self.snapshot_callback_to_poll_ns.load(Ordering::Relaxed);
+        let async_write_engine_ns = self.async_write_engine_ns.load(Ordering::Relaxed);
+        let write_finished_to_poll_ns = self.write_finished_to_poll_ns.load(Ordering::Relaxed);
+        let exclusive_sum_ns = [
+            latch_wait_ns,
+            scheduler_first_poll_wait_ns,
+            snapshot_core_ns,
+            snapshot_callback_to_poll_ns,
+            async_write_engine_ns,
+            write_finished_to_poll_ns,
+        ]
+        .iter()
+        .copied()
+        .fold(0_u64, u64::saturating_add);
+        let accounting_violation = exclusive_sum_ns > full_ns;
+
+        Some(PrewriteCommandDiagnosticSnapshot {
+            full_command: Duration::from_nanos(full_ns),
+            latch_wait: Duration::from_nanos(latch_wait_ns),
+            scheduler_first_poll_wait: Duration::from_nanos(scheduler_first_poll_wait_ns),
+            snapshot_core: Duration::from_nanos(snapshot_core_ns),
+            snapshot_callback_to_scheduler_poll: Duration::from_nanos(snapshot_callback_to_poll_ns),
+            async_write_engine: Duration::from_nanos(async_write_engine_ns),
+            write_finished_to_scheduler_poll: Duration::from_nanos(write_finished_to_poll_ns),
+            exclusive_sum: Duration::from_nanos(exclusive_sum_ns),
+            residual: Duration::from_nanos(full_ns.saturating_sub(exclusive_sum_ns)),
+            accounting_violation,
+        })
+    }
+}
+
+impl Default for PrewriteCommandDiagnostic {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 pub type OnAppliedCb = Box<dyn FnOnce(&mut Result<()>) + Send>;
@@ -263,6 +544,8 @@ pub struct TxnFileWriteData {
 pub struct WriteData {
     pub modifies: Vec<Modify>,
     pub extra: TxnExtra,
+    /// Optional per-command timing state for the #5774 test-image diagnostic.
+    pub prewrite_diagnostic: Option<Arc<PrewriteCommandDiagnostic>>,
     pub deadline: Option<Deadline>,
     pub disk_full_opt: DiskFullOpt,
     pub txn_file: Option<TxnFileWriteData>,
@@ -284,6 +567,7 @@ impl WriteData {
         Self {
             modifies,
             extra,
+            prewrite_diagnostic: None,
             deadline: None,
             disk_full_opt: DiskFullOpt::NotAllowedOnFull,
             txn_file: None,
@@ -368,6 +652,8 @@ pub struct ExtraRegionOverride {
 #[derive(Debug, Clone, Default)]
 pub struct SnapContext<'a> {
     pub pb_ctx: &'a Context,
+    /// Optional per-command timing state for the #5774 test-image diagnostic.
+    pub prewrite_diagnostic: Option<Arc<PrewriteCommandDiagnostic>>,
     pub read_id: Option<ThreadReadId>,
     // When start_ts is None and `stale_read` is true, it means acquire a snapshot without any
     // consistency guarantee.
@@ -1288,6 +1574,96 @@ mod unit_tests {
 
     use super::*;
     use crate::raft_cmdpb;
+
+    #[test]
+    fn test_prewrite_command_diagnostic_accounts_non_overlapping_phases() {
+        let diagnostic = PrewriteCommandDiagnostic::new_at(100);
+        diagnostic.mark_latch_wait_started_at(105);
+        assert_eq!(
+            diagnostic.mark_latch_wait_finished_at(115),
+            Duration::from_nanos(10)
+        );
+        diagnostic.mark_scheduler_submitted_at(115);
+        assert_eq!(
+            diagnostic.mark_scheduler_first_polled_at(135),
+            Some(Duration::from_nanos(20))
+        );
+        diagnostic
+            .snapshot_started_at_ns
+            .store(135, Ordering::Relaxed);
+        diagnostic.mark_snapshot_callback_at(165);
+        assert_eq!(
+            diagnostic.mark_snapshot_polled_at(175),
+            Some(Duration::from_nanos(10))
+        );
+        diagnostic
+            .async_write_started_at_ns
+            .store(175, Ordering::Relaxed);
+        diagnostic.mark_write_finished_at(235);
+        assert_eq!(
+            diagnostic.mark_write_finished_polled_at(255),
+            Some(Duration::from_nanos(20))
+        );
+
+        let snapshot = diagnostic.finish_at(300).unwrap();
+        assert_eq!(snapshot.full_command, Duration::from_nanos(200));
+        assert_eq!(snapshot.snapshot_core, Duration::from_nanos(30));
+        assert_eq!(snapshot.async_write_engine, Duration::from_nanos(60));
+        assert_eq!(snapshot.exclusive_sum, Duration::from_nanos(150));
+        assert_eq!(snapshot.residual, Duration::from_nanos(50));
+        assert!(!snapshot.accounting_violation);
+        assert!(diagnostic.finish_at(301).is_none());
+    }
+
+    #[test]
+    fn test_prewrite_command_diagnostic_handles_callback_poll_order_and_errors() {
+        let diagnostic = PrewriteCommandDiagnostic::new_at(100);
+        assert_eq!(diagnostic.mark_snapshot_polled_at(110), None);
+        diagnostic
+            .snapshot_started_at_ns
+            .store(110, Ordering::Relaxed);
+        diagnostic.mark_snapshot_callback_at(130);
+        assert_eq!(
+            diagnostic.mark_snapshot_polled_at(150),
+            Some(Duration::from_nanos(20))
+        );
+
+        // A command that fails before async write still produces a bounded
+        // snapshot when its scheduler error path explicitly completes it.
+        let snapshot = diagnostic.finish_at(180).unwrap();
+        assert_eq!(snapshot.async_write_engine, Duration::ZERO);
+        assert_eq!(snapshot.write_finished_to_scheduler_poll, Duration::ZERO);
+        assert_eq!(snapshot.residual, Duration::from_nanos(40));
+
+        let violation = PrewriteCommandDiagnostic::new_at(1_000);
+        violation.mark_latch_wait_started_at(1_000);
+        violation
+            .latch_wait_finished_at_ns
+            .store(1_200, Ordering::Relaxed);
+        let snapshot = violation.finish_at(1_100).unwrap();
+        assert!(snapshot.accounting_violation);
+        assert_eq!(snapshot.residual, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_prewrite_command_diagnostic_quantized_sub_millisecond_accounting() {
+        let diagnostic = PrewriteCommandDiagnostic::new_at(1_000_000);
+        diagnostic.mark_latch_wait_started_at(1_000_000);
+        diagnostic.mark_latch_wait_finished_at(1_000_000);
+        diagnostic.mark_scheduler_submitted_at(1_000_000);
+        diagnostic.mark_scheduler_first_polled_at(1_000_000);
+        diagnostic
+            .snapshot_started_at_ns
+            .store(1_000_000, Ordering::Relaxed);
+        diagnostic.mark_snapshot_callback_at(1_000_000);
+        diagnostic.mark_snapshot_polled_at(1_000_000);
+
+        let snapshot = diagnostic.finish_at(1_000_000).unwrap();
+        assert_eq!(snapshot.full_command, Duration::ZERO);
+        assert_eq!(snapshot.exclusive_sum, Duration::ZERO);
+        assert_eq!(snapshot.residual, Duration::ZERO);
+        assert!(!snapshot.accounting_violation);
+    }
 
     #[test]
     fn test_modifies_to_requests() {

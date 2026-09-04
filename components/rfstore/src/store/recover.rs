@@ -432,7 +432,7 @@ fn prepare_txn_file_ref(
         manager.prepare_txn_chunks_for_engine_startup(
             txn_file_ref.chunk_ids.clone(),
             encryption_state,
-            IoType::Other,
+            IoType::KvEngineStartup,
             startup,
         )
     } else {
