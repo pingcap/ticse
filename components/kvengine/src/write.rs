@@ -181,6 +181,11 @@ impl Engine {
             mem_table.set_force_switch();
         }
 
+        // This is the single transition from writable to immutable. Crossbeam
+        // flush iterators rely on the permanent seal to borrow version nodes;
+        // Arena treats it as a no-op.
+        mem_table.seal();
+
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
             debug::trace_switch_mem_table(&shard, &mem_table, write_sequence);
