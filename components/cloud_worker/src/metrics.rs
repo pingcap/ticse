@@ -5,18 +5,70 @@ use prometheus::*;
 use prometheus_static_metric::*;
 
 make_static_metric! {
-    pub label_enum ServiceFailureType {
+    pub label_enum RemoteCompactFailureType {
+        queue_full,
+        wait_timeout,
+    }
+
+    pub label_enum RemoteCopFailureType {
         queue_full,
         wait_timeout,
         black_list,
+        memory_limiter,
+        snapshot_error,
+        snapshot_timeout,
+        prefetch_error,
+        prefetch_timeout,
+        process_timeout,
+        process_error,
+        delegate_error,
+        response_encode_error,
+        response_send_error,
+    }
+
+    pub label_enum RemoteCopRequestOutcome {
+        success,
+        failure,
+    }
+
+    pub label_enum RemoteCopScanKind {
+        processed,
+        total,
     }
 
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
-        "type" => ServiceFailureType,
+        "type" => RemoteCompactFailureType,
     }
 
     pub struct RemoteCopFailedRequestsCounterVec: IntCounter {
-        "type" => ServiceFailureType,
+        "type" => RemoteCopFailureType,
+    }
+
+    pub struct RemoteCopRequestsCounterVec: IntCounter {
+        "request_type" => {
+            dag,
+            analyze,
+            checksum,
+            unknown,
+        },
+        "outcome" => RemoteCopRequestOutcome,
+    }
+
+    pub struct RemoteCopScanKeysCounterVec: IntCounter {
+        "request_kind" => {
+            select,
+            index,
+            analyze_table,
+            analyze_index,
+            analyze_full_sampling,
+            checksum_table,
+            checksum_index,
+        },
+        "kind" => RemoteCopScanKind,
+    }
+
+    pub struct RemoteCopScanBytesCounterVec: IntCounter {
+        "kind" => RemoteCopScanKind,
     }
 }
 
@@ -47,6 +99,37 @@ lazy_static! {
         "tikv_worker_remote_cop_failed_requests_counter",
         "Number of remote coprocessor requests that failed, by failure reason",
         &["type"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_REQUESTS_COUNTER_VEC: RemoteCopRequestsCounterVec = register_static_int_counter_vec!(
+        RemoteCopRequestsCounterVec,
+        "tikv_worker_remote_cop_requests_total",
+        "Number of terminal remote coprocessor request outcomes by request type",
+        &["request_type", "outcome"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_SCAN_KEYS_COUNTER_VEC: RemoteCopScanKeysCounterVec = register_static_int_counter_vec!(
+        RemoteCopScanKeysCounterVec,
+        "tikv_worker_remote_cop_scan_keys_total",
+        "Number of keys scanned by completed remote coprocessor requests, by request kind",
+        &["request_kind", "kind"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_SCAN_BYTES_COUNTER_VEC: RemoteCopScanBytesCounterVec = register_static_int_counter_vec!(
+        RemoteCopScanBytesCounterVec,
+        "tikv_worker_remote_cop_scan_bytes_total",
+        "Number of undiscounted bytes scanned by completed remote coprocessor requests",
+        &["kind"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_RANGE_COUNT_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_worker_remote_cop_request_ranges",
+        "Number of key ranges in a remote coprocessor request",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref REMOTE_COPR_DAG_REQ_COUNTER: IntCounter = register_int_counter!(
@@ -189,4 +272,62 @@ lazy_static! {
         "The running tasks of v1x API",
         &["type"]
     ).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus::core::Collector;
+
+    use super::*;
+
+    #[test]
+    fn test_remote_cop_request_metric_has_only_terminal_outcomes() {
+        let vector = IntCounterVec::new(
+            Opts::new(
+                "test_remote_cop_requests_total",
+                "Remote cop request outcomes for this test",
+            ),
+            &["request_type", "outcome"],
+        )
+        .unwrap();
+        let _static_metrics = RemoteCopRequestsCounterVec::from(&vector);
+
+        let mut outcomes = vector
+            .collect()
+            .into_iter()
+            .flat_map(|family| family.get_metric().to_vec())
+            .flat_map(|metric| metric.get_label().to_vec())
+            .filter(|label| label.get_name() == "outcome")
+            .map(|label| label.get_value().to_owned())
+            .collect::<Vec<_>>();
+        outcomes.sort();
+        outcomes.dedup();
+
+        assert_eq!(outcomes, ["failure", "success"]);
+    }
+
+    #[test]
+    fn test_remote_compact_failure_metric_has_only_compaction_labels() {
+        let vector = IntCounterVec::new(
+            Opts::new(
+                "test_remote_compact_failed_requests_total",
+                "Remote compaction failures for this test",
+            ),
+            &["type"],
+        )
+        .unwrap();
+        let _static_metrics = RemoteCompactFailedRequestsCounterVec::from(&vector);
+
+        let mut failure_types = vector
+            .collect()
+            .into_iter()
+            .flat_map(|family| family.get_metric().to_vec())
+            .flat_map(|metric| metric.get_label().to_vec())
+            .filter(|label| label.get_name() == "type")
+            .map(|label| label.get_value().to_owned())
+            .collect::<Vec<_>>();
+        failure_types.sort();
+
+        assert_eq!(failure_types, ["queue_full", "wait_timeout"]);
+    }
 }
