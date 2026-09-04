@@ -397,7 +397,7 @@ impl TemporalMinMaxIndex {
             // reader. Ordinary prefix in front remains valid; drop trim only.
             // The rest of this min-max blob is bounded by the outer length, so
             // skip chaining further trailers after an unknown TRMM version.
-            warn!(
+            debug!(
                 "ignoring unsupported TRMM format_version {}; falling back to ordinary min-max",
                 format_version
             );
