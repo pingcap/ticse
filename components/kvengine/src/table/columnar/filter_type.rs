@@ -25,6 +25,9 @@ pub enum FilterType {
     Like,
     NotLike,
     IsNull,
+    /// Rough-check-only temporal interval (or one-sided bound) produced by
+    /// top-level And normalize when trim min-max is enabled.
+    DateRange,
 }
 
 impl FilterType {

@@ -1,5 +1,7 @@
 // Copyright 2025 PingCAP, Inc.
 
+use std::collections::HashMap;
+
 use codec::number::NumberDecoder;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
@@ -7,6 +9,7 @@ use tipb::ColumnInfo;
 use super::{
     TableMeta,
     filter_type::{FilterOpResult, FilterOpResults, FilterType},
+    temporal_minmax::{TrimPredicateClass, decode_u64_le, is_supported_temporal_type},
 };
 use crate::table::columnar::is_unsigned;
 
@@ -218,7 +221,10 @@ fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
             FilterOperator::new_compare(FilterType::IsNull, compare)
                 .with_enable_trim_minmax(ctx.enable_trim_minmax)
         }
-        FilterType::Like | FilterType::NotLike | FilterType::Unsupported => op_unsupported,
+        FilterType::Like
+        | FilterType::NotLike
+        | FilterType::Unsupported
+        | FilterType::DateRange => op_unsupported,
     }
 }
 
@@ -333,6 +339,7 @@ pub struct FilterOperator {
     op: FilterType,
     children: Vec<FilterOperator>,
     compare: Option<CompareOperator>,
+    date_range: Option<DateRangeCompare>,
     /// See [`TableScanCtx::enable_trim_minmax`].
     enable_trim_minmax: bool,
 }
@@ -343,6 +350,7 @@ impl Default for FilterOperator {
             op: FilterType::Unsupported,
             children: vec![],
             compare: None,
+            date_range: None,
             enable_trim_minmax: true,
         }
     }
@@ -360,6 +368,18 @@ impl CompareOperator {
     }
 }
 
+/// Rough-check-only temporal range leaf produced by
+/// [`normalize_temporal_ranges_for_trim`].
+#[derive(Debug, Clone)]
+struct DateRangeCompare {
+    col_id: i64,
+    lower: Option<Vec<u8>>,
+    lower_inclusive: bool,
+    upper: Option<Vec<u8>>,
+    upper_inclusive: bool,
+    predicate_class: TrimPredicateClass,
+}
+
 impl FilterOperator {
     pub fn new(op: FilterType, children: Vec<FilterOperator>) -> Self {
         let enable_trim_minmax = children
@@ -370,6 +390,7 @@ impl FilterOperator {
             op,
             children,
             compare: None,
+            date_range: None,
             enable_trim_minmax,
         }
     }
@@ -379,6 +400,17 @@ impl FilterOperator {
             op,
             children: vec![],
             compare: Some(compare),
+            date_range: None,
+            enable_trim_minmax: true,
+        }
+    }
+
+    fn new_date_range(date_range: DateRangeCompare) -> Self {
+        FilterOperator {
+            op: FilterType::DateRange,
+            children: vec![],
+            compare: None,
+            date_range: Some(date_range),
             enable_trim_minmax: true,
         }
     }
@@ -415,6 +447,7 @@ impl FilterOperator {
             | FilterType::In
             | FilterType::NotIn
             | FilterType::IsNull => self.handle_comparison(pack_idx, table_meta),
+            FilterType::DateRange => self.handle_date_range(pack_idx, table_meta),
             _ => FilterOpResult::Unknown,
         }
     }
@@ -584,6 +617,33 @@ impl FilterOperator {
             FilterOpResult::Some
         }
     }
+
+    fn handle_date_range(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
+        let range = self
+            .date_range
+            .as_ref()
+            .expect("DateRange operator must have date_range data");
+        let Some(col_meta) = table_meta.columns.get(&(range.col_id as i32)) else {
+            return FilterOpResult::Some;
+        };
+        let field_type = FieldTypeTp::from_i32(col_meta.col_info.get_tp()).unwrap();
+        let is_unsigned_col = is_unsigned(&col_meta.col_info);
+
+        if let Some(temporal) = &col_meta.temporal_min_max {
+            return temporal.check_date_range(
+                pack_idx,
+                field_type,
+                is_unsigned_col,
+                range.lower.as_deref(),
+                range.lower_inclusive,
+                range.upper.as_deref(),
+                range.upper_inclusive,
+                range.predicate_class,
+                self.enable_trim_minmax,
+            );
+        }
+        FilterOpResult::Some
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -673,9 +733,185 @@ impl TableScanCtx {
             return FilterOperator::default();
         }
         debug!("to_filter_operator children: {:?}", children);
-        FilterOperator::new(FilterType::And, children)
-            .with_enable_trim_minmax(self.enable_trim_minmax)
+        let mut op = FilterOperator::new(FilterType::And, children)
+            .with_enable_trim_minmax(self.enable_trim_minmax);
+        if self.enable_trim_minmax {
+            op = normalize_temporal_ranges_for_trim(op, columns);
+        }
+        op
     }
+}
+
+/// Flatten top-level `And` only (do not enter `Or` / `Not`) and merge opposite
+/// one-sided temporal compares on the same column into a
+/// [`FilterType::DateRange`] leaf.
+fn normalize_temporal_ranges_for_trim(
+    op: FilterOperator,
+    columns: &[ColumnInfo],
+) -> FilterOperator {
+    let enable_trim = op.enable_trim_minmax;
+    let mut leaves = Vec::new();
+    flatten_top_level_and(&op, &mut leaves);
+
+    let mut kept: Vec<FilterOperator> = Vec::new();
+    let mut accumulators: HashMap<i64, BoundAccumulator> = HashMap::new();
+    // Preserve first-seen order of columns that receive DateRange.
+    let mut col_order: Vec<i64> = Vec::new();
+
+    for leaf in leaves {
+        if let Some((col_id, side)) = temporal_bound_side(&leaf, columns) {
+            let acc = accumulators.entry(col_id).or_insert_with(|| {
+                col_order.push(col_id);
+                BoundAccumulator::new(col_id)
+            });
+            acc.originals.push(leaf.clone());
+            if !apply_bound(acc, &leaf, side) {
+                acc.failed = true;
+            }
+        } else {
+            kept.push(leaf);
+        }
+    }
+
+    for col_id in col_order {
+        let acc = accumulators.remove(&col_id).unwrap();
+        if acc.failed || (acc.lower.is_none() && acc.upper.is_none()) {
+            kept.extend(acc.originals);
+            continue;
+        }
+        let predicate_class = match (acc.lower.is_some(), acc.upper.is_some()) {
+            (true, true) => TrimPredicateClass::EqualityOrInOrBounded,
+            (true, false) => TrimPredicateClass::LowerBounded,
+            (false, true) => TrimPredicateClass::UpperBounded,
+            (false, false) => unreachable!(),
+        };
+        let mut date_range_op = FilterOperator::new_date_range(DateRangeCompare {
+            col_id,
+            lower: acc.lower,
+            lower_inclusive: acc.lower_inclusive,
+            upper: acc.upper,
+            upper_inclusive: acc.upper_inclusive,
+            predicate_class,
+        });
+        date_range_op.enable_trim_minmax = enable_trim;
+        kept.push(date_range_op);
+    }
+
+    match kept.len() {
+        0 => FilterOperator::default().with_enable_trim_minmax(enable_trim),
+        1 => {
+            let mut only = kept.pop().unwrap();
+            only.enable_trim_minmax = enable_trim;
+            only
+        }
+        _ => FilterOperator::new(FilterType::And, kept).with_enable_trim_minmax(enable_trim),
+    }
+}
+
+fn flatten_top_level_and(op: &FilterOperator, out: &mut Vec<FilterOperator>) {
+    if op.op == FilterType::And {
+        for child in &op.children {
+            flatten_top_level_and(child, out);
+        }
+    } else {
+        out.push(op.clone());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoundSide {
+    LowerInclusive,
+    LowerExclusive,
+    UpperInclusive,
+    UpperExclusive,
+}
+
+struct BoundAccumulator {
+    #[allow(dead_code)]
+    col_id: i64,
+    lower: Option<Vec<u8>>,
+    lower_inclusive: bool,
+    upper: Option<Vec<u8>>,
+    upper_inclusive: bool,
+    failed: bool,
+    originals: Vec<FilterOperator>,
+}
+
+impl BoundAccumulator {
+    fn new(col_id: i64) -> Self {
+        Self {
+            col_id,
+            lower: None,
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: true,
+            failed: false,
+            originals: vec![],
+        }
+    }
+}
+
+fn temporal_bound_side(leaf: &FilterOperator, columns: &[ColumnInfo]) -> Option<(i64, BoundSide)> {
+    let compare = leaf.compare.as_ref()?;
+    let side = match leaf.op {
+        FilterType::GreaterEqual => BoundSide::LowerInclusive,
+        FilterType::Greater => BoundSide::LowerExclusive,
+        FilterType::LessEqual => BoundSide::UpperInclusive,
+        FilterType::Less => BoundSide::UpperExclusive,
+        _ => return None,
+    };
+    let col = columns
+        .iter()
+        .find(|c| c.get_column_id() == compare.col_id)?;
+    let tp = FieldTypeTp::from_i32(col.get_tp())?;
+    if !is_supported_temporal_type(tp) {
+        return None;
+    }
+    Some((compare.col_id, side))
+}
+
+fn apply_bound(acc: &mut BoundAccumulator, leaf: &FilterOperator, side: BoundSide) -> bool {
+    let compare = leaf.compare.as_ref().unwrap();
+    if compare.values.len() != 1 {
+        return false;
+    }
+    let value = &compare.values[0];
+    let Some(nv) = decode_u64_le(value) else {
+        return false;
+    };
+    match side {
+        BoundSide::LowerInclusive | BoundSide::LowerExclusive => {
+            let inclusive = matches!(side, BoundSide::LowerInclusive);
+            if let Some(ref existing) = acc.lower {
+                let Some(ov) = decode_u64_le(existing) else {
+                    return false;
+                };
+                if nv > ov || (nv == ov && !inclusive && acc.lower_inclusive) {
+                    acc.lower = Some(value.clone());
+                    acc.lower_inclusive = inclusive;
+                }
+            } else {
+                acc.lower = Some(value.clone());
+                acc.lower_inclusive = inclusive;
+            }
+        }
+        BoundSide::UpperInclusive | BoundSide::UpperExclusive => {
+            let inclusive = matches!(side, BoundSide::UpperInclusive);
+            if let Some(ref existing) = acc.upper {
+                let Some(ov) = decode_u64_le(existing) else {
+                    return false;
+                };
+                if nv < ov || (nv == ov && !inclusive && acc.upper_inclusive) {
+                    acc.upper = Some(value.clone());
+                    acc.upper_inclusive = inclusive;
+                }
+            } else {
+                acc.upper = Some(value.clone());
+                acc.upper_inclusive = inclusive;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -937,6 +1173,18 @@ mod tests {
         cond
     }
 
+    fn or_expr(left: tipb::Expr, right: tipb::Expr) -> tipb::Expr {
+        let mut cond = tipb::Expr::default();
+        cond.set_tp(tipb::ExprType::ScalarFunc);
+        cond.set_sig(tipb::ScalarFuncSig::LogicalOr);
+        cond.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        cond.mut_children().push(left);
+        cond.mut_children().push(right);
+        cond
+    }
+
     fn filter_op(schema: &Schema, conds: Vec<tipb::Expr>, enable_trim: bool) -> FilterOperator {
         let mut table_scan = tipb::Executor::default();
         table_scan
@@ -950,6 +1198,140 @@ mod tests {
     fn assert_packs(op: &FilterOperator, table_meta: &TableMeta, expected: &[FilterOpResult]) {
         let got = op.rough_check(table_meta);
         assert_eq!(got, expected, "rough_check mismatch: got={got:?}");
+    }
+
+    fn count_date_ranges(op: &FilterOperator) -> usize {
+        let self_count = usize::from(op.op == FilterType::DateRange);
+        self_count + op.children.iter().map(count_date_ranges).sum::<usize>()
+    }
+
+    fn find_date_range(op: &FilterOperator) -> Option<&DateRangeCompare> {
+        if op.op == FilterType::DateRange {
+            return op.date_range.as_ref();
+        }
+        for child in &op.children {
+            if let Some(r) = find_date_range(child) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn test_normalize_and_ge_le_becomes_one_daterange() {
+        let schema = datetime_schema(20);
+        let lo = packed_datetime("2020-01-01 00:00:00");
+        let hi = packed_datetime("2024-12-31 00:00:00");
+        let op = filter_op(
+            &schema,
+            vec![and_expr(
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::GeTime, lo),
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::LeTime, hi),
+            )],
+            true,
+        );
+        assert_eq!(count_date_ranges(&op), 1);
+        let range = find_date_range(&op).expect("DateRange leaf");
+        assert_eq!(range.col_id, DT_COL_ID);
+        assert_eq!(
+            range.predicate_class,
+            TrimPredicateClass::EqualityOrInOrBounded
+        );
+        assert!(range.lower_inclusive && range.upper_inclusive);
+        assert_eq!(range.lower.as_ref().unwrap(), &lo.to_le_bytes());
+        assert_eq!(range.upper.as_ref().unwrap(), &hi.to_le_bytes());
+    }
+
+    #[test]
+    fn test_normalize_nested_and_flattens() {
+        let schema = datetime_schema(21);
+        let lo = packed_datetime("2020-01-01 00:00:00");
+        let hi = packed_datetime("2024-12-31 00:00:00");
+        let mid = packed_datetime("2022-06-01 00:00:00");
+        let op = filter_op(
+            &schema,
+            vec![and_expr(
+                and_expr(
+                    cmp_time_expr(&schema, tipb::ScalarFuncSig::GeTime, lo),
+                    cmp_time_expr(&schema, tipb::ScalarFuncSig::LeTime, hi),
+                ),
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::EqTime, mid),
+            )],
+            true,
+        );
+        assert_eq!(count_date_ranges(&op), 1);
+        assert!(
+            op.op == FilterType::And,
+            "Eq + DateRange should remain under And, got {:?}",
+            op.op
+        );
+        assert!(
+            op.children.iter().any(|c| c.op == FilterType::Equal)
+                || op.children.iter().any(|c| {
+                    c.op == FilterType::And && c.children.iter().any(|x| x.op == FilterType::Equal)
+                }),
+            "Equal leaf must be preserved: {:?}",
+            op
+        );
+    }
+
+    #[test]
+    fn test_normalize_skips_when_trim_disabled() {
+        let schema = datetime_schema(22);
+        let lo = packed_datetime("2020-01-01 00:00:00");
+        let hi = packed_datetime("2024-12-31 00:00:00");
+        let op = filter_op(
+            &schema,
+            vec![and_expr(
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::GeTime, lo),
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::LeTime, hi),
+            )],
+            false,
+        );
+        assert_eq!(count_date_ranges(&op), 0);
+    }
+
+    #[test]
+    fn test_normalize_does_not_enter_or() {
+        let schema = datetime_schema(23);
+        let lo = packed_datetime("2020-01-01 00:00:00");
+        let hi = packed_datetime("2024-12-31 00:00:00");
+        let mid = packed_datetime("2022-06-01 00:00:00");
+        let op = filter_op(
+            &schema,
+            vec![or_expr(
+                and_expr(
+                    cmp_time_expr(&schema, tipb::ScalarFuncSig::GeTime, lo),
+                    cmp_time_expr(&schema, tipb::ScalarFuncSig::LeTime, hi),
+                ),
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::EqTime, mid),
+            )],
+            true,
+        );
+        assert_eq!(
+            count_date_ranges(&op),
+            0,
+            "Or must not rewrite nested And into DateRange: {op:?}"
+        );
+    }
+
+    #[test]
+    fn test_normalize_stronger_exclusive_lower() {
+        let schema = datetime_schema(24);
+        let v = packed_datetime("2020-01-01 00:00:00");
+        let op = filter_op(
+            &schema,
+            vec![and_expr(
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::GeTime, v),
+                cmp_time_expr(&schema, tipb::ScalarFuncSig::GtTime, v),
+            )],
+            true,
+        );
+        let range = find_date_range(&op).expect("DateRange leaf");
+        assert_eq!(range.lower.as_ref().unwrap(), &v.to_le_bytes());
+        assert!(!range.lower_inclusive, "tie should prefer exclusive lower");
+        assert!(range.upper.is_none());
+        assert_eq!(range.predicate_class, TrimPredicateClass::LowerBounded);
     }
 
     #[test]
@@ -1058,6 +1440,7 @@ mod tests {
             cmp_time_expr(&schema, tipb::ScalarFuncSig::LeTime, hi),
         );
         let op = filter_op(&schema, vec![between], true);
+        assert_eq!(count_date_ranges(&op), 1);
         assert_packs(
             &op,
             &table_meta,
@@ -1070,10 +1453,10 @@ mod tests {
     }
 
     #[test]
-    fn test_trim_rough_check_between_high_pack_needs_correction() {
+    fn test_trim_rough_check_between_prunes_high_outlier_pack() {
         let (schema, table_meta, _) = build_outlier_fixture();
-        // Misses pack1 trim max (2022) on the lower bound, but TRIMMED_HIGH must
-        // keep the pack for >= ; <= still hits trim.
+        // Bounded DateRange: pack1 trim max (2022) < 2023, sentinel must not keep the
+        // pack.
         let between = and_expr(
             cmp_time_expr(
                 &schema,
@@ -1092,14 +1475,14 @@ mod tests {
             &table_meta,
             &[
                 FilterOpResult::Some, // pack0 max 2024
-                FilterOpResult::Some, // pack1 correction on >=
-                FilterOpResult::None, // pack2 max 2021, no high
+                FilterOpResult::None, // pack1: bounded, no TRIMMED_HIGH correction
+                FilterOpResult::None, // pack2 max 2021
             ],
         );
     }
 
     #[test]
-    fn test_trim_rough_check_between_low_pack_needs_correction() {
+    fn test_trim_rough_check_between_prunes_low_outlier_pack() {
         let (schema, table_meta, _) = build_outlier_fixture();
         let between = and_expr(
             cmp_time_expr(
@@ -1119,8 +1502,8 @@ mod tests {
             &table_meta,
             &[
                 FilterOpResult::None, // pack0 min 2020
-                FilterOpResult::None, // pack1 min 2022, no low
-                FilterOpResult::Some, // pack2 TRIMMED_LOW correction on <=
+                FilterOpResult::None, // pack1 min 2022
+                FilterOpResult::None, // pack2: bounded, no TRIMMED_LOW correction
             ],
         );
     }
@@ -1199,13 +1582,13 @@ mod tests {
             ),
         );
         let op = filter_op(&schema, vec![between], true);
-        // Only pack1 can survive via TRIMMED_HIGH on >= ; pack0/2 prune.
+        // Bounded DateRange: TRIMMED_HIGH must not keep pack1 for [2025,2026].
         assert_packs(
             &op,
             &table_meta,
             &[
                 FilterOpResult::None,
-                FilterOpResult::Some,
+                FilterOpResult::None,
                 FilterOpResult::None,
             ],
         );

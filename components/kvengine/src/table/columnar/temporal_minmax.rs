@@ -426,11 +426,20 @@ impl TemporalMinMaxIndex {
         values.iter().all(|v| self.is_trim_eligible_value(*v))
     }
 
-    /// Rough-check one pack.
+    /// Rough-check one pack for a **single-leaf** comparison (`Eq` / `In` /
+    /// `Lt` / `Le` / `Gt` / `Ge`).
+    ///
+    /// Called from [`super::filter::FilterOperator::handle_comparison`] when
+    /// the leaf was not rewritten into [`FilterType::DateRange`]. One-sided
+    /// predicates still apply [`Self::apply_none_correction`] so outlier packs
+    /// can be retained.
     ///
     /// When `enable_trim_minmax` is set and the trim view applies, uses the
     /// tighter trim range (with outlier correction). Otherwise falls back to
     /// the ordinary view (includes sentinels / outliers).
+    ///
+    /// For a top-level And that was normalized into a joint interval, use
+    /// [`Self::check_date_range`] instead.
     pub fn check(
         &self,
         op: FilterType,
@@ -447,6 +456,55 @@ impl TemporalMinMaxIndex {
             }
         }
         self.ordinary_check(op, pack_idx, field_type, is_unsigned, values)
+    }
+
+    /// Joint rough-check for a [`FilterType::DateRange`] leaf (optional lower
+    /// and/or upper bound, with inclusive flags).
+    ///
+    /// Called from [`super::filter::FilterOperator::handle_date_range`] after
+    /// top-level And normalize merges opposite one-sided compares on the same
+    /// column. Both bounds present use
+    /// [`TrimPredicateClass::EqualityOrInOrBounded`] so outliers are **not**
+    /// corrected — unlike two independent [`Self::check`] leaves whose
+    /// `None→Some` corrections would otherwise keep sentinel packs.
+    ///
+    /// Trim path requires trailer + endpoints in `E`; otherwise falls back to
+    /// the ordinary min-max view.
+    pub fn check_date_range(
+        &self,
+        pack_idx: usize,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+        lower: Option<&[u8]>,
+        lower_inclusive: bool,
+        upper: Option<&[u8]>,
+        upper_inclusive: bool,
+        predicate_class: TrimPredicateClass,
+        enable_trim_minmax: bool,
+    ) -> FilterOpResult {
+        if enable_trim_minmax {
+            if let Some(result) = self.try_trim_date_range(
+                pack_idx,
+                field_type,
+                is_unsigned,
+                lower,
+                lower_inclusive,
+                upper,
+                upper_inclusive,
+                predicate_class,
+            ) {
+                return result;
+            }
+        }
+        self.ordinary_date_range(
+            pack_idx,
+            field_type,
+            is_unsigned,
+            lower,
+            lower_inclusive,
+            upper,
+            upper_inclusive,
+        )
     }
 
     /// Attempt trim-view rough-check for one pack.
@@ -506,7 +564,7 @@ impl TemporalMinMaxIndex {
         }
     }
 
-    pub fn check_equal(
+    fn check_equal(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -522,7 +580,7 @@ impl TemporalMinMaxIndex {
             && field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
     }
 
-    pub fn check_less(
+    fn check_less(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -536,7 +594,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, min, field_type, is_unsigned) == std::cmp::Ordering::Greater
     }
 
-    pub fn check_less_equal(
+    fn check_less_equal(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -550,7 +608,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
     }
 
-    pub fn check_greater(
+    fn check_greater(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -564,7 +622,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, max, field_type, is_unsigned) == std::cmp::Ordering::Less
     }
 
-    pub fn check_greater_equal(
+    fn check_greater_equal(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -578,7 +636,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
     }
 
-    pub fn check_in(
+    fn check_in(
         &self,
         pack_idx: usize,
         values: &[Vec<u8>],
@@ -596,16 +654,85 @@ impl TemporalMinMaxIndex {
     /// - [`TrimPredicateClass::LowerBounded`]: `TRIMMED_HIGH` may match
     /// - [`TrimPredicateClass::UpperBounded`]: `TRIMMED_LOW` may match
     /// - [`TrimPredicateClass::EqualityOrInOrBounded`]: never correct
-    pub fn apply_none_correction(
-        &self,
-        pack_idx: usize,
-        predicate_class: TrimPredicateClass,
-    ) -> bool {
+    fn apply_none_correction(&self, pack_idx: usize, predicate_class: TrimPredicateClass) -> bool {
         match predicate_class {
             TrimPredicateClass::EqualityOrInOrBounded => false,
             TrimPredicateClass::LowerBounded => self.has_trimmed_high(pack_idx),
             TrimPredicateClass::UpperBounded => self.has_trimmed_low(pack_idx),
         }
+    }
+
+    fn try_trim_date_range(
+        &self,
+        pack_idx: usize,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+        lower: Option<&[u8]>,
+        lower_inclusive: bool,
+        upper: Option<&[u8]>,
+        upper_inclusive: bool,
+        predicate_class: TrimPredicateClass,
+    ) -> Option<FilterOpResult> {
+        if !self.has_trim_trailer() {
+            return None;
+        }
+        if !self.date_range_endpoints_eligible(lower, upper) {
+            return None;
+        }
+        if self.trim_date_range_matches(
+            pack_idx,
+            field_type,
+            is_unsigned,
+            lower,
+            lower_inclusive,
+            upper,
+            upper_inclusive,
+        ) {
+            return Some(FilterOpResult::Some);
+        }
+        if self.apply_none_correction(pack_idx, predicate_class) {
+            return Some(FilterOpResult::Some);
+        }
+        Some(FilterOpResult::None)
+    }
+
+    fn date_range_endpoints_eligible(&self, lower: Option<&[u8]>, upper: Option<&[u8]>) -> bool {
+        for endpoint in [lower, upper].iter().copied().flatten() {
+            let Some(packed) = decode_u64_le(endpoint) else {
+                return false;
+            };
+            if !self.is_trim_eligible_value(packed) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn trim_date_range_matches(
+        &self,
+        pack_idx: usize,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+        lower: Option<&[u8]>,
+        lower_inclusive: bool,
+        upper: Option<&[u8]>,
+        upper_inclusive: bool,
+    ) -> bool {
+        if !self.has_value(pack_idx) {
+            return false;
+        }
+        let min = self.trim_values.get_not_null_value(pack_idx * 2);
+        let max = self.trim_values.get_not_null_value(pack_idx * 2 + 1);
+        range_overlaps_minmax(
+            min,
+            max,
+            lower,
+            lower_inclusive,
+            upper,
+            upper_inclusive,
+            field_type,
+            is_unsigned,
+        )
     }
 }
 
@@ -657,7 +784,7 @@ impl TemporalMinMaxIndex {
         }
     }
 
-    pub fn ordinary_check_equal(
+    fn ordinary_check_equal(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -673,7 +800,7 @@ impl TemporalMinMaxIndex {
             && field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
     }
 
-    pub fn ordinary_check_not_equal(
+    fn ordinary_check_not_equal(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -692,7 +819,7 @@ impl TemporalMinMaxIndex {
             || field_cmp(value, max, field_type, is_unsigned) != std::cmp::Ordering::Equal
     }
 
-    pub fn ordinary_check_less(
+    fn ordinary_check_less(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -706,7 +833,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, min, field_type, is_unsigned) == std::cmp::Ordering::Greater
     }
 
-    pub fn ordinary_check_less_equal(
+    fn ordinary_check_less_equal(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -720,7 +847,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
     }
 
-    pub fn ordinary_check_greater(
+    fn ordinary_check_greater(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -734,7 +861,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, max, field_type, is_unsigned) == std::cmp::Ordering::Less
     }
 
-    pub fn ordinary_check_greater_equal(
+    fn ordinary_check_greater_equal(
         &self,
         pack_idx: usize,
         value: &[u8],
@@ -748,7 +875,7 @@ impl TemporalMinMaxIndex {
         field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
     }
 
-    pub fn ordinary_check_in(
+    fn ordinary_check_in(
         &self,
         pack_idx: usize,
         values: &[Vec<u8>],
@@ -763,7 +890,7 @@ impl TemporalMinMaxIndex {
             .any(|value| self.ordinary_check_equal(pack_idx, value, field_type, is_unsigned))
     }
 
-    pub fn ordinary_check_not_in(
+    fn ordinary_check_not_in(
         &self,
         pack_idx: usize,
         values: &[Vec<u8>],
@@ -786,6 +913,37 @@ impl TemporalMinMaxIndex {
             }
         }
         true
+    }
+
+    fn ordinary_date_range(
+        &self,
+        pack_idx: usize,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+        lower: Option<&[u8]>,
+        lower_inclusive: bool,
+        upper: Option<&[u8]>,
+        upper_inclusive: bool,
+    ) -> FilterOpResult {
+        if !self.ordinary_has_value(pack_idx) {
+            return FilterOpResult::None;
+        }
+        let min = self.ordinary_values.get_not_null_value(pack_idx * 2);
+        let max = self.ordinary_values.get_not_null_value(pack_idx * 2 + 1);
+        if range_overlaps_minmax(
+            min,
+            max,
+            lower,
+            lower_inclusive,
+            upper,
+            upper_inclusive,
+            field_type,
+            is_unsigned,
+        ) {
+            FilterOpResult::Some
+        } else {
+            FilterOpResult::None
+        }
     }
 }
 
@@ -814,6 +972,44 @@ impl MinMaxIndex {
         self.has_value_marks.extend_from_slice(&remaining[..length]);
         &remaining[length..]
     }
+}
+
+/// Whether pack `[min, max]` overlaps the (possibly one-sided) query range.
+fn range_overlaps_minmax(
+    min: &[u8],
+    max: &[u8],
+    lower: Option<&[u8]>,
+    lower_inclusive: bool,
+    upper: Option<&[u8]>,
+    upper_inclusive: bool,
+    field_type: FieldTypeTp,
+    is_unsigned: bool,
+) -> bool {
+    if let Some(lower) = lower {
+        let passes = if lower_inclusive {
+            // pack max >= lower
+            field_cmp(lower, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
+        } else {
+            // pack max > lower
+            field_cmp(lower, max, field_type, is_unsigned) == std::cmp::Ordering::Less
+        };
+        if !passes {
+            return false;
+        }
+    }
+    if let Some(upper) = upper {
+        let passes = if upper_inclusive {
+            // pack min <= upper
+            field_cmp(upper, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
+        } else {
+            // pack min < upper
+            field_cmp(upper, min, field_type, is_unsigned) == std::cmp::Ordering::Greater
+        };
+        if !passes {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn decode_u64_le(value: &[u8]) -> Option<u64> {

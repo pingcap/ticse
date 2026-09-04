@@ -1017,6 +1017,10 @@ optional `TRMM` trailer (tighter trim range for sentinel/outlier pruning).
 - Readers soft-ignore unknown `format_version`: keep the ordinary view, leave
   trim disabled, and still open the file. Corrupt claimed-v1 trailers remain
   fail-closed.
+- When trim rough-check is enabled, top-level `And` of opposite one-sided
+  temporal compares on the same column is normalized into a single `DateRange`
+  leaf (`EqualityOrInOrBounded` when both sides exist) so BETWEEN-style
+  predicates do not retain packs solely via per-leaf outlier correction.
 - Shipping a new trailer version therefore does not require a hard cluster
   cutover for file open; older readers just lose trim pruning until upgraded.
   Breaking ordinary-prefix compatibility needs a higher-level columnar/meta
