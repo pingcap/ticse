@@ -51,7 +51,8 @@ fn is_filter_support_type(field_type: FieldTypeTp) -> bool {
 #[derive(Debug, Default, Clone)]
 struct ParseCtx {
     columns: Vec<ColumnInfo>,
-    // enable trim minmax for temporal types pack pruning
+    /// When set, temporal columns use trim min-max for pack pruning.
+    /// Propagated from [`TableScanCtx::enable_trim_minmax`].
     enable_trim_minmax: bool,
     // TODO: timezone info
 }
@@ -332,6 +333,7 @@ pub struct FilterOperator {
     op: FilterType,
     children: Vec<FilterOperator>,
     compare: Option<CompareOperator>,
+    /// See [`TableScanCtx::enable_trim_minmax`].
     enable_trim_minmax: bool,
 }
 
@@ -341,7 +343,7 @@ impl Default for FilterOperator {
             op: FilterType::Unsupported,
             children: vec![],
             compare: None,
-            enable_trim_minmax: false,
+            enable_trim_minmax: true,
         }
     }
 }
@@ -363,7 +365,7 @@ impl FilterOperator {
         let enable_trim_minmax = children
             .first()
             .map(|child| child.enable_trim_minmax)
-            .unwrap_or(false);
+            .unwrap_or(true);
         FilterOperator {
             op,
             children,
@@ -377,7 +379,7 @@ impl FilterOperator {
             op,
             children: vec![],
             compare: Some(compare),
-            enable_trim_minmax: false,
+            enable_trim_minmax: true,
         }
     }
 
@@ -584,11 +586,26 @@ impl FilterOperator {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TableScanCtx {
     table_scan: tipb::Executor,
     filter_conditions: Vec<tipb::Expr>,
+    /// Whether temporal columns use trim min-max during rough-check.
+    ///
+    /// Defaults to `true`. On the TiFlash read path the value is controlled by
+    /// an FFI argument from TiFlash (callers use
+    /// [`Self::with_enable_trim_minmax`]).
     enable_trim_minmax: bool,
+}
+
+impl Default for TableScanCtx {
+    fn default() -> Self {
+        Self {
+            table_scan: tipb::Executor::default(),
+            filter_conditions: vec![],
+            enable_trim_minmax: true,
+        }
+    }
 }
 
 impl TableScanCtx {
@@ -596,10 +613,11 @@ impl TableScanCtx {
         TableScanCtx {
             table_scan,
             filter_conditions,
-            enable_trim_minmax: false,
+            enable_trim_minmax: true,
         }
     }
 
+    /// Override the default; TiFlash passes this through FFI on the read path.
     pub fn with_enable_trim_minmax(mut self, enabled: bool) -> Self {
         self.enable_trim_minmax = enabled;
         self
