@@ -367,6 +367,8 @@ pub struct Config {
     /// path.
     pub scheduler_async_resolve_lock_batch_interval: ReadableDuration,
     pub max_txn_file_locks_per_region: usize,
+    /// Tracks transactions against backup timestamps so backup barriers can
+    /// wait for in-flight commit records.
     #[online_config(skip)]
     pub check_backup_ts: bool,
     #[online_config(skip)]
@@ -420,7 +422,7 @@ impl Default for Config {
             enable_async_apply_prewrite: false,
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
-            check_backup_ts: false,
+            check_backup_ts: true,
             api_version: 1,
             enable_ttl: false,
             extra_cf_scan_mode: DEFAULT_EXTRA_CF_SCAN_MODE.to_owned(),
@@ -793,6 +795,11 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_check_backup_ts_enabled_by_default() {
+        assert!(Config::default().check_backup_ts);
+    }
 
     #[test]
     fn test_validate_storage_config() {

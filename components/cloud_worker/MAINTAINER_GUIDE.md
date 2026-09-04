@@ -373,7 +373,10 @@ Key metrics:
 - `tikv_worker_remote_cop_snapshot_duration_seconds`
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
-- Request counters and response size counters by request type.
+- Request and failure metrics use bounded top-level request types and
+  stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+- Completed scan work is recorded before RU discounting. HTTP request and stage
+  duration histograms retain their success-path semantics.
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)

@@ -31,7 +31,6 @@ backtrace = { workspace = true }
 backup = { workspace = true }
 builtin_dfs = { workspace = true }
 bytes = { workspace = true }
-causal_ts = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
 clap = "2.32"

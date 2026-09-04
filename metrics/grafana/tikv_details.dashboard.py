@@ -74,6 +74,7 @@ def stacked_thread_cpu_panel(
     by_labels: list[str] = ["instance"],
     thresholds: list[GraphThreshold] | None = None,
     additional_groupby: bool = False,
+    metric_namespace: str = "tikv",
 ) -> Panel:
     base_legend = " ".join([f"{{{{{b}}}}}" for b in by_labels]).strip()
     all_labels = by_labels + ["kind"]
@@ -81,7 +82,7 @@ def stacked_thread_cpu_panel(
     targets = [
         target(
             expr=expr_sum_rate(
-                "tikv_thread_cpu_detail_seconds_total",
+                f"{metric_namespace}_thread_cpu_detail_seconds_total",
                 label_selectors=[label_selector],
                 by_labels=all_labels,
             ),
@@ -118,6 +119,7 @@ def total_thread_cpu_panel(
     by_labels: list[str] = ["instance"],
     thresholds: list[GraphThreshold] | None = None,
     additional_groupby: bool = False,
+    metric_namespace: str = "tikv",
 ) -> Panel:
     legend = " ".join([f"{{{{{b}}}}}" for b in by_labels]).strip()
     return graph_panel(
@@ -127,7 +129,7 @@ def total_thread_cpu_panel(
         targets=[
             target(
                 expr=expr_sum_rate(
-                    "tikv_thread_cpu_seconds_total",
+                    f"{metric_namespace}_thread_cpu_seconds_total",
                     label_selectors=[label_selector],
                     by_labels=by_labels,
                 ),
@@ -150,6 +152,7 @@ def thread_cpu_panel_pair(
     by_labels: list[str] = ["instance"],
     thresholds: list[GraphThreshold] | None = None,
     additional_groupby: bool = False,
+    metric_namespace: str = "tikv",
 ) -> list[Panel]:
     return [
         total_thread_cpu_panel(
@@ -159,6 +162,7 @@ def thread_cpu_panel_pair(
             by_labels=by_labels,
             thresholds=thresholds,
             additional_groupby=additional_groupby,
+            metric_namespace=metric_namespace,
         ),
         stacked_thread_cpu_panel(
             title=f"{title} (by kind)",
@@ -167,6 +171,7 @@ def thread_cpu_panel_pair(
             by_labels=by_labels,
             thresholds=thresholds,
             additional_groupby=additional_groupby,
+            metric_namespace=metric_namespace,
         ),
     ]
 
@@ -363,7 +368,9 @@ def Duration() -> RowPanel:
     return layout.row_panel
 
 
-def Cluster() -> RowPanel:
+def Cluster(
+    resource_label_selector: str = 'job=~".*(tikv|copr|schema-manager).*"',
+) -> RowPanel:
     layout = Layout(title="Cluster")
     layout.row(
         [
@@ -433,13 +440,13 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -447,7 +454,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -455,7 +462,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -470,13 +477,13 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -484,7 +491,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -492,7 +499,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -672,9 +679,7 @@ def Cluster() -> RowPanel:
                             "-",
                             expr_simple(
                                 "process_start_time_seconds",
-                                label_selectors=[
-                                    'job=~".*(tikv|copr|schema-manager).*"'
-                                ],
+                                label_selectors=[resource_label_selector],
                             ),
                         ),
                         legend_format=r"{{instance}}",
@@ -1157,14 +1162,14 @@ def Server() -> RowPanel:
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
-                        legend_format="sched-tokio-pool-mean",
+                        legend_format="sched-tokio-pool-mean-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_tokio_pool_mean_first_poll_delay_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="unified-read-pool-tokio-mean",
+                        legend_format="unified-read-pool-tokio-mean-{{instance}}",
                     ),
                 ],
                 thresholds=[GraphThreshold(value=1.0)],
@@ -1563,13 +1568,13 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         thread_cpu_panel_pair(
             title="KvEngine worker CPU",
-            label_selector='name=~"txn-chunk-worker.*"',
+            label_selector='name=~"txn_chunk_worker.*"',
         )
     )
     layout.row(
         thread_cpu_panel_pair(
             title="RfEngine worker CPU",
-            label_selector='name=~"sub-compact-wkr.*|compact-wal-worker.*"',
+            label_selector='name=~"sub_compact_wkr.*|compact_wal_worker.*"',
         )
     )
     layout.row(
@@ -1601,7 +1606,7 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         thread_cpu_panel_pair(
             title="Backup CPU",
-            label_selector='name=~"(backup-worker|bkwkr|backup_endpoint).*"',
+            label_selector='name=~"(backup_worker|bkwkr|backup_endpoint).*"',
         )
     )
     layout.row(
@@ -1637,14 +1642,14 @@ def ThreadCPU() -> RowPanel:
         thread_cpu_panel_pair(
             title="DFS worker CPU",
             description="The CPU utilization of DFS worker threads",
-            label_selector='name=~"(builtin-dfs.*|memory-fs.*|s3-client.*)"',
+            label_selector='name=~"(builtin_dfs.*|memory_fs.*|s3_client.*)"',
         )
     )
     layout.row(
         thread_cpu_panel_pair(
             title="Cloud worker CPU",
             description="The CPU utilization of Cloud worker threads",
-            label_selector='name=~"worker-server.*"',
+            label_selector='name=~"worker_server.*"',
         )
     )
     layout.row(
@@ -1680,6 +1685,20 @@ def ThreadCPU() -> RowPanel:
                 ],
             ),
         ]
+    )
+    return layout.row_panel
+
+
+def WorkerThreadCPU() -> RowPanel:
+    layout = Layout(title="Thread CPU")
+    layout.row(
+        thread_cpu_panel_pair(
+            title="Worker Threads CPU",
+            description="The CPU utilization of TiKV and coprocessor worker threads",
+            label_selector='name=~".+"',
+            by_labels=["container", "instance", "name"],
+            metric_namespace="tikv_worker",
+        )
     )
     return layout.row_panel
 
@@ -3059,7 +3078,7 @@ def RaftLog() -> RowPanel:
                             "tikv_worker_pending_task_total",
                             label_selectors=['name=~"async-read-worker"'],
                         ),
-                        legend_format="pending-task",
+                        legend_format="pending-task-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -3169,14 +3188,14 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_yatp_pool_schedule_wait_duration",
                             label_selectors=['name=~"unified-read.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_tokio_pool_mean_first_poll_delay_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3211,14 +3230,14 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_yatp_task_poll_duration",
                             label_selectors=['name=~"unified-read.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_tokio_pool_mean_poll_duration_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3232,7 +3251,7 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_tokio_pool_mean_scheduled_duration_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3252,7 +3271,7 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_tokio_pool_mean_idle_duration_seconds",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3266,7 +3285,7 @@ def UnifiedReadPool() -> RowPanel:
                             "tikv_tokio_pool_first_poll_total",
                             label_selectors=['name="unified-read-pool"'],
                         ),
-                        legend_format="tokio",
+                        legend_format="tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -3596,11 +3615,11 @@ def Storage() -> RowPanel:
                 targets=[
                     target(
                         expr="tikv_concurrency_manager_max_ts_limit",
-                        legend_format="max_ts_limit",
+                        legend_format="max_ts_limit-{{instance}}",
                     ),
                     target(
                         expr="tikv_concurrency_manager_max_ts",
-                        legend_format="max_ts",
+                        legend_format="max_ts-{{instance}}",
                     ),
                 ],
             )
@@ -3949,13 +3968,13 @@ def Scheduler() -> RowPanel:
                             "tikv_yatp_pool_schedule_wait_duration",
                             label_selectors=['name=~"sched-yatp-pool.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4055,13 +4074,13 @@ def SchedulerWorkerPool() -> RowPanel:
                             "tikv_yatp_pool_schedule_wait_duration",
                             label_selectors=['name=~"sched-yatp-pool.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4096,13 +4115,13 @@ def SchedulerWorkerPool() -> RowPanel:
                             "tikv_yatp_task_poll_duration",
                             label_selectors=['name=~"sched-yatp-pool.*"'],
                         ),
-                        legend_format="mean-yatp",
+                        legend_format="mean-yatp-{{instance}}",
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_poll_duration_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4115,7 +4134,7 @@ def SchedulerWorkerPool() -> RowPanel:
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_scheduled_duration_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4134,7 +4153,7 @@ def SchedulerWorkerPool() -> RowPanel:
                         expr=expr_simple(
                             "tikv_scheduler_tokio_pool_mean_idle_duration_seconds",
                         ),
-                        legend_format="mean-tokio",
+                        legend_format="mean-tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4147,7 +4166,7 @@ def SchedulerWorkerPool() -> RowPanel:
                         expr=expr_sum_rate(
                             "tikv_scheduler_tokio_pool_first_poll_total",
                         ),
-                        legend_format="tokio",
+                        legend_format="tokio-{{instance}}",
                     ),
                 ],
             ),
@@ -4981,6 +5000,26 @@ def CoprocessorDetail() -> RowPanel:
                             "tikv_coprocessor_executor_count",
                             by_labels=["type"],
                         ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Copr Offload Reasons",
+                description="The QPS of remote execution decisions by primary reason: size/range eligibility, long-query or lazy-pattern eligibility, load-aware force thresholds, or CPU state",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_decision_total",
+                            label_selectors=['result="remote"'],
+                            by_labels=["reason"],
+                        ),
+                        legend_format="{{reason}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -6067,14 +6106,14 @@ def KvEngine() -> RowPanel:
                         expr=expr_sum(
                             "kv_engine_in_use_blob_size_bytes",
                         ),
-                        legend_format="in_use",
+                        legend_format="in_use-{{instance}}",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_sum(
                             "kv_engine_total_blob_size_bytes",
                         ),
-                        legend_format="total",
+                        legend_format="total-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -6339,24 +6378,16 @@ def KvEngine() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="Prepare ChangeSet File Load Source",
-                description="The file load statistic when preparing changeset",
+                title="Duplicated ChangeSet Rate",
+                description="The rate of duplicated changesets detected by KvEngine",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_load_remote_file",
+                            "kv_engine_duplicated_changeset_counter",
                             by_labels=[],
                         ),
-                        legend_format="s3",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_prepare_use_local_file",
-                            by_labels=[],
-                        ),
-                        legend_format="local",
+                        legend_format="duplicated changeset",
                         additional_groupby=True,
                     ),
                 ],
@@ -6388,6 +6419,11 @@ def KvEngine() -> RowPanel:
             ),
         ]
     )
+    return layout.row_panel
+
+
+def IA() -> RowPanel:
+    layout = Layout(title="IA")
     layout.row(
         [
             graph_panel(
@@ -6707,6 +6743,27 @@ def KvEngineCompaction() -> RowPanel:
                             by_labels=["type"],
                         ),
                         legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Compaction Exceed Memory Limit Rate",
+                description="Rate of remote compaction requests that exceed the memory limit",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_remote_compact_exceed_memory_limit_counter",
+                            label_selectors=[r'instance=~"${worker_instance:regex}"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="exceed memory limit",
                         additional_groupby=True,
                     ),
                 ],
@@ -7050,8 +7107,50 @@ def RaftEngine() -> RowPanel:
     return layout.row_panel
 
 
-def CloudWorkerService() -> RowPanel:
+def CloudWorkerService(
+    copr_process_selector: str = 'job=~"coprocessor-worker"',
+    tikv_worker_process_selector: str = 'job=~"tikv-worker"',
+    copr_worker_prefetch_selectors: list[str] = ['instance=~"$worker_instance"'],
+) -> RowPanel:
     layout = Layout(title="Cloud Worker Service")
+    copr_cpu_quota = expr_operator(
+        expr_simple(
+            "container_spec_cpu_quota",
+            label_selectors=[copr_process_selector],
+        ),
+        "/",
+        expr_simple(
+            "container_spec_cpu_period",
+            label_selectors=[copr_process_selector],
+        ),
+    )
+    copr_memory_quota = expr_operator(
+        expr_simple(
+            "container_spec_memory_limit_bytes",
+            label_selectors=[copr_process_selector],
+        ),
+        ">",
+        "0",
+    )
+    tikv_worker_cpu_quota = expr_operator(
+        expr_simple(
+            "container_spec_cpu_quota",
+            label_selectors=[tikv_worker_process_selector],
+        ),
+        "/",
+        expr_simple(
+            "container_spec_cpu_period",
+            label_selectors=[tikv_worker_process_selector],
+        ),
+    )
+    tikv_worker_memory_quota = expr_operator(
+        expr_simple(
+            "container_spec_memory_limit_bytes",
+            label_selectors=[tikv_worker_process_selector],
+        ),
+        ">",
+        "0",
+    )
     layout.row(
         [
             graph_panel(
@@ -7062,31 +7161,20 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"coprocessor-worker"'],
-                        ),
+                        expr=copr_cpu_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"coprocessor-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"max({copr_cpu_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"coprocessor-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"min({copr_cpu_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7099,31 +7187,20 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
-                        ),
+                        expr=copr_memory_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"max({copr_memory_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"min({copr_memory_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7140,31 +7217,20 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_worker_process_selector],
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"tikv-worker"'],
-                        ),
+                        expr=tikv_worker_cpu_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"tikv-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"max({tikv_worker_cpu_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"tikv-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"min({tikv_worker_cpu_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7177,31 +7243,20 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_worker_process_selector],
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
-                        ),
+                        expr=tikv_worker_memory_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"max({tikv_worker_memory_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
-                            by_labels=[],
-                        ),
+                        expr=f"min({tikv_worker_memory_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7251,7 +7306,7 @@ def CloudWorkerService() -> RowPanel:
             ),
             graph_panel(
                 title="Remote Requests Failures",
-                description="The number of remote requests that failed to acquire permit, by failure reason",
+                description="The number of remote requests that failed, by low-cardinality failure reason",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
@@ -7355,8 +7410,28 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Remote Copr Request Operations",
+                description="The QPS of completed remote coprocessor requests, including successful and failed outcomes, by top-level request type",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_requests_total",
+                            label_selectors=[
+                                'instance=~"$worker_instance"',
+                                'outcome=~"success|failure"',
+                            ],
+                            by_labels=["request_type"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{request_type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Remote Copr Response Size",
-                description="The size of remote coprocessor response",
+                description="The size of successful remote coprocessor responses",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -7391,70 +7466,40 @@ def CloudWorkerService() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Remote Copr Request Operations",
-                description="The qps of remote coprocessor requests",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_dag_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="dag",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_analyze_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="analyze",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_checksum_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="checksum",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(
         [
             graph_panel(
-                title="Remote Copr Processed Size",
-                description="The speed of remote coprocessor requests processed size",
+                title="Remote Copr Scan Bytes",
+                description="Processed and total bytes scanned by completed remote coprocessor requests",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_coprocessor_remote_processed_size",
+                            "tikv_worker_remote_cop_scan_bytes_total",
                             label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
+                            by_labels=["kind"],
                             skip_default_instance=True,
                         ),
-                        legend_format="processed",
+                        legend_format="{{kind}}",
                         additional_groupby=True,
                     ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Copr Scan Keys",
+                description="Processed and total keys scanned by completed remote coprocessor requests, split by request kind",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_coprocessor_remote_total_size",
+                            "tikv_worker_remote_cop_scan_keys_total",
                             label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
+                            by_labels=["request_kind", "kind"],
                             skip_default_instance=True,
                         ),
-                        legend_format="total",
+                        legend_format="{{request_kind}}-{{kind}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7478,7 +7523,52 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Native BR RPC Duration",
+                title="TiKV/Cop Worker Duration (P99)",
+                description="P99 duration of remote coprocessor prefetch",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_worker_remote_cop_prefetch_duration_seconds",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="prefetch",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Cop Worker IA Prefetch Cache Hit",
+                description="P99 cache hit percentage of remote coprocessor prefetch",
+                yaxes=yaxes(left_format=UNITS.PERCENT_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_worker_remote_cop_prefetch_cache_hit_percent",
+                            label_selectors=copr_worker_prefetch_selectors,
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="prefetch cache hit",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def CloudWorkerNativeBR() -> RowPanel:
+    layout = Layout(title="Cloud Worker - Native BR")
+    worker_instance_selector = r'instance=~"${worker_instance:regex}"'
+    layout.row(
+        [
+            graph_panel(
+                title="Native BR Duration",
                 description=None,
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=1),
                 targets=[
@@ -7486,6 +7576,7 @@ def CloudWorkerService() -> RowPanel:
                         expr=expr_histogram_quantile(
                             0.99,
                             "tikv_worker_native_br_duration_seconds",
+                            label_selectors=[worker_instance_selector],
                             is_optional_quantile=True,
                             skip_default_instance=True,
                         ),
@@ -7496,11 +7587,22 @@ def CloudWorkerService() -> RowPanel:
                         expr=expr_histogram_quantile(
                             0.99,
                             "tikv_worker_native_br_duration_seconds",
+                            label_selectors=[worker_instance_selector],
                             by_labels=["type"],
                             is_optional_quantile=True,
                             skip_default_instance=True,
                         ),
                         legend_format="{{type}}-" + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_worker_native_br_duration_seconds",
+                            label_selectors=[worker_instance_selector],
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{type}}-avg",
                         additional_groupby=True,
                     ),
                 ],
@@ -7512,6 +7614,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_native_br_counter",
+                            label_selectors=[worker_instance_selector],
                             by_labels=["type"],
                             skip_default_instance=True,
                         ),
@@ -7531,17 +7634,19 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_backup_success",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
-                        legend_format="success",
+                        legend_format="success-{{instance}}",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_sum_rate(
                             "native_br_backup_error",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
-                        legend_format="error",
+                        legend_format="error-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7554,6 +7659,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restore_error",
+                            label_selectors=[worker_instance_selector],
                             by_labels=["type"],
                             skip_default_instance=True,
                         ),
@@ -7562,9 +7668,10 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restore_rfengine_wal_epoch_overwritten_error",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
-                        legend_format="wal_epoch_overwritten",
+                        legend_format="wal_epoch_overwritten-{{instance}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7581,6 +7688,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restored_snapshot_bytes",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
                         additional_groupby=True,
@@ -7592,6 +7700,109 @@ def CloudWorkerService() -> RowPanel:
                 description="Duration of restore snapshot of a shard",
                 metric="native_br_restore_snapshot_request_secs_bucket",
                 y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Restore keyspace bytes",
+                description="Pending and restored keyspace data sizes",
+                yaxes=yaxes(
+                    left_format=UNITS.BYTES_IEC,
+                    right_format=UNITS.BYTES_SEC_IEC,
+                ),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "native_br_restore_pending_data_size",
+                            label_selectors=[worker_instance_selector],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Pending data size",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "native_br_restored_data_size",
+                            label_selectors=[worker_instance_selector],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored data size rate",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "native_br_restored_kv_size",
+                            label_selectors=[worker_instance_selector],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored kv size rate",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "native_br_restored_data_size",
+                            label_selectors=[worker_instance_selector],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored data size (total)",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "native_br_restored_kv_size",
+                            label_selectors=[worker_instance_selector],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored kv size (total)",
+                        hide=True,
+                    ),
+                ],
+                series_overrides=[
+                    series_override(
+                        alias="/.*rate/",
+                        yaxis=2,
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def CloudWorkerSchemaManager() -> RowPanel:
+    layout = Layout(title="Cloud Worker - Schema Manager")
+    layout.row(
+        [
+            graph_panel(
+                title="Schema manager loops",
+                description="Schema manager sync loops and errors per minute",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_MIN),
+                targets=[
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_schema_manager_sync_loop_count",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            range_selector="1m",
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="loops - {{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_schema_manager_sync_loop_error_count",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            range_selector="1m",
+                            by_labels=["type", "instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="error ({{type}}) - {{instance}}",
+                    ),
+                ],
             ),
         ]
     )
@@ -9819,14 +10030,14 @@ def ResourceControl() -> RowPanel:
                             "tikv_cpu_throttle_allocations_total",
                             by_labels=["instance", "result"],
                         ),
-                        legend_format="{{ result }}",
+                        legend_format="{{instance}}-{{ result }}",
                     ),
                     target(
                         expr=expr_sum_rate(
                             "tikv_cpu_throttle_low_priority_dag_allocations_total",
                             by_labels=["instance", "result"],
                         ),
-                        legend_format="low-pri-{{ result }}",
+                        legend_format="{{instance}}-low-pri-{{ result }}",
                     ),
                 ],
             ),
@@ -9873,7 +10084,7 @@ def ResourceControl() -> RowPanel:
                             "tikv_cpu_throttle_refill_rate_adjustments_total",
                             by_labels=["instance", "level", "direction"],
                         ),
-                        legend_format="{{ level }}-{{ direction }}",
+                        legend_format="{{instance}}-{{ level }}-{{ direction }}",
                     ),
                 ],
             ),
@@ -10448,6 +10659,69 @@ def ResourceControlServerless() -> RowPanel:
     return layout.row_panel
 
 
+def ColdRegion() -> RowPanel:
+    layout = Layout(title="Cold Region")
+    layout.row(
+        [
+            graph_panel(
+                title="Cold Regions",
+                description="Current local regions whose peer is in the Cold state",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum("rfstore_cold_regions_count"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Cold Region State Transition Rate",
+                description="Rate of cold-region state transitions by destination state",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "rfstore_cold_region_state_transitions_total",
+                            by_labels=["instance", "state"],
+                        ),
+                        legend_format="{{instance}}-{{state}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Pending Cold Leader Probes",
+                description="Cold-region leader probes waiting for their timeout",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum("rfstore_cold_leader_probe_pending_count"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Cold Campaign Rate",
+                description="Rate of cold-region campaign attempts by reason",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "rfstore_cold_campaign_events_total",
+                            by_labels=["instance", "reason"],
+                        ),
+                        legend_format="{{instance}}-{{reason}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def PressureStall() -> RowPanel:
     layout = Layout(title="Pressure Stall (PSI)")
 
@@ -10466,7 +10740,7 @@ def PressureStall() -> RowPanel:
                 targets.append(
                     target(
                         expr=expr_operator(base, "/", 100),
-                        legend_format=f"{level}-{window}",
+                        legend_format=f"{level}-{window}-{{{{instance}}}}",
                     )
                 )
 
@@ -10529,9 +10803,12 @@ dashboard = Dashboard(
         RaftEngine(),
         KvEngine(),
         KvEngineCompaction(),
+        IA(),
         # Not supported.
         # InMemoryEngine(),
         CloudWorkerService(),
+        CloudWorkerNativeBR(),
+        CloudWorkerSchemaManager(),
         LocalFileGC(),
         # Scheduler and Read Pools
         FlowControl(),
