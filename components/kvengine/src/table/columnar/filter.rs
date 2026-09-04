@@ -391,10 +391,6 @@ impl FilterOperator {
     }
 
     pub(crate) fn rough_check(&self, table_meta: &TableMeta) -> FilterOpResults {
-        // Push NOT through once so prepare/eval see a comparison or And/Or tree.
-        if self.op == FilterType::Not {
-            return self.transform_not_op().rough_check(table_meta);
-        }
         let pack_num = table_meta.handle_column.pack_offsets.num_packs();
         let prepared = self.prepare_rough_check(table_meta);
         let mut res = Vec::with_capacity(pack_num);
@@ -409,16 +405,11 @@ impl FilterOperator {
         pack_idx: usize,
         table_meta: &TableMeta,
     ) -> FilterOpResult {
-        if self.op == FilterType::Not {
-            return self
-                .transform_not_op()
-                .rough_check_pack(pack_idx, table_meta);
-        }
         self.prepare_rough_check(table_meta).eval(pack_idx)
     }
 
     /// Build a pack-independent plan: decode/eligibility for trim once; logical
-    /// children prepared once. Pack loops only call
+    /// children (including nested `Not`) prepared once. Pack loops only call
     /// [`PreparedRoughCheck::eval`].
     fn prepare_rough_check<'a>(&'a self, table_meta: &'a TableMeta) -> PreparedRoughCheck<'a> {
         match self.op {
@@ -434,6 +425,8 @@ impl FilterOperator {
                     .map(|c| c.prepare_rough_check(table_meta))
                     .collect(),
             ),
+            // Same as legacy `handle_logical_not`: negate the child, then prepare.
+            FilterType::Not => self.children[0].prepare_negated(table_meta),
             FilterType::Equal
             | FilterType::NotEqual
             | FilterType::Less
@@ -442,12 +435,54 @@ impl FilterOperator {
             | FilterType::GreaterEqual
             | FilterType::In
             | FilterType::NotIn
-            | FilterType::IsNull => self.prepare_comparison(table_meta),
+            | FilterType::IsNull => self.prepare_comparison(self.op, table_meta),
             _ => PreparedRoughCheck::Unknown,
         }
     }
 
-    fn prepare_comparison<'a>(&'a self, table_meta: &'a TableMeta) -> PreparedRoughCheck<'a> {
+    /// Prepare the rough-check plan for `NOT (self)`.
+    ///
+    /// Pushes negation through And/Or (De Morgan) and inverts comparison ops
+    /// without allocating a rewritten [`FilterOperator`] tree, so nested `Not`
+    /// under the production `And([...])` wrapper still prunes.
+    fn prepare_negated<'a>(&'a self, table_meta: &'a TableMeta) -> PreparedRoughCheck<'a> {
+        match self.op {
+            FilterType::And => PreparedRoughCheck::Or(
+                self.children
+                    .iter()
+                    .map(|c| c.prepare_negated(table_meta))
+                    .collect(),
+            ),
+            FilterType::Or => PreparedRoughCheck::And(
+                self.children
+                    .iter()
+                    .map(|c| c.prepare_negated(table_meta))
+                    .collect(),
+            ),
+            FilterType::Not => self.children[0].prepare_rough_check(table_meta),
+            FilterType::Equal
+            | FilterType::NotEqual
+            | FilterType::Less
+            | FilterType::LessEqual
+            | FilterType::Greater
+            | FilterType::GreaterEqual
+            | FilterType::In
+            | FilterType::NotIn => {
+                let Some(negated_op) = negate_comparison_op(self.op) else {
+                    return PreparedRoughCheck::Unknown;
+                };
+                self.prepare_comparison(negated_op, table_meta)
+            }
+            // IsNull / Like / Unsupported: cannot safely invert for rough-check.
+            _ => PreparedRoughCheck::Unknown,
+        }
+    }
+
+    fn prepare_comparison<'a>(
+        &'a self,
+        op: FilterType,
+        table_meta: &'a TableMeta,
+    ) -> PreparedRoughCheck<'a> {
         let compare = self
             .compare
             .as_ref()
@@ -461,13 +496,13 @@ impl FilterOperator {
 
         if let Some(temporal) = &col_meta.temporal_min_max {
             let trim_plan = if self.enable_trim_minmax {
-                temporal.prepare_trim_plan(self.op, &compare.values)
+                temporal.prepare_trim_plan(op, &compare.values)
             } else {
                 None
             };
             return PreparedRoughCheck::Temporal {
                 index: temporal,
-                op: self.op,
+                op,
                 field_type,
                 is_unsigned: is_unsigned_col,
                 values: &compare.values,
@@ -478,7 +513,7 @@ impl FilterOperator {
         if let Some(min_max) = &col_meta.min_max {
             return PreparedRoughCheck::Ordinary {
                 index: min_max,
-                op: self.op,
+                op,
                 field_type,
                 is_unsigned: is_unsigned_col,
                 values: &compare.values,
@@ -487,74 +522,23 @@ impl FilterOperator {
 
         PreparedRoughCheck::AlwaysSome
     }
+}
 
-    fn transform_not_op(&self) -> FilterOperator {
-        let mut op = match self.op {
-            FilterType::And => FilterOperator::new(
-                FilterType::Or,
-                self.children
-                    .iter()
-                    .map(|child| child.transform_not_op())
-                    .collect(),
-            ),
-            FilterType::Or => FilterOperator::new(
-                FilterType::And,
-                self.children
-                    .iter()
-                    .map(|child| child.transform_not_op())
-                    .collect(),
-            ),
-            FilterType::Not => FilterOperator::new(
-                self.children[0].op,
-                self.children[0]
-                    .children
-                    .iter()
-                    .map(|child| child.transform_not_op())
-                    .collect(),
-            ),
-            FilterType::Equal => FilterOperator::new_compare(
-                FilterType::NotEqual,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::NotEqual => FilterOperator::new_compare(
-                FilterType::Equal,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::Less => FilterOperator::new_compare(
-                FilterType::GreaterEqual,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::LessEqual => FilterOperator::new_compare(
-                FilterType::Greater,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::Greater => FilterOperator::new_compare(
-                FilterType::LessEqual,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::GreaterEqual => FilterOperator::new_compare(
-                FilterType::Less,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::In => FilterOperator::new_compare(
-                FilterType::NotIn,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::NotIn => {
-                FilterOperator::new_compare(FilterType::In, self.compare.as_ref().unwrap().clone())
-            }
-            FilterType::Like => FilterOperator::new_compare(
-                FilterType::NotLike,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            FilterType::NotLike => FilterOperator::new_compare(
-                FilterType::Like,
-                self.compare.as_ref().unwrap().clone(),
-            ),
-            _ => FilterOperator::default(),
-        };
-        op.enable_trim_minmax = self.enable_trim_minmax;
-        op
+/// Invert a comparison op for `NOT` pushdown. Returns `None` for ops that
+/// rough-check cannot negate (e.g. `IsNull`).
+fn negate_comparison_op(op: FilterType) -> Option<FilterType> {
+    match op {
+        FilterType::Equal => Some(FilterType::NotEqual),
+        FilterType::NotEqual => Some(FilterType::Equal),
+        FilterType::Less => Some(FilterType::GreaterEqual),
+        FilterType::LessEqual => Some(FilterType::Greater),
+        FilterType::Greater => Some(FilterType::LessEqual),
+        FilterType::GreaterEqual => Some(FilterType::Less),
+        FilterType::In => Some(FilterType::NotIn),
+        FilterType::NotIn => Some(FilterType::In),
+        FilterType::Like => Some(FilterType::NotLike),
+        FilterType::NotLike => Some(FilterType::Like),
+        _ => None,
     }
 }
 
@@ -1003,6 +987,17 @@ mod tests {
         cond
     }
 
+    fn not_expr(child: tipb::Expr) -> tipb::Expr {
+        let mut cond = tipb::Expr::default();
+        cond.set_tp(tipb::ExprType::ScalarFunc);
+        cond.set_sig(tipb::ScalarFuncSig::UnaryNotInt);
+        cond.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        cond.mut_children().push(child);
+        cond
+    }
+
     fn filter_op(schema: &Schema, conds: Vec<tipb::Expr>, enable_trim: bool) -> FilterOperator {
         let mut table_scan = tipb::Executor::default();
         table_scan
@@ -1016,6 +1011,65 @@ mod tests {
     fn assert_packs(op: &FilterOperator, table_meta: &TableMeta, expected: &[FilterOpResult]) {
         let got = op.rough_check(table_meta);
         assert_eq!(got, expected, "rough_check mismatch: got={got:?}");
+    }
+
+    /// One pack of identical timestamps — `NOT (col = ts)` must prune that pack
+    /// even when production wraps the predicate in `And([...])`.
+    fn build_uniform_datetime_pack() -> (Schema, Arc<TableMeta>, u64) {
+        let schema = datetime_schema(10);
+        let ts = packed_datetime("2022-06-01 00:00:00");
+        let mut block = Block::new(&schema);
+        push_row(&mut block, 1, ts);
+        push_row(&mut block, 2, ts);
+        let table_meta = build_l2_table_meta(50, &schema, &block, 2);
+        (schema, table_meta, ts)
+    }
+
+    #[test]
+    fn test_not_eq_under_and_prunes_uniform_pack() {
+        let (schema, table_meta, ts) = build_uniform_datetime_pack();
+        // to_filter_operator wraps children in And — this is the production shape.
+        let op = filter_op(
+            &schema,
+            vec![not_expr(cmp_time_expr(
+                &schema,
+                tipb::ScalarFuncSig::EqTime,
+                ts,
+            ))],
+            true,
+        );
+        assert_eq!(op.op, FilterType::And);
+        assert_eq!(op.children[0].op, FilterType::Not);
+        assert_packs(&op, &table_meta, &[FilterOpResult::None]);
+    }
+
+    #[test]
+    fn test_not_eq_root_prunes_uniform_pack() {
+        let (schema, table_meta, ts) = build_uniform_datetime_pack();
+        let eq = filter_op(
+            &schema,
+            vec![cmp_time_expr(&schema, tipb::ScalarFuncSig::EqTime, ts)],
+            true,
+        );
+        // Strip the production And wrapper to exercise root Not prepare.
+        let eq_leaf = eq.children[0].clone();
+        let not_root = FilterOperator::new(FilterType::Not, vec![eq_leaf]);
+        assert_packs(&not_root, &table_meta, &[FilterOpResult::None]);
+    }
+
+    #[test]
+    fn test_double_not_eq_retains_uniform_pack() {
+        let (schema, table_meta, ts) = build_uniform_datetime_pack();
+        let op = filter_op(
+            &schema,
+            vec![not_expr(not_expr(cmp_time_expr(
+                &schema,
+                tipb::ScalarFuncSig::EqTime,
+                ts,
+            )))],
+            true,
+        );
+        assert_packs(&op, &table_meta, &[FilterOpResult::Some]);
     }
 
     #[test]
