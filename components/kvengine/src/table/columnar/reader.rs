@@ -3842,6 +3842,11 @@ pub(crate) struct ColumnarPackCleanReader {
     read_ts: u64,
     encryption_key: Option<EncryptionKey>,
     filter_op: Option<FilterOperator>,
+    /// Per-file rough-check results, parallel to [`Self::files`].
+    ///
+    /// Built once in [`Self::new`] (same pass as stats). Pack-clean scan looks
+    /// up by pack index instead of re-running rough-check prepare per pack.
+    packs_filters: Vec<Option<Arc<FilterOpResults>>>,
     range_state: Option<PackReadRangeState>,
     current_segment: Option<ColumnarPackReadSegmentKind>,
     clean_reader: Option<ColumnarCleanTableReader>,
@@ -3906,13 +3911,9 @@ impl PackReadRangeState {
     }
 }
 
-fn pack_filter_result(
-    filter_op: Option<&FilterOperator>,
-    table_meta: &TableMeta,
-    pack_idx: usize,
-) -> FilterOpResult {
-    filter_op
-        .map(|op| op.rough_check_pack(pack_idx, table_meta))
+fn pack_filter_result(packs_filter: Option<&FilterOpResults>, pack_idx: usize) -> FilterOpResult {
+    packs_filter
+        .map(|results| results[pack_idx])
         .unwrap_or(FilterOpResult::Some)
 }
 
@@ -3930,19 +3931,23 @@ impl ColumnarPackCleanReader {
             .filter(|file| file.has_table(schema.table_id))
             .cloned()
             .collect();
-        if let Some(op) = filter_op.as_ref() {
-            for file in &files {
+        let packs_filters: Vec<Option<Arc<FilterOpResults>>> = files
+            .iter()
+            .map(|file| {
+                let op = filter_op.as_ref()?;
                 let table_meta = file.get_table(schema.table_id);
-                let stats = collect_rough_check_stats(op.rough_check(&table_meta).as_ref());
-                runtime_stats.merge(&stats);
-            }
-        }
+                let results = Arc::new(op.rough_check(&table_meta));
+                runtime_stats.merge(&collect_rough_check_stats(results.as_ref()));
+                Some(results)
+            })
+            .collect();
         Self {
             schema,
             files,
             read_ts,
             encryption_key,
             filter_op,
+            packs_filters,
             range_state: None,
             current_segment: None,
             clean_reader: None,
@@ -4165,7 +4170,7 @@ impl ColumnarPackCleanReader {
                     let pack_end = Self::pack_end_handle(&table_meta, pack_idx)
                         .map(|mut handle| handle.get_i64_le());
                     if !int_ranges_overlap(start_handle, end_handle, pack_start, pack_end)
-                        || pack_filter_result(self.filter_op.as_ref(), &table_meta, pack_idx)
+                        || pack_filter_result(self.packs_filters[file_idx].as_deref(), pack_idx)
                             == FilterOpResult::None
                     {
                         None
@@ -4207,7 +4212,7 @@ impl ColumnarPackCleanReader {
                         .unwrap_or(GLOBAL_COMMON_HANDLE_END);
                     if start_handle.as_slice() >= pack_end
                         || end_handle.as_slice() <= pack_start
-                        || pack_filter_result(self.filter_op.as_ref(), &table_meta, pack_idx)
+                        || pack_filter_result(self.packs_filters[file_idx].as_deref(), pack_idx)
                             == FilterOpResult::None
                     {
                         None

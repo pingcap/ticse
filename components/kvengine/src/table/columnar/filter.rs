@@ -400,14 +400,6 @@ impl FilterOperator {
         res
     }
 
-    pub(crate) fn rough_check_pack(
-        &self,
-        pack_idx: usize,
-        table_meta: &TableMeta,
-    ) -> FilterOpResult {
-        self.prepare_rough_check(table_meta).eval(pack_idx)
-    }
-
     /// Build a pack-independent plan: decode/eligibility for trim once; logical
     /// children (including nested `Not`) prepared once. Pack loops only call
     /// [`PreparedRoughCheck::eval`].
