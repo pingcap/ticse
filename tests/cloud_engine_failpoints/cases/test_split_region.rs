@@ -31,6 +31,8 @@ use tikv_util::{
 };
 use txn_types::Key;
 
+use crate::cases::FailpointGuard;
+
 // Filter prevote message and record the range.
 struct PrevoteRangeFilter {
     filter: RegionPacketFilter,
@@ -63,6 +65,43 @@ const SPLIT_EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 fn recv_or_panic<T>(rx: &mpsc::Receiver<T>, timeout: Duration, context: &str) -> T {
     rx.recv_timeout(timeout)
         .unwrap_or_else(|err| panic!("{}: {:?}", context, err))
+}
+
+fn notify_when_region_leads(
+    cluster: &mut test_rfstore::Cluster<test_rfstore::NodeCluster>,
+    region_id: u64,
+    store_id: u64,
+) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let filter = RegionPacketFilter::new(region_id, store_id)
+        .direction(Direction::Send)
+        .msg_type(MessageType::MsgHeartbeat)
+        .msg_type(MessageType::MsgAppend)
+        .when(Arc::new(AtomicBool::new(false)))
+        .set_msg_callback(Arc::new(move |_| {
+            let _ = tx.try_send(());
+        }));
+    cluster.add_send_filter(CloneFilterFactory(filter));
+    rx
+}
+
+fn wait_for_initial_flush(
+    cluster: &test_rfstore::Cluster<test_rfstore::NodeCluster>,
+    region_id: u64,
+) {
+    let flushed = (0..1000).any(|_| {
+        let flushed = (1..=3).all(|store_id| {
+            cluster
+                .get_engine(store_id)
+                .get_shard(region_id)
+                .is_some_and(|shard| shard.get_initial_flushed())
+        });
+        if !flushed {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        flushed
+    });
+    assert!(flushed, "region {} initial flush should finish", region_id);
 }
 
 #[test]
@@ -503,14 +542,15 @@ fn test_split_by_split_check_on_size() {
     cluster.wait_region_split_max_cnt(&region, 50, 400, true);
 }
 
-/// Test that if the original leader of the parent region is tranfered to
+/// Test that if the original leader of the parent region is transferred to
 /// another peer, the new leader of the parent region will notify the new split
 /// region to campaign.
 #[test]
 fn test_region_split_after_parent_leader_transfer() {
     let mut cluster = new_node_cluster(1, 3);
-    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(90);
 
     let pd_client = cluster.pd_client.clone();
     pd_client.disable_default_operator();
@@ -521,7 +561,9 @@ fn test_region_split_after_parent_leader_transfer() {
     cluster.must_put(b"k3", b"v3");
     // Transfer leader to peer 3.
     let region = pd_client.get_region(b"k2").unwrap();
+    wait_for_initial_flush(&cluster, region.get_id());
     cluster.must_transfer_leader(region.get_id(), new_peer(3, 3));
+    cluster.must_put(b"k2", b"v2-after-transfer");
 
     // Setting: only peers on store 2 can become leader.
     for id in [1, 3] {
@@ -536,25 +578,54 @@ fn test_region_split_after_parent_leader_transfer() {
                 .direction(Direction::Send),
         ));
     }
+    let parent_leads = notify_when_region_leads(&mut cluster, region.get_id(), 2);
+    let child_leads = notify_when_region_leads(&mut cluster, 1000, 2);
 
     // Split region to peer 1 & 2, not allow peer 3 (leader) to split.
     let no_split_on_store_3 = "on_split";
-    fail::cfg(no_split_on_store_3, "pause").unwrap();
+    let _failpoints = FailpointGuard::new().cfg(no_split_on_store_3, "pause");
     let split_k2 = Key::from_raw(b"k2");
+    let (split_tx, split_rx) = mpsc::sync_channel(1);
     cluster.split_region(
         &region,
         split_k2.as_encoded(),
-        Callback::write(Box::new(move |_write_resp: WriteResponse| {})),
+        Callback::write(Box::new(move |write_resp: WriteResponse| {
+            let _ = split_tx.send(write_resp.response);
+        })),
     );
-    // Wait for peer 3's old lease to expire and peer 2 to win the election.
-    //
-    // Avoid polling `leader_of_region()` here. Each query sends a status
-    // request through the test cluster, which perturbs the paused split path
-    // enough to keep the old leader alive and makes this test flaky.
-    std::thread::sleep(
-        cluster.cfg.raft_store.raft_base_tick_interval.0
-            * cluster.cfg.raft_store.raft_election_timeout_ticks as u32
-            * 2,
+    let split_resp = recv_or_panic(
+        &split_rx,
+        SPLIT_EVENT_TIMEOUT,
+        "split should be committed before isolating the old leader",
+    );
+    assert!(
+        !split_resp.get_header().has_error(),
+        "split failed: {:?}",
+        split_resp
+    );
+    let child_created = (0..1000).any(|_| {
+        if cluster.get_engine(2).get_shard(1000).is_some() {
+            true
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    assert!(child_created, "child region should be created on store 2");
+    cluster.add_send_filter(CloneFilterFactory(RegionPacketFilter::new(
+        region.get_id(),
+        3,
+    )));
+    // Wait passively because leader probes perturb the paused split path.
+    recv_or_panic(
+        &parent_leads,
+        SPLIT_EVENT_TIMEOUT,
+        "peer 2 should lead the parent region",
+    );
+    recv_or_panic(
+        &child_leads,
+        SPLIT_EVENT_TIMEOUT,
+        "peer 2 should lead the child region",
     );
     // As the split is paused, the leader of the parent region should now be
     // peer 2, and peer 2 will notify the child region to campaign as well.
@@ -563,11 +634,8 @@ fn test_region_split_after_parent_leader_transfer() {
         cluster.leader_of_region(region.get_id()).unwrap(),
         new_peer(2, 2)
     );
-    let new_region = pd_client.get_region(b"k1").unwrap();
-    assert_eq!(
-        cluster.leader_of_region(new_region.get_id()).unwrap(),
-        new_peer(2, 1002)
-    );
+    cluster.reset_leader_of_region(1000);
+    assert_eq!(cluster.leader_of_region(1000).unwrap(), new_peer(2, 1002));
     fail::remove(no_split_on_store_3);
 }
 
@@ -576,8 +644,9 @@ fn test_region_split_after_parent_leader_transfer() {
 #[test]
 fn test_region_split_after_new_leader_elected() {
     let mut cluster = new_node_cluster(1, 3);
-    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(90);
 
     let pd_client = cluster.pd_client.clone();
     pd_client.disable_default_operator();
@@ -588,7 +657,9 @@ fn test_region_split_after_new_leader_elected() {
     cluster.must_put(b"k3", b"v3");
     // Transfer leader to peer 3.
     let region = pd_client.get_region(b"k2").unwrap();
+    wait_for_initial_flush(&cluster, region.get_id());
     cluster.must_transfer_leader(region.get_id(), new_peer(3, 3));
+    cluster.must_put(b"k2", b"v2-after-transfer");
 
     // Setting: only peers on store 2 can become leader.
     for id in [1, 3] {
@@ -598,25 +669,23 @@ fn test_region_split_after_new_leader_elected() {
                 .direction(Direction::Send),
         ));
     }
-
+    let parent_leads = notify_when_region_leads(&mut cluster, region.get_id(), 2);
     // Split region to peer 1 & 2, not allow peer 3 (leader) to split.
     let skip_clear_uncampaign = "on_skip_check_uncampaigned_regions";
-    fail::cfg(skip_clear_uncampaign, "return").unwrap();
     let no_split_on_store_3 = "on_split";
-    fail::cfg(no_split_on_store_3, "pause").unwrap();
+    let _failpoints = FailpointGuard::new()
+        .cfg(skip_clear_uncampaign, "return")
+        .cfg(no_split_on_store_3, "pause");
     let split_k2 = Key::from_raw(b"k2");
     cluster.split_region(
         &region,
         split_k2.as_encoded(),
         Callback::write(Box::new(move |_write_resp: WriteResponse| {})),
     );
-    // Keep this wait passive for the same reason as the previous test: active
-    // leader probing changes the timing of the paused split and can mask the
-    // leader transfer that this case is trying to observe.
-    std::thread::sleep(
-        cluster.cfg.raft_store.raft_base_tick_interval.0
-            * cluster.cfg.raft_store.raft_election_timeout_ticks as u32
-            * 2,
+    recv_or_panic(
+        &parent_leads,
+        SPLIT_EVENT_TIMEOUT,
+        "peer 2 should lead the parent region",
     );
     cluster.reset_leader_of_region(region.get_id());
     assert_eq!(
@@ -625,13 +694,12 @@ fn test_region_split_after_new_leader_elected() {
     );
     let new_region = pd_client.get_region(b"k1").unwrap();
     let new_region_leader = cluster.leader_of_region(new_region.get_id()).unwrap();
-    // The new leader will notify the new split region  `campaign` to become
-    // leader, but the leader of the new split region is already elected.
+    // The new leader notifies the new split region to campaign, but its
+    // existing leader must not change.
     fail::remove(no_split_on_store_3);
     cluster.reset_leader_of_region(new_region.get_id());
     assert_eq!(
         cluster.leader_of_region(new_region.get_id()).unwrap(),
         new_region_leader
     );
-    fail::remove(skip_clear_uncampaign);
 }

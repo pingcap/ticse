@@ -1,8 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-#[cfg(any(test, feature = "testexport"))]
-use std::sync::atomic::AtomicBool;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
@@ -15,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -49,7 +47,7 @@ use crate::{
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
-    service_worker::{ServiceTask, ServiceWorker, WalProgress},
+    service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
@@ -86,6 +84,20 @@ impl RfEngine {
     pub fn wal_dir(&self) -> Option<&Path> {
         Some(self.core.wal_dir())
     }
+
+    /// Returns the directories used by synchronous WAL writers.
+    pub fn sync_wal_dirs(&self) -> Vec<&Path> {
+        let mut dirs = vec![self.core.wal_dir()];
+        dirs.extend(self.core.wal_secondary_dir.as_deref());
+        dirs
+    }
+
+    /// Returns the latest successful async WAL sync timestamp in monotonic
+    /// milliseconds.
+    #[inline]
+    pub fn async_wal_sync_success_at_millis(&self) -> Arc<AtomicU64> {
+        self.core.async_wal_sync_success_at_millis.clone()
+    }
 }
 
 impl RfEngine {
@@ -115,6 +127,9 @@ pub struct RfEngineCore {
     /// use dedicated IOPS for writes, reducing tail latency.
     pub wal_sync_dir: Option<PathBuf>,
 
+    /// An optional directory for the secondary synchronous WAL writer.
+    wal_secondary_dir: Option<PathBuf>,
+
     /// The sync WAL writer.
     pub(crate) writer: Mutex<WalWriterExt>,
 
@@ -135,8 +150,8 @@ pub struct RfEngineCore {
     /// A unique id for this engine instance.
     pub(crate) engine_id: Arc<AtomicU64>,
 
-    /// Whether lightweight backup mode is enabled.
-    pub(crate) lightweight: bool,
+    /// Whether lightweight backup mode is enabled at runtime.
+    pub(crate) lightweight: Arc<AtomicBool>,
 
     pub(crate) dfs_worker_healthy: Healthy,
 
@@ -148,6 +163,9 @@ pub struct RfEngineCore {
 
     /// Tracks the epoch ID that has been compacted.
     pub(crate) compacted_epoch: Arc<AtomicU32>,
+
+    /// Latest successful sync of the async WAL under the primary raft data dir.
+    pub(crate) async_wal_sync_success_at_millis: Arc<AtomicU64>,
 
     /// The number of WAL files whose raft entries can be kept in memory.
     /// Calculated from the rlog memory limit and the WAL file size.
@@ -204,9 +222,9 @@ impl RfEngineCore {
                 "invalid config: compaction_batch_size must be non-zero".to_owned(),
             ));
         }
-        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
+        if cfg.rlog_cache_capacity.0 > 0 && cfg.rlog_cache_size_threshold.0 == 0 {
             return Err(Error::Other(
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                "invalid config: rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
                     .to_owned(),
             ));
         }
@@ -267,17 +285,19 @@ impl RfEngineCore {
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
+            wal_secondary_dir,
             peers: RaftPeers::new(dir.to_path_buf(), peer_rlog_files.clone()),
             dependants: Default::default(),
             writer: Mutex::new(writer_ext),
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
-            lightweight: cfg.lightweight_backup,
+            lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
+            async_wal_sync_success_at_millis: Arc::new(AtomicU64::new(0)),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             dfs_statistics: Arc::default(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
@@ -302,39 +322,32 @@ impl RfEngineCore {
                 None
             };
 
-            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if let (
-                true,
-                Some(dfs),
-            ) =
-                (cfg.lightweight_backup, dfs)
-            {
-                if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
-                    // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
-                    en.dfs_worker_healthy.set_unhealthy();
-                    error!(
-                        "lightweight backup is enabled, but panic_mark_dfs_worker_file exists, skip init dfs worker thread"
-                    );
-                    None
+            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)> =
+                if let Some(dfs) = dfs {
+                    if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
+                        // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
+                        en.dfs_worker_healthy.set_unhealthy();
+                        error!("panic_mark_dfs_worker_file exists, skip init dfs worker thread");
+                        None
+                    } else {
+                        let initially_enabled = cfg.lightweight_backup;
+                        let dfs_worker_cfg = LightweightBackupConfig::new(
+                            dir.to_owned(),
+                            cfg.wal_chunk_target_file_size.0 as usize,
+                            cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
+                            cfg.snapshot_rlog_multipart_upload_part_size.0 as usize,
+                            cfg.snapshot_rlog_multipart_upload_concurrency,
+                            cfg.snapshot_rlog_max_object_size.0 as usize,
+                            CompressionType::Lz4Compression,
+                            CompressionType::Lz4Compression,
+                            cfg.dfs_worker_memory_limit.as_memory_size() as usize,
+                            cfg.max_wal_chunk_gap_duration,
+                        );
+                        Some((dfs_worker_cfg, dfs, initially_enabled))
+                    }
                 } else {
-                    let cfg = LightweightBackupConfig::new(
-                        dir.to_owned(),
-                        cfg.wal_chunk_target_file_size.0 as usize,
-                        cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
-                        cfg.snapshot_rlog_multipart_upload_part_size.0 as usize,
-                        cfg.snapshot_rlog_multipart_upload_concurrency,
-                        cfg.snapshot_rlog_max_object_size.0 as usize,
-                        CompressionType::Lz4Compression,
-                        CompressionType::Lz4Compression,
-                        cfg.rlog_cache_capacity.0 as usize,
-                        cfg.rlog_cache_size_threshold.0 as usize,
-                        cfg.dfs_worker_memory_limit.as_memory_size() as usize,
-                        cfg.max_wal_chunk_gap_duration,
-                    );
-                    Some((cfg, dfs))
-                }
-            } else {
-                None
-            };
+                    None
+                };
             let compact_rate_limiter = if cfg.enable_compact_rate_limiter {
                 let rate_limiter =
                     Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, false));
@@ -351,8 +364,10 @@ impl RfEngineCore {
                 manifest,
                 compacted_epoch.clone(),
                 lightweight_backup_args,
+                en.lightweight.clone(),
                 dfs_worker_healthy,
                 compact_rate_limiter,
+                en.async_wal_sync_success_at_millis.clone(),
                 #[cfg(any(test, feature = "testexport"))]
                 compact_force_stop,
                 peer_rlog_files,
@@ -404,9 +419,9 @@ impl RfEngineCore {
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
         let last_rotation_gap =
             Duration::from_millis(now_unix_millis().saturating_sub(last_rotation) as u64);
-        let need_rotate = self
-            .force_rotation_interval
-            .is_some_and(|interval| self.lightweight && last_rotation_gap > interval);
+        let need_rotate = self.force_rotation_interval.is_some_and(|interval| {
+            self.lightweight.load(Ordering::SeqCst) && last_rotation_gap > interval
+        });
         let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
         if rotated {
             self.last_rotate_time
@@ -623,6 +638,24 @@ impl RfEngineCore {
         self.try_send_task(ServiceTask::GetProgress { callback });
     }
 
+    /// Returns the current runtime state of the DFS worker.
+    pub async fn get_dfs_worker_status(&self) -> Result<DfsWorkerStatus> {
+        let (callback, receiver) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::GetDfsWorkerStatus { callback });
+        receiver
+            .await
+            .map_err(|_| Error::Other("DFS worker dropped the status request".to_string()))?
+    }
+
+    /// Enables or disables lightweight backup for this process at runtime.
+    pub async fn set_lightweight_backup_enabled(&self, enabled: bool) -> Result<()> {
+        let (callback, receiver) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::SetLightweightBackup { enabled, callback });
+        receiver.await.map_err(|_| {
+            Error::Other("DFS worker dropped the runtime configuration request".to_string())
+        })?
+    }
+
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
@@ -643,7 +676,7 @@ impl RfEngineCore {
     }
 
     pub fn is_lightweight_backup_enabled(&self) -> bool {
-        self.lightweight
+        self.lightweight.load(Ordering::SeqCst)
     }
 
     pub fn is_dfs_worker_healthy(&self) -> bool {
@@ -657,23 +690,16 @@ impl RfEngineCore {
             match task {
                 ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
                 ServiceTask::GetProgress { callback } => callback(Err(Error::Other(err_msg))),
+                ServiceTask::GetDfsWorkerStatus { callback } => {
+                    let _ = callback.send(Err(Error::Other(err_msg)));
+                }
+                ServiceTask::SetLightweightBackup { callback, .. } => {
+                    let _ = callback.send(Err(Error::Other(err_msg)));
+                }
                 ServiceTask::Backup(task) => (task.callback)(Err(Error::Backup(err_msg))),
                 _ => {}
             }
         }
-    }
-
-    pub fn clone_for_keyspace(
-        &self,
-        keyspace_id: u32,
-        target_dir: &Path,
-        cfg: &Config,
-    ) -> Result<RfEngine> {
-        let mut new_engine = Self::open(target_dir, cfg, None, None)?;
-        new_engine.peers = self.peers.clone_keyspace(keyspace_id);
-        Ok(RfEngine {
-            core: Arc::new(new_engine),
-        })
     }
 }
 
@@ -722,7 +748,7 @@ fn decompress_snap_rlog_file(compression_type: u32, content: &[u8]) -> Result<Co
 }
 
 fn restore_all_raft_logs_with_snap_rlog_file(
-    keyspace_ids: Option<&[u32]>,
+    keyspace_id: Option<u32>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
     rlog_data: &Bytes,
@@ -748,11 +774,9 @@ fn restore_all_raft_logs_with_snap_rlog_file(
         Ok(())
     };
 
-    if let Some(keyspace_ids) = keyspace_ids {
-        for keyspace_id in keyspace_ids {
-            if let Some(keyspace_meta) = raft_meta.raft_logs.get(keyspace_id) {
-                handle_keyspace(keyspace_meta)?;
-            }
+    if let Some(keyspace_id) = keyspace_id {
+        if let Some(keyspace_meta) = raft_meta.raft_logs.get(&keyspace_id) {
+            handle_keyspace(keyspace_meta)?;
         }
     } else {
         for (_, keyspace_meta) in raft_meta.raft_logs {
@@ -809,7 +833,7 @@ pub fn find_latest_snapshot(
 // to epoch of the backup.
 pub fn lightweight_restore(
     store_id: u64,
-    keyspace_ids: Option<Vec<u32>>,
+    keyspace_id: Option<u32>,
     dir: &Path,
     snap_epoch: u32,
     snap_meta: Bytes,
@@ -837,27 +861,22 @@ pub fn lightweight_restore(
     if snap_epoch > 0 {
         snap_store_meta.merge_from_bytes(snap_meta.chunk()).unwrap();
         assert_eq!(snap_epoch, snap_store_meta.get_manifest().epoch_id);
-        restore_all_raft_logs_with_snap_rlog_file(
-            keyspace_ids.as_deref(),
-            &snap_store_meta,
-            dir,
-            &snap_rlog,
-        )?;
+        restore_all_raft_logs_with_snap_rlog_file(keyspace_id, &snap_store_meta, dir, &snap_rlog)?;
     }
     let dur_restore_rlogs = start_time.saturating_elapsed();
 
-    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspace" => ?keyspace_ids);
+    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspace" => ?keyspace_id);
     let manifest_file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(manifest_path(dir))
         .ctx("open manifest")?;
-    if let Some(keyspace_ids) = keyspace_ids {
+    if let Some(keyspace_id) = keyspace_id {
         let before = snap_store_meta.get_manifest().peers.len();
-        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), &keyspace_ids);
+        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), keyspace_id);
         let after = snap_store_meta.get_manifest().peers.len();
-        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => ?keyspace_ids);
+        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => keyspace_id);
     }
     persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest())
         .ctx("persist change set")?;
@@ -868,15 +887,14 @@ pub fn lightweight_restore(
     Ok(snap_store_meta.get_manifest().epoch_id)
 }
 
-fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_ids: &[u32]) {
-    let keyspace_ids_set = keyspace_ids.iter().cloned().collect::<HashSet<u32>>();
+fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_id: u32) {
     let peers = cs.take_peers();
     peers
         .into_iter()
         .filter(|peer| {
             peer.region_id == 0
                 || peer.peer_id == 0
-                || get_keyspace_id_from_peer(peer).is_some_and(|x| keyspace_ids_set.contains(&x))
+                || get_keyspace_id_from_peer(peer).is_some_and(|x| x == keyspace_id)
         })
         .for_each(|peer| cs.mut_peers().push(peer));
 }
@@ -1464,21 +1482,26 @@ mod tests {
     }
 
     #[test]
-    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+    fn test_open_validates_rlog_cache_configuration() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::new(128 * 1024_usize);
-        cfg.lightweight_backup = true;
         cfg.rlog_cache_size_threshold = ReadableSize(0);
 
         match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
             Err(Error::Other(msg)) => assert_eq!(
                 msg,
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                "invalid config: rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
             ),
             Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
             Err(err) => panic!("unexpected error: {:?}", err),
         }
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        cfg.rlog_cache_capacity = ReadableSize(0);
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None)
+            .expect("zero capacity should disable the rlog cache");
+        engine.stop_worker(true);
     }
 
     #[test]

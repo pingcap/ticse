@@ -6,7 +6,9 @@ pub mod bootstrap;
 pub mod cmd_resp;
 pub mod config;
 pub mod config_manager;
+mod disk_probe;
 pub mod engine;
+mod fail_fast;
 pub mod ingest;
 pub mod io_limiter;
 pub mod memory;
@@ -33,10 +35,14 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use apply::*;
 pub use bootstrap::*;
 pub use config::*;
 pub use engine::*;
+pub use fail_fast::*;
 pub use msg::*;
 pub use peer::*;
 pub use peer_fsm::*;

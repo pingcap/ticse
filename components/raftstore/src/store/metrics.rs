@@ -286,12 +286,24 @@ make_static_metric! {
         cpu_fallback_grpc_busy,
         // Load-base split admin command succeeds.
         split_success,
-        // Load-base split admin command fails.
+        // A load-base split candidate cannot be executed or its admin command fails.
         split_failed,
         // Hottest key range for the top hot CPU region could not be found.
         empty_hottest_key_range,
         // The top hot CPU region could not be split.
         unable_to_split_cpu_top,
+        // CPU fallback selected a current Region bucket boundary.
+        fallback_bucket,
+        // CPU fallback selected a current WRITE SST start key.
+        fallback_sst,
+        // CPU fallback selected a current WRITE SST block start key.
+        fallback_block,
+        // CPU fallback could not find a usable split boundary.
+        fallback_no_candidate,
+        // CPU fallback could not load the selected SST's current index.
+        fallback_index_error,
+        // CPU fallback could not reach current-Peer split validation.
+        fallback_dispatch_failed,
     }
 
     pub struct HibernatedPeerStateGauge: IntGauge {

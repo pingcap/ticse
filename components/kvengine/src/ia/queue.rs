@@ -30,6 +30,9 @@ use crate::{
     table::{Error, Result},
 };
 
+// Limit blocking-task fanout during a large capacity trim.
+const MAIN_STORE_REMOVE_BATCH_SIZE: usize = 1024;
+
 /// A simple wrapper for `S3Fifo`.
 pub(crate) struct S3FifoHandle {
     task_tx: crossbeam::channel::Sender<FifoTask>,
@@ -84,6 +87,13 @@ impl S3FifoHandle {
             .map_err(|e| Error::IaMgr(format!("read: send failed: {ident}: {e:?}")))?;
         Ok(())
     }
+
+    pub(crate) fn trim_to_capacity(&self) -> Result<()> {
+        self.task_tx
+            .send(FifoTask::TrimToCapacity)
+            .map_err(|e| Error::IaMgr(format!("trim to capacity: send failed: {e:?}")))?;
+        Ok(())
+    }
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -122,6 +132,7 @@ enum FifoTask {
         ident: FileSegmentIdent,
         insert_main: bool,
     },
+    TrimToCapacity,
     SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
     Stop,
 
@@ -142,6 +153,7 @@ impl fmt::Debug for FifoTask {
                 .field("ident", ident)
                 .field("insert_main", insert_main)
                 .finish(),
+            FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
             FifoTask::SavedToMainStore(ident, _) => f
                 .debug_struct("SavedToMainStore")
                 .field("ident", ident)
@@ -202,10 +214,11 @@ impl S3Fifo {
         info!("s3fifo core started");
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                FifoTask::Read { ident, insert_main } => match self.read(ident, insert_main) {
-                    Ok(pos) => debug!("read"; "ident" => %ident, "pos" => ?pos),
-                    Err(err) => error!("read failed"; "ident" => %ident, "err" => ?err),
-                },
+                FifoTask::Read { ident, insert_main } => {
+                    let pos = self.read(ident, insert_main);
+                    debug!("read"; "ident" => %ident, "pos" => ?pos);
+                }
+                FifoTask::TrimToCapacity => self.trim_to_capacity(),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
                 }
@@ -223,30 +236,23 @@ impl S3Fifo {
         }
     }
 
-    fn read(&mut self, ident: FileSegmentIdent, insert_main: bool) -> Result<QueueItemPos> {
+    fn read(&mut self, ident: FileSegmentIdent, insert_main: bool) -> QueueItemPos {
         debug!("fifo.read"; "ident" => %ident);
-        let pos = match self
+        match self
             .queue_state
-            .read(ident, insert_main, self.freq_update_interval)?
+            .read(ident, insert_main, self.freq_update_interval)
         {
             QueueReadResult::Hit(pos) => pos,
             QueueReadResult::InsertSmall => {
                 self.queue_state.insert_small(ident);
-                let mut cap = None;
-                while let Some(action) = self.queue_state.evict_small(ident, &mut cap) {
-                    match action {
-                        SmallQueueAction::PromoteToMain(tail) => self.promote_to_main(tail),
-                        SmallQueueAction::Evict(tail) => self.evict_item(tail),
-                    }
-                }
+                self.trim_small_queue();
                 QueueItemPos::Small
             }
             QueueReadResult::InsertMain => {
                 self.promote_to_main(ident);
                 QueueItemPos::Main
             }
-        };
-        Ok(pos)
+        }
     }
 
     fn promote_to_main(&mut self, ident: FileSegmentIdent) {
@@ -257,17 +263,38 @@ impl S3Fifo {
         let current = self.move_item_to_store(ident);
         if current.is_some() {
             self.queue_state.insert_main(ident);
-            let mut cap = None;
-            while let Some(tail) = self.queue_state.evict_main(ident, &mut cap) {
-                self.evict_item(tail);
-            }
+            self.trim_main_queue();
         } else {
             warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
         }
+    }
+
+    fn trim_to_capacity(&mut self) {
+        self.trim_small_queue();
+        self.trim_main_queue();
+    }
+
+    fn trim_small_queue(&mut self) {
+        let mut main_store_removals = Vec::new();
+        while let Some(action) = self.queue_state.evict_small() {
+            match action {
+                SmallQueueAction::PromoteToMain(tail) => self.promote_to_main(tail),
+                SmallQueueAction::Evict(tail) => self.evict_item(tail, &mut main_store_removals),
+            }
+        }
+        self.spawn_remove_from_main_store_batch(main_store_removals);
+    }
+
+    fn trim_main_queue(&mut self) {
+        let mut main_store_removals = Vec::new();
+        while let Some(tail) = self.queue_state.evict_main() {
+            self.evict_item(tail, &mut main_store_removals);
+        }
+        self.spawn_remove_from_main_store_batch(main_store_removals);
         ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
     }
 
-    fn evict_item(&self, ident: FileSegmentIdent) {
+    fn evict_item(&self, ident: FileSegmentIdent, main_store_removals: &mut Vec<FileSegmentIdent>) {
         match self.segment_data_ctx.remove_segment_data(ident) {
             None => {
                 warn!("evict item: skip, not cached"; "ident" => %ident);
@@ -276,31 +303,43 @@ impl S3Fifo {
                 debug!("evict item: done, removed from mem"; "ident" => %ident);
             }
             Some(FileSegmentData::InStore) => {
-                self.spawn_remove_from_main_store(ident);
+                main_store_removals.push(ident);
+                if main_store_removals.len() == MAIN_STORE_REMOVE_BATCH_SIZE {
+                    let batch = std::mem::replace(
+                        main_store_removals,
+                        Vec::with_capacity(MAIN_STORE_REMOVE_BATCH_SIZE),
+                    );
+                    self.spawn_remove_from_main_store_batch(batch);
+                }
             }
         }
     }
 
-    fn spawn_remove_from_main_store(&self, ident: FileSegmentIdent) {
+    fn spawn_remove_from_main_store_batch(&self, idents: Vec<FileSegmentIdent>) {
+        if idents.is_empty() {
+            return;
+        }
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         self.runtime.spawn_blocking(move || {
-            let res = ctx.remove_from_main_store(ident);
-            match &res {
-                Ok(Some(())) => {
-                    debug!("remove from main store: done"; "ident" => %ident);
+            for ident in idents {
+                let res = ctx.remove_from_main_store(ident);
+                match &res {
+                    Ok(Some(())) => {
+                        debug!("remove from main store: done"; "ident" => %ident);
+                    }
+                    Ok(None) => {
+                        // There should be another evict task for the same segment.
+                        warn!("remove from main store: failed, not in main store"; "ident" => %ident);
+                    }
+                    Err(err) => {
+                        error!("remove from main store: failed"; "ident" => %ident, "err" => ?err);
+                    }
                 }
-                Ok(None) => {
-                    // There should be another evict task for the same segment.
-                    warn!("remove from main store: failed, not in main store"; "ident" => %ident);
-                }
-                Err(err) => {
-                    error!("remove from main store: failed"; "ident" => %ident, "err" => ?err);
-                }
-            }
 
-            #[cfg(feature = "debug-trace-ia-segments")]
-            trace_segment_action(ident, SegmentAction::RemoveFromMainStore(res));
+                #[cfg(feature = "debug-trace-ia-segments")]
+                trace_segment_action(ident, SegmentAction::RemoveFromMainStore(res));
+            }
 
             drop(task_counter);
         });
@@ -372,7 +411,7 @@ impl S3Fifo {
             Err(None) => {
                 // Aggressively remove from main store, as disk usage is more important.
                 warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                self.spawn_remove_from_main_store(ident);
+                self.spawn_remove_from_main_store_batch(vec![ident]);
             }
         }
 
@@ -519,8 +558,8 @@ impl Queue {
         None
     }
 
-    fn is_oversize(&self, cap: &mut Option<i64>) -> bool {
-        self.total_size > *cap.get_or_insert_with(|| self.capacity())
+    fn is_oversize(&self) -> bool {
+        self.total_size > self.capacity()
     }
 
     fn capacity(&self) -> i64 {
@@ -563,26 +602,17 @@ impl QueueState {
         ident: FileSegmentIdent,
         insert_main: bool,
         freq_update_interval: Duration,
-    ) -> Result<QueueReadResult> {
+    ) -> QueueReadResult {
         let small_queue_cap = self.small_queue.capacity();
-        if small_queue_cap > 0 && ident.size() > small_queue_cap as u64 {
-            debug_assert!(false, "too large item: {:?} > {}", ident, small_queue_cap);
-            return Err(Error::IaMgr(format!(
-                "too large item, ident: {:?}, size: {}",
-                ident,
-                ident.size()
-            )));
-        }
-
         if let Some((queue_item, pos)) = self.get_item_ref(ident) {
             queue_item.access(freq_update_interval);
-            return Ok(QueueReadResult::Hit(pos));
+            return QueueReadResult::Hit(pos);
         }
 
         if insert_main || small_queue_cap == 0 || self.is_in_ghost(ident) {
-            Ok(QueueReadResult::InsertMain)
+            QueueReadResult::InsertMain
         } else {
-            Ok(QueueReadResult::InsertSmall)
+            QueueReadResult::InsertSmall
         }
     }
 
@@ -605,22 +635,17 @@ impl QueueState {
         self.small_queue.push(ident);
     }
 
-    fn evict_small(
-        &mut self,
-        ident: FileSegmentIdent,
-        cap: &mut Option<i64>,
-    ) -> Option<SmallQueueAction> {
-        if !self.small_queue.is_oversize(cap) {
+    fn evict_small(&mut self) -> Option<SmallQueueAction> {
+        if !self.small_queue.is_oversize() {
             return None;
         }
-        debug!("fifo.evict_small"; "for" => %ident);
+        debug!("fifo.evict_small");
 
         let (tail, queue_item) = self.small_queue.pop()?;
 
         debug!("fifo.evict_tail (small)";
             "tail" => %tail,
-            "queue_item" => ?queue_item,
-            "for" => %ident);
+            "queue_item" => ?queue_item);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(tail, SegmentAction::EvictFromSmall);
 
@@ -647,22 +672,17 @@ impl QueueState {
         self.main_queue.push(ident);
     }
 
-    fn evict_main(
-        &mut self,
-        ident: FileSegmentIdent,
-        cap: &mut Option<i64>,
-    ) -> Option<FileSegmentIdent> {
-        if !self.main_queue.is_oversize(cap) {
+    fn evict_main(&mut self) -> Option<FileSegmentIdent> {
+        if !self.main_queue.is_oversize() {
             return None;
         }
-        debug!("fifo.evict_main"; "for" => %ident);
+        debug!("fifo.evict_main");
 
         let (tail, queue_item) = self.main_queue.pop_with_zero_freq()?;
         debug_assert_eq!(queue_item.freq(), 0);
         debug!("fifo.evict_tail (main)";
             "tail" => %tail,
-            "queue_item" => ?queue_item,
-            "for" => %ident);
+            "queue_item" => ?queue_item);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(tail, SegmentAction::EvictFromMain);
 
@@ -910,8 +930,8 @@ mod tests {
 
     #[test]
     fn test_queue_state_skips_ghost_tracking_when_main_queue_is_smaller_than_item() {
-        let mut queue_state =
-            QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(0)), 1);
+        let small_cap = Arc::new(AtomicI64::new(1));
+        let mut queue_state = QueueState::new(small_cap.clone(), Arc::new(AtomicI64::new(0)), 1);
         let ident = test_ident(0);
 
         assert!(!queue_state.is_in_ghost(ident));
@@ -919,9 +939,9 @@ mod tests {
         assert!(!queue_state.is_in_ghost(ident));
 
         queue_state.insert_small(ident);
-        let mut cap = Some(0);
+        small_cap.store(0, Ordering::Relaxed);
         assert!(matches!(
-            queue_state.evict_small(ident, &mut cap),
+            queue_state.evict_small(),
             Some(SmallQueueAction::Evict(evicted)) if evicted == ident
         ));
         assert!(!queue_state.is_in_ghost(ident));

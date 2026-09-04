@@ -11,7 +11,10 @@ use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     compaction::CURRENT_COMPACTOR_VERSION,
-    ia::util::IaConfig,
+    ia::{
+        manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
+        util::IaConfig,
+    },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
         columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
@@ -38,9 +41,8 @@ pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::
 /// disables the rate limit.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS: u64 = 5;
 
-/// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
-/// to use up arena blocks and lead to panic.
-/// See `kvengine::table::memtable::arena::block_cap`.
+/// The maximum configured memtable target size. An individual write can exceed
+/// this target and will cause the memtable to be switched afterward.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 pub const DEFAULT_BASE_SIZE: u64 = 16 << 20; // 16MB
@@ -51,6 +53,7 @@ pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
 pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
+pub const DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS: u64 = 50_000;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 
@@ -143,6 +146,11 @@ pub struct Config {
     /// dynamically determines whether to run on remote or local.
     pub remote_coprocessor_min_process_duration: ReadableDuration,
 
+    /// Maximum non-partition TopN limit executed by the remote cop-worker.
+    /// Larger TopN operators receive `limit - 1` paging so the worker returns
+    /// resumable source rows instead. Zero disables the TiKV-side rewrite.
+    pub remote_coprocessor_topn_max_pushdown_rows: u64,
+
     /// If enabled, TiKV keeps coprocessor requests local when the load-aware
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
@@ -179,6 +187,11 @@ pub struct Config {
     #[online_config(skip)]
     pub flush_split_l0: bool,
 
+    /// Use Crossbeam-backed memtables for serving shards. Set to false to use
+    /// Arena for those memtables. This is a startup-only rollout switch.
+    #[online_config(skip)]
+    pub enable_crossbeam_memtable: bool,
+
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
     #[online_config(skip)]
     pub ignore_columnar_table_load: bool,
@@ -188,12 +201,6 @@ pub struct Config {
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
-    /// Controls the field layout recorded for newly tracked FTS indexes.
-    /// When enabled, new tracked indexes keep the legacy single-field
-    /// `"body"` layout for rolling-upgrade compatibility. When disabled, new
-    /// tracked indexes use sorted `col_id.to_string()` Tantivy field names.
-    /// Existing tracked indexes keep the layout stored in metadata.
-    pub fts_new_index_use_legacy_field_layout: bool,
     /// Enable columnar table read. Default is false.
     #[online_config(skip)]
     pub read_columnar: bool,
@@ -234,8 +241,10 @@ pub struct Config {
     #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
-    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
-    /// memory limit for file loading based on system memory.
+    /// Memory ratio for required DFS file loading (0.0-1.0), used to
+    /// calculate its memory limit from system memory. Best-effort cache reads
+    /// use spare process-memory headroom, with their burst ceiling and bounded
+    /// unreserved allowance derived from this value.
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
@@ -305,12 +314,15 @@ impl Default for Config {
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_topn_max_pushdown_rows:
+                DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
             remote_coprocessor_load_aware: false,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
+            enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
@@ -338,7 +350,6 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             build_fts_index: false,
-            fts_new_index_use_legacy_field_layout: true,
             read_columnar: false,
             gc_lock_extra_cf: true,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
@@ -411,6 +422,13 @@ impl Config {
         if self.ia.ia_to_standard_transition_wait_timeout.0.is_zero() {
             return Err("kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0".into());
         }
+        if let Err(err) = validate_cache_capacity_ratio(self.ia.cache_cap_to_total_data_size_ratio)
+        {
+            return Err(err.to_string().into());
+        }
+        if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
+            return Err(err.to_string().into());
+        }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
             || self.compaction_old_data_ratio > 1.0
@@ -450,6 +468,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_remote_coprocessor_topn_max_pushdown_rows_default() {
+        assert_eq!(
+            Config::default().remote_coprocessor_topn_max_pushdown_rows,
+            DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS
+        );
+    }
+
+    #[test]
     fn test_validate_remote_coprocessor_load_aware_thresholds() {
         let mut config = Config::default();
         config.remote_coprocessor_load_aware_idle_threshold = 0.8;
@@ -482,9 +508,13 @@ mod tests {
     }
 
     #[test]
-    fn test_fts_new_index_field_layout_defaults_to_legacy_body() {
+    fn test_crossbeam_memtable_is_enabled_and_startup_only() {
         let cfg = Config::default();
-        assert!(cfg.fts_new_index_use_legacy_field_layout);
+        assert!(cfg.enable_crossbeam_memtable);
+
+        let mut disabled = cfg.clone();
+        disabled.enable_crossbeam_memtable = false;
+        assert!(cfg.diff(&disabled).is_empty());
     }
 
     // Lock the names of online-configurable fields. Renaming or removing
@@ -499,7 +529,8 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
-        new_cfg.fts_new_index_use_legacy_field_layout = false;
+        new_cfg.remote_coprocessor_topn_max_pushdown_rows =
+            cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -511,7 +542,7 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
-            "fts_new_index_use_legacy_field_layout",
+            "remote_coprocessor_topn_max_pushdown_rows",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
@@ -534,6 +565,38 @@ mod tests {
         cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_ia_cache_capacity_ratio() {
+        for invalid_ratio in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("cache-cap-to-total-data-size-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [-0.0, 0.0, f64::MIN_POSITIVE, 0.75, f64::MAX] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_ia_cache_capacity_shrink_step() {
+        let mut cfg = Config::default();
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("cache-capacity-shrink-step"));
+
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
     }
 
     #[test]

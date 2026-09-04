@@ -110,6 +110,7 @@ And for a deeper internal component view:
 ## Licensing
 
 - The original top-level license text is now preserved in [`THIRD-PARTY-LICENSE`](THIRD-PARTY-LICENSE).
+- Source code and other material incorporated from third-party projects are listed in the generated [`ThirdPartyNotices.txt`](ThirdPartyNotices.txt). See the [`third_party` maintenance guide](third_party/README.md) for its reviewed inputs and update workflow.
 - The current commercial notice is available in [`COMMERCIAL-LICENSE`](COMMERCIAL-LICENSE).
 
 ## Preserved Upstream Project Documents

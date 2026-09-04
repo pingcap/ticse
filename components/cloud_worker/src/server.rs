@@ -19,7 +19,7 @@ use hyper::{
 };
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
+    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -44,8 +44,9 @@ use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
-        remote_dispatcher::decode_remote_cop_request,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
+        decode_query_digest, remote_cop_request_type,
+        remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
     },
     server::status_server::StatusServer,
 };
@@ -59,6 +60,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tipb::DagRequest;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
@@ -67,9 +69,11 @@ use tracker::{
 
 use crate::{
     Config,
+    encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
+    remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
@@ -92,6 +96,7 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+    pub keyspace_encryption_info_cache: KeyspaceEncryptionInfoCache,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
@@ -449,8 +454,26 @@ async fn execute_remote_compaction(
                 .body(data.into())
                 .unwrap())
         }
-        err @ Err(_) | err @ Ok(Err(_)) => {
-            let err_str = format!("{:?}", err);
+        Ok(Err(e)) => {
+            let err_str = e.to_string();
+            error!("compaction failed {}", err_str);
+            let (status, body) = match &e {
+                kvengine::Error::TableError(kvengine::table::Error::SchemaOutOfDate(info)) => (
+                    SCHEMA_OUT_OF_DATE_ERROR_CODE,
+                    hyper::Body::from(serde_json::to_string(info).unwrap()),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    hyper::Body::from(err_str),
+                ),
+            };
+            Ok(hyper::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap())
+        }
+        Err(join_err) => {
+            let err_str = join_err.to_string();
             error!("compaction failed {}", err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder()
@@ -568,12 +591,15 @@ async fn handle_remote_coprocessor(
         return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
     }
     let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
+    let keyspace_id = cop_ctx.get_keyspace_id();
     let handle_start = Instant::now_coarse();
+    let request_type = remote_cop_request_type(&cop_req);
+    REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(cop_req.get_ranges().len() as f64);
     let tag = get_cop_req_tag(&cop_req);
     if ctx.config.black_list.rejects_request(&cop_req) {
         warn!("request rejected by blacklist"; "tag" => &tag);
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(http::StatusCode::FORBIDDEN, "rejected");
     }
     let mut timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
@@ -599,6 +625,7 @@ async fn handle_remote_coprocessor(
                 deadline,
                 tag,
                 accept_pb,
+                request_type,
             )
             .in_resource_metering_tag(resource_tag)
             .await
@@ -606,6 +633,7 @@ async fn handle_remote_coprocessor(
         Ok(None) => {
             // Queue is full
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             http_response!(
                 http::StatusCode::SERVICE_UNAVAILABLE,
                 "coprocessor request wait queue is full"
@@ -614,6 +642,7 @@ async fn handle_remote_coprocessor(
         Err(_) => {
             // Timeout
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.wait_timeout.inc();
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             http_response!(http::StatusCode::SERVICE_UNAVAILABLE, "wait permit timeout")
         }
     }
@@ -621,7 +650,7 @@ async fn handle_remote_coprocessor(
 
 async fn handle_remote_coprocessor_internal(
     ctx: Arc<Context>,
-    cop_req: kvproto::coprocessor::Request,
+    mut cop_req: kvproto::coprocessor::Request,
     req_len: usize,
     dfs_remote_cache_addr: Option<&str>,
     mem_data: &[u8],
@@ -631,13 +660,18 @@ async fn handle_remote_coprocessor_internal(
     deadline: Deadline,
     tag: String,
     accept_pb: bool,
+    request_type: RemoteCopRequestType,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
     defer! {
         REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
     }
 
+    if set_topn_paging_size(&mut cop_req, ctx.config.cop_topn_max_pushdown_rows) {
+        REMOTE_COPR_TOPN_PAGING_REWRITE_TOTAL.inc();
+    }
     let req_type = cop_req.get_tp();
+    let query_digest = decode_query_digest(cop_req.get_context().get_resource_group_tag());
     let snap_start = Instant::now_coarse();
     let snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr);
     let mem_limiter = ctx.memory_limiter.clone();
@@ -645,14 +679,21 @@ async fn handle_remote_coprocessor_internal(
         SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;
     if let Err(err) = snap_access_res.as_ref() {
         let status_code = if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
             http::StatusCode::SERVICE_UNAVAILABLE
         } else {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.snapshot_error.inc();
             http::StatusCode::INTERNAL_SERVER_ERROR
         };
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(status_code, format!("{:?}", err));
     }
     if handle_start.saturating_elapsed() > timeout {
         info!("construct snapshot timeout"; "tag" => tag);
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+            .snapshot_timeout
+            .inc();
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(
             http::StatusCode::SERVICE_UNAVAILABLE,
             "construct snapshot timeout"
@@ -673,15 +714,15 @@ async fn handle_remote_coprocessor_internal(
     TrackedFuture::new(async move {
         let prefetch_start = Instant::now_coarse();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
-            match tikv::coprocessor::prefetch_ia_remote_segments(
+            let prefetch_result = tikv::coprocessor::prefetch_ia_remote_segments(
                 &tag,
                 &snap_ctx,
                 &snap_access,
                 cop_req.get_ranges(),
                 deadline,
             )
-            .await
-            {
+            .await;
+            match prefetch_result {
                 Ok(cache_hit) => {
                     if let Some(cache_hit) = cache_hit {
                         REMOTE_COPR_PREFETCH_CACHE_HIT_PERCENT_HISTOGRAM.observe(cache_hit * 100.0);
@@ -689,21 +730,43 @@ async fn handle_remote_coprocessor_internal(
                 }
                 Err(err) => {
                     error!("{} prefetch failed, error {:?}", tag, err);
+                    if matches!(err, tikv::coprocessor::Error::DeadlineExceeded) {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                            .prefetch_timeout
+                            .inc();
+                    } else {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.prefetch_error.inc();
+                    }
+                    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+                    // Encode as a coprocessor pb error so DeadlineExceeded maps
+                    // to a server_is_busy region error and tidb-server retries.
+                    if accept_pb {
+                        let cop_resp = tikv::coprocessor::make_error_response(err);
+                        let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+                        return Ok(hyper::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                            .body(body)
+                            .unwrap());
+                    }
                     return http_response!(
                         http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "prefetch segments failed"
+                        format!("prefetch segments failed: {:?}", err)
                     );
                 }
             }
             if deadline.check().is_err() {
                 info!("prefetch timeout"; "tag" => tag);
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .prefetch_timeout
+                    .inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 return http_response!(
                     http::StatusCode::SERVICE_UNAVAILABLE,
                     "prefetch segments timeout"
                 );
             }
         }
-
         let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
         let process_start = Instant::now_coarse();
         let before_duration = process_start.saturating_duration_since(handle_start);
@@ -712,6 +775,10 @@ async fn handle_remote_coprocessor_internal(
             Some(dur) => dur,
             None => {
                 info!("before process timeout"; "tag" => tag);
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .process_timeout
+                    .inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 let body = hyper::Body::from("before process timeout");
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -735,7 +802,12 @@ async fn handle_remote_coprocessor_internal(
             // maps it to RemoteServiceUnavailable and retries with backoff.
             // This is an expected fast-fail path, so log at warn level.
             if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit"; "tag" => &tag, "err" => ?err);
+                warn!("remote coprocessor hit strict file memory quota limit";
+                    "tag" => &tag,
+                    "err" => ?err,
+                );
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 let body = hyper::Body::from(format!("{}", err));
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -743,6 +815,14 @@ async fn handle_remote_coprocessor_internal(
                     .unwrap());
             }
             error!("{} remote coprocessor failed, error {:?}", tag, err);
+            if matches!(&err, tikv::coprocessor::Error::DeadlineExceeded) {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .process_timeout
+                    .inc();
+            } else {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
+            }
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             if accept_pb {
                 let cop_resp = tikv::coprocessor::make_error_response(err);
                 let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
@@ -765,14 +845,17 @@ async fn handle_remote_coprocessor_internal(
         let prefetch_duration = process_start.saturating_duration_since(prefetch_start);
         let process_duration = finish_time.saturating_duration_since(process_start);
         let handle_duration = finish_time.saturating_duration_since(handle_start);
+        let result = result.unwrap();
         REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_duration.as_secs_f64());
         REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_duration.as_secs_f64());
         REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_duration.as_secs_f64());
         REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_duration.as_secs_f64());
-        let response = result.unwrap();
+        record_remote_cop_scan_stats(result.scan_stats);
+        let response = result.response;
         info!(
             "finished remote coprocessor";
             "tag" => &tag,
+            "query_digest" => &query_digest,
             "req_size" => req_len,
             "resp_size" => response.data.len(),
             "timeout" => ?timeout,
@@ -799,9 +882,16 @@ async fn handle_remote_coprocessor_internal(
             _ => {}
         }
         match response.write_to_bytes() {
-            Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
+            Ok(response_data) => {
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::success);
+                http_response!(http::StatusCode::OK, response_data)
+            }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .response_encode_error
+                    .inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 http_response!(
                     http::StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{:?}", err)
@@ -810,6 +900,33 @@ async fn handle_remote_coprocessor_internal(
         }
     })
     .await
+}
+
+/// Applies the compatibility TopN paging policy to remote requests from TiKV
+/// versions that still send the paging sentinel. A zero threshold or a finite
+/// page returns before decoding the nested DAG.
+fn set_topn_paging_size(
+    cop_req: &mut kvproto::coprocessor::Request,
+    max_pushdown_rows: u64,
+) -> bool {
+    if max_pushdown_rows == 0
+        || cop_req.get_tp() != REQ_TYPE_DAG
+        || cop_req.get_paging_size() != u32::MAX as u64
+    {
+        return false;
+    }
+
+    // Leave malformed DAG requests unchanged so the normal request parser
+    // produces the canonical coprocessor error response.
+    let mut dag = DagRequest::default();
+    if dag.merge_from_bytes(cop_req.get_data()).is_err() {
+        return false;
+    }
+    if let Some(paging_size) = large_topn_paging_size(&dag, max_pushdown_rows) {
+        cop_req.set_paging_size(paging_size);
+        return true;
+    }
+    false
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
@@ -822,7 +939,7 @@ fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
 
 pub fn get_cop_req_tag(cop_req: &kvproto::coprocessor::Request) -> String {
     let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
+    let keyspace_id = cop_ctx.get_keyspace_id();
     let start_ts = cop_req.get_start_ts();
     let req_type = cop_req.get_tp();
     let req_type_str = match req_type {
@@ -861,9 +978,10 @@ async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>>
     Ok(resp)
 }
 
-// check if the client allow return response with gzip compression
-// the following logic is port from prometheus's golang:
-// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
+// Reports whether the client accepts gzip compression. Adapted from Prometheus:
+// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L367-L378
+// Copyright 2016 The Prometheus Authors
+// Modifications Copyright 2023 PingCAP, Inc.
 fn client_accept_gzip(req: &Request<Body>) -> bool {
     let encoding = req
         .headers()
@@ -887,4 +1005,95 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 // `coprocessor::Error`.
 fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     format!("{}", err).contains("strict file memory quota wait timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::coprocessor::Request;
+    use tipb::{ExecType, Executor, TopN};
+
+    use super::*;
+
+    fn topn_request(limit: u64, partitioned: bool) -> Request {
+        let mut topn = TopN::default();
+        topn.set_limit(limit);
+        if partitioned {
+            topn.mut_partition_by().push(Default::default());
+        }
+
+        let mut executor = Executor::default();
+        executor.set_tp(ExecType::TypeTopN);
+        executor.set_top_n(topn);
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(executor);
+
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req.set_paging_size(u32::MAX as u64);
+        req
+    }
+
+    #[test]
+    fn test_set_topn_paging_size_for_large_topn() {
+        let mut req = topn_request(50_001, false);
+        assert!(set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 50_000);
+    }
+
+    #[test]
+    fn test_keep_paging_size_for_topn_at_threshold() {
+        let mut req = topn_request(50_000, false);
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_keep_paging_size_for_partition_topn() {
+        let mut req = topn_request(50_001, true);
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_keep_caller_paging_size() {
+        let mut req = topn_request(50_001, false);
+        req.set_paging_size(128);
+
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 128);
+    }
+
+    #[test]
+    fn test_zero_threshold_disables_topn_bypass() {
+        let mut req = topn_request(50_001, false);
+
+        assert!(!set_topn_paging_size(&mut req, 0));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_zero_threshold_keeps_malformed_dag_untouched() {
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_paging_size(u32::MAX as u64);
+        req.set_data(vec![0xff]);
+
+        assert!(!set_topn_paging_size(&mut req, 0));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+        assert_eq!(req.get_data(), &[0xff]);
+    }
+
+    #[test]
+    fn test_finite_page_keeps_malformed_dag_untouched() {
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_paging_size(50_000);
+        req.set_data(vec![0xff]);
+
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 50_000);
+        assert_eq!(req.get_data(), &[0xff]);
+    }
 }

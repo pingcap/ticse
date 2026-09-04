@@ -18,7 +18,7 @@ use crate::{
             ColumnarFileCache, PROP_KEY_ESTIMATED_KV_SIZE,
             builder::{
                 ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-                PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
+                PROP_KEY_ORIGIN_FID, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
             },
             columnar_meta_cache::ColumnarMetaCache,
         },
@@ -743,6 +743,22 @@ impl PackOffsets {
         }
         self.num_packs()
     }
+
+    /// Finds the pack containing an absolute physical row.
+    ///
+    /// This intentionally does not use the cursor-oriented `search_pack_idx`:
+    /// late materialization resolves rows independently for every column.
+    pub fn find_pack_idx(&self, row_idx: u32) -> Option<usize> {
+        let num_packs = self.num_packs();
+        if num_packs == 0 || row_idx >= self.row_offsets[num_packs] {
+            return None;
+        }
+
+        let upper_bound = self
+            .row_offsets
+            .partition_point(|&offset| offset <= row_idx);
+        Some(upper_bound - 1)
+    }
 }
 
 #[derive(Clone)]
@@ -779,6 +795,7 @@ impl ColumnarFile {
         let mut max_version = 0;
         let mut snap_version = None;
         let mut encryption_ver = 0;
+        let mut origin_fid = None;
         let mut estimated_kv_size = 0;
         let property_offset = table_offsets_offset - footer.properties_size as u64;
         let property_buf =
@@ -796,6 +813,8 @@ impl ColumnarFile {
                 snap_version = Some(val.get_u64_le().into());
             } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = val.get_u32_le();
+            } else if key == PROP_KEY_ORIGIN_FID {
+                origin_fid = Some(val.get_u64_le());
             } else if key == PROP_KEY_ESTIMATED_KV_SIZE {
                 estimated_kv_size = val.get_u64_le() as usize;
             }
@@ -821,6 +840,7 @@ impl ColumnarFile {
                 tables,
                 columnar_meta_cache,
                 encryption_ver,
+                origin_fid,
                 index_offset,
                 estimated_kv_size,
             }),
@@ -951,6 +971,16 @@ impl ColumnarFile {
         self.core.encryption_ver
     }
 
+    /// Returns the file ID used to encrypt this file before any physical ID
+    /// remap.
+    pub fn get_origin_fid(&self) -> Option<u64> {
+        self.core.origin_fid
+    }
+
+    pub(crate) fn encryption_fid(&self) -> u64 {
+        self.core.origin_fid.unwrap_or_else(|| self.id())
+    }
+
     pub fn get_estimated_kv_size(&self) -> usize {
         self.core.estimated_kv_size
     }
@@ -996,10 +1026,12 @@ struct ColumnarFileCore {
     tables: HashMap<i64, (u64, usize)>,
     columnar_meta_cache: ColumnarMetaCache,
     encryption_ver: u32,
+    origin_fid: Option<u64>,
     index_offset: u32,
     estimated_kv_size: usize,
 }
 
+#[derive(Clone)]
 pub struct ColumnBuffer {
     pub(crate) col_id: i32,
     pub(crate) nullable: bool,
@@ -1159,16 +1191,6 @@ impl ColumnBuffer {
                     if self.nullable && is_null { 1 } else { 0 },
                 );
             }
-        }
-    }
-
-    pub(crate) fn has_null_in_range(&self, row_offset: usize, row_end_offset: usize) -> bool {
-        if !self.nullable || row_offset >= row_end_offset {
-            return false;
-        }
-        match self.kind {
-            ColumnBufferKind::Materialized => self.nulls[row_offset..row_end_offset].contains(&1),
-            ColumnBufferKind::Const { is_null, .. } => is_null,
         }
     }
 
@@ -2305,6 +2327,27 @@ impl ColumnarLevel {
                 .sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()))
         }
     }
+
+    /// L2 late materialization needs one stable physical-row namespace per
+    /// file. Sorting is insufficient proof that the selected files do not
+    /// overlap: an overlap would require merge/MVCC to choose between rows from
+    /// two files before a deferred reference can be resolved.
+    #[allow(dead_code)] // Consumed by the LM reader constructor added in the next phase.
+    pub(crate) fn has_strictly_non_overlapping_files_for_table(&self, table_id: i64) -> bool {
+        if self.level != 2 {
+            return false;
+        }
+        let mut previous_biggest = None;
+        for file in self.files.iter().filter(|file| file.has_table(table_id)) {
+            if let Some(previous_biggest) = previous_biggest {
+                if previous_biggest >= file.get_smallest() {
+                    return false;
+                }
+            }
+            previous_biggest = Some(file.get_biggest());
+        }
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -2601,7 +2644,7 @@ pub mod test_retain {
 mod test_serialize_for_tiflash {
     use tidb_query_datatype::FieldTypeTp;
 
-    use super::{ColumnBuffer, ColumnBufferKind, HANDLE_COL_ID, VERSION_COL_ID};
+    use super::{ColumnBuffer, ColumnBufferKind, HANDLE_COL_ID, PackOffsets, VERSION_COL_ID};
 
     #[test]
     fn test_append_const_value_for_int_handle_zero() {
@@ -2752,5 +2795,21 @@ mod test_serialize_for_tiflash {
         col.serialize_for_tiflash(&mut buf, FieldTypeTp::Tiny as i32, false, 0);
 
         assert_eq!(buf, vec![0, 0, 0, 5, 5, 5]);
+    }
+
+    #[test]
+    fn test_find_pack_idx_uses_column_local_physical_row_offsets() {
+        let mut offsets = PackOffsets::default();
+        offsets.push(100, 3);
+        offsets.push(200, 7);
+        offsets.push(300, 10);
+
+        assert_eq!(offsets.find_pack_idx(0), Some(0));
+        assert_eq!(offsets.find_pack_idx(2), Some(0));
+        assert_eq!(offsets.find_pack_idx(3), Some(1));
+        assert_eq!(offsets.find_pack_idx(6), Some(1));
+        assert_eq!(offsets.find_pack_idx(7), Some(2));
+        assert_eq!(offsets.find_pack_idx(9), Some(2));
+        assert_eq!(offsets.find_pack_idx(10), None);
     }
 }

@@ -11,7 +11,7 @@ use itertools::izip;
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::{
     Result,
-    storage::{IntervalRange, Storage},
+    storage::{IntervalRange, Storage, scanner::ScanRescheduleOptions},
 };
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
@@ -40,8 +40,21 @@ impl BatchIndexScanExecutor<Box<dyn Storage<Statistics = ()>>, ()> {
     /// Checks whether this executor can be used.
     #[inline]
     pub fn check_supported(descriptor: &IndexScan) -> Result<()> {
-        check_columns_info_supported(descriptor.get_columns())
+        check_columns_info_supported(descriptor.get_columns())?;
+        check_commit_ts_not_requested(descriptor.get_columns())
     }
+}
+
+fn check_commit_ts_not_requested(columns_info: &[ColumnInfo]) -> Result<()> {
+    if columns_info
+        .iter()
+        .any(|column| column.get_column_id() == table::EXTRA_COMMIT_TS_COL_ID)
+    {
+        return Err(other_err!(
+            "IndexScan cannot output _tidb_commit_ts; request it from the table scan in IndexLookUp"
+        ));
+    }
+    Ok(())
 }
 
 impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
@@ -54,7 +67,11 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         is_backward: bool,
         unique: bool,
         is_fill_extra_common_handle_key: bool,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
+        check_commit_ts_not_requested(&columns_info)?;
+
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
         // scan. Instead it just means that we can use point-get for this index.
         // In the following scenarios `unique` will be `false`:
@@ -158,6 +175,9 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_backward,
                 is_key_only: false,
                 accept_prefix_next_point: unique,
+                load_commit_ts: false,
+                scan_limiter,
+                reschedule,
             },
             None,
         )?;
@@ -372,6 +392,7 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
         key: &[u8],
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
+        _commit_ts: Option<u64>,
     ) -> Result<()> {
         check_index_key(key)?;
         let key_payload = &key[table::PREFIX_LEN + table::ID_LEN..];
@@ -1188,6 +1209,8 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1245,6 +1268,8 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1305,6 +1330,8 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1350,6 +1377,8 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1402,6 +1431,8 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1479,6 +1510,8 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1536,6 +1569,8 @@ mod tests {
                 false,
                 true,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1646,6 +1681,8 @@ mod tests {
             false,
             true,
             true,
+            None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1691,6 +1728,8 @@ mod tests {
             false,
             true,
             false,
+            None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1787,6 +1826,8 @@ mod tests {
             false,
             false,
             true,
+            None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1889,6 +1930,8 @@ mod tests {
             false,
             true,
             false,
+            None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1983,6 +2026,8 @@ mod tests {
             false,
             true,
             false,
+            None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -2076,6 +2121,8 @@ mod tests {
             false,
             true,
             true,
+            None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -2209,6 +2256,8 @@ mod tests {
             false,
             true,
             true,
+            None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -2280,6 +2329,7 @@ mod tests {
                 ],
                 &[0x30],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2295,6 +2345,7 @@ mod tests {
                 ],
                 &[0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2331,6 +2382,7 @@ mod tests {
                 ],
                 &[0x30],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2346,6 +2398,7 @@ mod tests {
                 ],
                 &[0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2382,6 +2435,7 @@ mod tests {
                 ],
                 &[0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x1, 0x0, 0x41],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2400,6 +2454,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2445,6 +2500,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x41,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2473,6 +2529,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x41, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2522,6 +2579,7 @@ mod tests {
                 ],
                 &[0x30],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2537,6 +2595,7 @@ mod tests {
                 ],
                 &[0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2575,6 +2634,7 @@ mod tests {
                     0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x2, 0x2, 0x0, 0x61, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2593,6 +2653,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2631,6 +2692,7 @@ mod tests {
                     0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x2, 0x0, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2649,6 +2711,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2694,6 +2757,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x20, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2722,6 +2786,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x20, 0x41, 0x20, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2820,6 +2885,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2861,6 +2927,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2938,6 +3005,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2978,6 +3046,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3055,6 +3124,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3095,6 +3165,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3172,6 +3243,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3212,6 +3284,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3289,6 +3362,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3329,6 +3403,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3421,6 +3496,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3480,6 +3556,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3568,6 +3645,7 @@ mod tests {
                 ],
                 &[0x0, 0x7d, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3638,6 +3716,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, // _tidb_rowid
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3694,6 +3773,7 @@ mod tests {
                     0x0, 0x7d, 0x1, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x1, 0x1, 0x0, 0x0,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3983,6 +4063,8 @@ mod tests {
                                     false,
                                     false,
                                     false,
+                                    None,
+                                    ScanRescheduleOptions::default(),
                                 )
                                 .unwrap();
 
@@ -4179,6 +4261,8 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 

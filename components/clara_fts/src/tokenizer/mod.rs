@@ -13,13 +13,17 @@
 // limitations under the License.
 
 use lazy_static::lazy_static;
+use tantivy::tokenizer::{RawTokenizer, TextAnalyzer, TokenizerManager};
 
 mod multilingual_v1;
+mod ngram_v1;
+mod path_hierarchy_v1;
 mod standard_v1;
 
 pub use multilingual_v1::*;
+pub use ngram_v1::*;
+pub use path_hierarchy_v1::*;
 pub use standard_v1::*;
-use tantivy::tokenizer::TokenizerManager;
 
 lazy_static! {
     /// Shared for both indexed search and on-demand search.
@@ -28,13 +32,28 @@ lazy_static! {
 
 fn all_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
+    manager.register(
+        "EXACT_VALUE_V1",
+        TextAnalyzer::from(RawTokenizer::default()),
+    );
     manager.register("STANDARD_V1", standard_v1());
     manager.register("MULTILINGUAL_V1", multilingual_v1());
     manager
 }
 
-pub fn supports_tokenizer(tokenizer_name: &str) -> bool {
-    TOKENIZERS.get(tokenizer_name).is_some()
+/// Creates the base manager for one physical index.
+///
+/// Writers extend this manager with field-specific analyzers such as path
+/// hierarchy tokenizers. Keeping the manager per index allows configurable
+/// analyzer parameters without global tokenizer-name collisions.
+pub(crate) fn index_tokenizers() -> TokenizerManager {
+    let manager = all_tokenizers();
+    // Tantivy's SegmentWriter creates a field-id-aligned analyzer slot for
+    // every schema field. Native fields have no text indexing options, so it
+    // looks up the fallback `default`; that slot is never used to encode their
+    // terms.
+    manager.register("default", TextAnalyzer::from(RawTokenizer::default()));
+    manager
 }
 
 #[cfg(test)]

@@ -334,6 +334,27 @@ impl PdControl {
         Ok(msg.unwrap_or_default())
     }
 
+    /// Moves a Region to an explicit Store set with explicit peer roles.
+    ///
+    /// This is the typed form of PD's existing `transfer-region` operator API.
+    /// The caller waits for convergence through normal Region metadata or
+    /// [`PdControl::get_operators`]; this method never cancels another
+    /// component's operator.
+    pub async fn transfer_region(
+        &self,
+        region_id: u64,
+        peers: &[(u64, TransferRegionPeerRole)],
+    ) -> Result<String> {
+        let operator = TransferRegionOperator {
+            name: "transfer-region",
+            region_id,
+            to_store_ids: peers.iter().map(|(store_id, _)| *store_id).collect(),
+            peer_roles: peers.iter().map(|(_, role)| *role).collect(),
+        };
+        let msg: Option<String> = self.client.post(PD_OPERATORS_PATH, &operator).await?;
+        Ok(msg.unwrap_or_default())
+    }
+
     pub async fn get_stores(&self) -> Result<Vec<StoreInfo>> {
         let resp: StoresInfoResponse = self.client.get(PD_STORES_PATH).await?;
         Ok(resp.stores)
@@ -729,6 +750,22 @@ struct RegionMergeOperator {
     pub target_region_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferRegionPeerRole {
+    Leader,
+    Follower,
+    Learner,
+}
+
+#[derive(Debug, Serialize)]
+struct TransferRegionOperator {
+    name: &'static str,
+    region_id: u64,
+    to_store_ids: Vec<u64>,
+    peer_roles: Vec<TransferRegionPeerRole>,
+}
+
 impl RegionMergeOperator {
     pub fn new(source_region_id: u64, target_region_id: u64) -> Self {
         Self {
@@ -796,6 +833,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_transfer_region_operator_payload() {
+        let operator = TransferRegionOperator {
+            name: "transfer-region",
+            region_id: 100,
+            to_store_ids: vec![1, 2, 3],
+            peer_roles: vec![
+                TransferRegionPeerRole::Leader,
+                TransferRegionPeerRole::Follower,
+                TransferRegionPeerRole::Follower,
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(operator).unwrap(),
+            serde_json::json!({
+                "name": "transfer-region",
+                "region_id": 100,
+                "to_store_ids": [1, 2, 3],
+                "peer_roles": ["leader", "follower", "follower"],
+            })
+        );
+    }
 
     #[test]
     fn test_op_kind() {

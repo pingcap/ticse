@@ -119,6 +119,8 @@ pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE
 pub(crate) const ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY: &str = "ENABLE_COLUMNAR_VECTOR_WORKLOAD";
 pub(crate) const ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY: &str =
     "ENABLE_COLUMNAR_FULLTEXT_WORKLOAD";
+pub(crate) const ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY: &str =
+    "ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD";
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -618,6 +620,7 @@ pub(crate) fn prepare_workloads(
             switches.vector_common_handle,
             switches.enable_columnar_vector_workload,
             switches.enable_columnar_fulltext_workload,
+            switches.enable_columnar_multi_column_fulltext_workload,
         )));
     }
     runtime
@@ -1153,6 +1156,7 @@ pub(crate) struct Switches {
     pub enable_columnar_partition_workload: bool,
     pub enable_columnar_vector_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
+    pub enable_columnar_multi_column_fulltext_workload: bool,
     pub enable_blob: bool,
     pub enable_tikv_cdc: bool,
 
@@ -1198,6 +1202,8 @@ impl Switches {
         let enable_columnar_vector_workload = env_switch(ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY);
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
+        let enable_columnar_multi_column_fulltext_workload =
+            env_switch_opt(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY, 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
 
@@ -1236,6 +1242,7 @@ impl Switches {
             enable_columnar_partition_workload,
             enable_columnar_vector_workload,
             enable_columnar_fulltext_workload,
+            enable_columnar_multi_column_fulltext_workload,
             enable_blob,
             enable_tikv_cdc,
             rep_log_level,

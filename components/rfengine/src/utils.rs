@@ -56,6 +56,8 @@ pub fn decompress_lz4(content: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 // Ref: https://github.com/10XGenomics/lz4-rs/blob/v1.25/src/block/mod.rs#L169
+// Copyright (c) 2015 Artem V. Navrotskiy
+// Modifications Copyright 2025 PingCAP, Inc.
 // Must use the above `compress_lz4` to compress (and `prepend_size` must be
 // true).
 // Besides, it's safe as `decompress_to_buffer` will check the size again.
@@ -424,19 +426,19 @@ struct RlogCacheValue {
 
 impl RlogCache {
     pub(crate) fn new(capacity: usize, size_threshold: usize) -> Self {
-        // Consider `size_threshold / 2` as average rlog size.
-        let inner =
-            QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
+        let inner = if capacity == 0 {
+            None
+        } else {
+            // Consider `size_threshold / 2` as average rlog size.
+            Some(QuickCache::with_weighter(
+                capacity * 2 / size_threshold,
+                capacity as u64,
+                RlogWeighter,
+            ))
+        };
         Self {
             size_threshold,
-            inner: Some(inner),
-        }
-    }
-
-    pub(crate) fn none() -> Self {
-        Self {
-            size_threshold: 0,
-            inner: None,
+            inner,
         }
     }
 

@@ -1873,7 +1873,7 @@ fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
 ) -> impl Future<Output = ServerResult<GetResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -1923,6 +1923,12 @@ fn future_get<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
@@ -1953,7 +1959,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanRequest,
 ) -> impl Future<Output = ServerResult<ScanResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -2030,7 +2036,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: BatchGetRequest,
 ) -> impl Future<Output = ServerResult<BatchGetResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -2085,6 +2091,12 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2094,7 +2106,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanLockRequest,
 ) -> impl Future<Output = ServerResult<ScanLockResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -2133,6 +2145,12 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2148,7 +2166,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: DeleteRangeRequest,
 ) -> impl Future<Output = ServerResult<DeleteRangeResponse>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();
@@ -2186,7 +2204,7 @@ fn future_copr<E: Engine>(
     peer: Option<String>,
     req: Request,
 ) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> {
-    if recovery::check_request_rejected(req.get_context().keyspace_id) {
+    if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let ctx = req.get_context();

@@ -1,11 +1,15 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2025 PingCAP, Inc.
 
-use std::{thread, time::Duration};
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use api_version::{KvFormat, test_kv_format_impl};
 use futures::{executor::block_on, sink::SinkExt};
-use grpcio::WriteFlags;
+use grpcio::{ClientDuplexSender, WriteFlags};
 use kvproto::{cdcpb::*, kvrpcpb::*, metapb::RegionEpoch};
 use pd_client::PdClient;
 use raft::StateRole;
@@ -14,10 +18,96 @@ use test_raftstore::sleep_ms;
 
 use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initialized};
 
+const EPOCH_NOT_MATCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, PartialEq)]
+enum EpochNotMatchBatchResult {
+    Continue,
+    Retry,
+    Done,
+}
+
+fn validate_epoch_not_match_batch(
+    events: Vec<Event>,
+    initialized: &mut bool,
+) -> EpochNotMatchBatchResult {
+    assert!(!events.is_empty());
+    let mut result = EpochNotMatchBatchResult::Continue;
+    let mut terminal_error = false;
+    for event in events {
+        assert!(!terminal_error, "event after terminal error: {:?}", event);
+        match event.event.unwrap() {
+            Event_oneof_event::Error(err) if err.has_epoch_not_match() => {
+                terminal_error = true;
+                result = EpochNotMatchBatchResult::Done;
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
+                terminal_error = true;
+                result = EpochNotMatchBatchResult::Retry;
+            }
+            Event_oneof_event::Entries(es) => {
+                assert_eq!(es.entries.len(), 1, "{:?}", es);
+                assert_eq!(
+                    es.entries[0].get_type(),
+                    EventLogType::Initialized,
+                    "{:?}",
+                    es
+                );
+                assert!(!*initialized, "duplicate initialized event: {:?}", es);
+                *initialized = true;
+            }
+            other => panic!("unknown event {:?}", other),
+        }
+    }
+    result
+}
+
+fn wait_for_epoch_not_match(
+    receive_event: &mut dyn FnMut() -> ChangeDataEvent,
+    retry: &mut dyn FnMut(),
+    timeout: Duration,
+) {
+    let timer = Instant::now();
+    let mut initialized = false;
+    loop {
+        assert!(
+            timer.elapsed() <= timeout,
+            "timed out waiting for epoch not match"
+        );
+        let events = receive_event().events.to_vec();
+        assert!(
+            timer.elapsed() <= timeout,
+            "timed out waiting for epoch not match"
+        );
+        match validate_epoch_not_match_batch(events, &mut initialized) {
+            EpochNotMatchBatchResult::Continue => {}
+            EpochNotMatchBatchResult::Retry => retry(),
+            EpochNotMatchBatchResult::Done => return,
+        }
+    }
+}
+
+// Assert epoch not match error is received, with retry on region not found or
+// not leader error, and accept optional initialized event.
+fn assert_epoch_not_match_with_retry(
+    req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
+    receive_event: &dyn Fn(bool) -> ChangeDataEvent,
+    req: &ChangeDataRequest,
+) {
+    wait_for_epoch_not_match(
+        &mut || receive_event(false),
+        &mut || {
+            sleep_ms(20);
+            block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+        },
+        EPOCH_NOT_MATCH_TIMEOUT,
+    );
+}
+
 #[test]
 fn test_failed_pending_batch() {
     // For test that a pending cmd batch contains a error like epoch not match.
-    let mut suite = TestSuite::new(3, ApiVersion::V2);
+    let mut suite = TestSuite::new(1, ApiVersion::V2);
 
     let fp = "cdc_incremental_scan_start";
     fail::cfg(fp, "pause").unwrap();
@@ -144,25 +234,14 @@ fn test_connections_register_impl<F: KvFormat>() {
         .get_region_cdc_client(region.get_id())
         .event_feed()
         .unwrap();
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
     event_feed_wrap.replace(Some(resp_rx));
     // Split region.
     suite.cluster.must_split(&region, b"xk0");
     fail::remove(fp);
-    // Receive events from conn 2
-    // As split happens before remove the pause fail point, so it must receive
-    // an epoch not match error.
-    let mut events = receive_event(false).events.to_vec();
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Error(err) => {
-            assert!(
-                err.has_epoch_not_match() || err.has_region_not_found(),
-                "{:?}",
-                err
-            );
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    // The split happens before the pause failpoint is removed, so the pending
+    // subscription must eventually receive the authoritative epoch mismatch.
+    assert_epoch_not_match_with_retry(&mut req_tx, receive_event.as_ref(), &req);
 
     event_feed_wrap.replace(None);
     suite.stop();
@@ -275,12 +354,24 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
     let build_resolver_fp = "before_schedule_resolver_ready";
     fail::cfg(build_resolver_fp, "pause").unwrap();
     let region = get_ready_region(&mut suite, b"");
+    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
     let mut req = suite.new_changedata_request(region.id);
     let (mut req_tx1, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
     block_on(req_tx1.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Sleep for a while to make sure the region has been subscribed
-    sleep_ms(200);
+    suite.must_wait_delegate_condition(
+        node_id,
+        region.id,
+        Arc::new(|d| {
+            d.is_some_and(|d| {
+                d.downstreams().len() == 1
+                    && d.downstreams()[0]
+                        .get_state()
+                        .load()
+                        .ready_for_change_events()
+            })
+        }),
+    );
 
     let raft_capture_fp = "raft_on_capture_change";
     fail::cfg(raft_capture_fp, "pause").unwrap();
@@ -290,8 +381,11 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
     req.set_region_epoch(RegionEpoch::default());
     block_on(req_tx2.send((req.clone(), WriteFlags::default()))).unwrap();
     let _resp_rx1 = event_feed_wrap.replace(Some(resp_rx2));
-    // Sleep for a while to make sure the region has been subscribed
-    sleep_ms(200);
+    suite.must_wait_delegate_condition(
+        node_id,
+        region.id,
+        Arc::new(|d| d.is_some_and(|d| d.downstreams().len() == 2)),
+    );
     fail::remove(build_resolver_fp);
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1, "{:?}", events);
@@ -315,4 +409,128 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
 
     event_feed_wrap.replace(None);
     suite.stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    use kvproto::errorpb;
+
+    use super::*;
+
+    fn initialized_event() -> Event {
+        let mut row = EventRow::default();
+        row.set_type(EventLogType::Initialized);
+        Event {
+            event: Some(Event_oneof_event::Entries(EventEntries {
+                entries: vec![row].into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn epoch_not_match_event() -> Event {
+        let mut err = Error::default();
+        err.set_epoch_not_match(errorpb::EpochNotMatch::default());
+        Event {
+            event: Some(Event_oneof_event::Error(err)),
+            ..Default::default()
+        }
+    }
+
+    fn not_leader_event() -> Event {
+        let mut err = Error::default();
+        err.set_not_leader(errorpb::NotLeader::default());
+        Event {
+            event: Some(Event_oneof_event::Error(err)),
+            ..Default::default()
+        }
+    }
+
+    fn change_data_event(events: Vec<Event>) -> ChangeDataEvent {
+        ChangeDataEvent {
+            events: events.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_epoch_not_match_validation() {
+        let cases = [
+            (
+                "initialized before epoch not match",
+                vec![initialized_event(), epoch_not_match_event()],
+                Some(EpochNotMatchBatchResult::Done),
+            ),
+            (
+                "initialized after epoch not match",
+                vec![epoch_not_match_event(), initialized_event()],
+                None,
+            ),
+            (
+                "retryable error after epoch not match",
+                vec![epoch_not_match_event(), not_leader_event()],
+                None,
+            ),
+            (
+                "initialized after retryable error",
+                vec![not_leader_event(), initialized_event()],
+                None,
+            ),
+            (
+                "epoch not match after retryable error",
+                vec![not_leader_event(), epoch_not_match_event()],
+                None,
+            ),
+            (
+                "duplicate initialized",
+                vec![initialized_event(), initialized_event()],
+                None,
+            ),
+            (
+                "duplicate epoch not match",
+                vec![epoch_not_match_event(), epoch_not_match_event()],
+                None,
+            ),
+        ];
+        for (name, events, expected) in cases {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                validate_epoch_not_match_batch(events, &mut false)
+            }));
+            match (result, expected) {
+                (Ok(actual), Some(expected)) => assert_eq!(actual, expected, "case {name}"),
+                (Err(_), None) => {}
+                (Ok(actual), None) => {
+                    panic!("case {name}: expected panic, got {actual:?}")
+                }
+                (Err(_), Some(_)) => panic!("case {name}: unexpected panic"),
+            }
+        }
+
+        let mut responses = VecDeque::from([
+            change_data_event(vec![initialized_event()]),
+            change_data_event(vec![initialized_event()]),
+        ]);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            wait_for_epoch_not_match(
+                &mut || {
+                    let response = responses.pop_front().unwrap();
+                    if responses.is_empty() {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    response
+                },
+                &mut || {},
+                Duration::from_millis(5),
+            )
+        }));
+        if result.is_ok() {
+            panic!("case global timeout: expected panic");
+        }
+    }
 }

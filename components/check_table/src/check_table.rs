@@ -50,6 +50,7 @@ use tidb_query_datatype::codec::{
 use tikv_util::{
     codec::number::{decode_i64, decode_u64},
     error, info,
+    memory::MemoryLimiter,
 };
 use txn_types::{KvPair, TimeStamp};
 
@@ -108,14 +109,16 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             if key_str.contains("/keyspaces/meta/") {
                 let mut keyspace_meta = KeyspaceMeta::default();
                 let res = keyspace_meta.merge_from_bytes(v);
-                if res.is_ok()
-                    && keyspace_meta.state == KeyspaceState::Enabled
-                    && !skip_keyspace_ids.contains(&keyspace_meta.id)
-                    && params
-                        .starts_from_keyspace_id
-                        .is_none_or(|id| keyspace_meta.id >= id)
-                {
-                    all_keyspace_ids.push(keyspace_meta.id);
+                if res.is_ok() {
+                    let keyspace_id = keyspace_meta.get_id();
+                    if keyspace_meta.state == KeyspaceState::Enabled
+                        && !skip_keyspace_ids.contains(&keyspace_id)
+                        && params
+                            .starts_from_keyspace_id
+                            .is_none_or(|id| keyspace_id >= id)
+                    {
+                        all_keyspace_ids.push(keyspace_id);
+                    }
                 }
             }
         }
@@ -141,7 +144,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         false,
         None,
         true,
-        None,
         None,
     )
     .unwrap();
@@ -613,12 +615,14 @@ impl BackupReader {
         }
         let runtime = self.snap_ctx.dfs.get_runtime();
         let tag = format!("backup_reader_{}", meta.tag());
-        let snap = runtime
-            .block_on(SnapAccess::from_change_set(
+        let snapshot = meta.marshal();
+        let (snap, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
                 &tag,
                 &self.snap_ctx,
-                meta.to_change_set(),
-                true,
+                &[],
+                &snapshot,
+                MemoryLimiter::new(u64::MAX, None),
             ))
             .unwrap();
         let mut guard = self.snap_cache.lock().unwrap();

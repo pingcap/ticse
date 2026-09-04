@@ -17,7 +17,8 @@ use super::peer_storage::{INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, write_initial_raf
 use crate::{
     Result,
     store::{
-        EMPTY_KEY, Engines, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY, write_peer_state,
+        EMPTY_KEY, Engines, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY, raw_end_key,
+        raw_start_key, write_peer_state,
     },
 };
 
@@ -83,7 +84,10 @@ pub fn prepare_bootstrap_cluster(
     write_peer_state(&mut raft_wb, peer_id, region, PeerState::Normal, None);
     let region_version = region.get_region_epoch().get_version();
     write_initial_raft_state(&mut raft_wb, peer_id, region.get_id(), region_version, 0);
-    let change_set = initial_change_set(region.get_id(), region_version);
+    let mut change_set = initial_change_set(region.get_id(), region_version);
+    let snapshot = change_set.change_set.mut_snapshot();
+    snapshot.set_outer_start(raw_start_key(region));
+    snapshot.set_outer_end(raw_end_key(region));
     let cs_bin = change_set.write_to_bytes().unwrap();
     raft_wb.set_state(peer_id, region.get_id(), 0, KV_ENGINE_META_KEY, &cs_bin);
     engines.raft.write(raft_wb)?;

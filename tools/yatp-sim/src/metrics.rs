@@ -13,13 +13,21 @@ use prometheus::{
     exponential_buckets,
 };
 use serde::Serialize;
+use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
 use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics};
 
 use crate::config::SimulatorConfig;
 
+pub(crate) trait WorkerCpuTimeSource: Send + Sync {
+    /// Returns cumulative CPU time consumed by all YATP worker threads.
+    fn snapshot_cpu_nanos(&self) -> Result<u64>;
+}
+
 const QUEUE_BUCKET_START: f64 = 1.0;
 const QUEUE_BUCKET_FACTOR: f64 = 2.0;
-const QUEUE_BUCKET_COUNT: usize = 10;
+// Keep queue-length and waited-slice histograms aligned with the production
+// read-pool metrics in `src/read_pool.rs`.
+const QUEUE_BUCKET_COUNT: usize = 12;
 const WAIT_BUCKET_START_SECONDS: f64 = 1e-5;
 const WAIT_BUCKET_FACTOR: f64 = 4.0;
 const WAIT_BUCKET_COUNT: usize = 12;
@@ -33,19 +41,16 @@ const TASK_LATENCY_BUCKETS_SECONDS: &[f64] = &[
     120.0, 300.0, 600.0,
 ];
 
-/// Simulator-owned Prometheus collectors used by the production
-/// [`KeyspaceMetrics`] observation path.
-pub struct KeyspaceMetricStore {
+/// Owns the unregistered production metrics installed on the simulated read
+/// pool. Reports read only the production fair-queue length histogram; all
+/// other report metrics remain simulator-owned at task-runtime scope.
+pub(crate) struct KeyspaceMetricStore {
     queue_length: HistogramVec,
-    queue_task_slice_waits: HistogramVec,
-    queue_task_slice_wait_duration: HistogramVec,
-    task_cpu_time: CounterVec,
-    task_wall_time: CounterVec,
     keyspace_metrics: Arc<KeyspaceMetrics>,
 }
 
 impl KeyspaceMetricStore {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let queue_length = HistogramVec::new(
             HistogramOpts::new(
                 "yatp_sim_keyspace_queue_length",
@@ -75,18 +80,23 @@ impl KeyspaceMetricStore {
                 "yatp_sim_keyspace_task_slice_wait_duration_seconds",
                 "Task-slice wait duration in the keyspace fair queue",
             )
-            .buckets(exponential_buckets(
-                WAIT_BUCKET_START_SECONDS,
-                WAIT_BUCKET_FACTOR,
-                WAIT_BUCKET_COUNT,
-            )?),
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
-        let task_cpu_time = CounterVec::new(
-            prometheus::Opts::new(
-                "yatp_sim_keyspace_task_cpu_seconds_total",
-                "CPU time consumed by YATP task polls for each keyspace",
-            ),
+        let task_slice_schedule_interval = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_schedule_interval_seconds",
+                "Interval between consecutive scheduled task slices",
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
+            &["keyspace_id"],
+        )?;
+        let task_slice_cpu_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_cpu_duration_seconds",
+                "CPU duration of each YATP task slice for each keyspace",
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
         let task_wall_time = CounterVec::new(
@@ -102,10 +112,6 @@ impl KeyspaceMetricStore {
         )?;
 
         let create_queue_length = queue_length.clone();
-        let create_queue_task_slice_waits = queue_task_slice_waits.clone();
-        let create_queue_task_slice_wait_duration = queue_task_slice_wait_duration.clone();
-        let create_task_cpu_time = task_cpu_time.clone();
-        let create_task_wall_time = task_wall_time.clone();
         let keyspace_metrics = KeyspaceMetrics::new(
             fair_queue_keyspace_count,
             move |keyspace_id| {
@@ -113,10 +119,11 @@ impl KeyspaceMetricStore {
                 let labels = [keyspace_id.as_str()];
                 KeyspaceInnerMetrics::new(
                     create_queue_length.with_label_values(&labels),
-                    create_queue_task_slice_waits.with_label_values(&labels),
-                    create_queue_task_slice_wait_duration.with_label_values(&labels),
-                    create_task_cpu_time.with_label_values(&labels),
-                    create_task_wall_time.with_label_values(&labels),
+                    queue_task_slice_waits.with_label_values(&labels),
+                    queue_task_slice_wait_duration.with_label_values(&labels),
+                    task_slice_schedule_interval.with_label_values(&labels),
+                    task_slice_cpu_duration.with_label_values(&labels),
+                    task_wall_time.with_label_values(&labels),
                 )
             },
             |_| {},
@@ -124,48 +131,35 @@ impl KeyspaceMetricStore {
 
         Ok(Self {
             queue_length,
-            queue_task_slice_waits,
-            queue_task_slice_wait_duration,
-            task_cpu_time,
-            task_wall_time,
             keyspace_metrics,
         })
     }
 
-    pub fn keyspace_metrics(&self) -> Arc<KeyspaceMetrics> {
+    pub(crate) fn keyspace_metrics(&self) -> Arc<KeyspaceMetrics> {
         self.keyspace_metrics.clone()
     }
 
-    fn snapshot(&self, keyspace_ids: &[u32], fairness_enabled: bool) -> InternalSnapshot {
-        let keyspaces = keyspace_ids
+    fn snapshot_queue_lengths(
+        &self,
+        keyspace_ids: &[u32],
+        fairness_enabled: bool,
+    ) -> BTreeMap<u32, HistogramSnapshot> {
+        if !fairness_enabled {
+            return BTreeMap::new();
+        }
+        keyspace_ids
             .iter()
             .map(|keyspace_id| {
                 let keyspace_id_label = keyspace_id.to_string();
                 let labels = [keyspace_id_label.as_str()];
-                let fair_queue_metrics = fairness_enabled.then(|| FairQueueSnapshot {
-                    queue_length: HistogramSnapshot::from_prometheus(
-                        &self.queue_length.with_label_values(&labels),
-                    ),
-                    task_slice_waits: HistogramSnapshot::from_prometheus(
-                        &self.queue_task_slice_waits.with_label_values(&labels),
-                    ),
-                    task_slice_wait_seconds: HistogramSnapshot::from_prometheus(
-                        &self
-                            .queue_task_slice_wait_duration
-                            .with_label_values(&labels),
-                    ),
-                });
                 (
                     *keyspace_id,
-                    KeyspaceInternalSnapshot {
-                        cpu_seconds: self.task_cpu_time.with_label_values(&labels).get(),
-                        wall_seconds: self.task_wall_time.with_label_values(&labels).get(),
-                        fair_queue_metrics,
-                    },
+                    HistogramSnapshot::from_prometheus(
+                        &self.queue_length.with_label_values(&labels),
+                    ),
                 )
             })
-            .collect();
-        InternalSnapshot { keyspaces }
+            .collect()
     }
 }
 
@@ -233,7 +227,11 @@ pub struct TaskMetricsReport {
     pub throughput_qps: f64,
     pub task_latency_seconds: DistributionReport,
     pub task_poll_cpu_seconds: f64,
+    pub task_poll_wall_seconds: f64,
     pub task_poll_cpu_cores: f64,
+    pub task_poll_wall_cores: f64,
+    pub task_slice_wait_seconds: DistributionReport,
+    pub task_slice_waits: DistributionReport,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -267,6 +265,10 @@ pub struct MetricsWindow {
     pub start_seconds: f64,
     pub end_seconds: f64,
     pub duration_seconds: f64,
+    /// CPU consumed by all YATP worker threads during this window.
+    pub total_cpu_seconds: f64,
+    /// Average number of YATP worker CPU cores consumed during this window.
+    pub total_cpu_cores: f64,
     pub keyspaces: Vec<KeyspaceMetricsReport>,
     pub tasks: Vec<TaskMetricsReport>,
 }
@@ -287,6 +289,58 @@ pub struct WorkloadPhaseReport {
     pub metrics: MetricsWindow,
 }
 
+/// Timing and scheduler details for one poll of a completed slow task.
+#[derive(Clone, Debug, Serialize)]
+pub struct SlowPollReport {
+    /// One-based poll position within the task.
+    pub poll_index: usize,
+    /// One-based YATP dispatch position within the task.
+    pub dispatch_index: usize,
+    /// Whether this poll immediately followed another poll in the same
+    /// dispatch.
+    pub immediate_repoll: bool,
+    /// Previous poll end, or task submission for the first poll, relative to
+    /// simulation start.
+    pub interval_start_seconds: f64,
+    /// Actual poll start relative to simulation start.
+    pub poll_start_seconds: f64,
+    /// Actual poll end relative to simulation start.
+    pub poll_end_seconds: f64,
+    /// Total time between `interval_start_seconds` and `poll_start_seconds`.
+    pub wait_seconds: f64,
+    /// Portion of `wait_seconds` spent queued for a YATP worker.
+    pub queue_wait_seconds: f64,
+    /// Remaining pre-poll time not attributed to the YATP queue.
+    pub other_wait_seconds: f64,
+    /// Wall time spent inside this invocation of `Future::poll`.
+    pub poll_wall_seconds: f64,
+    /// Thread CPU time consumed inside this invocation of `Future::poll`.
+    pub poll_cpu_seconds: f64,
+    /// Fair-queue task slices dispatched while this dispatch was waiting.
+    pub fair_queue_waited_task_slices: Option<u64>,
+}
+
+/// A completed task whose whole-task latency exceeded its configured threshold.
+#[derive(Clone, Debug, Serialize)]
+pub struct SlowTaskReport {
+    /// Unique YATP task ID assigned by this simulator run.
+    pub task_id: u64,
+    /// Index into `ReportData::task_runtimes`.
+    pub runtime_id: usize,
+    /// Zero-based offered-task sequence within this runtime.
+    pub offer_sequence: u64,
+    /// Submission time relative to simulation start.
+    pub submitted_at_seconds: f64,
+    /// Final poll observation time relative to simulation start.
+    pub completed_at_seconds: f64,
+    /// Whole-task latency from submission through the final poll.
+    pub latency_seconds: f64,
+    /// Configured non-zero threshold exceeded by this task.
+    pub slow_threshold_seconds: f64,
+    /// Polls in execution order.
+    pub polls: Vec<SlowPollReport>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ReportData {
     pub schema_version: u32,
@@ -296,6 +350,7 @@ pub struct ReportData {
     pub task_runtimes: Vec<TaskDescriptor>,
     pub windows: Vec<MetricsWindow>,
     pub summary: RunSummary,
+    pub slow_tasks: Vec<SlowTaskReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -415,25 +470,6 @@ impl HistogramSnapshot {
 }
 
 #[derive(Clone, Debug)]
-struct FairQueueSnapshot {
-    queue_length: HistogramSnapshot,
-    task_slice_waits: HistogramSnapshot,
-    task_slice_wait_seconds: HistogramSnapshot,
-}
-
-#[derive(Clone, Debug)]
-struct KeyspaceInternalSnapshot {
-    cpu_seconds: f64,
-    wall_seconds: f64,
-    fair_queue_metrics: Option<FairQueueSnapshot>,
-}
-
-#[derive(Clone, Debug)]
-struct InternalSnapshot {
-    keyspaces: BTreeMap<u32, KeyspaceInternalSnapshot>,
-}
-
-#[derive(Clone, Debug)]
 struct TaskMetricSnapshot {
     offered: u64,
     submitted: u64,
@@ -443,6 +479,60 @@ struct TaskMetricSnapshot {
     outstanding: usize,
     latency: HistogramSnapshot,
     task_poll_cpu_seconds: f64,
+    task_poll_wall_seconds: f64,
+    task_slice_wait_seconds: HistogramSnapshot,
+    task_slice_waits: HistogramSnapshot,
+}
+
+/// Concurrent simulator-owned collectors for one `(keyspace, task class)`
+/// runtime.
+#[derive(Clone)]
+pub(crate) struct TaskPollMetrics {
+    pub(crate) cpu_seconds: Counter,
+    pub(crate) wall_seconds: Counter,
+    pub(crate) slice_wait_seconds: Histogram,
+    pub(crate) slice_waits: Histogram,
+}
+
+impl TaskPollMetrics {
+    pub(crate) fn new(runtime_id: usize) -> Result<Self> {
+        let mut slice_wait_duration_buckets = vec![0.0];
+        slice_wait_duration_buckets.extend(exponential_buckets(
+            WAIT_BUCKET_START_SECONDS,
+            WAIT_BUCKET_FACTOR,
+            WAIT_BUCKET_COUNT,
+        )?);
+        let mut slice_wait_count_buckets = vec![0.0];
+        slice_wait_count_buckets.extend(exponential_buckets(
+            QUEUE_BUCKET_START,
+            QUEUE_BUCKET_FACTOR,
+            QUEUE_BUCKET_COUNT,
+        )?);
+        Ok(Self {
+            cpu_seconds: Counter::new(
+                format!("yatp_sim_task_poll_cpu_seconds_{runtime_id}_total"),
+                "CPU time consumed by YATP task polls for this task runtime",
+            )?,
+            wall_seconds: Counter::new(
+                format!("yatp_sim_task_poll_wall_seconds_{runtime_id}_total"),
+                "Wall time consumed by YATP task polls for this task runtime",
+            )?,
+            slice_wait_seconds: Histogram::with_opts(
+                HistogramOpts::new(
+                    format!("yatp_sim_task_slice_wait_seconds_{runtime_id}"),
+                    "Queue wait before dispatch for this task runtime",
+                )
+                .buckets(slice_wait_duration_buckets),
+            )?,
+            slice_waits: Histogram::with_opts(
+                HistogramOpts::new(
+                    format!("yatp_sim_task_slice_waits_{runtime_id}"),
+                    "Successful fair-queue pops while this task runtime waits",
+                )
+                .buckets(slice_wait_count_buckets),
+            )?,
+        })
+    }
 }
 
 struct TaskMetricState {
@@ -454,6 +544,9 @@ struct TaskMetricState {
     outstanding: usize,
     latency: Histogram,
     task_poll_cpu_seconds: Counter,
+    task_poll_wall_seconds: Counter,
+    task_slice_wait_seconds: Histogram,
+    task_slice_waits: Histogram,
 }
 
 impl TaskMetricState {
@@ -465,10 +558,7 @@ impl TaskMetricState {
             )
             .buckets(TASK_LATENCY_BUCKETS_SECONDS.to_vec()),
         )?;
-        let task_poll_cpu_seconds = Counter::new(
-            format!("yatp_sim_task_poll_cpu_seconds_{runtime_id}_total"),
-            "CPU time consumed by YATP task polls for this task runtime",
-        )?;
+        let poll_metrics = TaskPollMetrics::new(runtime_id)?;
         Ok(Self {
             offered: 0,
             submitted: 0,
@@ -477,7 +567,10 @@ impl TaskMetricState {
             cancelled: 0,
             outstanding: 0,
             latency,
-            task_poll_cpu_seconds,
+            task_poll_cpu_seconds: poll_metrics.cpu_seconds,
+            task_poll_wall_seconds: poll_metrics.wall_seconds,
+            task_slice_wait_seconds: poll_metrics.slice_wait_seconds,
+            task_slice_waits: poll_metrics.slice_waits,
         })
     }
 
@@ -491,6 +584,11 @@ impl TaskMetricState {
             outstanding: self.outstanding,
             latency: HistogramSnapshot::from_prometheus(&self.latency),
             task_poll_cpu_seconds: self.task_poll_cpu_seconds.get(),
+            task_poll_wall_seconds: self.task_poll_wall_seconds.get(),
+            task_slice_wait_seconds: HistogramSnapshot::from_prometheus(
+                &self.task_slice_wait_seconds,
+            ),
+            task_slice_waits: HistogramSnapshot::from_prometheus(&self.task_slice_waits),
         }
     }
 }
@@ -498,7 +596,8 @@ impl TaskMetricState {
 #[derive(Clone, Debug)]
 struct CumulativeSnapshot {
     elapsed: Duration,
-    internal: InternalSnapshot,
+    worker_cpu_nanos: u64,
+    keyspace_queue_lengths: BTreeMap<u32, HistogramSnapshot>,
     tasks: Vec<TaskMetricSnapshot>,
 }
 
@@ -517,6 +616,10 @@ struct KeyspaceTaskAggregate {
     cancelled: u64,
     outstanding: usize,
     latency: Option<HistogramSnapshot>,
+    task_poll_cpu_seconds: f64,
+    task_poll_wall_seconds: f64,
+    task_slice_wait_seconds: Option<HistogramSnapshot>,
+    task_slice_waits: Option<HistogramSnapshot>,
 }
 
 fn build_workload_phase_definitions(
@@ -528,6 +631,9 @@ fn build_workload_phase_definitions(
     for group in &config.keyspace_groups {
         for _ in 0..group.count {
             for task in &group.tasks {
+                if !task.enabled {
+                    continue;
+                }
                 let start = task.start_time.0;
                 let end = config.task_end_time(task)?;
                 boundaries.insert(start);
@@ -559,6 +665,7 @@ pub struct MetricsRecorder {
     tasks: Vec<TaskDescriptor>,
     keyspace_ids: Vec<u32>,
     metric_store: KeyspaceMetricStore,
+    worker_cpu_time: Arc<dyn WorkerCpuTimeSource>,
     task_states: Vec<TaskMetricState>,
     initial_snapshot: CumulativeSnapshot,
     last_snapshot: CumulativeSnapshot,
@@ -569,6 +676,7 @@ pub struct MetricsRecorder {
     next_workload_phase_boundary: usize,
     windows: Vec<MetricsWindow>,
     next_periodic_at: Duration,
+    slow_tasks: Vec<SlowTaskReport>,
 }
 
 impl MetricsRecorder {
@@ -577,6 +685,7 @@ impl MetricsRecorder {
         keyspaces: Vec<KeyspaceDescriptor>,
         tasks: Vec<TaskDescriptor>,
         metric_store: KeyspaceMetricStore,
+        worker_cpu_time: Arc<dyn WorkerCpuTimeSource>,
     ) -> Result<Self> {
         for (runtime_id, task) in tasks.iter().enumerate() {
             ensure!(
@@ -594,8 +703,9 @@ impl MetricsRecorder {
             .collect::<Result<Vec<_>>>()?;
         let initial_snapshot = CumulativeSnapshot {
             elapsed: Duration::ZERO,
-            internal: metric_store
-                .snapshot(&keyspace_ids, config.read_pool.keyspace_fairness.enabled),
+            worker_cpu_nanos: worker_cpu_time.snapshot_cpu_nanos()?,
+            keyspace_queue_lengths: metric_store
+                .snapshot_queue_lengths(&keyspace_ids, config.read_pool.keyspace_fairness.enabled),
             tasks: task_states.iter().map(TaskMetricState::snapshot).collect(),
         };
         let warmup_snapshot =
@@ -607,6 +717,7 @@ impl MetricsRecorder {
             tasks,
             keyspace_ids,
             metric_store,
+            worker_cpu_time,
             task_states,
             initial_snapshot: initial_snapshot.clone(),
             last_snapshot: initial_snapshot.clone(),
@@ -617,6 +728,7 @@ impl MetricsRecorder {
             next_workload_phase_boundary: 0,
             windows: Vec::new(),
             next_periodic_at: config.stats_print_interval.0,
+            slow_tasks: Vec::new(),
         })
     }
 
@@ -649,9 +761,19 @@ impl MetricsRecorder {
         }
     }
 
-    /// Returns the unregistered poll-CPU counter for one task runtime.
-    pub fn task_poll_cpu_counter(&self, runtime_id: usize) -> Counter {
-        self.task_states[runtime_id].task_poll_cpu_seconds.clone()
+    pub fn record_slow_task(&mut self, slow_task: SlowTaskReport) {
+        self.slow_tasks.push(slow_task);
+    }
+
+    /// Returns the simulator-owned poll metrics for one task runtime.
+    pub fn task_poll_metrics(&self, runtime_id: usize) -> TaskPollMetrics {
+        let state = &self.task_states[runtime_id];
+        TaskPollMetrics {
+            cpu_seconds: state.task_poll_cpu_seconds.clone(),
+            wall_seconds: state.task_poll_wall_seconds.clone(),
+            slice_wait_seconds: state.task_slice_wait_seconds.clone(),
+            slice_waits: state.task_slice_waits.clone(),
+        }
     }
 
     pub fn next_capture_deadline(&self) -> Duration {
@@ -765,6 +887,12 @@ impl MetricsRecorder {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        self.slow_tasks.sort_by(|left, right| {
+            left.submitted_at_seconds
+                .total_cmp(&right.submitted_at_seconds)
+                .then_with(|| left.task_id.cmp(&right.task_id))
+        });
+
         Ok(ReportData {
             schema_version: 1,
             generated_at_unix_seconds: SystemTime::now()
@@ -782,6 +910,7 @@ impl MetricsRecorder {
                 total,
                 workload_phases,
             },
+            slow_tasks: self.slow_tasks,
         })
     }
 
@@ -789,7 +918,7 @@ impl MetricsRecorder {
         if elapsed <= self.last_snapshot.elapsed {
             return Ok(());
         }
-        let current = self.snapshot(elapsed);
+        let current = self.snapshot(elapsed)?;
         let phase = self.phase_for(self.last_snapshot.elapsed);
         let window = self.build_window(&self.last_snapshot, &current, phase)?;
         let active_runtime_ids = self
@@ -825,10 +954,11 @@ impl MetricsRecorder {
         Ok(())
     }
 
-    fn snapshot(&self, elapsed: Duration) -> CumulativeSnapshot {
-        CumulativeSnapshot {
+    fn snapshot(&self, elapsed: Duration) -> Result<CumulativeSnapshot> {
+        Ok(CumulativeSnapshot {
             elapsed,
-            internal: self.metric_store.snapshot(
+            worker_cpu_nanos: self.worker_cpu_time.snapshot_cpu_nanos()?,
+            keyspace_queue_lengths: self.metric_store.snapshot_queue_lengths(
                 &self.keyspace_ids,
                 self.config.read_pool.keyspace_fairness.enabled,
             ),
@@ -837,7 +967,7 @@ impl MetricsRecorder {
                 .iter()
                 .map(TaskMetricState::snapshot)
                 .collect(),
-        }
+        })
     }
 
     fn phase_for(&self, start: Duration) -> ReportPhase {
@@ -866,6 +996,10 @@ impl MetricsRecorder {
         );
         let duration = after.elapsed.saturating_sub(before.elapsed);
         let duration_seconds = duration.as_secs_f64().max(f64::EPSILON);
+        let total_cpu_seconds = after
+            .worker_cpu_nanos
+            .saturating_sub(before.worker_cpu_nanos) as f64
+            / 1_000_000_000.0;
         let mut keyspace_aggregates = self
             .keyspaces
             .iter()
@@ -883,6 +1017,12 @@ impl MetricsRecorder {
             let cancelled = after.cancelled.saturating_sub(before.cancelled);
             let task_poll_cpu_seconds =
                 (after.task_poll_cpu_seconds - before.task_poll_cpu_seconds).max(0.0);
+            let task_poll_wall_seconds =
+                (after.task_poll_wall_seconds - before.task_poll_wall_seconds).max(0.0);
+            let task_slice_wait_seconds = after
+                .task_slice_wait_seconds
+                .delta(&before.task_slice_wait_seconds);
+            let task_slice_waits = after.task_slice_waits.delta(&before.task_slice_waits);
             let aggregate = keyspace_aggregates
                 .get_mut(&descriptor.keyspace_id)
                 .context("task references an unknown keyspace")?;
@@ -895,6 +1035,16 @@ impl MetricsRecorder {
             match aggregate.latency.as_mut() {
                 Some(existing) => existing.merge(&latency),
                 None => aggregate.latency = Some(latency.clone()),
+            }
+            aggregate.task_poll_cpu_seconds += task_poll_cpu_seconds;
+            aggregate.task_poll_wall_seconds += task_poll_wall_seconds;
+            match aggregate.task_slice_wait_seconds.as_mut() {
+                Some(existing) => existing.merge(&task_slice_wait_seconds),
+                None => aggregate.task_slice_wait_seconds = Some(task_slice_wait_seconds.clone()),
+            }
+            match aggregate.task_slice_waits.as_mut() {
+                Some(existing) => existing.merge(&task_slice_waits),
+                None => aggregate.task_slice_waits = Some(task_slice_waits.clone()),
             }
             tasks.push(TaskMetricsReport {
                 runtime_id: descriptor.runtime_id,
@@ -912,7 +1062,11 @@ impl MetricsRecorder {
                 throughput_qps: completed as f64 / duration_seconds,
                 task_latency_seconds: latency.report(),
                 task_poll_cpu_seconds,
+                task_poll_wall_seconds,
                 task_poll_cpu_cores: task_poll_cpu_seconds / duration_seconds,
+                task_poll_wall_cores: task_poll_wall_seconds / duration_seconds,
+                task_slice_wait_seconds: task_slice_wait_seconds.report(),
+                task_slice_waits: task_slice_waits.report(),
             });
         }
 
@@ -921,37 +1075,18 @@ impl MetricsRecorder {
             let aggregate = keyspace_aggregates
                 .remove(&descriptor.keyspace_id)
                 .context("missing keyspace task aggregate")?;
-            let before_internal = before
-                .internal
-                .keyspaces
-                .get(&descriptor.keyspace_id)
-                .context("missing keyspace internal baseline")?;
-            let after_internal = after
-                .internal
-                .keyspaces
-                .get(&descriptor.keyspace_id)
-                .context("missing keyspace internal snapshot")?;
-            let cpu_seconds = (after_internal.cpu_seconds - before_internal.cpu_seconds).max(0.0);
-            let wall_seconds =
-                (after_internal.wall_seconds - before_internal.wall_seconds).max(0.0);
-            let fair_queue = match (
-                &before_internal.fair_queue_metrics,
-                &after_internal.fair_queue_metrics,
+            let fair_queue_length = match (
+                before.keyspace_queue_lengths.get(&descriptor.keyspace_id),
+                after.keyspace_queue_lengths.get(&descriptor.keyspace_id),
             ) {
-                (Some(before), Some(after)) => Some((
-                    after.queue_length.delta(&before.queue_length).report(),
-                    after
-                        .task_slice_waits
-                        .delta(&before.task_slice_waits)
-                        .report(),
-                    after
-                        .task_slice_wait_seconds
-                        .delta(&before.task_slice_wait_seconds)
-                        .report(),
-                )),
+                (Some(before), Some(after)) => Some(after.delta(before).report()),
                 (None, None) => None,
-                _ => anyhow::bail!("fair-queue metrics availability changed during the run"),
+                _ => anyhow::bail!(
+                    "keyspace queue-length metric availability changed during the run"
+                ),
             };
+            let cpu_seconds = aggregate.task_poll_cpu_seconds;
+            let wall_seconds = aggregate.task_poll_wall_seconds;
             let accounted_seconds = self.config.read_pool.keyspace_fairness.enabled.then_some(
                 if self.config.read_pool.keyspace_fairness.use_wall_time {
                     wall_seconds
@@ -959,9 +1094,17 @@ impl MetricsRecorder {
                     cpu_seconds
                 },
             );
-            let (queue_length, task_slice_waits, task_slice_wait_seconds) = fair_queue
-                .map(|metrics| (Some(metrics.0), Some(metrics.1), Some(metrics.2)))
-                .unwrap_or((None, None, None));
+            let (task_slice_waits, task_slice_wait_seconds) =
+                if self.config.read_pool.keyspace_fairness.enabled {
+                    (
+                        aggregate.task_slice_waits.map(|metrics| metrics.report()),
+                        aggregate
+                            .task_slice_wait_seconds
+                            .map(|metrics| metrics.report()),
+                    )
+                } else {
+                    (None, None)
+                };
             keyspaces.push(KeyspaceMetricsReport {
                 keyspace_id: descriptor.keyspace_id,
                 keyspace_name: descriptor.keyspace_name.clone(),
@@ -984,7 +1127,7 @@ impl MetricsRecorder {
                 task_poll_wall_cores: wall_seconds / duration_seconds,
                 accounted_seconds,
                 accounted_service_share: None,
-                fair_queue_length: queue_length,
+                fair_queue_length,
                 fair_queue_task_slice_waits: task_slice_waits,
                 fair_queue_task_slice_wait_seconds: task_slice_wait_seconds,
             });
@@ -1009,6 +1152,8 @@ impl MetricsRecorder {
             start_seconds: before.elapsed.as_secs_f64(),
             end_seconds: after.elapsed.as_secs_f64(),
             duration_seconds,
+            total_cpu_seconds,
+            total_cpu_cores: total_cpu_seconds / duration_seconds,
             keyspaces,
             tasks,
         })
@@ -1104,15 +1249,10 @@ fn format_window_summary_for_runtime_ids(
     if window.phase == ReportPhase::Warmup {
         output.push_str(" (WARMUP)");
     }
-    let total_cpu_cores = window
-        .keyspaces
-        .iter()
-        .map(|keyspace| keyspace.task_poll_cpu_cores)
-        .sum::<f64>();
     write!(
         &mut output,
         " total_cpu_cores={}",
-        format_compact_decimal(total_cpu_cores, 3),
+        format_compact_decimal(window.total_cpu_cores, 3),
     )
     .expect("writing an interval summary to a String cannot fail");
     let rows = window
@@ -1181,6 +1321,8 @@ fn format_run_summary(report: &ReportData) -> String {
     for phase in &report.summary.workload_phases {
         write_workload_phase_summary(&mut output, phase, report.config.read_pool.workers);
     }
+    write!(&mut output, "\n  Slow tasks: {}", report.slow_tasks.len())
+        .expect("writing a slow-task count to a String cannot fail");
     output
 }
 
@@ -1208,16 +1350,11 @@ fn write_workload_phase_summary(output: &mut String, phase: &WorkloadPhaseReport
     .expect("writing a terminal summary to a String cannot fail");
 
     let worker_capacity = workers as f64;
-    let total_cpu_cores = window
-        .keyspaces
-        .iter()
-        .map(|keyspace| keyspace.task_poll_cpu_cores)
-        .sum::<f64>();
     write!(
         output,
         "\n    Total CPU: {} cores, utilization: {}%",
-        format_compact_decimal(total_cpu_cores, 3),
-        format_compact_decimal(total_cpu_cores / worker_capacity * 100.0, 1),
+        format_compact_decimal(window.total_cpu_cores, 3),
+        format_compact_decimal(window.total_cpu_cores / worker_capacity * 100.0, 1),
     )
     .expect("writing a terminal summary to a String cannot fail");
 
@@ -1250,9 +1387,22 @@ fn task_runtime_label(task: &TaskMetricsReport) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use tikv_util::config::ReadableDuration;
 
     use super::*;
+
+    #[derive(Default)]
+    struct TestWorkerCpuTimeSource {
+        cpu_nanos: AtomicU64,
+    }
+
+    impl WorkerCpuTimeSource for TestWorkerCpuTimeSource {
+        fn snapshot_cpu_nanos(&self) -> Result<u64> {
+            Ok(self.cpu_nanos.load(Ordering::Relaxed))
+        }
+    }
 
     fn test_config() -> SimulatorConfig {
         toml::from_str(
@@ -1293,28 +1443,68 @@ slice-cpu-us = 5
         )
     }
 
+    fn test_metrics_recorder(
+        config: &SimulatorConfig,
+        keyspaces: Vec<KeyspaceDescriptor>,
+        tasks: Vec<TaskDescriptor>,
+    ) -> MetricsRecorder {
+        MetricsRecorder::new(
+            config,
+            keyspaces,
+            tasks,
+            KeyspaceMetricStore::new().unwrap(),
+            Arc::new(TestWorkerCpuTimeSource::default()),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn test_keyspace_metric_store_reads_keyspace_metrics() {
-        let store = KeyspaceMetricStore::new().unwrap();
-        let metrics = store.keyspace_metrics().get_keyspace_metrics(1);
-        metrics.observe_task_cpu_time(Duration::from_millis(20));
-        metrics.observe_task_wall_time(Duration::from_millis(30));
-        metrics.observe_fair_queue_length(3);
-        metrics.observe_fair_queue_task_slice_waits(5);
+    fn test_production_keyspace_queue_length_is_reported() {
+        let mut config = test_config();
+        config.read_pool.keyspace_fairness.enabled = true;
+        let (keyspaces, tasks) = descriptors();
+        let metric_store = KeyspaceMetricStore::new().unwrap();
+        let keyspace_metrics = metric_store.keyspace_metrics().get_keyspace_metrics(1);
+        let mut recorder = MetricsRecorder::new(
+            &config,
+            keyspaces,
+            tasks,
+            metric_store,
+            Arc::new(TestWorkerCpuTimeSource::default()),
+        )
+        .unwrap();
 
-        let snapshot = store.snapshot(&[1], true);
-        let keyspace = &snapshot.keyspaces[&1];
-        assert_eq!(keyspace.cpu_seconds, 0.02);
-        assert_eq!(keyspace.wall_seconds, 0.03);
-        let fair = keyspace.fair_queue_metrics.as_ref().unwrap();
-        assert_eq!(fair.queue_length.count, 1);
-        assert_eq!(fair.task_slice_waits.count, 1);
-
-        let without_fair_queue = store.snapshot(&[1], false);
-        assert!(
-            without_fair_queue.keyspaces[&1]
-                .fair_queue_metrics
-                .is_none()
+        keyspace_metrics.observe_fair_queue_length(3);
+        recorder
+            .capture_if_due(ReadableDuration::millis(100).0)
+            .unwrap();
+        keyspace_metrics.observe_fair_queue_length(7);
+        recorder
+            .capture_generation_end(ReadableDuration::secs(1).0)
+            .unwrap();
+        let report = recorder.finish(ReadableDuration::secs(1).0).unwrap();
+        let queue_length = report.summary.measurement.keyspaces[0]
+            .fair_queue_length
+            .as_ref()
+            .unwrap();
+        assert_eq!(queue_length.count, 2);
+        assert_eq!(queue_length.p50, Some(4.0));
+        assert_eq!(queue_length.p99, Some(8.0));
+        assert_eq!(
+            report.windows[0].keyspaces[0]
+                .fair_queue_length
+                .as_ref()
+                .unwrap()
+                .p99,
+            Some(4.0)
+        );
+        assert_eq!(
+            report.windows[1].keyspaces[0]
+                .fair_queue_length
+                .as_ref()
+                .unwrap()
+                .p99,
+            Some(8.0)
         );
     }
 
@@ -1322,8 +1512,7 @@ slice-cpu-us = 5
     fn test_cancelled_task_is_excluded_from_latency() {
         let config = test_config();
         let (keyspaces, tasks) = descriptors();
-        let store = KeyspaceMetricStore::new().unwrap();
-        let mut recorder = MetricsRecorder::new(&config, keyspaces, tasks, store).unwrap();
+        let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
 
         recorder.record_offered(0, 2);
         recorder.record_submitted(0);
@@ -1340,22 +1529,32 @@ slice-cpu-us = 5
         assert_eq!(task.completed, 1);
         assert_eq!(task.cancelled, 1);
         assert_eq!(task.task_latency_seconds.count, 1);
+        assert!(
+            report.summary.measurement.keyspaces[0]
+                .fair_queue_length
+                .is_none()
+        );
         assert!(report.summary.drain.is_none());
     }
 
     #[test]
-    fn test_task_poll_cpu_counter_delta_is_reported() {
+    fn test_task_poll_metrics_delta_is_reported() {
         let config = test_config();
         let (keyspaces, tasks) = descriptors();
-        let store = KeyspaceMetricStore::new().unwrap();
-        let mut recorder = MetricsRecorder::new(&config, keyspaces, tasks, store).unwrap();
-        let task_poll_cpu = recorder.task_poll_cpu_counter(0);
+        let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
+        let task_poll = recorder.task_poll_metrics(0);
 
-        task_poll_cpu.inc_by(0.010);
+        task_poll.cpu_seconds.inc_by(0.010);
+        task_poll.wall_seconds.inc_by(0.012);
+        task_poll.slice_wait_seconds.observe(0.002);
+        task_poll.slice_waits.observe(2.0);
         recorder
             .capture_if_due(ReadableDuration::millis(100).0)
             .unwrap();
-        task_poll_cpu.inc_by(0.025);
+        task_poll.cpu_seconds.inc_by(0.025);
+        task_poll.wall_seconds.inc_by(0.030);
+        task_poll.slice_wait_seconds.observe(0.008);
+        task_poll.slice_waits.observe(8.0);
         recorder
             .capture_generation_end(ReadableDuration::secs(1).0)
             .unwrap();
@@ -1363,18 +1562,64 @@ slice-cpu-us = 5
         let task = &report.summary.measurement.tasks[0];
         assert!((task.task_poll_cpu_seconds - 0.035).abs() < 1e-12);
         assert!((task.task_poll_cpu_cores - 0.035).abs() < 1e-12);
+        assert!((task.task_poll_wall_seconds - 0.042).abs() < 1e-12);
+        assert!((task.task_poll_wall_cores - 0.042).abs() < 1e-12);
+        assert_eq!(task.task_slice_wait_seconds.count, 2);
+        assert_eq!(task.task_slice_waits.count, 2);
 
         let second_window_task = &report.windows[1].tasks[0];
         assert!((second_window_task.task_poll_cpu_seconds - 0.025).abs() < 1e-12);
         assert!((second_window_task.task_poll_cpu_cores - 0.025 / 0.9).abs() < 1e-12);
+        assert!((second_window_task.task_poll_wall_seconds - 0.030).abs() < 1e-12);
+        assert_eq!(second_window_task.task_slice_wait_seconds.count, 1);
+        assert_eq!(second_window_task.task_slice_waits.count, 1);
+    }
+
+    #[test]
+    fn test_total_cpu_uses_worker_threads_instead_of_task_sum() {
+        let config = test_config();
+        let (keyspaces, tasks) = descriptors();
+        let worker_cpu_time = Arc::new(TestWorkerCpuTimeSource::default());
+        let mut recorder = MetricsRecorder::new(
+            &config,
+            keyspaces,
+            tasks,
+            KeyspaceMetricStore::new().unwrap(),
+            worker_cpu_time.clone(),
+        )
+        .unwrap();
+        recorder.task_poll_metrics(0).cpu_seconds.inc_by(0.010);
+        worker_cpu_time
+            .cpu_nanos
+            .store(50_000_000, Ordering::Relaxed);
+
+        recorder
+            .capture_generation_end(ReadableDuration::secs(1).0)
+            .unwrap();
+        let report = recorder.finish(ReadableDuration::secs(1).0).unwrap();
+        let measurement = &report.summary.measurement;
+        assert!((measurement.total_cpu_seconds - 0.050).abs() < 1e-12);
+        assert!((measurement.total_cpu_cores - 0.050).abs() < 1e-12);
+        assert!((measurement.tasks[0].task_poll_cpu_seconds - 0.010).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_task_poll_wait_histograms_preserve_zero() {
+        let metrics = TaskPollMetrics::new(100).unwrap();
+        metrics.slice_wait_seconds.observe(0.0);
+        metrics.slice_waits.observe(0.0);
+
+        let wait_seconds = HistogramSnapshot::from_prometheus(&metrics.slice_wait_seconds).report();
+        let waits = HistogramSnapshot::from_prometheus(&metrics.slice_waits).report();
+        assert_eq!(wait_seconds.p99, Some(0.0));
+        assert_eq!(waits.p99, Some(0.0));
     }
 
     #[test]
     fn test_window_summary_groups_tasks_under_one_header() {
         let config = test_config();
         let (keyspaces, tasks) = descriptors();
-        let store = KeyspaceMetricStore::new().unwrap();
-        let mut recorder = MetricsRecorder::new(&config, keyspaces, tasks, store).unwrap();
+        let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
         recorder
             .capture_generation_end(ReadableDuration::secs(1).0)
             .unwrap();
@@ -1391,7 +1636,7 @@ slice-cpu-us = 5
         let mut warmup = report.summary.measurement;
         warmup.phase = ReportPhase::Warmup;
         warmup.end_seconds = 5.001;
-        warmup.keyspaces[0].task_poll_cpu_cores = 4.0;
+        warmup.total_cpu_cores = 4.0;
         let warmup_summary = format_window_summary(&warmup);
         assert_eq!(
             warmup_summary.lines().next().unwrap(),
@@ -1403,8 +1648,7 @@ slice-cpu-us = 5
     fn test_window_summary_aligns_task_columns() {
         let config = test_config();
         let (keyspaces, tasks) = descriptors();
-        let store = KeyspaceMetricStore::new().unwrap();
-        let mut recorder = MetricsRecorder::new(&config, keyspaces, tasks, store).unwrap();
+        let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
         recorder.record_submitted(0);
         recorder.record_completion(0, true, Duration::from_millis(20));
         recorder
@@ -1449,8 +1693,7 @@ slice-cpu-us = 5
         let config = test_config();
         assert_eq!(config.cooldown_duration, ReadableDuration::secs(5));
         let (keyspaces, tasks) = descriptors();
-        let store = KeyspaceMetricStore::new().unwrap();
-        let mut recorder = MetricsRecorder::new(&config, keyspaces, tasks, store).unwrap();
+        let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
 
         recorder
             .capture_generation_end(ReadableDuration::secs(1).0)
@@ -1501,11 +1744,20 @@ slice-cpu-us = 5
     fn test_run_summary_reports_each_task_and_total_cpu() {
         let config = test_config();
         let (keyspaces, tasks) = descriptors();
-        let store = KeyspaceMetricStore::new().unwrap();
-        let mut recorder = MetricsRecorder::new(&config, keyspaces, tasks, store).unwrap();
+        let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
         recorder.record_offered(0, 1);
         recorder.record_submitted(0);
         recorder.record_completion(0, true, Duration::from_millis(12));
+        recorder.record_slow_task(SlowTaskReport {
+            task_id: 1,
+            runtime_id: 0,
+            offer_sequence: 0,
+            submitted_at_seconds: 0.0,
+            completed_at_seconds: 0.012,
+            latency_seconds: 0.012,
+            slow_threshold_seconds: 0.01,
+            polls: Vec::new(),
+        });
         recorder
             .capture_generation_end(ReadableDuration::secs(1).0)
             .unwrap();
@@ -1518,6 +1770,7 @@ slice-cpu-us = 5
         assert!(output.contains("[test/read] QPS: 1, CPU: 0 cores, utilization: 0%"));
         assert!(output.contains("          Latency: avg=12ms, p50=15ms, p80=15ms"));
         assert!(output.contains("Total CPU: 0 cores, utilization: 0%"));
+        assert!(output.ends_with("  Slow tasks: 1"));
         assert!(
             output.find("Total CPU:").unwrap() < output.find("[test/read] QPS:").unwrap(),
             "total CPU should be printed before workload details"
@@ -1559,6 +1812,16 @@ task-cpu-us = 10
 slice-cpu-us = 5
 start-time = "400ms"
 duration = "300ms"
+
+[[keyspace-groups.tasks]]
+name = "disabled"
+enabled = false
+arrival-mode = "closed-loop"
+concurrency = 1
+task-cpu-us = 10
+slice-cpu-us = 5
+start-time = "200ms"
+duration = "100ms"
 "#,
         )
         .unwrap();
@@ -1578,8 +1841,7 @@ duration = "300ms"
         let mut config = test_config();
         config.warmup_duration = ReadableDuration::millis(500);
         let (keyspaces, tasks) = descriptors();
-        let store = KeyspaceMetricStore::new().unwrap();
-        let mut recorder = MetricsRecorder::new(&config, keyspaces, tasks, store).unwrap();
+        let mut recorder = test_metrics_recorder(&config, keyspaces, tasks);
 
         let error = recorder
             .capture_generation_end(ReadableDuration::secs(1).0)

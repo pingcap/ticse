@@ -60,6 +60,22 @@ make_static_metric! {
             disconnected,
         },
     }
+
+    pub struct ColdRegionStateTransitionCounterVec: IntCounter {
+        "state" => {
+            regular,
+            temp_regular,
+            cold,
+        },
+    }
+
+    pub struct ColdCampaignEventCounterVec: IntCounter {
+        "reason" => {
+            read_index,
+            leader_unknown,
+            store_down,
+        },
+    }
 }
 
 lazy_static! {
@@ -70,6 +86,32 @@ lazy_static! {
     .unwrap();
     pub static ref IDLE_PEER_COUNT: IntGauge =
         register_int_gauge!("rfstore_idle_peers_count", "The number of idle peers").unwrap();
+    pub static ref COLD_REGION_COUNT: IntGauge = register_int_gauge!(
+        "rfstore_cold_regions_count",
+        "The number of local regions whose peer is in the Cold state."
+    )
+    .unwrap();
+    pub static ref COLD_REGION_STATE_TRANSITION_COUNTER_VEC:
+        ColdRegionStateTransitionCounterVec = register_static_int_counter_vec!(
+        ColdRegionStateTransitionCounterVec,
+        "rfstore_cold_region_state_transitions_total",
+        "Total number of cold-region state transitions by destination state.",
+        &["state"]
+    )
+    .unwrap();
+    pub static ref COLD_LEADER_PROBE_PENDING_COUNT: IntGauge = register_int_gauge!(
+        "rfstore_cold_leader_probe_pending_count",
+        "The number of cold-region leader probes waiting for their timeout."
+    )
+    .unwrap();
+    pub static ref COLD_CAMPAIGN_EVENT_COUNTER_VEC: ColdCampaignEventCounterVec =
+        register_static_int_counter_vec!(
+            ColdCampaignEventCounterVec,
+            "rfstore_cold_campaign_events_total",
+            "Total number of cold-region campaign attempts by reason.",
+            &["reason"]
+        )
+        .unwrap();
     pub static ref LOCK_CACHE_LEN: IntGauge =
         register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
     pub static ref LOCK_CACHE_CAPCITY: IntGauge =
@@ -320,6 +362,13 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CHANNEL_FULL_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_channel_full_total",
+        "Total number of channel full errors.",
+        &["type"]
+    )
+    .unwrap();
+
     pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
         register_static_int_counter_vec!(
             RaftRouterDroppedCounterVec,
@@ -327,6 +376,13 @@ lazy_static! {
             "Total raft messages dropped by the bounded raft router peer channel",
             &["type"]
         ).unwrap();
+
+    pub static ref DISK_PROBE_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_rfstore_disk_probe_duration_seconds",
+        "Bucketed histogram of rfstore fail-fast disk probe duration.",
+        &["disk", "outcome"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    ).unwrap();
 
 }
 

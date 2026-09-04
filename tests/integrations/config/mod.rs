@@ -6,13 +6,6 @@ use std::{fs::File, io::Read, iter::FromIterator, path::PathBuf};
 use batch_system::Config as BatchSystemConfig;
 use collections::{HashMap, HashSet};
 use encryption::{EncryptionConfig, FileConfig, MasterKeyConfig};
-use engine_rocks::{
-    config::{BlobRunMode, CompressionType, LogLevel},
-    raw::{
-        ChecksumType, CompactionPriority, DBCompactionStyle, DBCompressionType, DBRateLimiterMode,
-        DBRecoveryMode, PrepopulateBlockCache,
-    },
-};
 use file_system::{IoPriority, IoRateLimitMode};
 use kvproto::encryptionpb::EncryptionMethod;
 use pd_client::Config as PdConfig;
@@ -86,6 +79,7 @@ fn test_serde_custom_tikv_config() {
         grpc_min_message_size_to_compress: 4096,
         advertise_status_addr: "example.com:443".to_owned(),
         status_thread_pool_size: 1,
+        dfs_file_read_concurrency: 16,
         max_grpc_send_msg_len: 6 * (1 << 20),
         raft_client_grpc_send_msg_buffer: 1234 * 1024,
         raft_client_queue_size: 1234,
@@ -108,13 +102,13 @@ fn test_serde_custom_tikv_config() {
         end_point_concurrency: None,
         end_point_max_tasks: None,
         end_point_stack_size: None,
-        end_point_max_concurrency: None,
         end_point_recursion_limit: 100,
         end_point_stream_channel_size: 16,
         end_point_batch_row_limit: 64,
         end_point_stream_batch_row_limit: 4096,
         end_point_enable_batch_if_possible: true,
         end_point_request_max_handle_duration: ReadableDuration::secs(12),
+        end_point_max_concurrency: 10,
         end_point_memory_quota: ReadableSize::mb(800),
         snap_max_write_bytes_per_sec: ReadableSize::mb(10),
         snap_max_total_size: ReadableSize::gb(10),
@@ -139,7 +133,7 @@ fn test_serde_custom_tikv_config() {
             stack_size: ReadableSize::mb(20),
             max_tasks_per_worker: 2200,
             auto_adjust_pool_size: false,
-            use_tokio: true,
+            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         },
@@ -269,7 +263,7 @@ fn test_serde_custom_tikv_config() {
         max_snapshot_file_raw_size: ReadableSize::gb(10),
         unreachable_backoff: ReadableDuration::secs(111),
         check_peers_availability_interval: ReadableDuration::secs(30),
-        ia_kv_size_discount: 0.5,
+        ia_kv_size_discount: 0.0,
         idle_worker_tick_slow: true,
         enable_kv_engine_meta_diff: true,
         kv_engine_meta_diff_rewrite_percent: 20,
@@ -319,7 +313,7 @@ fn test_serde_custom_tikv_config() {
         info_log_roll_time: ReadableDuration::secs(12),
         info_log_keep_log_file_num: 1000,
         info_log_dir: "/var".to_owned(),
-        info_log_level: LogLevel::Info,
+        info_log_level: RocksLogLevel::Info,
         rate_bytes_per_sec: ReadableSize::kb(1),
         rate_limiter_refill_period: ReadableDuration::millis(10),
         rate_limiter_mode: DBRateLimiterMode::AllIo,
@@ -586,7 +580,7 @@ fn test_serde_custom_tikv_config() {
         titan: titan_db_config.clone(),
     };
     value.raftdb = RaftDbConfig {
-        info_log_level: LogLevel::Info,
+        info_log_level: RocksLogLevel::Info,
         wal_recovery_mode: DBRecoveryMode::SkipAnyCorruptedRecords,
         wal_dir: "/var".to_owned(),
         wal_ttl_seconds: 1,
@@ -670,12 +664,17 @@ fn test_serde_custom_tikv_config() {
         data_dir: "/var".to_owned(),
         gc_ratio_threshold: 1.2,
         max_key_size: 4096,
+        range_scan_reschedule_check_keys: 32,
+        range_scan_max_time_slice_us: 3000,
+        batch_get_fairness_checkpoint_keys: 32,
+        cloud_store_fair_cpu_checkpoint_entries: 512,
         scheduler_concurrency: 123,
         scheduler_worker_pool_size: 1,
         scheduler_low_priority_worker_pool_size: None,
         scheduler_pending_write_threshold: ReadableSize::kb(123),
         use_separated_scheduler_pool: true,
         scheduler_use_tokio: false,
+        enable_get_in_read_pool: true,
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
@@ -684,6 +683,7 @@ fn test_serde_custom_tikv_config() {
         check_backup_ts: false,
         api_version: 1,
         enable_ttl: true,
+        extra_cf_scan_mode: "legacy".to_owned(),
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,
@@ -818,6 +818,7 @@ fn test_serde_custom_tikv_config() {
         incremental_scan_threads: 3,
         incremental_scan_concurrency: 4,
         incremental_scan_concurrency_limit: 8,
+        emergency_high_slots: 2,
         incremental_scan_speed_limit: ReadableSize(7),
         incremental_fetch_speed_limit: ReadableSize(8),
         incremental_scan_ts_filter_ratio: 0.7,

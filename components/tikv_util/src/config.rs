@@ -262,6 +262,28 @@ pub enum AbsoluteOrPercentSize {
     Percent(f64),
 }
 
+impl From<AbsoluteOrPercentSize> for ConfigValue {
+    fn from(size: AbsoluteOrPercentSize) -> ConfigValue {
+        let size = match size {
+            AbsoluteOrPercentSize::Abs(size) => format!("{}B", size.0),
+            AbsoluteOrPercentSize::Percent(percent) => format!("{percent}%"),
+        };
+        ConfigValue::String(size)
+    }
+}
+
+impl std::convert::TryFrom<ConfigValue> for AbsoluteOrPercentSize {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(value: ConfigValue) -> Result<Self, Self::Error> {
+        match value {
+            ConfigValue::String(size) => size.parse().map_err(Into::into),
+            ConfigValue::Size(size) | ConfigValue::U64(size) => Ok(size.into()),
+            value => Err(format!("expect: absolute or percent size, got: {:?}", value).into()),
+        }
+    }
+}
+
 impl Default for AbsoluteOrPercentSize {
     fn default() -> Self {
         Self::Abs(ReadableSize(0))
@@ -405,7 +427,7 @@ impl From<f64> for AbsoluteOrPercentSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Default)]
 pub struct ReadableDuration(pub Duration);
 
 impl Add for ReadableDuration {
@@ -1742,7 +1764,7 @@ pub fn env_or_default<T: FromStr>(name: &str, val: &mut T) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, io::Write, path::Path};
+    use std::{convert::TryFrom, fs::File, io::Write, path::Path};
 
     use tempfile::Builder;
 
@@ -1892,6 +1914,21 @@ mod tests {
 
             let abs = AbsoluteOrPercentSize::Abs(ReadableSize(10));
             assert_eq!(abs.absolute(1000), 10);
+        }
+
+        {
+            assert_eq!(
+                AbsoluteOrPercentSize::try_from(ConfigValue::String("42%".to_owned())).unwrap(),
+                AbsoluteOrPercentSize::Percent(42.0)
+            );
+            assert_eq!(
+                AbsoluteOrPercentSize::try_from(ConfigValue::String("16MiB".to_owned())).unwrap(),
+                AbsoluteOrPercentSize::Abs(ReadableSize::mb(16))
+            );
+            assert_eq!(
+                ConfigValue::from(AbsoluteOrPercentSize::Percent(42.0)),
+                ConfigValue::String("42%".to_owned())
+            );
         }
     }
 

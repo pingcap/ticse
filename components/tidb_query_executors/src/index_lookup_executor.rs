@@ -15,7 +15,10 @@ use tidb_query_common::{
     error::Result,
     execute_stats::{ExecSummary, ExecSummaryCollector, ExecSummaryCollectorEnabled, ExecuteStats},
     metrics::EXECUTOR_COUNT_METRICS,
-    storage::{FindRegionResult, IntervalRange, RegionStorageAccessor, StateRole, Storage},
+    storage::{
+        FindRegionResult, IntervalRange, RegionStorageAccessor, StateRole, Storage,
+        scanner::ScanRescheduleOptions,
+    },
 };
 use tidb_query_datatype::{
     codec::{
@@ -36,8 +39,8 @@ use txn_types::Key;
 use crate::{
     BatchTableScanExecutor,
     interface::{
-        BatchExecIsDrain, BatchExecuteResult, BatchExecutor, WithSummaryCollector,
-        check_fair_cpu_budget,
+        BatchExecIsDrain, BatchExecuteResult, BatchExecutor, ScanLimiter, WithSummaryCollector,
+        cooperative_checkpoint,
     },
     util::scan_executor::field_type_from_column_info,
 };
@@ -112,11 +115,13 @@ where
     table_lookup_max_batch_size: usize,
     table_task_iter_builder: Option<Builder>,
     table_scan_params: TableScanParams,
+    scan_limiter: Option<Arc<dyn ScanLimiter>>,
 
     phase: IndexLookUpPhase<Builder::Iterator, S, F>,
     intermediate_results: Vec<BatchExecuteResult>,
     intermediate_channel_index: usize,
     table_scan_child_index: usize,
+    reschedule: ScanRescheduleOptions,
     table_scan_exec_summary: [ExecSummary; 1],
 }
 
@@ -128,6 +133,9 @@ pub struct BuildIndexLookUpExecutorOptions<Src, Accessor> {
     pub accessor: Option<Accessor>,
     pub intermediate_channel_index: usize,
     pub table_scan_child_index: usize,
+    /// Optional limiter applied to table scan batches.
+    pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
+    pub reschedule: ScanRescheduleOptions,
 }
 
 #[inline]
@@ -146,6 +154,8 @@ pub fn build_index_lookup_executor<
         accessor,
         intermediate_channel_index,
         table_scan_child_index,
+        scan_limiter,
+        reschedule,
     }: BuildIndexLookUpExecutorOptions<Src, Accessor>,
 ) -> Result<impl BatchExecutor<StorageStats = S::Statistics>> {
     if index_lookup.get_keep_order() {
@@ -186,6 +196,8 @@ pub fn build_index_lookup_executor<
         }),
         intermediate_channel_index,
         table_scan_child_index,
+        scan_limiter,
+        reschedule,
     ))
 }
 
@@ -221,6 +233,8 @@ where
         table_task_iter_builder: Option<Builder>,
         intermediate_channel_index: usize,
         table_scan_child_index: usize,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
+        reschedule: ScanRescheduleOptions,
     ) -> Self {
         let force_no_index_lookup =
             if config.paging_size.is_some() || table_task_iter_builder.is_none() {
@@ -252,8 +266,10 @@ where
             table_task_iter_builder,
             phase: IndexLookUpPhase::default(),
             table_scan_params,
+            scan_limiter,
             intermediate_channel_index,
             table_scan_child_index,
+            reschedule,
             table_scan_exec_summary: [ExecSummary::default()],
         }
     }
@@ -439,6 +455,8 @@ where
                             task.build_table_scan_executor::<F>(
                                 self.config.clone(),
                                 self.table_scan_params.clone(),
+                                self.scan_limiter.clone(),
+                                self.reschedule,
                             )?
                             .collect_summary(0),
                         );
@@ -459,7 +477,7 @@ where
         let mut result = executor.next_batch(scan_rows).await;
         // This table scan is stored as a concrete executor rather than the
         // boxed child used by the regular executor tree.
-        check_fair_cpu_budget().await;
+        cooperative_checkpoint().await;
         if let Ok(is_drained) = result.is_drained {
             if is_drained.stop() {
                 state
@@ -685,6 +703,8 @@ impl<S: Storage> TableTask<S> {
             primary_column_ids,
             primary_prefix_column_ids,
         }: TableScanParams,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<BatchTableScanExecutor<S, F>>
     where
         F: KvFormat,
@@ -693,7 +713,16 @@ impl<S: Storage> TableTask<S> {
         table_scan.set_columns(columns_info.into());
         table_scan.set_primary_column_ids(primary_column_ids);
         table_scan.set_primary_prefix_column_ids(primary_prefix_column_ids);
-        BatchTableScanExecutor::new(self.storage, cfg, table_scan, self.key_ranges, None, true)
+        BatchTableScanExecutor::new(
+            self.storage,
+            cfg,
+            table_scan,
+            self.key_ranges,
+            None,
+            scan_limiter,
+            true,
+            reschedule,
+        )
     }
 }
 
@@ -1646,6 +1675,8 @@ pub mod tests {
                     primary_column_ids: vec![],
                     primary_prefix_column_ids: vec![],
                 },
+                None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1795,6 +1826,8 @@ pub mod tests {
             builder,
             2,
             3,
+            None,
+            ScanRescheduleOptions::default(),
         )
     }
 

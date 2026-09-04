@@ -8,7 +8,8 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
-    Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
+    Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
+    collect_snap_lock_txn_file_refs,
     table::{
         SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -118,13 +119,12 @@ impl BlackList {
 fn defer_encryption_recover(
     tag: impl std::fmt::Display,
     index: u64,
-    err: EncryptionKeyError,
+    _err: EncryptionKeyError,
 ) -> kvengine::Result<()> {
     warn!(
         "[CMEK] {} defer startup recover at encrypted raft cmd {}; live apply will retry until key resolution succeeds",
         tag,
         index;
-        "err" => %err,
     );
     Ok(())
 }
@@ -277,12 +277,11 @@ impl RecoverHandler {
 
         let snap = match shard.try_new_snap_access() {
             Ok(snap) => snap,
-            Err(kvengine::Error::EncryptionKeyUnavailable(err)) => {
+            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
                 warn!(
                     "[CMEK] {} defer startup recover before building snapshot at raft index {}; live apply will retry until key resolution succeeds",
                     tag,
                     low_idx;
-                    "err" => %err,
                 );
                 return Ok(());
             }
@@ -403,7 +402,11 @@ fn prepare_txn_file_ref(
     encryption_state: EncryptionState,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
+    manager.prepare_txn_chunks(
+        txn_file_ref.chunk_ids.clone(),
+        encryption_state,
+        IoType::Other,
+    )
 }
 
 fn recover_change_set(

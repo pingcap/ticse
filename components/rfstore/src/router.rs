@@ -25,8 +25,9 @@ use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, SplitSource, StoreMsg, StoreRouter, cmd_resp::message_error,
-        metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL,
+        SignificantMsg, SplitSource, StoreMsg, StoreRouter,
+        cmd_resp::message_error,
+        metrics::{CHANNEL_FULL_COUNTER_VEC, RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL},
     },
 };
 
@@ -114,6 +115,10 @@ impl RaftStoreRouter for LocalReader {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         RaftStoreRouter::significant_send(&self.router, region_id, msg)
     }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        RaftStoreRouter::broadcast_unreachable(&self.router, store_id)
+    }
 }
 
 #[derive(Clone)]
@@ -177,6 +182,12 @@ impl RaftRouter {
         self.try_send(id, msg);
     }
 
+    /// Sends a peer message directly for integration tests.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn send_peer_msg_for_test(&self, id: u64, msg: PeerMsg) {
+        self.send(id, msg);
+    }
+
     pub(crate) fn send_command_checked(
         &self,
         req: RaftCmdRequest,
@@ -229,9 +240,16 @@ impl RaftRouter {
         self.send(region_id, raft_msg);
     }
 
-    pub fn ask_load_split(&self, region_id: u64, region_epoch: RegionEpoch, split_key: Key) {
-        Self::send(
-            self,
+    /// Routes a load-split candidate through the current local peer so its
+    /// leadership and identity are validated at execution time. Returns false
+    /// if the peer channel is disconnected.
+    pub fn ask_load_split(
+        &self,
+        region_id: u64,
+        region_epoch: RegionEpoch,
+        split_key: Key,
+    ) -> bool {
+        self.try_send(
             region_id,
             PeerMsg::CasualMessage(CasualMessage::SplitRegion {
                 region_epoch,
@@ -259,6 +277,9 @@ impl RaftStoreRouter for RaftRouter {
         match self.peer_sender.try_send((region_id, Box::new(raft_msg))) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
+                CHANNEL_FULL_COUNTER_VEC
+                    .with_label_values(&["normal"])
+                    .inc();
                 RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.inc();
             }
             Err(TrySendError::Disconnected(_)) => {
@@ -270,6 +291,10 @@ impl RaftStoreRouter for RaftRouter {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         let msg = PeerMsg::SignificantMsg(msg);
         self.send(region_id, msg);
+    }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
     }
 }
 
@@ -369,7 +394,10 @@ mod tests {
     use super::*;
     use crate::{
         RaftRouter, RaftStoreRouter,
-        store::{Callback, PeerMsg, metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL},
+        store::{
+            Callback, PeerMsg,
+            metrics::{CHANNEL_FULL_COUNTER_VEC, RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL},
+        },
     };
 
     fn new_raft_message(region_id: u64, payload_len: usize) -> RaftMessage {
@@ -416,6 +444,8 @@ mod tests {
         let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
         let dropped_before = RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.get();
+        let channel_full = CHANNEL_FULL_COUNTER_VEC.with_label_values(&["normal"]);
+        let channel_full_before = channel_full.get();
 
         for _ in 0..10 {
             router.send_raft_msg(new_raft_message(1, 1));
@@ -423,11 +453,42 @@ mod tests {
         router.send(1, PeerMsg::Tick);
 
         assert!(RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.get() > dropped_before);
+        assert!(channel_full.get() > channel_full_before);
         while let Ok((_, msg)) = peer_receiver.try_recv() {
             if matches!(*msg, PeerMsg::Tick) {
                 return;
             }
         }
         panic!("forced tick message should bypass the raft message bound");
+    }
+
+    #[test]
+    fn test_ask_load_split_reports_send_failure() {
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(1);
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let mut epoch = RegionEpoch::default();
+        epoch.set_version(7);
+
+        assert!(router.ask_load_split(42, epoch.clone(), Key::from_encoded(b"k".to_vec())));
+        let (region_id, msg) = peer_receiver.try_recv().unwrap();
+        assert_eq!(region_id, 42);
+        match *msg {
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch,
+                split_keys,
+                callback,
+                source,
+            }) => {
+                assert_eq!(region_epoch, epoch);
+                assert_eq!(split_keys, vec![b"k".to_vec()]);
+                assert!(matches!(callback, Callback::None));
+                assert_eq!(source, SplitSource::Load);
+            }
+            _ => panic!("unexpected peer message"),
+        }
+
+        drop(peer_receiver);
+        assert!(!router.ask_load_split(42, epoch, Key::from_encoded(b"k".to_vec())));
     }
 }

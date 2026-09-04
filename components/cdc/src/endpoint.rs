@@ -7,12 +7,11 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
-use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
 use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
@@ -25,6 +24,7 @@ use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
         DuplicateRequest as ErrorDuplicateRequest, Error as EventError, ResolvedTs,
+        ScanPriority as CdcpbScanPriority,
     },
     kvrpcpb::ApiVersion,
     metapb::Region,
@@ -42,6 +42,7 @@ use tikv::{
 use tikv_util::{
     debug, defer, error, impl_display_as_debug, info,
     memory::MemoryQuota,
+    metrics::{ServerIsBusyType, new_server_is_busy},
     mpsc::bounded,
     slow_log,
     sys::thread::ThreadBuildWrapper,
@@ -50,10 +51,7 @@ use tikv_util::{
     warn,
     worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler},
 };
-use tokio::{
-    runtime::{Builder, Runtime},
-    sync::Semaphore,
-};
+use tokio::runtime::{Builder, Runtime};
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
 use crate::{
@@ -63,10 +61,22 @@ use crate::{
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
+    scan_scheduler::{
+        DispatchBatch, DispatchedScanTask, ScanAdmissionPermit, ScanPermit, ScanPriority,
+        ScanScheduler, ScanSchedulerStats,
+    },
     service::{Conn, ConnId, RequestId},
 };
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
+
+fn incremental_scan_timeout(local_file_gc_lifetime: Duration) -> Duration {
+    local_file_gc_lifetime * 2 / 3
+}
+
+fn is_scan_cancelled(scan: &Initializer) -> bool {
+    scan.downstream_state.load() == DownstreamState::Stopped
+}
 
 fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
     for (cf, details) in statistics.details() {
@@ -77,6 +87,13 @@ fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
                     .inc_by(count as u64);
             }
         }
+    }
+}
+
+fn scan_priority_from_request(request: &ChangeDataRequest) -> ScanPriority {
+    match request.get_scan_priority() {
+        CdcpbScanPriority::ScanPriorityHigh => ScanPriority::High,
+        _ => ScanPriority::Low,
     }
 }
 
@@ -163,6 +180,80 @@ impl fmt::Debug for Deregister {
 
 type InitCallback = Box<dyn FnOnce() + Send>;
 
+/// Completion event sent from a scan worker back to the CDC endpoint.
+pub struct ScanCompletion {
+    permit: ScanPermit,
+    region_id: u64,
+    request_id: u64,
+}
+
+impl ScanCompletion {
+    fn new(permit: ScanPermit, region_id: u64, request_id: u64) -> Self {
+        Self {
+            permit,
+            region_id,
+            request_id,
+        }
+    }
+
+    fn slot_kind(&self) -> &'static str {
+        self.permit.slot_kind()
+    }
+
+    fn region_id(&self) -> u64 {
+        self.region_id
+    }
+
+    fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    fn into_permit(self) -> ScanPermit {
+        self.permit
+    }
+}
+
+struct ScanTaskCompletionGuard {
+    scheduler: Scheduler<Task>,
+    completion: Option<ScanCompletion>,
+    admission: Option<ScanAdmissionPermit>,
+}
+
+impl ScanTaskCompletionGuard {
+    fn new(
+        scheduler: Scheduler<Task>,
+        completion: ScanCompletion,
+        admission: ScanAdmissionPermit,
+    ) -> Self {
+        Self {
+            scheduler,
+            completion: Some(completion),
+            admission: Some(admission),
+        }
+    }
+}
+
+impl Drop for ScanTaskCompletionGuard {
+    fn drop(&mut self) {
+        // The endpoint must observe completion to release the scheduler slot,
+        // even when normal endpoint tasks already fill the pending queue or the
+        // scan worker unwinds before returning.
+        drop(self.admission.take());
+        let completion = self.completion.take().unwrap();
+        let region_id = completion.region_id();
+        let request_id = completion.request_id();
+        if let Err(e) = self
+            .scheduler
+            .schedule_force(Task::ScanFinished(completion))
+        {
+            warn!("cdc schedule scan finished failed";
+                "error" => ?e,
+                "region_id" => region_id,
+                "request_id" => request_id);
+        }
+    }
+}
+
 pub enum Validate {
     Region(u64, Box<dyn FnOnce(Option<&Delegate>) + Send>),
     OldValueCache(Box<dyn FnOnce(&OldValueCache) + Send>),
@@ -225,6 +316,7 @@ pub enum Task {
     TxnExtra(TxnExtra),
     Validate(Validate),
     ChangeConfig(ConfigChange),
+    ScanFinished(ScanCompletion),
 }
 
 impl_display_as_debug!(Task);
@@ -297,6 +389,12 @@ impl fmt::Debug for Task {
             Task::ChangeConfig(change) => de
                 .field("type", &"change_config")
                 .field("change", change)
+                .finish(),
+            Task::ScanFinished(ref completion) => de
+                .field("type", &"scan_finished")
+                .field("slot_kind", &completion.slot_kind())
+                .field("region_id", &completion.region_id())
+                .field("request_id", &completion.request_id())
                 .finish(),
         }
     }
@@ -448,17 +546,22 @@ pub struct Endpoint<T, S> {
 
     // Incremental scan stuffs.
     workers: Runtime,
-    scan_task_counter: Arc<AtomicIsize>,
-    scan_concurrency_semaphore: Arc<Semaphore>,
+    scan_scheduler: ScanScheduler<Initializer>,
+    /// Whether deregistration may have left stopped scans in the scheduler
+    /// queues.
+    ///
+    /// Full queue cleanup is batched and rate-limited by the metrics timer.
+    queued_scan_cleanup_pending: bool,
+    /// Whether a full queue cleanup may run before the next metrics timer tick.
+    scan_queue_cleanup_available: bool,
     scan_speed_limiter: Limiter,
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
     max_scan_batch_size: usize,
+    incremental_scan_timeout: Duration,
     sink_memory_quota: Arc<MemoryQuota>,
 
     old_value_cache: OldValueCache,
-
-    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
 
     // Metrics and logging.
     current_ts: TimeStamp,
@@ -483,7 +586,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         env: Arc<Environment>,
         security_mgr: Arc<SecurityManager>,
         sink_memory_quota: Arc<MemoryQuota>,
-        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+        local_file_gc_lifetime: Duration,
     ) -> Endpoint<T, S> {
         let workers = Builder::new_multi_thread()
             .thread_name("cdcwkr")
@@ -499,10 +602,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             .build()
             .unwrap();
 
-        // Initialized for the first time, subsequent adjustments will be made based on
-        // configuration updates.
-        let scan_concurrency_semaphore =
-            Arc::new(Semaphore::new(config.incremental_scan_concurrency));
+        let scan_scheduler = ScanScheduler::new(
+            config.incremental_scan_concurrency,
+            config.emergency_high_slots,
+            config.incremental_scan_concurrency_limit,
+            is_scan_cancelled,
+        );
         let old_value_cache = OldValueCache::new(config.old_value_cache_memory_quota);
         let scan_speed_limiter = Limiter::new(if config.incremental_scan_speed_limit.0 > 0 {
             config.incremental_scan_speed_limit.0 as f64
@@ -551,17 +656,17 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             api_version,
 
             workers,
-            scan_task_counter: Arc::default(),
-            scan_concurrency_semaphore,
+            scan_scheduler,
+            queued_scan_cleanup_pending: false,
+            scan_queue_cleanup_available: true,
             scan_speed_limiter,
             fetch_speed_limiter,
             max_scan_batch_bytes,
             max_scan_batch_size,
+            incremental_scan_timeout: incremental_scan_timeout(local_file_gc_lifetime),
             sink_memory_quota,
 
             old_value_cache,
-            causal_ts_provider,
-
             current_ts: TimeStamp::zero(),
             min_resolved_ts: TimeStamp::max(),
             min_ts_region_id: 0,
@@ -600,11 +705,18 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 .resize(self.config.old_value_cache_memory_quota);
         }
 
-        // Maybe the limit will be exceeded for a while after the concurrency becomes
+        // Maybe the limit will be exceeded for a while after concurrency becomes
         // smaller, but it is acceptable.
-        if change.contains_key("incremental_scan_concurrency") {
-            self.scan_concurrency_semaphore =
-                Arc::new(Semaphore::new(self.config.incremental_scan_concurrency))
+        if change.contains_key("incremental_scan_concurrency")
+            || change.contains_key("incremental_scan_concurrency_limit")
+            || change.contains_key("emergency_high_slots")
+        {
+            let tasks = self.scan_scheduler.reconfigure(
+                self.config.incremental_scan_concurrency,
+                self.config.emergency_high_slots,
+                self.config.incremental_scan_concurrency_limit,
+            );
+            self.dispatch_scan_tasks(tasks);
         }
 
         if change.contains_key("sink_memory_quota") {
@@ -633,6 +745,104 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         }
     }
 
+    fn flush_scan_scheduler_metrics(&self) {
+        let ScanSchedulerStats {
+            low_queued,
+            high_queued,
+            normal_running,
+            emergency_high_running,
+            ..
+        } = self.scan_scheduler.stats();
+        CDC_SCAN_SCHEDULER_LOW_QUEUE_LENGTH.set(low_queued as i64);
+        CDC_SCAN_SCHEDULER_HIGH_QUEUE_LENGTH.set(high_queued as i64);
+        CDC_SCAN_SCHEDULER_NORMAL_RUNNING.set(normal_running as i64);
+        CDC_SCAN_SCHEDULER_EMERGENCY_HIGH_RUNNING.set(emergency_high_running as i64);
+    }
+
+    fn dispatch_scan_tasks(&self, batch: DispatchBatch<Initializer>) {
+        if batch.cancelled > 0 {
+            CDC_SCAN_SCHEDULER_CANCELLED_TASKS
+                .with_label_values(&["dispatch_ready"])
+                .inc_by(batch.cancelled as u64);
+        }
+        for task in batch.tasks {
+            self.spawn_scan_task(task);
+        }
+        self.flush_scan_scheduler_metrics();
+    }
+
+    fn spawn_scan_task(&self, task: DispatchedScanTask<Initializer>) {
+        let DispatchedScanTask {
+            payload,
+            priority,
+            queue_time,
+            permit,
+            admission,
+        } = task;
+        let region_id = payload.region_id;
+        let request_id = payload.request_id.0;
+        let slot_kind = permit.slot_kind();
+        CDC_SCAN_SCHEDULER_DISPATCH_LATENCY_HISTOGRAM
+            .with_label_values(&[priority.as_str(), slot_kind])
+            .observe(queue_time.as_secs_f64());
+
+        let scheduler = self.scheduler.clone();
+        let cdc_handle = self.cdc_handle.clone();
+        let completion = ScanCompletion::new(permit, region_id, request_id);
+        let completion_guard = ScanTaskCompletionGuard::new(scheduler, completion, admission);
+        self.workers.spawn(async move {
+            let mut init = payload;
+            let _completion_guard = completion_guard;
+            CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
+            match init.initialize(cdc_handle).await {
+                Ok(()) => {
+                    CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
+                }
+                Err(e) => {
+                    CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
+                    warn!("cdc initialize fail: {}", e; "request_id" => ?init.request_id,
+                        "region_id" => region_id, "conn_id" => ?init.conn_id);
+                    init.deregister_downstream(e);
+                }
+            }
+        });
+    }
+
+    fn on_scan_finished(&mut self, completion: ScanCompletion) {
+        let slot_kind = completion.slot_kind();
+        let region_id = completion.region_id();
+        let request_id = completion.request_id();
+        let tasks = self.scan_scheduler.complete(completion.into_permit());
+        self.dispatch_scan_tasks(tasks);
+        debug!("cdc scan finished";
+            "slot_kind" => slot_kind,
+            "region_id" => region_id,
+            "request_id" => request_id);
+    }
+
+    fn release_stopped_queued_scan_tasks(&mut self) {
+        if !self.queued_scan_cleanup_pending || !self.scan_queue_cleanup_available {
+            return;
+        }
+
+        // Deregistration marks downstreams stopped before their queued scans
+        // run. Batch their removal to avoid repeatedly scanning the full queues
+        // during a deregistration storm.
+        self.scan_queue_cleanup_available = false;
+        let stopped_task_count = self.scan_scheduler.remove_cancelled_queued();
+        self.queued_scan_cleanup_pending = false;
+        if stopped_task_count == 0 {
+            return;
+        }
+
+        CDC_SCAN_SCHEDULER_CANCELLED_TASKS
+            .with_label_values(&["batch_cleanup"])
+            .inc_by(stopped_task_count as u64);
+        info!("cdc remove stopped queued scan tasks";
+            "count" => stopped_task_count);
+        self.flush_scan_scheduler_metrics();
+    }
+
     pub fn set_max_scan_batch_size(&mut self, max_scan_batch_size: usize) {
         self.max_scan_batch_size = max_scan_batch_size;
     }
@@ -642,16 +852,20 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         region_id: u64,
         downstream_id: DownstreamId,
         err: Option<Error>,
-    ) {
+    ) -> bool {
         let mut delegate = match self.capture_regions.entry(region_id) {
-            HashMapEntry::Vacant(_) => return,
+            HashMapEntry::Vacant(_) => return false,
             HashMapEntry::Occupied(x) => x,
         };
-        if delegate.get_mut().unsubscribe(downstream_id, err) {
+        let result = delegate
+            .get_mut()
+            .unsubscribe_with_scan_cleanup(downstream_id, err);
+        if result.delegate_empty {
             let observe_id = delegate.get().handle.id;
             delegate.remove();
             self.deregister_observe(region_id, observe_id);
         }
+        result.may_have_queued_scan
     }
 
     fn deregister_observe(&mut self, region_id: u64, observe_id: ObserveId) {
@@ -667,11 +881,13 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
     fn on_deregister(&mut self, deregister: Deregister) {
         info!("cdc deregister"; "deregister" => ?deregister);
         fail_point!("cdc_before_handle_deregister", |_| {});
+        let mut may_have_queued_scan = false;
         match deregister {
             Deregister::Conn(conn_id) => {
                 if let Some(conn) = self.connections.remove(&conn_id) {
                     conn.iter_downstreams(|_, region_id, downstream_id, _| {
-                        self.deregister_downstream(region_id, downstream_id, None);
+                        may_have_queued_scan |=
+                            self.deregister_downstream(region_id, downstream_id, None);
                     });
                     CDC_CONNECTION_COUNT.dec();
                     info!("cdc connection deregistered"; "conn_id" => ?conn_id);
@@ -684,7 +900,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 if let Some(conn) = self.connections.get_mut(&conn_id) {
                     for (region_id, downstream) in conn.unsubscribe_request(request_id) {
                         let err = Some(Error::Other("region not found".into()));
-                        self.deregister_downstream(region_id, downstream, err);
+                        may_have_queued_scan |=
+                            self.deregister_downstream(region_id, downstream, err);
                     }
                 }
             }
@@ -696,7 +913,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 if let Some(conn) = self.connections.get_mut(&conn_id) {
                     if let Some(downstream) = conn.unsubscribe(request_id, region_id) {
                         let err = Some(Error::Other("region not found".into()));
-                        self.deregister_downstream(region_id, downstream, err);
+                        may_have_queued_scan |=
+                            self.deregister_downstream(region_id, downstream, err);
                     }
                 }
             }
@@ -715,7 +933,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     // To avoid ABA problem, we must check the unique DownstreamId.
                     if new_downstream_id == downstream_id {
                         conn.unsubscribe(request_id, region_id);
-                        self.deregister_downstream(region_id, downstream_id, err);
+                        may_have_queued_scan |=
+                            self.deregister_downstream(region_id, downstream_id, err);
                     }
                 }
             }
@@ -734,7 +953,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                         x.remove()
                     }
                 };
-                delegate.stop(err);
+                may_have_queued_scan = delegate.stop_with_scan_cleanup(err);
                 for downstream in delegate.downstreams() {
                     let request_id = downstream.req_id;
                     for conn in &mut self.connections.values_mut() {
@@ -744,6 +963,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 self.deregister_observe(region_id, delegate.handle.id);
             }
         }
+        self.queued_scan_cleanup_pending |= may_have_queued_scan;
     }
 
     pub fn on_register(&mut self, mut request: ChangeDataRequest, mut downstream: Downstream) {
@@ -754,6 +974,11 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let conn_id = downstream.conn_id;
         let downstream_id = downstream.id;
         let downstream_state = downstream.get_state();
+        let scan_priority = scan_priority_from_request(&request);
+
+        if !self.scan_scheduler.can_admit(scan_priority) && self.queued_scan_cleanup_pending {
+            self.release_stopped_queued_scan_tasks();
+        }
 
         // The connection can be deregistered by some internal errors. Clients will
         // always be notified by closing the GRPC server stream, so it's OK to drop
@@ -784,23 +1009,26 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             return;
         }
 
-        let scan_task_counter = self.scan_task_counter.clone();
-        let scan_task_count = scan_task_counter.fetch_add(1, Ordering::Relaxed);
-        let release_scan_task_counter = tikv_util::DeferContext::new(move || {
-            scan_task_counter.fetch_sub(1, Ordering::Relaxed);
-        });
-        if scan_task_count >= self.config.incremental_scan_concurrency_limit as isize {
+        if !self.scan_scheduler.can_admit(scan_priority) {
+            let scan_task_count = self.scan_scheduler.stats().admitted();
+            let scan_task_limit = self.scan_scheduler.admission_limit(scan_priority);
             debug!("cdc rejects registration, too many scan tasks";
                 "region_id" => region_id,
                 "conn_id" => ?conn_id,
                 "req_id" => ?request_id,
+                "priority" => scan_priority.as_str(),
                 "scan_task_count" => scan_task_count,
+                "scan_task_limit" => scan_task_limit,
                 "incremental_scan_concurrency_limit" => self.config.incremental_scan_concurrency_limit,
+                "emergency_high_slots" => self.config.emergency_high_slots,
             );
             // To avoid OOM (e.g., https://github.com/tikv/tikv/issues/16035),
             // TiKV needs to reject and return error immediately.
             let mut err_event = EventError::default();
-            err_event.mut_server_is_busy().reason = "too many pending incremental scans".to_owned();
+            err_event.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CdcIncrementalScan,
+                "too many pending incremental scans",
+            ));
             let _ = downstream.sink_error_event(region_id, err_event);
             return;
         }
@@ -875,7 +1103,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             );
         };
 
-        let mut init = Initializer {
+        let init = Initializer {
             region_id,
             conn_id,
             request_id,
@@ -891,35 +1119,22 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
             sched,
             sink: conn.get_sink().clone(),
-            concurrency_semaphore: self.scan_concurrency_semaphore.clone(),
 
             scan_speed_limiter: self.scan_speed_limiter.clone(),
             fetch_speed_limiter: self.fetch_speed_limiter.clone(),
             max_scan_batch_bytes: self.max_scan_batch_bytes,
             max_scan_batch_size: self.max_scan_batch_size,
+            incremental_scan_timeout: self.incremental_scan_timeout,
 
             ts_filter_ratio: self.config.incremental_scan_ts_filter_ratio,
             filter_loop,
         };
 
-        let cdc_handle = self.cdc_handle.clone();
-        self.workers.spawn(async move {
-            CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
-            match init.initialize(cdc_handle).await {
-                Ok(()) => {
-                    CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
-                }
-                Err(e) => {
-                    CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
-                    warn!("cdc initialize fail: {}", e; "request_id" => ?init.request_id,
-                        "region_id" => region_id, "conn_id" => ?init.conn_id);
-                    init.deregister_downstream(e)
-                }
-            }
-            drop(release_scan_task_counter);
-        });
-        info!("cdc register region"; "downstream_id" => ?downstream_id,
-            "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn.get_id());
+        let tasks = self.scan_scheduler.enqueue(scan_priority, init);
+        self.dispatch_scan_tasks(tasks);
+        info!("cdc register region"; "priority" => scan_priority.as_str(),
+            "downstream_id" => ?downstream_id, "region_id" => region_id,
+            "request_id" => ?request_id, "conn_id" => ?conn_id);
     }
 
     pub fn on_multi_batch(
@@ -1044,7 +1259,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let regions: Vec<u64> = self.capture_regions.keys().copied().collect();
         let cm: ConcurrencyManager = self.concurrency_manager.clone();
         let hibernate_regions_compatible = self.config.hibernate_regions_compatible;
-        let causal_ts_provider = self.causal_ts_provider.clone();
         // We use channel to deliver leader_resolver in async block.
         let (leader_resolver_tx, leader_resolver_rx) = bounded(1);
         let advance_ts_interval = self.resolved_ts_config.advance_ts_interval.0;
@@ -1052,15 +1266,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = match causal_ts_provider {
-                // TiKV API v2 is enabled when causal_ts_provider is Some.
-                // In this scenario, get TSO from causal_ts_provider to make sure that
-                // RawKV write requests will get larger TSO after this point.
-                // RawKV CDC's resolved_ts is guaranteed by ConcurrencyManager::global_min_lock_ts,
-                // which lock flying keys's ts in raw put and delete interfaces in `Storage`.
-                Some(provider) => provider.async_get_ts().await.unwrap_or_default(),
-                None => pd_client.get_tso().await.unwrap_or_default(),
-            };
+            let min_ts_pd = pd_client.get_tso().await.unwrap_or_default();
             let mut min_ts = min_ts_pd;
 
             // Sync with concurrency manager so that it can work correctly when
@@ -1214,12 +1420,15 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 }
             },
             Task::ChangeConfig(change) => self.on_change_cfg(change),
+            Task::ScanFinished(completion) => self.on_scan_finished(completion),
         }
     }
 }
 
 impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer for Endpoint<T, S> {
     fn on_timeout(&mut self) {
+        self.scan_queue_cleanup_available = true;
+        self.release_stopped_queued_scan_tasks();
         CDC_CAPTURED_REGION_COUNT.set(self.capture_regions.len() as i64);
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["unresolved"])
@@ -1227,6 +1436,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer for En
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["resolved"])
             .set(self.resolved_region_count as _);
+        self.flush_scan_scheduler_metrics();
 
         if self.min_resolved_ts != TimeStamp::max() {
             CDC_MIN_RESOLVED_TS_REGION.set(self.min_ts_region_id as i64);
@@ -1293,7 +1503,6 @@ pub mod tests {
         sync::{Arc, Mutex},
     };
 
-    use engine_rocks::RocksEngine;
     use futures::executor::block_on;
     use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
     use kvproto::{
@@ -1308,6 +1517,7 @@ pub mod tests {
     };
     use test_pd_client::TestPdClient;
     use tikv::server::DEFAULT_CLUSTER_ID;
+    use tikv_kv::BTreeEngine;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
         worker::{ReceiverWrapper, dummy_scheduler},
@@ -1396,6 +1606,19 @@ pub mod tests {
             let readers = store_meta.readers.pin();
             readers.insert(region_id, Arc::new(ReadDelegate::mock(region_id)));
         }
+
+        fn recv_task_draining_scan_finished(&mut self, timeout: Duration) -> Task {
+            loop {
+                let task = self.task_rx.recv_timeout(timeout).unwrap().unwrap();
+                if matches!(task, Task::ScanFinished(_)) {
+                    // Tests drive the endpoint manually while scan workers still
+                    // enqueue cleanup tasks through the scheduler.
+                    self.run(task);
+                    continue;
+                }
+                return task;
+            }
+        }
     }
 
     impl Deref for TestEndpointSuite {
@@ -1413,17 +1636,22 @@ pub mod tests {
 
     fn mock_endpoint(
         cfg: &CdcConfig,
-        engine: Option<RocksEngine>,
+        engine: Option<BTreeEngine>,
         api_version: ApiVersion,
     ) -> TestEndpointSuite {
-        mock_endpoint_with_ts_provider(cfg, engine, api_version, None)
+        mock_endpoint_with_pd_client(
+            cfg,
+            engine,
+            api_version,
+            Arc::new(TestPdClient::new(0, true)),
+        )
     }
 
-    fn mock_endpoint_with_ts_provider(
+    fn mock_endpoint_with_pd_client(
         cfg: &CdcConfig,
-        _engine: Option<RocksEngine>,
+        _engine: Option<BTreeEngine>,
         api_version: ApiVersion,
-        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+        pd_client: Arc<TestPdClient>,
     ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
         let (raft_tx, raft_rx) = rfstore::raft_router_peer_channel(0);
@@ -1433,7 +1661,6 @@ pub mod tests {
         let mut store_meta = StoreMeta::new(0);
         store_meta.store_id = Some(1);
 
-        let pd_client = Arc::new(TestPdClient::new(0, true));
         let env = Arc::new(Environment::new(1));
         let region_read_progress = store_meta.region_read_progress.clone();
         let security_mgr = Arc::new(SecurityManager::default());
@@ -1463,7 +1690,7 @@ pub mod tests {
             env,
             security_mgr,
             memory_quota,
-            causal_ts_provider,
+            rfstore::store::Config::default().local_file_gc_timeout.0,
         );
 
         TestEndpointSuite {
@@ -1475,6 +1702,61 @@ pub mod tests {
             leader_resolver: Some(leader_resolver),
             kv_engine,
         }
+    }
+
+    #[test]
+    fn test_scan_priority_from_request() {
+        let mut request = ChangeDataRequest::default();
+        assert_eq!(scan_priority_from_request(&request), ScanPriority::Low);
+
+        request.set_scan_priority(CdcpbScanPriority::ScanPriorityLow);
+        assert_eq!(scan_priority_from_request(&request), ScanPriority::Low);
+
+        request.set_scan_priority(CdcpbScanPriority::ScanPriorityHigh);
+        assert_eq!(scan_priority_from_request(&request), ScanPriority::High);
+    }
+
+    #[test]
+    fn test_scan_task_completion_guard_returns_permit() {
+        let (scheduler, mut task_rx) = dummy_scheduler();
+        let mut scan_scheduler = ScanScheduler::new(1, 0, 1, |_| false);
+        let mut tasks = scan_scheduler.enqueue(ScanPriority::Low, ()).tasks;
+        let DispatchedScanTask {
+            permit, admission, ..
+        } = tasks.pop().unwrap();
+
+        let guard =
+            ScanTaskCompletionGuard::new(scheduler, ScanCompletion::new(permit, 11, 22), admission);
+        drop(guard);
+        assert_eq!(scan_scheduler.stats().admitted(), 0);
+
+        match task_rx
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .unwrap()
+        {
+            Task::ScanFinished(completion) => {
+                assert_eq!(completion.slot_kind(), "normal");
+                assert_eq!(completion.region_id(), 11);
+                assert_eq!(completion.request_id(), 22);
+                assert!(
+                    scan_scheduler
+                        .complete(completion.into_permit())
+                        .tasks
+                        .is_empty()
+                );
+                assert_eq!(scan_scheduler.stats().normal_running, 0);
+            }
+            other => panic!("unexpected task {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_incremental_scan_timeout_uses_two_thirds_of_local_file_gc_lifetime() {
+        assert_eq!(
+            incremental_scan_timeout(Duration::from_secs(30)),
+            Duration::from_secs(20)
+        );
     }
 
     #[test]
@@ -1545,7 +1827,8 @@ pub mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 4);
-            assert_eq!(ep.scan_concurrency_semaphore.available_permits(), 4);
+            assert_eq!(ep.scan_scheduler.stats().normal_slots, 4);
+            assert_eq!(ep.scan_scheduler.stats().emergency_high_slots, 1);
 
             {
                 // Correct update.
@@ -1554,7 +1837,19 @@ pub mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 8);
-            assert_eq!(ep.scan_concurrency_semaphore.available_permits(), 8);
+            assert_eq!(ep.scan_scheduler.stats().normal_slots, 8);
+            assert_eq!(ep.scan_scheduler.stats().emergency_high_slots, 1);
+
+            {
+                // Disable the emergency slot without changing normal scan slots.
+                updated_cfg.emergency_high_slots = 0;
+            }
+            let diff = cfg.diff(&updated_cfg);
+            ep.run(Task::ChangeConfig(diff));
+            assert_eq!(ep.config.incremental_scan_concurrency, 8);
+            assert_eq!(ep.config.emergency_high_slots, 0);
+            assert_eq!(ep.scan_scheduler.stats().normal_slots, 8);
+            assert_eq!(ep.scan_scheduler.stats().emergency_high_slots, 0);
         }
 
         // Modify sink_memory_quota.
@@ -1773,11 +2068,8 @@ pub mod tests {
         });
         // Region 100 is inserted into capture_regions.
         assert_eq!(suite.endpoint.capture_regions.len(), 2);
-        let task = suite
-            .task_rx
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap();
-        match task.unwrap() {
+        let task = suite.recv_task_draining_scan_finished(Duration::from_millis(100));
+        match task {
             Task::Deregister(Deregister::Delegate { region_id, err, .. }) => {
                 assert_eq!(region_id, 100);
                 assert!(matches!(err, Error::Request(_)), "{:?}", err);
@@ -1810,8 +2102,8 @@ pub mod tests {
             let (rid, _) = suite.raft_rx.recv_timeout(timeout).unwrap();
             assert_eq!(rid, id);
             assert_eq!(suite.endpoint.capture_regions.len(), 3);
-            let task = suite.task_rx.recv_timeout(timeout).unwrap();
-            match task.unwrap() {
+            let task = suite.recv_task_draining_scan_finished(timeout);
+            match task {
                 Task::Deregister(Deregister::Downstream { region_id, err, .. }) => {
                     assert_eq!(region_id, id);
                     assert!(matches!(err, Some(Error::Other(_))), "{:?}", err);
@@ -1905,17 +2197,264 @@ pub mod tests {
     }
 
     #[test]
-    fn test_raw_causal_min_ts() {
+    fn test_high_scan_uses_emergency_admission_when_normal_limit_is_full() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            incremental_scan_concurrency: 1,
+            incremental_scan_concurrency_limit: 1,
+            emergency_high_slots: 1,
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+
+        // Pause scan workers so admitted tasks stay running from the scheduler's view.
+        suite.endpoint.workers = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+        suite.endpoint.workers.spawn(async move {
+            let _ = pause_rx.recv();
+        });
+
+        suite.add_region(1, 100);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
+        let mut rx = rx.drain();
+
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        let region_epoch = kvproto::metapb::RegionEpoch::default();
+        let mut low_req = ChangeDataRequest::default();
+        low_req.set_region_id(1);
+        low_req.set_request_id(1);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(1),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: low_req,
+            downstream,
+        });
+        assert_eq!(suite.endpoint.scan_scheduler.stats().normal_running, 1);
+
+        let mut high_req = ChangeDataRequest::default();
+        high_req.set_region_id(1);
+        high_req.set_request_id(2);
+        high_req.set_scan_priority(CdcpbScanPriority::ScanPriorityHigh);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch,
+            RequestId(2),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: high_req,
+            downstream,
+        });
+
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(
+            suite.endpoint.scan_scheduler.stats().emergency_high_running,
+            1
+        );
+        channel::recv_timeout(&mut rx, Duration::from_millis(100)).unwrap_err();
+
+        drop(pause_tx);
+    }
+
+    #[test]
+    fn test_stale_deregister_does_not_schedule_scan_cleanup() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, _rx) = channel::channel(ConnId::default(), 1, quota);
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        let request_id = RequestId(1);
+        let current_downstream_id = DownstreamId::new();
+        suite
+            .endpoint
+            .connections
+            .get_mut(&conn_id)
+            .unwrap()
+            .subscribe(
+                request_id,
+                1,
+                current_downstream_id,
+                Arc::new(AtomicCell::new(DownstreamState::Uninitialized)),
+            );
+
+        suite.run(Task::Deregister(Deregister::Downstream {
+            conn_id,
+            request_id,
+            region_id: 1,
+            downstream_id: DownstreamId::new(),
+            err: None,
+        }));
+
+        assert!(!suite.endpoint.queued_scan_cleanup_pending);
+    }
+
+    #[test]
+    fn test_stopped_queued_scan_cleanup_releases_admission() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            incremental_scan_concurrency: 1,
+            incremental_scan_concurrency_limit: 2,
+            emergency_high_slots: 0,
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+
+        // Pause scan workers so the second registration remains queued.
+        suite.endpoint.workers = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+        suite.endpoint.workers.spawn(async move {
+            let _ = pause_rx.recv();
+        });
+
+        suite.add_region(1, 100);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, _rx) = channel::channel(ConnId::default(), 1, quota);
+
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        let region_epoch = kvproto::metapb::RegionEpoch::default();
+        for request_id in [1, 2] {
+            let mut req = ChangeDataRequest::default();
+            req.set_region_id(1);
+            req.set_request_id(request_id);
+            let downstream = Downstream::new(
+                "".to_string(),
+                region_epoch.clone(),
+                RequestId(request_id),
+                conn_id,
+                false,
+                ObservedRange::default(),
+            );
+            suite.run(Task::Register {
+                request: req,
+                downstream,
+            });
+        }
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+
+        suite.run(Task::Deregister(Deregister::Region {
+            conn_id,
+            request_id: RequestId(2),
+            region_id: 1,
+        }));
+        assert!(suite.endpoint.queued_scan_cleanup_pending);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);
+
+        suite.endpoint.on_timeout();
+        assert!(!suite.endpoint.queued_scan_cleanup_pending);
+        assert!(!suite.endpoint.scan_queue_cleanup_available);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 1);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 0);
+
+        let mut req = ChangeDataRequest::default();
+        req.set_region_id(1);
+        req.set_request_id(2);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(2),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req,
+            downstream,
+        });
+        suite.run(Task::Deregister(Deregister::Region {
+            conn_id,
+            request_id: RequestId(2),
+            region_id: 1,
+        }));
+        assert!(suite.endpoint.queued_scan_cleanup_pending);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);
+
+        let mut req = ChangeDataRequest::default();
+        req.set_region_id(1);
+        req.set_request_id(3);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(3),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req,
+            downstream,
+        });
+        assert!(suite.endpoint.queued_scan_cleanup_pending);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);
+
+        suite.endpoint.on_timeout();
+        assert!(!suite.endpoint.queued_scan_cleanup_pending);
+        assert!(!suite.endpoint.scan_queue_cleanup_available);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 1);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 0);
+
+        let mut req = ChangeDataRequest::default();
+        req.set_region_id(1);
+        req.set_request_id(3);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch,
+            RequestId(3),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req,
+            downstream,
+        });
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().normal_running, 1);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);
+
+        drop(pause_tx);
+    }
+
+    #[test]
+    fn test_min_ts_uses_pd_tso() {
         let sleep_interval = Duration::from_secs(1);
         let cfg = CdcConfig {
             min_ts_interval: ReadableDuration(sleep_interval),
             ..Default::default()
         };
-        let ts_provider: Arc<CausalTsProviderImpl> =
-            Arc::new(causal_ts::tests::TestProvider::default().into());
-        let start_ts = block_on(ts_provider.async_get_ts()).unwrap();
-        let mut suite =
-            mock_endpoint_with_ts_provider(&cfg, None, ApiVersion::V2, Some(ts_provider.clone()));
+        let pd_client = Arc::new(TestPdClient::new(0, true));
+        pd_client.set_tso(TimeStamp::compose(1 << 45, 0));
+        let start_ts = block_on(pd_client.get_tso()).unwrap();
+        let mut suite = mock_endpoint_with_pd_client(&cfg, None, ApiVersion::V2, pd_client.clone());
         let leader_resolver = suite.leader_resolver.take().unwrap();
         suite.run(Task::RegisterMinTsEvent {
             leader_resolver,
@@ -1926,7 +2465,7 @@ pub mod tests {
             .recv_timeout(Duration::from_millis(1500))
             .unwrap()
             .unwrap();
-        let end_ts = block_on(ts_provider.async_get_ts()).unwrap();
+        let end_ts = block_on(pd_client.get_tso()).unwrap();
         assert!(end_ts.into_inner() > start_ts.next().into_inner()); // may trigger more than once.
     }
 

@@ -125,6 +125,13 @@ pub fn timespec_to_ns(t: Timespec) -> u64 {
     (t.sec as u64) * NANOSECONDS_PER_SECOND + t.nsec as u64
 }
 
+/// Returns the current raw monotonic time in milliseconds, reserving zero for
+/// uninitialized progress timestamps.
+#[inline]
+pub fn monotonic_raw_now_millis() -> u64 {
+    (timespec_to_ns(monotonic_raw_now()) / NANOSECONDS_PER_MILLISECOND).max(1)
+}
+
 #[inline]
 pub fn get_time() -> Timespec {
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -161,6 +168,21 @@ impl InstantExt for std::time::Instant {
     #[inline]
     fn saturating_elapsed(&self) -> Duration {
         std::time::Instant::now().saturating_duration_since(*self)
+    }
+}
+
+/// Lazily samples one standard monotonic instant for a cooperative safe point.
+///
+/// A safe point can pass the same value to independent wall-time and fair-CPU
+/// checks so that active checks share one clock read, while inactive checks do
+/// not read the clock at all.
+#[derive(Debug, Default)]
+pub struct LazyInstant(Option<std::time::Instant>);
+
+impl LazyInstant {
+    #[inline]
+    pub(crate) fn now(&mut self) -> std::time::Instant {
+        *self.0.get_or_insert_with(std::time::Instant::now)
     }
 }
 
