@@ -218,6 +218,8 @@ impl Tikv for CopService {
                 mem_limiter,
             )
             .await;
+            drop(mem_table_data);
+            drop(snapshot_data);
             if let Err(err) = snap_access_res.as_ref() {
                 if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
                     REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
