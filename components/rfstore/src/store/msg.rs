@@ -292,7 +292,7 @@ pub enum StoreMsg {
     },
     ExportCommittedLogs {
         regions: Vec<super::CommittedLogBackupRegion>,
-        callback: Box<dyn FnOnce(crate::Result<Vec<rfenginepb::RegionExportState>>) + Send>,
+        callback: Box<dyn FnOnce(crate::Result<Vec<rfenginepb::RegionExport>>) + Send>,
     },
     ApplyResult {
         region_id: u64,
@@ -873,8 +873,8 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::RaftLogExportState { peer_id, state, .. } => {
                 write!(
                     fmt,
-                    "propagate raft log export state {} peer {}",
-                    state.region_id, peer_id
+                    "propagate raft log export state through {} for peer {}",
+                    state.exported_index, peer_id
                 )
             }
         }

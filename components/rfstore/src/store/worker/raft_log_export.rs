@@ -1,6 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
     convert::TryFrom,
     fmt::{Display, Formatter},
@@ -188,10 +189,8 @@ pub fn restore_entry(record: &RaftEntryRecord) -> Entry {
 }
 
 fn baseline_from_snapshot(snapshot_data: Bytes) -> Result<RaftLogBaseline> {
-    let (region, change_set) = decode_snap_data(&snapshot_data)?;
+    let (_, change_set) = decode_snap_data(&snapshot_data)?;
     let mut baseline = RaftLogBaseline::new();
-    baseline.region_id = region.id;
-    baseline.epoch_version = region.get_region_epoch().version;
     baseline.index = change_set.get_snapshot().data_sequence;
     baseline.snapshot_data = snapshot_data.to_vec();
     Ok(baseline)
@@ -303,22 +302,48 @@ pub(crate) fn load_export_state(
     Ok(Some(state))
 }
 
-pub(crate) fn load_valid_export_state(
+pub(crate) fn load_ready_export_state(
     raft: &rfengine::RfEngine,
     peer_id: u64,
-    region: &kvproto::metapb::Region,
     min_index: u64,
 ) -> Option<RegionExportState> {
     load_export_state(raft, peer_id)
         .ok()
         .flatten()
-        .filter(|state| export_state_is_valid(state, region, min_index))
+        .filter(|state| export_state_is_ready(state, min_index))
 }
 
 pub(crate) type RaftLogExportScheduler = Scheduler<RaftLogExportTask>;
 
 #[derive(Clone)]
+struct ExportRegion {
+    id: u64,
+    epoch_version: u64,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+}
+
+impl ExportRegion {
+    fn new(region: &kvproto::metapb::Region) -> Self {
+        Self {
+            id: region.id,
+            epoch_version: region.get_region_epoch().version,
+            start_key: region.start_key.clone(),
+            end_key: region.end_key.clone(),
+        }
+    }
+
+    fn matches(&self, region: &kvproto::metapb::Region) -> bool {
+        self.id == region.id
+            && self.epoch_version == region.get_region_epoch().version
+            && self.start_key == region.start_key
+            && self.end_key == region.end_key
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct RegionExportProgress {
+    region: ExportRegion,
     peer_id: u64,
     state: RegionExportState,
     baseline_staged: bool,
@@ -334,10 +359,16 @@ impl RegionExportProgress {
     ) -> Result<Self> {
         let loaded = load_export_state(raft, peer_id)?;
         let state = match loaded {
-            Some(state) if export_state_is_valid(&state, region, truncated_index) => state,
-            _ => invalid_state(region, truncated_index),
+            Some(state)
+                if export_state_is_valid(&state)
+                    && (!state.has_baseline() || baseline_restores_region(&state, region)) =>
+            {
+                state
+            }
+            _ => invalid_state(truncated_index),
         };
         Ok(Self {
+            region: ExportRegion::new(region),
             peer_id,
             state,
             baseline_staged: false,
@@ -351,9 +382,9 @@ impl RegionExportProgress {
         region: &kvproto::metapb::Region,
         truncated_index: u64,
     ) -> bool {
-        self.peer_id == peer_id
+        self.region.matches(region)
+            && self.peer_id == peer_id
             && self.state.exported_index >= truncated_index
-            && export_state_matches_region(&self.state, region)
     }
 
     fn has_baseline(&self) -> bool {
@@ -366,8 +397,8 @@ impl RegionExportProgress {
         })
     }
 
-    fn stage_baseline(&mut self, region: &kvproto::metapb::Region, baseline: RaftLogBaseline) {
-        self.state = invalid_state(region, baseline.index);
+    fn stage_baseline(&mut self, baseline: RaftLogBaseline) {
+        self.state = invalid_state(baseline.index);
         self.state.set_baseline(baseline);
         self.baseline_staged = true;
     }
@@ -466,8 +497,7 @@ impl ProgressBuffer {
                     "progress_peer_id" => progress.peer_id,
                     "target_index" => advance.commit_index,
                     "exported_index" => progress.state.exported_index,
-                    "truncated_index" => truncated_index,
-                    "matches_region" => export_state_matches_region(&progress.state, region));
+                    "truncated_index" => truncated_index);
                 self.remove_region(advance.region_id);
             }
         }
@@ -481,7 +511,7 @@ impl ProgressBuffer {
 
     fn stage_baseline(&mut self, region: &kvproto::metapb::Region, baseline: RaftLogBaseline) {
         let buffered = self.regions.get_mut(&region.id).unwrap();
-        buffered.progress.stage_baseline(region, baseline);
+        buffered.progress.stage_baseline(baseline);
     }
 
     fn stage_entries(
@@ -552,11 +582,10 @@ impl ProgressBuffer {
     fn inherit_published_state(&mut self, published: &RegionExportProgress) {
         let Some(progress) = self
             .regions
-            .get_mut(&published.state.region_id)
+            .get_mut(&published.region.id)
             .map(|buffered| &mut buffered.progress)
             .filter(|progress| {
                 progress.peer_id == published.peer_id
-                    && export_state_matches_state(&progress.state, &published.state)
                     && progress.state.get_baseline().index == published.state.get_baseline().index
                     && progress.state.exported_index >= published.state.exported_index
             })
@@ -570,21 +599,23 @@ impl ProgressBuffer {
     fn discard_rejected_state(&mut self, rejected: &RegionExportProgress) {
         let should_discard = self
             .regions
-            .get(&rejected.state.region_id)
+            .get(&rejected.region.id)
             .is_some_and(|buffered| {
                 let progress = &buffered.progress;
                 progress.peer_id == rejected.peer_id
-                    && export_state_matches_state(&progress.state, &rejected.state)
                     && progress.state.get_baseline().index == rejected.state.get_baseline().index
             });
         if !should_discard {
             return;
         }
-        self.remove_region(rejected.state.region_id);
+        self.remove_region(rejected.region.id);
     }
 
-    fn rotate_baseline(&mut self, baseline: RaftLogBaseline) -> Option<(u64, RegionExportState)> {
-        let region_id = baseline.region_id;
+    fn rotate_baseline(
+        &mut self,
+        region_id: u64,
+        baseline: RaftLogBaseline,
+    ) -> Option<(u64, RegionExportState)> {
         let buffered = self.regions.get_mut(&region_id).unwrap();
         if buffered.progress.estimated_size != 0
             || buffered.progress.state.exported_index < baseline.index
@@ -653,6 +684,7 @@ impl StagedSegmentState {
                 state.end_segment_id = segment_id;
             }
             completed.push(RegionExportProgress {
+                region: staged.region.clone(),
                 peer_id: staged.peer_id,
                 state,
                 baseline_staged: false,
@@ -663,52 +695,103 @@ impl StagedSegmentState {
     }
 }
 
-fn export_state_matches_region(
+/// Returns whether the baseline snapshot can initialize the requested Region.
+/// This is a backup/export eligibility check, not part of the CvRDT join.
+pub(crate) fn baseline_restores_region(
     state: &RegionExportState,
     region: &kvproto::metapb::Region,
 ) -> bool {
-    state.region_id == region.id
-        && state.epoch_version == region.get_region_epoch().version
-        && state.start_key == region.start_key
-        && state.end_key == region.end_key
-}
-
-fn export_state_matches_state(left: &RegionExportState, right: &RegionExportState) -> bool {
-    left.region_id == right.region_id
-        && left.epoch_version == right.epoch_version
-        && left.start_key == right.start_key
-        && left.end_key == right.end_key
-}
-
-pub(crate) fn export_state_is_valid(
-    state: &RegionExportState,
-    region: &kvproto::metapb::Region,
-    min_index: u64,
-) -> bool {
-    let baseline = state.get_baseline();
-    let segment_range_is_valid = if state.base_segment_id == 0 {
-        state.end_segment_id == 0 && state.exported_index == baseline.index
-    } else {
-        state.end_segment_id >= state.base_segment_id
+    let Some(baseline) = state.baseline.as_ref() else {
+        return false;
     };
-    state.has_baseline()
-        && baseline.region_id == state.region_id
-        && baseline.epoch_version == state.epoch_version
-        && baseline.index <= state.exported_index
-        && segment_range_is_valid
-        && state.exported_index >= min_index
-        && export_state_matches_region(state, region)
+    let Ok((baseline_region, _)) = decode_snap_data(&baseline.snapshot_data) else {
+        return false;
+    };
+    baseline_region.id == region.id
+        && baseline_region.get_region_epoch().version == region.get_region_epoch().version
+        && baseline_region.start_key == region.start_key
+        && baseline_region.end_key == region.end_key
+}
+
+fn export_state_body_cmp(left: &RegionExportState, right: &RegionExportState) -> Result<Ordering> {
+    let progress_ordering = left
+        .exported_index
+        .cmp(&right.exported_index)
+        .then_with(|| {
+            let left_baseline_index = left
+                .baseline
+                .as_ref()
+                .map_or(left.exported_index, |baseline| baseline.index);
+            let right_baseline_index = right
+                .baseline
+                .as_ref()
+                .map_or(right.exported_index, |baseline| baseline.index);
+            left_baseline_index.cmp(&right_baseline_index)
+        })
+        .then_with(|| left.has_baseline().cmp(&right.has_baseline()));
+    if progress_ordering != Ordering::Equal {
+        return Ok(progress_ordering);
+    }
+
+    // The remaining correctness-bearing fields are determined by the progress
+    // pair. Keep a deterministic fallback for equivalent artifacts so replicas
+    // still converge if they receive independently encoded states.
+    let mut left = left.clone();
+    let mut right = right.clone();
+    left.end_segment_id = 0;
+    right.end_segment_id = 0;
+    Ok(left.write_to_bytes()?.cmp(&right.write_to_bytes()?))
+}
+
+/// Joins two replicas of the same Raft group's committed-log export state.
+///
+/// A farther exported prefix wins. At the same prefix, a baseline-free state
+/// invalidates older baselines, while a baseline at that prefix supersedes the
+/// invalidation.
+/// `end_segment_id` is only an upper-bound filter and therefore grows
+/// independently of the selected state body.
+pub(crate) fn join_export_states(
+    left: &RegionExportState,
+    right: &RegionExportState,
+) -> Result<RegionExportState> {
+    let mut joined = match export_state_body_cmp(left, right)? {
+        Ordering::Less => right.clone(),
+        Ordering::Equal | Ordering::Greater => left.clone(),
+    };
+    joined.end_segment_id = left.end_segment_id.max(right.end_segment_id);
+    Ok(joined)
+}
+
+/// Returns whether an export state is structurally valid CvRDT state.
+pub(crate) fn export_state_is_valid(state: &RegionExportState) -> bool {
+    if !state.has_baseline() {
+        return true;
+    }
+    let baseline = state.get_baseline();
+    let segment_range_is_valid = if state.exported_index == baseline.index {
+        true
+    } else {
+        state.base_segment_id != 0 && state.end_segment_id >= state.base_segment_id
+    };
+    baseline.index <= state.exported_index && segment_range_is_valid
+}
+
+/// Returns whether a state can fence Raft-log GC or serve a backup through
+/// `min_index`.
+pub(crate) fn export_state_is_ready(state: &RegionExportState, min_index: u64) -> bool {
+    state.has_baseline() && export_state_is_valid(state) && state.exported_index >= min_index
 }
 
 pub(crate) fn write_export_state(
     wb: &mut rfengine::WriteBatch,
     peer_id: u64,
+    region: &kvproto::metapb::Region,
     state: &RegionExportState,
 ) -> Result<()> {
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&state.start_key).unwrap_or_default();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
     wb.set_state(
         peer_id,
-        state.region_id,
+        region.id,
         keyspace_id,
         RAFT_LOG_EXPORT_STATE_KEY,
         &state.write_to_bytes()?,
@@ -719,10 +802,11 @@ pub(crate) fn write_export_state(
 pub(crate) fn apply_export_state(
     raft: &rfengine::RfEngine,
     peer_id: u64,
+    region: &kvproto::metapb::Region,
     state: &RegionExportState,
 ) -> Result<()> {
     let mut wb = rfengine::WriteBatch::new();
-    write_export_state(&mut wb, peer_id, state)?;
+    write_export_state(&mut wb, peer_id, region, state)?;
     let timer = NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS.start_timer();
     raft.apply(&wb);
     timer.observe_duration();
@@ -882,10 +966,10 @@ impl RaftLogExportRunner {
         shard_meta: &ShardMeta,
     ) -> Result<()> {
         let baseline = Self::baseline_from_shard_meta(region, shard_meta)?;
-        if let Some((peer_id, state)) = self.progress_buffer.rotate_baseline(baseline) {
+        if let Some((peer_id, state)) = self.progress_buffer.rotate_baseline(region.id, baseline) {
             NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
             self.router.send_casual_msg(
-                state.region_id,
+                region.id,
                 CasualMessage::RaftLogExportState {
                     peer_id,
                     state,
@@ -1124,13 +1208,9 @@ fn region_from_shard_meta(shard_meta: &ShardMeta) -> kvproto::metapb::Region {
     region
 }
 
-fn invalid_state(region: &kvproto::metapb::Region, truncated_index: u64) -> RegionExportState {
+fn invalid_state(truncated_index: u64) -> RegionExportState {
     let mut state = RegionExportState::new();
-    state.region_id = region.id;
     state.exported_index = truncated_index;
-    state.epoch_version = region.get_region_epoch().version;
-    state.start_key = region.start_key.clone();
-    state.end_key = region.end_key.clone();
     state
 }
 
@@ -1187,7 +1267,7 @@ async fn install_published_states(
     for progress in completed {
         let (tx, rx) = tokio::sync::oneshot::channel();
         router.send_casual_msg(
-            progress.state.region_id,
+            progress.region.id,
             CasualMessage::RaftLogExportState {
                 peer_id: progress.peer_id,
                 state: progress.state.clone(),
@@ -1322,20 +1402,27 @@ mod tests {
 
     use super::*;
     use crate::store::{
-        RAFT_INIT_LOG_INDEX, peer_storage::write_engine_meta, tests::new_test_engines,
+        RAFT_INIT_LOG_INDEX,
+        peer_storage::{load_last_peer_state, write_engine_meta},
+        tests::new_test_engines,
     };
 
     fn test_router(raft: rfengine::RfEngine) -> RaftRouter {
         let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
         std::thread::spawn(move || {
-            while let Ok((_, message)) = peer_receiver.recv() {
+            while let Ok((region_id, message)) = peer_receiver.recv() {
                 if let crate::store::PeerMsg::CasualMessage(CasualMessage::RaftLogExportState {
                     peer_id,
                     state,
                     callback,
                 }) = *message
                 {
-                    callback(apply_export_state(&raft, peer_id, &state).is_ok());
+                    let applied = load_last_peer_state(&raft, peer_id).is_some_and(|local_state| {
+                        local_state.get_region().id == region_id
+                            && apply_export_state(&raft, peer_id, local_state.get_region(), &state)
+                                .is_ok()
+                    });
+                    callback(applied);
                 }
             }
         });
@@ -1452,9 +1539,20 @@ mod tests {
         decode_segment_data_file(&dfs.object(&key).unwrap(), data_file.compression_type).unwrap()
     }
 
-    fn buffered_region(peer_id: u64, state: RegionExportState, keyspace_id: u32) -> BufferedRegion {
+    fn buffered_region(
+        region_id: u64,
+        peer_id: u64,
+        state: RegionExportState,
+        keyspace_id: u32,
+    ) -> BufferedRegion {
         BufferedRegion::new(
             RegionExportProgress {
+                region: ExportRegion {
+                    id: region_id,
+                    epoch_version: 0,
+                    start_key: Vec::new(),
+                    end_key: Vec::new(),
+                },
                 peer_id,
                 state,
                 baseline_staged: false,
@@ -1462,6 +1560,76 @@ mod tests {
             },
             keyspace_id,
         )
+    }
+
+    fn test_export_state(
+        baseline_index: u64,
+        exported_index: u64,
+        end_segment_id: u64,
+        marker: u64,
+    ) -> RegionExportState {
+        let mut state = RegionExportState::new();
+        state.base_segment_id = marker;
+        state.end_segment_id = end_segment_id;
+        state.exported_index = exported_index;
+        state.estimated_entry_bytes_since_baseline = marker;
+        state.dependency_objects = vec![test_dependency(FileType::Sst, marker)].into();
+        let mut baseline = RaftLogBaseline::new();
+        baseline.index = baseline_index;
+        baseline.snapshot_data = marker.to_le_bytes().to_vec();
+        state.set_baseline(baseline);
+        state
+    }
+
+    #[test]
+    fn test_export_state_join_is_a_semilattice() {
+        let farther = test_export_state(5, 12, 12, 1);
+        let newer_baseline = test_export_state(8, 10, 20, 2);
+        let newest_baseline = test_export_state(9, 12, 18, 3);
+
+        let crossed = join_export_states(&farther, &newer_baseline).unwrap();
+        assert_eq!(crossed.get_baseline().index, 5);
+        assert_eq!(crossed.exported_index, 12);
+        assert_eq!(crossed.end_segment_id, 20);
+        assert_eq!(crossed.dependency_objects, farther.dependency_objects);
+
+        assert_eq!(
+            join_export_states(&farther, &newer_baseline).unwrap(),
+            join_export_states(&newer_baseline, &farther).unwrap()
+        );
+        assert_eq!(join_export_states(&farther, &farther).unwrap(), farther);
+
+        let left_associative = join_export_states(&crossed, &newest_baseline).unwrap();
+        let right_associative = join_export_states(
+            &farther,
+            &join_export_states(&newer_baseline, &newest_baseline).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(left_associative, right_associative);
+        assert_eq!(left_associative.get_baseline().index, 9);
+        assert_eq!(left_associative.exported_index, 12);
+        assert_eq!(left_associative.end_segment_id, 20);
+        assert_eq!(
+            left_associative.dependency_objects,
+            newest_baseline.dependency_objects
+        );
+    }
+
+    #[test]
+    fn test_baseline_free_state_is_valid_and_invalidates_older_baseline() {
+        let old_baseline = test_export_state(5, 12, 12, 1);
+        let mut invalidation = RegionExportState::new();
+        invalidation.exported_index = 12;
+
+        assert!(export_state_is_valid(&invalidation));
+        assert!(!export_state_is_ready(&invalidation, 0));
+        let invalidated = join_export_states(&old_baseline, &invalidation).unwrap();
+        assert!(!invalidated.has_baseline());
+
+        let replacement = test_export_state(12, 12, 10, 2);
+        let restored = join_export_states(&invalidated, &replacement).unwrap();
+        assert_eq!(restored.get_baseline().index, 12);
+        assert_eq!(restored.end_segment_id, 12);
     }
 
     #[test]
@@ -1540,16 +1708,14 @@ mod tests {
         let mut progress_buffer = ProgressBuffer::new(7);
 
         let mut baseline = RaftLogBaseline::new();
-        baseline.region_id = 1;
         baseline.index = 10;
         let mut first_region = Region::default();
         first_region.id = 1;
         let mut first_state = RegionExportState::new();
-        first_state.region_id = 1;
         first_state.exported_index = 10;
         progress_buffer
             .regions
-            .insert(first_state.region_id, buffered_region(11, first_state, 10));
+            .insert(1, buffered_region(1, 11, first_state, 10));
         progress_buffer.stage_baseline(&first_region, baseline);
 
         let mut first_entry = Entry::default();
@@ -1564,21 +1730,18 @@ mod tests {
         );
 
         let mut second_state = RegionExportState::new();
-        second_state.region_id = 2;
         second_state.base_segment_id = 8;
         let mut second_baseline = RaftLogBaseline::new();
-        second_baseline.region_id = 2;
         second_baseline.index = 19;
         second_state.set_baseline(second_baseline);
         let mut second_entry = Entry::default();
         second_entry.index = 20;
-        let second_record = record_entry(second_state.region_id, &second_entry);
+        let second_record = record_entry(2, &second_entry);
         let second_entry_bytes = u64::from(second_record.compute_size());
         second_state.exported_index = second_entry.index;
-        progress_buffer.regions.insert(
-            second_state.region_id,
-            buffered_region(22, second_state, 20),
-        );
+        progress_buffer
+            .regions
+            .insert(2, buffered_region(2, 22, second_state, 20));
         progress_buffer.stage_entries(2, vec![second_record], second_entry.index, Vec::new());
 
         assert_eq!(
@@ -1619,7 +1782,7 @@ mod tests {
             .into_iter()
             .map(|completed| {
                 (
-                    completed.state.region_id,
+                    completed.region.id,
                     completed.peer_id,
                     completed.state.base_segment_id,
                     completed.state.end_segment_id,
@@ -1642,13 +1805,11 @@ mod tests {
     fn test_rotate_baseline_requires_published_export_progress() {
         let mut progress_buffer = ProgressBuffer::new(7);
         let mut state = RegionExportState::new();
-        state.region_id = 1;
         state.base_segment_id = 8;
         state.end_segment_id = 8;
         state.exported_index = 12;
         state.estimated_entry_bytes_since_baseline = 100;
         let mut older_baseline = RaftLogBaseline::new();
-        older_baseline.region_id = 1;
         older_baseline.index = 10;
         state.set_baseline(older_baseline);
         state
@@ -1656,12 +1817,11 @@ mod tests {
             .push(test_dependency(FileType::TxnChunk, 1));
         progress_buffer
             .regions
-            .insert(state.region_id, buffered_region(1, state, 10));
+            .insert(1, buffered_region(1, 1, state, 10));
 
         let mut baseline = RaftLogBaseline::new();
-        baseline.region_id = 1;
         baseline.index = 11;
-        let (_, broadcast_state) = progress_buffer.rotate_baseline(baseline).unwrap();
+        let (_, broadcast_state) = progress_buffer.rotate_baseline(1, baseline).unwrap();
         let progress = &progress_buffer.regions[&1].progress;
         assert_eq!(progress.state.get_baseline().index, 11);
         assert_eq!(progress.state.exported_index, 12);
@@ -1677,13 +1837,15 @@ mod tests {
 
         let state = progress_buffer.regions[&1].progress.state.clone();
         let mut ahead_baseline = RaftLogBaseline::new();
-        ahead_baseline.region_id = 1;
         ahead_baseline.index = 13;
-        assert!(progress_buffer.rotate_baseline(ahead_baseline).is_none());
+        assert!(progress_buffer.rotate_baseline(1, ahead_baseline).is_none());
         let mut lagging_baseline = RaftLogBaseline::new();
-        lagging_baseline.region_id = 1;
         lagging_baseline.index = 9;
-        assert!(progress_buffer.rotate_baseline(lagging_baseline).is_none());
+        assert!(
+            progress_buffer
+                .rotate_baseline(1, lagging_baseline)
+                .is_none()
+        );
         assert_eq!(progress_buffer.regions[&1].progress.state, state);
     }
 
@@ -1734,7 +1896,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.exported_index, RAFT_INIT_LOG_INDEX);
-        assert_eq!(state.get_baseline().region_id, advance.region_id);
+        let (baseline_region, _) = decode_snap_data(&state.get_baseline().snapshot_data).unwrap();
+        assert_eq!(baseline_region.id, advance.region_id);
         assert_eq!(state.get_baseline().index, RAFT_INIT_LOG_INDEX);
         assert_eq!(state.base_segment_id, 0);
         assert_eq!(state.end_segment_id, 0);

@@ -405,10 +405,13 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   states that overlap its range, so later retries remain limited to uncovered
   ranges. The manifest is published only after the collected states select one
   exact, gap-free Region tree.
-- Restore reads only that committed-log meta. The region manifest directly
-  preserves each selected `RegionExportState`, including its embedded baseline,
-  segment range, replay ceiling, and per-Region object dependencies. Restore
-  loads the baseline from the state before streaming any log segments.
+- Restore reads only that committed-log meta. Each `RegionExport` stores Region
+  ID, range version, and range beside its selected `RegionExportState`; Region
+  identity is not a field of the CvRDT state or baseline envelope, and the
+  snapshot payload remains opaque to the CvRDT. A backup position must have a
+  baseline even though a baseline-free state is valid within the Raft group.
+  Restore validates the manifest Region against the baseline snapshot before
+  streaming any log segments.
 - Restore validates the embedded cluster identity and segment checksums while
   streaming segments directly into KVEngine recovery. Entries-only data files
   are decompressed according to their per-file metadata, including legacy

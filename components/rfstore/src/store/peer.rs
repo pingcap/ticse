@@ -90,8 +90,8 @@ use crate::{
             record_txn_file_split_denied,
         },
         worker::{
-            RAFT_LOG_EXPORT_STATE_PREFIX, apply_export_state, export_state_is_valid,
-            load_export_state, load_valid_export_state, write_export_state,
+            RAFT_LOG_EXPORT_STATE_PREFIX, apply_export_state, export_state_is_ready,
+            export_state_is_valid, load_export_state, load_ready_export_state, write_export_state,
         },
     },
 };
@@ -102,6 +102,12 @@ pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
+
+struct InstalledRaftLogExportState {
+    state: RegionExportState,
+    incoming_won: bool,
+    changed: bool,
+}
 
 pub(crate) const SLOW_LOG_DURATION: Duration = Duration::from_millis(30);
 pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
@@ -2327,42 +2333,76 @@ impl Peer {
         &self,
         ctx: &mut RaftContext,
         state: RegionExportState,
-    ) -> Option<RegionExportState> {
-        let truncated_index = self.get_store().truncated_index();
-        if !export_state_is_valid(&state, self.region(), truncated_index) {
+    ) -> Option<InstalledRaftLogExportState> {
+        if !export_state_is_valid(&state) {
             return None;
         }
 
-        let pending = ctx
+        let (current, has_pending) = if let Some(pending) = ctx
             .raft_wb
             .get_state(self.peer_id(), RAFT_LOG_EXPORT_STATE_KEY)
-            .and_then(|state| protobuf::parse_from_bytes::<RegionExportState>(state).ok());
-        let current = pending.clone().or_else(|| {
-            load_export_state(&ctx.global.engines.raft, self.peer_id())
-                .ok()
-                .flatten()
-        });
-        if current.as_ref().is_some_and(|current| {
-            current.exported_index > state.exported_index
-                || current.has_baseline()
-                    && current.get_baseline().index > state.get_baseline().index
-        }) {
+        {
+            (
+                protobuf::parse_from_bytes::<RegionExportState>(pending).ok(),
+                true,
+            )
+        } else {
+            (
+                load_export_state(&ctx.global.engines.raft, self.peer_id())
+                    .ok()
+                    .flatten(),
+                false,
+            )
+        };
+        let joined = if let Some(current) = &current {
+            match join_export_states(current, &state) {
+                Ok(joined) => joined,
+                Err(err) => {
+                    error!("failed to join raft log export state";
+                        "tag" => self.tag(), "err" => ?err);
+                    return None;
+                }
+            }
+        } else {
+            state.clone()
+        };
+        if !export_state_is_valid(&joined) {
             return None;
         }
 
-        if let Err(err) = apply_export_state(&ctx.global.engines.raft, self.peer_id(), &state) {
-            error!("failed to apply raft log export state";
-                "tag" => self.tag(), "err" => ?err);
-            return None;
-        }
-        if pending.is_some() {
-            if let Err(err) = write_export_state(&mut ctx.raft_wb, self.peer_id(), &state) {
-                error!("failed to replace pending raft log export state";
+        let mut joined_body = joined.clone();
+        joined_body.end_segment_id = 0;
+        let mut incoming_body = state;
+        incoming_body.end_segment_id = 0;
+        let incoming_won = joined_body == incoming_body;
+        let changed = current.as_ref() != Some(&joined);
+
+        if changed {
+            if let Err(err) = apply_export_state(
+                &ctx.global.engines.raft,
+                self.peer_id(),
+                self.region(),
+                &joined,
+            ) {
+                error!("failed to apply raft log export state";
                     "tag" => self.tag(), "err" => ?err);
                 return None;
             }
+            if has_pending {
+                if let Err(err) =
+                    write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), &joined)
+                {
+                    error!("failed to replace pending raft log export state";
+                        "tag" => self.tag(), "err" => ?err);
+                    return None;
+                }
+            }
         }
-        Some(state)
+        Some(InstalledRaftLogExportState {
+            state: joined,
+            incoming_won,
+            changed,
+        })
     }
 
     pub(crate) fn broadcast_raft_log_export_state(
@@ -2370,18 +2410,21 @@ impl Peer {
         ctx: &mut RaftContext,
         state: RegionExportState,
     ) -> bool {
-        let Some(state) = self.install_raft_log_export_state(ctx, state) else {
+        let Some(installed) = self.install_raft_log_export_state(ctx, state) else {
             return false;
         };
         // Export can finish after apply stopped at a GC fence. Retry here so
         // pending truncation does not require an unrelated subsequent entry.
         let applied_index = self.get_store().applied_index();
-        self.truncate_pending_raft_log_with_export_state(ctx, applied_index, &state);
-        let data = match Self::encode_raft_log_export_state(&state) {
+        self.truncate_pending_raft_log_with_export_state(ctx, applied_index, &installed.state);
+        if !installed.incoming_won && !installed.changed {
+            return false;
+        }
+        let data = match Self::encode_raft_log_export_state(&installed.state) {
             Ok(data) => data,
             Err(err) => {
                 error!("failed to encode raft log export state"; "tag" => self.tag(), "err" => ?err);
-                return true;
+                return installed.incoming_won;
             }
         };
         let trans = if ctx.worker_type == WorkerType::Idle {
@@ -2411,7 +2454,7 @@ impl Peer {
                 }
             }
         }
-        true
+        installed.incoming_won
     }
 
     fn encode_raft_log_export_state(state: &RegionExportState) -> Result<Vec<u8>> {
@@ -2428,13 +2471,13 @@ impl Peer {
         ) else {
             return;
         };
-        let Some(state) = self.install_raft_log_export_state(ctx, state) else {
+        let Some(installed) = self.install_raft_log_export_state(ctx, state) else {
             return;
         };
         // Keep propagated progress memory-only. Truncation persists the current
         // state in its own write batch, so propagation never adds WAL traffic.
         let applied_index = self.get_store().applied_index();
-        self.truncate_pending_raft_log_with_export_state(ctx, applied_index, &state);
+        self.truncate_pending_raft_log_with_export_state(ctx, applied_index, &installed.state);
     }
 
     pub(crate) fn handle_raft_ready(
@@ -3704,18 +3747,13 @@ impl Peer {
         if self.get_store().truncated_index() < idx && idx <= applied_index {
             let loaded_export_state =
                 if ctx.cfg.enable_raft_log_export && known_export_state.is_none() {
-                    load_valid_export_state(
-                        &ctx.global.engines.raft,
-                        self.peer_id(),
-                        self.region(),
-                        idx,
-                    )
+                    load_ready_export_state(&ctx.global.engines.raft, self.peer_id(), idx)
                 } else {
                     None
                 };
             let export_state = if ctx.cfg.enable_raft_log_export {
                 let state = known_export_state.or(loaded_export_state.as_ref());
-                if state.is_none_or(|state| !export_state_is_valid(state, self.region(), idx)) {
+                if state.is_none_or(|state| !export_state_is_ready(state, idx)) {
                     info!(
                         "{} waits for raft log export before pending truncation", self.tag();
                         "truncate_index" => idx,
@@ -3727,7 +3765,9 @@ impl Peer {
                 None
             };
             if let Some(state) = export_state {
-                if let Err(err) = write_export_state(&mut ctx.raft_wb, self.peer_id(), state) {
+                if let Err(err) =
+                    write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), state)
+                {
                     error!("failed to stage raft log export state with truncation";
                         "tag" => self.tag(), "err" => ?err);
                     return;
@@ -5166,20 +5206,18 @@ impl Peer {
         let peer = transfer_leader.get_peer();
 
         let export_state = if ctx.cfg.enable_raft_log_export {
-            load_valid_export_state(
-                &ctx.global.engines.raft,
-                self.peer_id(),
-                self.region(),
-                self.get_store().truncated_index(),
-            )
-            .and_then(|state| match Self::encode_raft_log_export_state(&state) {
-                Ok(state) => Some(state),
-                Err(err) => {
-                    error!("failed to encode raft log export state for leader transfer";
+            load_export_state(&ctx.global.engines.raft, self.peer_id())
+                .ok()
+                .flatten()
+                .filter(export_state_is_valid)
+                .and_then(|state| match Self::encode_raft_log_export_state(&state) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        error!("failed to encode raft log export state for leader transfer";
                         "tag" => self.tag(), "err" => ?err);
-                    None
-                }
-            })
+                        None
+                    }
+                })
         } else {
             None
         };

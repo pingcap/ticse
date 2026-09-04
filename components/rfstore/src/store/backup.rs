@@ -9,7 +9,9 @@ use crate::{
     store::{
         StoreMsg,
         peer_storage::{load_last_peer_state, load_peer_raft_state},
-        worker::{ExportAdvance, export_state_is_valid, load_export_state},
+        worker::{
+            ExportAdvance, baseline_restores_region, export_state_is_ready, load_export_state,
+        },
     },
 };
 
@@ -95,9 +97,9 @@ pub(crate) fn load_committed_log_export_states(
     raft: &rfengine::RfEngine,
     requested_regions: &[CommittedLogBackupRegion],
     advances: &[ExportAdvance],
-) -> Result<Vec<rfenginepb::RegionExportState>> {
+) -> Result<Vec<rfenginepb::RegionExport>> {
     let region_peers = raft.get_region_peer_map();
-    let mut states = Vec::with_capacity(requested_regions.len());
+    let mut exports = Vec::with_capacity(requested_regions.len());
     for requested in requested_regions {
         let Some((peer_id, region_state)) = matching_peer(raft, &region_peers, requested) else {
             continue;
@@ -113,12 +115,18 @@ pub(crate) fn load_committed_log_export_states(
         let Some(state) = load_export_state(raft, peer_id)? else {
             continue;
         };
-        if export_state_is_valid(&state, region, target_index) {
-            states.push(state);
+        if export_state_is_ready(&state, target_index) && baseline_restores_region(&state, region) {
+            let mut export = rfenginepb::RegionExport::new();
+            export.region_id = region.id;
+            export.epoch_version = region.get_region_epoch().version;
+            export.start_key = region.start_key.clone();
+            export.end_key = region.end_key.clone();
+            export.set_state(state);
+            exports.push(export);
         }
     }
-    states.sort_unstable_by_key(|state| state.region_id);
-    Ok(states)
+    exports.sort_unstable_by_key(|export| export.region_id);
+    Ok(exports)
 }
 
 /// Exports requested Regions through their current commit indexes and returns
@@ -126,7 +134,7 @@ pub(crate) fn load_committed_log_export_states(
 pub async fn collect_committed_log_export_states(
     router: RaftRouter,
     requested_regions: Vec<CommittedLogBackupRegion>,
-) -> Result<Vec<rfenginepb::RegionExportState>> {
+) -> Result<Vec<rfenginepb::RegionExport>> {
     let (callback, future) = paired_future_callback();
     router.send_store_msg(StoreMsg::ExportCommittedLogs {
         regions: requested_regions,
@@ -144,8 +152,28 @@ pub async fn collect_committed_log_export_states(
 
 #[cfg(test)]
 mod tests {
+    use kvengine::ShardMeta;
+
     use super::*;
-    use crate::store::{RAFT_INIT_LOG_INDEX, tests::new_test_engines, worker::apply_export_state};
+    use crate::store::{
+        RAFT_INIT_LOG_INDEX, peer_storage::encode_snap_data, tests::new_test_engines,
+        worker::apply_export_state,
+    };
+
+    fn export_state(region: &metapb::Region, index: u64) -> rfenginepb::RegionExportState {
+        let mut shard_meta = ShardMeta::default();
+        shard_meta.id = region.id;
+        shard_meta.ver = region.get_region_epoch().version;
+        shard_meta.data_sequence = index;
+        let mut baseline = rfenginepb::RaftLogBaseline::new();
+        baseline.index = index;
+        baseline.snapshot_data = encode_snap_data(region, &shard_meta.to_change_set()).to_vec();
+
+        let mut state = rfenginepb::RegionExportState::new();
+        state.exported_index = index;
+        state.set_baseline(baseline);
+        state
+    }
 
     #[test]
     fn test_finish_requested_region_export() {
@@ -161,25 +189,17 @@ mod tests {
         assert_eq!(advance.peer_id, 1);
         assert_eq!(advance.commit_index, RAFT_INIT_LOG_INDEX);
 
-        let mut state = rfenginepb::RegionExportState::new();
-        state.region_id = region.get_id();
-        state.epoch_version = region.get_region_epoch().get_version();
-        state.start_key = region.get_start_key().to_vec();
-        state.end_key = region.get_end_key().to_vec();
-        state.base_segment_id = 10;
-        state.end_segment_id = 10;
-        state.exported_index = RAFT_INIT_LOG_INDEX;
-        let mut baseline = rfenginepb::RaftLogBaseline::new();
-        baseline.region_id = state.region_id;
-        baseline.epoch_version = state.epoch_version;
-        baseline.index = state.exported_index;
-        state.set_baseline(baseline);
-        apply_export_state(&engines.raft, 1, &state).unwrap();
+        let state = export_state(region, RAFT_INIT_LOG_INDEX);
+        apply_export_state(&engines.raft, 1, region, &state).unwrap();
 
-        assert_eq!(
-            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap(),
-            vec![state]
-        );
+        let exports =
+            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].region_id, region.id);
+        assert_eq!(exports[0].epoch_version, region.get_region_epoch().version);
+        assert_eq!(exports[0].start_key, region.start_key);
+        assert_eq!(exports[0].end_key, region.end_key);
+        assert_eq!(exports[0].get_state(), &state);
 
         let mut changed_conf_region = region.clone();
         changed_conf_region.mut_region_epoch().conf_ver += 1;
@@ -207,20 +227,8 @@ mod tests {
         assert_eq!(advances.len(), 1);
         assert_eq!(advances[0].commit_index, RAFT_INIT_LOG_INDEX);
 
-        let mut state = rfenginepb::RegionExportState::new();
-        state.region_id = region.get_id();
-        state.epoch_version = region.get_region_epoch().get_version();
-        state.start_key = region.get_start_key().to_vec();
-        state.end_key = region.get_end_key().to_vec();
-        state.base_segment_id = 10;
-        state.end_segment_id = 10;
-        state.exported_index = RAFT_INIT_LOG_INDEX;
-        let mut baseline = rfenginepb::RaftLogBaseline::new();
-        baseline.region_id = state.region_id;
-        baseline.epoch_version = state.epoch_version;
-        baseline.index = state.exported_index;
-        state.set_baseline(baseline);
-        apply_export_state(&engines.raft, 1, &state).unwrap();
+        let state = export_state(region, RAFT_INIT_LOG_INDEX);
+        apply_export_state(&engines.raft, 1, region, &state).unwrap();
 
         let mut raft_state =
             load_peer_raft_state(&engines.raft, 1, region.get_region_epoch().get_version())
@@ -239,10 +247,10 @@ mod tests {
         );
         engines.raft.write(wb).unwrap();
 
-        assert_eq!(
-            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap(),
-            vec![state]
-        );
+        let exports =
+            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].get_state(), &state);
 
         let later_advances = committed_log_export_advances(&engines.raft, &requested_regions);
         assert_eq!(later_advances[0].commit_index, RAFT_INIT_LOG_INDEX + 1);

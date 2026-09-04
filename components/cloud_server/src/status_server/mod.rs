@@ -3374,9 +3374,9 @@ impl StatusServer {
             )
             .await
             {
-                Ok(states) => {
+                Ok(exports) => {
                     let mut meta = CommittedLogBackupMeta::new();
-                    meta.set_regions(states.into());
+                    meta.set_regions(exports.into());
                     info!("{}: committed-log backup finished", store_id;
                     "region_count" => meta.regions.len());
                     Response::builder()

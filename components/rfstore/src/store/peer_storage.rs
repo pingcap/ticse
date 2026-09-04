@@ -38,7 +38,8 @@ use crate::{
     errors::*,
     store::{
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
+        SLOW_LOG_DURATION, TERM_KEY,
+        worker::{ReadTask, join_export_states, load_export_state, write_export_state},
     },
 };
 
@@ -802,6 +803,20 @@ impl PeerStorage {
                 self.get_region_id()
             ));
         }
+        let previous_export_state = if ctx.cfg.enable_raft_log_export {
+            if let Some(state) = ctx
+                .raft_wb
+                .get_state(self.peer_id, RAFT_LOG_EXPORT_STATE_KEY)
+            {
+                protobuf::parse_from_bytes::<RegionExportState>(state).ok()
+            } else {
+                load_export_state(&ctx.global.engines.raft, self.peer_id)
+                    .ok()
+                    .flatten()
+            }
+        } else {
+            None
+        };
         // If the region is created by raft message, parent_id is always None, but it's
         // possible a split request is applied lately and added it to the
         // dependent, so we avoid adding dependent when splitting regions by
@@ -822,17 +837,16 @@ impl PeerStorage {
         );
         let last_index = snap.get_metadata().get_index();
         if ctx.cfg.enable_raft_log_export {
-            // A replacement snapshot may truncate entries beyond an older export
-            // position without changing the Region epoch. Invalidate that position in
-            // the same durable batch so a future leader publishes the received snapshot
-            // as a new baseline instead of waiting forever for the removed entries.
-            invalidate_raft_log_export_state(
+            // Export state is a Raft-group-wide summary of an immutable committed-log
+            // prefix. Join a baseline-free invalidation at the received index instead
+            // of overwriting a farther prefix exported by another Peer.
+            join_snapshot_raft_log_export_state(
                 &mut ctx.raft_wb,
                 self.peer_id,
                 &region,
-                self.keyspace_id,
                 last_index,
-            );
+                previous_export_state.as_ref(),
+            )?;
         }
         let last_term = snap.get_metadata().get_term();
         self.raft_state.last_index = last_index;
@@ -940,26 +954,21 @@ impl PeerStorage {
     }
 }
 
-fn invalidate_raft_log_export_state(
+fn join_snapshot_raft_log_export_state(
     wb: &mut rfengine::WriteBatch,
     peer_id: u64,
     region: &metapb::Region,
-    keyspace_id: u32,
     snapshot_index: u64,
-) {
-    let mut export_state = RegionExportState::new();
-    export_state.region_id = region.id;
-    export_state.exported_index = snapshot_index;
-    export_state.epoch_version = region.get_region_epoch().version;
-    export_state.start_key = region.start_key.clone();
-    export_state.end_key = region.end_key.clone();
-    wb.set_state(
-        peer_id,
-        region.id,
-        keyspace_id,
-        RAFT_LOG_EXPORT_STATE_KEY,
-        &export_state.write_to_bytes().unwrap(),
-    );
+    previous: Option<&RegionExportState>,
+) -> Result<()> {
+    let mut candidate = RegionExportState::new();
+    candidate.exported_index = snapshot_index;
+
+    let joined = match previous {
+        Some(previous) => join_export_states(previous, &candidate)?,
+        _ => candidate,
+    };
+    write_export_state(wb, peer_id, region, &joined)
 }
 
 fn init_raft_state(
@@ -1488,11 +1497,13 @@ fn validate_states(
 
 #[cfg(test)]
 mod committed_log_tests {
+    use rfenginepb::RaftLogBaseline;
+
     use super::*;
     use crate::store::worker::raft_log_export::load_export_state;
 
     #[test]
-    fn test_snapshot_replacement_invalidates_same_epoch_export_state() {
+    fn test_snapshot_joins_export_invalidation() {
         let dir = tempfile::tempdir().unwrap();
         let engine = rfengine::RfEngine::open(
             dir.path(),
@@ -1508,13 +1519,12 @@ mod committed_log_tests {
         region.mut_region_epoch().version = 9;
 
         let mut old_state = RegionExportState::new();
-        old_state.region_id = region.id;
         old_state.base_segment_id = 101;
         old_state.end_segment_id = 101;
         old_state.exported_index = 120;
-        old_state.epoch_version = region.get_region_epoch().version;
-        old_state.start_key = region.start_key.clone();
-        old_state.end_key = region.end_key.clone();
+        let mut old_baseline = RaftLogBaseline::new();
+        old_baseline.index = 100;
+        old_state.set_baseline(old_baseline);
         let mut wb = rfengine::WriteBatch::new();
         write_peer_state(&mut wb, peer_id, &region, PeerState::Normal, None);
         wb.set_state(
@@ -1527,15 +1537,27 @@ mod committed_log_tests {
         engine.write(wb).unwrap();
         assert_eq!(
             load_export_state(&engine, peer_id).unwrap(),
-            Some(old_state)
+            Some(old_state.clone())
         );
 
         let mut wb = rfengine::WriteBatch::new();
-        invalidate_raft_log_export_state(&mut wb, peer_id, &region, keyspace_id, 120);
+        join_snapshot_raft_log_export_state(&mut wb, peer_id, &region, 110, Some(&old_state))
+            .unwrap();
+        engine.write(wb).unwrap();
+        assert_eq!(
+            load_export_state(&engine, peer_id).unwrap(),
+            Some(old_state.clone())
+        );
+
+        let mut wb = rfengine::WriteBatch::new();
+        join_snapshot_raft_log_export_state(&mut wb, peer_id, &region, 120, Some(&old_state))
+            .unwrap();
         engine.write(wb).unwrap();
 
-        let invalidated = load_export_state(&engine, peer_id).unwrap().unwrap();
-        assert_eq!(invalidated.region_id, region.id);
-        assert_eq!(invalidated.base_segment_id, 0);
+        let joined = load_export_state(&engine, peer_id).unwrap().unwrap();
+        assert!(!joined.has_baseline());
+        assert_eq!(joined.exported_index, 120);
+        assert_eq!(joined.base_segment_id, 0);
+        assert_eq!(joined.end_segment_id, 101);
     }
 }

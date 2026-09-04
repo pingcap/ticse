@@ -116,16 +116,10 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
 
     let region = fsm.peer.region().clone();
     let mut state = rfenginepb::RegionExportState::new();
-    state.region_id = region.get_id();
-    state.epoch_version = region.get_region_epoch().get_version();
-    state.start_key = region.get_start_key().to_vec();
-    state.end_key = region.get_end_key().to_vec();
     state.base_segment_id = 10;
     state.end_segment_id = 10;
     state.exported_index = RAFT_INIT_LOG_INDEX + 2;
     let mut baseline = rfenginepb::RaftLogBaseline::new();
-    baseline.region_id = state.region_id;
-    baseline.epoch_version = state.epoch_version;
     baseline.index = RAFT_INIT_LOG_INDEX;
     state.set_baseline(baseline);
     assert!(
@@ -142,23 +136,24 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     );
     assert_eq!(sent_messages.lock().unwrap().len(), 2);
 
-    let mut lower_baseline = state.clone();
-    lower_baseline.mut_baseline().index -= 1;
-    lower_baseline.exported_index += 1;
-    assert!(
-        !fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, lower_baseline)
-    );
-    assert_eq!(sent_messages.lock().unwrap().len(), 2);
-
-    let mut equal = state.clone();
-    equal.base_segment_id = 11;
-    equal.end_segment_id = 11;
+    let mut advanced_old_baseline = state.clone();
+    advanced_old_baseline.mut_baseline().index -= 1;
+    advanced_old_baseline.exported_index += 1;
     assert!(
         fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, equal.clone())
+            .broadcast_raft_log_export_state(&mut raft_ctx, advanced_old_baseline.clone())
     );
     assert_eq!(sent_messages.lock().unwrap().len(), 4);
+
+    let mut newer_baseline = advanced_old_baseline.clone();
+    newer_baseline.mut_baseline().index += 1;
+    newer_baseline.base_segment_id = 11;
+    newer_baseline.end_segment_id = 11;
+    assert!(
+        fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, newer_baseline.clone())
+    );
+    assert_eq!(sent_messages.lock().unwrap().len(), 6);
     assert_eq!(
         load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
             .unwrap()
@@ -167,7 +162,7 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
         11
     );
 
-    let mut higher = equal;
+    let mut higher = newer_baseline;
     higher.base_segment_id = 12;
     higher.end_segment_id = 12;
     higher.exported_index += 1;
@@ -185,6 +180,19 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
             .unwrap()
             .unwrap(),
         higher
+    );
+
+    let mut invalidation = rfenginepb::RegionExportState::new();
+    invalidation.exported_index = higher.exported_index + 1;
+    assert!(
+        fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, invalidation)
+    );
+    assert!(
+        !load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
+            .unwrap()
+            .unwrap()
+            .has_baseline()
     );
     mark_shutdown();
 }

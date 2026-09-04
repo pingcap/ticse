@@ -22,7 +22,9 @@ use kvengine::{
 use kvproto::metapb::{self, Store};
 use pd_client::{PdClient, pd_control::PdControl};
 use protobuf::Message;
-use rfenginepb::{CommittedLogBackupMeta, RaftEntryRecord, RaftLogBaseline, RegionExportState};
+use rfenginepb::{
+    CommittedLogBackupMeta, RaftEntryRecord, RaftLogBaseline, RegionExport, RegionExportState,
+};
 use rfstore::store::{
     CommittedLogBackupRegion, CommittedLogBackupRequest, CommittedLogReplayTarget,
     CommittedLogReplayer,
@@ -117,7 +119,7 @@ async fn reconcile_region_tree(
     pd_client: &dyn PdClient,
     keyspace_id: u32,
     timeout: Duration,
-) -> Vec<RegionExportState> {
+) -> Vec<RegionExport> {
     let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
     let mut candidates = Vec::new();
     let mut missing_ranges = vec![(keyspace_start.clone(), keyspace_end.clone())];
@@ -138,20 +140,20 @@ async fn reconcile_region_tree(
             .iter()
             .map(|(region, _)| (region.get_id(), region.clone()))
             .collect::<HashMap<_, _>>();
-        for state in request_region_exports(cluster_id, pd_client, regions, timeout).await {
-            let Some(region) = requested.get(&state.region_id) else {
+        for export in request_region_exports(cluster_id, pd_client, regions, timeout).await {
+            let Some(region) = requested.get(&export.region_id) else {
                 warn!("TiKV returned an unrequested committed-log Region";
-                    "region_id" => state.region_id);
+                    "region_id" => export.region_id);
                 continue;
             };
-            if !export_state_matches_region(&state, region) {
+            if !region_export_matches_region(&export, region) {
                 warn!("TiKV returned mismatched committed-log Region state";
-                    "region_id" => state.region_id,
+                    "region_id" => export.region_id,
                     "expected_version" => region.get_region_epoch().get_version(),
-                    "actual_version" => state.epoch_version);
+                    "actual_version" => export.epoch_version);
                 continue;
             }
-            insert_region_export_candidate(&mut candidates, state);
+            insert_region_export_candidate(&mut candidates, export);
         }
 
         if let Some(states) = select_region_tree(candidates.clone(), &keyspace_start, &keyspace_end)
@@ -168,7 +170,7 @@ async fn request_region_exports(
     pd_client: &dyn PdClient,
     regions: Vec<(metapb::Region, metapb::Peer)>,
     timeout: Duration,
-) -> Vec<RegionExportState> {
+) -> Vec<RegionExport> {
     let mut regions_by_store = HashMap::<u64, Vec<CommittedLogBackupRegion>>::new();
     for (region, leader) in regions {
         regions_by_store
@@ -212,7 +214,7 @@ async fn backup_store(
     security_mgr: &SecurityManager,
     regions: Vec<CommittedLogBackupRegion>,
     timeout: Duration,
-) -> Result<Vec<RegionExportState>> {
+) -> Result<Vec<RegionExport>> {
     let uri = security_mgr
         .build_uri(format!("{}/committed-log/backup", &store.status_address))
         .unwrap();
@@ -230,37 +232,34 @@ async fn backup_store(
     Ok(meta.take_regions().into_vec())
 }
 
-fn export_state_matches_region(state: &RegionExportState, region: &metapb::Region) -> bool {
-    state.region_id == region.get_id()
-        && state.epoch_version == region.get_region_epoch().get_version()
-        && state.start_key == region.get_start_key()
-        && state.end_key == region.get_end_key()
+fn region_export_matches_region(export: &RegionExport, region: &metapb::Region) -> bool {
+    export.region_id == region.get_id()
+        && export.epoch_version == region.get_region_epoch().get_version()
+        && export.start_key == region.get_start_key()
+        && export.end_key == region.get_end_key()
 }
 
-fn insert_region_export_candidate(
-    candidates: &mut Vec<RegionExportState>,
-    state: RegionExportState,
-) {
+fn insert_region_export_candidate(candidates: &mut Vec<RegionExport>, export: RegionExport) {
     if let Some(existing) = candidates.iter_mut().find(|candidate| {
-        candidate.region_id == state.region_id
-            && candidate.epoch_version == state.epoch_version
-            && candidate.start_key == state.start_key
-            && candidate.end_key == state.end_key
+        candidate.region_id == export.region_id
+            && candidate.epoch_version == export.epoch_version
+            && candidate.start_key == export.start_key
+            && candidate.end_key == export.end_key
     }) {
-        if state.exported_index >= existing.exported_index {
-            *existing = state;
+        if export.get_state().exported_index >= existing.get_state().exported_index {
+            *existing = export;
         }
         return;
     }
 
     candidates.retain(|candidate| {
-        candidate.end_key <= state.start_key || state.end_key <= candidate.start_key
+        candidate.end_key <= export.start_key || export.end_key <= candidate.start_key
     });
-    candidates.push(state);
+    candidates.push(export);
 }
 
 fn missing_region_ranges(
-    candidates: &[RegionExportState],
+    candidates: &[RegionExport],
     keyspace_start: &[u8],
     keyspace_end: &[u8],
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -302,10 +301,10 @@ fn region_overlaps_ranges(region: &metapb::Region, ranges: &[(Vec<u8>, Vec<u8>)]
 }
 
 fn select_region_tree(
-    mut candidates: Vec<RegionExportState>,
+    mut candidates: Vec<RegionExport>,
     keyspace_start: &[u8],
     keyspace_end: &[u8],
-) -> Option<Vec<RegionExportState>> {
+) -> Option<Vec<RegionExport>> {
     candidates.retain(|candidate| {
         candidate.start_key.as_slice() >= keyspace_start
             && candidate.end_key.as_slice() <= keyspace_end
@@ -315,12 +314,23 @@ fn select_region_tree(
         left.start_key
             .cmp(&right.start_key)
             .then_with(|| right.epoch_version.cmp(&left.epoch_version))
-            .then_with(|| right.exported_index.cmp(&left.exported_index))
-            .then_with(|| right.get_baseline().index.cmp(&left.get_baseline().index))
+            .then_with(|| {
+                right
+                    .get_state()
+                    .exported_index
+                    .cmp(&left.get_state().exported_index)
+            })
+            .then_with(|| {
+                right
+                    .get_state()
+                    .get_baseline()
+                    .index
+                    .cmp(&left.get_state().get_baseline().index)
+            })
             .then_with(|| left.region_id.cmp(&right.region_id))
     });
 
-    let mut path = Vec::<RegionExportState>::new();
+    let mut path = Vec::<RegionExport>::new();
     let mut used_regions = HashSet::new();
     for candidate in candidates {
         // The first candidate at an uncovered start key has the newest epoch.
@@ -365,30 +375,37 @@ struct ReplayRegion {
 }
 
 impl ReplayRegion {
-    fn new(target: RegionExportState) -> Result<Self> {
+    fn new(mut export: RegionExport) -> Result<Self> {
+        let region_id = export.region_id;
+        if !export.has_state() {
+            return Err(committed_log_error(format!(
+                "region {region_id} has no export state"
+            )));
+        }
+        let target = export.take_state();
         if !target.has_baseline() {
             return Err(committed_log_error(format!(
-                "region {} has no baseline",
-                target.region_id
+                "region {region_id} has no baseline"
             )));
         }
         let baseline = target.get_baseline().clone();
-        if baseline.region_id != target.region_id
-            || baseline.epoch_version != target.epoch_version
-            || baseline.index > target.exported_index
-        {
+        if baseline.index > target.exported_index {
             return Err(committed_log_error(format!(
-                "region {} has a mismatched baseline",
-                target.region_id
+                "region {region_id} has a mismatched baseline"
             )));
         }
         let baseline = Self::load_baseline(&baseline)?;
+        if !region_export_matches_region(&export, &baseline.region) {
+            return Err(committed_log_error(format!(
+                "region {region_id} has mismatched backup metadata"
+            )));
+        }
         if target.get_baseline().index < target.exported_index
             && (target.base_segment_id == 0 || target.end_segment_id < target.base_segment_id)
         {
             return Err(committed_log_error(format!(
                 "region {} has no segment for indexes {} through {}",
-                target.region_id,
+                region_id,
                 target.get_baseline().index.saturating_add(1),
                 target.exported_index
             )));
@@ -421,9 +438,9 @@ struct SegmentReplayPlan {
 impl SegmentReplayPlan {
     fn new(meta: &CommittedLogBackupMeta) -> Result<Self> {
         let mut regions = HashMap::with_capacity(meta.regions.len());
-        for state in meta.regions.iter().cloned() {
-            let region_id = state.region_id;
-            let replay = ReplayRegion::new(state)?;
+        for export in meta.regions.iter().cloned() {
+            let region_id = export.region_id;
+            let replay = ReplayRegion::new(export)?;
             regions.insert(region_id, replay);
         }
         Ok(Self { regions })
@@ -437,7 +454,7 @@ impl SegmentReplayPlan {
         self.regions
             .values()
             .filter(|region| region.target.get_baseline().index < region.target.exported_index)
-            .map(|region| region.target.region_id)
+            .map(|region| region.baseline.region.id)
             .collect()
     }
 
@@ -446,7 +463,7 @@ impl SegmentReplayPlan {
         let mut targets = Vec::with_capacity(self.regions.len());
         let mut segment_ranges = HashMap::with_capacity(self.regions.len());
         for (region_id, region) in self.regions {
-            let shard_ver = region.target.epoch_version;
+            let shard_ver = region.baseline.region.get_region_epoch().version;
             let shard = engine.get_shard_with_ver(region_id, shard_ver)?;
             let meta = ShardMeta::new(engine_id, &region.baseline.change_set);
             let mut region_meta = region.baseline.region;
@@ -535,14 +552,14 @@ fn replay_listed_segments(
     let minimum_segment_id = meta
         .regions
         .iter()
-        .map(|region| region.base_segment_id)
+        .map(|region| region.get_state().base_segment_id)
         .filter(|segment_id| *segment_id != 0)
         .min()
         .unwrap_or_default();
     let maximum_segment_id = meta
         .regions
         .iter()
-        .map(|region| region.end_segment_id)
+        .map(|region| region.get_state().end_segment_id)
         .max()
         .unwrap();
     let keyspace_id =
@@ -636,7 +653,7 @@ fn replay_listed_segments(
 /// transiently incomplete split or merge therefore fails the build and can be
 /// retried without publishing partial metadata.
 pub(crate) fn build_committed_log_backup_meta(
-    candidates: Vec<RegionExportState>,
+    candidates: Vec<RegionExport>,
     cluster_id: u64,
     backup_ts: u64,
     keyspace_id: u32,
@@ -652,8 +669,8 @@ pub(crate) fn build_committed_log_backup_meta(
     let mut meta = CommittedLogBackupMeta::new();
     meta.cluster_id = cluster_id;
     meta.backup_ts = backup_ts;
-    for state in selected {
-        meta.regions.push(state);
+    for export in selected {
+        meta.regions.push(export);
     }
     Ok(meta)
 }
@@ -663,20 +680,22 @@ pub(crate) async fn publish_committed_log_backup_meta(
     dfs: &dyn Dfs,
     cluster_id: u64,
     backup_ts: u64,
-    candidates: Vec<RegionExportState>,
+    candidates: Vec<RegionExport>,
     keyspace_id: u32,
 ) -> Result<String> {
     let meta = build_committed_log_backup_meta(candidates, cluster_id, backup_ts, keyspace_id)?;
     let first_region = &meta.regions[0];
-    let mut min_base_segment_id = first_region.base_segment_id;
-    let mut max_end_segment_id = first_region.end_segment_id;
-    let mut min_exported_index = first_region.exported_index;
-    let mut max_exported_index = first_region.exported_index;
+    let first_state = first_region.get_state();
+    let mut min_base_segment_id = first_state.base_segment_id;
+    let mut max_end_segment_id = first_state.end_segment_id;
+    let mut min_exported_index = first_state.exported_index;
+    let mut max_exported_index = first_state.exported_index;
     for region in meta.regions.iter().skip(1) {
-        min_base_segment_id = min_base_segment_id.min(region.base_segment_id);
-        max_end_segment_id = max_end_segment_id.max(region.end_segment_id);
-        min_exported_index = min_exported_index.min(region.exported_index);
-        max_exported_index = max_exported_index.max(region.exported_index);
+        let state = region.get_state();
+        min_base_segment_id = min_base_segment_id.min(state.base_segment_id);
+        max_end_segment_id = max_end_segment_id.max(state.end_segment_id);
+        min_exported_index = min_exported_index.min(state.exported_index);
+        max_exported_index = max_exported_index.max(state.exported_index);
     }
     let key = committed_log_backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
     let data = Bytes::from(meta.write_to_bytes().unwrap());
@@ -768,7 +787,7 @@ pub fn restore_keyspace_from_committed_log(
     let txn_chunk_ids = backup_meta
         .regions
         .iter()
-        .flat_map(|region| region.dependency_objects.iter())
+        .flat_map(|region| region.get_state().dependency_objects.iter())
         .filter(|dependency| dependency.file_type == FileType::TxnChunk as u32)
         .map(|dependency| dependency.file_id)
         .collect::<BTreeSet<_>>()
@@ -835,21 +854,21 @@ mod tests {
         end_key: Vec<u8>,
         epoch_version: u64,
         exported_index: u64,
-    ) -> RegionExportState {
+    ) -> RegionExport {
         let mut state = RegionExportState::new();
-        state.region_id = region_id;
-        state.epoch_version = epoch_version;
-        state.start_key = start_key;
-        state.end_key = end_key;
         state.base_segment_id = region_id;
         state.end_segment_id = region_id;
         state.exported_index = exported_index;
         let mut baseline = rfenginepb::RaftLogBaseline::new();
-        baseline.region_id = region_id;
-        baseline.epoch_version = epoch_version;
         baseline.index = exported_index;
         state.set_baseline(baseline);
-        state
+        let mut export = RegionExport::new();
+        export.region_id = region_id;
+        export.epoch_version = epoch_version;
+        export.start_key = start_key;
+        export.end_key = end_key;
+        export.set_state(state);
+        export
     }
 
     #[test]
@@ -870,7 +889,7 @@ mod tests {
         assert_eq!(
             selected
                 .iter()
-                .map(|state| state.region_id)
+                .map(|export| export.region_id)
                 .collect::<Vec<_>>(),
             vec![3, 4]
         );
@@ -958,10 +977,10 @@ mod tests {
     fn test_replace_equal_index_candidate_with_latest_state() {
         let mut candidates = vec![candidate(1, b"a".to_vec(), b"z".to_vec(), 10, 10)];
         let mut replacement = candidate(1, b"a".to_vec(), b"z".to_vec(), 10, 10);
-        replacement.base_segment_id = 100;
+        replacement.mut_state().base_segment_id = 100;
         insert_region_export_candidate(&mut candidates, replacement);
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].base_segment_id, 100);
+        assert_eq!(candidates[0].get_state().base_segment_id, 100);
     }
 
     fn replay_fixture(exported_index: u64) -> CommittedLogBackupMeta {
@@ -995,23 +1014,23 @@ mod tests {
         shard_meta.parent = Some(Box::new(parent_meta));
         let snapshot_data = encode_snap_data(&region, &shard_meta.to_change_set());
         let mut baseline = RaftLogBaseline::new();
-        baseline.region_id = region_id;
-        baseline.epoch_version = epoch_version;
         baseline.index = baseline_index;
         baseline.snapshot_data = snapshot_data.to_vec();
 
         let mut region_state = RegionExportState::new();
-        region_state.region_id = region_id;
-        region_state.epoch_version = epoch_version;
-        region_state.start_key = start_key;
-        region_state.end_key = end_key;
         region_state.base_segment_id = 10;
         region_state.end_segment_id = 12;
         region_state.exported_index = exported_index;
         region_state.set_baseline(baseline);
+        let mut export = RegionExport::new();
+        export.region_id = region_id;
+        export.epoch_version = epoch_version;
+        export.start_key = start_key;
+        export.end_key = end_key;
+        export.set_state(region_state);
         let mut backup_meta = CommittedLogBackupMeta::new();
         backup_meta.cluster_id = 1;
-        backup_meta.regions.push(region_state);
+        backup_meta.regions.push(export);
         backup_meta
     }
 
@@ -1028,8 +1047,8 @@ mod tests {
     #[test]
     fn test_replay_plan_accepts_baseline_only_region() {
         let mut meta = replay_fixture(5);
-        meta.mut_regions()[0].base_segment_id = 0;
-        meta.mut_regions()[0].end_segment_id = 0;
+        meta.mut_regions()[0].mut_state().base_segment_id = 0;
+        meta.mut_regions()[0].mut_state().end_segment_id = 0;
         let plan = SegmentReplayPlan::new(&meta).unwrap();
         assert!(plan.shards_need_flush().is_empty());
     }

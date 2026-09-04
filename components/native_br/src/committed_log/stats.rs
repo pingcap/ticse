@@ -61,10 +61,11 @@ impl ManifestInventory {
         for region in &meta.regions {
             self.region_epochs
                 .insert((region.region_id, region.epoch_version));
-            let baseline = region.get_baseline();
+            let state = region.get_state();
+            let baseline = state.get_baseline();
             let identity = BaselineIdentity {
-                region_id: baseline.region_id,
-                epoch_version: baseline.epoch_version,
+                region_id: region.region_id,
+                epoch_version: region.epoch_version,
                 index: baseline.index,
             };
             if self.baselines.insert(identity) {
@@ -79,9 +80,9 @@ impl ManifestInventory {
                         .filter_map(|(id, file)| file.is_sst_file().then_some(*id)),
                 );
             }
-            if region.base_segment_id != 0 {
+            if state.base_segment_id != 0 {
                 self.segment_ranges
-                    .push((region.base_segment_id, region.end_segment_id));
+                    .push((state.base_segment_id, state.end_segment_id));
             }
         }
         Ok(())
@@ -246,7 +247,7 @@ mod tests {
     use kvengine::{FileMeta, ShardRange};
     use kvenginepb::L0Create;
     use kvproto::metapb::Region;
-    use rfenginepb::{RaftLogBaseline, RegionExportState};
+    use rfenginepb::{RaftLogBaseline, RegionExport, RegionExportState};
     use rfstore::store::peer_storage::encode_snap_data;
 
     use super::*;
@@ -275,8 +276,6 @@ mod tests {
         }
 
         let mut baseline = RaftLogBaseline::new();
-        baseline.region_id = region_id;
-        baseline.epoch_version = epoch_version;
         baseline.index = index;
         baseline.snapshot_data = encode_snap_data(&region, &shard_meta.to_change_set()).to_vec();
         baseline
@@ -292,19 +291,23 @@ mod tests {
 
     #[test]
     fn test_manifest_inventory_deduplicates_region_epochs_and_baselines() {
-        let mut first = RegionExportState::new();
-        first.region_id = 1;
-        first.epoch_version = 2;
-        first.base_segment_id = 10;
-        first.end_segment_id = 20;
-        first.exported_index = 5;
-        first.set_baseline(baseline(1, 2, 5, &[100, 101]));
+        let export = |epoch_version, base_segment_id, end_segment_id, sst_ids: &[u64]| {
+            let mut state = RegionExportState::new();
+            state.base_segment_id = base_segment_id;
+            state.end_segment_id = end_segment_id;
+            state.exported_index = 5;
+            state.set_baseline(baseline(1, epoch_version, 5, sst_ids));
 
-        let mut second_epoch = first.clone();
-        second_epoch.epoch_version = 3;
-        second_epoch.base_segment_id = 30;
-        second_epoch.end_segment_id = 40;
-        second_epoch.set_baseline(baseline(1, 3, 5, &[101, 102]));
+            let mut export = RegionExport::new();
+            export.region_id = 1;
+            export.epoch_version = epoch_version;
+            export.start_key = b"a".to_vec();
+            export.end_key = b"z".to_vec();
+            export.set_state(state);
+            export
+        };
+        let first = export(2, 10, 20, &[100, 101]);
+        let second_epoch = export(3, 30, 40, &[101, 102]);
 
         let mut meta = rfenginepb::CommittedLogBackupMeta::new();
         meta.regions.push(first.clone());

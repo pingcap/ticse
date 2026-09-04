@@ -508,8 +508,10 @@ Optional committed-log export.
   before publishing the partial segment. If a publish is already active and
   this operation stages another partial segment, its callback waits for that
   segment to be published and accepted by its owning Peer as well. The response
-  validates the captured index, Region ID, and range version. It must not read a
-  newer commit index after export or require the Region log to become idle.
+  validates the captured index and baseline against the requested Region. Backup
+  metadata stores the Region ID, range version, range, and export state together;
+  Region identity is not part of `RegionExportState`. It must not read a newer
+  commit index after export or require the Region log to become idle.
   Adding another completion condition requires explicit approval from a
   non-agent developer.
 - Region preparation runs serially on the export worker. Segment and data-file
@@ -524,8 +526,10 @@ Optional committed-log export.
   interpret export state. A crash before a truncation batch persists it can
   only cause re-export.
 - A baseline is eligible only after initial flush produced a self-contained
-  `ShardMeta`. Export state is bound to epoch and range and is
-  invalidated while a new baseline is pending. When the optional
+  `ShardMeta`. A state without a baseline is valid CvRDT state, but it is not a
+  usable backup position or Raft-log GC fence. Restoring a snapshot joins a
+  baseline-free invalidation at the received index, so a snapshot beyond the
+  exported prefix cannot leave an unusable older baseline active. When the optional
   `raft_log_export_max_bytes_per_baseline` is set, export state also
   persists estimated serialized entry bytes since the baseline. Once the limit
   is exceeded and `ShardMeta` provides a newer baseline, rotation first requires
@@ -534,16 +538,24 @@ Optional committed-log export.
   and immediately sends the updated state to the owning Peer for whole-group
   broadcast. Other advances never rebuild the same snapshot solely because the
   byte count remains over the limit.
-- Any local Peer, including a follower, can install a published export state
-  and propagate it to the other Peers. Receivers accept propagation from any
-  member. A state whose `exported_index` or baseline index is lower than the
-  locally known value is discarded; equal indexes may replace the stored artifact.
-  Planned leader transfer also carries export state in the pre-transfer request,
-  and the target applies it before acknowledging the transfer.
-- Do not use the in-memory Raft role as the coordinator for export state. Role
-  observations are not a reliable ordering authority when the coordination
-  information does not enter the Raft log; monotonic `exported_index` is the
-  cross-Peer arbitration rule instead.
+- `RegionExportState` is a CvRDT gossiped within its Raft group. Its state body
+  contains no Region ID, epoch, or range; the Raft group, Peer, router, and
+  persistence slot provide that namespace. A baseline is also opaque to the
+  CvRDT except for its index. State bodies are ordered first by `exported_index`.
+  At the same exported index, a missing baseline invalidates older baselines,
+  while a baseline exactly at that index supersedes the invalidation. Equivalent
+  bodies use a deterministic artifact tie-breaker. Join selects the greater body
+  and independently takes the maximum `end_segment_id`, which is only an
+  upper-bound filter. The other persisted fields describe the selected
+  `(baseline, exported_index)` pair. This join is commutative, associative, and
+  idempotent.
+- Any local Peer, including a follower, may update and broadcast export state,
+  and receivers accept valid propagation from any member. Leadership currently
+  decides where automatic export work is scheduled, but it is not an ownership
+  or ordering rule for the CvRDT. Do not reject an update merely because its
+  source or receiver is a follower. Planned leader transfer also carries export
+  state in the pre-transfer request, and the target joins it before acknowledging
+  the transfer.
 - The rfstore backup interface owns the store request type, underlying engine
   backup, committed-log export, and export-state collection. The rfengine backup
   task has no committed-log mode or export-state knowledge.

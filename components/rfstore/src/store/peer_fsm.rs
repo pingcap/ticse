@@ -77,7 +77,7 @@ use crate::{
         Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
-        load_last_peer_state, load_valid_export_state,
+        load_last_peer_state, load_ready_export_state,
         metrics::{
             COLD_CAMPAIGN_EVENT_COUNTER_VEC, INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER,
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
@@ -3606,7 +3606,7 @@ impl<'a> PeerMsgHandler<'a> {
         // truncated index until a self-contained baseline has been published.
         let truncated_idx = self.peer.get_store().truncated_index();
         let export_state = if self.ctx.cfg.enable_raft_log_export {
-            load_valid_export_state(&engines.raft, peer_id, self.peer.region(), truncated_idx)
+            load_ready_export_state(&engines.raft, peer_id, truncated_idx)
         } else {
             None
         };
@@ -3680,7 +3680,10 @@ impl<'a> PeerMsgHandler<'a> {
 
         if to_truncate_idx > truncated_idx {
             if let Some(state) = export_state {
-                if let Err(err) = write_export_state(&mut self.ctx.raft_wb, peer_id, &state) {
+                let region = self.peer.region().clone();
+                if let Err(err) =
+                    write_export_state(&mut self.ctx.raft_wb, peer_id, &region, &state)
+                {
                     error!("failed to stage raft log export state with truncation";
                         "tag" => self.peer.tag(), "err" => ?err);
                     return;

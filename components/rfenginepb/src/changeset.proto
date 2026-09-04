@@ -111,24 +111,21 @@ message FileDependency {
     uint64 file_id = 2;
 }
 
+// Raft-group-scoped CvRDT state. Its storage or message envelope supplies the
+// Region identity.
 message RegionExportState {
-    uint64 region_id = 1;
-    RaftLogBaseline baseline = 2;
-    uint64 base_segment_id = 3;
-    uint64 exported_index = 4;
-    repeated FileDependency dependency_objects = 5;
-    uint64 epoch_version = 6;
-    bytes start_key = 7;
-    bytes end_key = 8;
-    uint64 end_segment_id = 9;
-    uint64 estimated_entry_bytes_since_baseline = 10;
+    RaftLogBaseline baseline = 1;
+    uint64 base_segment_id = 2;
+    uint64 exported_index = 3;
+    repeated FileDependency dependency_objects = 4;
+    uint64 end_segment_id = 5;
+    uint64 estimated_entry_bytes_since_baseline = 6;
 }
 
+// Opaque snapshot selected by its Raft log index.
 message RaftLogBaseline {
-    uint64 region_id = 1;
-    uint64 epoch_version = 2;
-    uint64 index = 3;
-    bytes snapshot_data = 4;
+    uint64 index = 1;
+    bytes snapshot_data = 2;
 }
 
 message RaftEntryRecord {
@@ -163,5 +160,14 @@ message RaftEntrySegment {
 message CommittedLogBackupMeta {
     uint64 cluster_id = 1;
     uint64 backup_ts = 2;
-    repeated RegionExportState regions = 3;
+    repeated RegionExport regions = 3;
+}
+
+// One backup Region and its captured export state.
+message RegionExport {
+    uint64 region_id = 1;
+    uint64 epoch_version = 2;
+    bytes start_key = 3;
+    bytes end_key = 4;
+    RegionExportState state = 5;
 }
