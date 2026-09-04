@@ -22,7 +22,9 @@
 //! On disk: ordinary min-max prefix (values + separate has_null / has_value
 //! byte arrays for legacy MinMax compatibility) inside
 //! `compressed_min_max_pack`, with an optional `TRMM` trailer that stores
-//! trim values and the same unified `pack_marks` bytes.
+//! trim values and the same unified `pack_marks` bytes. Unknown trailer
+//! `format_version` is soft-ignored (ordinary only); see
+//! `MAINTAINER_GUIDE.md` §17.3.
 
 use std::sync::OnceLock;
 
@@ -98,7 +100,6 @@ pub(crate) enum TrimParseError {
     TooShort,
     #[allow(dead_code)]
     BadMagic,
-    UnsupportedVersion,
     InvalidBounds,
     PackCountMismatch,
     InvalidPackMarks,
@@ -109,9 +110,6 @@ impl std::fmt::Display for TrimParseError {
         match self {
             TrimParseError::TooShort => write!(f, "trim min-max trailer too short"),
             TrimParseError::BadMagic => write!(f, "trim min-max trailer bad magic"),
-            TrimParseError::UnsupportedVersion => {
-                write!(f, "unsupported trim min-max format version")
-            }
             TrimParseError::InvalidBounds => write!(f, "invalid trim min-max bounds"),
             TrimParseError::PackCountMismatch => write!(f, "trim min-max pack count mismatch"),
             TrimParseError::InvalidPackMarks => write!(f, "invalid trim min-max pack marks"),
@@ -370,6 +368,10 @@ impl TemporalMinMaxIndex {
 
     /// Parse optional TRMM trailer into the trim view. Returns unchanged `buf`
     /// when magic is absent.
+    ///
+    /// Unknown `format_version` is soft-ignored: the already-parsed ordinary
+    /// prefix is kept and trim stays disabled (`has_trim_trailer() == false`).
+    /// Corrupt v1 trailers still fail hard.
     pub fn try_parse_trailer_into<'a>(
         &mut self,
         buf: &'a [u8],
@@ -391,7 +393,15 @@ impl TemporalMinMaxIndex {
         }
         let format_version = cursor.get_u32_le();
         if format_version != TRIM_MINMAX_FORMAT_VERSION {
-            return Err(TrimParseError::UnsupportedVersion);
+            // Forward-compatible: v2+ trailer layouts are unknown to this
+            // reader. Ordinary prefix in front remains valid; drop trim only.
+            // The rest of this min-max blob is bounded by the outer length, so
+            // skip chaining further trailers after an unknown TRMM version.
+            warn!(
+                "ignoring unsupported TRMM format_version {}; falling back to ordinary min-max",
+                format_version
+            );
+            return Ok(&[]);
         }
         let lower_bound = cursor.get_u64_le();
         let upper_bound = cursor.get_u64_le();
@@ -942,6 +952,39 @@ mod tests {
         let remaining = parsed.try_parse_trailer_into(buf, 1, 8, false, 1).unwrap();
         assert_eq!(remaining, buf);
         assert!(!parsed.has_trim_trailer());
+    }
+
+    #[test]
+    fn test_trim_trailer_unknown_version_falls_back_to_ordinary() {
+        let mut idx = TemporalMinMaxIndex::new(1, 8, false, FieldTypeTp::DateTime);
+        idx.push_pack(
+            Some((&1000_u64.to_le_bytes(), &2100_u64.to_le_bytes())),
+            Some((&1000_u64.to_le_bytes(), &1000_u64.to_le_bytes())),
+            pack_mark::ORDINARY_HAS_VALUE | pack_mark::TRIM_HAS_VALUE | pack_mark::TRIMMED_HIGH,
+        );
+
+        let mut buf = vec![];
+        idx.write_ordinary_prefix_to(&mut buf);
+        let ordinary_len = buf.len();
+        idx.write_trailer_to(&mut buf);
+        // Bump TRMM format_version in place (after magic).
+        let version_off = ordinary_len + 4;
+        buf[version_off..version_off + 4].copy_from_slice(&2u32.to_le_bytes());
+
+        let mut parsed = TemporalMinMaxIndex::new(1, 8, false, FieldTypeTp::DateTime);
+        let remaining = parsed.parse_ordinary_prefix(&buf, 1, 8, false);
+        let after_trailer = parsed
+            .try_parse_trailer_into(remaining, 1, 8, false, 1)
+            .unwrap();
+        assert!(after_trailer.is_empty());
+        assert!(!parsed.has_trim_trailer());
+        // Ordinary prefix must still be usable.
+        assert!(parsed.ordinary_has_value(0));
+        let expected_min = 1000_u64.to_le_bytes();
+        assert_eq!(
+            parsed.ordinary_values.get_not_null_value(0),
+            expected_min.as_slice()
+        );
     }
 
     #[test]

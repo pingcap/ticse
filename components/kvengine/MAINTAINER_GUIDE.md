@@ -1005,7 +1005,24 @@ Why:
 - Columnar layout allows efficient scans and predicate pushdown;
 - Packs enable vectorized processing and compression efficiency.
 
-### 17.3 Unconverted L0 Tracking
+### 17.3 Temporal Min-Max (TRMM) Trailer
+
+DATE / DATETIME / TIMESTAMP columns store ordinary pack min-max plus an
+optional `TRMM` trailer (tighter trim range for sentinel/outlier pruning).
+
+- Ordinary prefix stays the compatibility baseline; trim is an optional
+  rough-check optimization on top.
+- `format_version` bump means **trailer layout change only**. Do not change
+  ordinary-prefix layout or semantics behind a TRMM version bump.
+- Readers soft-ignore unknown `format_version`: keep the ordinary view, leave
+  trim disabled, and still open the file. Corrupt claimed-v1 trailers remain
+  fail-closed.
+- Shipping a new trailer version therefore does not require a hard cluster
+  cutover for file open; older readers just lose trim pruning until upgraded.
+  Breaking ordinary-prefix compatibility needs a higher-level columnar/meta
+  version, not TRMM alone.
+
+### 17.4 Unconverted L0 Tracking
 
 - Shards track `unconverted_l0s` for row files not yet converted.
 - Keep tracking new flushed L0s as long as `columnar_table_ids` is non-empty,
@@ -1022,7 +1039,7 @@ Why:
 - Decoupling conversion keeps the write path fast;
 - Tracking unconverted L0 avoids losing visibility in analytical queries.
 
-### 17.4 Schema Updates And Columnar Table Ids
+### 17.5 Schema Updates And Columnar Table Ids
 
 - Schema updates arrive as UpdateSchemaMeta ChangeSets.
 - ShardData keeps `schema_version` and `restore_version`
