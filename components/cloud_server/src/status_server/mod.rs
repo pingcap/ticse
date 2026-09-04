@@ -557,6 +557,28 @@ fn restore_shard_keyspace_id(cs: &kvenginepb::ChangeSet) -> Option<u32> {
     ApiV2::get_u32_keyspace_id_by_key(snapshot.get_outer_start())
 }
 
+fn force_backup_ts_barrier_precheck(
+    backup_config: &rfengine::BackupConfig,
+    concurrency_manager: &ConcurrencyManager,
+) -> Option<(StatusCode, &'static str)> {
+    if !backup_config.force_backup_ts_barrier {
+        return None;
+    }
+    if backup_config.backup_ts.is_none() {
+        return Some((
+            StatusCode::BAD_REQUEST,
+            "backup-ts is required when force-backup-ts-barrier is enabled",
+        ));
+    }
+    if concurrency_manager.get_latest_backup_ts().is_none() {
+        return Some((
+            StatusCode::PRECONDITION_FAILED,
+            "storage.check_backup_ts is disabled",
+        ));
+    }
+    None
+}
+
 pub struct StatusServer {
     thread_pool: Arc<Runtime>,
     close_tx: Sender<()>,
@@ -3634,14 +3656,29 @@ impl StatusServer {
                 "cluster id mismatch",
             ));
         }
+        if let Some((status_code, message)) =
+            force_backup_ts_barrier_precheck(&backup_config, &ctx.concurrency_manager)
+        {
+            return Ok(make_response(status_code, message));
+        }
 
         let (wait_backup_ts_ok, wait_backup_ts_dur) =
             if let Some(backup_ts) = backup_config.backup_ts {
-                if let Err(e) = ctx
+                if let Err(err) = ctx
                     .concurrency_manager
                     .update_max_ts(backup_ts.into(), "status_server_backup")
                 {
-                    warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
+                    if backup_config.force_backup_ts_barrier {
+                        error!("backup failed to update max_ts";
+                            "store_id" => store_ident.store_id,
+                            "backup_ts" => backup_ts,
+                            "err" => ?err);
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to update max_ts: {err:?}"),
+                        ));
+                    }
+                    warn!("failed to update max_ts in concurrency manager"; "err" => ?err);
                 }
 
                 ctx.concurrency_manager.replace_backup_ts(backup_ts.into());
@@ -3659,6 +3696,17 @@ impl StatusServer {
             } else {
                 (true, None)
             };
+        if !wait_backup_ts_ok && backup_config.force_backup_ts_barrier {
+            warn!(
+                "backup-ts barrier failed";
+                "store_id" => store_ident.store_id,
+                "wait_backup_ts" => ?wait_backup_ts_dur,
+            );
+            return Ok(make_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "backup-ts barrier timed out or an old marker remains referenced",
+            ));
+        }
         let (callback, future) = paired_future_callback();
         let task = rfengine::BackupTask::new(callback, backup_config);
         ctx.rfengine.backup(task);
@@ -5641,22 +5689,24 @@ mod tests {
 
     use api_version::ApiV2;
     use bytes::Bytes;
+    use concurrency_manager::{ActionOnInvalidMaxTs, ConcurrencyManager};
     use hyper::{
-        Body, Client, Request, Server,
+        Body, Client, Request, Server, StatusCode,
         body::HttpBody,
         header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
         service::{make_service_fn, service_fn},
     };
     use tikv_util::memory::MemoryLimiter;
     use tokio::sync::Semaphore;
+    use txn_types::TimeStamp;
 
     use super::{
         DfsFileReadAdmissionGuard, DfsFileReadRangeError, DfsFileReadRequestGuard,
         ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES, ONLINE_SNAPSHOT_MAX_TTL,
         ONLINE_SNAPSHOT_MEMORY_PERMITS, ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES,
-        RestoreShardFenceRegistry, get_bounded_duration_param, get_first_path_segment,
-        get_optional_uint_param, online_snapshot_dump_concurrency, online_snapshot_memory_permits,
-        restore_shard_keyspace_id,
+        RestoreShardFenceRegistry, force_backup_ts_barrier_precheck, get_bounded_duration_param,
+        get_first_path_segment, get_optional_uint_param, online_snapshot_dump_concurrency,
+        online_snapshot_memory_permits, restore_shard_keyspace_id,
     };
     use crate::StatusServer;
 
@@ -5684,6 +5734,63 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(get_first_path_segment(input), expected);
         }
+    }
+
+    #[test]
+    fn test_force_backup_ts_barrier_precheck_requires_backup_ts() {
+        let backup_config = rfengine::BackupConfig {
+            force_backup_ts_barrier: true,
+            ..Default::default()
+        };
+        let concurrency_manager = ConcurrencyManager::new(TimeStamp::new(1));
+
+        assert_eq!(
+            force_backup_ts_barrier_precheck(&backup_config, &concurrency_manager),
+            Some((
+                StatusCode::BAD_REQUEST,
+                "backup-ts is required when force-backup-ts-barrier is enabled"
+            ))
+        );
+    }
+
+    #[test]
+    fn test_force_backup_ts_barrier_precheck_requires_check_backup_ts() {
+        let backup_config = rfengine::BackupConfig {
+            backup_ts: Some(2),
+            force_backup_ts_barrier: true,
+            ..Default::default()
+        };
+        let concurrency_manager = ConcurrencyManager::new(TimeStamp::new(1));
+
+        assert_eq!(
+            force_backup_ts_barrier_precheck(&backup_config, &concurrency_manager),
+            Some((
+                StatusCode::PRECONDITION_FAILED,
+                "storage.check_backup_ts is disabled"
+            ))
+        );
+    }
+
+    #[test]
+    fn test_force_backup_ts_barrier_precheck_accepts_enabled_check() {
+        let backup_config = rfengine::BackupConfig {
+            backup_ts: Some(2),
+            force_backup_ts_barrier: true,
+            ..Default::default()
+        };
+        let concurrency_manager = ConcurrencyManager::new_with_config(
+            TimeStamp::new(1),
+            Duration::from_secs(1),
+            ActionOnInvalidMaxTs::Panic,
+            None,
+            Duration::from_secs(2),
+            true,
+        );
+
+        assert_eq!(
+            force_backup_ts_barrier_precheck(&backup_config, &concurrency_manager),
+            None
+        );
     }
 
     #[test]

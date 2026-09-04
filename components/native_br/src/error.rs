@@ -114,6 +114,8 @@ pub enum Error {
     MvccError(#[from] tikv::storage::mvcc::Error),
     #[error("Backup error {0}")]
     BackupError(String),
+    #[error("Backup succeeded at {backup_path}, but cleanup failed: {detail}")]
+    BackupPartialSuccess { backup_path: String, detail: String },
     #[error("Backup error on stores {0:?}")]
     BackupErrorOnStores(Vec<Error>, Vec<kvproto::metapb::Store>),
     #[error("No snapshot available error {0}")]

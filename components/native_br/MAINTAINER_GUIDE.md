@@ -146,9 +146,8 @@ beyond their interactions with complex flows.
 
 The current deployment routes cluster backup requests to one designated cloud
 worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
-Temporary DFS-worker enablement still uses the ordinary instant-backup path and
-therefore enters the same `BackupRunner` queue; there is no separate on-demand
-backup entry point.
+Target-time backup from `cse-ctl` is a separate one-shot entry point and must
+own its own GC fence and DFS-worker state cleanup.
 
 The worker protects second-based backup names within that owner. If backup
 routing is changed to allow multiple owners, equivalent cluster-wide
@@ -178,6 +177,16 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
+  - A one-time backup requested for a target physical time uses full/base backup
+    metadata: it installs a target-time native-BR service safepoint just before
+    the target, enables DFS workers, waits for PD to return a greater backup_ts,
+    sends that backup_ts to every store as the commit-record barrier, verifies
+    that no store reports missing commit records, and flushes DFS data before
+    writing cluster metadata. Store backup still uses the lightweight RPC path.
+    The target-time GC safepoint keeps the recorded `safe_ts` at or before the
+    target, and DFS workers that were originally disabled are disabled again
+    afterward. The safepoint relies on its 12-hour TTL while waiting for the
+    target and is removed after the attempt finishes.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -189,6 +198,9 @@ Important logic that often surprises maintainers:
   The backup meta records tolerated stores to inform later restore logic.
 - **Missing stores are detected after fan-out** by comparing PD store
   list with the stores recorded in the meta.
+- **Target-time backup is strict**: it rejects tolerated store errors because
+  it is creating a base backup for a requested physical time and must not
+  publish metadata with intentionally missing stores.
 
 `backup_stores` handles concurrency and error tolerance:
 - Each store is contacted via `/rfengine/backup`.
