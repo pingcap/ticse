@@ -6,7 +6,9 @@ use tipb::ColumnInfo;
 
 use super::{
     TableMeta,
+    columnar::MinMaxIndex,
     filter_type::{FilterOpResult, FilterOpResults, FilterType},
+    temporal_minmax::{TemporalMinMaxIndex, TrimPredicateClass},
 };
 use crate::table::columnar::is_unsigned;
 
@@ -389,10 +391,15 @@ impl FilterOperator {
     }
 
     pub(crate) fn rough_check(&self, table_meta: &TableMeta) -> FilterOpResults {
+        // Push NOT through once so prepare/eval see a comparison or And/Or tree.
+        if self.op == FilterType::Not {
+            return self.transform_not_op().rough_check(table_meta);
+        }
         let pack_num = table_meta.handle_column.pack_offsets.num_packs();
+        let prepared = self.prepare_rough_check(table_meta);
         let mut res = Vec::with_capacity(pack_num);
         for pack_idx in 0..pack_num {
-            res.push(self.rough_check_pack(pack_idx, table_meta));
+            res.push(prepared.eval(pack_idx));
         }
         res
     }
@@ -402,10 +409,31 @@ impl FilterOperator {
         pack_idx: usize,
         table_meta: &TableMeta,
     ) -> FilterOpResult {
+        if self.op == FilterType::Not {
+            return self
+                .transform_not_op()
+                .rough_check_pack(pack_idx, table_meta);
+        }
+        self.prepare_rough_check(table_meta).eval(pack_idx)
+    }
+
+    /// Build a pack-independent plan: decode/eligibility for trim once; logical
+    /// children prepared once. Pack loops only call
+    /// [`PreparedRoughCheck::eval`].
+    fn prepare_rough_check<'a>(&'a self, table_meta: &'a TableMeta) -> PreparedRoughCheck<'a> {
         match self.op {
-            FilterType::And => self.handle_logical_and(pack_idx, table_meta),
-            FilterType::Or => self.handle_logical_or(pack_idx, table_meta),
-            FilterType::Not => self.handle_logical_not(pack_idx, table_meta),
+            FilterType::And => PreparedRoughCheck::And(
+                self.children
+                    .iter()
+                    .map(|c| c.prepare_rough_check(table_meta))
+                    .collect(),
+            ),
+            FilterType::Or => PreparedRoughCheck::Or(
+                self.children
+                    .iter()
+                    .map(|c| c.prepare_rough_check(table_meta))
+                    .collect(),
+            ),
             FilterType::Equal
             | FilterType::NotEqual
             | FilterType::Less
@@ -414,33 +442,50 @@ impl FilterOperator {
             | FilterType::GreaterEqual
             | FilterType::In
             | FilterType::NotIn
-            | FilterType::IsNull => self.handle_comparison(pack_idx, table_meta),
-            _ => FilterOpResult::Unknown,
+            | FilterType::IsNull => self.prepare_comparison(table_meta),
+            _ => PreparedRoughCheck::Unknown,
         }
     }
 
-    #[inline]
-    fn handle_logical_and(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
-        self.children
-            .iter()
-            .fold(FilterOpResult::Some, |res, child| {
-                res & child.rough_check_pack(pack_idx, table_meta)
-            })
-    }
+    fn prepare_comparison<'a>(&'a self, table_meta: &'a TableMeta) -> PreparedRoughCheck<'a> {
+        let compare = self
+            .compare
+            .as_ref()
+            .expect("operator must have compare data");
+        let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {
+            return PreparedRoughCheck::AlwaysSome;
+        };
 
-    #[inline]
-    fn handle_logical_or(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
-        self.children
-            .iter()
-            .fold(FilterOpResult::None, |res, child| {
-                res | child.rough_check_pack(pack_idx, table_meta)
-            })
-    }
+        let field_type = FieldTypeTp::from_i32(col_meta.col_info.get_tp()).unwrap();
+        let is_unsigned_col = is_unsigned(&col_meta.col_info);
 
-    #[inline]
-    fn handle_logical_not(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
-        let new_op = self.children[0].transform_not_op();
-        new_op.rough_check_pack(pack_idx, table_meta)
+        if let Some(temporal) = &col_meta.temporal_min_max {
+            let trim_plan = if self.enable_trim_minmax {
+                temporal.prepare_trim_plan(self.op, &compare.values)
+            } else {
+                None
+            };
+            return PreparedRoughCheck::Temporal {
+                index: temporal,
+                op: self.op,
+                field_type,
+                is_unsigned: is_unsigned_col,
+                values: &compare.values,
+                trim_plan,
+            };
+        }
+
+        if let Some(min_max) = &col_meta.min_max {
+            return PreparedRoughCheck::Ordinary {
+                index: min_max,
+                op: self.op,
+                field_type,
+                is_unsigned: is_unsigned_col,
+                values: &compare.values,
+            };
+        }
+
+        PreparedRoughCheck::AlwaysSome
     }
 
     fn transform_not_op(&self) -> FilterOperator {
@@ -511,78 +556,99 @@ impl FilterOperator {
         op.enable_trim_minmax = self.enable_trim_minmax;
         op
     }
+}
 
-    fn handle_comparison(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
-        let compare = self
-            .compare
-            .as_ref()
-            .expect("operator must have compare data");
-        let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {
-            // If the column does not exist in the table, we treat it as no min-max index.
-            return FilterOpResult::Some;
-        };
+/// Pack-independent rough-check plan. Trim decode/eligibility and column lookup
+/// happen in [`FilterOperator::prepare_rough_check`]; only pack marks/ranges
+/// are touched in [`Self::eval`].
+enum PreparedRoughCheck<'a> {
+    AlwaysSome,
+    Unknown,
+    Temporal {
+        index: &'a TemporalMinMaxIndex,
+        op: FilterType,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+        values: &'a [Vec<u8>],
+        trim_plan: Option<TrimPredicateClass>,
+    },
+    Ordinary {
+        index: &'a MinMaxIndex,
+        op: FilterType,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+        values: &'a [Vec<u8>],
+    },
+    And(Vec<PreparedRoughCheck<'a>>),
+    Or(Vec<PreparedRoughCheck<'a>>),
+}
 
-        let field_type = FieldTypeTp::from_i32(col_meta.col_info.get_tp()).unwrap();
-        let is_unsigned_col = is_unsigned(&col_meta.col_info);
-
-        if let Some(temporal) = &col_meta.temporal_min_max {
-            return temporal.check(
-                self.op,
-                pack_idx,
+impl PreparedRoughCheck<'_> {
+    fn eval(&self, pack_idx: usize) -> FilterOpResult {
+        match self {
+            PreparedRoughCheck::AlwaysSome => FilterOpResult::Some,
+            PreparedRoughCheck::Unknown => FilterOpResult::Unknown,
+            PreparedRoughCheck::Temporal {
+                index,
+                op,
                 field_type,
-                is_unsigned_col,
-                &compare.values,
-                self.enable_trim_minmax,
-            );
-        }
-
-        if let Some(min_max) = &col_meta.min_max {
-            let pass = match self.op {
-                FilterType::Equal => {
-                    min_max.check_equal(pack_idx, &compare.values[0], field_type, is_unsigned_col)
-                }
-                FilterType::NotEqual => min_max.check_not_equal(
-                    pack_idx,
-                    &compare.values[0],
-                    field_type,
-                    is_unsigned_col,
-                ),
-                FilterType::Less => {
-                    min_max.check_less(pack_idx, &compare.values[0], field_type, is_unsigned_col)
-                }
-                FilterType::LessEqual => min_max.check_less_equal(
-                    pack_idx,
-                    &compare.values[0],
-                    field_type,
-                    is_unsigned_col,
-                ),
-                FilterType::Greater => {
-                    min_max.check_greater(pack_idx, &compare.values[0], field_type, is_unsigned_col)
-                }
-                FilterType::GreaterEqual => min_max.check_greater_equal(
-                    pack_idx,
-                    &compare.values[0],
-                    field_type,
-                    is_unsigned_col,
-                ),
-                FilterType::In => {
-                    min_max.check_in(pack_idx, &compare.values, field_type, is_unsigned_col)
-                }
-                FilterType::NotIn => {
-                    min_max.check_not_in(pack_idx, &compare.values, field_type, is_unsigned_col)
-                }
-                FilterType::IsNull => min_max.check_is_null(pack_idx),
-                _ => unreachable!("Invalid filter type for comparison"),
-            };
-            if pass {
-                FilterOpResult::Some
-            } else {
-                FilterOpResult::None
+                is_unsigned,
+                values,
+                trim_plan,
+            } => index.check(*op, pack_idx, *field_type, *is_unsigned, values, *trim_plan),
+            PreparedRoughCheck::Ordinary {
+                index,
+                op,
+                field_type,
+                is_unsigned,
+                values,
+            } => ordinary_minmax_check(index, *op, pack_idx, *field_type, *is_unsigned, values),
+            PreparedRoughCheck::And(children) => {
+                children.iter().fold(FilterOpResult::Some, |res, child| {
+                    res & child.eval(pack_idx)
+                })
             }
-        } else {
-            // load pack if has no min-max
-            FilterOpResult::Some
+            PreparedRoughCheck::Or(children) => {
+                children.iter().fold(FilterOpResult::None, |res, child| {
+                    res | child.eval(pack_idx)
+                })
+            }
         }
+    }
+}
+
+fn ordinary_minmax_check(
+    min_max: &MinMaxIndex,
+    op: FilterType,
+    pack_idx: usize,
+    field_type: FieldTypeTp,
+    is_unsigned_col: bool,
+    values: &[Vec<u8>],
+) -> FilterOpResult {
+    let pass = match op {
+        FilterType::Equal => min_max.check_equal(pack_idx, &values[0], field_type, is_unsigned_col),
+        FilterType::NotEqual => {
+            min_max.check_not_equal(pack_idx, &values[0], field_type, is_unsigned_col)
+        }
+        FilterType::Less => min_max.check_less(pack_idx, &values[0], field_type, is_unsigned_col),
+        FilterType::LessEqual => {
+            min_max.check_less_equal(pack_idx, &values[0], field_type, is_unsigned_col)
+        }
+        FilterType::Greater => {
+            min_max.check_greater(pack_idx, &values[0], field_type, is_unsigned_col)
+        }
+        FilterType::GreaterEqual => {
+            min_max.check_greater_equal(pack_idx, &values[0], field_type, is_unsigned_col)
+        }
+        FilterType::In => min_max.check_in(pack_idx, values, field_type, is_unsigned_col),
+        FilterType::NotIn => min_max.check_not_in(pack_idx, values, field_type, is_unsigned_col),
+        FilterType::IsNull => min_max.check_is_null(pack_idx),
+        _ => unreachable!("Invalid filter type for comparison"),
+    };
+    if pass {
+        FilterOpResult::Some
+    } else {
+        FilterOpResult::None
     }
 }
 

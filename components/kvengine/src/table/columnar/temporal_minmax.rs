@@ -422,15 +422,41 @@ impl TemporalMinMaxIndex {
         in_half_open_range(value, self.lower_bound, self.upper_bound)
     }
 
-    pub fn is_trim_eligible_values(&self, values: &[u64]) -> bool {
-        values.iter().all(|v| self.is_trim_eligible_value(*v))
+    /// Decode predicate constants once and decide whether the trim view
+    /// applies.
+    ///
+    /// Call at rough-check entry (once per scan / file), not per pack:
+    /// eligibility depends only on column-level `E` and the fixed predicate
+    /// literals.
+    ///
+    /// Returns:
+    /// - `Some(class)` when trim rough-check can be used for every pack;
+    /// - `None` when there is no trailer, the op is unsupported, a constant
+    ///   fails to decode, or any constant lies outside `E` — use ordinary
+    ///   check.
+    pub fn prepare_trim_plan(
+        &self,
+        op: FilterType,
+        values: &[Vec<u8>],
+    ) -> Option<TrimPredicateClass> {
+        if !self.has_trim_trailer() {
+            return None;
+        }
+        let predicate_class = trim_predicate_class(op)?;
+        for v in values {
+            let packed = decode_u64_le(v)?;
+            if !self.is_trim_eligible_value(packed) {
+                return None;
+            }
+        }
+        Some(predicate_class)
     }
 
     /// Rough-check one pack.
     ///
-    /// When `enable_trim_minmax` is set and the trim view applies, uses the
-    /// tighter trim range (with outlier correction). Otherwise falls back to
-    /// the ordinary view (includes sentinels / outliers).
+    /// `trim_plan` must come from [`Self::prepare_trim_plan`] (or `None` to
+    /// force the ordinary view). Pack-local work is only trim/ordinary
+    /// range matching and outlier correction.
     pub fn check(
         &self,
         op: FilterType,
@@ -438,47 +464,18 @@ impl TemporalMinMaxIndex {
         field_type: FieldTypeTp,
         is_unsigned: bool,
         values: &[Vec<u8>],
-        enable_trim_minmax: bool,
+        trim_plan: Option<TrimPredicateClass>,
     ) -> FilterOpResult {
-        if enable_trim_minmax {
-            if let Some(result) = self.try_trim_check(op, pack_idx, field_type, is_unsigned, values)
-            {
-                return result;
+        if let Some(predicate_class) = trim_plan {
+            if self.trim_view_matches(op, pack_idx, field_type, is_unsigned, values) {
+                return FilterOpResult::Some;
             }
+            if self.apply_none_correction(pack_idx, predicate_class) {
+                return FilterOpResult::Some;
+            }
+            return FilterOpResult::None;
         }
         self.ordinary_check(op, pack_idx, field_type, is_unsigned, values)
-    }
-
-    /// Attempt trim-view rough-check for one pack.
-    ///
-    /// Returns:
-    /// - `None` when trim cannot be used (no trailer, unsupported predicate, or
-    ///   predicate constants outside `E`) — caller should use ordinary check;
-    /// - `Some(FilterOpResult)` when trim applies (retain or prune), after
-    ///   applying [`Self::apply_none_correction`] for one-sided predicates.
-    fn try_trim_check(
-        &self,
-        op: FilterType,
-        pack_idx: usize,
-        field_type: FieldTypeTp,
-        is_unsigned: bool,
-        values: &[Vec<u8>],
-    ) -> Option<FilterOpResult> {
-        if !self.has_trim_trailer() {
-            return None;
-        }
-        let predicate_class = trim_predicate_class(op)?;
-        let packed_values: Vec<u64> = values.iter().filter_map(|v| decode_u64_le(v)).collect();
-        if packed_values.len() != values.len() || !self.is_trim_eligible_values(&packed_values) {
-            return None;
-        }
-        if self.trim_view_matches(op, pack_idx, field_type, is_unsigned, values) {
-            return Some(FilterOpResult::Some);
-        }
-        if self.apply_none_correction(pack_idx, predicate_class) {
-            return Some(FilterOpResult::Some);
-        }
-        Some(FilterOpResult::None)
     }
 
     fn trim_view_matches(
@@ -614,8 +611,8 @@ impl TemporalMinMaxIndex {
     /// Ordinary-view rough-check for one pack.
     ///
     /// Uses unrestricted pack min/max (including outliers outside `E`). This is
-    /// the fallback when trim is disabled or [`Self::try_trim_check`] returns
-    /// `None`.
+    /// the fallback when trim is disabled or [`Self::prepare_trim_plan`]
+    /// returns `None`.
     fn ordinary_check(
         &self,
         op: FilterType,
