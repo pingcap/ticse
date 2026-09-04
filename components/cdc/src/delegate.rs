@@ -18,7 +18,7 @@ use cloud_encryption::ToEncryptionState;
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvengine::{
-    Iterator as KvIterator, UserMeta,
+    IoType, Iterator as KvIterator, UserMeta,
     table::{
         InnerKey,
         txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
@@ -818,6 +818,7 @@ impl Delegate {
                 &txn_file_ref,
                 false,
                 encryption_state,
+                IoType::Export,
             )
             .map_err(|err| {
                 Error::Other(box_err!(

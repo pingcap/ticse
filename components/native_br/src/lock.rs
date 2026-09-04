@@ -8,6 +8,7 @@ use std::{
 
 use cloud_server::modifies_to_requests;
 use dashmap::DashMap;
+use file_system::IoType;
 use kvengine::{Shard, UserMeta};
 use kvproto::kvrpcpb;
 use tikv::storage::{
@@ -668,8 +669,12 @@ impl TxnStatus {
             let mut snap = shard.try_new_snap_access()?;
             if snap.has_unloaded_tables() {
                 let guard = self.apply_locks.lock(shard_id).await;
-                self.en
-                    .load_unloaded_tables(snap.get_id(), snap.get_version(), false)?;
+                self.en.load_unloaded_tables(
+                    snap.get_id(),
+                    snap.get_version(),
+                    false,
+                    IoType::Import,
+                )?;
                 drop(guard);
                 shard = self
                     .en

@@ -7,7 +7,8 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
-    Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
+    Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
+    collect_snap_lock_txn_file_refs,
     table::{
         SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -394,7 +395,11 @@ fn prepare_txn_file_ref(
     encryption_state: EncryptionState,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
+    manager.prepare_txn_chunks(
+        txn_file_ref.chunk_ids.clone(),
+        encryption_state,
+        IoType::Other,
+    )
 }
 
 fn recover_change_set(

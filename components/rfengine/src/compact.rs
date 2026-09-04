@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use file_system::IoRateLimiter;
+use file_system::{IoRateLimiter, IoType};
 use rfenginepb::{PeerMeta, RaftLogFile};
 use tikv_util::{
     sys::SysQuota,
@@ -246,6 +246,7 @@ fn write_raft_log_file(
             &mut file,
             &buf,
             rate_limiter,
+            IoType::Compaction,
             WRITE_RLOG_BATCH_SIZE,
         )?;
         let remained_size = buf.len() - synced_size;
