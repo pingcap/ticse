@@ -21,7 +21,7 @@ use crate::{
                 PROP_KEY_ORIGIN_FID, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
             },
             columnar_meta_cache::ColumnarMetaCache,
-            trim_minmax::{TrimMinMaxIndex, is_supported_temporal_type},
+            temporal_minmax::{TemporalMinMaxIndex, is_supported_temporal_type},
         },
         file::File,
         parse_prop_data,
@@ -559,8 +559,10 @@ pub struct ColumnMeta {
     // The length is number_of_packs + 1, the last element is the end offset of the last pack.
     pub(crate) pack_offsets: PackOffsets,
     // table level min-max, contains just two values, can be used to filter the whole file.
+    // Non-temporal columns use `min_max`; temporal columns use `temporal_min_max`
+    // which embeds ordinary + optional trim views.
     pub(crate) min_max: Option<MinMaxIndex>,
-    pub(crate) trim_min_max: Option<TrimMinMaxIndex>,
+    pub(crate) temporal_min_max: Option<TemporalMinMaxIndex>,
     pub(crate) compressed_min_max_pack: Vec<u8>,
 }
 
@@ -570,17 +572,18 @@ impl ColumnMeta {
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
         let tp = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
-        let min_max = (can_build_min_max(&col_info) && need_min_max)
+        let is_temporal = is_supported_temporal_type(tp);
+        let min_max = (can_build_min_max(&col_info) && need_min_max && !is_temporal)
             .then(|| MinMaxIndex::new(col_id, fixed_size, nullable));
-        let trim_min_max = (need_min_max && is_supported_temporal_type(tp))
-            .then(|| TrimMinMaxIndex::new(col_id, fixed_size, nullable, tp));
+        let temporal_min_max = (need_min_max && is_temporal)
+            .then(|| TemporalMinMaxIndex::new(col_id, fixed_size, nullable, tp));
         Self {
             col_info,
             fixed_size,
             nullable,
             pack_offsets: PackOffsets::default(),
             min_max,
-            trim_min_max,
+            temporal_min_max,
             compressed_min_max_pack: vec![],
         }
     }
@@ -596,27 +599,41 @@ impl ColumnMeta {
         let col_id = col_info.get_column_id() as i32;
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
+        let tp = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
+        let is_temporal = is_supported_temporal_type(tp);
         let min_max_idx_len = buf.get_u32_le() as usize;
-        let (min_max_opt, trim_min_max_opt) = if min_max_idx_len > 0 {
+        let (min_max_opt, temporal_min_max_opt) = if min_max_idx_len > 0 {
             let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
             buf = &buf[min_max_idx_len..];
             let mut uncompressed_min_max_buf = avec![];
             decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
-            let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
-            let remaining = min_max.parse_prefix(&uncompressed_min_max_buf);
-            let expected_pack_count = min_max.has_null_marks.len();
-            let (index_remain, trim_min_max) = TrimMinMaxIndex::try_parse_trailer(
-                remaining,
-                col_id,
-                fixed_size,
-                nullable,
-                expected_pack_count,
-            )
-            .map_err(|err| {
-                crate::table::Error::CorruptedMetaPack(format!("trim min-max index: {err}"))
-            })?;
-            let _ = index_remain; // reserved for future index trailers chained after trim
-            (Some(min_max), trim_min_max)
+            if is_temporal {
+                let mut temporal = TemporalMinMaxIndex::new(col_id, fixed_size, nullable, tp);
+                let remaining = temporal.parse_ordinary_prefix(
+                    &uncompressed_min_max_buf,
+                    col_id,
+                    fixed_size,
+                    nullable,
+                );
+                let expected_pack_count = temporal.pack_count();
+                let index_remain = temporal
+                    .try_parse_trailer_into(
+                        remaining,
+                        col_id,
+                        fixed_size,
+                        nullable,
+                        expected_pack_count,
+                    )
+                    .map_err(|err| {
+                        crate::table::Error::CorruptedMetaPack(format!("trim min-max index: {err}"))
+                    })?;
+                let _ = index_remain; // reserved for future index trailers chained after trim
+                (None, Some(temporal))
+            } else {
+                let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
+                let _remaining = min_max.parse_prefix(&uncompressed_min_max_buf);
+                (Some(min_max), None)
+            }
         } else {
             (None, None)
         };
@@ -628,7 +645,7 @@ impl ColumnMeta {
                 nullable,
                 pack_offsets,
                 min_max: min_max_opt,
-                trim_min_max: trim_min_max_opt,
+                temporal_min_max: temporal_min_max_opt,
                 compressed_min_max_pack: vec![],
             },
             buf,

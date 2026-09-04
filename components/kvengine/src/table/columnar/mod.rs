@@ -5,13 +5,15 @@ mod cache;
 mod columnar;
 mod columnar_meta_cache;
 pub mod filter;
+mod filter_type;
 mod reader;
-mod trim_minmax;
+mod temporal_minmax;
 
 pub use builder::*;
 pub use cache::*;
 pub use columnar::*;
 pub use columnar_meta_cache::*;
+pub use filter_type::{FilterOpResult, FilterOpResults, FilterType};
 pub use reader::*;
 
 /// Columnar readers treat int-handle range ends as exclusive.

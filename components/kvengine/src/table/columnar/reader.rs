@@ -44,7 +44,7 @@ use tikv_util::{
 };
 use tipb::ColumnInfo;
 
-use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
+use super::{FilterOpResult, FilterOpResults, filter::FilterOperator};
 use crate::{
     WRITE_CF,
     dfs::FileType,
@@ -5775,8 +5775,9 @@ pub mod tests {
                 .columns
                 .get(&(DT_COL_ID as i32))
                 .unwrap()
-                .trim_min_max
-                .is_some()
+                .temporal_min_max
+                .as_ref()
+                .is_some_and(|t| t.has_trim_trailer())
         );
 
         // Probe is inside E but outside every trim range; only ordinary inflation

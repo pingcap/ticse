@@ -18,7 +18,7 @@ use crate::table::{
             PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_PACK_MVCC_STATS, PackMvccStats,
             VERSION_COL_ID, compress_pack, get_unsigned,
         },
-        trim_minmax::pack_mark,
+        temporal_minmax::pack_mark,
     },
     schema_file::Schema,
     sstable::PROP_KEY_ENCRYPTION_VER,
@@ -744,42 +744,28 @@ impl ColumnarColumnBuilder {
         }
         self.fill_uncompressed_buf();
         let (total_len, offset) = self.col_meta.pack_offsets.end_offset();
-        if let Some(mut min_max) = self.col_meta.min_max.take() {
+        if let Some(mut temporal) = self.col_meta.temporal_min_max.take() {
+            let del_marks = &del_marks.unwrap()[offset as usize..self.row_count as usize];
+            let (ordinary, trim_values, mark) = self.compute_temporal_min_max(
+                del_marks,
+                temporal.lower_bound,
+                temporal.upper_bound,
+            );
+            let ordinary_refs = ordinary
+                .as_ref()
+                .map(|(min, max)| (min.as_slice(), max.as_slice()));
+            let trim_refs = trim_values
+                .as_ref()
+                .map(|(min, max)| (min.as_slice(), max.as_slice()));
+            temporal.push_pack(ordinary_refs, trim_refs, mark);
+            self.col_meta.temporal_min_max = Some(temporal);
+        } else if let Some(mut min_max) = self.col_meta.min_max.take() {
             let del_marks = &del_marks.unwrap()[offset as usize..self.row_count as usize];
             // If there is any null value and not deleted, we should set has_null to true.
             let has_null = self.pack_buffer.nullable
                 && (0..current_length).any(|i| self.pack_buffer.is_null(i) && del_marks[i] == 0);
             min_max.push_has_null(has_null);
-
-            // For temporal types, we can compute trim min/max values for sparse sentinel
-            // timestamps to improve the pack pruning.
-            if let Some(trim) = self.col_meta.trim_min_max.as_ref() {
-                let lower_bound = trim.lower_bound;
-                let upper_bound = trim.upper_bound;
-                let (ordinary, trim_values, trim_pack_mark) =
-                    self.compute_min_max_and_trim(del_marks, lower_bound, upper_bound);
-                if let Some(trim) = self.col_meta.trim_min_max.as_mut() {
-                    if let Some((min, max)) = trim_values {
-                        trim.push_value(&min);
-                        trim.push_value(&max);
-                    } else {
-                        trim.push_null();
-                        trim.push_null();
-                    }
-                    trim.push_pack_mark(
-                        trim_pack_mark | if has_null { pack_mark::NULL } else { 0 },
-                    );
-                }
-                if let Some((min, max)) = ordinary {
-                    min_max.push_value(&min);
-                    min_max.push_value(&max);
-                    min_max.push_has_value(true);
-                } else {
-                    min_max.push_null();
-                    min_max.push_null();
-                    min_max.push_has_value(false);
-                }
-            } else if let Some((min, max)) = self.compute_min_max(del_marks) {
+            if let Some((min, max)) = self.compute_min_max(del_marks) {
                 min_max.push_value(&min);
                 min_max.push_value(&max);
                 min_max.push_has_value(true);
@@ -819,29 +805,32 @@ impl ColumnarColumnBuilder {
     }
 
     fn finish_min_max_pack(&mut self) {
-        if let Some(min_max) = self.col_meta.min_max.take() {
-            min_max.write_to(&mut self.uncompressed_buf);
-            if let Some(trim) = self.col_meta.trim_min_max.as_ref() {
-                // Only write the trim min/max pack if there is any trimmed value, otherwise we
-                // can skip it and use the ordinary min/max.
-                if trim.has_any_trimmed_value() {
-                    trim.write_trailer_to(&mut self.uncompressed_buf);
-                }
+        if let Some(temporal) = self.col_meta.temporal_min_max.as_ref() {
+            temporal.write_ordinary_prefix_to(&mut self.uncompressed_buf);
+            // Only write the trim trailer if there is any trimmed value,
+            // otherwise ordinary min/max alone is enough.
+            if temporal.has_any_trimmed_value() {
+                temporal.write_trailer_to(&mut self.uncompressed_buf);
             }
+            let compressed_buf = self.compress_pack();
+            self.col_meta.compressed_min_max_pack = compressed_buf;
+        } else if let Some(min_max) = self.col_meta.min_max.take() {
+            min_max.write_to(&mut self.uncompressed_buf);
             let compressed_buf = self.compress_pack();
             self.col_meta.compressed_min_max_pack = compressed_buf;
         }
     }
 
-    /// Compute ordinary pack min/max together with trim min/max and pack marks
-    /// in a single pack traversal.
+    /// Compute ordinary/trim pack min-max and the full unified [`pack_mark`] in
+    /// a single pack traversal.
     ///
     /// Unlike [`Self::compute_min_max`], which only returns the unrestricted
     /// ordinary min/max over non-deleted non-null values, this method also
-    /// derives the trimmed min/max within `[lower_bound, upper_bound)` and the
-    /// corresponding trim pack marks (`HAS_VALUE` / `TRIMMED_LOW` /
-    /// `TRIMMED_HIGH`). Used for temporal columns that maintain a trim index.
-    fn compute_min_max_and_trim(
+    /// derives the trimmed min/max within `[lower_bound, upper_bound)` and sets
+    /// [`pack_mark::NULL`] / [`pack_mark::ORDINARY_HAS_VALUE`] /
+    /// [`pack_mark::TRIM_HAS_VALUE`] / [`pack_mark::TRIMMED_LOW`] /
+    /// [`pack_mark::TRIMMED_HIGH`] as needed.
+    fn compute_temporal_min_max(
         &self,
         del_marks: &[u8],
         lower_bound: u64,
@@ -851,29 +840,33 @@ impl ColumnarColumnBuilder {
         let mut ordinary_max: Option<u64> = None;
         let mut trim_min: Option<u64> = None;
         let mut trim_max: Option<u64> = None;
-        let mut trim_pack_mark = 0u8;
+        let mut mark = 0u8;
 
         for i in 0..self.pack_buffer.length() {
             if del_marks[i] == 1 {
                 continue;
             }
             if self.pack_buffer.nullable && self.pack_buffer.is_null(i) {
+                mark |= pack_mark::NULL;
                 continue;
             }
             let mut cursor = self.pack_buffer.get_not_null_value(i);
             let val = cursor.get_u64_le();
 
+            mark |= pack_mark::ORDINARY_HAS_VALUE;
             ordinary_min = Some(ordinary_min.map_or(val, |m| m.min(val)));
             ordinary_max = Some(ordinary_max.map_or(val, |m| m.max(val)));
 
+            // Packed DATE/DATETIME/TIMESTAMP are LE u64; chronological order
+            // matches unsigned numeric order (same as compute_min_max_fixed::<u64>).
             if val >= lower_bound && val < upper_bound {
-                trim_pack_mark |= pack_mark::HAS_VALUE;
+                mark |= pack_mark::TRIM_HAS_VALUE;
                 trim_min = Some(trim_min.map_or(val, |m| m.min(val)));
                 trim_max = Some(trim_max.map_or(val, |m| m.max(val)));
             } else if val < lower_bound {
-                trim_pack_mark |= pack_mark::TRIMMED_LOW;
+                mark |= pack_mark::TRIMMED_LOW;
             } else {
-                trim_pack_mark |= pack_mark::TRIMMED_HIGH;
+                mark |= pack_mark::TRIMMED_HIGH;
             }
         }
 
@@ -889,7 +882,7 @@ impl ColumnarColumnBuilder {
             }
             _ => None,
         };
-        (ordinary, trim_values, trim_pack_mark)
+        (ordinary, trim_values, mark)
     }
 
     fn compute_min_max(&self, del_marks: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -1013,7 +1006,7 @@ mod tests {
     use super::*;
     use crate::table::columnar::{
         ColumnBuffer,
-        trim_minmax::{default_lower_bound, default_upper_bound},
+        temporal_minmax::{default_lower_bound, default_upper_bound},
     };
 
     fn datetime_col_info(nullable: bool) -> ColumnInfo {
@@ -1054,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_min_max_and_trim_in_range_only() {
+    fn test_compute_temporal_min_max_in_range_only() {
         let mut builder = make_builder(false);
         let lower = default_lower_bound(FieldTypeTp::DateTime);
         let upper = default_upper_bound(FieldTypeTp::DateTime);
@@ -1066,7 +1059,7 @@ mod tests {
         push_u64(&mut builder, v3);
         let del_marks = vec![0u8; 3];
 
-        let (ordinary, trim, mark) = builder.compute_min_max_and_trim(&del_marks, lower, upper);
+        let (ordinary, trim, mark) = builder.compute_temporal_min_max(&del_marks, lower, upper);
 
         let (omin, omax) = ordinary.unwrap();
         assert_eq!(decode_u64(&omin), v1);
@@ -1074,11 +1067,14 @@ mod tests {
         let (tmin, tmax) = trim.unwrap();
         assert_eq!(decode_u64(&tmin), v1);
         assert_eq!(decode_u64(&tmax), v2);
-        assert_eq!(mark, pack_mark::HAS_VALUE);
+        assert_eq!(
+            mark,
+            pack_mark::ORDINARY_HAS_VALUE | pack_mark::TRIM_HAS_VALUE
+        );
     }
 
     #[test]
-    fn test_compute_min_max_and_trim_high_outlier() {
+    fn test_compute_temporal_min_max_high_outlier() {
         let mut builder = make_builder(false);
         let lower = default_lower_bound(FieldTypeTp::DateTime);
         let upper = default_upper_bound(FieldTypeTp::DateTime);
@@ -1091,7 +1087,7 @@ mod tests {
         push_u64(&mut builder, in_low);
         let del_marks = vec![0u8; 3];
 
-        let (ordinary, trim, mark) = builder.compute_min_max_and_trim(&del_marks, lower, upper);
+        let (ordinary, trim, mark) = builder.compute_temporal_min_max(&del_marks, lower, upper);
 
         let (omin, omax) = ordinary.unwrap();
         assert_eq!(decode_u64(&omin), in_low);
@@ -1099,11 +1095,14 @@ mod tests {
         let (tmin, tmax) = trim.unwrap();
         assert_eq!(decode_u64(&tmin), in_low);
         assert_eq!(decode_u64(&tmax), in_high);
-        assert_eq!(mark, pack_mark::HAS_VALUE | pack_mark::TRIMMED_HIGH);
+        assert_eq!(
+            mark,
+            pack_mark::ORDINARY_HAS_VALUE | pack_mark::TRIM_HAS_VALUE | pack_mark::TRIMMED_HIGH
+        );
     }
 
     #[test]
-    fn test_compute_min_max_and_trim_low_outlier() {
+    fn test_compute_temporal_min_max_low_outlier() {
         let mut builder = make_builder(false);
         let lower = default_lower_bound(FieldTypeTp::DateTime);
         let upper = default_upper_bound(FieldTypeTp::DateTime);
@@ -1114,7 +1113,7 @@ mod tests {
         push_u64(&mut builder, in_val);
         let del_marks = vec![0u8; 2];
 
-        let (ordinary, trim, mark) = builder.compute_min_max_and_trim(&del_marks, lower, upper);
+        let (ordinary, trim, mark) = builder.compute_temporal_min_max(&del_marks, lower, upper);
 
         let (omin, omax) = ordinary.unwrap();
         assert_eq!(decode_u64(&omin), outlier);
@@ -1122,11 +1121,14 @@ mod tests {
         let (tmin, tmax) = trim.unwrap();
         assert_eq!(decode_u64(&tmin), in_val);
         assert_eq!(decode_u64(&tmax), in_val);
-        assert_eq!(mark, pack_mark::HAS_VALUE | pack_mark::TRIMMED_LOW);
+        assert_eq!(
+            mark,
+            pack_mark::ORDINARY_HAS_VALUE | pack_mark::TRIM_HAS_VALUE | pack_mark::TRIMMED_LOW
+        );
     }
 
     #[test]
-    fn test_compute_min_max_and_trim_outliers_only() {
+    fn test_compute_temporal_min_max_outliers_only() {
         let mut builder = make_builder(false);
         let lower = default_lower_bound(FieldTypeTp::DateTime);
         let upper = default_upper_bound(FieldTypeTp::DateTime);
@@ -1136,17 +1138,20 @@ mod tests {
         push_u64(&mut builder, high);
         let del_marks = vec![0u8; 2];
 
-        let (ordinary, trim, mark) = builder.compute_min_max_and_trim(&del_marks, lower, upper);
+        let (ordinary, trim, mark) = builder.compute_temporal_min_max(&del_marks, lower, upper);
 
         let (omin, omax) = ordinary.unwrap();
         assert_eq!(decode_u64(&omin), low);
         assert_eq!(decode_u64(&omax), high);
         assert!(trim.is_none());
-        assert_eq!(mark, pack_mark::TRIMMED_LOW | pack_mark::TRIMMED_HIGH);
+        assert_eq!(
+            mark,
+            pack_mark::ORDINARY_HAS_VALUE | pack_mark::TRIMMED_LOW | pack_mark::TRIMMED_HIGH
+        );
     }
 
     #[test]
-    fn test_compute_min_max_and_trim_bounds_half_open() {
+    fn test_compute_temporal_min_max_bounds_half_open() {
         let mut builder = make_builder(false);
         let lower = default_lower_bound(FieldTypeTp::DateTime);
         let upper = default_upper_bound(FieldTypeTp::DateTime);
@@ -1155,7 +1160,7 @@ mod tests {
         push_u64(&mut builder, upper);
         let del_marks = vec![0u8; 2];
 
-        let (ordinary, trim, mark) = builder.compute_min_max_and_trim(&del_marks, lower, upper);
+        let (ordinary, trim, mark) = builder.compute_temporal_min_max(&del_marks, lower, upper);
 
         let (omin, omax) = ordinary.unwrap();
         assert_eq!(decode_u64(&omin), lower);
@@ -1163,11 +1168,14 @@ mod tests {
         let (tmin, tmax) = trim.unwrap();
         assert_eq!(decode_u64(&tmin), lower);
         assert_eq!(decode_u64(&tmax), lower);
-        assert_eq!(mark, pack_mark::HAS_VALUE | pack_mark::TRIMMED_HIGH);
+        assert_eq!(
+            mark,
+            pack_mark::ORDINARY_HAS_VALUE | pack_mark::TRIM_HAS_VALUE | pack_mark::TRIMMED_HIGH
+        );
     }
 
     #[test]
-    fn test_compute_min_max_and_trim_skips_deleted_and_null() {
+    fn test_compute_temporal_min_max_skips_deleted_and_null() {
         let mut builder = make_builder(true);
         let lower = default_lower_bound(FieldTypeTp::DateTime);
         let upper = default_upper_bound(FieldTypeTp::DateTime);
@@ -1181,7 +1189,7 @@ mod tests {
         // delete first and last; keep null + kept value
         let del_marks = vec![1u8, 0, 0, 1];
 
-        let (ordinary, trim, mark) = builder.compute_min_max_and_trim(&del_marks, lower, upper);
+        let (ordinary, trim, mark) = builder.compute_temporal_min_max(&del_marks, lower, upper);
 
         let (omin, omax) = ordinary.unwrap();
         assert_eq!(decode_u64(&omin), kept);
@@ -1189,8 +1197,11 @@ mod tests {
         let (tmin, tmax) = trim.unwrap();
         assert_eq!(decode_u64(&tmin), kept);
         assert_eq!(decode_u64(&tmax), kept);
-        // Nulls are ignored here; finish_pack ORs pack_mark::NULL separately.
-        assert_eq!(mark, pack_mark::HAS_VALUE);
+        // Kept value is in-range; undeleted null sets NULL.
+        assert_eq!(
+            mark,
+            pack_mark::NULL | pack_mark::ORDINARY_HAS_VALUE | pack_mark::TRIM_HAS_VALUE
+        );
     }
 
     #[test]
@@ -1211,19 +1222,30 @@ mod tests {
         let del_marks = vec![0u8; 4];
         builder.append(&input, Some(&del_marks), true, 0, 4);
 
-        let min_max = builder.col_meta.min_max.as_ref().unwrap();
-        assert!(min_max.has_value_marks(0));
-        assert!(min_max.has_null_marks(0));
-        assert_eq!(decode_u64(min_max.min_max.get_not_null_value(0)), in_low);
-        assert_eq!(decode_u64(min_max.min_max.get_not_null_value(1)), outlier);
+        let temporal = builder.col_meta.temporal_min_max.as_ref().unwrap();
+        assert!(temporal.ordinary_has_value(0));
+        assert!(temporal.has_null(0));
+        assert_eq!(
+            decode_u64(temporal.ordinary_values.get_not_null_value(0)),
+            in_low
+        );
+        assert_eq!(
+            decode_u64(temporal.ordinary_values.get_not_null_value(1)),
+            outlier
+        );
 
-        let trim = builder.col_meta.trim_min_max.as_ref().unwrap();
-        assert!(trim.has_value(0));
-        assert!(trim.has_null(0));
-        assert!(trim.has_trimmed_high(0));
-        assert!(!trim.has_trimmed_low(0));
-        assert_eq!(decode_u64(trim.min_max.get_not_null_value(0)), in_low);
-        assert_eq!(decode_u64(trim.min_max.get_not_null_value(1)), in_high);
+        assert!(temporal.has_value(0));
+        assert!(temporal.has_null(0));
+        assert!(temporal.has_trimmed_high(0));
+        assert!(!temporal.has_trimmed_low(0));
+        assert_eq!(
+            decode_u64(temporal.trim_values.get_not_null_value(0)),
+            in_low
+        );
+        assert_eq!(
+            decode_u64(temporal.trim_values.get_not_null_value(1)),
+            in_high
+        );
         assert!(lower <= in_low && in_high < upper);
     }
 }

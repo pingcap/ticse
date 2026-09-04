@@ -1,118 +1,14 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::ops::{BitAnd, BitOr, Not};
-
 use codec::number::NumberDecoder;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use super::TableMeta;
-use crate::table::columnar::{
-    is_unsigned,
-    trim_minmax::{TrimMinMaxIndex, TrimPredicateClass, decode_u64_le, is_supported_temporal_type},
+use super::{
+    TableMeta,
+    filter_type::{FilterOpResult, FilterOpResults, FilterType},
 };
-
-#[derive(Debug, Default, Copy, Clone)]
-pub enum FilterType {
-    #[default]
-    Unsupported = 0,
-
-    // logical
-    Not = 1,
-    Or,
-    And,
-    // compare
-    Equal,
-    NotEqual,
-    Greater,
-    GreaterEqual,
-    Less,
-    LessEqual,
-
-    In,
-    NotIn,
-    Like,
-    NotLike,
-    IsNull,
-}
-
-impl FilterType {
-    fn new_from_sig(sig: tipb::ScalarFuncSig) -> Self {
-        match sig {
-            tipb::ScalarFuncSig::LtInt => FilterType::Less,
-            tipb::ScalarFuncSig::LtReal => FilterType::Less,
-            tipb::ScalarFuncSig::LtString => FilterType::Less,
-            tipb::ScalarFuncSig::LtDecimal => FilterType::Less,
-            tipb::ScalarFuncSig::LtTime => FilterType::Less,
-            tipb::ScalarFuncSig::LtDuration => FilterType::Less,
-            tipb::ScalarFuncSig::LtJson => FilterType::Less,
-
-            tipb::ScalarFuncSig::LeInt => FilterType::LessEqual,
-            tipb::ScalarFuncSig::LeReal => FilterType::LessEqual,
-            tipb::ScalarFuncSig::LeString => FilterType::LessEqual,
-            tipb::ScalarFuncSig::LeDecimal => FilterType::LessEqual,
-            tipb::ScalarFuncSig::LeTime => FilterType::LessEqual,
-            tipb::ScalarFuncSig::LeDuration => FilterType::LessEqual,
-            tipb::ScalarFuncSig::LeJson => FilterType::LessEqual,
-
-            tipb::ScalarFuncSig::GtInt => FilterType::Greater,
-            tipb::ScalarFuncSig::GtReal => FilterType::Greater,
-            tipb::ScalarFuncSig::GtString => FilterType::Greater,
-            tipb::ScalarFuncSig::GtDecimal => FilterType::Greater,
-            tipb::ScalarFuncSig::GtTime => FilterType::Greater,
-            tipb::ScalarFuncSig::GtDuration => FilterType::Greater,
-            tipb::ScalarFuncSig::GtJson => FilterType::Greater,
-
-            tipb::ScalarFuncSig::GeInt => FilterType::GreaterEqual,
-            tipb::ScalarFuncSig::GeReal => FilterType::GreaterEqual,
-            tipb::ScalarFuncSig::GeString => FilterType::GreaterEqual,
-            tipb::ScalarFuncSig::GeDecimal => FilterType::GreaterEqual,
-            tipb::ScalarFuncSig::GeTime => FilterType::GreaterEqual,
-            tipb::ScalarFuncSig::GeDuration => FilterType::GreaterEqual,
-            tipb::ScalarFuncSig::GeJson => FilterType::GreaterEqual,
-
-            tipb::ScalarFuncSig::EqInt => FilterType::Equal,
-            tipb::ScalarFuncSig::EqReal => FilterType::Equal,
-            tipb::ScalarFuncSig::EqString => FilterType::Equal,
-            tipb::ScalarFuncSig::EqDecimal => FilterType::Equal,
-            tipb::ScalarFuncSig::EqTime => FilterType::Equal,
-            tipb::ScalarFuncSig::EqDuration => FilterType::Equal,
-            tipb::ScalarFuncSig::EqJson => FilterType::Equal,
-
-            tipb::ScalarFuncSig::NeInt => FilterType::NotEqual,
-            tipb::ScalarFuncSig::NeReal => FilterType::NotEqual,
-            tipb::ScalarFuncSig::NeString => FilterType::NotEqual,
-            tipb::ScalarFuncSig::NeDecimal => FilterType::NotEqual,
-            tipb::ScalarFuncSig::NeTime => FilterType::NotEqual,
-            tipb::ScalarFuncSig::NeDuration => FilterType::NotEqual,
-            tipb::ScalarFuncSig::NeJson => FilterType::NotEqual,
-
-            tipb::ScalarFuncSig::LogicalAnd => FilterType::And,
-            tipb::ScalarFuncSig::LogicalOr => FilterType::Or,
-
-            tipb::ScalarFuncSig::UnaryNotDecimal => FilterType::Not,
-            tipb::ScalarFuncSig::UnaryNotInt => FilterType::Not,
-            tipb::ScalarFuncSig::UnaryNotReal => FilterType::Not,
-
-            tipb::ScalarFuncSig::DecimalIsNull => FilterType::IsNull,
-            tipb::ScalarFuncSig::DurationIsNull => FilterType::IsNull,
-            tipb::ScalarFuncSig::RealIsNull => FilterType::IsNull,
-            tipb::ScalarFuncSig::StringIsNull => FilterType::IsNull,
-            tipb::ScalarFuncSig::TimeIsNull => FilterType::IsNull,
-            tipb::ScalarFuncSig::IntIsNull => FilterType::IsNull,
-            tipb::ScalarFuncSig::JsonIsNull => FilterType::IsNull,
-
-            tipb::ScalarFuncSig::InInt => FilterType::In,
-            tipb::ScalarFuncSig::InReal => FilterType::In,
-            tipb::ScalarFuncSig::InString => FilterType::In,
-            tipb::ScalarFuncSig::InDecimal => FilterType::In,
-            tipb::ScalarFuncSig::InTime => FilterType::In,
-            tipb::ScalarFuncSig::InDuration => FilterType::In,
-
-            _ => FilterType::Unsupported,
-        }
-    }
-}
+use crate::table::columnar::is_unsigned;
 
 // This is a pre-check for filter support type.
 fn is_filter_support_type(field_type: FieldTypeTp) -> bool {
@@ -462,51 +358,6 @@ impl CompareOperator {
     }
 }
 
-#[derive(PartialEq, Debug)]
-pub enum FilterOpResult {
-    Unknown,
-    Some,
-    None,
-}
-
-impl BitAnd for FilterOpResult {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        if self == FilterOpResult::None || rhs == FilterOpResult::None {
-            FilterOpResult::None
-        } else {
-            FilterOpResult::Some
-        }
-    }
-}
-
-impl BitOr for FilterOpResult {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        if self == FilterOpResult::None && rhs == FilterOpResult::None {
-            FilterOpResult::None
-        } else {
-            FilterOpResult::Some
-        }
-    }
-}
-
-impl Not for FilterOpResult {
-    type Output = Self;
-
-    fn not(self) -> Self::Output {
-        match self {
-            FilterOpResult::None => FilterOpResult::Some,
-            FilterOpResult::Some => FilterOpResult::None,
-            FilterOpResult::Unknown => FilterOpResult::Unknown,
-        }
-    }
-}
-
-pub type FilterOpResults = Vec<FilterOpResult>;
-
 impl FilterOperator {
     pub fn new(op: FilterType, children: Vec<FilterOperator>) -> Self {
         let enable_trim_minmax = children
@@ -533,44 +384,6 @@ impl FilterOperator {
     pub fn with_enable_trim_minmax(mut self, enabled: bool) -> Self {
         self.enable_trim_minmax = enabled;
         self
-    }
-
-    fn trim_predicate_class(&self) -> Option<TrimPredicateClass> {
-        match self.op {
-            FilterType::Equal | FilterType::In => Some(TrimPredicateClass::EqualityOrInOrBounded),
-            FilterType::Greater | FilterType::GreaterEqual => {
-                Some(TrimPredicateClass::LowerBounded)
-            }
-            FilterType::Less | FilterType::LessEqual => Some(TrimPredicateClass::UpperBounded),
-            _ => None,
-        }
-    }
-
-    fn trim_check(
-        &self,
-        trim: &TrimMinMaxIndex,
-        pack_idx: usize,
-        field_type: FieldTypeTp,
-        is_unsigned_col: bool,
-        values: &[Vec<u8>],
-    ) -> bool {
-        match self.op {
-            FilterType::Equal => {
-                trim.check_equal(pack_idx, &values[0], field_type, is_unsigned_col)
-            }
-            FilterType::Less => trim.check_less(pack_idx, &values[0], field_type, is_unsigned_col),
-            FilterType::LessEqual => {
-                trim.check_less_equal(pack_idx, &values[0], field_type, is_unsigned_col)
-            }
-            FilterType::Greater => {
-                trim.check_greater(pack_idx, &values[0], field_type, is_unsigned_col)
-            }
-            FilterType::GreaterEqual => {
-                trim.check_greater_equal(pack_idx, &values[0], field_type, is_unsigned_col)
-            }
-            FilterType::In => trim.check_in(pack_idx, values, field_type, is_unsigned_col),
-            _ => false,
-        }
     }
 
     pub(crate) fn rough_check(&self, table_meta: &TableMeta) -> FilterOpResults {
@@ -710,101 +523,62 @@ impl FilterOperator {
         let field_type = FieldTypeTp::from_i32(col_meta.col_info.get_tp()).unwrap();
         let is_unsigned_col = is_unsigned(&col_meta.col_info);
 
-        if self.enable_trim_minmax
-            && is_supported_temporal_type(field_type)
-            && self.trim_predicate_class().is_some()
-        {
-            // try to prune by TrimMinMaxIndex
-            if let Some(trim) = &col_meta.trim_min_max {
-                let packed_values: Vec<u64> = compare
-                    .values
-                    .iter()
-                    .filter_map(|v| decode_u64_le(v))
-                    .collect();
-                if packed_values.len() == compare.values.len() {
-                    if let Some(predicate_class) = self.trim_predicate_class() {
-                        if trim.is_trim_eligible_values(&packed_values) {
-                            let raw = self.trim_check(
-                                trim,
-                                pack_idx,
-                                field_type,
-                                is_unsigned_col,
-                                &compare.values,
-                            );
-                            if raw {
-                                return FilterOpResult::Some;
-                            }
-                            if trim.apply_none_correction(pack_idx, predicate_class) {
-                                return FilterOpResult::Some;
-                            }
-                            return FilterOpResult::None;
-                        }
-                    }
-                }
-            }
+        if let Some(temporal) = &col_meta.temporal_min_max {
+            return temporal.check(
+                self.op,
+                pack_idx,
+                field_type,
+                is_unsigned_col,
+                &compare.values,
+                self.enable_trim_minmax,
+            );
         }
 
-        // try to prune by MinMaxIndex
         if let Some(min_max) = &col_meta.min_max {
-            let result = match self.op {
-                FilterType::Equal => min_max.check_equal(
-                    pack_idx,
-                    &compare.values[0],
-                    col_meta.col_info.tp(),
-                    is_unsigned_col,
-                ),
+            let pass = match self.op {
+                FilterType::Equal => {
+                    min_max.check_equal(pack_idx, &compare.values[0], field_type, is_unsigned_col)
+                }
                 FilterType::NotEqual => min_max.check_not_equal(
                     pack_idx,
                     &compare.values[0],
-                    col_meta.col_info.tp(),
+                    field_type,
                     is_unsigned_col,
                 ),
-                FilterType::Less => min_max.check_less(
-                    pack_idx,
-                    &compare.values[0],
-                    col_meta.col_info.tp(),
-                    is_unsigned_col,
-                ),
+                FilterType::Less => {
+                    min_max.check_less(pack_idx, &compare.values[0], field_type, is_unsigned_col)
+                }
                 FilterType::LessEqual => min_max.check_less_equal(
                     pack_idx,
                     &compare.values[0],
-                    col_meta.col_info.tp(),
+                    field_type,
                     is_unsigned_col,
                 ),
-                FilterType::Greater => min_max.check_greater(
-                    pack_idx,
-                    &compare.values[0],
-                    col_meta.col_info.tp(),
-                    is_unsigned_col,
-                ),
+                FilterType::Greater => {
+                    min_max.check_greater(pack_idx, &compare.values[0], field_type, is_unsigned_col)
+                }
                 FilterType::GreaterEqual => min_max.check_greater_equal(
                     pack_idx,
                     &compare.values[0],
-                    col_meta.col_info.tp(),
+                    field_type,
                     is_unsigned_col,
                 ),
-                FilterType::In => min_max.check_in(
-                    pack_idx,
-                    &compare.values,
-                    col_meta.col_info.tp(),
-                    is_unsigned_col,
-                ),
-                FilterType::NotIn => min_max.check_not_in(
-                    pack_idx,
-                    &compare.values,
-                    col_meta.col_info.tp(),
-                    is_unsigned_col,
-                ),
+                FilterType::In => {
+                    min_max.check_in(pack_idx, &compare.values, field_type, is_unsigned_col)
+                }
+                FilterType::NotIn => {
+                    min_max.check_not_in(pack_idx, &compare.values, field_type, is_unsigned_col)
+                }
                 FilterType::IsNull => min_max.check_is_null(pack_idx),
                 _ => unreachable!("Invalid filter type for comparison"),
             };
-
-            if result {
+            if pass {
                 FilterOpResult::Some
             } else {
                 FilterOpResult::None
             }
         } else {
+            // load pack if has no min-max
             FilterOpResult::Some
         }
     }
@@ -967,17 +741,18 @@ mod tests {
         push_row(&mut block, 6, low_in_range);
 
         let table_meta = build_l2_table_meta(40, &schema, &block, 2);
-        let trim = table_meta
+        let temporal = table_meta
             .columns
             .get(&(DT_COL_ID as i32))
             .unwrap()
-            .trim_min_max
+            .temporal_min_max
             .as_ref()
-            .expect("outlier packs must write trim trailer");
-        assert!(trim.has_value(0));
-        assert!(!trim.has_trimmed_high(0) && !trim.has_trimmed_low(0));
-        assert!(trim.has_trimmed_high(1));
-        assert!(trim.has_trimmed_low(2));
+            .expect("temporal index must exist on L2");
+        assert!(temporal.has_trim_trailer());
+        assert!(temporal.has_value(0));
+        assert!(!temporal.has_trimmed_high(0) && !temporal.has_trimmed_low(0));
+        assert!(temporal.has_trimmed_high(1));
+        assert!(temporal.has_trimmed_low(2));
 
         (
             schema,
@@ -1001,13 +776,15 @@ mod tests {
         push_row(&mut block, 1, packed_datetime("2020-01-01 00:00:00"));
         push_row(&mut block, 2, packed_datetime("2024-06-15 12:00:00"));
         let table_meta = build_table_meta(41, &schema, &block, 2, MAX_COLUMNAR_LEVEL as u32);
+        let temporal = table_meta
+            .columns
+            .get(&(DT_COL_ID as i32))
+            .unwrap()
+            .temporal_min_max
+            .as_ref()
+            .expect("temporal index must exist on L2");
         assert!(
-            table_meta
-                .columns
-                .get(&(DT_COL_ID as i32))
-                .unwrap()
-                .trim_min_max
-                .is_none(),
+            !temporal.has_trim_trailer(),
             "clean-only packs should skip trim trailer"
         );
         (schema, table_meta)
@@ -1021,16 +798,17 @@ mod tests {
         push_row(&mut block, 1, low_outlier);
         push_row(&mut block, 2, high_outlier);
         let table_meta = build_table_meta(42, &schema, &block, 2, MAX_COLUMNAR_LEVEL as u32);
-        let trim = table_meta
+        let temporal = table_meta
             .columns
             .get(&(DT_COL_ID as i32))
             .unwrap()
-            .trim_min_max
+            .temporal_min_max
             .as_ref()
             .expect("outliers-only pack must write trim trailer");
-        assert!(!trim.has_value(0));
-        assert!(trim.has_trimmed_low(0));
-        assert!(trim.has_trimmed_high(0));
+        assert!(temporal.has_trim_trailer());
+        assert!(!temporal.has_value(0));
+        assert!(temporal.has_trimmed_low(0));
+        assert!(temporal.has_trimmed_high(0));
         (schema, table_meta, low_outlier, high_outlier)
     }
 
@@ -1521,7 +1299,7 @@ mod tests {
         let table_meta = build_table_meta(43, &schema, &block, 2, 1);
         let col_meta = table_meta.columns.get(&(DT_COL_ID as i32)).unwrap();
         assert!(col_meta.min_max.is_none());
-        assert!(col_meta.trim_min_max.is_none());
+        assert!(col_meta.temporal_min_max.is_none());
 
         let op = filter_op(
             &schema,
