@@ -19,6 +19,7 @@ make_static_metric! {
         gc,
         import,
         export,
+        kv_engine_startup,
     }
 
     pub label_enum IoOp {
@@ -48,6 +49,11 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref IO_STATS_COLLECTOR_AVAILABLE: IntGauge = register_int_gauge!(
+        "tikv_io_stats_collector_available",
+        "Whether the process disk IO collector is available on this instance"
+    )
+    .unwrap();
     pub static ref IO_BYTES_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_io_bytes",
         "Bytes of disk tikv io",

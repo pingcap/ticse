@@ -4520,14 +4520,21 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         let peer_id = self.fsm.peer.peer_id();
-        // No need to check the applying state if the peer is leader.
+        // Preserve the existing leader bypass, but record the local gap that
+        // the follower-only catch-up check did not evaluate.
         if self.fsm.peer.is_leader() {
+            let store = self.fsm.peer.get_store();
+            let apply_gap = store.commit_index().saturating_sub(store.applied_index());
             self.fsm.peer.busy_on_apply = None;
             self.fsm.peer.reset_last_leader_committed_idx_tracking();
             // Clear it from recoding list and update the counter, to avoid
             // missing it when the peer is changed to leader.
             let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-            meta.mark_peer_apply_completed(peer_id);
+            meta.mark_leader_apply_bypassed(
+                peer_id,
+                apply_gap,
+                self.ctx.cfg.leader_transfer_max_log_lag,
+            );
             return;
         }
 

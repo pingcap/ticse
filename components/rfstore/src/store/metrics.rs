@@ -43,6 +43,14 @@ make_static_metric! {
         },
     }
 
+    pub struct StoreStartupLeaderApplyBypassCounterVec: IntCounter {
+        "gap" => {
+            zero,
+            below_limit,
+            at_or_above_limit,
+        },
+    }
+
     pub struct StoreCpuPoolGaugeVec: IntGauge {
         "pool" => {
             unified_read,
@@ -250,6 +258,28 @@ lazy_static! {
             "Is raft process busy or not",
             &["type"]
         ).unwrap();
+
+    pub static ref STORE_STARTUP_LEADER_APPLY_BYPASS_COUNTER_VEC:
+        StoreStartupLeaderApplyBypassCounterVec = register_static_int_counter_vec!(
+            StoreStartupLeaderApplyBypassCounterVec,
+            "tikv_raftstore_startup_leader_apply_bypass_total",
+            "Number of startup leader-peer checks that bypassed follower apply catch-up, classified by the local committed-applied gap.",
+            &["gap"]
+        )
+        .unwrap();
+
+    pub static ref STORE_STARTUP_LEADER_APPLY_GAP_MAX: IntGauge = register_int_gauge!(
+        "tikv_raftstore_startup_leader_apply_gap_max",
+        "Maximum local committed-applied gap observed when a leader peer bypassed the startup follower apply catch-up check."
+    )
+    .unwrap();
+
+    pub static ref STORE_STARTUP_APPLY_GATE_RELEASE_TIMESTAMP: GaugeVec = register_gauge_vec!(
+        "tikv_raftstore_startup_apply_gate_release_timestamp_seconds",
+        "Unix timestamp when the startup apply-busy gate first allowed this store to report not busy to PD, classified by the fixed release reason.",
+        &["reason"]
+    )
+    .unwrap();
 
     pub static ref STORE_CPU_POOL_GAUGE_VEC: StoreCpuPoolGaugeVec = register_static_int_gauge_vec!(
         StoreCpuPoolGaugeVec,

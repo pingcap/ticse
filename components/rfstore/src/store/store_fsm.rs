@@ -89,6 +89,62 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
 const SPLIT_CHECK_PENDING_CAPACITY: usize = 1;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreApplyGateDecision {
+    Busy,
+    NoTrackedPeers,
+    NoRegions,
+    ThresholdMet,
+    CheckWindowExpired,
+}
+
+impl StoreApplyGateDecision {
+    fn is_busy(self) -> bool {
+        self == Self::Busy
+    }
+
+    fn release_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Busy => None,
+            Self::NoTrackedPeers => Some("no_tracked_peers"),
+            Self::NoRegions => Some("no_regions"),
+            Self::ThresholdMet => Some("threshold_met"),
+            Self::CheckWindowExpired => Some("check_window_expired"),
+        }
+    }
+}
+
+fn decide_store_apply_gate(
+    region_count: u64,
+    busy_apply_peers_count: u64,
+    completed_apply_peers_count: Option<u64>,
+    completed_target_count: u64,
+    min_pending_apply_region_count: u64,
+    during_check_window: bool,
+) -> StoreApplyGateDecision {
+    let Some(completed_apply_peers_count) = completed_apply_peers_count else {
+        return StoreApplyGateDecision::NoTrackedPeers;
+    };
+    if region_count == 0 {
+        return StoreApplyGateDecision::NoRegions;
+    }
+    if !during_check_window {
+        return StoreApplyGateDecision::CheckWindowExpired;
+    }
+    if completed_apply_peers_count < completed_target_count {
+        return StoreApplyGateDecision::Busy;
+    }
+    let pending_target_count = std::cmp::min(
+        min_pending_apply_region_count,
+        region_count.saturating_sub(completed_target_count),
+    );
+    if pending_target_count > 0 && busy_apply_peers_count >= pending_target_count {
+        StoreApplyGateDecision::Busy
+    } else {
+        StoreApplyGateDecision::ThresholdMet
+    }
+}
+
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
@@ -302,6 +358,7 @@ impl RaftBatchSystem {
             busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
+                max_bypassed_leader_apply_gap: 0,
             })),
         };
         let mut region_peers = {
@@ -1230,6 +1287,9 @@ pub(crate) struct BusyApplyStatus {
     /// If None, it means the store is start from empty, no need to check and
     /// update it anymore.
     pub(crate) completed_apply_peers_count: Option<u64>,
+    /// Process-lifetime maximum committed-applied gap observed when the
+    /// existing startup check counted a leader peer as completed immediately.
+    pub(crate) max_bypassed_leader_apply_gap: u64,
 }
 
 impl BusyApplyStatus {
@@ -1248,6 +1308,30 @@ impl BusyApplyStatus {
         self.remove_busy_peer(peer_id);
         if let Some(count) = self.completed_apply_peers_count.as_mut() {
             *count += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_leader_apply_bypassed(
+        &mut self,
+        peer_id: u64,
+        apply_gap: u64,
+        gap_limit: u64,
+    ) {
+        self.mark_peer_apply_completed(peer_id);
+        self.max_bypassed_leader_apply_gap = self.max_bypassed_leader_apply_gap.max(apply_gap);
+        STORE_STARTUP_LEADER_APPLY_GAP_MAX
+            .set(self.max_bypassed_leader_apply_gap.min(i64::MAX as u64) as i64);
+        if apply_gap == 0 {
+            STORE_STARTUP_LEADER_APPLY_BYPASS_COUNTER_VEC.zero.inc();
+        } else if apply_gap < gap_limit {
+            STORE_STARTUP_LEADER_APPLY_BYPASS_COUNTER_VEC
+                .below_limit
+                .inc();
+        } else {
+            STORE_STARTUP_LEADER_APPLY_BYPASS_COUNTER_VEC
+                .at_or_above_limit
+                .inc();
         }
     }
 
@@ -2229,60 +2313,53 @@ impl<'a> StoreMsgHandler<'a> {
         region_count: u64,
         busy_apply_peers_count: u64,
         completed_apply_peers_count: Option<u64>,
-    ) -> bool {
+    ) -> StoreApplyGateDecision {
         STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
             .busy_apply_peers
             .set(busy_apply_peers_count as i64);
         STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
             .completed_apply_peers
             .set(completed_apply_peers_count.unwrap_or_default() as i64);
-        // No need to check busy status if there are no regions.
-        if completed_apply_peers_count.is_none() || region_count == 0 {
-            return false;
+
+        // Preserve the original early-return order. Besides avoiding work for
+        // empty stores, this keeps the threshold failpoint scoped to active
+        // startup apply tracking.
+        if completed_apply_peers_count.is_none() {
+            return StoreApplyGateDecision::NoTrackedPeers;
         }
-        let completed_apply_peers_count = completed_apply_peers_count.unwrap();
+        if region_count == 0 {
+            return StoreApplyGateDecision::NoRegions;
+        }
         let during_check_window = {
             (get_time().sec as u32).saturating_sub(start_ts_sec)
                 <= self.ctx.cfg.store_busy_apply_check_window.as_secs() as u32
         };
-        // If the store is busy in handling applying logs when starting, it should not
-        // be treated as a normal store for balance. Only when the store is
-        // almost idle (no more pending regions on applying logs), it can be
-        // regarded as the candidate for balancing leaders.
-        if during_check_window {
-            let completed_target_count = (|| {
-                fail_point!("on_mock_store_completed_target_count", |_| 0);
-                std::cmp::max(
-                    1,
-                    STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT * region_count / 100,
-                )
-            })();
-            // If the number of regions on completing applying logs does not occupy the
-            // majority of regions, the store is regarded as busy.
-            if completed_apply_peers_count < completed_target_count {
-                debug!("check store is busy on apply";
-                    "region_count" => region_count,
-                    "completed_apply_peers_count" => completed_apply_peers_count,
-                    "completed_target_count" => completed_target_count);
-                true
-            } else {
-                let pending_target_count = std::cmp::min(
-                    self.ctx.cfg.min_pending_apply_region_count,
-                    region_count.saturating_sub(completed_target_count),
-                );
-                debug!("check store is busy on apply, has pending peers";
-                    "region_count" => region_count,
-                    "completed_apply_peers_count" => completed_apply_peers_count,
-                    "completed_target_count" => completed_target_count,
-                    "pending_target_count" => pending_target_count,
-                    "busy_apply_peers_count" => busy_apply_peers_count,
-                );
-                pending_target_count > 0 && busy_apply_peers_count >= pending_target_count
-            }
-        } else {
-            // Already started for a fairly long time.
-            false
+        if !during_check_window {
+            return StoreApplyGateDecision::CheckWindowExpired;
         }
+        let completed_target_count = (|| {
+            fail_point!("on_mock_store_completed_target_count", |_| 0);
+            std::cmp::max(
+                1,
+                STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT * region_count / 100,
+            )
+        })();
+        let decision = decide_store_apply_gate(
+            region_count,
+            busy_apply_peers_count,
+            completed_apply_peers_count,
+            completed_target_count,
+            self.ctx.cfg.min_pending_apply_region_count,
+            during_check_window,
+        );
+        debug!("check store startup apply gate";
+            "region_count" => region_count,
+            "completed_apply_peers_count" => completed_apply_peers_count,
+            "completed_target_count" => completed_target_count,
+            "busy_apply_peers_count" => busy_apply_peers_count,
+            "decision" => ?decision,
+        );
+        decision
     }
 
     fn store_heartbeat_pd(&mut self) {
@@ -2299,18 +2376,21 @@ impl<'a> StoreMsgHandler<'a> {
         // TODO: set is_busy in stats.
         let completed_apply_peers_count: Option<u64>;
         let busy_apply_peers_count: u64;
+        let max_bypassed_leader_apply_gap: u64;
         {
             let meta = self.ctx.global.busy_apply_status.lock().unwrap();
             completed_apply_peers_count = meta.completed_apply_peers_count;
             busy_apply_peers_count = meta.busy_apply_peers.len() as u64;
+            max_bypassed_leader_apply_gap = meta.max_bypassed_leader_apply_gap;
         }
 
-        let busy_on_apply = self.check_store_is_busy_on_apply(
+        let apply_gate = self.check_store_is_busy_on_apply(
             start_time,
             stats.get_region_count() as u64,
             busy_apply_peers_count,
             completed_apply_peers_count,
         );
+        let busy_on_apply = apply_gate.is_busy();
 
         if !busy_on_apply {
             // If the store already passes the check, it should clear the
@@ -2326,8 +2406,20 @@ impl<'a> StoreMsgHandler<'a> {
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                // Log when the server readiness condition changes.
-                info!("ServerReadiness: Raft pending peers have caught up applying logs");
+                let reason = apply_gate
+                    .release_reason()
+                    .expect("released startup apply gate must have a reason");
+                STORE_STARTUP_APPLY_GATE_RELEASE_TIMESTAMP
+                    .with_label_values(&[reason])
+                    .set(get_time().sec as f64);
+                // Log when the startup apply-gate condition changes.
+                info!("ServerReadiness: startup apply gate released";
+                    "reason" => reason,
+                    "region_count" => stats.get_region_count(),
+                    "completed_apply_peers_count" => completed_apply_peers_count,
+                    "busy_apply_peers_count" => busy_apply_peers_count,
+                    "max_bypassed_leader_apply_gap" => max_bypassed_leader_apply_gap,
+                );
             }
         }
         stats.set_is_busy(busy_on_apply);
@@ -3851,6 +3943,7 @@ mod tests {
         let mut status = BusyApplyStatus {
             busy_apply_peers: HashSet::from([1]),
             completed_apply_peers_count: Some(2),
+            max_bypassed_leader_apply_gap: 0,
         };
 
         status.mark_peer_apply_completed(1);
@@ -3870,6 +3963,7 @@ mod tests {
         let mut status = BusyApplyStatus {
             busy_apply_peers: HashSet::from([1]),
             completed_apply_peers_count: Some(0),
+            max_bypassed_leader_apply_gap: 0,
         };
 
         // Peer is still tracked, destroy should count it as completed exactly once.
@@ -3888,11 +3982,73 @@ mod tests {
         let mut status = BusyApplyStatus {
             busy_apply_peers: HashSet::from([1]),
             completed_apply_peers_count: None,
+            max_bypassed_leader_apply_gap: 0,
         };
 
         assert!(!status.rearm_peer_apply_tracking(1));
         assert!(status.busy_apply_peers.is_empty());
         assert_eq!(status.completed_apply_peers_count, None);
+    }
+
+    #[test]
+    fn test_store_apply_gate_decision_reports_release_reason() {
+        assert_eq!(StoreApplyGateDecision::Busy.release_reason(), None);
+        assert_eq!(
+            StoreApplyGateDecision::NoTrackedPeers.release_reason(),
+            Some("no_tracked_peers")
+        );
+        assert_eq!(
+            StoreApplyGateDecision::NoRegions.release_reason(),
+            Some("no_regions")
+        );
+        assert_eq!(
+            StoreApplyGateDecision::ThresholdMet.release_reason(),
+            Some("threshold_met")
+        );
+        assert_eq!(
+            StoreApplyGateDecision::CheckWindowExpired.release_reason(),
+            Some("check_window_expired")
+        );
+        assert_eq!(
+            decide_store_apply_gate(100, 0, None, 99, 10, true),
+            StoreApplyGateDecision::NoTrackedPeers
+        );
+        assert_eq!(
+            decide_store_apply_gate(0, 0, Some(0), 1, 10, true),
+            StoreApplyGateDecision::NoRegions
+        );
+        assert_eq!(
+            decide_store_apply_gate(100, 100, Some(0), 99, 10, false),
+            StoreApplyGateDecision::CheckWindowExpired
+        );
+        assert_eq!(
+            decide_store_apply_gate(100, 0, Some(98), 99, 10, true),
+            StoreApplyGateDecision::Busy
+        );
+        assert_eq!(
+            decide_store_apply_gate(10_000, 10, Some(9_900), 9_900, 10, true),
+            StoreApplyGateDecision::Busy
+        );
+        assert_eq!(
+            decide_store_apply_gate(10_000, 9, Some(9_900), 9_900, 10, true),
+            StoreApplyGateDecision::ThresholdMet
+        );
+    }
+
+    #[test]
+    fn test_busy_apply_status_tracks_max_bypassed_leader_gap() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1, 2]),
+            completed_apply_peers_count: Some(0),
+            max_bypassed_leader_apply_gap: 0,
+        };
+
+        status.mark_leader_apply_bypassed(1, 600, 512);
+        status.mark_leader_apply_bypassed(2, 20, 512);
+
+        assert_eq!(status.completed_apply_peers_count, Some(2));
+        assert!(status.busy_apply_peers.is_empty());
+        assert_eq!(status.max_bypassed_leader_apply_gap, 600);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
-    Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
-    collect_snap_lock_txn_file_refs,
+    Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta, StartupRecovery,
+    StartupRecoveryOutcome, collect_snap_lock_txn_file_refs,
     table::{
         SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -120,13 +120,13 @@ fn defer_encryption_recover(
     tag: impl std::fmt::Display,
     index: u64,
     _err: EncryptionKeyError,
-) -> kvengine::Result<()> {
+) -> kvengine::Result<StartupRecoveryOutcome> {
     warn!(
         "[CMEK] {} defer startup recover at encrypted raft cmd {}; live apply will retry until key resolution succeeds",
         tag,
         index;
     );
-    Ok(())
+    Ok(StartupRecoveryOutcome::Deferred)
 }
 
 impl RecoverHandler {
@@ -245,6 +245,18 @@ impl RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
     ) -> kvengine::Result<()> {
+        self.recover_with_apply_ctx_impl(ctx, shard, meta, is_parent, None)
+            .map(|_| ())
+    }
+
+    fn recover_with_apply_ctx_impl(
+        &self,
+        ctx: &mut ApplyContext,
+        shard: &Arc<Shard>,
+        meta: &ShardMeta,
+        is_parent: bool,
+        startup: Option<&StartupRecovery>,
+    ) -> kvengine::Result<StartupRecoveryOutcome> {
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -272,7 +284,7 @@ impl RecoverHandler {
                 kvengine::Error::ErrOpen(err_msg)
             })?;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(StartupRecoveryOutcome::Completed);
         }
 
         let snap = match shard.try_new_snap_access() {
@@ -283,7 +295,7 @@ impl RecoverHandler {
                     tag,
                     low_idx;
                 );
-                return Ok(());
+                return Ok(StartupRecoveryOutcome::Deferred);
             }
             Err(err) => return Err(err),
         };
@@ -320,7 +332,7 @@ impl RecoverHandler {
                         ctx.exec_log_index,
                     );
                     // It is the last command for a parent shard, we should return here.
-                    return Ok(());
+                    return Ok(StartupRecoveryOutcome::Completed);
                 } else {
                     Self::execute_admin_request(&mut applier, ctx, req)?;
                 }
@@ -328,7 +340,7 @@ impl RecoverHandler {
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
                     let encryption_state = encryption_key.to_encryption_state();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
+                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state, startup)?;
                 }
                 let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
                     // parent table may failed to apply change set, because write cf sst is mising.
@@ -339,6 +351,7 @@ impl RecoverHandler {
                         encryption_key.as_ref(),
                         &custom,
                         self.meta_pack_reader.as_ref(),
+                        startup,
                     )?)
                 } else {
                     None
@@ -356,7 +369,7 @@ impl RecoverHandler {
                                 "[CMEK] {} defer startup recover at custom raft log {}; live apply will retry until key resolution succeeds",
                                 tag, ctx.exec_log_index,
                             );
-                            return Ok(());
+                            return Ok(StartupRecoveryOutcome::Deferred);
                         }
                         Err(ApplyLogError::Error(err)) => {
                             // Only duplicated pre-split may fail, we can ignore this error.
@@ -371,7 +384,7 @@ impl RecoverHandler {
         if let Some(last_entry) = entries.last() {
             shard.update_write_sequence_on_recover(last_entry.index);
         }
-        Ok(())
+        Ok(StartupRecoveryOutcome::Completed)
     }
 }
 
@@ -387,6 +400,18 @@ impl kvengine::RecoverHandler for RecoverHandler {
         self.recover_with_apply_ctx(&mut ctx, shard, meta, is_parent)
     }
 
+    fn recover_startup(
+        &self,
+        engine: &Engine,
+        shard: &Arc<Shard>,
+        meta: &ShardMeta,
+        is_parent: bool,
+        startup: &StartupRecovery,
+    ) -> kvengine::Result<StartupRecoveryOutcome> {
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
+        self.recover_with_apply_ctx_impl(&mut ctx, shard, meta, is_parent, Some(startup))
+    }
+
     fn meta_pack_scheduler(&self) -> Option<&MetaPackScheduler> {
         self.meta_pack_scheduler.as_ref()
     }
@@ -400,13 +425,23 @@ fn prepare_txn_file_ref(
     kv: &Engine,
     txn_file_ref: &kvenginepb::TxnFileRef,
     encryption_state: EncryptionState,
+    startup: Option<&StartupRecovery>,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(
-        txn_file_ref.chunk_ids.clone(),
-        encryption_state,
-        IoType::Other,
-    )
+    if let Some(startup) = startup {
+        manager.prepare_txn_chunks_for_engine_startup(
+            txn_file_ref.chunk_ids.clone(),
+            encryption_state,
+            IoType::Other,
+            startup,
+        )
+    } else {
+        manager.prepare_txn_chunks(
+            txn_file_ref.chunk_ids.clone(),
+            encryption_state,
+            IoType::Other,
+        )
+    }
 }
 
 fn recover_change_set(
@@ -416,6 +451,7 @@ fn recover_change_set(
     encryption_key: Option<&EncryptionKey>,
     custom: &CustomRaftLog<'_>,
     meta_pack_reader: Option<&MetaPackReader>,
+    startup: Option<&StartupRecovery>,
 ) -> kvengine::Result<ChangeSet> {
     let mut cs = custom.get_change_set().unwrap();
     // Change sets that only set property are applied synchronously by
@@ -425,15 +461,22 @@ fn recover_change_set(
         if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
             // We don't have a background region worker now, should do it
             // synchronously.
-            let cs1 = ctx.engine.prepare_change_set(
-                std::mem::take(&mut cs),
-                PrepareOpts {
-                    prepare_type: FilePrepareType::from_shard_meta(meta),
-                    encryption_state: encryption_key.to_encryption_state(),
-                    meta_pack_reader,
-                    ..Default::default()
-                },
-            )?;
+            let opts = PrepareOpts {
+                prepare_type: FilePrepareType::from_shard_meta(meta),
+                encryption_state: encryption_key.to_encryption_state(),
+                meta_pack_reader,
+                ..Default::default()
+            };
+            let cs1 = if let Some(startup) = startup {
+                ctx.engine.prepare_change_set_for_engine_startup(
+                    std::mem::take(&mut cs),
+                    opts,
+                    startup,
+                )?
+            } else {
+                ctx.engine
+                    .prepare_change_set(std::mem::take(&mut cs), opts)?
+            };
             ctx.engine.apply_change_set(&cs1)?;
             cs = cs1.into_inner();
         }

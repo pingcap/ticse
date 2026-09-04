@@ -13,6 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Instant as StdInstant,
 };
 
 use api_version::ApiV2;
@@ -41,7 +42,10 @@ use crate::{
     },
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
     meta::FileMeta,
-    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC, observe_materialization_remote_read},
+    metrics::{
+        ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC, StartupLoadGuard,
+        observe_materialization_remote_read, startup_activity, startup_source,
+    },
     table::{
         BoundedDataSet, Error as TableError,
         file::{FdCache, File, InMemFile, LocalFile},
@@ -218,6 +222,24 @@ impl EngineCore {
         &self,
         cs: kvenginepb::ChangeSet,
         opts: PrepareOpts<'_>,
+    ) -> Result<ChangeSet> {
+        self.prepare_change_set_impl(cs, opts, None)
+    }
+
+    pub fn prepare_change_set_for_engine_startup(
+        &self,
+        cs: kvenginepb::ChangeSet,
+        opts: PrepareOpts<'_>,
+        startup: &StartupRecovery,
+    ) -> Result<ChangeSet> {
+        self.prepare_change_set_impl(cs, opts, Some(startup))
+    }
+
+    fn prepare_change_set_impl(
+        &self,
+        cs: kvenginepb::ChangeSet,
+        opts: PrepareOpts<'_>,
+        startup: Option<&StartupRecovery>,
     ) -> Result<ChangeSet> {
         let PrepareOpts {
             use_direct_io,
@@ -424,16 +446,29 @@ impl EngineCore {
             prepare_type,
             encryption_state.clone(),
             meta_pack_reader,
+            startup.is_some(),
         )?;
 
         if !lock_txn_file_refs.is_empty() {
-            cs.lock_txn_files = self.txn_chunk_mgr.load_txn_files_from_refs(
-                cs.shard_id,
-                cs.shard_ver,
-                &lock_txn_file_refs,
-                encryption_state.clone(),
-                io_type,
-            )?;
+            cs.lock_txn_files = if let Some(startup) = startup {
+                self.txn_chunk_mgr
+                    .load_txn_files_from_refs_for_engine_startup(
+                        cs.shard_id,
+                        cs.shard_ver,
+                        &lock_txn_file_refs,
+                        encryption_state.clone(),
+                        io_type,
+                        startup,
+                    )?
+            } else {
+                self.txn_chunk_mgr.load_txn_files_from_refs(
+                    cs.shard_id,
+                    cs.shard_ver,
+                    &lock_txn_file_refs,
+                    encryption_state.clone(),
+                    io_type,
+                )?
+            };
             info!(
                 "{} is preparing change set, load lock txn files", tag;
                 "lock_txn_files" => ?cs.lock_txn_files,
@@ -492,6 +527,7 @@ impl EngineCore {
         shard_prepare_type: FilePrepareType,
         encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
+        track_startup: bool,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -556,7 +592,17 @@ impl EngineCore {
                 }
             };
             if let Some(file) = file {
-                match cs.add_file(
+                let mut startup_load = track_startup.then(|| {
+                    StartupLoadGuard::new(
+                        startup_activity::TABLE_OPEN,
+                        startup_source::LOCAL,
+                        fm.file_type,
+                    )
+                });
+                let startup_call = startup_load
+                    .as_ref()
+                    .map(|_| (StdInstant::now(), file.size()));
+                let add_result = cs.add_file(
                     id,
                     file,
                     fm,
@@ -568,7 +614,14 @@ impl EngineCore {
                     self.columnar_meta_cache.clone(),
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
-                ) {
+                );
+                if let (Some(load), Some((started_at, logical_bytes))) =
+                    (startup_load.as_mut(), startup_call)
+                {
+                    load.record_call(started_at, &add_result, logical_bytes);
+                    load.complete(&add_result);
+                }
+                match add_result {
                     Ok(()) => {
                         if fm.file_type == FileType::Schema {
                             if let Some(schema_file) = cs.schema_file.as_ref() {
@@ -606,6 +659,7 @@ impl EngineCore {
                     current_ts,
                     self.transition_limiter(),
                     tx,
+                    track_startup,
                 ),
                 runtime,
             );
@@ -618,6 +672,7 @@ impl EngineCore {
                     io_type,
                     &result_rx,
                     encryption_state.clone(),
+                    track_startup,
                 )?;
             }
         }
@@ -628,6 +683,7 @@ impl EngineCore {
                 io_type,
                 &result_rx,
                 encryption_state.clone(),
+                track_startup,
             )?;
         }
         PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
@@ -649,6 +705,7 @@ impl EngineCore {
         current_ts: Option<u64>,
         transition_limiter: crate::ia::transition::TransitionLimiter,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
+        track_startup: bool,
     ) {
         let res = async {
             let transition_file_size = if prepare_type.transit_from_ia() {
@@ -693,14 +750,36 @@ impl EngineCore {
             } else {
                 None
             };
+            let mut startup_load = track_startup.then(|| {
+                StartupLoadGuard::new(
+                    startup_activity::TABLE_OPEN,
+                    startup_source::DFS,
+                    fm.file_type,
+                )
+            });
             let res = match prepare_type {
                 FilePrepareType::Local { .. } => {
-                    Self::load_remote_table(id, fm.file_type, opts, fs.as_ref(), io_type)
+                    Self::load_remote_table(
+                        id,
+                        fm.file_type,
+                        opts,
+                        fs.as_ref(),
+                        io_type,
+                        startup_load.as_mut(),
+                    )
                         .await
                         .map(|local_data| PreparedFileResult::Local { local_data })
                 }
                 FilePrepareType::Ia => {
-                    Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref(), io_type)
+                    Self::load_remote_table_meta(
+                        tag,
+                        id,
+                        &fm,
+                        opts,
+                        fs.as_ref(),
+                        io_type,
+                        startup_load.as_mut(),
+                    )
                         .await
                         .map(|table_meta_data| PreparedFileResult::Ia { table_meta_data })
                 }
@@ -715,10 +794,14 @@ impl EngineCore {
                         table_meta_file,
                         current_ts.unwrap(),
                         spec,
+                        startup_load.as_mut(),
                     )
                     .await
                 }
             };
+            if let Some(load) = startup_load.as_mut() {
+                load.complete(&res);
+            }
             if let (true, Some(charge)) = (res.is_ok(), transition_remote_read_charge) {
                 charge.commit();
             }
@@ -743,6 +826,7 @@ impl EngineCore {
         io_type: IoType,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
         encryption_state: EncryptionState,
+        track_startup: bool,
     ) -> Result<()> {
         let LoadRemoteResult {
             id,
@@ -784,7 +868,17 @@ impl EngineCore {
             let schema_file = SchemaFile::open(file.clone())?;
             self.schema_files.insert(id, schema_file);
         }
-        cs.add_file(
+        let mut startup_load = track_startup.then(|| {
+            StartupLoadGuard::new(
+                startup_activity::TABLE_OPEN,
+                startup_source::LOCAL,
+                fm.file_type,
+            )
+        });
+        let startup_call = startup_load
+            .as_ref()
+            .map(|_| (StdInstant::now(), file.size()));
+        let result = cs.add_file(
             file.id(),
             file,
             &fm,
@@ -796,7 +890,14 @@ impl EngineCore {
             self.columnar_meta_cache.clone(),
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
-        )?;
+        );
+        if let (Some(load), Some((started_at, logical_bytes))) =
+            (startup_load.as_mut(), startup_call)
+        {
+            load.record_call(started_at, &result, logical_bytes);
+            load.complete(&result);
+        }
+        result?;
         // _memory_guard will be dropped here, releasing the memory after file
         // processing is complete
         Ok(())
@@ -837,6 +938,7 @@ impl EngineCore {
             },
             shard.get_encryption_state(),
             None,
+            false,
         )?;
 
         // level 0
@@ -1153,8 +1255,9 @@ impl EngineCore {
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
         io_type: IoType,
+        startup_load: Option<&mut StartupLoadGuard>,
     ) -> Result<Bytes> {
-        Self::read_remote_file(id, opts.with_type(ftype), fs, io_type).await
+        Self::read_remote_file(id, opts.with_type(ftype), fs, io_type, startup_load).await
     }
 
     async fn read_remote_file(
@@ -1162,14 +1265,20 @@ impl EngineCore {
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
         io_type: IoType,
+        startup_load: Option<&mut StartupLoadGuard>,
     ) -> Result<Bytes> {
-        let start_time = Instant::now_coarse();
+        let io_started_at = Instant::now_coarse();
+        let started_at = startup_load.as_ref().map(|_| StdInstant::now());
         let result = fs.read_file(id, opts).await.map_err(Into::into);
         observe_materialization_remote_read(
             io_type,
             result.as_ref().ok().map(Bytes::len),
-            start_time.saturating_elapsed(),
+            io_started_at.saturating_elapsed(),
         );
+        if let (Some(load), Some(started_at)) = (startup_load, started_at) {
+            let bytes = result.as_ref().map_or(0, |data| data.len() as u64);
+            load.record_call(started_at, &result, bytes);
+        }
         result
     }
 
@@ -1201,11 +1310,12 @@ impl EngineCore {
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
         io_type: IoType,
+        startup_load: Option<&mut StartupLoadGuard>,
     ) -> Result<Bytes> {
         let opts = opts
             .with_type(fm.file_type)
             .with_start_off(fm.table_meta_off as u64);
-        Self::read_remote_file(id, opts, fs, io_type)
+        Self::read_remote_file(id, opts, fs, io_type, startup_load)
             .await
             .and_then(|data| validate_table_meta_off(tag, id, fm, data))
     }
@@ -1299,13 +1409,23 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: u64,
         spec: StorageClassSpec,
+        mut startup_load: Option<&mut StartupLoadGuard>,
     ) -> Result<PreparedFileResult> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
 
         let table_meta_file = if let Some(table_meta_file) = table_meta_file {
             table_meta_file
         } else {
-            let table_meta = Self::load_remote_table_meta(tag, id, fm, opts, fs, io_type).await?;
+            let table_meta = Self::load_remote_table_meta(
+                tag,
+                id,
+                fm,
+                opts,
+                fs,
+                io_type,
+                startup_load.as_deref_mut(),
+            )
+            .await?;
             Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
@@ -1318,7 +1438,7 @@ impl EngineCore {
         let table_data = if target_sc.is_ia() {
             None
         } else {
-            Some(Self::load_remote_table(id, fm.file_type, opts, fs, io_type).await?)
+            Some(Self::load_remote_table(id, fm.file_type, opts, fs, io_type, startup_load).await?)
         };
         Ok(PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1396,7 +1516,7 @@ impl EngineCore {
             }
         }
         let opts = dfs::Options::default().with_type(FileType::Schema);
-        let data = Self::read_remote_file(id, opts, self.fs.as_ref(), io_type).await?;
+        let data = Self::read_remote_file(id, opts, self.fs.as_ref(), io_type, None).await?;
         let in_mem_file = InMemFile::new(id, data.clone());
         let schema_file = SchemaFile::open(Arc::new(in_mem_file))?;
         match self.schema_files.entry(id) {
@@ -1651,16 +1771,21 @@ mod tests {
 
     use super::*;
     use crate::{
+        dfs::Dfs,
         ia::transition::TransitionLimiter,
         limiter::DfsLoadLimiter,
         metrics::{
             ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES,
-            ENGINE_MATERIALIZATION_REMOTE_READ_DURATION,
+            ENGINE_MATERIALIZATION_REMOTE_READ_DURATION, ENGINE_STARTUP_LOAD_OPERATIONS,
+            STARTUP_METRICS_TEST_LOCK, startup_activity, startup_source,
         },
         table::{
+            InnerKey, Value,
             columnar::{new_common_handle_column_info, new_version_column_info},
             schema_file::{Schema, SchemaBuf, build_schema_file},
+            sstable::test_util::new_table_builder_for_test,
         },
+        util::new_table_create_pb,
     };
 
     #[test]
@@ -1689,6 +1814,7 @@ mod tests {
                 dfs::Options::default(),
                 &fs,
                 io_type,
+                None,
             )
             .await
             .unwrap();
@@ -1730,6 +1856,7 @@ mod tests {
                     dfs::Options::default(),
                     &fs,
                     io_type,
+                    None,
                 ));
 
         result.unwrap_err();
@@ -1782,6 +1909,7 @@ mod tests {
                 None,
                 transition_limiter,
                 tx,
+                false,
             ));
 
         rx.recv().unwrap().unwrap();
@@ -1849,6 +1977,116 @@ mod tests {
             u64::from_str(segs[1]).unwrap();
             assert_eq!(segs[2], "tmp");
         }
+    }
+
+    #[test]
+    fn test_startup_prepare_tracks_dfs_but_runtime_prepare_does_not() {
+        let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![temp_dir.path().to_path_buf()];
+        let config = KvEngineConfig::default();
+        let dfs = Arc::new(dfs::InMemFs::new());
+        let core = EngineCore::new_for_test(
+            dfs.clone(),
+            DfsLoadLimiter::new(&config, &opts),
+            Arc::new(opts),
+        );
+
+        let build_file = |file_id| {
+            let mut builder = new_table_builder_for_test(file_id);
+            builder
+                .add(
+                    InnerKey::from_inner_buf(format!("key-{file_id}").as_bytes()),
+                    &Value::new_with_version(b"value", 1),
+                    None,
+                )
+                .unwrap();
+            let mut data = Vec::new();
+            let result = builder.finish(0, &mut data).unwrap();
+            (Bytes::from(data), result)
+        };
+        let make_cs = |file_id, build: table::sstable::BuildResult| {
+            let mut cs = kvenginepb::ChangeSet::new();
+            cs.set_shard_id(file_id);
+            cs.set_shard_ver(1);
+            cs.set_sequence(1);
+            let mut snap = kvenginepb::Snapshot::new();
+            snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+            snap.mut_table_creates().push(new_table_create_pb(
+                file_id,
+                1,
+                0,
+                build.smallest,
+                build.biggest,
+                build.meta_offset,
+            ));
+            cs.set_snapshot(snap);
+            cs
+        };
+
+        let dfs_success_labels = [
+            startup_activity::TABLE_OPEN,
+            startup_source::DFS,
+            "sst",
+            "success",
+        ];
+        let before_success = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&dfs_success_labels)
+            .get();
+        let (data, build) = build_file(101);
+        dfs.get_runtime()
+            .block_on(dfs.create(101, data, dfs::Options::default()))
+            .unwrap();
+        core.prepare_change_set_for_engine_startup(
+            make_cs(101, build),
+            PrepareOpts::default(),
+            &StartupRecovery::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&dfs_success_labels)
+                .get(),
+            before_success + 1
+        );
+
+        let (runtime_data, runtime_build) = build_file(102);
+        dfs.get_runtime()
+            .block_on(dfs.create(102, runtime_data, dfs::Options::default()))
+            .unwrap();
+        core.prepare_change_set(make_cs(102, runtime_build), PrepareOpts::default())
+            .unwrap();
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&dfs_success_labels)
+                .get(),
+            before_success + 1,
+            "ordinary prepare must retain runtime attribution"
+        );
+
+        let dfs_error_labels = [
+            startup_activity::TABLE_OPEN,
+            startup_source::DFS,
+            "sst",
+            "error",
+        ];
+        let before_error = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&dfs_error_labels)
+            .get();
+        let (_, missing_build) = build_file(103);
+        core.prepare_change_set_for_engine_startup(
+            make_cs(103, missing_build),
+            PrepareOpts::default(),
+            &StartupRecovery::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&dfs_error_labels)
+                .get(),
+            before_error + 1
+        );
     }
 
     /// Test load_tables_by_ids with memory limiter using 2 concurrent threads
@@ -1933,7 +2171,8 @@ mod tests {
                                 transit_from_ia: false,
                             },
                             EncryptionState::Disabled,
-                            None, // meta_pack_reader
+                            None,  // meta_pack_reader
+                            false, // runtime load
                         )
                     })
                 })

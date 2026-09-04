@@ -23,7 +23,7 @@ use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{DashMap, DashSet};
 use fail::fail_point;
-use file_system::IoRateLimiter;
+use file_system::{IoRateLimiter, IoType, WithIoType};
 use fslock;
 use security::SecurityManager;
 use slog_global::info;
@@ -47,7 +47,10 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC, StartupStageGuard,
+        mark_startup_sync_recovery_returned, startup_stage,
+    },
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -139,7 +142,10 @@ impl Engine {
         security_mgr: Arc<SecurityManager>,
         set_loaded: bool,
     ) -> Result<Engine> {
+        #[cfg(test)]
+        let _startup_metrics_lock = crate::metrics::STARTUP_METRICS_TEST_LOCK.lock().unwrap();
         info!("open KVEngine");
+        let _ = file_system::init_io_stats_collector();
         let lock_path = opts.local_dirs[0].join("LOCK");
         let mut x = fslock::LockFile::open(&lock_path).ctx("engine.open.open_lockfile")?;
         x.lock().ctx("engine.open.lock")?;
@@ -173,17 +179,31 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
-        let txn_chunk_mgr = TxnChunkManager::new(
-            opts.local_dirs.iter().map(|dir| dir.join("txn")).collect(),
-            fs.clone(),
-            cache.clone(),
-            Some(fd_cache.clone()),
-            with_pool_size(opts.txn_file_worker_pool_size),
-            TxnChunkManagerConfig::default(),
-        );
+        let startup = Arc::new(StartupRecovery::new());
+        let txn_chunk_mgr = {
+            let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
+            let txn_scan = StartupStageGuard::new(startup_stage::TXN_CHUNK_SCAN);
+            let manager = TxnChunkManager::new_for_engine_startup(
+                opts.local_dirs.iter().map(|dir| dir.join("txn")).collect(),
+                fs.clone(),
+                cache.clone(),
+                Some(fd_cache.clone()),
+                with_pool_size(opts.txn_file_worker_pool_size),
+                TxnChunkManagerConfig::default(),
+                startup.as_ref(),
+            );
+            let result: Result<()> = Ok(());
+            txn_scan.finish(&result);
+            manager
+        };
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
-        let (metas, files_in_blacklist) =
-            tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
+        let (metas, files_in_blacklist) = {
+            let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
+            let meta_stage = StartupStageGuard::new(startup_stage::META);
+            let result = tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter));
+            meta_stage.finish(&result);
+            result?
+        };
         let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
@@ -250,7 +270,16 @@ impl Engine {
         };
 
         info!("engine load {} shards", metas.len());
-        tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        {
+            let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
+            let recovery_stage = StartupStageGuard::new(startup_stage::SHARD_RECOVERY);
+            let result = tikv_util::init_task_local_sync(|| {
+                en.load_shards_for_engine_startup(metas, recoverer, startup.clone())
+            });
+            recovery_stage.finish_recovery(&result, startup.was_deferred());
+            result?;
+        }
+        mark_startup_sync_recovery_returned();
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -297,6 +326,25 @@ impl Engine {
         recoverer: impl RecoverHandler + 'static,
         load_table_filter: Option<LoadTableFilterFn>,
     ) -> Result<()> {
+        self.load_shards_impl(metas, recoverer, load_table_filter, None)
+    }
+
+    fn load_shards_for_engine_startup(
+        &self,
+        metas: HashMap<u64, ShardMeta>,
+        recoverer: impl RecoverHandler + 'static,
+        startup: Arc<StartupRecovery>,
+    ) -> Result<()> {
+        self.load_shards_impl(metas, recoverer, None, Some(startup))
+    }
+
+    fn load_shards_impl(
+        &self,
+        metas: HashMap<u64, ShardMeta>,
+        recoverer: impl RecoverHandler + 'static,
+        load_table_filter: Option<LoadTableFilterFn>,
+        startup: Option<Arc<StartupRecovery>>,
+    ) -> Result<()> {
         if metas.is_empty() {
             return Ok(());
         };
@@ -314,12 +362,22 @@ impl Engine {
                         parent,
                         load_table_filter.clone(),
                         recoverer.meta_pack_reader(),
+                        startup.as_deref(),
                     )?);
 
                     // Ingest the parent shard before recovery, as recoverer depends on the shard
                     // existing in kvengine.
                     let normal_shard = self.insert_shard(parent_shard.clone());
-                    recoverer.recover(self, &parent_shard, parent, true)?;
+                    if let Some(startup) = startup.as_deref() {
+                        let replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
+                        let result =
+                            recoverer.recover_startup(self, &parent_shard, parent, true, startup);
+                        let deferred = startup.record_result(&result);
+                        replay.finish_recovery(&result, deferred);
+                        result?;
+                    } else {
+                        recoverer.recover(self, &parent_shard, parent, true)?;
+                    }
                     parents.insert(IdVer::new(parent.id, parent.ver), parent_shard);
                     // Do not keep the parent in the engine as we only use the parent's mem-table
                     // for children.
@@ -354,15 +412,32 @@ impl Engine {
                     .unwrap()
             });
             let load_table_filter = load_table_filter.clone();
+            let startup = startup.clone();
             spawn_anonymous_thread_with!(move || {
+                let _startup_io_type = startup
+                    .as_ref()
+                    .map(|_| WithIoType::new(IoType::KvEngineStartup));
                 tikv_util::set_current_region(meta.id);
                 let shard = engine
-                    .load_and_ingest_shard(&meta, load_table_filter, recoverer.meta_pack_reader())
+                    .load_and_ingest_shard(
+                        &meta,
+                        load_table_filter,
+                        recoverer.meta_pack_reader(),
+                        startup.as_deref(),
+                    )
                     .unwrap();
                 if let Some(parent) = parent_shard {
                     shard.add_parent_data(parent)
                 }
-                recoverer.recover(&engine, &shard, &meta, false).unwrap();
+                if let Some(startup) = startup.as_deref() {
+                    let replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
+                    let result = recoverer.recover_startup(&engine, &shard, &meta, false, startup);
+                    let deferred = startup.record_result(&result);
+                    replay.finish_recovery(&result, deferred);
+                    let _ = result.unwrap();
+                } else {
+                    recoverer.recover(&engine, &shard, &meta, false).unwrap();
+                }
                 token_tx.send(true).unwrap();
             });
         }
@@ -637,6 +712,7 @@ impl EngineCore {
         meta: &ShardMeta,
         table_filter: Option<LoadTableFilterFn>,
         meta_pack_reader: Option<&MetaPackReader>,
+        startup: Option<&StartupRecovery>,
     ) -> Result<Arc<Shard>> {
         if let Some(shard) = self.get_shard(meta.id) {
             let write_seq = shard.get_write_sequence();
@@ -648,15 +724,17 @@ impl EngineCore {
         }
         info!("load and ingest shard {}", meta.tag());
         // Encryption key is not necessary for change set of snapshot.
-        let change_set = self.prepare_change_set(
-            meta.to_change_set(),
-            PrepareOpts {
-                prepare_type: FilePrepareType::from_shard_meta(meta),
-                table_filter,
-                meta_pack_reader,
-                ..Default::default()
-            },
-        )?;
+        let opts = PrepareOpts {
+            prepare_type: FilePrepareType::from_shard_meta(meta),
+            table_filter,
+            meta_pack_reader,
+            ..Default::default()
+        };
+        let change_set = if let Some(startup) = startup {
+            self.prepare_change_set_for_engine_startup(meta.to_change_set(), opts, startup)?
+        } else {
+            self.prepare_change_set(meta.to_change_set(), opts)?
+        };
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
         Ok(shard.unwrap())
@@ -669,18 +747,21 @@ impl EngineCore {
         meta: &ShardMeta,
         table_filter: Option<LoadTableFilterFn>,
         meta_pack_reader: Option<&MetaPackReader>,
+        startup: Option<&StartupRecovery>,
     ) -> Result<Shard> {
         info!("load parent shard {}", meta.tag());
         // Encryption key is not necessary for change set of snapshot.
-        let change_set = self.prepare_change_set(
-            meta.to_change_set(),
-            PrepareOpts {
-                prepare_type: FilePrepareType::from_shard_meta(meta),
-                table_filter,
-                meta_pack_reader,
-                ..Default::default()
-            },
-        )?;
+        let opts = PrepareOpts {
+            prepare_type: FilePrepareType::from_shard_meta(meta),
+            table_filter,
+            meta_pack_reader,
+            ..Default::default()
+        };
+        let change_set = if let Some(startup) = startup {
+            self.prepare_change_set_for_engine_startup(meta.to_change_set(), opts, startup)?
+        } else {
+            self.prepare_change_set(meta.to_change_set(), opts)?
+        };
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();
         Ok(shard)

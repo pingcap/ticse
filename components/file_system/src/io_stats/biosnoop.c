@@ -22,6 +22,7 @@ typedef enum {
   Gc,
   Import,
   Export,
+  KvEngineStartup,
 } io_type;
 
 struct info_t {
@@ -208,6 +209,8 @@ int trace_req_completion(struct pt_regs *ctx, struct request *req) {
     } else {
       export_read_latency.increment(bpf_log2l(delta));
     }
+    break;
+  case KvEngineStartup:
     break;
   }
 

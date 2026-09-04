@@ -240,6 +240,7 @@ fn new_test_raft_ctx(
         busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),
+            max_bypassed_leader_apply_gap: 0,
         })),
     };
     RaftContext::new(global_ctx, WorkerType::Main)

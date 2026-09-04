@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -858,4 +858,359 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
+}
+
+lazy_static! {
+    pub static ref ENGINE_STARTUP_STAGE_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_startup_stage_duration_seconds",
+        "Duration of kvengine startup stages",
+        &["stage", "result"],
+        exponential_buckets(0.001, 2.0, 21).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_STAGE_ACTIVE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_startup_stage_active",
+        "Number of active kvengine startup stages",
+        &["stage"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_LOAD_OPERATIONS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_startup_load_operations_total",
+        "Logical kvengine file loads performed while Engine::open is recovering",
+        &["activity", "source", "file_type", "result"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_LOAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_startup_load_bytes_total",
+        "Logical bytes loaded while Engine::open is recovering; local values are file lengths and DFS values are returned payload bytes",
+        &["activity", "source", "file_type", "result"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_LOAD_DURATION: CounterVec = register_counter_vec!(
+        "kv_engine_startup_load_duration_seconds_total",
+        "Summed wall time of kvengine local add_file and DFS read calls performed while Engine::open is recovering",
+        &["activity", "source", "file_type", "result"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_LOAD_INFLIGHT: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_startup_load_inflight",
+        "Logical kvengine startup file loads currently in flight",
+        &["activity", "source", "file_type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_LAST_LOAD_TIMESTAMP: Gauge = register_gauge!(
+        "kv_engine_startup_last_load_timestamp_seconds",
+        "Unix timestamp when the latest logical kvengine startup file load finished"
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP: Gauge = register_gauge!(
+        "kv_engine_startup_sync_recovery_returned_timestamp_seconds",
+        "Unix timestamp when synchronous kvengine recovery in Engine::open returned without a fatal error; deferred work may remain for live apply"
+    )
+    .unwrap();
+}
+
+pub(crate) fn mark_startup_sync_recovery_returned() {
+    ENGINE_STARTUP_SYNC_RECOVERY_RETURNED_TIMESTAMP.set(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64(),
+    );
+}
+
+pub(crate) mod startup_stage {
+    pub const META: &str = "meta";
+    pub const TXN_CHUNK_SCAN: &str = "txn_chunk_scan";
+    pub const SHARD_RECOVERY: &str = "shard_recovery";
+    pub const RAFT_LOG_REPLAY: &str = "raft_log_replay";
+}
+
+pub(crate) mod startup_activity {
+    pub const TABLE_OPEN: &str = "table_open";
+    pub const TXN_CHUNK_OPEN: &str = "txn_chunk_open";
+}
+
+pub(crate) mod startup_source {
+    pub const LOCAL: &str = "local";
+    pub const DFS: &str = "dfs";
+}
+
+pub(crate) fn startup_file_type(file_type: dfs::FileType) -> &'static str {
+    match file_type {
+        dfs::FileType::Sst => "sst",
+        dfs::FileType::Blob => "blob",
+        dfs::FileType::Columnar => "columnar",
+        dfs::FileType::TxnChunk => "txn_chunk",
+        dfs::FileType::Schema => "schema",
+        dfs::FileType::EncryptionDict => "encryption_dict",
+        dfs::FileType::VectorIndex => "vector_index",
+        dfs::FileType::FtsPackedFile => "fts_packed",
+        dfs::FileType::FtsDedicatedFile => "fts_dedicated",
+    }
+}
+
+/// Records one logical startup load without changing table-reader APIs.
+///
+/// A caller records only the concrete local add_file or DFS read calls. Waiting
+/// for permits and unrelated recovery work therefore do not inflate this
+/// duration.
+pub(crate) struct StartupLoadGuard {
+    activity: &'static str,
+    source: &'static str,
+    file_type: &'static str,
+    bytes: u64,
+    duration: Duration,
+    failed: bool,
+    completed: bool,
+}
+
+impl StartupLoadGuard {
+    pub(crate) fn new(
+        activity: &'static str,
+        source: &'static str,
+        file_type: dfs::FileType,
+    ) -> Self {
+        let file_type = startup_file_type(file_type);
+        ENGINE_STARTUP_LOAD_INFLIGHT
+            .with_label_values(&[activity, source, file_type])
+            .inc();
+        Self {
+            activity,
+            source,
+            file_type,
+            bytes: 0,
+            duration: Duration::ZERO,
+            failed: false,
+            completed: false,
+        }
+    }
+
+    pub(crate) fn record_call<T, E>(
+        &mut self,
+        started_at: Instant,
+        result: &std::result::Result<T, E>,
+        bytes: u64,
+    ) {
+        self.duration += started_at.elapsed();
+        if result.is_ok() {
+            self.bytes = self.bytes.saturating_add(bytes);
+        } else {
+            self.failed = true;
+        }
+    }
+
+    pub(crate) fn complete<T, E>(&mut self, result: &std::result::Result<T, E>) {
+        self.failed |= result.is_err();
+        self.completed = true;
+    }
+}
+
+impl Drop for StartupLoadGuard {
+    fn drop(&mut self) {
+        let result = if !self.completed {
+            "cancelled"
+        } else if self.failed {
+            "error"
+        } else {
+            "success"
+        };
+        let labels = [self.activity, self.source, self.file_type, result];
+        ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&labels)
+            .inc();
+        ENGINE_STARTUP_LOAD_BYTES
+            .with_label_values(&labels)
+            .inc_by(self.bytes);
+        ENGINE_STARTUP_LOAD_DURATION
+            .with_label_values(&labels)
+            .inc_by(self.duration.as_secs_f64());
+        ENGINE_STARTUP_LOAD_INFLIGHT
+            .with_label_values(&[self.activity, self.source, self.file_type])
+            .dec();
+        ENGINE_STARTUP_LAST_LOAD_TIMESTAMP.set(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64(),
+        );
+    }
+}
+
+pub(crate) struct StartupStageGuard {
+    stage: &'static str,
+    started_at: Instant,
+    failed: bool,
+    deferred: bool,
+    completed: bool,
+}
+
+impl StartupStageGuard {
+    pub(crate) fn new(stage: &'static str) -> Self {
+        ENGINE_STARTUP_STAGE_ACTIVE
+            .with_label_values(&[stage])
+            .inc();
+        Self {
+            stage,
+            started_at: Instant::now(),
+            failed: false,
+            deferred: false,
+            completed: false,
+        }
+    }
+
+    pub(crate) fn finish<T, E>(mut self, result: &std::result::Result<T, E>) {
+        self.failed = result.is_err();
+        self.completed = true;
+    }
+
+    pub(crate) fn finish_recovery<T, E>(
+        mut self,
+        result: &std::result::Result<T, E>,
+        deferred: bool,
+    ) {
+        self.failed = result.is_err();
+        self.deferred = deferred;
+        self.completed = true;
+    }
+}
+
+impl Drop for StartupStageGuard {
+    fn drop(&mut self) {
+        let result = if !self.completed {
+            "cancelled"
+        } else if self.failed {
+            "error"
+        } else if self.deferred {
+            "deferred"
+        } else {
+            "success"
+        };
+        ENGINE_STARTUP_STAGE_DURATION
+            .with_label_values(&[self.stage, result])
+            .observe(self.started_at.elapsed().as_secs_f64());
+        ENGINE_STARTUP_STAGE_ACTIVE
+            .with_label_values(&[self.stage])
+            .dec();
+    }
+}
+
+#[cfg(test)]
+pub(crate) static STARTUP_METRICS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn test_startup_load_guard_records_success_error_and_cancel() {
+        let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
+        let labels = [startup_activity::TABLE_OPEN, startup_source::LOCAL, "sst"];
+        let inflight = ENGINE_STARTUP_LOAD_INFLIGHT.with_label_values(&labels);
+        let before_inflight = inflight.get();
+
+        let success_labels = [labels[0], labels[1], labels[2], "success"];
+        let before_success = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&success_labels)
+            .get();
+        {
+            let mut guard = StartupLoadGuard::new(
+                startup_activity::TABLE_OPEN,
+                startup_source::LOCAL,
+                dfs::FileType::Sst,
+            );
+            assert_eq!(inflight.get(), before_inflight + 1);
+            let result: std::result::Result<(), ()> = Ok(());
+            guard.record_call(Instant::now(), &result, 42);
+            guard.complete(&result);
+        }
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&success_labels)
+                .get(),
+            before_success + 1
+        );
+        assert_eq!(inflight.get(), before_inflight);
+
+        let error_labels = [labels[0], labels[1], labels[2], "error"];
+        let before_error = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&error_labels)
+            .get();
+        {
+            let mut guard = StartupLoadGuard::new(
+                startup_activity::TABLE_OPEN,
+                startup_source::LOCAL,
+                dfs::FileType::Sst,
+            );
+            let result: std::result::Result<(), ()> = Err(());
+            guard.record_call(Instant::now(), &result, 0);
+            guard.complete(&result);
+        }
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&error_labels)
+                .get(),
+            before_error + 1
+        );
+
+        let cancelled_labels = [labels[0], labels[1], labels[2], "cancelled"];
+        let before_cancelled = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&cancelled_labels)
+            .get();
+        drop(StartupLoadGuard::new(
+            startup_activity::TABLE_OPEN,
+            startup_source::LOCAL,
+            dfs::FileType::Sst,
+        ));
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&cancelled_labels)
+                .get(),
+            before_cancelled + 1
+        );
+        assert_eq!(inflight.get(), before_inflight);
+    }
+
+    #[test]
+    fn test_startup_file_type_labels_are_fixed() {
+        let cases = [
+            (dfs::FileType::Sst, "sst"),
+            (dfs::FileType::Blob, "blob"),
+            (dfs::FileType::Columnar, "columnar"),
+            (dfs::FileType::TxnChunk, "txn_chunk"),
+            (dfs::FileType::Schema, "schema"),
+            (dfs::FileType::EncryptionDict, "encryption_dict"),
+            (dfs::FileType::VectorIndex, "vector_index"),
+            (dfs::FileType::FtsPackedFile, "fts_packed"),
+            (dfs::FileType::FtsDedicatedFile, "fts_dedicated"),
+        ];
+        for (file_type, expected) in cases {
+            assert_eq!(startup_file_type(file_type), expected);
+        }
+    }
+
+    #[test]
+    fn test_startup_stage_guard_records_error_deferred_and_cancelled() {
+        let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
+        let stage = startup_stage::META;
+
+        let error = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "error"]);
+        let before_error = error.get_sample_count();
+        let guard = StartupStageGuard::new(stage);
+        let result: std::result::Result<(), ()> = Err(());
+        guard.finish(&result);
+        assert_eq!(error.get_sample_count(), before_error + 1);
+
+        let deferred = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "deferred"]);
+        let before_deferred = deferred.get_sample_count();
+        let guard = StartupStageGuard::new(stage);
+        let result: std::result::Result<(), ()> = Ok(());
+        guard.finish_recovery(&result, true);
+        assert_eq!(deferred.get_sample_count(), before_deferred + 1);
+
+        let cancelled = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "cancelled"]);
+        let before_cancelled = cancelled.get_sample_count();
+        drop(StartupStageGuard::new(stage));
+        assert_eq!(cancelled.get_sample_count(), before_cancelled + 1);
+    }
 }
