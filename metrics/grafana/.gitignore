@@ -1,3 +1,5 @@
 .venv
 build/
 tikv_grafana_dashboards.egg-info/
+*_serverless.json
+*_serverless.json.sha256
