@@ -47,6 +47,7 @@ show_help() {
 	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
 	print_help_option "--test-duration 600" "Set the duration of test in seconds"
 	print_help_option "--tidb-conn-acquire-timeout <duration>" "Set the TiDB connection acquire timeout (default: 30s)"
+	print_help_option "--tpcc-command-timeout <duration>" "Set the TPC-C command timeout (default: 300s)"
 	print_help_option "--cdc-keyspace-count <N>" "Set CDC keyspace count (default: 2)"
 	print_help_option "--enable-columnar-multi-column-fulltext-workload" "Force multi-column FTS workload"
 	print_help_option "--disable-columnar-multi-column-fulltext-workload" "Force legacy single-column FTS workload"
@@ -78,6 +79,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--tidb-conn-acquire-timeout)
 		RUN_ARGS+=("--tidb-conn-acquire-timeout" "$2")
+		shift
+		;;
+	--tpcc-command-timeout)
+		RUN_ARGS+=("--tpcc-command-timeout" "$2")
 		shift
 		;;
 	--serverless)

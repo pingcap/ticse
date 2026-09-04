@@ -342,117 +342,88 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
     }
 
     #[test]
-    fn test_append_ignore_error_arg_when_enabled() {
-        let mut enabled = Command::new("go-tpc");
-        append_ignore_error_arg(&mut enabled, true);
-        assert_eq!(
-            enabled
-                .as_std()
-                .get_args()
-                .map(|arg| arg.to_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["--ignore-error"]
-        );
+    fn test_append_ignore_error_arg() {
+        let cases = [(true, vec!["--ignore-error"]), (false, vec![])];
+        for (ignore_error, expected_args) in cases {
+            let mut cmd = Command::new("go-tpc");
+            append_ignore_error_arg(&mut cmd, ignore_error);
+            assert_eq!(
+                cmd.as_std()
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected_args,
+                "ignore_error: {ignore_error}"
+            );
+        }
     }
 
     #[test]
-    fn test_append_ignore_error_arg_when_disabled() {
-        let mut disabled = Command::new("go-tpc");
-        append_ignore_error_arg(&mut disabled, false);
-        assert!(disabled.as_std().get_args().next().is_none());
-    }
-
-    #[test]
-    fn test_partition_tpc_stderr_classifies_mysql_logs_as_warnings() {
-        let stderr = "[mysql] 2026/09/02 packets.go:58 unexpected EOF\n";
-
-        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
-
-        assert_eq!(
-            mysql_logs,
-            vec!["[mysql] 2026/09/02 packets.go:58 unexpected EOF"]
-        );
-        assert!(errors.is_empty());
-    }
-
-    #[test]
-    fn test_partition_tpc_stderr_keeps_other_stderr_as_errors() {
-        let stderr = "[mysql] packets.go:58 unexpected EOF\nrequest failed\n";
-
-        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
-
-        assert_eq!(mysql_logs, vec!["[mysql] packets.go:58 unexpected EOF"]);
-        assert_eq!(errors, vec!["request failed"]);
-    }
-
-    #[test]
-    fn test_partition_tpc_stderr_requires_mysql_prefix() {
-        let stderr = "worker: [mysql] unexpected EOF\n";
-
-        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
-
-        assert!(mysql_logs.is_empty());
-        assert_eq!(errors, vec!["worker: [mysql] unexpected EOF"]);
-    }
-
-    #[test]
-    fn test_partition_tpc_stderr_ignores_only_known_automaxprocs_warning() {
-        let stderr = "maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\nfatal: maxprocs configuration invalid\n";
-
-        let (mysql_logs, errors) = partition_tpc_stderr(stderr);
-
-        assert!(mysql_logs.is_empty());
-        assert_eq!(errors, vec!["fatal: maxprocs configuration invalid"]);
+    fn test_partition_tpc_stderr() {
+        let cases: [(&str, &[&str], &[&str]); 4] = [
+            (
+                "[mysql] 2026/09/02 packets.go:58 unexpected EOF\n",
+                &["[mysql] 2026/09/02 packets.go:58 unexpected EOF"],
+                &[],
+            ),
+            (
+                "[mysql] packets.go:58 unexpected EOF\nrequest failed\n",
+                &["[mysql] packets.go:58 unexpected EOF"],
+                &["request failed"],
+            ),
+            (
+                "worker: [mysql] unexpected EOF\n",
+                &[],
+                &["worker: [mysql] unexpected EOF"],
+            ),
+            (
+                "maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\nfatal: maxprocs configuration invalid\n",
+                &[],
+                &["fatal: maxprocs configuration invalid"],
+            ),
+        ];
+        for (stderr, expected_mysql_logs, expected_errors) in cases {
+            let (mysql_logs, errors) = partition_tpc_stderr(stderr);
+            assert_eq!(mysql_logs, expected_mysql_logs, "stderr: {stderr:?}");
+            assert_eq!(errors, expected_errors, "stderr: {stderr:?}");
+        }
     }
 
     #[tokio::test]
-    async fn test_execute_accepts_failed_output_and_mysql_stderr_when_ignored() {
-        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(
-            "printf 'execute check failed\\n'; printf '[mysql] packets.go:58 unexpected EOF\\n' >&2",
-        );
+    async fn test_execute_output_validation() {
+        let cases = [
+            (
+                "printf 'execute check failed\\n'; printf '[mysql] packets.go:58 unexpected EOF\\n' >&2",
+                true,
+                true,
+            ),
+            (
+                "printf 'execute check failed\n'; printf '[mysql] unexpected EOF\n' >&2",
+                false,
+                false,
+            ),
+            ("printf 'request failed\\n' >&2", false, false),
+            (
+                "printf '[mysql] packets.go:58 unexpected EOF\\n' >&2; exit 1",
+                false,
+                false,
+            ),
+        ];
+        for (script, ignore_error, should_succeed) in cases {
+            let tpc = Tpc::new("test".to_owned(), PathBuf::new());
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(script);
 
-        tpc.execute("check", command, true, Duration::from_secs(1))
-            .await
-            .expect("failed output and mysql stderr should be accepted when ignored");
-    }
+            let result = tpc
+                .execute("check", command, ignore_error, Duration::from_secs(1))
+                .await;
 
-    #[tokio::test]
-    async fn test_execute_rejects_failed_output_and_mysql_stderr_in_strict_mode() {
-        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("printf 'execute check failed\n'; printf '[mysql] unexpected EOF\n' >&2");
-
-        tpc.execute("check", command, false, Duration::from_secs(1))
-            .await
-            .expect_err("strict check should reject compatible older go-tpc failure output");
-    }
-
-    #[tokio::test]
-    async fn test_execute_rejects_other_stderr() {
-        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
-        let mut command = Command::new("sh");
-        command.arg("-c").arg("printf 'request failed\\n' >&2");
-
-        tpc.execute("check", command, false, Duration::from_secs(1))
-            .await
-            .expect_err("non-mysql stderr should be rejected");
-    }
-
-    #[tokio::test]
-    async fn test_execute_rejects_nonzero_status_with_mysql_driver_stderr() {
-        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("printf '[mysql] packets.go:58 unexpected EOF\\n' >&2; exit 1");
-
-        tpc.execute("check", command, false, Duration::from_secs(1))
-            .await
-            .expect_err("nonzero exit status should be rejected");
+            assert_eq!(
+                result.is_ok(),
+                should_succeed,
+                "script: {script:?}, ignore_error: {ignore_error}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -527,49 +498,36 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
     async fn test_run_times_out_after_four_times_duration() {
         use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
 
-        let temp_dir = tempfile::tempdir().unwrap();
-        let script_path = temp_dir.path().join("go-tpc");
-        fs::write(
-            &script_path,
-            "#!/bin/sh\nsleep 0.5\nprintf 'tpmC: 1.0, tpmTotal: 1.0, efficiency: 1.0%%\\n'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let tpc = Tpc::new("test".to_owned(), script_path);
-        let duration = Duration::from_millis(100);
+        // A command may outlive the run duration, but not four times of it.
+        let cases = [("sleep 0.2", true), ("sleep 0.5", false)];
+        for (sleep_cmd, should_succeed) in cases {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let script_path = temp_dir.path().join("go-tpc");
+            fs::write(
+                &script_path,
+                format!(
+                    "#!/bin/sh\n{}\nprintf 'tpmC: 1.0, tpmTotal: 1.0, efficiency: 1.0%%\\n'\n",
+                    sleep_cmd
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let tpc = Tpc::new("test".to_owned(), script_path);
 
-        let started_at = Instant::now();
-        tpc.run(1, false, false, duration, Duration::from_secs(60))
-            .await
-            .expect_err("run should time out after four times its duration");
+            let started_at = Instant::now();
+            let result = tpc
+                .run(
+                    1,
+                    false,
+                    false,
+                    Duration::from_millis(100),
+                    Duration::from_secs(60),
+                )
+                .await;
 
-        assert!(started_at.elapsed() < Duration::from_secs(1));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_run_allows_command_to_exceed_duration_within_four_times_duration() {
-        use std::{fs, os::unix::fs::PermissionsExt};
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let script_path = temp_dir.path().join("go-tpc");
-        fs::write(
-            &script_path,
-            "#!/bin/sh\nsleep 0.2\nprintf 'tpmC: 1.0, tpmTotal: 1.0, efficiency: 1.0%%\\n'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let tpc = Tpc::new("test".to_owned(), script_path);
-
-        tpc.run(
-            1,
-            false,
-            false,
-            Duration::from_millis(100),
-            Duration::from_secs(60),
-        )
-        .await
-        .expect("run should allow commands within four times their duration");
+            assert_eq!(result.is_ok(), should_succeed, "sleep_cmd: {sleep_cmd}");
+            assert!(started_at.elapsed() < Duration::from_secs(1));
+        }
     }
 
     #[tokio::test]

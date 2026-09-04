@@ -3,14 +3,14 @@
 use std::{future::Future, path::PathBuf, str::FromStr, sync::atomic::Ordering, time::Duration};
 
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, tpc::Tpc};
-use tikv_util::{info, time::Instant};
+use tikv_util::{config::ReadableDuration, info, time::Instant};
 
 use crate::{Running, TPCC_COUNTER, env_param, test_tidb::tidb_pool_options};
 
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
-const TPCC_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const TPCC_COMMAND_TIMEOUT_ENV_KEY: &str = "TPCC_COMMAND_TIMEOUT";
 const FINAL_CHECK_RETRY_LIMIT: usize = 30;
 const FINAL_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -76,10 +76,10 @@ pub(crate) async fn prepare_tpcc(
                     crate::sql_util::query(&sql).execute(&pool).await.unwrap();
                 }
 
-                tpc.prepare(TPCC_THREADS, TPCC_COMMAND_TIMEOUT)
+                tpc.prepare(TPCC_THREADS, tpcc_command_timeout())
                     .await
                     .unwrap();
-                tpc.check(false, TPCC_COMMAND_TIMEOUT).await.unwrap();
+                tpc.check(false, tpcc_command_timeout()).await.unwrap();
 
                 // Use txn file during preparation only. As using optimistic transaction for
                 // TPC-C will meet lots of write conflicts.
@@ -150,12 +150,12 @@ pub(crate) fn spawn_tpcc(
                         false,
                         true,
                         run_duration,
-                        TPCC_COMMAND_TIMEOUT,
+                        tpcc_command_timeout(),
                     )
                     .await
                     .unwrap();
                 TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-                tpc.check(true, TPCC_COMMAND_TIMEOUT).await.unwrap();
+                tpc.check(true, tpcc_command_timeout()).await.unwrap();
             }
         }
         info!("tpcc workload exit"; "dur" => ?start_time.saturating_elapsed());
@@ -189,7 +189,7 @@ pub(crate) async fn final_check_tpcc(
             .warehouses(TPCC_WAREHOUSES)
             .max_procs(TPCC_MAX_PROCS);
 
-        retry_final_check(&tag, || tpc.check(false, TPCC_COMMAND_TIMEOUT)).await;
+        retry_final_check(&tag, || tpc.check(false, tpcc_command_timeout())).await;
     }
 }
 
@@ -227,6 +227,18 @@ where
 
 pub(crate) fn db_name_by_tpc_idx(tpc_idx: usize) -> String {
     format!("tpcc_{tpc_idx}")
+}
+
+/// Returns the timeout of TPC-C commands (prepare/run/check).
+///
+/// The timeout can be overridden by the `TPCC_COMMAND_TIMEOUT` env (a readable
+/// duration, e.g. "600s"); otherwise 300 seconds is used.
+pub(crate) fn tpcc_command_timeout() -> Duration {
+    std::env::var(TPCC_COMMAND_TIMEOUT_ENV_KEY)
+        .ok()
+        .map(|value| value.parse::<ReadableDuration>().unwrap())
+        .unwrap_or(ReadableDuration::secs(300))
+        .0
 }
 
 pub(crate) fn check_tpc_binary(tpc_bin: &str) {

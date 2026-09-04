@@ -1042,16 +1042,18 @@ mod connect_tidb_options_tests {
     use super::*;
 
     #[test]
-    fn test_tidb_conn_acquire_timeout_defaults_to_30_seconds() {
-        assert_eq!(tidb_conn_acquire_timeout(None), Duration::from_secs(30));
-    }
-
-    #[test]
-    fn test_tidb_conn_acquire_timeout_accepts_readable_duration() {
-        assert_eq!(
-            tidb_conn_acquire_timeout(Some("45s")),
-            Duration::from_secs(45)
-        );
+    fn test_tidb_conn_acquire_timeout() {
+        let cases = [
+            (None, Duration::from_secs(30)),
+            (Some("45s"), Duration::from_secs(45)),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                tidb_conn_acquire_timeout(value),
+                expected,
+                "value: {value:?}"
+            );
+        }
     }
 
     #[test]
