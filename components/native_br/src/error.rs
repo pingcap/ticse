@@ -80,7 +80,7 @@ pub enum Error {
     RegionConfVerNotMatch { expected: u64, actual: u64 },
     #[error("Region {0} has an unapplied conf change before RestoreShard")]
     RegionConfChangePending(u64),
-    #[error("source Region {0} epoch changed during online snapshot capture")]
+    #[error("source Region {0} epoch changed during online snapshot observation")]
     SourceRegionEpochChanged(u64),
     #[error("Region {0} not found or no leader")]
     RegionNotFoundOrNoLeader(u64 /* region id */),
