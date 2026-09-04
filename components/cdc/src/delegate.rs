@@ -18,7 +18,7 @@ use api_version::ApiV2;
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvengine::{
-    Iterator as KvIterator, ToEncryptionState, UserMeta,
+    IoType, Iterator as KvIterator, ToEncryptionState, UserMeta,
     table::{
         InnerKey,
         txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
@@ -858,6 +858,7 @@ impl Delegate {
                 &txn_file_ref,
                 false,
                 encryption_state,
+                IoType::Export,
             )
             .map_err(|err| {
                 Error::Other(box_err!(

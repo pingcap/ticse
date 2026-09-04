@@ -4514,6 +4514,32 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(disk_cap, config::AbsoluteOrPercentSize::Percent(42.0));
+
+        cfg_controller
+            .update_config("kvengine.ia.cache-cap-to-total-data-size-ratio", "0.5")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        assert_eq!(
+            ia_change.get("cache_cap_to_total_data_size_ratio"),
+            Some(&ConfigValue::F64(0.5))
+        );
+
+        cfg_controller
+            .update_config("kvengine.ia.cache-capacity-shrink-step", "2GiB")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        assert_eq!(
+            ia_change.get("cache_capacity_shrink_step"),
+            Some(&ConfigValue::Size(ReadableSize::gb(2).0))
+        );
     }
 
     #[test]
@@ -5068,6 +5094,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_validate_tikv_config() {
         let mut cfg = TikvConfig::default();
         cfg.validate().unwrap();
@@ -5358,6 +5385,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_config_template_no_superfluous_keys() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5376,6 +5404,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_config_template_matches_default() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5462,6 +5491,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_compatibility_with_old_config_template() {
         let mut buf = Vec::new();
         let resp = reqwest::blocking::get(

@@ -15,7 +15,10 @@ pub fn hash_set_with_capacity<T: Hash + Eq>(capacity: usize) -> HashSet<T> {
     HashSet::with_capacity_and_hasher(capacity, fxhash::FxBuildHasher::default())
 }
 
-// Modified from https://github.com/tkaitchuck/aHash/blob/4b73276f6b670bed9a7c9b5683eb9680df35183a/src/lib.rs#L153
+// Copyright (c) 2018 Tom Kaitchuck
+// Modifications Copyright 2025 PingCAP, Inc.
+// Modified from:
+// https://github.com/tkaitchuck/aHash/blob/4b73276f6b670bed9a7c9b5683eb9680df35183a/src/lib.rs#L153-L196
 pub trait HashMapExt {
     fn with_capacity(capacity: usize) -> Self;
 }
