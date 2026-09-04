@@ -3,6 +3,8 @@
 
 //! Thin JSON and standard Base64 encoding helpers.
 
+use std::io::{self, Write};
+
 use serde::Serialize;
 
 use super::{
@@ -10,7 +12,7 @@ use super::{
     error_response::ErrorResponse,
     limits::{MAX_BUILD_RESULT_BYTES, MAX_ERROR_RESPONSE_BYTES, MAX_PREPARE_REQUEST_BYTES},
     request::{PrepareRequestDecodePolicy, PrepareTaskRequest},
-    result::BuildResult,
+    result::PrepareTaskResult,
 };
 
 /// Decodes and validates a size-bounded JSON Prepare request.
@@ -41,21 +43,23 @@ pub fn encode_prepare_task_request(
     )
 }
 
-/// Decodes and validates a size-bounded JSON Build result.
-pub fn decode_build_result(bytes: &[u8]) -> Result<BuildResult, WorkerProtocolError> {
+/// Decodes and validates a size-bounded JSON Prepare-task result.
+pub fn decode_prepare_task_result(bytes: &[u8]) -> Result<PrepareTaskResult, WorkerProtocolError> {
     ensure_decode_size(
         bytes,
         MAX_BUILD_RESULT_BYTES,
         WorkerProtocolError::result_too_large,
     )?;
-    let result = serde_json::from_slice::<BuildResult>(bytes)
+    let result = serde_json::from_slice::<PrepareTaskResult>(bytes)
         .map_err(|_| WorkerProtocolError::malformed_result())?;
     result.validate()?;
     Ok(result)
 }
 
-/// Validates and serializes a JSON Build result.
-pub fn encode_build_result(result: &BuildResult) -> Result<Vec<u8>, WorkerProtocolError> {
+/// Validates and serializes a JSON Prepare-task result.
+pub fn encode_prepare_task_result(
+    result: &PrepareTaskResult,
+) -> Result<Vec<u8>, WorkerProtocolError> {
     result.validate()?;
     encode_with_limit(
         result,
@@ -103,11 +107,78 @@ fn encode_with_limit<T: Serialize>(
     limit: usize,
     too_large: fn() -> WorkerProtocolError,
 ) -> Result<Vec<u8>, WorkerProtocolError> {
-    let bytes = serde_json::to_vec(value).map_err(|_| WorkerProtocolError::internal())?;
-    if bytes.len() > limit {
-        return Err(too_large());
+    let mut writer = LimitedWriter::new(limit);
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return if writer.exceeded_limit {
+            Err(too_large())
+        } else {
+            Err(WorkerProtocolError::internal())
+        };
     }
-    Ok(bytes)
+    Ok(writer.bytes)
+}
+
+pub(super) fn encoded_json_len<T: Serialize>(value: &T) -> Result<usize, WorkerProtocolError> {
+    let mut writer = CountingWriter::default();
+    serde_json::to_writer(&mut writer, value).map_err(|_| WorkerProtocolError::internal())?;
+    Ok(writer.len)
+}
+
+#[derive(Default)]
+struct CountingWriter {
+    len: usize,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.len = self
+            .len
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("JSON output length overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Prevents a size limit from becoming a post-allocation check. Serde stops at
+/// the first write that would exceed the protocol boundary, so an unexpectedly
+/// large generated result cannot build an unbounded temporary JSON buffer.
+struct LimitedWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded_limit: bool,
+}
+
+impl LimitedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(limit.min(4 * 1024)),
+            limit,
+            exceeded_limit: false,
+        }
+    }
+}
+
+impl Write for LimitedWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(next_len) = self.bytes.len().checked_add(bytes.len()) else {
+            self.exceeded_limit = true;
+            return Err(io::Error::other("JSON output exceeds protocol limit"));
+        };
+        if next_len > self.limit {
+            self.exceeded_limit = true;
+            return Err(io::Error::other("JSON output exceeds protocol limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(super) mod base64_bytes {

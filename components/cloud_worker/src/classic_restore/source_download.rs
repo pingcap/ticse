@@ -13,6 +13,7 @@ use kvproto::{
 use slog_global::warn;
 use sst_importer::{SstImporter, sst_importer::DownloadExt, sst_meta_to_path};
 use tikv_util::{box_err, time::Limiter};
+use tokio_util::sync::CancellationToken;
 
 use super::{RewrittenLegacySsts, build_cse_ssts_from_rewritten_legacy};
 use crate::metrics::CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL;
@@ -50,8 +51,8 @@ pub struct LegacySstDownloadPlan {
 
 /// Downloads, crops, and rewrites external legacy SSTs, then builds CSE SSTs.
 ///
-/// This is the transport-independent Worker entry point. It reuses
-/// `SstImporter::download_ext` and the Stage 3 CSE build boundary; it does not
+/// This is the reusable download-and-build compatibility boundary. It reuses
+/// `SstImporter::download_ext` and the existing CSE builder; it does not
 /// contact PD or target DFS. All importer files attempted by this invocation
 /// are deleted after the synchronous build callbacks return. A converter error
 /// may occur after provisional `BuiltCseSst` values have been emitted, but the
@@ -93,6 +94,14 @@ pub(super) struct DownloadedLegacySsts {
     cleanup: ImporterFilesCleanup,
 }
 
+/// Failure returned by the cancellation-aware legacy SST download boundary.
+pub(super) enum DownloadRewrittenLegacySstsError {
+    /// Cooperative cancellation was observed around a source-object download.
+    Cancelled,
+    /// Source validation, download, rewrite, or importer cleanup failed.
+    Source(rfstore::Error),
+}
+
 impl DownloadedLegacySsts {
     /// Separates the rewritten source from its importer-file cleanup owner.
     ///
@@ -111,7 +120,47 @@ pub(super) async fn download_rewritten_legacy_ssts(
     plan: &LegacySstDownloadPlan,
     speed_limiter: Limiter,
 ) -> rfstore::Result<DownloadedLegacySsts> {
-    validate_download_plan(&importer, plan)?;
+    match download_rewritten_legacy_ssts_inner(importer, plan, speed_limiter, || false).await {
+        Ok(downloaded) => Ok(downloaded),
+        Err(DownloadRewrittenLegacySstsError::Source(error)) => Err(error),
+        Err(DownloadRewrittenLegacySstsError::Cancelled) => {
+            unreachable!("download without a cancellation token was cancelled")
+        }
+    }
+}
+
+/// Downloads rewritten legacy SSTs while observing cooperative cancellation.
+///
+/// Cancellation is checked before and after every source object. An in-flight
+/// `download_ext` call is allowed to finish because that API does not promise
+/// cancellation safety. Every importer path that may have been touched is
+/// tracked before starting IO and cleaned before returning `Cancelled`; the
+/// cleanup guard's drop fallback retries failed deletes.
+pub(super) async fn download_rewritten_legacy_ssts_cancellable(
+    importer: Arc<SstImporter>,
+    plan: &LegacySstDownloadPlan,
+    speed_limiter: Limiter,
+    cancellation: &CancellationToken,
+) -> Result<DownloadedLegacySsts, DownloadRewrittenLegacySstsError> {
+    download_rewritten_legacy_ssts_inner(importer, plan, speed_limiter, || {
+        cancellation.is_cancelled()
+    })
+    .await
+}
+
+async fn download_rewritten_legacy_ssts_inner<CheckCancelled>(
+    importer: Arc<SstImporter>,
+    plan: &LegacySstDownloadPlan,
+    speed_limiter: Limiter,
+    mut is_cancelled: CheckCancelled,
+) -> Result<DownloadedLegacySsts, DownloadRewrittenLegacySstsError>
+where
+    CheckCancelled: FnMut() -> bool,
+{
+    if is_cancelled() {
+        return Err(DownloadRewrittenLegacySstsError::Cancelled);
+    }
+    validate_download_plan(&importer, plan).map_err(DownloadRewrittenLegacySstsError::Source)?;
 
     let mut cleanup = ImporterFilesCleanup::new(importer.clone());
     let mut source = RewrittenLegacySsts {
@@ -125,8 +174,12 @@ pub(super) async fn download_rewritten_legacy_ssts(
         .filter(|cipher| cipher.cipher_type != EncryptionMethod::Plaintext);
 
     for input in &plan.ssts {
+        if is_cancelled() {
+            return cancel_download(cleanup);
+        }
+
         cleanup.track(input.importer_meta.clone());
-        let range = importer
+        let download = importer
             .download_ext(
                 plan.source.request_type,
                 &input.importer_meta,
@@ -140,11 +193,17 @@ pub(super) async fn download_rewritten_legacy_ssts(
             .await
             .map_err(rfstore::Error::from);
 
-        let range = match range {
+        if is_cancelled() {
+            return cancel_download(cleanup);
+        }
+
+        let range = match download {
             Ok(range) => range,
             Err(error) => {
-                let cleanup_result = cleanup.cleanup();
-                return finish_with_cleanup(Err(error), cleanup_result);
+                return finish_failed_download(
+                    DownloadRewrittenLegacySstsError::Source(error),
+                    cleanup,
+                );
             }
         };
         let Some(range) = range else {
@@ -163,6 +222,26 @@ pub(super) async fn download_rewritten_legacy_ssts(
     }
 
     Ok(DownloadedLegacySsts { source, cleanup })
+}
+
+fn cancel_download<T>(
+    cleanup: ImporterFilesCleanup,
+) -> Result<T, DownloadRewrittenLegacySstsError> {
+    finish_failed_download(DownloadRewrittenLegacySstsError::Cancelled, cleanup)
+}
+
+fn finish_failed_download<T>(
+    error: DownloadRewrittenLegacySstsError,
+    cleanup: ImporterFilesCleanup,
+) -> Result<T, DownloadRewrittenLegacySstsError> {
+    if cleanup.cleanup().is_err() {
+        warn!(
+            "classic restore download and importer cleanup both failed";
+            "download_error" => "redacted",
+            "cleanup_error" => "redacted",
+        );
+    }
+    Err(error)
 }
 
 fn truncate_mvcc_timestamp(mut range: Range) -> Range {
@@ -185,8 +264,8 @@ fn validate_download_plan(
     plan: &LegacySstDownloadPlan,
 ) -> rfstore::Result<()> {
     // Fresh per-invocation identities are the ownership boundary. These checks
-    // catch local adapter bugs and completed leftovers, but intentionally do
-    // not replace Stage 6 request single-flight/lifecycle enforcement.
+    // catch local adapter bugs and completed leftovers; they do not coordinate
+    // concurrent requests, so the caller must keep their importer paths unique.
     let mut paths = HashSet::<PathBuf>::with_capacity(plan.ssts.len());
     for input in &plan.ssts {
         let cf_name = input.importer_meta.get_cf_name();
@@ -463,6 +542,53 @@ mod tests {
         );
 
         cleanup.cleanup().unwrap();
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_pre_cancelled_download_returns_cancelled_without_source_io() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (plan, _) = fixture.download_plan();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let result = runtime().block_on(download_rewritten_legacy_ssts_cancellable(
+            fixture.importer.clone(),
+            &plan,
+            Limiter::new(f64::INFINITY),
+            &cancellation,
+        ));
+
+        assert!(matches!(
+            result,
+            Err(DownloadRewrittenLegacySstsError::Cancelled)
+        ));
+        fixture.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_cancellation_between_source_objects_stops_and_cleans() {
+        let fixture = ExternalLegacySstFixture::new();
+        let (mut plan, _) = fixture.download_plan();
+        plan.ssts[1].object_name = "must-not-be-downloaded.sst".to_owned();
+        let mut cancellation_checks = 0;
+
+        let result = runtime().block_on(download_rewritten_legacy_ssts_inner(
+            fixture.importer.clone(),
+            &plan,
+            Limiter::new(f64::INFINITY),
+            || {
+                cancellation_checks += 1;
+                // Initial check, first-object pre-check, then its post-check.
+                cancellation_checks == 3
+            },
+        ));
+
+        assert!(matches!(
+            result,
+            Err(DownloadRewrittenLegacySstsError::Cancelled)
+        ));
+        assert_eq!(cancellation_checks, 3);
         fixture.assert_importer_clean(&plan);
     }
 

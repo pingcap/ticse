@@ -480,13 +480,13 @@ fn request_body_and_source_count_are_bounded() {
 }
 
 #[test]
-fn build_result_round_trip_and_schema_compatibility() {
-    let result = decode_build_result(GOLDEN_RESULT.as_bytes()).unwrap();
+fn prepare_task_result_round_trip_and_schema_compatibility() {
+    let result = decode_prepare_task_result(GOLDEN_RESULT.as_bytes()).unwrap();
     assert_eq!(result.outputs[0].file_id, 123);
     assert_eq!(result.outputs[0].smallest, &[1, 2, 3]);
     assert_eq!(result.max_ts, 100);
     assert_eq!(
-        decode_build_result(&encode_build_result(&result).unwrap()).unwrap(),
+        decode_prepare_task_result(&encode_prepare_task_result(&result).unwrap()).unwrap(),
         result
     );
 
@@ -502,29 +502,41 @@ fn build_result_round_trip_and_schema_compatibility() {
         }]
     }"#;
     assert_eq!(
-        decode_build_result(with_unknown.as_bytes()).unwrap(),
+        decode_prepare_task_result(with_unknown.as_bytes()).unwrap(),
         result
     );
 
     let duplicate =
         GOLDEN_RESULT.replacen(r#""file_id": 123"#, r#""file_id": 123, "file_id": 123"#, 1);
     assert_eq!(
-        decode_build_result(duplicate.as_bytes())
+        decode_prepare_task_result(duplicate.as_bytes())
             .unwrap_err()
             .kind(),
         WorkerProtocolErrorKind::Malformed,
     );
+
+    for empty_boundary in [
+        GOLDEN_RESULT.replacen(r#""smallest": "AQID""#, r#""smallest": """#, 1),
+        GOLDEN_RESULT.replacen(r#""biggest": "BAUG""#, r#""biggest": """#, 1),
+    ] {
+        assert_eq!(
+            decode_prepare_task_result(empty_boundary.as_bytes())
+                .unwrap_err()
+                .kind(),
+            WorkerProtocolErrorKind::Malformed,
+        );
+    }
 }
 
 #[test]
-fn build_result_invariants_are_checked_once() {
+fn prepare_task_result_invariants_are_checked_once() {
     let output = BuiltSst {
         file_id: 1,
         smallest: b"a".to_vec(),
         biggest: b"b".to_vec(),
         meta_offset: 1,
     };
-    let valid = BuildResult {
+    let valid = PrepareTaskResult {
         outputs: vec![
             output.clone(),
             BuiltSst {
@@ -539,25 +551,39 @@ fn build_result_invariants_are_checked_once() {
     valid.validate().unwrap();
 
     let cases = [
-        BuildResult {
+        PrepareTaskResult {
             outputs: Vec::new(),
             max_ts: 1,
         },
-        BuildResult {
+        PrepareTaskResult {
             outputs: vec![BuiltSst {
                 file_id: 0,
                 ..output.clone()
             }],
             max_ts: 0,
         },
-        BuildResult {
+        PrepareTaskResult {
             outputs: vec![BuiltSst {
                 meta_offset: 0,
                 ..output.clone()
             }],
             max_ts: 0,
         },
-        BuildResult {
+        PrepareTaskResult {
+            outputs: vec![BuiltSst {
+                smallest: Vec::new(),
+                ..output.clone()
+            }],
+            max_ts: 0,
+        },
+        PrepareTaskResult {
+            outputs: vec![BuiltSst {
+                biggest: Vec::new(),
+                ..output.clone()
+            }],
+            max_ts: 0,
+        },
+        PrepareTaskResult {
             outputs: vec![BuiltSst {
                 smallest: b"z".to_vec(),
                 biggest: b"a".to_vec(),
@@ -565,11 +591,11 @@ fn build_result_invariants_are_checked_once() {
             }],
             max_ts: 0,
         },
-        BuildResult {
+        PrepareTaskResult {
             outputs: vec![output.clone(), output.clone()],
             max_ts: 0,
         },
-        BuildResult {
+        PrepareTaskResult {
             outputs: vec![
                 output.clone(),
                 BuiltSst {
@@ -581,7 +607,7 @@ fn build_result_invariants_are_checked_once() {
             ],
             max_ts: 0,
         },
-        BuildResult {
+        PrepareTaskResult {
             outputs: vec![
                 BuiltSst {
                     file_id: 1,
@@ -606,7 +632,7 @@ fn build_result_invariants_are_checked_once() {
         );
     }
 
-    let too_many = BuildResult {
+    let too_many = PrepareTaskResult {
         outputs: vec![output; MAX_BUILD_OUTPUTS + 1],
         max_ts: 0,
     };
@@ -617,8 +643,8 @@ fn build_result_invariants_are_checked_once() {
 }
 
 #[test]
-fn build_result_body_is_bounded_after_serialization() {
-    let result = BuildResult {
+fn prepare_task_result_body_is_bounded_after_serialization() {
+    let result = PrepareTaskResult {
         outputs: vec![BuiltSst {
             file_id: 1,
             smallest: vec![0; MAX_BUILD_RESULT_BYTES],
@@ -628,14 +654,54 @@ fn build_result_body_is_bounded_after_serialization() {
         max_ts: 0,
     };
     assert_eq!(
-        encode_build_result(&result).unwrap_err().kind(),
+        encode_prepare_task_result(&result).unwrap_err().kind(),
         WorkerProtocolErrorKind::TooLarge,
     );
 
     let oversized = vec![b' '; MAX_BUILD_RESULT_BYTES + 1];
     assert_eq!(
-        decode_build_result(&oversized).unwrap_err().kind(),
+        decode_prepare_task_result(&oversized).unwrap_err().kind(),
         WorkerProtocolErrorKind::TooLarge,
+    );
+}
+
+#[test]
+fn prepare_task_result_builder_tracks_exact_wire_size_and_rejects_atomically() {
+    let first = BuiltSst {
+        file_id: 9,
+        smallest: b"a".to_vec(),
+        biggest: b"b".to_vec(),
+        meta_offset: 9,
+    };
+    let second = BuiltSst {
+        file_id: u64::MAX,
+        smallest: b"content/c".to_vec(),
+        biggest: b"content/z".to_vec(),
+        meta_offset: u32::MAX,
+    };
+    let expected = PrepareTaskResult {
+        outputs: vec![first.clone(), second.clone()],
+        max_ts: 10_000,
+    };
+    let exact_wire_len = encode_prepare_task_result(&expected).unwrap().len();
+
+    let mut exact = PrepareTaskResultBuilder::with_limit(exact_wire_len);
+    exact.try_push(first.clone(), 9).unwrap();
+    exact.try_push(second.clone(), 10_000).unwrap();
+    assert_eq!(exact.finish(), expected);
+
+    let mut too_small = PrepareTaskResultBuilder::with_limit(exact_wire_len - 1);
+    too_small.try_push(first.clone(), 9).unwrap();
+    assert_eq!(
+        too_small.try_push(second, 10_000).unwrap_err().kind(),
+        WorkerProtocolErrorKind::TooLarge,
+    );
+    assert_eq!(
+        too_small.finish(),
+        PrepareTaskResult {
+            outputs: vec![first],
+            max_ts: 9,
+        }
     );
 }
 
@@ -721,7 +787,7 @@ fn debug_output_redacts_wire_secrets() {
         assert!(!debug.contains(&encoded(secret.as_bytes())));
     }
 
-    let result = BuildResult {
+    let result = PrepareTaskResult {
         outputs: vec![BuiltSst {
             file_id: 1,
             smallest: b"smallest-sentinel".to_vec(),

@@ -15,7 +15,10 @@ use kvengine::{
 };
 use kvproto::kvrpcpb::ApiVersion;
 use pd_client::PdClient;
-use rfstore::store::PdIdAllocator;
+use rfstore::store::{
+    PdIdAllocator,
+    classic_restore::worker_protocol::{PrepareRequestDecodePolicy, PrepareTaskResult},
+};
 use sst_importer::SstImporter;
 use tikv_util::time::Limiter;
 use tokio::runtime::Handle;
@@ -24,10 +27,9 @@ use url::Url;
 
 use super::{
     BuilderCompatibility, CompressionProfile, CseTableFormat, CseValueFormat, InternalChecksum,
-    KvengineTargetFileIdAllocator, PrepareExecutionError, PublishedPrepareExecution,
-    RegularTableBuildProfile, SegmentationAlgorithm, SourceBackendCapability, TargetBackend,
-    TargetBuildContract, TargetEncryptionProfile, TargetNamespaceDescriptor, TargetRuntimeAccess,
-    ValidatedPrepareTask, prepare_execution,
+    KvengineTargetFileIdAllocator, PrepareExecutionError, RegularTableBuildProfile,
+    SegmentationAlgorithm, TargetBackend, TargetBuildContract, TargetEncryptionProfile,
+    TargetNamespaceDescriptor, TargetRuntimeAccess, ValidatedPrepareTask, prepare_task,
     service::{
         ClassicRestoreConfig, ClassicRestoreService, ClassicRestoreServiceError,
         ClassicRestoreShutdownOutcome, PrepareTaskRunner,
@@ -115,7 +117,6 @@ impl ClassicRestoreRuntime {
         block_size: u64,
         compression_level: i32,
         checksum_type: ChecksumType,
-        admission_runtime: Handle,
         worker_runtime: Handle,
     ) -> Result<Self, ClassicRestoreRuntimeInitError> {
         let runner = Arc::new(ProductionPrepareTaskRunner::new(
@@ -128,20 +129,19 @@ impl ClassicRestoreRuntime {
             compression_level,
             checksum_type,
         )?);
-        let service =
-            ClassicRestoreService::new(config, admission_runtime, worker_runtime, runner.clone())
-                .map_err(|_| ClassicRestoreRuntimeInitError::invalid_config())?;
+        let service = ClassicRestoreService::new(config, worker_runtime, runner.clone())
+            .map_err(|_| ClassicRestoreRuntimeInitError::invalid_config())?;
         Ok(Self { service, runner })
     }
 
-    pub(crate) fn source_capability(&self) -> SourceBackendCapability {
+    pub(crate) fn source_capability(&self) -> PrepareRequestDecodePolicy {
         self.runner.source_capability()
     }
 
     pub(crate) async fn prepare(
         &self,
         task: ValidatedPrepareTask,
-    ) -> Result<PublishedPrepareExecution, ClassicRestoreServiceError> {
+    ) -> Result<PrepareTaskResult, ClassicRestoreServiceError> {
         self.service.prepare(task).await
     }
 
@@ -426,9 +426,12 @@ impl TargetRuntimeFactory {
 
         // Capability is granted only after the configured backend was
         // allowlisted and its secret-free identity was validated above.
-        let target_dfs =
-            TargetDfsAccess::from_dfs(namespace.clone(), TargetStoreCapabilities::stage5_v1(), dfs)
-                .map_err(|_| ClassicRestoreRuntimeInitError::target())?;
+        let target_dfs = TargetDfsAccess::from_dfs(
+            namespace.clone(),
+            TargetStoreCapabilities::prepare_v1(),
+            dfs,
+        )
+        .map_err(|_| ClassicRestoreRuntimeInitError::target())?;
         let allocator = Arc::new(KvengineTargetFileIdAllocator::new(Arc::new(
             PdIdAllocator::new(pd),
         )));
@@ -566,7 +569,7 @@ pub(super) struct ProductionPrepareTaskRunner {
     importers: ClassicRestoreImporterSet,
     target: TargetRuntimeFactory,
     source_limiter: Limiter,
-    source_capability: SourceBackendCapability,
+    source_capability: PrepareRequestDecodePolicy,
     staging: OwnedStagingDirectories,
 }
 
@@ -605,9 +608,9 @@ impl ProductionPrepareTaskRunner {
         let staging = OwnedStagingDirectories::prepare(&config.staging_dir)?;
         let importers = ClassicRestoreImporterSet::new(&staging)?;
         let source_capability = if config.test_only_allow_local_source {
-            SourceBackendCapability::with_test_local()
+            PrepareRequestDecodePolicy::with_test_local_source()
         } else {
-            SourceBackendCapability::production()
+            PrepareRequestDecodePolicy::production()
         };
         Ok(Self {
             importers,
@@ -618,7 +621,7 @@ impl ProductionPrepareTaskRunner {
         })
     }
 
-    pub(super) fn source_capability(&self) -> SourceBackendCapability {
+    pub(super) fn source_capability(&self) -> PrepareRequestDecodePolicy {
         self.source_capability
     }
 
@@ -647,14 +650,13 @@ impl PrepareTaskRunner for ProductionPrepareTaskRunner {
         &self,
         task: ValidatedPrepareTask,
         cancellation: CancellationToken,
-    ) -> Result<PublishedPrepareExecution, PrepareExecutionError> {
+    ) -> Result<PrepareTaskResult, PrepareExecutionError> {
         let importer = self.importers.select(task.api_version())?;
         let contract = self.contract_for(&task)?;
-        prepare_execution(
+        prepare_task(
             importer,
             task.download_plan(),
             self.source_limiter.clone(),
-            task.identity(),
             &contract,
             &self.target.runtime,
             &cancellation,

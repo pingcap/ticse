@@ -271,7 +271,6 @@ fn start_server_impl(
                 config.cop_block_size.0,
                 compression_lvl,
                 checksum_type,
-                hyper_runtime.handle().clone(),
                 thread_pool.handle().clone(),
             )
             .unwrap_or_else(|error| {
@@ -1390,7 +1389,6 @@ mod tests {
             max_queued_prepares: 19,
             wait_timeout: ReadableDuration::secs(11),
             target_sst_size: ReadableSize::mb(48),
-            terminal_tombstone_limit: 321,
             test_only_allow_local_source: true,
             test_only_allow_unauthenticated_http: true,
         };

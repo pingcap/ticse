@@ -1,15 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::{convert::TryInto, env, io::Read, sync::Arc, time::Duration};
+use std::{collections::HashSet, env, io::Read, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use cloud_worker::classic_restore::{
-    PrepareExecutionIdentity, SourceBackendCapability, decode_prepare_task_request,
-    decode_prepared_result, encode_prepared_result, prepared_result_relative_path,
-};
 use encryption::{EncrypterReader, Iv};
-use engine_traits::{CF_DEFAULT, CF_WRITE, GetObjectOptions};
 use external_storage_export::{BackendConfig, UnpinReader, create_storage};
 use futures::io::Cursor;
 use http::{StatusCode, header::CONTENT_TYPE};
@@ -24,23 +19,20 @@ use kvengine::{
     },
 };
 use kvproto::{
-    brpb::{CipherInfo, S3, StorageBackend},
-    classic_restorepb::{
-        ClassicRestoreTaskSpecV1, PrepareTaskRequestV1, PrepareTaskResponseV1, RuntimeAccessV1,
-        SourceSstV1,
-    },
+    brpb::{S3, StorageBackend},
     encryptionpb::EncryptionMethod,
-    import_sstpb::{Range, RewriteRule},
-    kvrpcpb::ApiVersion,
-    metapb::RegionEpoch,
 };
-use protobuf::Message;
+use rfstore::store::classic_restore::worker_protocol::{
+    ApiVersion, BuiltSst, Cipher, CipherType, KeyRange, PrepareTaskRequest, PrepareTaskResult,
+    RegionEpoch, RewriteRule, RuntimeAccess, S3Credentials, SourceBackend, SourceCf, SourceSst,
+    TaskSpec, decode_prepare_task_result, encode_prepare_task_request,
+};
 use test_sst_importer::gen_sst_file_with_kvs;
 use txn_types::{Key, TimeStamp, Write, WriteType};
 use uuid::Uuid;
 
 const PREPARE_PATH: &str = "/classic-restore/v1/prepare";
-const CONTENT_TYPE_PROTOBUF: &str = "application/protobuf";
+const CONTENT_TYPE_JSON: &str = "application/json";
 const SOURCE_RAW_PREFIX: &[u8] = b"source";
 const TARGET_RAW_PREFIX: &[u8] = b"target";
 // Keep this in sync with DFS_PREFIX in
@@ -93,26 +85,29 @@ impl ComposeEnvironment {
         }
     }
 
-    fn source_backend(
-        &self,
-        endpoint: &str,
-        source_prefix: &str,
-        with_credentials: bool,
-    ) -> StorageBackend {
+    fn external_source_backend(&self, endpoint: &str, prefix: &str) -> StorageBackend {
         let mut s3 = S3::new();
         s3.set_endpoint(endpoint.to_owned());
         s3.set_region(self.region.clone());
         s3.set_bucket(self.bucket.clone());
-        s3.set_prefix(source_prefix.to_owned());
+        s3.set_prefix(prefix.to_owned());
         s3.set_force_path_style(true);
         s3.set_provider("aws".to_owned());
-        if with_credentials {
-            s3.set_access_key(self.access_key.clone());
-            s3.set_secret_access_key(self.secret_key.clone());
-        }
+        s3.set_access_key(self.access_key.clone());
+        s3.set_secret_access_key(self.secret_key.clone());
         let mut backend = StorageBackend::new();
         backend.set_s3(s3);
         backend
+    }
+
+    fn worker_source_backend(&self, prefix: &str) -> SourceBackend {
+        SourceBackend::S3 {
+            endpoint: Some(self.worker_source_endpoint.clone()),
+            region: Some(self.region.clone()),
+            bucket: self.bucket.clone(),
+            prefix: Some(prefix.to_owned()),
+            force_path_style: Some(true),
+        }
     }
 
     fn target_dfs(&self) -> Arc<dyn Dfs> {
@@ -155,10 +150,11 @@ fn test_classic_restore_prepare_compose_smoke() {
 
 async fn run_compose_smoke() {
     let compose = ComposeEnvironment::read();
-    let invocation_id = Uuid::new_v4();
-    let restore_id = format!("compose-smoke-restore-{}", invocation_id.to_simple()).into_bytes();
-    let task_id = b"compose-smoke-region-1".to_vec();
-    let prepare_execution_id = execution_id(invocation_id);
+    let source_prefix = format!(
+        "{}/compose-smoke-{}",
+        compose.source_prefix,
+        Uuid::new_v4().to_simple()
+    );
 
     // Build real Classic Write and Default SSTs, encrypt each object with its
     // own IV, and upload only ciphertext through the host-visible S3 endpoint.
@@ -190,9 +186,8 @@ async fn run_compose_smoke() {
     let write_bytes = encrypt_source_sst(write_plaintext, &compose.cipher_key, write_iv);
     let default_bytes = encrypt_source_sst(default_plaintext, &compose.cipher_key, default_iv);
 
-    let host_source_backend =
-        compose.source_backend(&compose.host_endpoint, &compose.source_prefix, true);
-    let source_storage = create_storage(&host_source_backend, BackendConfig::default())
+    let source_backend = compose.external_source_backend(&compose.host_endpoint, &source_prefix);
+    let source_storage = create_storage(&source_backend, BackendConfig::default())
         .unwrap_or_else(|_| panic!("failed to create compose smoke source storage"));
     upload_source(source_storage.as_ref(), "write.sst", write_bytes.clone()).await;
     upload_source(
@@ -202,44 +197,20 @@ async fn run_compose_smoke() {
     )
     .await;
 
-    let task_spec = build_task_spec(
+    let request = build_prepare_request(
         &compose,
-        restore_id,
-        task_id,
+        &source_prefix,
         write_bytes.len() as u64,
         default_bytes.len() as u64,
         write_iv.as_slice().to_vec(),
         default_iv.as_slice().to_vec(),
     );
-    // Keep credentials and the cipher key in RuntimeAccess. Freeze TaskSpec and
-    // request bytes once so the second call is an exact (TaskKey, E) replay.
-    let task_spec_bytes = task_spec
-        .write_to_bytes()
-        .unwrap_or_else(|_| panic!("failed to serialize compose smoke TaskSpec"));
-    let mut runtime_access = RuntimeAccessV1::new();
-    runtime_access.set_storage_backend(compose.source_backend(
-        &compose.worker_source_endpoint,
-        &compose.source_prefix,
-        true,
-    ));
-    let mut cipher = CipherInfo::new();
-    cipher.set_cipher_type(EncryptionMethod::Aes256Ctr);
-    cipher.set_cipher_key(compose.cipher_key.clone());
-    runtime_access.set_cipher_info(cipher);
-    let mut request = PrepareTaskRequestV1::new();
-    request.set_prepare_execution_id(prepare_execution_id);
-    request.set_task_spec(task_spec_bytes);
-    request.set_runtime_access(runtime_access);
+    // Freeze one request body and deliberately send it twice. The new contract
+    // is at-least-once: each physical execution gets fresh target file IDs.
     let request_bytes = Bytes::from(
-        request
-            .write_to_bytes()
-            .unwrap_or_else(|_| panic!("failed to serialize compose smoke request")),
+        encode_prepare_task_request(&request)
+            .unwrap_or_else(|_| panic!("failed to encode compose smoke request")),
     );
-    let validated =
-        decode_prepare_task_request(&request_bytes, SourceBackendCapability::production())
-            .unwrap_or_else(|_| panic!("compose smoke request failed local contract validation"));
-    let identity = validated.identity().clone();
-    drop(validated);
 
     let prepare_url = format!(
         "{}{}",
@@ -247,30 +218,10 @@ async fn run_compose_smoke() {
         PREPARE_PATH
     );
     let client = Client::new();
-    // Run Prepare through the real HTTP endpoint, then validate the published
-    // manifest and its CSE SSTs through the host-visible target DFS.
-    let (first_body, first_response) =
-        post_prepare(&client, &prepare_url, request_bytes.clone()).await;
-    assert_eq!(
-        first_response.get_prepare_execution_id(),
-        prepare_execution_id
-    );
-    assert_eq!(first_response.get_prepared_result_hash().len(), 32);
+    let first = post_prepare(&client, &prepare_url, request_bytes.clone()).await;
 
     let target_dfs = compose.target_dfs();
-    let first_manifest_bytes = read_prepared_result(target_dfs.as_ref(), &identity).await;
-    let first_manifest = decode_prepared_result(&first_manifest_bytes, &identity)
-        .unwrap_or_else(|_| panic!("worker produced an invalid PreparedResult"));
-    let canonical = encode_prepared_result(&first_manifest)
-        .unwrap_or_else(|_| panic!("worker PreparedResult could not be canonicalized"));
-    assert_eq!(canonical.as_bytes(), first_manifest_bytes.as_ref());
-    assert_eq!(
-        canonical.hash().as_slice(),
-        first_response.get_prepared_result_hash()
-    );
-    assert!(!first_manifest.outputs().is_empty());
-
-    let actual_rows = read_and_validate_outputs(target_dfs.as_ref(), &first_manifest).await;
+    let actual_rows = read_and_validate_outputs(target_dfs.as_ref(), &first).await;
     let expected_rows = vec![
         ExpectedRow {
             key: target_raw_key(b"a"),
@@ -288,79 +239,82 @@ async fn run_compose_smoke() {
         },
     ];
     assert_eq!(actual_rows, expected_rows);
+    assert_eq!(first.max_ts, 6);
 
-    // Replay the exact request and require byte-identical response and manifest.
-    let (second_body, second_response) = post_prepare(&client, &prepare_url, request_bytes).await;
-    assert_eq!(second_body, first_body);
-    assert_eq!(
-        second_response.get_prepare_execution_id(),
-        prepare_execution_id
+    let second = post_prepare(&client, &prepare_url, request_bytes).await;
+    let second_rows = read_and_validate_outputs(target_dfs.as_ref(), &second).await;
+    assert_eq!(second_rows, expected_rows);
+    assert_eq!(second.max_ts, first.max_ts);
+
+    let first_ids = first
+        .outputs
+        .iter()
+        .map(|output| output.file_id)
+        .collect::<HashSet<_>>();
+    let second_ids = second
+        .outputs
+        .iter()
+        .map(|output| output.file_id)
+        .collect::<HashSet<_>>();
+    assert!(
+        first_ids.is_disjoint(&second_ids),
+        "repeated physical Prepare executions must allocate fresh file IDs"
     );
-    assert_eq!(
-        second_response.get_prepared_result_hash(),
-        first_response.get_prepared_result_hash()
-    );
-    let second_manifest_bytes = read_prepared_result(target_dfs.as_ref(), &identity).await;
-    assert_eq!(second_manifest_bytes, first_manifest_bytes);
 }
 
-fn build_task_spec(
+fn build_prepare_request(
     compose: &ComposeEnvironment,
-    restore_id: Vec<u8>,
-    task_id: Vec<u8>,
+    source_prefix: &str,
     write_length: u64,
     default_length: u64,
     write_iv: Vec<u8>,
     default_iv: Vec<u8>,
-) -> ClassicRestoreTaskSpecV1 {
-    let mut epoch = RegionEpoch::new();
-    epoch.set_conf_ver(1);
-    epoch.set_version(REGION_VERSION);
-
-    let binding = compose.source_backend(
-        &compose.worker_source_endpoint,
-        &compose.source_prefix,
-        false,
-    );
-    assert!(binding.get_s3().get_access_key().is_empty());
-    assert!(binding.get_s3().get_secret_access_key().is_empty());
-
-    let mut task_spec = ClassicRestoreTaskSpecV1::new();
-    task_spec.set_restore_id(restore_id);
-    task_spec.set_task_id(task_id);
-    task_spec.set_target_cluster_id(compose.cluster_id);
-    task_spec.set_region_id(REGION_ID);
-    task_spec.set_region_epoch(epoch);
-    task_spec.set_api_version(ApiVersion::V1);
-    task_spec.set_source_backend_binding(binding);
-    task_spec
-        .mut_source_ssts()
-        .push(source_sst("write.sst", CF_WRITE, write_length, write_iv));
-    task_spec.mut_source_ssts().push(source_sst(
-        "default.sst",
-        CF_DEFAULT,
-        default_length,
-        default_iv,
-    ));
-    task_spec
+) -> PrepareTaskRequest {
+    PrepareTaskRequest {
+        task_spec: TaskSpec {
+            target_cluster_id: compose.cluster_id,
+            region_id: REGION_ID,
+            region_epoch: RegionEpoch {
+                conf_ver: 1,
+                version: REGION_VERSION,
+            },
+            api_version: ApiVersion::V1,
+            source_backend: compose.worker_source_backend(source_prefix),
+            source_ssts: vec![
+                source_sst("write.sst", SourceCf::Write, write_length, write_iv),
+                source_sst("default.sst", SourceCf::Default, default_length, default_iv),
+            ],
+        },
+        runtime_access: RuntimeAccess {
+            source_credentials: Some(S3Credentials {
+                access_key: compose.access_key.clone(),
+                secret_access_key: compose.secret_key.clone(),
+                session_token: None,
+            }),
+            cipher: Some(Cipher {
+                cipher_type: CipherType::Aes256Ctr,
+                key: compose.cipher_key.clone(),
+            }),
+        },
+    }
 }
 
-fn source_sst(name: &str, cf_name: &str, length: u64, cipher_iv: Vec<u8>) -> SourceSstV1 {
-    let mut range = Range::new();
-    range.set_start(target_raw_key(b"a"));
-    range.set_end(target_raw_key(b"z"));
-    let mut rewrite = RewriteRule::new();
-    rewrite.set_old_key_prefix(SOURCE_RAW_PREFIX.to_vec());
-    rewrite.set_new_key_prefix(TARGET_RAW_PREFIX.to_vec());
-
-    let mut source = SourceSstV1::new();
-    source.set_name(name.to_owned());
-    source.set_length(length);
-    source.set_cf_name(cf_name.to_owned());
-    source.set_cipher_iv(cipher_iv);
-    source.set_range(range);
-    source.set_rewrite_rule(rewrite);
-    source
+fn source_sst(name: &str, cf: SourceCf, length: u64, cipher_iv: Vec<u8>) -> SourceSst {
+    SourceSst {
+        name: name.to_owned(),
+        length,
+        cf,
+        range: KeyRange {
+            start: Some(target_raw_key(b"a")),
+            end: Some(target_raw_key(b"z")),
+        },
+        cipher_iv: Some(cipher_iv),
+        rewrite_rule: RewriteRule {
+            old_key_prefix: SOURCE_RAW_PREFIX.to_vec(),
+            new_key_prefix: TARGET_RAW_PREFIX.to_vec(),
+            new_timestamp: 0,
+        },
+    }
 }
 
 fn encrypt_source_sst(plaintext: Vec<u8>, cipher_key: &[u8], iv: Iv) -> Vec<u8> {
@@ -394,9 +348,9 @@ async fn post_prepare(
     client: &Client<hyper::client::HttpConnector>,
     url: &str,
     request_bytes: Bytes,
-) -> (Bytes, PrepareTaskResponseV1) {
+) -> PrepareTaskResult {
     let request = Request::post(url)
-        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+        .header(CONTENT_TYPE, CONTENT_TYPE_JSON)
         .body(Body::from(request_bytes))
         .unwrap_or_else(|_| panic!("failed to construct compose smoke HTTP request"));
     let response = tokio::time::timeout(Duration::from_secs(120), client.request(request))
@@ -408,62 +362,53 @@ async fn post_prepare(
         response
             .headers()
             .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some(CONTENT_TYPE_PROTOBUF)
+            .and_then(|value| value.to_str().ok()),
+        Some(CONTENT_TYPE_JSON)
     );
     let body = hyper::body::to_bytes(response.into_body())
         .await
         .unwrap_or_else(|_| panic!("failed to read compose smoke HTTP response"));
-    let decoded: PrepareTaskResponseV1 = protobuf::parse_from_bytes(&body)
-        .unwrap_or_else(|_| panic!("worker returned an invalid Prepare response"));
-    (body, decoded)
+    decode_prepare_task_result(&body)
+        .unwrap_or_else(|_| panic!("worker returned an invalid Prepare response"))
 }
 
-async fn read_prepared_result(dfs: &dyn Dfs, identity: &PrepareExecutionIdentity) -> Bytes {
-    let relative_path = prepared_result_relative_path(identity)
-        .unwrap_or_else(|_| panic!("failed to derive PreparedResult path"));
-    let key = format!("{}/{}", dfs.get_prefix(), relative_path.as_str());
-    dfs.get_object(
-        key,
-        "classic-restore-compose-prepared-result".to_owned(),
-        GetObjectOptions::default(),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("failed to read worker PreparedResult from target DFS"))
-}
-
-async fn read_and_validate_outputs(
-    dfs: &dyn Dfs,
-    manifest: &cloud_worker::classic_restore::PreparedResultV1,
-) -> Vec<ExpectedRow> {
+async fn read_and_validate_outputs(dfs: &dyn Dfs, result: &PrepareTaskResult) -> Vec<ExpectedRow> {
+    assert!(!result.outputs.is_empty());
     let mut rows = Vec::new();
-    for output in manifest.outputs() {
+    let mut max_ts = 0;
+    for output in &result.outputs {
         let bytes = dfs
             .read_file(
-                output.file_id(),
+                output.file_id,
                 Options::default()
                     .with_type(FileType::Sst)
                     .with_shard(REGION_ID, REGION_VERSION),
             )
             .await
             .unwrap_or_else(|_| panic!("failed to read referenced CSE SST from target DFS"));
-        assert_eq!(bytes.len() as u64, output.size());
-        let physical_sha256 = file_system::sha256(&bytes)
-            .unwrap_or_else(|_| panic!("failed to hash referenced CSE SST"));
-        assert_eq!(physical_sha256.as_slice(), output.physical_sha256());
-        rows.extend(read_cse_rows(output.file_id(), bytes));
+        let table = open_cse_sst(output, bytes);
+        max_ts = max_ts.max(table.max_ts);
+        rows.extend(read_cse_rows(&table));
     }
+    assert_eq!(result.max_ts, max_ts);
     rows.sort_by(|left, right| left.key.cmp(&right.key));
     rows
 }
 
-fn read_cse_rows(file_id: u64, bytes: Bytes) -> Vec<ExpectedRow> {
+fn open_cse_sst(output: &BuiltSst, bytes: Bytes) -> SsTable {
     let table = SsTable::new(
-        Arc::new(InMemFile::new(file_id, bytes)),
+        Arc::new(InMemFile::new(output.file_id, bytes)),
         BlockCache::None,
         EncryptionState::Disabled,
     )
     .unwrap_or_else(|_| panic!("worker produced an unreadable CSE SST"));
+    assert_eq!(table.smallest().to_vec(), output.smallest);
+    assert_eq!(table.biggest().to_vec(), output.biggest);
+    assert_eq!(table.meta_offset(), output.meta_offset);
+    table
+}
+
+fn read_cse_rows(table: &SsTable) -> Vec<ExpectedRow> {
     let mut iter = table.new_iterator(false, false);
     table::Iterator::rewind(&mut *iter);
     let mut rows = Vec::new();
@@ -480,13 +425,6 @@ fn read_cse_rows(file_id: u64, bytes: Bytes) -> Vec<ExpectedRow> {
         table::Iterator::next(&mut *iter);
     }
     rows
-}
-
-fn execution_id(invocation_id: Uuid) -> u64 {
-    let bytes: [u8; 8] = invocation_id.as_bytes()[..8]
-        .try_into()
-        .expect("UUID always has eight leading bytes");
-    u64::from_be_bytes(bytes) | 1
 }
 
 fn source_raw_key(suffix: &[u8]) -> Vec<u8> {

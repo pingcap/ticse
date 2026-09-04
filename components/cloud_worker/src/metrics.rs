@@ -32,16 +32,6 @@ make_static_metric! {
             corruption,
             internal,
             target_mismatch,
-            source_backend_mismatch,
-        },
-    }
-
-    pub struct ClassicRestorePrepareSingleflightCounterVec: IntCounter {
-        "action" => {
-            start,
-            join,
-            conflict,
-            terminal_replay,
         },
     }
 
@@ -98,14 +88,6 @@ lazy_static! {
     pub static ref CLASSIC_RESTORE_PREPARE_WAITING_ADMISSIONS: IntGauge = register_int_gauge!(
         "tikv_worker_classic_restore_prepare_waiting_admissions",
         "Number of physical Classic Restore Prepare executions waiting for an execution permit"
-    )
-    .unwrap();
-
-    pub static ref CLASSIC_RESTORE_PREPARE_SINGLEFLIGHT_TOTAL: ClassicRestorePrepareSingleflightCounterVec = register_static_int_counter_vec!(
-        ClassicRestorePrepareSingleflightCounterVec,
-        "tikv_worker_classic_restore_prepare_singleflight_total",
-        "Total number of Classic Restore Prepare singleflight decisions by action",
-        &["action"]
     )
     .unwrap();
 

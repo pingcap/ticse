@@ -2,8 +2,8 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
-    collections::HashMap,
-    convert::{TryFrom, TryInto},
+    collections::{HashMap, HashSet},
+    convert::TryFrom,
     fs,
     net::{SocketAddr, TcpListener},
     path::Path,
@@ -16,7 +16,6 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use engine_traits::GetObjectOptions;
 use hyper::{
     Body, Client, Method, Request, Response, Server, StatusCode,
     header::CONTENT_TYPE,
@@ -26,9 +25,12 @@ use kvengine::{
     dfs::{self, DFSConfig, Dfs, Options},
     table::ChecksumType,
 };
-use kvproto::{classic_restorepb as wire, kvrpcpb::ApiVersion};
 use pd_client::{PdClient, PdFuture};
-use protobuf::Message;
+use rfstore::store::classic_restore::worker_protocol::{
+    ApiVersion, Cipher, CipherType, ErrorResponse, KeyRange, PrepareTaskRequest, PrepareTaskResult,
+    RegionEpoch, RewriteRule, RuntimeAccess, SourceBackend, SourceCf, SourceSst, TaskSpec,
+    decode_error_response, decode_prepare_task_result, encode_prepare_task_request,
+};
 use security::GetSecurityManager;
 use tikv_util::{AsyncSafeRuntime, config::ReadableSize};
 use tokio::{
@@ -40,8 +42,7 @@ use txn_types::TimeStamp;
 use super::{CLASSIC_RESTORE_PREPARE_PATH, handle_classic_restore_prepare};
 use crate::classic_restore::{
     ClassicRestoreConfig, ClassicRestoreRuntime, ClassicRestoreShutdownOutcome,
-    LegacySstDownloadPlan, SourceBackendCapability, decode_prepare_task_request,
-    decode_prepared_result, encode_prepared_result,
+    LegacySstDownloadPlan,
     fixture::{ExternalLegacySstFixture, read_regular_cse_rows},
 };
 
@@ -120,10 +121,8 @@ struct MapDfs {
     prefix: String,
     storage_name: String,
     files: Mutex<HashMap<u64, Bytes>>,
-    control_objects: Mutex<HashMap<String, Bytes>>,
     file_writes: AtomicUsize,
-    control_writes: AtomicUsize,
-    control_write_notify: Notify,
+    file_write_notify: Notify,
     first_create_gate: Option<Arc<FirstCreateGate>>,
 }
 
@@ -141,10 +140,8 @@ impl MapDfs {
             prefix: prefix.to_owned(),
             storage_name: storage_name.to_owned(),
             files: Mutex::new(HashMap::new()),
-            control_objects: Mutex::new(HashMap::new()),
             file_writes: AtomicUsize::new(0),
-            control_writes: AtomicUsize::new(0),
-            control_write_notify: Notify::new(),
+            file_write_notify: Notify::new(),
             first_create_gate,
         }
     }
@@ -153,25 +150,26 @@ impl MapDfs {
         self.files.lock().unwrap().get(&file_id).cloned()
     }
 
-    fn control_snapshot(&self) -> HashMap<String, Bytes> {
-        self.control_objects.lock().unwrap().clone()
+    fn file_ids(&self) -> HashSet<u64> {
+        self.files.lock().unwrap().keys().copied().collect()
     }
 
-    fn write_counts(&self) -> (usize, usize) {
-        (
-            self.file_writes.load(Ordering::SeqCst),
-            self.control_writes.load(Ordering::SeqCst),
-        )
+    fn file_write_count(&self) -> usize {
+        self.file_writes.load(Ordering::SeqCst)
     }
 
-    async fn wait_for_control_writes(&self, expected: usize) {
+    async fn wait_for_files(&self, expected: usize) {
         tokio::time::timeout(TEST_EVENT_TIMEOUT, async {
-            while self.control_writes.load(Ordering::SeqCst) < expected {
-                self.control_write_notify.notified().await;
+            loop {
+                let notified = self.file_write_notify.notified();
+                if self.files.lock().unwrap().len() >= expected {
+                    break;
+                }
+                notified.await;
             }
         })
         .await
-        .expect("the Prepare execution did not publish its manifest");
+        .expect("the Prepare execution did not publish its SSTs");
     }
 
     fn bounded_slice(data: &Bytes, start: u64, end: Option<u64>) -> Bytes {
@@ -214,8 +212,9 @@ impl Dfs for MapDfs {
         if let Some(gate) = &self.first_create_gate {
             gate.wait_before_first_create().await;
         }
-        self.file_writes.fetch_add(1, Ordering::SeqCst);
         self.files.lock().unwrap().insert(file_id, data);
+        self.file_writes.fetch_add(1, Ordering::SeqCst);
+        self.file_write_notify.notify_one();
         Ok(())
     }
 
@@ -238,39 +237,6 @@ impl Dfs for MapDfs {
 
     fn get_storage_name(&self) -> String {
         self.storage_name.clone()
-    }
-
-    async fn get_object(
-        &self,
-        key: String,
-        _file_name: String,
-        opts: GetObjectOptions,
-    ) -> dfs::Result<Bytes> {
-        let data = {
-            let control_objects = self.control_objects.lock().unwrap();
-            control_objects.get(&key).cloned()
-        }
-        .ok_or(dfs::Error::NoSuchKey(key))?;
-        Ok(Self::bounded_slice(
-            &data,
-            opts.start_off.unwrap_or(0),
-            opts.end_off,
-        ))
-    }
-
-    async fn put_object(&self, key: String, data: Bytes, _file_name: String) -> dfs::Result<()> {
-        self.control_objects.lock().unwrap().insert(key, data);
-        self.control_writes.fetch_add(1, Ordering::SeqCst);
-        self.control_write_notify.notify_one();
-        Ok(())
-    }
-
-    async fn object_size(&self, key: String, _file_name: String) -> dfs::Result<u64> {
-        let size = {
-            let control_objects = self.control_objects.lock().unwrap();
-            control_objects.get(&key).map(|data| data.len() as u64)
-        };
-        size.ok_or(dfs::Error::NoSuchKey(key))
     }
 }
 
@@ -312,7 +278,6 @@ impl PdClient for MockPd {
 struct RuntimeHarness {
     runtime: Arc<ClassicRestoreRuntime>,
     staging_root: std::path::PathBuf,
-    _admission_runtime: Arc<AsyncSafeRuntime>,
     _worker_runtime: Arc<AsyncSafeRuntime>,
     _staging_parent: tempfile::TempDir,
 }
@@ -328,14 +293,6 @@ impl RuntimeHarness {
         config.test_only_allow_local_source = true;
         config.test_only_allow_unauthenticated_http = true;
 
-        let admission_runtime = Arc::new(AsyncSafeRuntime::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("classic-restore-test-admission")
-                .enable_all()
-                .build()
-                .unwrap(),
-        ));
         let worker_runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -364,7 +321,6 @@ impl RuntimeHarness {
                 4 * 1024,
                 1,
                 ChecksumType::Crc32c,
-                admission_runtime.handle().clone(),
                 worker_runtime.handle().clone(),
             )
             .unwrap(),
@@ -372,7 +328,6 @@ impl RuntimeHarness {
         Self {
             runtime,
             staging_root,
-            _admission_runtime: admission_runtime,
             _worker_runtime: worker_runtime,
             _staging_parent: staging_parent,
         }
@@ -380,6 +335,16 @@ impl RuntimeHarness {
 
     fn assert_staging_has_no_files(&self) {
         assert_eq!(count_files(&self.staging_root), 0);
+    }
+
+    async fn wait_until_staging_has_no_files(&self) {
+        tokio::time::timeout(TEST_EVENT_TIMEOUT, async {
+            while count_files(&self.staging_root) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Prepare execution did not clean importer staging");
     }
 
     fn seed_staging_sentinels(&self) -> [std::path::PathBuf; 2] {
@@ -488,7 +453,7 @@ impl PrepareHttpServer {
         }
     }
 
-    async fn post(&self, request_bytes: &[u8]) -> wire::PrepareTaskResponseV1 {
+    async fn post(&self, request_bytes: &[u8]) -> PrepareTaskResult {
         post_prepare(self.address, request_bytes.to_vec()).await
     }
 
@@ -502,126 +467,149 @@ impl PrepareHttpServer {
     }
 }
 
-async fn post_prepare(address: SocketAddr, request_bytes: Vec<u8>) -> wire::PrepareTaskResponseV1 {
+async fn post_prepare(address: SocketAddr, request_bytes: Vec<u8>) -> PrepareTaskResult {
     let (status, body) = post_prepare_raw(address, request_bytes).await;
     assert_eq!(status, StatusCode::OK);
-    protobuf::parse_from_bytes(&body).unwrap()
+    decode_prepare_task_result(&body).unwrap()
 }
 
 async fn post_prepare_raw(address: SocketAddr, request_bytes: Vec<u8>) -> (StatusCode, Bytes) {
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!("http://{address}{CLASSIC_RESTORE_PREPARE_PATH}"))
-        .header(CONTENT_TYPE, "application/protobuf")
+        .header(CONTENT_TYPE, "application/json")
         .body(Body::from(request_bytes))
         .unwrap();
     let response = Client::new().request(request).await.unwrap();
     let status = response.status();
     assert_eq!(
         response.headers().get(CONTENT_TYPE).unwrap(),
-        "application/protobuf"
+        "application/json"
     );
     let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
     (status, body)
 }
 
-fn prepare_request_from_plan(plan: &LegacySstDownloadPlan, prepare_execution_id: u64) -> Vec<u8> {
+fn prepare_request_from_plan(plan: &LegacySstDownloadPlan) -> Vec<u8> {
     let first = plan.ssts.first().unwrap();
-    let mut task = wire::ClassicRestoreTaskSpecV1::new();
-    task.set_restore_id(b"restore-http-pipeline".to_vec());
-    task.set_task_id(b"region-42".to_vec());
-    task.set_target_cluster_id(TARGET_CLUSTER_ID);
-    task.set_region_id(first.importer_meta.get_region_id());
-    task.set_region_epoch(first.importer_meta.get_region_epoch().clone());
-    task.set_api_version(ApiVersion::V2);
-    task.set_source_backend_binding(plan.source.backend.clone());
+    assert!(plan.source.backend.has_local());
+    let source_backend = SourceBackend::Local {
+        path: plan.source.backend.get_local().get_path().to_owned(),
+    };
+    let source_ssts = plan
+        .ssts
+        .iter()
+        .map(|input| {
+            let meta = &input.importer_meta;
+            let range = meta.get_range();
+            SourceSst {
+                name: input.object_name.clone(),
+                length: meta.get_length(),
+                cf: match meta.get_cf_name() {
+                    engine_traits::CF_WRITE => SourceCf::Write,
+                    engine_traits::CF_DEFAULT => SourceCf::Default,
+                    other => panic!("unexpected fixture CF {}", other),
+                },
+                // Preserve the real BR crop shape: the source contains logical
+                // d, but this task owns [b, d), so d must not enter the CSE SST.
+                range: KeyRange {
+                    start: (!range.get_start().is_empty()).then(|| range.get_start().to_vec()),
+                    end: (!range.get_end().is_empty()).then(|| range.get_end().to_vec()),
+                },
+                cipher_iv: (!meta.get_cipher_iv().is_empty())
+                    .then(|| meta.get_cipher_iv().to_vec()),
+                rewrite_rule: RewriteRule {
+                    old_key_prefix: input.rewrite_rule.get_old_key_prefix().to_vec(),
+                    new_key_prefix: input.rewrite_rule.get_new_key_prefix().to_vec(),
+                    new_timestamp: input.rewrite_rule.get_new_timestamp(),
+                },
+            }
+        })
+        .collect();
+    let cipher = plan.source.cipher.as_ref().and_then(|cipher| {
+        let cipher_type = match cipher.get_cipher_type() {
+            kvproto::encryptionpb::EncryptionMethod::Plaintext => return None,
+            kvproto::encryptionpb::EncryptionMethod::Aes128Ctr => CipherType::Aes128Ctr,
+            kvproto::encryptionpb::EncryptionMethod::Aes192Ctr => CipherType::Aes192Ctr,
+            kvproto::encryptionpb::EncryptionMethod::Aes256Ctr => CipherType::Aes256Ctr,
+            kvproto::encryptionpb::EncryptionMethod::Sm4Ctr => CipherType::Sm4Ctr,
+            kvproto::encryptionpb::EncryptionMethod::Unknown => {
+                panic!("unexpected fixture cipher")
+            }
+        };
+        Some(Cipher {
+            cipher_type,
+            key: cipher.get_cipher_key().to_vec(),
+        })
+    });
+    let request = PrepareTaskRequest {
+        task_spec: TaskSpec {
+            target_cluster_id: TARGET_CLUSTER_ID,
+            region_id: first.importer_meta.get_region_id(),
+            region_epoch: RegionEpoch {
+                conf_ver: first.importer_meta.get_region_epoch().get_conf_ver(),
+                version: first.importer_meta.get_region_epoch().get_version(),
+            },
+            api_version: ApiVersion::V2,
+            source_backend,
+            source_ssts,
+        },
+        runtime_access: RuntimeAccess {
+            source_credentials: None,
+            cipher,
+        },
+    };
+    encode_prepare_task_request(&request).unwrap()
+}
 
-    for input in &plan.ssts {
-        let mut source = wire::SourceSstV1::new();
-        source.set_name(input.object_name.clone());
-        source.set_length(input.importer_meta.get_length());
-        source.set_cf_name(input.importer_meta.get_cf_name().to_owned());
-        // Preserve the real BR crop shape: the source contains logical d, but
-        // this Task owns [b, d), so d must not enter the generated CSE SST.
-        source.set_range(input.importer_meta.get_range().clone());
-        source.set_rewrite_rule(input.rewrite_rule.clone());
-        source.set_cipher_iv(input.importer_meta.get_cipher_iv().to_vec());
-        task.mut_source_ssts().push(source);
-    }
+fn result_file_ids(result: &PrepareTaskResult) -> HashSet<u64> {
+    result.outputs.iter().map(|output| output.file_id).collect()
+}
 
-    let mut runtime_access = wire::RuntimeAccessV1::new();
-    runtime_access.set_storage_backend(plan.source.backend.clone());
-    let mut request = wire::PrepareTaskRequestV1::new();
-    request.set_prepare_execution_id(prepare_execution_id);
-    request.set_task_spec(task.write_to_bytes().unwrap());
-    request.set_runtime_access(runtime_access);
-    request.write_to_bytes().unwrap()
+fn result_files(target: &MapDfs, result: &PrepareTaskResult) -> Vec<(u64, Bytes)> {
+    result
+        .outputs
+        .iter()
+        .map(|output| (output.file_id, target.file(output.file_id).unwrap()))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_prepare_http_runs_full_pipeline_and_replays_manifest() {
+async fn test_prepare_http_runs_full_pipeline_and_reexecutes_the_same_request() {
     let source = ExternalLegacySstFixture::new();
     let (plan, expected_rows) = source.download_plan();
-    let request_bytes = prepare_request_from_plan(&plan, 73);
-    let identity =
-        decode_prepare_task_request(&request_bytes, SourceBackendCapability::with_test_local())
-            .unwrap()
-            .identity()
-            .clone();
+    let request_bytes = prepare_request_from_plan(&plan);
     let pd = Arc::new(MockPd::new(TARGET_CLUSTER_ID));
     let target = Arc::new(MapDfs::new(TARGET_PREFIX, TARGET_BUCKET));
     let runtime = RuntimeHarness::new(pd.clone(), target.clone());
     let server = PrepareHttpServer::start(runtime.runtime.clone());
 
-    let first_response = server.post(&request_bytes).await;
-
-    assert_eq!(first_response.get_prepare_execution_id(), 73);
-    let control = target.control_snapshot();
-    assert_eq!(control.len(), 1);
-    let manifest_bytes = control.values().next().unwrap();
-    let manifest = decode_prepared_result(manifest_bytes, &identity).unwrap();
-    assert!(!manifest.outputs().is_empty());
-    let canonical = encode_prepared_result(&manifest).unwrap();
+    let first = server.post(&request_bytes).await;
+    assert!(!first.outputs.is_empty());
+    assert_eq!(first.max_ts, 8);
     assert_eq!(
-        first_response.get_prepared_result_hash(),
-        canonical.hash().as_slice()
+        read_regular_cse_rows(&result_files(&target, &first)),
+        expected_rows
     );
-
-    let files = manifest
-        .outputs()
-        .iter()
-        .map(|output| {
-            let data = target.file(output.file_id()).unwrap();
-            assert_eq!(output.size(), data.len() as u64);
-            let physical_sha256: [u8; 32] = file_system::sha256(&data).unwrap().try_into().unwrap();
-            assert_eq!(output.physical_sha256(), &physical_sha256);
-            (output.file_id(), data)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(read_regular_cse_rows(&files), expected_rows);
     runtime.assert_staging_has_no_files();
+    assert_eq!(target.file_write_count(), first.outputs.len());
+    assert_eq!(pd.batch_calls(), first.outputs.len());
 
-    let writes_after_first = target.write_counts();
-    let allocations_after_first = pd.batch_calls();
-    assert_eq!(writes_after_first.0, manifest.outputs().len());
-    assert_eq!(writes_after_first.1, 1);
-    assert_eq!(allocations_after_first, manifest.outputs().len());
-
-    // Make the source unusable after the first committed response. An exact-E
-    // retry can now succeed only by replaying the persistent PreparedResult.
-    source.corrupt_object(&plan.ssts[0].object_name);
-    let replay_response = server.post(&request_bytes).await;
-
+    // At-least-once execution deliberately has no manifest replay or
+    // singleflight. The same JSON request runs the physical pipeline again and
+    // receives fresh target file IDs.
+    let second = server.post(&request_bytes).await;
+    assert_eq!(second.max_ts, first.max_ts);
     assert_eq!(
-        replay_response.get_prepare_execution_id(),
-        first_response.get_prepare_execution_id()
+        read_regular_cse_rows(&result_files(&target, &second)),
+        expected_rows
     );
+    assert!(result_file_ids(&first).is_disjoint(&result_file_ids(&second)));
     assert_eq!(
-        replay_response.get_prepared_result_hash(),
-        first_response.get_prepared_result_hash()
+        target.file_write_count(),
+        first.outputs.len() + second.outputs.len()
     );
-    assert_eq!(target.write_counts(), writes_after_first);
-    assert_eq!(pd.batch_calls(), allocations_after_first);
+    assert_eq!(pd.batch_calls(), first.outputs.len() + second.outputs.len());
     runtime.assert_staging_has_no_files();
 
     server.stop().await;
@@ -629,15 +617,10 @@ async fn test_prepare_http_runs_full_pipeline_and_replays_manifest() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_prepare_http_all_empty_crop_publishes_canonical_empty_manifest() {
+async fn test_prepare_http_all_empty_crop_returns_an_empty_result() {
     let source = ExternalLegacySstFixture::new();
     let plan = source.all_empty_plan();
-    let request_bytes = prepare_request_from_plan(&plan, 74);
-    let identity =
-        decode_prepare_task_request(&request_bytes, SourceBackendCapability::with_test_local())
-            .unwrap()
-            .identity()
-            .clone();
+    let request_bytes = prepare_request_from_plan(&plan);
     let pd = Arc::new(MockPd::new(TARGET_CLUSTER_ID));
     let target = Arc::new(MapDfs::new(TARGET_PREFIX, TARGET_BUCKET));
     let runtime = RuntimeHarness::new(pd.clone(), target.clone());
@@ -645,18 +628,10 @@ async fn test_prepare_http_all_empty_crop_publishes_canonical_empty_manifest() {
 
     let response = server.post(&request_bytes).await;
 
-    assert_eq!(response.get_prepare_execution_id(), 74);
-    let control = target.control_snapshot();
-    assert_eq!(control.len(), 1);
-    let manifest = decode_prepared_result(control.values().next().unwrap(), &identity).unwrap();
-    assert!(manifest.outputs().is_empty());
-    let canonical = encode_prepared_result(&manifest).unwrap();
-    assert_eq!(
-        response.get_prepared_result_hash(),
-        canonical.hash().as_slice()
-    );
+    assert!(response.outputs.is_empty());
+    assert_eq!(response.max_ts, 0);
     assert_eq!(pd.batch_calls(), 0);
-    assert_eq!(target.write_counts(), (0, 1));
+    assert_eq!(target.file_write_count(), 0);
     runtime.assert_staging_has_no_files();
 
     server.stop().await;
@@ -666,13 +641,8 @@ async fn test_prepare_http_all_empty_crop_publishes_canonical_empty_manifest() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_prepare_http_disconnect_does_not_cancel_owned_execution() {
     let source = ExternalLegacySstFixture::new();
-    let (plan, _) = source.download_plan();
-    let request_bytes = prepare_request_from_plan(&plan, 75);
-    let identity =
-        decode_prepare_task_request(&request_bytes, SourceBackendCapability::with_test_local())
-            .unwrap()
-            .identity()
-            .clone();
+    let (plan, expected_rows) = source.download_plan();
+    let request_bytes = prepare_request_from_plan(&plan);
     let gate = Arc::new(FirstCreateGate::default());
     let _gate_release = FirstCreateGateRelease(gate.clone());
     let pd = Arc::new(MockPd::new(TARGET_CLUSTER_ID));
@@ -691,27 +661,25 @@ async fn test_prepare_http_disconnect_does_not_cancel_owned_execution() {
     assert!(abandoned_request.await.unwrap_err().is_cancelled());
 
     release_guard.release();
-    target.wait_for_control_writes(1).await;
-    let control = target.control_snapshot();
-    assert_eq!(control.len(), 1);
-    let manifest = decode_prepared_result(control.values().next().unwrap(), &identity).unwrap();
-    let canonical = encode_prepared_result(&manifest).unwrap();
-    let writes_after_publish = target.write_counts();
-    let allocations_after_publish = pd.batch_calls();
-    assert_eq!(writes_after_publish.0, manifest.outputs().len());
-    assert_eq!(writes_after_publish.1, 1);
-    assert_eq!(allocations_after_publish, manifest.outputs().len());
-    runtime.assert_staging_has_no_files();
+    target.wait_for_files(expected_rows.len()).await;
+    runtime.wait_until_staging_has_no_files().await;
+    let abandoned_file_ids = target.file_ids();
+    assert_eq!(abandoned_file_ids.len(), expected_rows.len());
+    assert_eq!(target.file_write_count(), expected_rows.len());
+    assert_eq!(pd.batch_calls(), expected_rows.len());
 
-    source.corrupt_object(&plan.ssts[0].object_name);
-    let replay = server.post(&request_bytes).await;
-    assert_eq!(replay.get_prepare_execution_id(), 75);
+    // A later request is a new physical execution. Its success is not needed
+    // to keep the disconnected owner alive, and it receives fresh file IDs.
+    let retry = server.post(&request_bytes).await;
+    assert!(abandoned_file_ids.is_disjoint(&result_file_ids(&retry)));
     assert_eq!(
-        replay.get_prepared_result_hash(),
-        canonical.hash().as_slice()
+        read_regular_cse_rows(&result_files(&target, &retry)),
+        expected_rows
     );
-    assert_eq!(target.write_counts(), writes_after_publish);
-    assert_eq!(pd.batch_calls(), allocations_after_publish);
+    assert_eq!(
+        target.file_write_count(),
+        abandoned_file_ids.len() + retry.outputs.len()
+    );
     runtime.assert_staging_has_no_files();
 
     server.stop().await;
@@ -719,15 +687,10 @@ async fn test_prepare_http_disconnect_does_not_cancel_owned_execution() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_prepare_http_concurrent_exact_execution_has_one_physical_owner() {
+async fn test_prepare_http_concurrent_identical_requests_execute_independently() {
     let source = ExternalLegacySstFixture::new();
-    let (plan, _) = source.download_plan();
-    let request_bytes = prepare_request_from_plan(&plan, 76);
-    let identity =
-        decode_prepare_task_request(&request_bytes, SourceBackendCapability::with_test_local())
-            .unwrap()
-            .identity()
-            .clone();
+    let (plan, expected_rows) = source.download_plan();
+    let request_bytes = prepare_request_from_plan(&plan);
     let gate = Arc::new(FirstCreateGate::default());
     let _gate_release = FirstCreateGateRelease(gate.clone());
     let pd = Arc::new(MockPd::new(TARGET_CLUSTER_ID));
@@ -743,9 +706,8 @@ async fn test_prepare_http_concurrent_exact_execution_has_one_physical_owner() {
     let first = tokio::spawn(post_prepare(server.address, request_bytes.clone()));
     gate.wait_until_entered().await;
     let second = tokio::spawn(post_prepare(server.address, request_bytes.clone()));
-    // This endpoint-level test observes both real Hyper handlers before the
-    // owner can finish. The service unit tests separately prove that the
-    // second handler joins the running singleflight entry.
+    // Observe both real Hyper handlers before releasing the first physical
+    // execution. No process-local singleflight joins the second request.
     server.wait_for_request_count(2).await;
     release_guard.release();
 
@@ -754,22 +716,19 @@ async fn test_prepare_http_concurrent_exact_execution_has_one_physical_owner() {
     })
     .await
     .expect("the concurrent Prepare HTTP requests did not finish");
+    assert_eq!(first_response.max_ts, second_response.max_ts);
     assert_eq!(
-        first_response.write_to_bytes().unwrap(),
-        second_response.write_to_bytes().unwrap()
+        read_regular_cse_rows(&result_files(&target, &first_response)),
+        expected_rows
     );
-
-    let control = target.control_snapshot();
-    assert_eq!(control.len(), 1);
-    let manifest = decode_prepared_result(control.values().next().unwrap(), &identity).unwrap();
-    let canonical = encode_prepared_result(&manifest).unwrap();
     assert_eq!(
-        first_response.get_prepared_result_hash(),
-        canonical.hash().as_slice()
+        read_regular_cse_rows(&result_files(&target, &second_response)),
+        expected_rows
     );
-    assert_eq!(target.write_counts().0, manifest.outputs().len());
-    assert_eq!(target.write_counts().1, 1);
-    assert_eq!(pd.batch_calls(), manifest.outputs().len());
+    assert!(result_file_ids(&first_response).is_disjoint(&result_file_ids(&second_response)));
+    let output_count = first_response.outputs.len() + second_response.outputs.len();
+    assert_eq!(target.file_write_count(), output_count);
+    assert_eq!(pd.batch_calls(), output_count);
     runtime.assert_staging_has_no_files();
 
     server.stop().await;
@@ -777,10 +736,10 @@ async fn test_prepare_http_concurrent_exact_execution_has_one_physical_owner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_prepare_http_source_failure_is_terminal_for_exact_execution() {
+async fn test_prepare_http_source_failure_can_be_retried() {
     let source = ExternalLegacySstFixture::new();
-    let (plan, _) = source.download_plan();
-    let request_bytes = prepare_request_from_plan(&plan, 77);
+    let (plan, expected_rows) = source.download_plan();
+    let request_bytes = prepare_request_from_plan(&plan);
     let pd = Arc::new(MockPd::new(TARGET_CLUSTER_ID));
     let target = Arc::new(MapDfs::new(TARGET_PREFIX, TARGET_BUCKET));
     let runtime = RuntimeHarness::new(pd.clone(), target.clone());
@@ -789,24 +748,24 @@ async fn test_prepare_http_source_failure_is_terminal_for_exact_execution() {
     source.corrupt_object(&plan.ssts[0].object_name);
     let (first_status, first_body) = post_prepare_raw(server.address, request_bytes.clone()).await;
     assert_eq!(first_status, StatusCode::INTERNAL_SERVER_ERROR);
-    let first_error: wire::PrepareTaskErrorV1 = protobuf::parse_from_bytes(&first_body).unwrap();
-    assert_eq!(
-        first_error.get_code(),
-        wire::PrepareTaskErrorCode::PrepareTaskErrorCodeExecutionFailed
-    );
+    let first_error = decode_error_response(&first_body).unwrap();
+    assert!(!first_error.error().is_empty());
     assert_eq!(pd.batch_calls(), 0);
-    assert_eq!(target.write_counts(), (0, 0));
+    assert_eq!(target.file_write_count(), 0);
     runtime.assert_staging_has_no_files();
 
-    // Repair the source, then send the byte-identical request. A successful
-    // rebuild would allocate and publish files, so the cached terminal error
-    // plus unchanged counters proves this exact E was not re-executed.
+    // Repair the source, then send the byte-identical request. Failures are not
+    // retained as terminal tombstones, so the new physical execution succeeds.
     source.corrupt_object(&plan.ssts[0].object_name);
-    let (replay_status, replay_body) = post_prepare_raw(server.address, request_bytes).await;
-    assert_eq!(replay_status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(replay_body, first_body);
-    assert_eq!(pd.batch_calls(), 0);
-    assert_eq!(target.write_counts(), (0, 0));
+    let retry = server.post(&request_bytes).await;
+    assert!(!retry.outputs.is_empty());
+    assert_eq!(retry.max_ts, 8);
+    assert_eq!(
+        read_regular_cse_rows(&result_files(&target, &retry)),
+        expected_rows
+    );
+    assert_eq!(pd.batch_calls(), retry.outputs.len());
+    assert_eq!(target.file_write_count(), retry.outputs.len());
     runtime.assert_staging_has_no_files();
 
     server.stop().await;
@@ -817,7 +776,7 @@ async fn test_prepare_http_source_failure_is_terminal_for_exact_execution() {
 async fn test_force_shutdown_retains_staging_while_execution_is_blocked() {
     let source = ExternalLegacySstFixture::new();
     let (plan, _) = source.download_plan();
-    let request_bytes = prepare_request_from_plan(&plan, 78);
+    let request_bytes = prepare_request_from_plan(&plan);
     let gate = Arc::new(FirstCreateGate::default());
     let _gate_release = FirstCreateGateRelease(gate.clone());
     let pd = Arc::new(MockPd::new(TARGET_CLUSTER_ID));
@@ -848,17 +807,16 @@ async fn test_force_shutdown_retains_staging_while_execution_is_blocked() {
         .await
         .expect("the cancelled Prepare HTTP request did not finish")
         .unwrap();
-    assert_eq!(status, StatusCode::CONFLICT);
-    let error: wire::PrepareTaskErrorV1 = protobuf::parse_from_bytes(&body).unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let error: ErrorResponse = decode_error_response(&body).unwrap();
     assert_eq!(
-        error.get_code(),
-        wire::PrepareTaskErrorCode::PrepareTaskErrorCodeCancelled
+        error.error(),
+        "classic restore prepare execution was cancelled"
     );
     assert_eq!(
         runtime.runtime.shutdown(TEST_EVENT_TIMEOUT).await,
         ClassicRestoreShutdownOutcome::Drained
     );
-    assert_eq!(target.write_counts().1, 0);
     assert!(sentinels.iter().all(|sentinel| sentinel.exists()));
     assert_eq!(count_files(&runtime.staging_root), sentinels.len());
 
@@ -882,75 +840,4 @@ async fn test_idle_force_shutdown_drains_but_retains_staging() {
     assert!(runtime.staging_root.join("v2").exists());
     assert!(sentinels.iter().all(|sentinel| sentinel.exists()));
     assert_eq!(count_files(&runtime.staging_root), sentinels.len());
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TestCoordinatorState {
-    Idle,
-    Preparing(u64),
-    Prepared {
-        prepare_execution_id: u64,
-        prepared_result_hash: [u8; 32],
-    },
-}
-
-struct TestCoordinator {
-    state: TestCoordinatorState,
-}
-
-impl TestCoordinator {
-    fn new() -> Self {
-        Self {
-            state: TestCoordinatorState::Idle,
-        }
-    }
-
-    fn begin(&mut self, prepare_execution_id: u64) {
-        self.state = TestCoordinatorState::Preparing(prepare_execution_id);
-    }
-
-    fn accept(&mut self, response: &wire::PrepareTaskResponseV1) -> bool {
-        if self.state != TestCoordinatorState::Preparing(response.get_prepare_execution_id()) {
-            return false;
-        }
-        let Ok(prepared_result_hash) = response.get_prepared_result_hash().try_into() else {
-            return false;
-        };
-        self.state = TestCoordinatorState::Prepared {
-            prepare_execution_id: response.get_prepare_execution_id(),
-            prepared_result_hash,
-        };
-        true
-    }
-}
-
-fn prepare_response(prepare_execution_id: u64, hash_byte: u8) -> wire::PrepareTaskResponseV1 {
-    let mut response = wire::PrepareTaskResponseV1::new();
-    response.set_prepare_execution_id(prepare_execution_id);
-    response.set_prepared_result_hash(vec![hash_byte; 32]);
-    response
-}
-
-#[test]
-fn test_test_coordinator_rejects_delayed_e1_after_starting_e2() {
-    // This is only a model of the future single-BR coordinator decision. It is
-    // not Worker state and does not claim production BR fencing coverage.
-    let mut coordinator = TestCoordinator::new();
-    coordinator.begin(101);
-    let delayed_e1_response = prepare_response(101, 0x11);
-
-    coordinator.begin(102);
-    assert!(!coordinator.accept(&delayed_e1_response));
-    assert_eq!(coordinator.state, TestCoordinatorState::Preparing(102));
-
-    let e2_response = prepare_response(102, 0x22);
-    assert!(coordinator.accept(&e2_response));
-    assert_eq!(
-        coordinator.state,
-        TestCoordinatorState::Prepared {
-            prepare_execution_id: 102,
-            prepared_result_hash: [0x22; 32],
-        }
-    );
-    assert!(!coordinator.accept(&delayed_e1_response));
 }

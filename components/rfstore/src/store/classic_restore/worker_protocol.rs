@@ -16,8 +16,8 @@ mod result;
 pub use error::{WorkerProtocolError, WorkerProtocolErrorKind};
 pub use error_response::ErrorResponse;
 pub use json::{
-    decode_build_result, decode_error_response, decode_prepare_task_request, encode_build_result,
-    encode_error_response, encode_prepare_task_request,
+    decode_error_response, decode_prepare_task_request, decode_prepare_task_result,
+    encode_error_response, encode_prepare_task_request, encode_prepare_task_result,
 };
 pub use limits::{
     MAX_BUILD_OUTPUTS, MAX_BUILD_RESULT_BYTES, MAX_ERROR_RESPONSE_BYTES, MAX_PREPARE_REQUEST_BYTES,
@@ -28,7 +28,7 @@ pub use request::{
     RegionEpoch, RewriteRule, RuntimeAccess, S3Credentials, SourceBackend, SourceCf, SourceSst,
     TaskSpec,
 };
-pub use result::{BuildResult, BuiltSst};
+pub use result::{BuiltSst, PrepareTaskResult, PrepareTaskResultBuilder};
 
 #[cfg(test)]
 mod tests;
