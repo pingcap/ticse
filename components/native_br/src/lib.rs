@@ -13,6 +13,7 @@ pub mod lock;
 pub mod metrics;
 pub mod online_snapshot;
 pub mod packed_reader;
+pub mod packed_reader_http;
 pub mod packing;
 pub mod pd_meta;
 pub mod restore;

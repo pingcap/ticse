@@ -10716,7 +10716,6 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-linux-perf",
  "crossbeam",
- "cse-ctl",
  "dashmap 5.5.3",
  "encryption",
  "encryption_conf_change",

@@ -125,7 +125,6 @@ cloud_worker = { workspace = true }
 collections = { workspace = true }
 crc64fast = { workspace = true }
 crossbeam = { workspace = true }
-cse-ctl = { workspace = true }
 dashmap = { workspace = true }
 encryption = { workspace = true }
 encryption_conf_change = { workspace = true }

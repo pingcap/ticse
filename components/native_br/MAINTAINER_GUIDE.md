@@ -139,9 +139,9 @@ This is the only "map" section; details are elsewhere.
   Lock resolution and transaction status reconstruction for correctness.
 - `limiter.rs` and `tikv.rs`:
   Throughput limiter and store file existence cache.
-- `packed_reader.rs`:
+- `packed_reader.rs` and `packed_reader_http.rs`:
   Read-only raw KV range access to one packed backup through kvengine
-  snapshots.
+  snapshots and its HTTP/2 Unix-socket transport.
 
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
@@ -177,19 +177,21 @@ output and aborts its coordinator. Task-owned RAII guards then abort shard
 workers as their handles are dropped; cancellation never waits for cleanup.
 
 `cse-ctl dumper` loads one fixed metadata path, manifest, legacy master key, and
-reader before listening on its configured Unix socket. The metadata path uses
-the same `<bucket-or-container>/<meta-object-key>` format as cloud_worker's
+reader before starting native_br's `PackedReaderHttpServer`. The metadata path
+uses the same `<bucket-or-container>/<meta-object-key>` format as cloud_worker's
 copy-packed and restore-packed APIs. Its storage name must match the DFS
 environment configuration; the object key includes any DFS prefix. The DFS
 backend, bucket or container, endpoint, credentials, region, and prefix come
 from `DFS_*` environment variables. The same read-only DFS instance loads the
 manifest and its content objects. This keeps the reader's
 `EncryptionKeyManager` and its CMEK data-key cache alive across range requests.
-An existing path is a bind error, regardless of whether its listener is live.
-An inode-checked guard makes a best-effort attempt to remove the socket created
-by this process when serving stops, including graceful SIGINT and SIGTERM
-shutdown.
-The socket accepts HTTP/2 only. `POST /sample` takes hexadecimal inner range
+
+`PackedReaderHttpServer` owns the Unix-socket and HTTP protocol so non-CLI
+callers and integration tests do not depend on cse-ctl. An existing socket path
+is a bind error, regardless of whether its listener is live. An inode-checked
+guard makes a best-effort attempt to remove the socket created by this process
+when serving stops, including graceful SIGINT and SIGTERM shutdown. The socket
+accepts HTTP/2 only. `POST /sample` takes hexadecimal inner range
 keys in a JSON body and returns their ordered intersections with packed shard
 ranges without loading snapshots or content objects. `POST /scan` takes the
 same range body and returns the repeated

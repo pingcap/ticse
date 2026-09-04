@@ -4,12 +4,12 @@ use std::{convert::TryInto, io, path::Path, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use cloud_encryption::MasterKey;
-use cse_ctl::dumper::DumperService;
 use hyper::{Body, Request, StatusCode, body::HttpBody};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
     backup::{self, BackupType},
     packed_reader::{PackedBackupReader, PackedScanPool},
+    packed_reader_http::PackedReaderHttpServer,
     packing::{PackContext, PackEnv, offline_pd::OfflinePd},
 };
 use pd_client::pd_control::KeyspaceMeta;
@@ -95,21 +95,20 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
     .unwrap();
     let (_, packed) = runtime.block_on(pack.execute(&backup_path)).unwrap();
 
-    // Serve the packed backup through the same Unix socket service as cse-ctl.
+    // Serve the packed backup through the same native_br HTTP server as cse-ctl.
     let reader = PackedBackupReader::new(&packed, content_dfs, MasterKey::new(&[])).unwrap();
-    let service = Arc::new(DumperService::new(reader, PackedScanPool::new(2).unwrap()));
+    let server = PackedReaderHttpServer::new(reader, PackedScanPool::new(2).unwrap());
     let socket_dir = TempDir::new().unwrap();
     let socket_path = socket_dir.path().join("packed.sock");
-    runtime.block_on(run_scan(service.clone(), socket_path.clone()));
+    runtime.block_on(run_scan(server, socket_path.clone()));
 
     assert!(!socket_path.exists());
-    drop(service);
     drop(pack);
     oss.shutdown();
 }
 
-async fn run_scan(service: Arc<DumperService>, socket_path: std::path::PathBuf) {
-    let server = tokio::spawn(service.serve_unix_socket(socket_path.clone()));
+async fn run_scan(server: PackedReaderHttpServer, socket_path: std::path::PathBuf) {
+    let server = tokio::spawn(server.serve_unix_socket(socket_path.clone()));
     let stream = connect_when_ready(&socket_path).await;
     let (mut sender, connection) = hyper::client::conn::Builder::new()
         .http2_only(true)
