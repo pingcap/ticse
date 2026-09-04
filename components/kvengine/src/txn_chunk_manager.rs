@@ -16,7 +16,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionState;
 use dashmap::{DashMap, mapref::entry::Entry};
 use fail::fail_point;
-use file_system::{IoRateLimiter, IoType, WithIoType};
+use file_system::{IoType, WithIoType};
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{
@@ -44,7 +44,6 @@ use crate::{
 };
 
 const READ_DFS_CONCURRENCY: usize = 4;
-const WRITE_TXN_CHUNK_BATCH_SIZE: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct TxnChunkManager {
@@ -59,40 +58,6 @@ impl TxnChunkManager {
         fd_cache: Option<FdCache>,
         worker_pool: WorkerPool,
         config: TxnChunkManagerConfig,
-    ) -> Self {
-        Self::new_inner(local_paths, dfs, cache, fd_cache, worker_pool, config, None)
-    }
-
-    /// Creates a local txn-chunk manager that shares KVEngine's process I/O
-    /// limiter. Standalone and in-memory users can keep using [`Self::new`].
-    pub fn new_with_io_rate_limiter(
-        local_paths: Vec<PathBuf>,
-        dfs: Arc<dyn Dfs>,
-        cache: BlockCache,
-        fd_cache: Option<FdCache>,
-        worker_pool: WorkerPool,
-        config: TxnChunkManagerConfig,
-        io_rate_limiter: Arc<IoRateLimiter>,
-    ) -> Self {
-        Self::new_inner(
-            local_paths,
-            dfs,
-            cache,
-            fd_cache,
-            worker_pool,
-            config,
-            Some(io_rate_limiter),
-        )
-    }
-
-    fn new_inner(
-        local_paths: Vec<PathBuf>,
-        dfs: Arc<dyn Dfs>,
-        cache: BlockCache,
-        fd_cache: Option<FdCache>,
-        worker_pool: WorkerPool,
-        config: TxnChunkManagerConfig,
-        io_rate_limiter: Option<Arc<IoRateLimiter>>,
     ) -> Self {
         info!("create txn chunk manager"; "worker_pool" => ?worker_pool);
         let txn_chunks = Arc::new(DashMap::new());
@@ -109,7 +74,6 @@ impl TxnChunkManager {
                 cache,
                 fd_cache,
                 worker_pool,
-                io_rate_limiter,
             }),
         };
         manager.init().unwrap();
@@ -167,7 +131,6 @@ pub struct TxnChunkManagerCore {
     // fd_cache is None in tikv-worker
     fd_cache: Option<FdCache>,
     worker_pool: WorkerPool,
-    io_rate_limiter: Option<Arc<IoRateLimiter>>,
 }
 
 struct TxnChunkEntryData {
@@ -572,19 +535,7 @@ impl TxnChunkManagerCore {
         let _io_type_guard = WithIoType::new(io_type);
         let local_path = self.get_local_path(chunk_id).unwrap();
         let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
-        if let Some(io_rate_limiter) = &self.io_rate_limiter {
-            let mut file = fs::File::create(&txn_file_tmp_path).table_ctx(chunk_id, write_ctx)?;
-            file_system::write_all_with_rate_limiter_without_sync(
-                &mut file,
-                file_data,
-                io_rate_limiter,
-                io_type,
-                WRITE_TXN_CHUNK_BATCH_SIZE,
-            )
-            .table_ctx(chunk_id, write_ctx)?;
-        } else {
-            fs::write(&txn_file_tmp_path, file_data).table_ctx(chunk_id, write_ctx)?;
-        }
+        fs::write(&txn_file_tmp_path, file_data).table_ctx(chunk_id, write_ctx)?;
         fail_point!("before_rename_tmp_to_txn");
 
         let local_file_path = self.local_file_path(chunk_id).unwrap();
@@ -819,55 +770,6 @@ mod tests {
         } else {
             assert!(!txn_chunk_manager.all_chunks_exists(&[2, 3]));
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_replica_movement_txn_chunk_uses_io_limiter() {
-        use std::os::unix::fs::MetadataExt;
-
-        let temp_dir = TempDir::new().unwrap();
-        let st_dev = fs::metadata(temp_dir.path()).unwrap().dev();
-        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let cache = BlockCache::new(BlockCacheType::None, 0, 0);
-        let io_rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        assert!(io_rate_limiter.set_device_io_budget(
-            st_dev,
-            file_system::IoBudget::new(10_000, 100_000_000).unwrap(),
-        ));
-        io_rate_limiter.observe_device_io(st_dev, 0, 0, false, false);
-        let stats = io_rate_limiter.statistics().unwrap();
-        let manager = TxnChunkManager::new_with_io_rate_limiter(
-            vec![temp_dir.path().to_path_buf()],
-            dfs.clone(),
-            cache,
-            None,
-            with_pool_size(2),
-            TxnChunkManagerConfig::default(),
-            io_rate_limiter,
-        );
-        let chunk_id = 7;
-        let data = make_txn_chunk(chunk_id);
-        dfs.get_runtime()
-            .block_on(dfs.create(
-                chunk_id,
-                data.clone().into(),
-                dfs::Options::default().with_type(FileType::TxnChunk),
-            ))
-            .unwrap();
-
-        manager
-            .prepare(chunk_id, EncryptionState::Disabled, IoType::ReplicaMovement)
-            .unwrap();
-
-        assert_eq!(
-            fs::read(manager.local_file_path(chunk_id).unwrap()).unwrap(),
-            data
-        );
-        assert_eq!(
-            stats.fetch(IoType::ReplicaMovement, file_system::IoOp::Write),
-            data.len()
-        );
     }
 
     #[test]

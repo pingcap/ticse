@@ -59,14 +59,17 @@ pub enum PeerMsg {
     SignificantMsg(SignificantMsg),
     GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
     ApplySnapshotResult(kvenginepb::ChangeSet),
-    PrepareChangeSetResult(
-        kvengine::Result<kvengine::ChangeSet>,
-        u64, // peer_id
-    ),
-    PrepareCommitMergeResult(
-        kvengine::Result<kvengine::ChangeSet>,
-        u64, // commit index
-    ),
+    PrepareChangeSetResult {
+        result: kvengine::Result<kvengine::ChangeSet>,
+        peer_id: u64,
+        apply_generation: u64,
+    },
+    PrepareCommitMergeResult {
+        result: kvengine::Result<kvengine::ChangeSet>,
+        commit_index: u64,
+        peer_id: u64,
+        apply_generation: u64,
+    },
     PrepareTxnFileResult {
         entry_index: u64,
         peer_id: u64,
@@ -139,8 +142,8 @@ impl PeerMsg {
             PeerMsg::SignificantMsg(_) => "SignificantMsg",
             PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
             PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
-            PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
-            PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
+            PeerMsg::PrepareChangeSetResult { .. } => "PrepareChangeSetResult",
+            PeerMsg::PrepareCommitMergeResult { .. } => "PrepareCommitMergeResult",
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
             PeerMsg::Persisted(_) => "Persisted",
             PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
@@ -164,8 +167,8 @@ impl PeerMsg {
             PeerMsg::SignificantMsg(_) => 7,
             PeerMsg::GenerateEngineChangeSet(..) => 8,
             PeerMsg::ApplySnapshotResult(_) => 9,
-            PeerMsg::PrepareChangeSetResult(..) => 10,
-            PeerMsg::PrepareCommitMergeResult(..) => 11,
+            PeerMsg::PrepareChangeSetResult { .. } => 10,
+            PeerMsg::PrepareCommitMergeResult { .. } => 11,
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
             PeerMsg::RaftlogFetched(_) => 17,
@@ -197,7 +200,10 @@ pub(crate) enum ApplyMsg {
     },
     Registration(MsgRegistration),
     PendingSplit(PendingSplit),
-    ApplyChangeSet(kvengine::ChangeSet),
+    ApplyChangeSet {
+        result: kvengine::Result<kvengine::ChangeSet>,
+        apply_generation: u64,
+    },
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
         encryption_state: EncryptionState,
@@ -213,8 +219,9 @@ pub(crate) enum ApplyMsg {
         commit_index: u64,
     },
     ResumeCommitMerge {
-        source: kvengine::ChangeSet,
+        result: kvengine::Result<kvengine::ChangeSet>,
         commit_index: u64,
+        apply_generation: u64,
     },
     PrepareRollbackMerge(u64 /* initial flush sequence */),
     UnsafeDestroy {

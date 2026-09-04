@@ -3817,6 +3817,7 @@ dependencies = [
  "thread_local",
  "tikv_alloc",
  "tikv_util",
+ "tokio",
  "workspace-hack",
 ]
 

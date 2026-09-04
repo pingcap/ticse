@@ -248,11 +248,13 @@ Key steps.
   threshold per endpoint. A timeout is advisory and does not cancel the
   underlying system resolver thread.
 - Initialize flow control and store limiter.
-- Build IO rate limiter and set the IO budget.
+- Build the per-device Low I/O limiter and install any fixed manual fallback.
 - Create master key for encryption from security config.
 - For either active cold-region policy, record the lease guard timestamp before
   engine recovery and wait out any remainder before creating `RaftBatchSystem`.
 - Open rfengine and kvengine (see Engine initialization).
+- Start asynchronous provider discovery. The local sampler remains dormant
+  until an automatic DATA-device budget is installed.
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
@@ -448,90 +450,44 @@ Paths and semantics.
 - In-memory DFS is only for tests and does not persist data.
 
 ### IO rate limiter and store limiter
-Two layers of IO control are initialized.
-- `IoRateLimiter` owns automatic per-device capacity and feedback state plus
-  an optional fixed per-device Low fallback. High I/O is recorded and admitted
-  immediately; it never enters a token bucket.
-- `StoreLimiter` enforces storage flow control (write throttling).
+`IoRateLimiter` paces only explicit Low materialization I/O; High I/O is
+recorded and admitted immediately. `StoreLimiter` remains the separate dynamic
+write throttle driven by memory feedback.
 
-Why two layers.
-- Complete cloud observations require IOPS and throughput for every mapped
-  cloud volume. Instance capacity is neither queried nor represented in the
-  admission plan. Provider initialization, local-device discovery, and capacity
-  probe failures retry every five minutes. The last complete in-memory volume
-  capacity survives five consecutive unusable refreshes; the sixth switches
-  each DATA device to
-  `storage.io-capacity.fallback-low-iops` and
-  `fallback-low-bytes-per-sec` when both are configured; otherwise device-level
-  Low pacing is disabled and the write proceeds unrestricted. These values are
-  final per-device Low admission rates and are not scaled by the automatic 90%
-  target or 15% share. Multiple DATA devices each receive the same fixed rate.
-- A successfully observed volume transition is not an incomplete probe. Each
-  such observation resets the unusable-refresh count, so an hours-long
-  transition remains usable while polling succeeds. AWS reports both endpoint
-  capacities, so each IOPS and
-  throughput dimension uses the lower endpoint while the change is active or
-  failed; a completed change uses its target. Aliyun reports only that a
-  disk-spec task is processing, so the affected DATA device preserves its
-  existing pre-transition budget while other devices refresh normally. If no
-  prior budget exists, startup retains the manual or unrestricted fallback
-  until a stable observation supplies capacity.
-- In steady state, `tikv_io_capacity_controller_state` exposes one of
-  `provider_fresh`, `provider_transition`, `provider_lkg`, `manual`, or
-  `unrestricted`, so a newly observed but incomplete snapshot cannot be
-  mistaken for the budget currently in force. `manual` means both fixed
-  dimensions are configured;
-  `unrestricted` means neither provider nor manual capacity is active.
-- Automatic per-device pacing requires Linux; other platforms use the fixed
-  manual rate when configured and otherwise admit Low unrestricted. On Linux,
-  a local sampler reads total completed IOPS, bytes, and
-  in-flight queue state every 200ms. Dynamic Low pacing borrows spare capacity
-  below 90% of its provider volume capacity; when Low is active, 15% of that
-  target is its shared progress floor. Each DATA-capable physical device keeps
-  an independent IOPS and throughput budget. Instance-wide IOPS and throughput
-  are not used to scale or coordinate those budgets. A RAFT-only device gets no
-  Low budget and its observation does not affect a separate DATA device. A
-  non-empty device queue suppresses Low growth, and a queue with no completions
-  pauses Low even below the floor.
-- Device state is keyed by `st_dev`, so DATA and RAFT paths on one device share
-  one observation and Low allowance. The first failed round retains the previous
-  observation, which is never trusted for longer than one second. The fifth
-  unavailable round in the same failure streak switches the device once to a
-  static IOPS-and-throughput floor derived from its provider capacity. An
-  expected initial counter baseline does not start a failure streak; a baseline
-  rebuilt during recovery does not clear one. The next valid rate restores
-  dynamic pacing. Failure counting follows installed provider budgets, not the
-  last successful sampler target set, so it also covers a first round that never
-  finishes and resets when a budget is removed.
-  `tikv_io_rate_limiter_low_wait_duration_seconds{reason}` records the complete
-  wall time of each blocked Low reservation under its initial dominant reason, while
-  `tikv_io_rate_limiter_low_waiters{reason}` exposes current waiters under their
-  latest dominant reason. Reasons are the fixed set `feedback`, `iops`,
-  `bandwidth`, and `both`; for pacing debt, the longer wait is dominant and an
-  equal wait is `both`. Neither metric uses a device label.
-  The static floor prevents the scheduler itself from starving Low, but it
-  cannot guarantee physical service when unthrottled High traffic saturates the
-  disk. Provider-capacity expiry is separate and uses the configured fixed Low
-  rate because no trusted capacity remains; a fixed fallback is not a physical
-  15% guarantee and does not enforce an instance aggregate.
-- Cross-device and instance-wide allocation are outside this prototype. Adding
-  them later requires deployment evidence that the sum of provisioned volume
-  capacities can reach the instance ceiling.
-- Cloud block volume IDs must be non-empty and map one-to-one to `st_dev`.
-  Duplicate or ambiguous mappings reject the automatic refresh. Distinct
-  partition or device-mapper aliases of one physical disk are not normalized
-  by this prototype.
-- Automatic device pacing applies only to explicit local
-  `ReplicaMovement` materialization writes from online change sets, receiver
-  snapshots, and commit merge. Live transaction-file replication, ordinary
-  Raft apply, and foreground-demand loading are admitted immediately. All
-  completed block I/O remains part of the sampled device total and therefore
-  reduces later Low allowance.
-- The process-global generic `file_system::File` accounting hook is not installed. Remote
-  S3/DFS reads carry the classification for metrics but do not consume local
-  device budget; only their local materialization writes receive automatic
-  admission.
-- The store limiter is a dynamic throttle based on memory usage feedback.
+Durable invariants.
+- Each DATA-capable `st_dev` owns an independent sustained IOPS and throughput
+  budget. DATA and RAFT paths on the same device share it; a separate RAFT-only
+  device has no Low budget. Instance-wide and cross-device allocation are out
+  of scope.
+- Every mapped DATA cloud volume must have both dimensions, and cloud volume IDs
+  must map one-to-one to `st_dev`; incomplete or ambiguous snapshots cannot
+  replace the active plan.
+- During AWS modification, each dimension uses the lower original/target
+  endpoint until completion. Aliyun exposes only transition state, so an
+  affected DATA device retains its existing budget while other devices refresh.
+- Five unusable provider refreshes retain the last complete plan. The sixth
+  removes it and uses the configured paired manual rates, or admits Low
+  unrestricted when no manual fallback exists. Manual rates are final
+  per-device values.
+- Linux feedback sampling runs every 200ms only while an automatic DATA budget
+  is installed. Observations expire after one second; repeated sampler failures
+  select the capacity-derived static Low floor until valid feedback returns.
+- On AWS, node-local EBS detailed-performance counters supplement Linux
+  feedback. An increase in a DATA volume's provisioned-IOPS or throughput
+  exceeded counter temporarily pauses Low on that device. The first
+  sample, counter reset, missing series, and scrape failure are unknown rather
+  than evidence of spare capacity, and do not affect provider/LKG state.
+- Dynamic Low may borrow spare capacity up to 90% of the device capacity and
+  uses 15% of that target as its progress floor. Queue stall may pause it at
+  zero, and unrestricted High means the floor is not a physical service
+  guarantee.
+- Local pacing applies to immutable `ReplicaMovement` materialization. Mutable
+  TxnChunk writes, ordinary Raft apply, live transaction-file replication, and
+  foreground-demand loading remain High. Remote DFS I/O keeps its class for
+  accounting but does not consume a local device budget.
+- `tikv_io_capacity_controller_state` identifies the active provider/LKG/manual
+  source. Low wait duration and current waiters are labeled by `feedback`,
+  `iops`, `bandwidth`, or `both`, without per-device metric cardinality.
 
 IO metrics flusher.
 - IO stats are collected from either the OS collector or the rate limiter.

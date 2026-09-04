@@ -2468,10 +2468,10 @@ impl Peer {
             .get_store()
             .restored_snapshot
             .as_ref()
-            .map(|snapshot| snapshot.ready_number == ready_number)
+            .map(|(_, number)| *number == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
-            let restored_snapshot = self.mut_store().restored_snapshot.take().unwrap();
+            let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
             self.apply_generation = self
                 .apply_generation
                 .checked_add(1)
@@ -2479,7 +2479,7 @@ impl Peer {
             let reg = MsgRegistration::new(self);
             ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
-                cs: restored_snapshot.change_set,
+                cs: change_set,
                 encryption_state: self.encryption_state.clone(),
                 reload_snap: None,
                 prepare_type: FilePrepareType::Local {
@@ -5826,16 +5826,24 @@ impl<'a> PreprocessContext<'a> {
 
     pub fn build_prepared_msg_for_replication(&mut self, peer_msg: Box<PeerMsg>) {
         match *peer_msg {
-            PeerMsg::PrepareChangeSetResult(res, _) => self
-                .apply_msgs
-                .msgs
-                .push(ApplyMsg::ApplyChangeSet(res.unwrap())),
-            PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
-                self.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
-                    source: res.unwrap(),
-                    commit_index,
-                })
-            }
+            PeerMsg::PrepareChangeSetResult {
+                result,
+                apply_generation,
+                ..
+            } => self.apply_msgs.msgs.push(ApplyMsg::ApplyChangeSet {
+                result,
+                apply_generation,
+            }),
+            PeerMsg::PrepareCommitMergeResult {
+                result,
+                commit_index,
+                apply_generation,
+                ..
+            } => self.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
+                result,
+                commit_index,
+                apply_generation,
+            }),
             PeerMsg::PrepareTxnFileResult {
                 entry_index,
                 apply_generation,
@@ -5951,6 +5959,38 @@ mod tests {
             destroying: &mut destroying,
             scene: PreprocessScene::MergedEngine { router: None },
         };
+
+        ctx.build_prepared_msg_for_replication(Box::new(PeerMsg::PrepareChangeSetResult {
+            result: Err(kvengine::Error::ShardNotFound),
+            peer_id: 1,
+            apply_generation: 5,
+        }));
+        match ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::ApplyChangeSet {
+                result: Err(kvengine::Error::ShardNotFound),
+                apply_generation,
+            }) => assert_eq!(apply_generation, 5),
+            other => panic!("unexpected apply msg: {:?}", other),
+        }
+
+        ctx.build_prepared_msg_for_replication(Box::new(PeerMsg::PrepareCommitMergeResult {
+            result: Err(kvengine::Error::ShardNotFound),
+            commit_index: 123,
+            peer_id: 1,
+            apply_generation: 6,
+        }));
+        match ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::ResumeCommitMerge {
+                result: Err(kvengine::Error::ShardNotFound),
+                commit_index,
+                apply_generation,
+            }) => {
+                assert_eq!(commit_index, 123);
+                assert_eq!(apply_generation, 6);
+            }
+            other => panic!("unexpected apply msg: {:?}", other),
+        }
+
         ctx.build_prepared_msg_for_replication(Box::new(PeerMsg::PrepareTxnFileResult {
             entry_index: 123,
             peer_id: 1,

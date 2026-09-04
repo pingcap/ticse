@@ -34,7 +34,7 @@ use std::{
 pub use direct::{DirectWriter, open_direct_file};
 pub use file::{File, OpenOptions};
 pub(crate) use io_limiter::DeviceIoLimiter;
-pub use io_limiter::IoBudget;
+pub use io_limiter::{DEVICE_IO_OBSERVATION_TTL, IoBudget};
 pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
 pub use metrics_manager::{BytesFetcher, MetricsManager};
 use openssl::{
@@ -43,9 +43,7 @@ use openssl::{
 };
 pub use rate_limiter::{
     FixedByteRateLimiter, IoRateLimiter, IoRateLimiterStatistics, get_io_rate_limiter,
-    set_io_rate_limiter, write_all_with_fixed_rate_limiter_and_sync_once,
-    write_all_with_rate_limiter, write_all_with_rate_limiter_and_sync_once,
-    write_all_with_rate_limiter_without_sync,
+    set_io_rate_limiter, write_all_with_fixed_rate_limiter, write_all_with_rate_limiter,
 };
 use strum::{EnumCount, EnumIter};
 

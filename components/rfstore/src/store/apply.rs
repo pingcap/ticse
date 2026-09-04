@@ -2135,7 +2135,26 @@ impl Applier {
         }
     }
 
-    fn handle_apply_change_set(&mut self, ctx: &mut ApplyContext, cs: ChangeSet) {
+    fn handle_apply_change_set(
+        &mut self,
+        ctx: &mut ApplyContext,
+        result: kvengine::Result<ChangeSet>,
+        apply_generation: u64,
+    ) {
+        if apply_generation != self.apply_generation {
+            info!(
+                "ignore stale prepared change set from old applier generation";
+                "tag" => %self.tag(),
+                "region_id" => self.region_id(),
+                "peer_id" => self.id(),
+                "result_generation" => apply_generation,
+                "current_generation" => self.apply_generation,
+            );
+            return;
+        }
+
+        let cs = result
+            .unwrap_or_else(|err| panic!("{} failed to prepare change set {:?}", self.tag(), err));
         let change_set_tp = ChangeSetType::from_change_set(&cs.change_set);
         if !self.scheduled_change_sets.iter().any(|scheduled| {
             scheduled.sequence == cs.sequence && scheduled.change_set_type == change_set_tp
@@ -2369,6 +2388,7 @@ impl Applier {
         let router = ctx.router.clone().unwrap();
         let is_leader = self.is_leader();
         let peer_id = self.id();
+        let apply_generation = self.apply_generation;
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
@@ -2383,7 +2403,14 @@ impl Applier {
                     ..Default::default()
                 },
             );
-            router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
+            router.send(
+                id,
+                PeerMsg::PrepareChangeSetResult {
+                    result: res,
+                    peer_id,
+                    apply_generation,
+                },
+            );
         });
     }
 
@@ -2479,6 +2506,8 @@ impl Applier {
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
         let encryption_state = self.encryption_state.clone();
+        let peer_id = self.id();
+        let apply_generation = self.apply_generation;
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
             let res = engine.prepare_change_set(
@@ -2495,7 +2524,12 @@ impl Applier {
             );
             router.send(
                 region_id,
-                PeerMsg::PrepareCommitMergeResult(res, commit_index),
+                PeerMsg::PrepareCommitMergeResult {
+                    result: res,
+                    commit_index,
+                    peer_id,
+                    apply_generation,
+                },
             );
         });
     }
@@ -2542,9 +2576,26 @@ impl Applier {
     fn handle_resume_commit_merge(
         &mut self,
         ctx: &mut ApplyContext,
-        source: ChangeSet,
+        result: kvengine::Result<ChangeSet>,
         commit_index: u64,
+        apply_generation: u64,
     ) {
+        if apply_generation != self.apply_generation {
+            info!(
+                "ignore stale prepared commit merge from old applier generation";
+                "tag" => %self.tag(),
+                "region_id" => self.region_id(),
+                "peer_id" => self.id(),
+                "commit_index" => commit_index,
+                "result_generation" => apply_generation,
+                "current_generation" => self.apply_generation,
+            );
+            return;
+        }
+
+        let source = result
+            .unwrap_or_else(|err| panic!("{} failed to prepare change set {:?}", self.tag(), err));
+
         // Resume commit merge would be stale after restore snapshot.
         if self.apply_state.applied_index >= commit_index {
             info!(
@@ -2826,8 +2877,11 @@ impl Applier {
                     io_type,
                 );
             }
-            ApplyMsg::ApplyChangeSet(cs) => {
-                self.handle_apply_change_set(ctx, cs);
+            ApplyMsg::ApplyChangeSet {
+                result,
+                apply_generation,
+            } => {
+                self.handle_apply_change_set(ctx, result, apply_generation);
             }
             ApplyMsg::Maintenance { region_id } => {
                 self.handle_maintenance(ctx, region_id);
@@ -2842,10 +2896,11 @@ impl Applier {
                 self.handle_prepare_commit_merge(ctx, source, commit_index);
             }
             ApplyMsg::ResumeCommitMerge {
-                source,
+                result,
                 commit_index,
+                apply_generation,
             } => {
-                self.handle_resume_commit_merge(ctx, source, commit_index);
+                self.handle_resume_commit_merge(ctx, result, commit_index, apply_generation);
             }
             ApplyMsg::PrepareRollbackMerge(initial_flush_seq) => {
                 self.handle_prepare_rollback_merge(ctx, initial_flush_seq);
@@ -4205,6 +4260,27 @@ mod tests {
         .unwrap()
     }
 
+    fn new_test_change_set(shard_id: u64, sequence: u64) -> ChangeSet {
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_shard_id(shard_id);
+        change_set.set_sequence(sequence);
+        ChangeSet::new(change_set)
+    }
+
+    fn reregister_test_applier(applier: &mut Applier) -> u64 {
+        let old_generation = applier.apply_generation;
+        let registration = MsgRegistration {
+            peer: applier.peer.clone(),
+            term: applier.term + 1,
+            apply_generation: old_generation + 1,
+            apply_state: applier.apply_state,
+            region: applier.region.clone(),
+            encryption_state: EncryptionState::Disabled,
+        };
+        applier.handle_registration(registration);
+        old_generation
+    }
+
     #[test]
     fn test_change_set_type_compaction_includes_fts_and_vector_index_update() {
         let mut cs = kvenginepb::ChangeSet::default();
@@ -4594,6 +4670,114 @@ mod tests {
         assert_eq!(prepared_indexes, vec![15]);
         let shard = engine.get_shard(applier.region_id()).unwrap();
         assert_eq!(shard.get_unapplied_pending_files(), expected_remaining);
+    }
+
+    #[test]
+    fn test_handle_apply_change_set_ignores_stale_generation_before_result() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let mut ctx = test_util::new_test_apply_ctx(test_engine.engine.clone());
+        let mut applier = Applier::new_for_test();
+        let old_generation = reregister_test_applier(&mut applier);
+
+        applier.scheduled_change_sets.push_back(ScheduledChangeSet {
+            sequence: 12,
+            change_set_type: ChangeSetType::Normal,
+        });
+        applier.paused_apply_queue.pause(11, "current change set");
+        let region_id = applier.region_id();
+
+        applier.handle_apply_change_set(
+            &mut ctx,
+            Err(kvengine::Error::ApplyChangeSet("stale result".into())),
+            old_generation,
+        );
+        applier.handle_apply_change_set(
+            &mut ctx,
+            Ok(new_test_change_set(region_id, 12)),
+            old_generation,
+        );
+
+        assert!(applier.prepared_change_sets.is_empty());
+        assert_eq!(applier.scheduled_change_sets.len(), 1);
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![11]);
+    }
+
+    #[test]
+    fn test_handle_resume_commit_merge_ignores_stale_generation_before_result() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let mut ctx = test_util::new_test_apply_ctx(test_engine.engine.clone());
+        let mut applier = Applier::new_for_test();
+        let old_generation = reregister_test_applier(&mut applier);
+
+        applier.paused_apply_queue.pause(9, "current commit merge");
+        applier.handle_resume_commit_merge(
+            &mut ctx,
+            Err(kvengine::Error::ApplyChangeSet("stale result".into())),
+            9,
+            old_generation,
+        );
+        applier.handle_resume_commit_merge(
+            &mut ctx,
+            Ok(new_test_change_set(2, 9)),
+            9,
+            old_generation,
+        );
+
+        assert!(applier.commit_merge_source_tables.is_empty());
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![9]);
+    }
+
+    #[test]
+    fn test_handle_apply_change_set_accepts_current_generation() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let mut ctx = test_util::new_test_apply_ctx(test_engine.engine.clone());
+        let mut applier = Applier::new_for_test();
+
+        applier.scheduled_change_sets.push_back(ScheduledChangeSet {
+            sequence: 9,
+            change_set_type: ChangeSetType::Normal,
+        });
+        applier.paused_apply_queue.pause(8, "earlier change set");
+        let region_id = applier.region_id();
+        let apply_generation = applier.apply_generation;
+        applier.handle_apply_change_set(
+            &mut ctx,
+            Ok(new_test_change_set(region_id, 9)),
+            apply_generation,
+        );
+
+        assert!(applier.prepared_change_sets.contains_key(&9));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to prepare change set")]
+    fn test_handle_apply_change_set_preserves_current_generation_failure() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let mut ctx = test_util::new_test_apply_ctx(test_engine.engine.clone());
+        let mut applier = Applier::new_for_test();
+        let apply_generation = applier.apply_generation;
+
+        applier.handle_apply_change_set(
+            &mut ctx,
+            Err(kvengine::Error::ApplyChangeSet("current result".into())),
+            apply_generation,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "commit merge unpause seq 9 not found")]
+    fn test_handle_resume_commit_merge_preserves_current_generation_invariant() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let mut ctx = test_util::new_test_apply_ctx(test_engine.engine.clone());
+        let mut applier = Applier::new_for_test();
+        let apply_generation = applier.apply_generation;
+
+        applier.handle_resume_commit_merge(
+            &mut ctx,
+            Ok(new_test_change_set(2, 9)),
+            9,
+            apply_generation,
+        );
     }
 
     #[test]

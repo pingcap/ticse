@@ -869,9 +869,9 @@ impl RaftWorker {
                 ));
             }
             PeerMsg::ApplySnapshotResult(_) => {}
-            PeerMsg::PrepareChangeSetResult(..) => {}
+            PeerMsg::PrepareChangeSetResult { .. } => {}
             PeerMsg::Persisted(_) => {}
-            PeerMsg::PrepareCommitMergeResult(..) => {}
+            PeerMsg::PrepareCommitMergeResult { .. } => {}
             PeerMsg::PrepareTxnFileResult { .. } => {}
             PeerMsg::RaftlogFetched(_) => {}
             PeerMsg::Idle(_) => {}

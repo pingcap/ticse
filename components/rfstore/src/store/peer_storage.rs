@@ -134,11 +134,6 @@ pub struct RestoreSnapResult {
     pub snap_last_index: u64,
 }
 
-pub(crate) struct RestoredSnapshot {
-    pub(crate) change_set: kvenginepb::ChangeSet,
-    pub(crate) ready_number: u64,
-}
-
 /// Statistics for tracking different types of async fetch operations
 #[derive(Default)]
 struct AsyncFetchStats {
@@ -190,7 +185,7 @@ pub(crate) struct PeerStorage {
     pub(crate) snap_state: SnapState,
 
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
-    pub(crate) restored_snapshot: Option<RestoredSnapshot>,
+    pub(crate) restored_snapshot: Option<(kvenginepb::ChangeSet, u64)>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
     /// !initial_flushed peer can't generate snapshot until initial_flush change
     /// set is committed. If majority followers are created by raft msg
@@ -838,10 +833,7 @@ impl PeerStorage {
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
-        self.restored_snapshot = Some(RestoredSnapshot {
-            change_set,
-            ready_number: ready.number(),
-        });
+        self.restored_snapshot = Some((change_set, ready.number()));
         Ok(())
     }
 

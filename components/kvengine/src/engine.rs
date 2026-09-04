@@ -173,14 +173,13 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
-        let txn_chunk_mgr = TxnChunkManager::new_with_io_rate_limiter(
+        let txn_chunk_mgr = TxnChunkManager::new(
             opts.local_dirs.iter().map(|dir| dir.join("txn")).collect(),
             fs.clone(),
             cache.clone(),
             Some(fd_cache.clone()),
             with_pool_size(opts.txn_file_worker_pool_size),
             TxnChunkManagerConfig::default(),
-            rate_limiter.clone(),
         );
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
         let (metas, files_in_blacklist) =

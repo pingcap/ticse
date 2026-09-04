@@ -456,9 +456,10 @@
 # hard-pending-compaction-bytes-limit = "1024GB"
 
 [storage.io-capacity]
-## Discover cloud-reported disk and instance I/O capacity. Automatic Low
-## replica-movement pacing uses sampled block-device I/O and an internal safety target;
-## all other I/O is observed but admitted immediately.
+## Discover cloud-reported sustained IOPS and throughput for mapped DATA volumes.
+## On Linux, automatic Low replica-movement pacing uses total block-device feedback
+## while a provider budget is installed; other I/O never waits. The sampler stays
+## dormant when no automatic budget is active.
 ## This setting requires a restart.
 # enabled = true
 

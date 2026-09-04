@@ -161,10 +161,6 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
             volumes.push(VolumeCapacity {
                 st_dev: device.st_dev,
                 volume_id,
-                volume_type: volume
-                    .volume_type()
-                    .map(|value| value.as_str().to_owned())
-                    .unwrap_or_default(),
                 storage_kind: VolumeStorageKind::CloudBlock,
                 baseline: IoCapacity::default(),
                 sustained,

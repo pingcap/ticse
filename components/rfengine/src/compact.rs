@@ -242,12 +242,15 @@ fn write_raft_log_file(
     }
     let mut file = File::create(filename)?;
     if let Some(rate_limiter) = &rate_limiter {
-        file_system::write_all_with_fixed_rate_limiter_and_sync_once(
+        let synced_size = file_system::write_all_with_fixed_rate_limiter(
             &mut file,
             &buf,
             rate_limiter,
             WRITE_RLOG_BATCH_SIZE,
         )?;
+        if synced_size < buf.len() {
+            file.sync_data()?;
+        }
     } else {
         file.write_all(&buf)?;
         file.sync_data()?;

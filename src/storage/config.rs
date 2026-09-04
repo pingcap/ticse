@@ -699,7 +699,9 @@ impl BlockCacheConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IoCapacityConfig {
-    /// Enables discovery and automatic Low pacing. Changes require a restart.
+    /// Enables provider discovery and automatic Low pacing. The local sampler
+    /// runs only while a provider-derived device budget is active. Changes
+    /// require a restart.
     pub enabled: bool,
     /// Fixed per-DATA-device Low IOPS used when provider capacity is
     /// unavailable.

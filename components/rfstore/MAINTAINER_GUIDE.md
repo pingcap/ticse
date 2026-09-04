@@ -689,14 +689,14 @@ Apply phase.
   and clear that state.
 - `handle_prepare_txn_file` prepares txn chunks and materializes a full
   `TxnFile` on the txn-chunk worker pool.
-- `PeerMsg::PrepareTxnFileResult` and `ApplyMsg::ResumeTxnFile` carry an
+- Async ChangeSet, commit-merge, and txn-file prepare results carry an
   in-memory `apply_generation` token in addition to peer/log identity.
 - Snapshot-ready re-registration bumps `Peer.apply_generation` before
-  enqueuing `ApplyMsg::Registration`, so async txn-file results from the old
+  enqueuing `ApplyMsg::Registration`, so async prepare results from the old
   applier lifetime can be identified later.
-- Generation validation happens only in the applier. Peer FSM still checks
-  `peer_id`, but it must not reject results by generation because the old
-  applier stays current until registration is actually applied.
+- Peer FSM checks `peer_id` and forwards the unhandled prepare `Result`.
+  Generation validation and result handling happen only in the applier because
+  the old applier stays current until registration is actually applied.
 - The applier keeps prepared txn files ordered by raft log index and prunes
   stale entries on snapshot jumps.
 - Re-registration and destroy may bulk-drop the old lifetime's txn-file

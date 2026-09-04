@@ -26,9 +26,13 @@ use cloud::{
         IO_CAPACITY_PROBE_TOTAL,
     },
 };
+#[cfg(any(target_os = "linux", test))]
+use file_system::DEVICE_IO_OBSERVATION_TTL;
 use file_system::{IoBudget, IoRateLimiter};
 use futures::{StreamExt, stream::FuturesUnordered};
 use rand::Rng;
+
+mod aws_ebs_metrics;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROVIDER_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,8 +43,9 @@ const MAX_CONSECUTIVE_UNUSABLE_REFRESHES: u8 = 6;
 const MAX_CONSECUTIVE_DEVICE_SAMPLE_FAILURES: u8 = 5;
 
 #[cfg(target_os = "linux")]
-// A 200 ms feedback loop, together with the limiter's 90% target, leaves
-// feedback headroom for I/O completed before the latest sample takes effect.
+// While provider-derived budgets are active, a 200 ms feedback loop, together
+// with the limiter's 90% target, leaves headroom for I/O completed before the
+// latest sample takes effect.
 const DEVICE_IO_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 #[cfg(target_os = "linux")]
 const SYSFS_BLOCK_ROOT: &str = "/sys/dev/block";
@@ -114,10 +119,10 @@ struct DeviceIoRate {
     stalled: bool,
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct DeviceIoTarget {
-    st_dev: u64,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DeviceIoSamplerState {
+    active: bool,
+    generation: u64,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -160,22 +165,9 @@ impl SamplingFailures {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn reconcile_device_targets(
-    known: &mut HashMap<u64, DeviceIoTarget>,
-    current: &[DeviceIoTarget],
-) -> HashSet<u64> {
-    let current = current
-        .iter()
-        .cloned()
-        .map(|target| (target.st_dev, target))
-        .collect::<HashMap<_, _>>();
-    let known_st_devs = known.keys().copied().collect::<HashSet<_>>();
-    let current_st_devs = current.keys().copied().collect::<HashSet<_>>();
-    let changed = known_st_devs
-        .symmetric_difference(&current_st_devs)
-        .copied()
-        .collect();
-    *known = current;
+fn reconcile_device_targets(known: &mut HashSet<u64>, current: &HashSet<u64>) -> HashSet<u64> {
+    let changed = known.symmetric_difference(current).copied().collect();
+    known.clone_from(current);
     changed
 }
 
@@ -279,31 +271,38 @@ pub fn spawn(
         return;
     }
     record_controller_state(fallback_state);
+    let (sampler_state_tx, sampler_state_rx) =
+        tokio::sync::watch::channel(DeviceIoSamplerState::default());
+    let (aws_ebs_metrics_state_tx, aws_ebs_metrics_state_rx) =
+        tokio::sync::watch::channel(aws_ebs_metrics::SamplerState::default());
     spawn_device_io_sampler(
         runtime,
         data_paths.clone(),
-        raft_paths.clone(),
         Arc::clone(&io_rate_limiter),
+        sampler_state_rx,
+    );
+    aws_ebs_metrics::spawn(
+        runtime,
+        Arc::clone(&io_rate_limiter),
+        aws_ebs_metrics_state_rx,
     );
     runtime.spawn(async move {
-        let mut budget_controller = DeviceBudgetController::new(io_rate_limiter, fallback_state);
+        let mut budget_controller = DeviceBudgetController::new(
+            io_rate_limiter,
+            fallback_state,
+            sampler_state_tx,
+            aws_ebs_metrics_state_tx,
+        );
         let mut provider: Option<(&'static str, Arc<dyn IoCapacityProvider>)> = None;
         loop {
             if provider.is_none() {
-                match tokio::time::timeout(PROBE_TIMEOUT, initialize_provider()).await {
-                    Ok(Ok(created)) => provider = Some(created),
-                    Ok(Err(error)) => {
+                match initialize_provider().await {
+                    Ok(created) => provider = Some(created),
+                    Err(error) => {
                         warn!("failed to initialize I/O capacity provider";
                             "provider" => "auto", "error" => ?error);
                         IO_CAPACITY_PROBE_TOTAL
                             .with_label_values(&["auto", "error", "initialize_exhausted"])
-                            .inc();
-                        wait_after_failure(&mut budget_controller).await;
-                        continue;
-                    }
-                    Err(_) => {
-                        IO_CAPACITY_PROBE_TOTAL
-                            .with_label_values(&["auto", "timeout", "initialize_exhausted"])
                             .inc();
                         wait_after_failure(&mut budget_controller).await;
                         continue;
@@ -346,8 +345,12 @@ pub fn spawn(
                             preserve_devices,
                             state,
                         } => {
+                            let aws_ebs_targets = aws_ebs_exceeded_targets(&snapshot, &budgets);
                             let applied =
                                 budget_controller.apply_complete(budgets, &preserve_devices, state);
+                            if applied {
+                                budget_controller.replace_aws_ebs_targets(aws_ebs_targets);
+                            }
                             if !applied {
                                 warn!("failed to install complete automatic I/O budgets";
                                     "provider" => snapshot.provider.as_str());
@@ -392,22 +395,16 @@ pub fn spawn(
 }
 
 #[cfg(target_os = "linux")]
-type DeviceIoSample = (DeviceIoTarget, io::Result<BlockIoCounters>);
+type DeviceIoSample = (u64, io::Result<BlockIoCounters>);
 #[cfg(target_os = "linux")]
-type DeviceIoSampleRound = cloud::Result<(Vec<DeviceIoTarget>, Vec<DeviceIoSample>, Instant)>;
+type DeviceIoSampleRound = cloud::Result<(HashSet<u64>, Vec<DeviceIoSample>, Instant)>;
 
 #[cfg(target_os = "linux")]
-fn discover_device_io_targets(
-    data_paths: &[PathBuf],
-    raft_paths: &[PathBuf],
-) -> cloud::Result<Vec<DeviceIoTarget>> {
-    let mut seen = HashSet::new();
-    let mut targets = Vec::new();
-    for path in data_paths.iter().chain(raft_paths) {
+fn discover_device_io_targets(data_paths: &[PathBuf]) -> cloud::Result<HashSet<u64>> {
+    let mut targets = HashSet::new();
+    for path in data_paths {
         let st_dev = std::fs::metadata(path)?.dev();
-        if seen.insert(st_dev) {
-            targets.push(DeviceIoTarget { st_dev });
-        }
+        targets.insert(st_dev);
     }
     Ok(targets)
 }
@@ -415,27 +412,28 @@ fn discover_device_io_targets(
 #[cfg(target_os = "linux")]
 fn spawn_device_io_sample_round(
     data_paths: Arc<Vec<PathBuf>>,
-    raft_paths: Arc<Vec<PathBuf>>,
 ) -> tokio::task::JoinHandle<DeviceIoSampleRound> {
     tokio::task::spawn_blocking(move || {
-        let current_targets =
-            discover_device_io_targets(data_paths.as_slice(), raft_paths.as_slice())?;
+        // Timestamp the start of the round so slow path resolution or a slow
+        // sysfs read makes every result conservatively old.
+        let observed_at = Instant::now();
+        let current_targets = discover_device_io_targets(data_paths.as_slice())?;
         let samples = current_targets
             .iter()
-            .cloned()
-            .map(|target| {
-                let sample = read_block_io_counters(target.st_dev, Path::new(SYSFS_BLOCK_ROOT));
-                (target, sample)
+            .copied()
+            .map(|st_dev| {
+                let sample = read_block_io_counters(st_dev, Path::new(SYSFS_BLOCK_ROOT));
+                (st_dev, sample)
             })
             .collect::<Vec<_>>();
-        Ok((current_targets, samples, Instant::now()))
+        Ok((current_targets, samples, observed_at))
     })
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn invalidate_known_device_samples(
     io_rate_limiter: &IoRateLimiter,
-    targets: &HashMap<u64, DeviceIoTarget>,
+    targets: &HashSet<u64>,
     failures: &mut SamplingFailures,
     previous: &mut HashMap<u64, (BlockIoCounters, Instant)>,
 ) {
@@ -445,7 +443,7 @@ fn invalidate_known_device_samples(
         .collect::<HashSet<_>>();
     failures.retain_budgeted(&budgeted_devices);
     let affected_devices = targets
-        .keys()
+        .iter()
         .copied()
         .chain(budgeted_devices.iter().copied())
         .collect::<HashSet<_>>();
@@ -460,28 +458,72 @@ fn invalidate_known_device_samples(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn discard_expired_device_io_sample_round(
+    io_rate_limiter: &IoRateLimiter,
+    targets: &HashSet<u64>,
+    failures: &mut SamplingFailures,
+    previous: &mut HashMap<u64, (BlockIoCounters, Instant)>,
+    observed_at: Instant,
+    now: Instant,
+) -> bool {
+    if now.saturating_duration_since(observed_at) < DEVICE_IO_OBSERVATION_TTL {
+        return false;
+    }
+    invalidate_known_device_samples(io_rate_limiter, targets, failures, previous);
+    true
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_device_io_sampler(
     runtime: &tokio::runtime::Runtime,
     data_paths: Vec<PathBuf>,
-    raft_paths: Vec<PathBuf>,
     io_rate_limiter: Arc<IoRateLimiter>,
+    mut sampler_state_rx: tokio::sync::watch::Receiver<DeviceIoSamplerState>,
 ) {
     runtime.spawn(async move {
         let data_paths = Arc::new(data_paths);
-        let raft_paths = Arc::new(raft_paths);
-        let mut targets = HashMap::<u64, DeviceIoTarget>::new();
+        let mut targets = HashSet::<u64>::new();
         let mut previous = HashMap::<u64, (BlockIoCounters, Instant)>::new();
         let mut rates = HashMap::<u64, DeviceIoRate>::new();
         let mut failures = SamplingFailures::default();
-        let mut pending_round: Option<tokio::task::JoinHandle<DeviceIoSampleRound>> = None;
+        let mut pending_round: Option<(u64, tokio::task::JoinHandle<DeviceIoSampleRound>)> = None;
         let mut interval = tokio::time::interval(DEVICE_IO_SAMPLE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sampler_unavailable = false;
+        let mut sampler_generation = None;
         loop {
-            interval.tick().await;
+            let sampler_state = *sampler_state_rx.borrow_and_update();
+            if sampler_generation != Some(sampler_state.generation) {
+                targets.clear();
+                previous.clear();
+                rates.clear();
+                failures = SamplingFailures::default();
+                sampler_unavailable = false;
+                sampler_generation = Some(sampler_state.generation);
+                interval.reset_immediately();
+            }
+            if !sampler_state.active {
+                if sampler_state_rx.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                changed = sampler_state_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                _ = interval.tick() => {}
+            }
+            if *sampler_state_rx.borrow() != sampler_state {
+                continue;
+            }
             let completed_round = match pending_round.as_ref() {
-                Some(round) if !round.is_finished() => {
+                Some((_, round)) if !round.is_finished() => {
                     if !sampler_unavailable {
                         warn!("I/O load sampling did not finish before the next interval");
                     }
@@ -497,22 +539,22 @@ fn spawn_device_io_sampler(
                 Some(_) => pending_round.take(),
                 None => None,
             };
-            pending_round = Some(spawn_device_io_sample_round(
-                Arc::clone(&data_paths),
-                Arc::clone(&raft_paths),
+            pending_round = Some((
+                sampler_state.generation,
+                spawn_device_io_sample_round(Arc::clone(&data_paths)),
             ));
-            let Some(round) = completed_round else {
+            let Some((round_generation, round)) = completed_round else {
                 continue;
             };
+            if round_generation != sampler_state.generation {
+                // A running spawn_blocking task cannot be cancelled. Keep at
+                // most that one task in flight, then ignore its old result.
+                let _ = round.await;
+                continue;
+            }
 
             let (current_targets, samples, observed_at) = match round.await {
-                Ok(Ok(round)) => {
-                    if sampler_unavailable {
-                        info!("I/O load sampling recovered");
-                    }
-                    sampler_unavailable = false;
-                    round
-                }
+                Ok(Ok(round)) => round,
                 Ok(Err(error)) => {
                     if !sampler_unavailable {
                         warn!("failed to resolve devices for the I/O load sampler";
@@ -541,11 +583,28 @@ fn spawn_device_io_sampler(
                     continue;
                 }
             };
+            let received_at = Instant::now();
+            if discard_expired_device_io_sample_round(
+                &io_rate_limiter,
+                &targets,
+                &mut failures,
+                &mut previous,
+                observed_at,
+                received_at,
+            ) {
+                if !sampler_unavailable {
+                    warn!("discarding expired block-device I/O sample round";
+                        "sample_age" => ?received_at.saturating_duration_since(observed_at));
+                }
+                sampler_unavailable = true;
+                rates.clear();
+                continue;
+            }
+            if sampler_unavailable {
+                info!("I/O load sampling recovered");
+            }
+            sampler_unavailable = false;
 
-            let current_st_devs = current_targets
-                .iter()
-                .map(|target| target.st_dev)
-                .collect::<HashSet<_>>();
             let budgeted_devices = io_rate_limiter
                 .devices_with_io_budget()
                 .into_iter()
@@ -554,7 +613,7 @@ fn spawn_device_io_sampler(
             for st_dev in reconcile_device_targets(&mut targets, &current_targets) {
                 previous.remove(&st_dev);
             }
-            for st_dev in budgeted_devices.difference(&current_st_devs).copied() {
+            for st_dev in budgeted_devices.difference(&current_targets).copied() {
                 let status = invalidate_device_sample(
                     &io_rate_limiter,
                     &budgeted_devices,
@@ -568,7 +627,7 @@ fn spawn_device_io_sampler(
             }
 
             rates.clear();
-            for (target, sample) in samples {
+            for (st_dev, sample) in samples {
                 let counters = match sample {
                     Ok(counters) => counters,
                     Err(error) => {
@@ -577,30 +636,25 @@ fn spawn_device_io_sampler(
                             &budgeted_devices,
                             &mut failures,
                             &mut previous,
-                            target.st_dev,
+                            st_dev,
                         );
                         if status.is_some_and(|status| status.first_failure) {
                             warn!("failed to sample local block-device I/O";
-                                "st_dev" => target.st_dev,
+                                "st_dev" => st_dev,
                                 "error" => ?error);
                         }
                         continue;
                     }
                 };
 
-                let previous_sample = previous.insert(target.st_dev, (counters, observed_at));
+                let previous_sample = previous.insert(st_dev, (counters, observed_at));
                 let Some((previous_counters, previous_at)) = previous_sample else {
                     // The initial counter is an expected warm-up baseline. A
                     // baseline rebuilt during recovery still has no valid rate,
                     // so it keeps the existing failure streak moving forward.
-                    if budgeted_devices.contains(&target.st_dev)
-                        && failures.devices.contains_key(&target.st_dev)
+                    if budgeted_devices.contains(&st_dev) && failures.devices.contains_key(&st_dev)
                     {
-                        record_device_feedback_failure(
-                            &io_rate_limiter,
-                            &mut failures,
-                            target.st_dev,
-                        );
+                        record_device_feedback_failure(&io_rate_limiter, &mut failures, st_dev);
                     }
                     continue;
                 };
@@ -613,18 +667,24 @@ fn spawn_device_io_sampler(
                         &budgeted_devices,
                         &mut failures,
                         &mut previous,
-                        target.st_dev,
+                        st_dev,
                     );
                     if status.is_some_and(|status| status.first_failure) {
                         warn!("discarding reset or invalid block-device I/O sample";
-                            "st_dev" => target.st_dev);
+                            "st_dev" => st_dev);
                     }
                     continue;
                 };
-                rates.insert(target.st_dev, rate);
+                rates.insert(st_dev, rate);
             }
 
-            submit_device_io_rates(&io_rate_limiter, &mut failures, &mut rates);
+            submit_device_io_rates(
+                &io_rate_limiter,
+                &mut failures,
+                &mut previous,
+                &mut rates,
+                observed_at,
+            );
         }
     });
 }
@@ -668,35 +728,56 @@ fn record_device_feedback_failure(
 fn submit_device_io_rates(
     io_rate_limiter: &IoRateLimiter,
     failures: &mut SamplingFailures,
+    previous: &mut HashMap<u64, (BlockIoCounters, Instant)>,
     rates: &mut HashMap<u64, DeviceIoRate>,
+    observed_at: Instant,
 ) {
+    let budgeted_devices = io_rate_limiter
+        .devices_with_io_budget()
+        .into_iter()
+        .collect::<HashSet<_>>();
     for (st_dev, rate) in rates.drain() {
-        if let Some(failure_count) = failures.recover(st_dev) {
-            info!("I/O load sampling recovered";
-                "st_dev" => st_dev,
-                "consecutive_failures" => failure_count);
-        }
-        io_rate_limiter.observe_device_io(
+        if io_rate_limiter.observe_device_io_at(
             st_dev,
             rate.iops_per_sec,
             rate.bytes_per_sec,
             rate.backlogged,
             rate.stalled,
-        );
+            observed_at,
+        ) {
+            if let Some(failure_count) = failures.recover(st_dev) {
+                info!("I/O load sampling recovered";
+                    "st_dev" => st_dev,
+                    "consecutive_failures" => failure_count);
+            }
+        } else {
+            let status = invalidate_device_sample(
+                io_rate_limiter,
+                &budgeted_devices,
+                failures,
+                previous,
+                st_dev,
+            );
+            if status.is_some_and(|status| status.first_failure) {
+                warn!("discarding expired block-device I/O rate";
+                    "st_dev" => st_dev,
+                    "sample_age" => ?Instant::now().saturating_duration_since(observed_at));
+            }
+        }
     }
-    let budgeted_devices = io_rate_limiter
+    let current_budgeted_devices = io_rate_limiter
         .devices_with_io_budget()
         .into_iter()
         .collect::<HashSet<_>>();
-    failures.retain_budgeted(&budgeted_devices);
+    failures.retain_budgeted(&current_budgeted_devices);
 }
 
 #[cfg(not(target_os = "linux"))]
 fn spawn_device_io_sampler(
     _runtime: &tokio::runtime::Runtime,
     _data_paths: Vec<PathBuf>,
-    _raft_paths: Vec<PathBuf>,
     _io_rate_limiter: Arc<IoRateLimiter>,
+    _sampler_state_rx: tokio::sync::watch::Receiver<DeviceIoSamplerState>,
 ) {
 }
 
@@ -853,8 +934,6 @@ fn record_probe_issues(snapshot: &IoCapacitySnapshot) {
 }
 
 fn record_snapshot(snapshot: &IoCapacitySnapshot, devices: &[LocalDevice]) {
-    debug!("derived complete per-device I/O budgets";
-        "budgets" => ?derive_device_budgets(snapshot, devices));
     clear_current_snapshot();
     let provider = snapshot.provider.as_str();
     for volume in &snapshot.volumes {
@@ -863,7 +942,7 @@ fn record_snapshot(snapshot: &IoCapacitySnapshot, devices: &[LocalDevice]) {
             ("sustained", &volume.sustained),
             ("burst", &volume.burst),
         ] {
-            record_capacity(provider, "volume", &volume.volume_id, tier, capacity);
+            record_capacity(provider, &volume.volume_id, tier, capacity);
         }
         if let Some(device) = devices.iter().find(|device| device.st_dev == volume.st_dev) {
             IO_CAPACITY_DEVICE_INFO
@@ -890,7 +969,6 @@ fn record_snapshot(snapshot: &IoCapacitySnapshot, devices: &[LocalDevice]) {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DeviceIoBudget {
     st_dev: u64,
-    role: LocalDeviceRole,
     iops_per_sec: u64,
     bytes_per_sec: u64,
 }
@@ -912,18 +990,38 @@ struct DeviceBudgetController {
     consecutive_unusable_refreshes: u8,
     state: IoCapacityControllerState,
     fallback_state: IoCapacityControllerState,
+    sampler_state_tx: tokio::sync::watch::Sender<DeviceIoSamplerState>,
+    aws_ebs_metrics_state_tx: tokio::sync::watch::Sender<aws_ebs_metrics::SamplerState>,
 }
 
 impl DeviceBudgetController {
-    fn new(io_rate_limiter: Arc<IoRateLimiter>, fallback_state: IoCapacityControllerState) -> Self {
-        record_controller_state(fallback_state);
+    fn new(
+        io_rate_limiter: Arc<IoRateLimiter>,
+        fallback_state: IoCapacityControllerState,
+        sampler_state_tx: tokio::sync::watch::Sender<DeviceIoSamplerState>,
+        aws_ebs_metrics_state_tx: tokio::sync::watch::Sender<aws_ebs_metrics::SamplerState>,
+    ) -> Self {
         Self {
             io_rate_limiter,
             active_devices: HashSet::new(),
             consecutive_unusable_refreshes: 0,
             state: fallback_state,
             fallback_state,
+            sampler_state_tx,
+            aws_ebs_metrics_state_tx,
         }
+    }
+
+    fn refresh_sampler_state(&self) {
+        let active = !self.active_devices.is_empty();
+        let current = *self.sampler_state_tx.borrow();
+        if current.active == active {
+            return;
+        }
+        self.sampler_state_tx.send_replace(DeviceIoSamplerState {
+            active,
+            generation: current.generation.wrapping_add(1),
+        });
     }
 
     fn set_state(&mut self, state: IoCapacityControllerState) {
@@ -931,6 +1029,22 @@ impl DeviceBudgetController {
             self.state = state;
             record_controller_state(state);
         }
+    }
+
+    fn replace_aws_ebs_targets(&self, mut targets: HashMap<String, u64>) {
+        let target_devices = targets.values().copied().collect::<HashSet<_>>();
+        if !targets.is_empty() && target_devices != self.active_devices {
+            warn!("AWS EBS exceeded-metrics mapping does not match active DATA budgets";
+                "target_devices" => ?target_devices,
+                "active_devices" => ?self.active_devices);
+            targets.clear();
+        }
+        let current = self.aws_ebs_metrics_state_tx.borrow().clone();
+        if current.as_ref() == &targets {
+            return;
+        }
+        self.aws_ebs_metrics_state_tx
+            .send_replace(Arc::new(targets));
     }
 
     fn apply_complete(
@@ -949,7 +1063,6 @@ impl DeviceBudgetController {
         );
         let next_devices = device_budgets
             .iter()
-            .filter(|budget| budget.role != LocalDeviceRole::Raft)
             .map(|budget| budget.st_dev)
             .collect::<HashSet<_>>();
         if !preserve_devices.is_empty()
@@ -959,9 +1072,7 @@ impl DeviceBudgetController {
         }
         let Some(budgets) = device_budgets
             .iter()
-            .filter(|budget| {
-                budget.role != LocalDeviceRole::Raft && !preserve_devices.contains(&budget.st_dev)
-            })
+            .filter(|budget| !preserve_devices.contains(&budget.st_dev))
             .map(|budget| {
                 Some((
                     budget.st_dev,
@@ -973,14 +1084,13 @@ impl DeviceBudgetController {
             return false;
         };
         for (st_dev, budget) in budgets {
-            if !self.io_rate_limiter.set_device_io_budget(st_dev, budget) {
-                return false;
-            }
+            self.io_rate_limiter.set_device_io_budget(st_dev, budget);
         }
         for st_dev in self.active_devices.difference(&next_devices) {
             self.io_rate_limiter.clear_device_io_budget(*st_dev);
         }
         self.active_devices = next_devices;
+        self.refresh_sampler_state();
         self.consecutive_unusable_refreshes = 0;
         self.set_state(state);
         info!("automatic per-device I/O budgets refreshed";
@@ -1006,6 +1116,8 @@ impl DeviceBudgetController {
         for st_dev in self.active_devices.drain() {
             self.io_rate_limiter.clear_device_io_budget(st_dev);
         }
+        self.replace_aws_ebs_targets(HashMap::new());
+        self.refresh_sampler_state();
         let failure_count = self.consecutive_unusable_refreshes;
         self.consecutive_unusable_refreshes = 0;
         self.set_state(self.fallback_state);
@@ -1013,6 +1125,28 @@ impl DeviceBudgetController {
             "consecutive_unusable_refreshes" => failure_count,
             "fallback" => self.fallback_state.as_str());
     }
+}
+
+fn aws_ebs_exceeded_targets(
+    snapshot: &IoCapacitySnapshot,
+    budgets: &[DeviceIoBudget],
+) -> HashMap<String, u64> {
+    if snapshot.provider != "aws" {
+        return HashMap::new();
+    }
+    let budgeted_devices = budgets
+        .iter()
+        .map(|budget| budget.st_dev)
+        .collect::<HashSet<_>>();
+    snapshot
+        .volumes
+        .iter()
+        .filter(|volume| {
+            volume.storage_kind == VolumeStorageKind::CloudBlock
+                && budgeted_devices.contains(&volume.st_dev)
+        })
+        .map(|volume| (volume.volume_id.clone(), volume.st_dev))
+        .collect()
 }
 
 fn classify_device_budget_refresh(
@@ -1042,9 +1176,7 @@ fn classify_device_budget_refresh(
         .collect::<HashSet<_>>();
     let preserve_devices = budgets
         .iter()
-        .filter(|budget| {
-            budget.role != LocalDeviceRole::Raft && state_only_devices.contains(&budget.st_dev)
-        })
+        .filter(|budget| state_only_devices.contains(&budget.st_dev))
         .map(|budget| budget.st_dev)
         .collect();
     let state = if snapshot.modification_in_progress() {
@@ -1063,13 +1195,25 @@ fn derive_complete_device_budgets(
     snapshot: &IoCapacitySnapshot,
     devices: &[LocalDevice],
 ) -> Option<Vec<DeviceIoBudget>> {
+    let mut known_devices = HashSet::new();
+    let mut data_devices = HashSet::new();
+    for device in devices {
+        known_devices.insert(device.st_dev);
+        if device.role != LocalDeviceRole::Raft {
+            data_devices.insert(device.st_dev);
+        }
+    }
     let mut volume_devices = HashMap::new();
     let mut device_volumes = HashMap::new();
-    for volume in snapshot
-        .volumes
-        .iter()
-        .filter(|volume| volume.storage_kind == VolumeStorageKind::CloudBlock)
-    {
+    let mut observed_data_devices = HashSet::new();
+    let mut budgets = Vec::new();
+    for volume in &snapshot.volumes {
+        if data_devices.contains(&volume.st_dev) {
+            observed_data_devices.insert(volume.st_dev);
+        }
+        if volume.storage_kind != VolumeStorageKind::CloudBlock {
+            continue;
+        }
         let volume_id = volume.volume_id.trim();
         if volume_id.is_empty()
             || volume_devices.insert(volume_id, volume.st_dev).is_some()
@@ -1077,59 +1221,30 @@ fn derive_complete_device_budgets(
         {
             return None;
         }
+        if !data_devices.contains(&volume.st_dev) {
+            if !known_devices.contains(&volume.st_dev) {
+                return None;
+            }
+            continue;
+        }
+        let (iops_per_sec, bytes_per_sec) = budget_capacity(volume);
+        let (Some(iops_per_sec), Some(bytes_per_sec)) = (iops_per_sec, bytes_per_sec) else {
+            return None;
+        };
+        if iops_per_sec == 0 || bytes_per_sec == 0 {
+            return None;
+        }
+        budgets.push(DeviceIoBudget {
+            st_dev: volume.st_dev,
+            iops_per_sec,
+            bytes_per_sec,
+        });
     }
-    let observed_devices = snapshot
-        .volumes
-        .iter()
-        .map(|volume| volume.st_dev)
-        .collect::<HashSet<_>>();
-    if devices
-        .iter()
-        .any(|device| !observed_devices.contains(&device.st_dev))
-    {
+    if observed_data_devices != data_devices {
         return None;
     }
-    let expected = snapshot
-        .volumes
-        .iter()
-        .filter(|volume| volume.storage_kind == VolumeStorageKind::CloudBlock)
-        .count();
-    let budgets = derive_device_budgets(snapshot, devices);
-    if budgets.len() != expected {
-        return None;
-    }
-    Some(budgets)
-}
-
-/// Derives independent per-device sustained budgets. Instance-wide capacity is
-/// recorded for observability but does not affect admission.
-fn derive_device_budgets(
-    snapshot: &IoCapacitySnapshot,
-    devices: &[LocalDevice],
-) -> Vec<DeviceIoBudget> {
-    let roles = devices
-        .iter()
-        .map(|device| (device.st_dev, device.role))
-        .collect::<HashMap<_, _>>();
-    let mut budgets = snapshot
-        .volumes
-        .iter()
-        .filter(|volume| volume.storage_kind == VolumeStorageKind::CloudBlock)
-        .filter_map(|volume| {
-            let (iops_per_sec, bytes_per_sec) = budget_capacity(volume);
-            let iops_per_sec = iops_per_sec?;
-            let bytes_per_sec = bytes_per_sec?;
-            let role = *roles.get(&volume.st_dev)?;
-            (iops_per_sec > 0 && bytes_per_sec > 0).then_some(DeviceIoBudget {
-                st_dev: volume.st_dev,
-                role,
-                iops_per_sec,
-                bytes_per_sec,
-            })
-        })
-        .collect::<Vec<_>>();
     budgets.sort_unstable_by_key(|budget| budget.st_dev);
-    budgets
+    Some(budgets)
 }
 
 fn budget_capacity(volume: &VolumeCapacity) -> (Option<u64>, Option<u64>) {
@@ -1165,7 +1280,7 @@ fn min_known_capacity(original: Option<u64>, target: Option<u64>) -> Option<u64>
     Some(original?.min(target?))
 }
 
-fn record_capacity(provider: &str, scope: &str, resource: &str, tier: &str, capacity: &IoCapacity) {
+fn record_capacity(provider: &str, resource: &str, tier: &str, capacity: &IoCapacity) {
     for (direction, value) in [
         ("aggregate", capacity.bytes_per_sec.aggregate),
         ("read", capacity.bytes_per_sec.read),
@@ -1173,7 +1288,7 @@ fn record_capacity(provider: &str, scope: &str, resource: &str, tier: &str, capa
     ] {
         if let Some(value) = value {
             IO_CAPACITY_BYTES_PER_SECOND
-                .with_label_values(&[provider, scope, resource, tier, direction])
+                .with_label_values(&[provider, resource, tier, direction])
                 .set(value as i64);
         }
     }
@@ -1184,7 +1299,7 @@ fn record_capacity(provider: &str, scope: &str, resource: &str, tier: &str, capa
     ] {
         if let Some(value) = value {
             IO_CAPACITY_IOPS
-                .with_label_values(&[provider, scope, resource, tier, direction])
+                .with_label_values(&[provider, resource, tier, direction])
                 .set(value as i64);
         }
     }
@@ -1198,6 +1313,34 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    fn test_budget_controller(
+        limiter: Arc<IoRateLimiter>,
+        fallback_state: IoCapacityControllerState,
+    ) -> DeviceBudgetController {
+        let (sampler_state_tx, _) = tokio::sync::watch::channel(DeviceIoSamplerState::default());
+        let (aws_ebs_metrics_state_tx, _) =
+            tokio::sync::watch::channel(aws_ebs_metrics::SamplerState::default());
+        DeviceBudgetController::new(
+            limiter,
+            fallback_state,
+            sampler_state_tx,
+            aws_ebs_metrics_state_tx,
+        )
+    }
+
+    fn zero_block_io_counters() -> BlockIoCounters {
+        BlockIoCounters {
+            read_ios: 0,
+            read_sectors: 0,
+            write_ios: 0,
+            write_sectors: 0,
+            in_flight: 0,
+            discard_ios: 0,
+            discard_sectors: 0,
+            flush_ios: 0,
+        }
+    }
 
     #[test]
     fn provider_registry_has_unique_names() {
@@ -1353,10 +1496,10 @@ mod tests {
     #[test]
     fn budgeted_device_falls_back_before_first_sample_and_recovers() {
         let limiter = IoRateLimiter::new_for_test();
-        assert!(limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap()));
+        limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap());
         let mut failures = SamplingFailures::default();
         let mut previous = HashMap::new();
-        let targets = HashMap::new();
+        let targets = HashSet::new();
 
         for expected_failures in 1..=MAX_CONSECUTIVE_DEVICE_SAMPLE_FAILURES {
             invalidate_known_device_samples(&limiter, &targets, &mut failures, &mut previous);
@@ -1372,17 +1515,98 @@ mod tests {
                 stalled: false,
             },
         )]);
-        submit_device_io_rates(&limiter, &mut failures, &mut rates);
+        submit_device_io_rates(
+            &limiter,
+            &mut failures,
+            &mut previous,
+            &mut rates,
+            Instant::now(),
+        );
+        assert!(!failures.devices.contains_key(&7));
+    }
+
+    #[test]
+    fn expired_sample_round_is_discarded_and_failure_counted() {
+        let limiter = IoRateLimiter::new_for_test();
+        limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap());
+        let targets = HashSet::from([7]);
+        let now = Instant::now();
+        let counters = zero_block_io_counters();
+        let mut previous = HashMap::from([(7, (counters, now))]);
+        let mut failures = SamplingFailures::default();
+        let still_fresh_at = now
+            .checked_sub(DEVICE_IO_OBSERVATION_TTL - Duration::from_nanos(1))
+            .unwrap();
+
+        assert!(!discard_expired_device_io_sample_round(
+            &limiter,
+            &targets,
+            &mut failures,
+            &mut previous,
+            still_fresh_at,
+            now,
+        ));
+        assert!(previous.contains_key(&7));
+        assert!(failures.devices.is_empty());
+
+        let expired_at = now.checked_sub(DEVICE_IO_OBSERVATION_TTL).unwrap();
+        assert!(discard_expired_device_io_sample_round(
+            &limiter,
+            &targets,
+            &mut failures,
+            &mut previous,
+            expired_at,
+            now,
+        ));
+        assert!(!previous.contains_key(&7));
+        assert_eq!(failures.devices[&7], 1);
+    }
+
+    #[test]
+    fn expired_rate_submission_does_not_recover_sampling_failure() {
+        let limiter = IoRateLimiter::new_for_test();
+        limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap());
+        let mut failures = SamplingFailures::default();
+        failures.record(7);
+        let now = Instant::now();
+        let mut previous = HashMap::from([(7, (zero_block_io_counters(), now))]);
+        let rate = DeviceIoRate {
+            iops_per_sec: 10,
+            bytes_per_sec: 100,
+            backlogged: false,
+            stalled: false,
+        };
+        let mut rates = HashMap::from([(7, rate)]);
+        let expired_at = now.checked_sub(DEVICE_IO_OBSERVATION_TTL).unwrap();
+
+        submit_device_io_rates(
+            &limiter,
+            &mut failures,
+            &mut previous,
+            &mut rates,
+            expired_at,
+        );
+        assert_eq!(failures.devices[&7], 2);
+        assert!(!previous.contains_key(&7));
+
+        rates.insert(7, rate);
+        submit_device_io_rates(
+            &limiter,
+            &mut failures,
+            &mut previous,
+            &mut rates,
+            Instant::now(),
+        );
         assert!(!failures.devices.contains_key(&7));
     }
 
     #[test]
     fn clearing_budget_resets_sampling_failure_count() {
         let limiter = IoRateLimiter::new_for_test();
-        assert!(limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap()));
+        limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap());
         let mut failures = SamplingFailures::default();
         let mut previous = HashMap::new();
-        let targets = HashMap::new();
+        let targets = HashSet::new();
 
         invalidate_known_device_samples(&limiter, &targets, &mut failures, &mut previous);
         assert_eq!(failures.devices[&7], 1);
@@ -1390,26 +1614,17 @@ mod tests {
         invalidate_known_device_samples(&limiter, &targets, &mut failures, &mut previous);
         assert!(failures.devices.is_empty());
 
-        assert!(limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap()));
+        limiter.set_device_io_budget(7, IoBudget::new(100, 1_000).unwrap());
         invalidate_known_device_samples(&limiter, &targets, &mut failures, &mut previous);
         assert_eq!(failures.devices[&7], 1);
     }
 
     #[test]
     fn target_reconciliation_uses_only_stable_device_identity() {
-        let mut known = HashMap::from([
-            (1, DeviceIoTarget { st_dev: 1 }),
-            (2, DeviceIoTarget { st_dev: 2 }),
-        ]);
-        let changed = reconcile_device_targets(
-            &mut known,
-            &[DeviceIoTarget { st_dev: 1 }, DeviceIoTarget { st_dev: 3 }],
-        );
+        let mut known = HashSet::from([1, 2]);
+        let changed = reconcile_device_targets(&mut known, &HashSet::from([1, 3]));
         assert_eq!(changed, HashSet::from([2, 3]));
-        assert_eq!(
-            known.keys().copied().collect::<HashSet<_>>(),
-            HashSet::from([1, 3])
-        );
+        assert_eq!(known, HashSet::from([1, 3]));
     }
 
     #[test]
@@ -1457,18 +1672,128 @@ mod tests {
             Some(vec![
                 DeviceIoBudget {
                     st_dev: 1,
-                    role: LocalDeviceRole::Data,
                     iops_per_sec: 100,
                     bytes_per_sec: 100,
                 },
                 DeviceIoBudget {
                     st_dev: 2,
-                    role: LocalDeviceRole::Data,
                     iops_per_sec: 100,
                     bytes_per_sec: 100,
                 },
             ])
         );
+    }
+
+    #[test]
+    fn aws_exceeded_targets_include_only_budgeted_data_volumes() {
+        let mut snapshot = capacity_snapshot(vec![
+            volume(7, Some(1_000), Some(10_000)),
+            volume(8, Some(2_000), Some(20_000)),
+        ]);
+        snapshot.provider = "aws".to_owned();
+        let devices = [
+            local_device_with_role(7, LocalDeviceRole::Raft),
+            local_device_with_role(8, LocalDeviceRole::DataAndRaft),
+        ];
+        let budgets = derive_complete_device_budgets(&snapshot, &devices).unwrap();
+
+        assert_eq!(
+            aws_ebs_exceeded_targets(&snapshot, &budgets),
+            HashMap::from([("vol-8".to_owned(), 8)])
+        );
+
+        snapshot.provider = "aliyun".to_owned();
+        assert!(aws_ebs_exceeded_targets(&snapshot, &budgets).is_empty());
+    }
+
+    #[test]
+    fn raft_only_non_cloud_device_does_not_invalidate_data_plan() {
+        let data_volume = volume(8, Some(2_000), Some(20_000));
+        let mut local_raft = volume(7, None, None);
+        local_raft.storage_kind = VolumeStorageKind::Local;
+        let devices = [
+            local_device_with_role(7, LocalDeviceRole::Raft),
+            local_device(8),
+        ];
+        let expected = Some(vec![DeviceIoBudget {
+            st_dev: 8,
+            iops_per_sec: 2_000,
+            bytes_per_sec: 20_000,
+        }]);
+
+        assert_eq!(
+            derive_complete_device_budgets(&capacity_snapshot(vec![data_volume.clone()]), &devices),
+            expected
+        );
+        assert_eq!(
+            derive_complete_device_budgets(
+                &capacity_snapshot(vec![local_raft, data_volume]),
+                &devices,
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn incomplete_raft_only_cloud_budget_does_not_invalidate_data_plan() {
+        let snapshot = capacity_snapshot(vec![
+            volume(7, Some(1_000), None),
+            volume(8, Some(2_000), Some(20_000)),
+        ]);
+
+        assert_eq!(
+            derive_complete_device_budgets(
+                &snapshot,
+                &[
+                    local_device_with_role(7, LocalDeviceRole::Raft),
+                    local_device(8),
+                ],
+            ),
+            Some(vec![DeviceIoBudget {
+                st_dev: 8,
+                iops_per_sec: 2_000,
+                bytes_per_sec: 20_000,
+            }])
+        );
+    }
+
+    #[test]
+    fn incomplete_shared_data_and_raft_budget_is_rejected() {
+        let snapshot = capacity_snapshot(vec![volume(7, Some(1_000), None)]);
+
+        assert!(
+            derive_complete_device_budgets(
+                &snapshot,
+                &[local_device_with_role(7, LocalDeviceRole::DataAndRaft)],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn observed_local_data_does_not_require_cloud_budget() {
+        let mut local_data = volume(7, None, None);
+        local_data.storage_kind = VolumeStorageKind::Local;
+        let snapshot = capacity_snapshot(vec![local_data, volume(8, Some(2_000), Some(20_000))]);
+
+        assert_eq!(
+            derive_complete_device_budgets(&snapshot, &[local_device(7), local_device(8)]),
+            Some(vec![DeviceIoBudget {
+                st_dev: 8,
+                iops_per_sec: 2_000,
+                bytes_per_sec: 20_000,
+            }])
+        );
+    }
+
+    #[test]
+    fn unexpected_cloud_volume_is_rejected() {
+        let snapshot = capacity_snapshot(vec![
+            volume(7, Some(1_000), Some(10_000)),
+            volume(99, Some(2_000), Some(20_000)),
+        ]);
+
+        assert!(derive_complete_device_budgets(&snapshot, &[local_device(7)]).is_none());
     }
 
     #[test]
@@ -1490,7 +1815,6 @@ mod tests {
                 DeviceBudgetRefresh::Apply {
                     budgets: vec![DeviceIoBudget {
                         st_dev: 1,
-                        role: LocalDeviceRole::Data,
                         iops_per_sec: 6_000,
                         bytes_per_sec: 300,
                     }],
@@ -1538,7 +1862,6 @@ mod tests {
                 DeviceBudgetRefresh::Apply {
                     budgets: vec![DeviceIoBudget {
                         st_dev: 1,
-                        role: LocalDeviceRole::Data,
                         iops_per_sec: expected_iops,
                         bytes_per_sec: expected_bytes,
                     }],
@@ -1559,13 +1882,11 @@ mod tests {
         let transition_budgets = vec![
             DeviceIoBudget {
                 st_dev: 7,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 1_000,
                 bytes_per_sec: 1_000,
             },
             DeviceIoBudget {
                 st_dev: 8,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 2_000,
                 bytes_per_sec: 2_000,
             },
@@ -1581,18 +1902,16 @@ mod tests {
 
         let limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut controller =
-            DeviceBudgetController::new(limiter, IoCapacityControllerState::Unrestricted);
+            test_budget_controller(limiter, IoCapacityControllerState::Unrestricted);
         assert!(controller.apply_complete(
             vec![
                 DeviceIoBudget {
                     st_dev: 7,
-                    role: LocalDeviceRole::Data,
                     iops_per_sec: 3_000,
                     bytes_per_sec: 125 * 1024 * 1024,
                 },
                 DeviceIoBudget {
                     st_dev: 8,
-                    role: LocalDeviceRole::Data,
                     iops_per_sec: 4_000,
                     bytes_per_sec: 250 * 1024 * 1024,
                 },
@@ -1643,20 +1962,11 @@ mod tests {
                 ]
             ),
             DeviceBudgetRefresh::Apply {
-                budgets: vec![
-                    DeviceIoBudget {
-                        st_dev: 7,
-                        role: LocalDeviceRole::Raft,
-                        iops_per_sec: 1_000,
-                        bytes_per_sec: 1_000,
-                    },
-                    DeviceIoBudget {
-                        st_dev: 8,
-                        role: LocalDeviceRole::Data,
-                        iops_per_sec: 2_000,
-                        bytes_per_sec: 2_000,
-                    },
-                ],
+                budgets: vec![DeviceIoBudget {
+                    st_dev: 8,
+                    iops_per_sec: 2_000,
+                    bytes_per_sec: 2_000,
+                }],
                 preserve_devices: HashSet::new(),
                 state: IoCapacityControllerState::ProviderTransition,
             }
@@ -1670,12 +1980,11 @@ mod tests {
             IoCapacityControllerState::Unrestricted,
         ] {
             let limiter = Arc::new(IoRateLimiter::new_for_test());
-            let mut controller = DeviceBudgetController::new(limiter, fallback);
+            let mut controller = test_budget_controller(limiter, fallback);
 
             assert!(!controller.apply_complete(
                 vec![DeviceIoBudget {
                     st_dev: 7,
-                    role: LocalDeviceRole::Data,
                     iops_per_sec: 1_000,
                     bytes_per_sec: 1_000,
                 }],
@@ -1693,11 +2002,10 @@ mod tests {
     fn state_only_transition_with_remapped_device_uses_lkg() {
         let limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut controller =
-            DeviceBudgetController::new(limiter, IoCapacityControllerState::Unrestricted);
+            test_budget_controller(limiter, IoCapacityControllerState::Unrestricted);
         assert!(controller.apply_complete(
             vec![DeviceIoBudget {
                 st_dev: 7,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 3_000,
                 bytes_per_sec: 125 * 1024 * 1024,
             }],
@@ -1708,7 +2016,6 @@ mod tests {
         assert!(!controller.apply_complete(
             vec![DeviceIoBudget {
                 st_dev: 8,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 1_000,
                 bytes_per_sec: 1_000,
             }],
@@ -1730,11 +2037,10 @@ mod tests {
     fn sixth_unusable_refresh_after_transition_expires_lkg() {
         let limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut controller =
-            DeviceBudgetController::new(limiter, IoCapacityControllerState::Unrestricted);
+            test_budget_controller(limiter, IoCapacityControllerState::Unrestricted);
         assert!(controller.apply_complete(
             vec![DeviceIoBudget {
                 st_dev: 7,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 3_000,
                 bytes_per_sec: 125 * 1024 * 1024,
             }],
@@ -1744,7 +2050,6 @@ mod tests {
         assert!(controller.apply_complete(
             vec![DeviceIoBudget {
                 st_dev: 7,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 1_000,
                 bytes_per_sec: 1_000,
             }],
@@ -1772,11 +2077,10 @@ mod tests {
     fn expired_lkg_does_not_revive_state_only_transition_budget() {
         let limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut controller =
-            DeviceBudgetController::new(limiter, IoCapacityControllerState::Unrestricted);
+            test_budget_controller(limiter, IoCapacityControllerState::Unrestricted);
         assert!(controller.apply_complete(
             vec![DeviceIoBudget {
                 st_dev: 7,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 3_000,
                 bytes_per_sec: 125 * 1024 * 1024,
             }],
@@ -1790,7 +2094,6 @@ mod tests {
         assert!(!controller.apply_complete(
             vec![DeviceIoBudget {
                 st_dev: 7,
-                role: LocalDeviceRole::Data,
                 iops_per_sec: 1_000,
                 bytes_per_sec: 1_000,
             }],
@@ -1830,7 +2133,6 @@ mod tests {
             DeviceBudgetRefresh::Apply {
                 budgets: vec![DeviceIoBudget {
                     st_dev: 1,
-                    role: LocalDeviceRole::Data,
                     iops_per_sec: 100,
                     bytes_per_sec: 100,
                 }],
@@ -1850,6 +2152,18 @@ mod tests {
         assert!(
             derive_complete_device_budgets(&snapshot, &[local_device(1), local_device(2)])
                 .is_none()
+        );
+        // A DATA/RAFT identity collision can indicate two aliases of one
+        // physical cloud volume, so it remains fail-closed.
+        assert!(
+            derive_complete_device_budgets(
+                &snapshot,
+                &[
+                    local_device_with_role(1, LocalDeviceRole::Raft),
+                    local_device(2),
+                ],
+            )
+            .is_none()
         );
     }
 
@@ -1887,15 +2201,6 @@ mod tests {
             volume(2, Some(100), Some(100)),
         ]);
 
-        assert_eq!(
-            derive_device_budgets(&snapshot, &[local_device(1), local_device(2)]),
-            vec![DeviceIoBudget {
-                st_dev: 2,
-                role: LocalDeviceRole::Data,
-                iops_per_sec: 100,
-                bytes_per_sec: 100,
-            }]
-        );
         assert!(
             derive_complete_device_budgets(&snapshot, &[local_device(1), local_device(2)])
                 .is_none()
@@ -1905,15 +2210,13 @@ mod tests {
     #[test]
     fn complete_budget_refresh_uses_lkg_then_falls_back_after_six_failures() {
         let limiter = Arc::new(IoRateLimiter::new_for_test());
-        let mut controller =
-            DeviceBudgetController::new(limiter, IoCapacityControllerState::Manual);
+        let mut controller = test_budget_controller(limiter, IoCapacityControllerState::Manual);
         controller.retain_after_unusable_refresh();
         assert_eq!(controller.state, IoCapacityControllerState::Manual);
         assert_eq!(controller.consecutive_unusable_refreshes, 0);
 
         let budgets = vec![DeviceIoBudget {
             st_dev: 7,
-            role: LocalDeviceRole::Data,
             iops_per_sec: 3_000,
             bytes_per_sec: 125 * 1024 * 1024,
         }];
@@ -1952,6 +2255,74 @@ mod tests {
     }
 
     #[test]
+    fn sampler_follows_automatic_budget_lifetime() {
+        let limiter = Arc::new(IoRateLimiter::new_for_test());
+        let (sampler_state_tx, mut sampler_state_rx) =
+            tokio::sync::watch::channel(DeviceIoSamplerState::default());
+        let (aws_ebs_metrics_state_tx, mut aws_ebs_metrics_state_rx) =
+            tokio::sync::watch::channel(aws_ebs_metrics::SamplerState::default());
+        let mut controller = DeviceBudgetController::new(
+            limiter,
+            IoCapacityControllerState::Manual,
+            sampler_state_tx,
+            aws_ebs_metrics_state_tx,
+        );
+        let budgets = vec![DeviceIoBudget {
+            st_dev: 7,
+            iops_per_sec: 3_000,
+            bytes_per_sec: 125 * 1024 * 1024,
+        }];
+
+        assert!(!sampler_state_rx.borrow().active);
+        assert!(controller.apply_complete(
+            budgets.clone(),
+            &HashSet::new(),
+            IoCapacityControllerState::ProviderFresh,
+        ));
+        assert!(sampler_state_rx.has_changed().unwrap());
+        assert_eq!(
+            *sampler_state_rx.borrow_and_update(),
+            DeviceIoSamplerState {
+                active: true,
+                generation: 1,
+            }
+        );
+        controller.replace_aws_ebs_targets(HashMap::from([("vol-7".to_owned(), 7)]));
+        assert_eq!(
+            aws_ebs_metrics_state_rx.borrow_and_update().as_ref(),
+            &HashMap::from([("vol-7".to_owned(), 7)])
+        );
+
+        for _ in 1..MAX_CONSECUTIVE_UNUSABLE_REFRESHES {
+            controller.retain_after_unusable_refresh();
+        }
+        assert!(!sampler_state_rx.has_changed().unwrap());
+        assert!(!aws_ebs_metrics_state_rx.has_changed().unwrap());
+        controller.retain_after_unusable_refresh();
+        assert_eq!(
+            *sampler_state_rx.borrow_and_update(),
+            DeviceIoSamplerState {
+                active: false,
+                generation: 2,
+            }
+        );
+        assert!(aws_ebs_metrics_state_rx.borrow_and_update().is_empty());
+
+        assert!(controller.apply_complete(
+            budgets,
+            &HashSet::new(),
+            IoCapacityControllerState::ProviderFresh,
+        ));
+        assert_eq!(
+            *sampler_state_rx.borrow_and_update(),
+            DeviceIoSamplerState {
+                active: true,
+                generation: 3,
+            }
+        );
+    }
+
+    #[test]
     fn capacity_controller_state_has_fixed_metric_values() {
         assert_eq!(
             IoCapacityControllerState::ALL.map(IoCapacityControllerState::as_str),
@@ -1980,7 +2351,7 @@ mod tests {
             IoCapacityControllerState::Unrestricted,
         ] {
             let limiter = Arc::new(IoRateLimiter::new_for_test());
-            let mut controller = DeviceBudgetController::new(limiter, fallback);
+            let mut controller = test_budget_controller(limiter, fallback);
 
             for _ in 0..=MAX_CONSECUTIVE_UNUSABLE_REFRESHES {
                 controller.retain_after_unusable_refresh();
@@ -2018,7 +2389,6 @@ mod tests {
         VolumeCapacity {
             st_dev,
             volume_id: format!("vol-{st_dev}"),
-            volume_type: "test".to_owned(),
             storage_kind: VolumeStorageKind::CloudBlock,
             baseline: IoCapacity::default(),
             sustained: aggregate_capacity(iops, bytes),

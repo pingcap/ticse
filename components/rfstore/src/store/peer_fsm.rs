@@ -795,11 +795,20 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::Persisted(ready) => {
                     self.on_persisted(ready);
                 }
-                PeerMsg::PrepareChangeSetResult(res, peer_id) => {
-                    self.on_prepared_change_set(res, peer_id);
+                PeerMsg::PrepareChangeSetResult {
+                    result,
+                    peer_id,
+                    apply_generation,
+                } => {
+                    self.on_prepared_change_set(result, peer_id, apply_generation);
                 }
-                PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
-                    self.on_prepared_commit_merge(res, commit_index);
+                PeerMsg::PrepareCommitMergeResult {
+                    result,
+                    commit_index,
+                    peer_id,
+                    apply_generation,
+                } => {
+                    self.on_prepared_commit_merge(result, commit_index, peer_id, apply_generation);
                 }
                 PeerMsg::PrepareTxnFileResult {
                     entry_index,
@@ -3459,16 +3468,10 @@ impl<'a> PeerMsgHandler<'a> {
 
     pub(crate) fn on_prepared_change_set(
         &mut self,
-        res: kvengine::Result<kvengine::ChangeSet>,
+        result: kvengine::Result<kvengine::ChangeSet>,
         peer_id: u64,
+        apply_generation: u64,
     ) {
-        let change_set = match res {
-            Ok(change_set) => change_set,
-            Err(err) => {
-                // TODO(x): properly handle this error.
-                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
-            }
-        };
         // If peer_msg is from a stale peer, ignore it. prepare_change_set in kvengine
         // will be return empty change set if old peer has be destroyed.
         if peer_id != self.peer_id() {
@@ -3480,27 +3483,34 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.ctx
-            .apply_msgs
-            .msgs
-            .push(ApplyMsg::ApplyChangeSet(change_set));
+        self.ctx.apply_msgs.msgs.push(ApplyMsg::ApplyChangeSet {
+            result,
+            apply_generation,
+        });
     }
 
     pub(crate) fn on_prepared_commit_merge(
         &mut self,
-        res: kvengine::Result<kvengine::ChangeSet>,
+        result: kvengine::Result<kvengine::ChangeSet>,
         commit_index: u64,
+        peer_id: u64,
+        apply_generation: u64,
     ) {
-        let change_set = match res {
-            Ok(change_set) => change_set,
-            Err(err) => {
-                // TODO(x): properly handle this error.
-                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
-            }
-        };
+        // Ignore peer_msg from a stale peer.
+        if peer_id != self.peer_id() {
+            warn!(
+                "{} peer id not match {} != {}, skip on_prepared_commit_merge, commit_index {}",
+                self.peer.tag(),
+                peer_id,
+                self.peer_id(),
+                commit_index,
+            );
+            return;
+        }
         self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
-            source: change_set,
+            result,
             commit_index,
+            apply_generation,
         });
     }
 

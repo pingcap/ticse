@@ -727,18 +727,16 @@ Why:
   payload bytes and transport latency by I/O type. Do not use a thread-local
   I/O guard across an async await point.
 - KVEngine-owned transaction-chunk local persistence uses the same I/O type for
-  OS accounting and the shared process `IoRateLimiter`. Only
-  `ReplicaMovement` enters automatic Low pacing; other I/O is recorded and
-  admitted immediately. The device's total completed block I/O drives the Low
-  feedback rate, so High paths need no request-level hot-path accounting.
-  Standalone `TxnChunkManager` users remain unbounded unless they explicitly
-  inject the limiter.
+  OS accounting, but remains unpaced. Its per-chunk exclusive lock covers the
+  local write, so making that write wait in Low admission could indirectly
+  block a foreground load of the same chunk.
 - `ReplicaMovement` is assigned explicitly to online change-set
   materialization, every receiver-side Raft snapshot, and commit-merge
   preparation. Live transaction-file replication remains `Replication`, and
   foreground-demand loading remains foreground I/O. Remote DFS reads retain the
-  classification for metrics; the device limiter controls the subsequent local
-  file write rather than the network read.
+  classification for metrics. Device pacing applies at supported local
+  materialization writers rather than the network read; transaction-chunk local
+  writes are the exception above.
 
 Why:
 

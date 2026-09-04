@@ -64,7 +64,8 @@ impl DirectWriter {
                 .record_io(self.io_type, IoOp::Write, aligned_batch_len);
             cursor = end;
         }
-        let control_iops = 2; // set_len and sync_all
+        // Account set_len and sync_all as two logical admission operations.
+        let control_iops = 2;
         if let Some(low_session) = &low_session {
             let _ = low_session.reserve_low(control_iops, 0);
         }
@@ -121,45 +122,7 @@ fn alloc_aligned(n_bytes: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        thread,
-        time::Duration,
-    };
-
     use super::*;
-
-    struct DeviceObservationHeartbeat {
-        stop: Arc<AtomicBool>,
-        thread: Option<thread::JoinHandle<()>>,
-    }
-
-    impl DeviceObservationHeartbeat {
-        fn start(limiter: Arc<IoRateLimiter>, st_dev: u64) -> Self {
-            limiter.observe_device_io(st_dev, 0, 0, false, false);
-            let stop = Arc::new(AtomicBool::new(false));
-            let thread_stop = Arc::clone(&stop);
-            let thread = thread::spawn(move || {
-                while !thread_stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(50));
-                    if !thread_stop.load(Ordering::Relaxed) {
-                        limiter.observe_device_io(st_dev, 0, 0, false, false);
-                    }
-                }
-            });
-            Self {
-                stop,
-                thread: Some(thread),
-            }
-        }
-    }
-
-    impl Drop for DeviceObservationHeartbeat {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            self.thread.take().unwrap().join().unwrap();
-        }
-    }
 
     #[test]
     fn charges_the_aligned_length_of_each_physical_write() {
@@ -185,10 +148,9 @@ mod tests {
         let path = temp.path().join("device-aware-direct-write");
         let st_dev = std::fs::metadata(temp.path()).unwrap().dev();
         let limiter = Arc::new(IoRateLimiter::new_for_test());
-        assert!(
-            limiter.set_device_io_budget(st_dev, crate::IoBudget::new(10_000, 1_000_000).unwrap())
-        );
-        let _heartbeat = DeviceObservationHeartbeat::start(Arc::clone(&limiter), st_dev);
+        limiter.set_device_io_budget(st_dev, crate::IoBudget::new(10_000, 1_000_000).unwrap());
+        let device_limiter = limiter.device_limiter(st_dev);
+        assert!(limiter.fall_back_device_io_to_static_low(st_dev));
         let stats = limiter.statistics().unwrap();
         let mut writer = DirectWriter::new(limiter, IoType::ReplicaMovement);
 
@@ -198,6 +160,10 @@ mod tests {
         assert_eq!(
             stats.fetch(IoType::ReplicaMovement, IoOp::Write),
             ALIGN_SIZE
+        );
+        assert_eq!(
+            device_limiter.test_admitted_reservations(),
+            vec![(1, ALIGN_SIZE as u64), (2, 0)]
         );
     }
 }

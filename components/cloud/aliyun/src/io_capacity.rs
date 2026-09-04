@@ -197,7 +197,6 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
             volumes.push(VolumeCapacity {
                 st_dev: device.st_dev,
                 volume_id: disk_id,
-                volume_type: disk.category.clone(),
                 storage_kind: volume_storage_kind(&disk.category),
                 baseline,
                 sustained,

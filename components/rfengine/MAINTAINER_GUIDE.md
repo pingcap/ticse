@@ -1018,6 +1018,9 @@ durability and retention implications.
 - These settings retain RFEngine's standalone manual byte limiter for rlog
   compaction writes; cloud capacity discovery does not replace it with a
   process-level automatic limiter.
+- The compatibility limiter preserves the legacy 10 ms partial grants, 500 ms
+  maximum wait per partial grant, and periodic rlog sync boundary. Do not
+  replace it with one whole-batch sleep.
 - RFEngine I/O still contributes to the sampled block-device total used by
   Replica-Movement Low feedback, without adding RF hot-path accounting.
 - If enabled, monitor compaction lag and write throttle metrics.

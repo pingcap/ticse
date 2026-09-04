@@ -177,7 +177,6 @@ impl CapacityModification {
 pub struct VolumeCapacity {
     pub st_dev: u64,
     pub volume_id: String,
-    pub volume_type: String,
     /// Whether this is a provider-managed cloud block volume.
     pub storage_kind: VolumeStorageKind,
     pub baseline: IoCapacity,
