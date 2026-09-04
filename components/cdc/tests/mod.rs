@@ -7,7 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use causal_ts::CausalTsProvider;
 use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
@@ -49,16 +48,6 @@ const REGION_STABILIZATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn init() {
     INIT.call_once(test_util::setup_for_ci);
-}
-
-pub fn configure_for_causal_ts(
-    _cfg: &mut TikvConfig,
-    _renew_interval: &str,
-    _renew_batch_min_size: u32,
-) {
-    // Current cloud-engine always builds the CDC causal-ts provider from
-    // `causal_ts::Config::default()` inside `TikvServer`; dedicated's
-    // per-test `TikvConfig::causal_ts` knobs do not exist on this branch.
 }
 
 pub fn configure_for_lease_read_cfg(
@@ -529,7 +518,6 @@ impl TestSuiteBuilder {
                 env,
                 sim.security_mgr.clone(),
                 quotas[id].clone(),
-                sim.get_causal_ts_provider(*id),
                 cluster.cfg.raft_store.local_file_gc_timeout.0,
             );
             let mut updated_cfg = cfg.clone();
@@ -780,18 +768,6 @@ impl TestCluster {
         }
     }
 
-    pub async fn flush_causal_ts(&self, store_id: u64) {
-        let c = match self {
-            TestCluster::Tikv(_) => {
-                panic!("TiKV-mode CDC causal-ts tests are disabled on the cloud-engine branch")
-            }
-            TestCluster::CloudEngine { server: c, .. } => {
-                c.cluster.get_causal_ts_provider(store_id).cloned()
-            }
-        };
-        c.unwrap().async_flush().await.unwrap();
-    }
-
     pub fn shutdown(&mut self) {
         match self {
             TestCluster::Tikv(c) => c.shutdown(),
@@ -957,8 +933,6 @@ impl TestSuite {
         cfg.cdc.enable = true;
         // Increase the Raft tick interval to make this test case running reliably.
         configure_for_lease_read_cfg(cfg, Some(100), None);
-        // Disable background renew to make timestamp predictable.
-        configure_for_causal_ts(cfg, "99999999s", 1);
         cfg.cdc.hibernate_regions_compatible = false;
         cfg.storage.check_backup_ts = false;
     }
@@ -1373,11 +1347,6 @@ impl TestSuite {
 
     pub fn set_tso(&self, ts: impl Into<TimeStamp>) {
         self.cluster.pd_client().set_tso(ts.into());
-    }
-
-    pub fn flush_causal_timestamp_for_region(&mut self, region_id: u64) {
-        let leader = self.cluster.leader_of_region(region_id).unwrap();
-        block_on(self.cluster.flush_causal_ts(leader.store_id));
     }
 
     pub fn must_wait_delegate_condition(
