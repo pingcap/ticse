@@ -21,8 +21,8 @@ use cloud_encryption::{
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
-    PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
+    ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, IoType,
+    LOCK_CF, PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
     table::{
@@ -811,7 +811,13 @@ impl Applier {
         if snap.has_unloaded_tables() {
             // Currently only WRITE_CF data would be unloaded.
             // TODO: save which data is unloaded for more general.
-            kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false).unwrap_or_else(|err| {
+            kv.load_unloaded_tables(
+                snap.get_id(),
+                snap.get_version(),
+                false,
+                IoType::ForegroundWrite,
+            )
+            .unwrap_or_else(|err| {
                 panic!(
                     "{} failed to load unloaded tables, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, err:{:?}",
                     snap.get_tag(),
@@ -2369,6 +2375,7 @@ impl Applier {
                 cs,
                 PrepareOpts {
                     use_direct_io: !is_leader,
+                    io_type: IoType::Replication,
                     prepare_type,
                     reload_snap,
                     encryption_state,
@@ -2477,6 +2484,7 @@ impl Applier {
                 source,
                 PrepareOpts {
                     use_direct_io: !is_leader,
+                    io_type: IoType::Replication,
                     prepare_type: FilePrepareType::Local {
                         transit_from_ia: false,
                     }, // reset by snapshot
@@ -2605,7 +2613,11 @@ impl Applier {
                 .observe(duration_to_sec(start.saturating_elapsed()));
             fail_point!("before_prepare_txn_file_worker", |_| {});
             if let Err(err) = txn_chunk_manager
-                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state.clone())
+                .prepare_txn_chunks(
+                    txn_file_ref.chunk_ids.clone(),
+                    encryption_state.clone(),
+                    IoType::Replication,
+                )
             {
                 // We can't handle the error here, just panic.
                 panic!(
@@ -2620,6 +2632,7 @@ impl Applier {
                     &txn_file_ref,
                     true,
                     encryption_state,
+                    IoType::Replication,
                 )
                 .unwrap_or_else(|err| {
                     panic!(
@@ -4121,7 +4134,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
     }
 
