@@ -504,10 +504,11 @@ that are needed to resolve committed transactions.
 ### Online snapshot source
 
 `online_snapshot.rs` supplies a live-source adapter for near-current branches.
-It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
-the selected `branch_ts`, and holds a source-keyspace `schedule=deny` lease
-while it discovers the source topology, prepares the empty target, and captures
-every source Region from its leader. Installing the rule does not
+It records every source Region's identity, range, and version before selecting
+`branch_ts`, registers a GC safe point at that timestamp, and holds a
+source-keyspace `schedule=deny` lease while it discovers the source topology,
+prepares the empty target, and captures every source Region from its leader.
+Installing the rule does not
 cancel operators that PD already accepted: the adapter snapshots active
 operators before its first Region scan, waits only for merge or peer-movement
 operators whose Region IDs occur in that scan, and then rescans the source
@@ -516,16 +517,18 @@ capture. After that stable scan, the target's `schedule=deny` lease is installed
 before a lightweight plan splits and places the empty target once under both
 scheduling guards. Only then does the adapter prepare current leader Stores
 with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
-another initially fenced Store before retrying capture. A Region split discards
+the new leader Store before retrying capture. A Region split discards
 the partial capture and re-captures the refined Region set at the same
-`branch_ts`; a disappeared old boundary, range-crossing merge, or other
-non-split epoch change fails the attempt.
-Fence acquisition records all TiKV Store IDs known to PD, including tombstones.
-If a new Store ID appears before capture completes or before final retention
-completes, the attempt fails and retries from scratch. The fenced Store set is
-immutable for the attempt; a leader outside it has no local fence, so the
-Store-side capture or file-reference endpoint rejects it.
-Prepare and fence success is determined only by the HTTP status. Capture
+`branch_ts`; a same-layout Region version change is also re-captured so the
+attempt can finish its cleanup and report the conflict during the final
+`file_refs` validation. Every capture-time split transition must follow
+RFStore's batch-split invariant:
+splitting one Region into N Regions increments every child version by N-1 and
+keeps the parent ID on the rightmost child. The final `file_refs` validation
+compares its observation with the pre-branch topology, so it accepts at most
+one split generation for an initial Region; a child splitting again retries the
+attempt.
+Prepare success is determined only by the HTTP status. Capture
 validation uses the Region/version/range, paired data sequence, and V3
 memtable format carried by the payload rather than echoed response headers.
 `online-snapshot-capture-concurrency` limits only concurrent Region payload
@@ -545,7 +548,8 @@ normal flush, truncation, final target reconciliation, `RestoreShard`, and
 retain pipeline is reused. The final reconciliation is normally a no-op, but it
 splits and replaces descendants if the source topology refined during capture.
 One in-memory hard deadline covers pre-capture target preparation through final
-retention; it is never persisted.
+retention; it is never persisted. The final source `file_refs` phase uses a
+five-minute cooperative deadline and a thirty-second timeout per Store request.
 The online adapter does not clear or rebuild schema, vector, or FTS metadata;
 timestamp correctness for those structures remains in the restore path shared
 with PITR.
@@ -575,14 +579,26 @@ split-only refinement of the failed request range; merges and configuration
 changes fail the attempt. Disk-full retries keep placement unchanged instead of
 scattering Regions under this fence.
 
-After target restore, a second metadata-only source dump enumerates current
-typed file references, including txn chunks from `TXN_FILE_REF`. The retain
-filter processes only `R_target - S_source`; any dump or coverage validation
-error safely falls back to all of `R_target`. Final retain also skips files
-whose TSO-based file IDs are less than fifteen minutes old. Production DFS GC
-enforces a thirty-minute minimum start-time safety interval, leaving another
-fifteen minutes for clock drift and operational delay. Test-only DFS GC profiles
-may use a shorter interval.
+After target RestoreShard, a metadata-only source dump enumerates current typed
+file references, including txn chunks from `TXN_FILE_REF`. The retain filter
+processes only `R_target - S_source`; any dump or coverage-validation error
+aborts the attempt before file retention because a complete leader-local
+file-reference observation is required. After validating every response against
+its scanned `(range, id, version)` tuple, the filter compares that topology with
+the pre-`branch_ts` baseline before retaining files. Each Region's successful
+stable `file_refs` access is
+its own final observation boundary; a later change to that Region is outside
+the check. One transition that exactly follows the batch-split invariant is
+accepted; continuous splits are outside the supported model and are not
+guaranteed to be detected.
+RestoreShard atomically adds an extra increment to the affected Region version;
+leader transfers do not, so rolling TiKV restarts and valid splits are ignored
+while a RestoreShard or merge observed by the affected Region check makes the
+attempt return an error.
+Final retain skips files whose TSO-based file IDs are less than fifteen minutes
+old. Production DFS GC enforces a thirty-minute minimum start-time safety
+interval, leaving another fifteen minutes for clock drift and operational
+delay. Test-only DFS GC profiles may use a shorter interval.
 
 ### Region pre-splitting and scatter
 
@@ -681,7 +697,8 @@ Calibration is designed to be conservative:
 
 After a successful ordinary restore, all referenced SST/metadata files are
 explicitly "retained" in object storage. Online snapshot restore may first
-subtract files still referenced by the fenced source keyspace.
+validate source Region versions and subtract files that are already referenced
+by the source keyspace.
 This is a guard against external cleanup policies that might
 otherwise delete files still needed by CSE nodes.
 The newly written schema-at-T file is retained explicitly because it is not
