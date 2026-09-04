@@ -1201,6 +1201,12 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
+- Materializing a managed local file uses a temporary sibling named
+  `<16-hex-file-id>.<decimal-temp-id>.tmp`. The producer holds the file id's
+  striped lock from temporary-file creation through the final rename, then
+  retains it through final `LocalFile` construction and mtime refresh.
+  Local-file GC uses the same lock before deleting an aged managed temporary
+  file.
 
 Why:
 

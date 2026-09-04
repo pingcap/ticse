@@ -23,7 +23,7 @@ use tikv::config::TikvConfig;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 use uuid::Uuid;
 
-use crate::cases::{i_to_key, i_to_keyspace_key, i_to_val};
+use crate::cases::{cfg_notify_once, i_to_key, i_to_keyspace_key, i_to_val};
 
 fn kvengine_local_dirs(config: &TikvConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(1 + config.kvengine.extra_dirs.len());
@@ -617,6 +617,58 @@ fn test_no_pending_files_leak_when_abort_txn_file_apply() {
     oss.shutdown();
 }
 
+// Verifies GC cannot delete an aged temporary SST while its writer is paused
+// immediately before the final rename.
+#[test]
+fn test_gc_does_not_delete_active_tmp_file_before_sst_rename() {
+    let node_id = alloc_node_id();
+    let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(50);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+    });
+
+    let (writer_paused, _writer_guard) = cfg_notify_once("before_rename_tmp_to_sst");
+    let (gc_paused, _gc_guard) = cfg_notify_once("before_gc_check_tmp_metadata");
+
+    let mut client = cluster.new_client();
+    let writer_handle = thread::spawn(move || {
+        client.put_kv(0..200, i_to_key, i_to_val);
+    });
+
+    // The writer has created the temporary file and still owns its pending ID.
+    let resume_writer = writer_paused
+        .blocking_recv()
+        .expect("writer should pause before renaming its temporary SST");
+    let local_dirs = kvengine_local_dirs(cluster.get_node_config(node_id));
+    let active_tmp_files = list_files_with_ext_in_dirs(&local_dirs, "tmp");
+    assert!(
+        !active_tmp_files.is_empty(),
+        "writer should expose a temporary SST before rename"
+    );
+    // GC has included that temporary file in its filesystem snapshot.
+    let resume_gc = gc_paused
+        .blocking_recv()
+        .expect("GC should pause before checking temporary SST metadata");
+
+    // Make the already-snapshotted temporary file eligible for age-based GC.
+    thread::sleep(Duration::from_millis(100));
+    resume_gc.send(()).expect("GC pause should still be active");
+    // Give baseline GC enough time to unlink the local file before the writer
+    // resumes. With file locking, GC blocks until the writer renames it.
+    thread::sleep(Duration::from_millis(200));
+    for path in &active_tmp_files {
+        assert!(path.exists(), "GC deleted active temporary SST: {:?}", path);
+    }
+    resume_writer
+        .send(())
+        .expect("writer pause should still be active");
+
+    writer_handle
+        .join()
+        .expect("active temporary SST should survive GC and be renamed");
+}
+
 // Verifies GC tolerates NotFound when tmp SST is renamed to SST during metadata
 // check.
 //
@@ -667,23 +719,16 @@ fn test_gc_tmp_file_metadata_race() {
     assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
 }
 
-// Verifies GC tolerates NotFound when tmp SST is deleted between metadata check
-// and removal.
-//
-// T1: pause GC at before_gc_remove_tmp_file and writer at
-//     before_rename_tmp_to_sst.
-// T2: unblock writer so tmp->sst completes and tmp files are removed.
-// T3: resume GC; it should handle NotFound and continue processing.
+// Verifies GC tolerates NotFound when an unmanaged tmp file disappears between
+// its metadata check and age-based removal.
 #[test]
 fn test_gc_tmp_file_remove_race() {
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(50);
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(100);
         cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
-        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
     });
 
-    let mut client = cluster.new_client();
     let gc_failed = Arc::new(AtomicBool::new(false));
     fail::cfg_callback("gc_kv_files_failed", {
         let gc_failed = gc_failed.clone();
@@ -692,27 +737,21 @@ fn test_gc_tmp_file_remove_race() {
         }
     })
     .unwrap();
+    let (gc_paused, _gc_guard) = cfg_notify_once("before_gc_remove_tmp_file");
 
-    // T1: pause GC at remove and writer at rename.
-    fail::cfg("before_gc_remove_tmp_file", "pause").unwrap();
-    fail::cfg("before_rename_tmp_to_sst", "pause").unwrap();
+    let local_dirs = kvengine_local_dirs(cluster.get_node_config(node_id));
+    let unmanaged_tmp = local_dirs[0].join("unmanaged.tmp");
+    std::fs::write(&unmanaged_tmp, b"stale temporary data").unwrap();
 
-    let writer_handle = thread::spawn(move || {
-        client.put_kv(0..200, i_to_key, i_to_val);
-    });
-    // Wait for tmp files to be created and GC to check metadata.
-    thread::sleep(Duration::from_millis(500));
+    // GC has completed its metadata and age checks but has not removed the file.
+    let resume_gc = gc_paused
+        .blocking_recv()
+        .expect("GC should pause before removing the unmanaged temporary file");
+    std::fs::remove_file(&unmanaged_tmp).unwrap();
+    resume_gc.send(()).expect("GC pause should still be active");
 
-    // T2: unblock writer so tmp->sst completes and tmp files are removed.
-    fail::remove("before_rename_tmp_to_sst");
-    thread::sleep(Duration::from_millis(500));
-    // T3: resume GC; it should handle NotFound and continue processing.
-    fail::remove("before_gc_remove_tmp_file");
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(200));
 
-    writer_handle
-        .join()
-        .expect("writer thread should not panic");
     fail::remove("gc_kv_files_failed");
     assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
 }

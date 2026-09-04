@@ -1015,6 +1015,13 @@ GC worker behavior.
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
+- Managed root temporary files use `<16-hex-file-id>.<decimal-temp-id>.tmp`.
+  GC serializes their age check and deletion with kvengine's per-file lock,
+  rechecks metadata after acquiring the lock, and protects pending or
+  blacklisted file ids. Final-file liveness does not protect a temporary file,
+  so stale siblings of live files remain reclaimable.
+- Unrecognized `.tmp` names retain age-only cleanup. Transaction and IA
+  temporary files use their separate directory-specific GC paths.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.

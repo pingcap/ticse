@@ -98,6 +98,14 @@ fn test_local_file_gc() {
         std::thread::sleep(Duration::from_secs(1));
     }
     assert!(!all_files.is_empty());
+    let live_file_id = *all_files.iter().next().unwrap();
+    let live_file_dir = get_local_dir(&kv.opts.local_dirs, live_file_id);
+    let live_file_tmp_path = live_file_dir.join(new_tmp_filename(live_file_id, u64::MAX));
+    fs::write(&live_file_tmp_path, "stale sibling").unwrap();
+    new_tmp_file_paths.push(live_file_tmp_path);
+    let malformed_tmp_path = live_file_dir.join("malformed.tmp");
+    fs::write(&malformed_tmp_path, "malformed temp").unwrap();
+    new_tmp_file_paths.push(malformed_tmp_path);
     for &file_id in &all_files {
         let local_dir = get_local_dir(&kv.opts.local_dirs, file_id);
         let file_path = new_filename(file_id, local_dir.as_path());

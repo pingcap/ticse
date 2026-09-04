@@ -53,6 +53,12 @@ use crate::{
     *,
 };
 
+#[cfg(test)]
+type BeforeOpenSavedLocalFileHook = Arc<dyn Fn(u64) + Send + Sync>;
+#[cfg(test)]
+static BEFORE_OPEN_SAVED_LOCAL_FILE_HOOK: std::sync::Mutex<Option<BeforeOpenSavedLocalFileHook>> =
+    std::sync::Mutex::new(None);
+
 #[derive(Default)]
 pub struct PrepareOpts<'a> {
     pub use_direct_io: bool,
@@ -1017,6 +1023,16 @@ impl EngineCore {
         file_size_opt: Option<u64>,
     ) -> Result<LocalFile> {
         let _guard = self.lock_file(id);
+        self.open_local_file_with_file_path_unlocked(id, fd_cache, file_path, file_size_opt)
+    }
+
+    fn open_local_file_with_file_path_unlocked(
+        &self,
+        id: u64,
+        fd_cache: Option<FdCache>,
+        file_path: PathBuf,
+        file_size_opt: Option<u64>,
+    ) -> Result<LocalFile> {
         Ok(LocalFile::open_ext(
             id,
             file_path,
@@ -1098,6 +1114,7 @@ impl EngineCore {
         use_direct_io: bool,
     ) -> Result<LocalFile> {
         let data_len = data.len() as u64;
+        let _guard = self.lock_file(id);
         self.write_local_file(id, data, use_direct_io, fm.file_type)?;
         drop(permit);
 
@@ -1105,7 +1122,18 @@ impl EngineCore {
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len);
 
-        let file = self.open_local_file(id, fm.file_type, Some(data_len))?;
+        #[cfg(test)]
+        let hook = BEFORE_OPEN_SAVED_LOCAL_FILE_HOOK.lock().unwrap().clone();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook(id);
+        }
+        let file = self.open_local_file_with_file_path_unlocked(
+            id,
+            Some(self.fd_cache.clone()),
+            self.local_file_path(id, fm.file_type),
+            Some(data_len),
+        )?;
         Ok(file)
     }
 
@@ -1308,10 +1336,13 @@ impl EngineCore {
             }
         }
         // Only the first one will write the file to disk.
-        let tmp_file_name = Self::tmp_file_path(&local_schema_file_path);
-        fs::write(&tmp_file_name, data.chunk()).table_ctx(id, "load_schema_file.write_tmp")?;
-        fs::rename(&tmp_file_name, local_schema_file_path)
-            .table_ctx(id, "load_schema_file.rename")?;
+        {
+            let _guard = self.lock_file(id);
+            let tmp_file_name = Self::tmp_file_path(&local_schema_file_path);
+            fs::write(&tmp_file_name, data.chunk()).table_ctx(id, "load_schema_file.write_tmp")?;
+            fs::rename(&tmp_file_name, local_schema_file_path)
+                .table_ctx(id, "load_schema_file.rename")?;
+        }
         Ok(schema_file)
     }
 
@@ -1548,19 +1579,22 @@ struct LoadRemoteResult {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "failpoints")]
-    use std::time::Duration;
-    use std::{str::FromStr, sync::Arc};
+    use std::{
+        str::FromStr,
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
 
     use bytes::Bytes;
     use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, FieldTypeTp};
 
     use super::*;
-    #[cfg(feature = "failpoints")]
-    use crate::limiter::DfsLoadLimiter;
-    use crate::table::{
-        columnar::{new_common_handle_column_info, new_version_column_info},
-        schema_file::{Schema, SchemaBuf, build_schema_file},
+    use crate::{
+        limiter::DfsLoadLimiter,
+        table::{
+            columnar::{new_common_handle_column_info, new_version_column_info},
+            schema_file::{Schema, SchemaBuf, build_schema_file},
+        },
     };
 
     #[test]
@@ -1687,6 +1721,79 @@ mod tests {
             "Should take at least 2s due to memory limiting and concurrent execution, elapsed: {:?}",
             elapsed
         );
+    }
+
+    struct BeforeOpenSavedLocalFileHookGuard;
+
+    impl Drop for BeforeOpenSavedLocalFileHookGuard {
+        fn drop(&mut self) {
+            *BEFORE_OPEN_SAVED_LOCAL_FILE_HOOK.lock().unwrap() = None;
+        }
+    }
+
+    #[test]
+    fn test_save_and_open_table_holds_file_lock_through_open() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config = KvEngineConfig::default();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![temp_dir.path().to_path_buf()];
+        let limiter = DfsLoadLimiter::new(&config, &opts);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let permit = runtime.block_on(limiter.acquire_permit());
+        let engine = Arc::new(EngineCore::new_for_test(
+            Arc::new(MockDfs::new(4)),
+            limiter,
+            Arc::new(opts),
+        ));
+
+        let file_id = u64::MAX - 1;
+        let (open_paused_tx, open_paused_rx) = mpsc::channel();
+        let (resume_open_tx, resume_open_rx) = mpsc::channel();
+        let resume_open_rx = std::sync::Mutex::new(resume_open_rx);
+        *BEFORE_OPEN_SAVED_LOCAL_FILE_HOOK.lock().unwrap() = Some(Arc::new(move |id| {
+            if id == file_id {
+                open_paused_tx.send(()).unwrap();
+                resume_open_rx.lock().unwrap().recv().unwrap();
+            }
+        }));
+        let _hook_guard = BeforeOpenSavedLocalFileHookGuard;
+
+        let writer_engine = engine.clone();
+        let writer = std::thread::spawn(move || {
+            writer_engine.save_and_open_table(
+                file_id,
+                &FileMeta {
+                    file_type: FileType::Sst,
+                    ..Default::default()
+                },
+                Bytes::from_static(b"data"),
+                permit,
+                false,
+            )
+        });
+        open_paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let lock_engine = engine.clone();
+        let (lock_started_tx, lock_started_rx) = mpsc::channel();
+        let (lock_acquired_tx, lock_acquired_rx) = mpsc::channel();
+        let lock_handle = std::thread::spawn(move || {
+            lock_started_tx.send(()).unwrap();
+            let _guard = lock_engine.lock_file(file_id);
+            lock_acquired_tx.send(()).unwrap();
+        });
+        lock_started_rx.recv().unwrap();
+        assert!(matches!(
+            lock_acquired_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        resume_open_tx.send(()).unwrap();
+        let file = writer.join().unwrap().unwrap();
+        lock_acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        lock_handle.join().unwrap();
+        assert_eq!(file.id(), file_id);
     }
 
     // Mock DFS implementation for testing

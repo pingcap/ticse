@@ -326,6 +326,24 @@ impl GcRunner {
             .map_err(|_| kvengine::Error::Other(format!("invalid file name {}", key).into()))
     }
 
+    fn parse_tmp_file_id(path: &Path) -> Option<u64> {
+        let filename = path.file_name()?.to_str()?;
+        let mut parts = filename.split('.');
+        let (Some(file_id), Some(tmp_id), Some("tmp"), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        if file_id.len() != 16
+            || !file_id.bytes().all(|b| b.is_ascii_hexdigit())
+            || tmp_id.is_empty()
+            || !tmp_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        u64::from_str_radix(file_id, 16).ok()
+    }
+
     fn not_found_ctx(err: &kvengine::Error) -> Option<&str> {
         match err {
             kvengine::Error::Io { err, ctx, .. } if err.kind() == std::io::ErrorKind::NotFound => {
@@ -425,6 +443,19 @@ impl GcRunner {
             let meta = fs::metadata(path).with_ctx(|| format!("gc.tmp.metadata: {path_str}"))?;
             if !self.is_old_file(meta) {
                 return Ok(1);
+            }
+
+            let file_id = Self::parse_tmp_file_id(path);
+            let _guard = file_id.map(|id| self.kv.lock_file(id));
+            if file_id.is_some_and(|id| skip_gc_file_ids.contains(&id)) {
+                return Ok(0);
+            }
+            if file_id.is_some() {
+                let meta = fs::metadata(path)
+                    .with_ctx(|| format!("gc.tmp.metadata_after_lock: {path_str}"))?;
+                if !self.is_old_file(meta) {
+                    return Ok(1);
+                }
             }
 
             fail_point!("before_gc_remove_tmp_file");
@@ -809,5 +840,33 @@ mod tests {
             ctx: "gc.tmp.metadata".to_string(),
         };
         assert_eq!(GcRunner::not_found_ctx(&err), None);
+    }
+
+    #[test]
+    fn test_parse_managed_tmp_file_id() {
+        assert_eq!(
+            GcRunner::parse_tmp_file_id(Path::new("00000000000000af.42.tmp")),
+            Some(0xaf)
+        );
+        assert_eq!(
+            GcRunner::parse_tmp_file_id(Path::new("00000000000000af.session.tmp")),
+            None
+        );
+        assert_eq!(
+            GcRunner::parse_tmp_file_id(Path::new("00000000000000af.42.extra.tmp")),
+            None
+        );
+        assert_eq!(
+            GcRunner::parse_tmp_file_id(Path::new("00000000000000af.+42.tmp")),
+            None
+        );
+        assert_eq!(
+            GcRunner::parse_tmp_file_id(Path::new("+00000000000000a.42.tmp")),
+            None
+        );
+        assert_eq!(
+            GcRunner::parse_tmp_file_id(Path::new("unrelated.tmp")),
+            None
+        );
     }
 }
