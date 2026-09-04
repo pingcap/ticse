@@ -66,6 +66,17 @@ struct PackedScanRequest {
     end_key_hex: String,
 }
 
+#[derive(Serialize)]
+struct PackedSampleResponse {
+    ranges: Vec<PackedSampleRange>,
+}
+
+#[derive(Serialize)]
+struct PackedSampleRange {
+    start_key_hex: String,
+    end_key_hex: String,
+}
+
 #[derive(Clone)]
 /// An HTTP/2 service that scans one packed backup over a Unix socket.
 pub struct DumperService {
@@ -87,8 +98,10 @@ impl DumperService {
 }
 
 const SCAN_PATH: &str = "/scan";
+const SAMPLE_PATH: &str = "/sample";
 const METRICS_PATH: &str = "/metrics";
 const SCAN_CONTENT_TYPE: &str = "application/octet-stream";
+const JSON_CONTENT_TYPE: &str = "application/json";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const SCAN_STATUS_TRAILER: &str = "x-cse-scan-status";
 const SCAN_ERROR_TRAILER: &str = "x-cse-scan-error";
@@ -217,8 +230,9 @@ async fn handle_request(
 ) -> std::result::Result<Response<Body>, Infallible> {
     let response = match (request.method(), request.uri().path()) {
         (&Method::POST, SCAN_PATH) => handle_scan(service, request).await,
+        (&Method::POST, SAMPLE_PATH) => handle_sample(service, request).await,
         (&Method::GET, METRICS_PATH) => Ok(metrics_response()),
-        (_, SCAN_PATH | METRICS_PATH) => Ok(text_response(
+        (_, SCAN_PATH | SAMPLE_PATH | METRICS_PATH) => Ok(text_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "method not allowed",
         )),
@@ -249,6 +263,29 @@ async fn handle_scan(
             format!("{SCAN_STATUS_TRAILER}, {SCAN_ERROR_TRAILER}"),
         )
         .body(body)?)
+}
+
+async fn handle_sample(
+    service: Arc<DumperService>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    let body = hyper::body::to_bytes(request.into_body()).await?;
+    let request: PackedScanRequest = serde_json::from_slice(&body)?;
+    let (start_key, end_key) = decode_range(&request.start_key_hex, &request.end_key_hex)?;
+    let ranges = service
+        .reader
+        .sample_range(&start_key, &end_key)?
+        .into_iter()
+        .map(|range| PackedSampleRange {
+            start_key_hex: hex::encode(range.start),
+            end_key_hex: hex::encode(range.end),
+        })
+        .collect();
+    let body = serde_json::to_vec(&PackedSampleResponse { ranges })?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
+        .body(Body::from(body))?)
 }
 
 async fn stream_scan(mut scan: PackedScan, mut sender: hyper::body::Sender) {
@@ -470,7 +507,7 @@ mod tests {
         let snapshot = shard.mut_snapshot();
         snapshot.inner_key_off = start.len() as u32 - 1;
         snapshot.outer_start = start;
-        snapshot.outer_end = end;
+        snapshot.outer_end = end.clone();
         if with_missing_file {
             snapshot.l0_creates.push(L0Create {
                 id: 99,
@@ -479,10 +516,22 @@ mod tests {
             });
         }
 
+        let mut next_shard = ChangeSet::default();
+        next_shard.shard_id = 2;
+        next_shard.shard_ver = 1;
+        next_shard.sequence = 1;
+        let next_snapshot = next_shard.mut_snapshot();
+        next_snapshot.inner_key_off = end.len() as u32 - 1;
+        next_snapshot.outer_start = end;
+        let mut next_end = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        next_end.push(b'e');
+        next_snapshot.outer_end = next_end;
+
         let mut packed = PackedBackup::default();
         packed.keyspace_id = keyspace_id;
         packed.backup_ts = 10;
         packed.shards.push(shard);
+        packed.shards.push(next_shard);
         let reader =
             PackedBackupReader::new(&packed, Arc::new(InMemFs::new()), MasterKey::new(&[]))
                 .unwrap();
@@ -492,6 +541,12 @@ mod tests {
     fn scan_request() -> Request<Body> {
         Request::post(SCAN_PATH)
             .body(Body::from(r#"{"start_key_hex":"61","end_key_hex":"62"}"#))
+            .unwrap()
+    }
+
+    fn sample_request() -> Request<Body> {
+        Request::post(SAMPLE_PATH)
+            .body(Body::from(r#"{"start_key_hex":"62","end_key_hex":"64"}"#))
             .unwrap()
     }
 
@@ -641,6 +696,7 @@ mod tests {
             .send_request(Request::get(METRICS_PATH).body(Body::empty()).unwrap())
             .await
             .unwrap();
+        let sample = sender.send_request(sample_request()).await.unwrap();
 
         let (first_scan, second_scan) = tokio::join!(
             read_scan_response(first_scan),
@@ -661,6 +717,16 @@ mod tests {
 
         assert_eq!(metrics.status(), StatusCode::OK);
         let _ = hyper::body::to_bytes(metrics.into_body()).await.unwrap();
+        assert_eq!(sample.status(), StatusCode::OK);
+        assert_eq!(
+            sample.headers().get(CONTENT_TYPE).unwrap(),
+            JSON_CONTENT_TYPE
+        );
+        let sample = hyper::body::to_bytes(sample.into_body()).await.unwrap();
+        assert_eq!(
+            sample.as_ref(),
+            br#"{"ranges":[{"start_key_hex":"62","end_key_hex":"63"},{"start_key_hex":"63","end_key_hex":"64"}]}"#
+        );
         let metrics = sender
             .send_request(Request::get(METRICS_PATH).body(Body::empty()).unwrap())
             .await

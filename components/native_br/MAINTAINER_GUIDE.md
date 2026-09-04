@@ -189,8 +189,10 @@ An existing path is a bind error, regardless of whether its listener is live.
 An inode-checked guard makes a best-effort attempt to remove the socket created
 by this process when serving stops, including graceful SIGINT and SIGTERM
 shutdown.
-The socket accepts HTTP/2 only. `POST /scan` takes hexadecimal inner range keys
-in a JSON body and returns the same repeated
+The socket accepts HTTP/2 only. `POST /sample` takes hexadecimal inner range
+keys in a JSON body and returns their ordered intersections with packed shard
+ranges without loading snapshots or content objects. `POST /scan` takes the
+same range body and returns the repeated
 `(u32_le key_len, u32_le value_len, key, value)` frames as the former stdout
 interface. A response is complete only when its HTTP trailer contains
 `x-cse-scan-status: complete`. Known scan failures use `failed` plus a

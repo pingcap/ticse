@@ -143,6 +143,29 @@ impl PackedBackupReader {
         self.read_ts.into_inner()
     }
 
+    /// Split `[start_inner, end_inner)` into its intersections with packed
+    /// shard ranges. Returned ranges use inner keys and preserve scan order.
+    pub fn sample_range(
+        &self,
+        start_inner: &[u8],
+        end_inner: &[u8],
+    ) -> Result<Vec<Range<Vec<u8>>>> {
+        self.plan_scan_tasks(start_inner, end_inner)?
+            .into_iter()
+            .map(|task| {
+                let start = task
+                    .start
+                    .strip_prefix(self.keyspace_prefix.as_slice())
+                    .ok_or_else(|| invalid_data("packed sampled start key is outside keyspace"))?;
+                let end = task
+                    .end
+                    .strip_prefix(self.keyspace_prefix.as_slice())
+                    .ok_or_else(|| invalid_data("packed sampled end key is outside keyspace"))?;
+                Ok(start.to_vec()..end.to_vec())
+            })
+            .collect()
+    }
+
     fn plan_scan_tasks(
         &self,
         start_inner: &[u8],
@@ -911,6 +934,14 @@ mod tests {
             barrier_reads: 2,
         });
         let reader = PackedBackupReader::new(&packed, object_dfs.clone(), master_key).unwrap();
+        assert_eq!(
+            reader.sample_range(b"b", b"d5").unwrap(),
+            vec![
+                b"b".to_vec()..b"c".to_vec(),
+                b"c".to_vec()..b"d".to_vec(),
+                b"d".to_vec()..b"d5".to_vec(),
+            ]
+        );
         let pool = PackedScanPool::new(2).unwrap();
         let mut first_rows = Vec::new();
         let mut second_rows = Vec::new();
@@ -1095,6 +1126,8 @@ mod tests {
             .get_runtime()
             .block_on(collect_scan(&pool, &reader, b"b", b"c", |_, _| Ok(())))
             .unwrap_err();
+        assert!(err.to_string().contains("does not cover key range"));
+        let err = reader.sample_range(b"b", b"c").unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
 
         let err = match PackedScanPool::new(0) {
