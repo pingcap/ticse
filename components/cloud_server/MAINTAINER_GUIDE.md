@@ -1136,7 +1136,6 @@ Storage engine operations.
 - Restore shard (ChangeSet based).
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
-- Source-keyspace `RestoreShard` fence leases.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
 
@@ -1172,24 +1171,19 @@ Online snapshot control endpoints:
   Branch timestamps must exclude the zero and maximum sentinels.
 - `GET /kvengine/online-snapshot/capture/<region>` requires that Store prepare
   and returns V3 full-CF memtable data without entering the legacy snapshot
-  cache path.
+  cache path. Capture validates the local Region version; the native-BR caller
+  checks each source Region version again at that Region's final file-reference
+  observation.
 - `GET /kvengine/online-snapshot/file-refs/<region>` returns typed references
   from one stable `SnapAccess` without entering the snapshot dump path.
-- `PUT`/`DELETE /restore-shard/fence/<keyspace>` install or remove an
-  owner/TTL-scoped fence. Installation first blocks new requests and waits for
-  existing `RestoreShard` activity to drain. A `renew=true` request succeeds
-  only when the same owner's unexpired fence still exists; a Store restart or
-  lease gap is therefore reported to the branch attempt instead of silently
-  creating a new fence. Caller-controlled waits are capped at ten minutes and
-  TTLs at one day; fence expiration uses checked timer arithmetic.
 - Online `POST /restore-shard` requests carry `expected_conf_ver`; the status
   server preserves it when routing to the Region leader, while legacy restore
   requests omit it and retain their existing version-only behavior.
 
-Successful prepare and fence control requests use the HTTP status as their
-complete acknowledgement and return an empty body. Capture responses likewise
-do not echo request identity in headers; consumers validate the structured
-payload and the V3 memtable format instead.
+Successful prepare requests use the HTTP status as their complete
+acknowledgement and return an empty body. Capture responses likewise do not echo
+request identity in headers; consumers validate the structured payload and the
+V3 memtable format instead.
 
 Why.
 - DFS file reads can be large and block the runtime.

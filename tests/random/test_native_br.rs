@@ -687,10 +687,10 @@ pub(crate) fn spawn_restore_keyspace(
             let online_snapshot =
                 source_keyspace > 0 && rng.gen_bool(online_snapshot_restore_ratio);
             let branching = online_snapshot || (source_keyspace > 0 && rng.gen_bool(0.5));
-            // An online snapshot reads the live source while an in-place restore mutates
-            // it. Serialize those roles across restore workers. A branching
-            // backup restore does not mutate its source and needs no guard.
-            let source_restore_guard = if source_keyspace > 0 && (online_snapshot || !branching) {
+            // Only in-place restores mutate the source and need serialization.
+            // Online snapshot branching validates each source Region again at
+            // its file_refs observation and retries detected conflicts.
+            let source_restore_guard = if source_keyspace > 0 && !branching {
                 let Some(guard) = SourceRestoreGuard::try_acquire(
                     active_source_restores.clone(),
                     source_keyspace,
