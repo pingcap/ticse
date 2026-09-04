@@ -11,7 +11,10 @@ use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     compaction::CURRENT_COMPACTOR_VERSION,
-    ia::util::IaConfig,
+    ia::{
+        manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
+        util::IaConfig,
+    },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
         columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
@@ -425,6 +428,13 @@ impl Config {
         if self.ia.ia_to_standard_transition_wait_timeout.0.is_zero() {
             return Err("kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0".into());
         }
+        if let Err(err) = validate_cache_capacity_ratio(self.ia.cache_cap_to_total_data_size_ratio)
+        {
+            return Err(err.to_string().into());
+        }
+        if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
+            return Err(err.to_string().into());
+        }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
             || self.compaction_old_data_ratio > 1.0
@@ -576,6 +586,38 @@ mod tests {
         cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_ia_cache_capacity_ratio() {
+        for invalid_ratio in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("cache-cap-to-total-data-size-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [-0.0, 0.0, f64::MIN_POSITIVE, 0.75, f64::MAX] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_ia_cache_capacity_shrink_step() {
+        let mut cfg = Config::default();
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("cache-capacity-shrink-step"));
+
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
     }
 
     #[test]

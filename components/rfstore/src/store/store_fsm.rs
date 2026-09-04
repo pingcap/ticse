@@ -743,6 +743,8 @@ impl RaftBatchSystem {
             .kv
             .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+            // Online config only publishes desired IA cache settings. This
+            // periodic stats task is the sole runtime reconciler of live caps.
             mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
         for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {

@@ -11,6 +11,7 @@ from common import (
     DATASOURCE_INPUT,
     OPTIONAL_QUANTILE,
     SERVERLESS_PROMQL_POLICY,
+    PromQLPolicy,
     template,
     use_promql_policy,
 )
@@ -114,7 +115,37 @@ def ServerlessTemplates() -> Templating:
 
 dashboard_path = os.path.join(os.path.dirname(__file__), "tikv_details.dashboard.py")
 with use_promql_policy(SERVERLESS_PROMQL_POLICY):
-    base_dashboard = runpy.run_path(dashboard_path)["dashboard"]
+    details = runpy.run_path(dashboard_path)
+    base_dashboard = details["dashboard"]
+    cluster = details["Cluster"](resource_label_selector='container="tikv"')
+
+serverless_tikv_policy = attr.evolve(
+    SERVERLESS_PROMQL_POLICY,
+    default_label_selectors=(
+        *SERVERLESS_PROMQL_POLICY.default_label_selectors,
+        'container="tikv"',
+    ),
+)
+with use_promql_policy(serverless_tikv_policy):
+    ia = details["IA"]()
+    cold_region = details["ColdRegion"]()
+
+worker_rows = {
+    "Cloud Worker Service",
+    "Cloud Worker - Native BR",
+    "Cloud Worker - Schema Manager",
+}
+panels = [
+    cluster if panel.title == "Cluster" else ia if panel.title == "IA" else panel
+    for panel in base_dashboard.panels
+    if panel.title not in worker_rows
+]
+resource_control_index = next(
+    index
+    for index, panel in enumerate(panels)
+    if panel.title == "Resource Control (Serverless)"
+)
+panels.insert(resource_control_index + 1, cold_region)
 
 dashboard = attr.evolve(
     base_dashboard,
@@ -125,4 +156,5 @@ dashboard = attr.evolve(
         VARIABLES_DATASOURCE_INPUT,
     ],
     templating=ServerlessTemplates(),
-)
+    panels=panels,
+).auto_panel_ids()

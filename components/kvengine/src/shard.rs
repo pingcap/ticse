@@ -692,6 +692,7 @@ impl Shard {
                             shard_ver,
                             &lock_txn_file_refs,
                             encryption_state,
+                            IoType::ForegroundRead,
                         )
                     })
                     .await

@@ -45,7 +45,7 @@ impl Scheduler {
             .unwrap();
         let mutex = self.get_region_mutex(region.id);
         let _guard = mutex.lock().unwrap();
-        if self.is_region_changed(region) {
+        if self.is_region_changed(region) || self.pd.is_scheduling_denied(region) {
             return false;
         }
         self.move_peer(region.id, target_store_id, Duration::from_secs(30))
@@ -87,6 +87,16 @@ impl Scheduler {
     fn move_peer(&self, region_id: u64, store_id: u64, timeout: Duration) -> Option<()> {
         let timeout_secs = timeout.as_secs() as usize;
         let peer_id = self.pd.alloc_id().unwrap();
+        let get_region = || {
+            block_on(self.pd.get_region_by_id(region_id))
+                .unwrap()
+                .filter(|region| !self.pd.is_scheduling_denied(region))
+        };
+        let get_region_leader = || {
+            block_on(self.pd.get_region_leader_by_id(region_id))
+                .unwrap()
+                .filter(|(region, _)| !self.pd.is_scheduling_denied(region))
+        };
 
         // Add learner.
         let mut peer = Peer::new();
@@ -95,7 +105,7 @@ impl Scheduler {
         peer.role = PeerRole::Learner;
         let add_learner = || self.pd.add_peer(region_id, peer.clone());
         must_wait_with_premise(
-            || block_on(self.pd.get_region_by_id(region_id)).unwrap(),
+            get_region,
             |region, retry_idx| {
                 if retry_idx % 10 == 0 {
                     add_learner();
@@ -125,7 +135,7 @@ impl Scheduler {
         peer.role = PeerRole::Voter;
         let add_voter = || self.pd.add_peer(region_id, peer.clone());
         must_wait_with_premise(
-            || block_on(self.pd.get_region_by_id(region_id)).unwrap(),
+            get_region,
             |region, retry_idx| {
                 if retry_idx % 10 == 0 {
                     add_voter();
@@ -151,7 +161,7 @@ impl Scheduler {
         let mut old_leader = Peer::default();
         let mut to_remove = Peer::default();
         must_wait_with_premise(
-            || block_on(self.pd.get_region_leader_by_id(region_id)).unwrap(),
+            get_region_leader,
             |(region, leader), _| {
                 old_leader = leader.clone();
                 let target = region
@@ -176,7 +186,7 @@ impl Scheduler {
         };
         let remove_peer = || self.pd.try_remove_peer(region_id, to_remove.clone());
         must_wait_with_premise(
-            || block_on(self.pd.get_region_leader_by_id(region_id)).unwrap(),
+            get_region_leader,
             |(region, leader), retry_idx| {
                 let target_is_leader = leader.id == to_remove.id;
                 if target_is_leader {
@@ -214,6 +224,9 @@ impl Scheduler {
         let region_id = region.get_id();
         let mutex = self.get_region_mutex(region_id);
         let _guard = mutex.lock().unwrap();
+        if self.pd.is_scheduling_denied(region) {
+            return false;
+        }
         block_on(self.pd.get_region_leader_by_id(region_id))
             .unwrap()
             .map(|(_, leader)| {
@@ -295,6 +308,9 @@ impl Scheduler {
         if self.is_region_changed(right) {
             return false;
         }
+        if self.pd.is_scheduling_denied(left) || self.pd.is_scheduling_denied(right) {
+            return false;
+        }
 
         let (source, target) = if rng.gen_ratio(1, 2) {
             (left, right)
@@ -309,6 +325,9 @@ impl Scheduler {
                 self.move_peer(source.id, *target_store_id, Duration::from_secs(30));
                 break;
             }
+        }
+        if self.pd.is_scheduling_denied(source) || self.pd.is_scheduling_denied(target) {
+            return false;
         }
         self.pd.try_merge_region(source.id, target.id);
 
