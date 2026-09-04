@@ -29,11 +29,6 @@ use native_br::packed_reader::{
 use protobuf::Message;
 use tokio::net::UnixListener;
 
-#[path = "dumper_observability.rs"]
-mod observability;
-
-use observability::{DumperPerfContext, DumperPerfStep};
-
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Args)]
@@ -110,10 +105,7 @@ const SCAN_STATUS_FAILED: &str = "failed";
 /// Serve packed-backup ranges as repeated
 /// `(u32_le key_len, u32_le value_len, key, value)` frames.
 pub fn execute_dumper(args: DumperArgs) -> Result<()> {
-    let mut perf = DumperPerfContext::new();
-    let service = initialize_service(&args, &mut perf)?;
-    perf.emit();
-
+    let service = initialize_service(&args)?;
     let service = Arc::new(service);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("packed-http")
@@ -136,7 +128,7 @@ async fn shutdown_signal() -> io::Result<()> {
     }
 }
 
-fn initialize_service(args: &DumperArgs, perf: &mut DumperPerfContext) -> Result<DumperService> {
+fn initialize_service(args: &DumperArgs) -> Result<DumperService> {
     if args.scan_concurrency == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -149,18 +141,9 @@ fn initialize_service(args: &DumperArgs, perf: &mut DumperPerfContext) -> Result
     config.read_only = true;
     let dfs = new_dfs_from_config(config);
     let metadata_key = metadata_object_key(&args.metadata_url, &dfs.get_storage_name())?;
-    let (packed, manifest_bytes) = perf.measure(DumperPerfStep::Manifest, || {
-        load_manifest(dfs.as_ref(), metadata_key)
-    })?;
-    perf.record_manifest(manifest_bytes);
-
-    let legacy_master_key = perf.measure(DumperPerfStep::LegacyKey, || {
-        load_legacy_master_key(dfs.as_ref(), args.legacy_encryption)
-    })?;
-
-    let reader = perf.measure(DumperPerfStep::Reader, || {
-        PackedBackupReader::new(&packed, dfs, legacy_master_key)
-    })?;
+    let packed = load_manifest(dfs.as_ref(), metadata_key)?;
+    let legacy_master_key = load_legacy_master_key(dfs.as_ref(), args.legacy_encryption)?;
+    let reader = PackedBackupReader::new(&packed, dfs, legacy_master_key)?;
     let scan_pool = PackedScanPool::new(args.scan_concurrency)?;
     Ok(DumperService::new(reader, scan_pool))
 }
@@ -375,7 +358,7 @@ fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
     Ok(master_key)
 }
 
-fn load_manifest(dfs: &dyn Dfs, metadata_key: &str) -> Result<(PackedBackup, usize)> {
+fn load_manifest(dfs: &dyn Dfs, metadata_key: &str) -> Result<PackedBackup> {
     let data = dfs.get_runtime().block_on(dfs.get_object(
         metadata_key.to_owned(),
         metadata_key.to_owned(),
@@ -388,7 +371,7 @@ fn load_manifest(dfs: &dyn Dfs, metadata_key: &str) -> Result<(PackedBackup, usi
             format!("decode packed backup metadata {metadata_key}: {err}"),
         )
     })?;
-    Ok((packed, data.len()))
+    Ok(packed)
 }
 
 fn decode_range(start_key_hex: &str, end_key_hex: &str) -> Result<(Vec<u8>, Vec<u8>)> {

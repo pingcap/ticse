@@ -202,10 +202,9 @@ same HTTP/2 connection.
 
 Packed-reader Prometheus counters report scanned shards, emitted KV, SST
 selection and object reads. Histograms report snapshot, object-read and
-iteration latency per operation. `cse-ctl dumper` writes one compact
-`CSE packed perf` setup line to stderr. These observations stay inside the
-packed reader and dumper command; generic kvengine metadata and writer paths
-have no packed-export hooks.
+iteration latency per operation. These observations stay inside the packed
+reader and dumper command; generic kvengine metadata and writer paths have no
+packed-export hooks.
 
 ### Backup request ownership invariant
 
