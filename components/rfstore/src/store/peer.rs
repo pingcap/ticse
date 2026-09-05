@@ -2125,9 +2125,16 @@ impl Peer {
             let estimated_size = shard.get_estimated_size();
             let expected_bucket_count = estimated_size.div_ceil(bucket_size);
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
-            if let Some(keys) =
-                shard.get_evenly_split_keys(expected_bucket_count as usize, origin_bucket_size)
+            let split_keys = match shard
+                .get_evenly_split_keys(expected_bucket_count as usize, origin_bucket_size)
             {
+                Ok(split_keys) => split_keys,
+                Err(error) => {
+                    warn!("failed to get region bucket keys"; "region_id" => self.region_id, "error" => ?error);
+                    return false;
+                }
+            };
+            if let Some(keys) = split_keys {
                 bucket_keys.extend(
                     keys.into_iter()
                         .map(|k| Key::from_raw(k.chunk()).into_encoded()),

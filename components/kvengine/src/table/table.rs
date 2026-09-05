@@ -104,15 +104,16 @@ pub trait Iterator: Send {
     // TODO: add `async`. The method without `async` is a special case that generate
     // stub default implementation as `unimplemented!()`.
     #[maybe_async]
-    fn next(&mut self);
+    fn next(&mut self) -> Result<()>;
 
     // The same as `next`, but also record read statistics data automatically.
     #[maybe_async]
-    fn next_with_stats(&mut self, stats: &mut IterStats) {
-        self.next().await;
+    fn next_with_stats(&mut self, stats: &mut IterStats) -> Result<()> {
+        self.next().await?;
         if self.valid() {
             stats.record_kv(self.key().len(), self.value().value_len());
         }
+        Ok(())
     }
 
     /// `is_next_sync` indicates that sync version of `next` can be used.
@@ -126,17 +127,17 @@ pub trait Iterator: Send {
     // It returns true if there is an older version, returns false if there is no
     // older version. The iterator is still valid and on the same key.
     #[maybe_async]
-    fn next_version(&mut self) -> bool;
+    fn next_version(&mut self) -> Result<bool>;
 
     // The same as `next_version`, but also record read statistics data
     // automatically.
     #[maybe_async]
-    fn next_version_with_stats(&mut self, stats: &mut IterStats) -> bool {
-        let res = self.next_version().await;
+    fn next_version_with_stats(&mut self, stats: &mut IterStats) -> Result<bool> {
+        let res = self.next_version().await?;
         if res && self.valid() {
             stats.record_kv(self.key().len(), self.value().value_len());
         }
-        res
+        Ok(res)
     }
 
     /// `is_next_version_sync` indicates that sync version of `next_version` can
@@ -146,14 +147,14 @@ pub trait Iterator: Send {
         true
     }
 
-    fn rewind(&mut self);
-    async fn rewind_async(&mut self) {
-        self.rewind();
+    fn rewind(&mut self) -> Result<()>;
+    async fn rewind_async(&mut self) -> Result<()> {
+        self.rewind()
     }
 
-    fn seek(&mut self, key: InnerKey<'_>);
-    async fn seek_async(&mut self, key: InnerKey<'_>) {
-        self.seek(key);
+    fn seek(&mut self, key: InnerKey<'_>) -> Result<()>;
+    async fn seek_async(&mut self, key: InnerKey<'_>) -> Result<()> {
+        self.seek(key)
     }
 
     fn is_cf_sync(&self, _cf: usize) -> bool {
@@ -167,31 +168,32 @@ pub trait Iterator: Send {
     fn valid(&self) -> bool;
 
     #[maybe_async]
-    async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> bool {
+    async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> Result<bool> {
         if version >= self.value().version {
-            return true;
+            return Ok(true);
         }
-        while next_version!(self, stats).await {
+        while next_version!(self, stats).await? {
             if version >= self.value().version {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     #[maybe_async]
-    async fn next_all_version(&mut self) {
-        if !next_version!(self).await {
-            next!(self).await
+    async fn next_all_version(&mut self) -> Result<()> {
+        if !next_version!(self).await? {
+            next!(self).await?;
         }
+        Ok(())
     }
 
     // NOTE: `rewind_and_dump` has side effect. Use with Caution.
     #[cfg(debug_assertions)]
-    fn rewind_and_dump(&mut self) -> Vec<(String, Vec<DumpKv>)> {
+    fn rewind_and_dump(&mut self) -> Result<Vec<(String, Vec<DumpKv>)>> {
         use bytes::Bytes;
         let mut kvs = vec![];
-        self.rewind();
+        self.rewind()?;
         while self.valid() {
             let key = OwnedInnerKey::from(self.key());
             let v = self.value();
@@ -205,9 +207,9 @@ pub trait Iterator: Send {
                 ver: v.version,
                 value,
             });
-            self.next_all_version();
+            self.next_all_version()?;
         }
-        vec![(self.tag(), kvs)]
+        Ok(vec![(self.tag(), kvs)])
     }
 
     #[cfg(not(debug_assertions))]
@@ -605,15 +607,21 @@ impl Value {
 pub struct EmptyIterator;
 
 impl Iterator for EmptyIterator {
-    fn next(&mut self) {}
-
-    fn next_version(&mut self) -> bool {
-        false
+    fn next(&mut self) -> Result<()> {
+        Ok(())
     }
 
-    fn rewind(&mut self) {}
+    fn next_version(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 
-    fn seek(&mut self, _: InnerKey<'_>) {}
+    fn rewind(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn seek(&mut self, _: InnerKey<'_>) -> Result<()> {
+        Ok(())
+    }
 
     fn key(&self) -> InnerKey<'_> {
         InnerKey { key: &[] }
@@ -630,8 +638,8 @@ impl Iterator for EmptyIterator {
 
 #[derive(Debug, Error, Clone)]
 pub enum Error {
-    #[error("Key not found")]
-    NotFound,
+    #[error("Local file {file_id} not found at {path:?}")]
+    LocalFileNotFound { file_id: u64, path: PathBuf },
     #[error("Invalid checksum {0}")]
     InvalidChecksum(String),
     #[error("Invalid filename")]
@@ -642,8 +650,6 @@ pub enum Error {
     InvalidMagicNumber,
     #[error("IO error: {0}")]
     Io(String),
-    #[error("EOF")]
-    Eof,
     #[error("Schema out of date: {0}")]
     SchemaOutOfDate(SchemaOutOfDateInfo),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
@@ -1291,20 +1297,26 @@ mod tests {
         }
 
         impl Iterator for DummyIter {
-            fn next(&mut self) {}
+            fn next(&mut self) -> Result<()> {
+                Ok(())
+            }
 
-            fn next_version(&mut self) -> bool {
+            fn next_version(&mut self) -> Result<bool> {
                 if self.idx + 1 < self.versions.len() {
                     self.idx += 1;
-                    true
+                    Ok(true)
                 } else {
-                    false
+                    Ok(false)
                 }
             }
 
-            fn rewind(&mut self) {}
+            fn rewind(&mut self) -> Result<()> {
+                Ok(())
+            }
 
-            fn seek(&mut self, _: InnerKey<'_>) {}
+            fn seek(&mut self, _: InnerKey<'_>) -> Result<()> {
+                Ok(())
+            }
 
             fn key(&self) -> InnerKey<'_> {
                 InnerKey::from_inner_buf(&self.key)
@@ -1326,10 +1338,10 @@ mod tests {
         };
         let mut stats = IterStats::default();
 
-        assert!(iter.next_version_with_stats(&mut stats));
+        assert!(iter.next_version_with_stats(&mut stats).unwrap());
         let stats_after_advance = stats;
 
-        assert!(!iter.next_version_with_stats(&mut stats));
+        assert!(!iter.next_version_with_stats(&mut stats).unwrap());
         assert_eq!(stats, stats_after_advance);
     }
 

@@ -31,6 +31,17 @@ use crate::{
     },
 };
 
+fn snapshot_read_error(error: kvengine::Error, request_peer_id: u64) -> Error {
+    match error {
+        kvengine::Error::SnapshotExpired { region_id, .. } => Error::DataIsNotReady {
+            region_id,
+            peer_id: request_peer_id,
+            safe_ts: 0,
+        },
+        other => Error::KvEngineError(other),
+    }
+}
+
 #[derive(Debug)]
 pub enum ReadProgress {
     Term(u64),
@@ -64,7 +75,12 @@ impl ReadProgress {
 
 pub trait ReadExecutor {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot>;
-    fn get_value(&self, req: &Request, region: &metapb::Region) -> Result<Response> {
+    fn get_value(
+        &self,
+        req: &Request,
+        region: &metapb::Region,
+        request_peer_id: u64,
+    ) -> Result<Response> {
         let key = req.get_get().get_key();
         // region key range has no data prefix, so we must use origin key to check.
         util::check_key_in_region(key, region)?;
@@ -72,7 +88,10 @@ pub trait ReadExecutor {
         let region_snap =
             self.get_snapshot(region.get_id(), region.get_region_epoch().get_version())?;
         let cf_num = cf_name_to_num(req.get_get().get_cf());
-        let item = region_snap.snap.get(cf_num, key, u64::MAX);
+        let item = region_snap
+            .snap
+            .try_get(cf_num, key, u64::MAX)
+            .map_err(|error| snapshot_read_error(error, request_peer_id))?;
         let mut resp = Response::default();
         if item.value_len() > 0 {
             resp.mut_get().set_value(item.get_value().to_vec());
@@ -97,17 +116,21 @@ pub trait ReadExecutor {
         for req in requests {
             let cmd_type = req.get_cmd_type();
             let mut resp = match cmd_type {
-                CmdType::Get => match self.get_value(req, region.as_ref()) {
-                    Ok(resp) => resp,
-                    Err(e) => {
-                        error!(?e;
-                            "failed to execute get command";
-                            "region_id" => region.get_id(),
-                        );
-                        response.response = cmd_resp::new_error(e);
-                        return response;
+                CmdType::Get => {
+                    match self.get_value(req, region.as_ref(), msg.get_header().get_peer().get_id())
+                    {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            error!(?e;
+                                "failed to execute get command";
+                                "region_id" => region.get_id(),
+                            );
+                            response.response = cmd_resp::new_error(e);
+                            response.snapshot = None;
+                            return response;
+                        }
                     }
-                },
+                }
                 CmdType::Snap => {
                     match self
                         .get_snapshot(region.get_id(), region.get_region_epoch().get_version())
@@ -118,6 +141,7 @@ pub trait ReadExecutor {
                         }
                         Err(e) => {
                             response.response = cmd_resp::new_error(e);
+                            response.snapshot = None;
                             return response;
                         }
                     }
@@ -465,12 +489,61 @@ impl LocalReader {
 
 #[cfg(all(test, feature = "testexport"))]
 mod tests {
-    use std::{num::NonZeroU64, sync::Arc};
+    use std::{
+        num::NonZeroU64,
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+    };
 
+    use kvproto::{
+        metapb,
+        raft_cmdpb::{CmdType, RaftCmdRequest, Request, Response},
+    };
     use tikv_util::mpsc;
 
-    use super::{LocalReader, ReadDelegate, ReadExecutor};
-    use crate::RaftRouter;
+    use super::{LocalReader, ReadDelegate, ReadExecutor, snapshot_read_error};
+    use crate::{Error, RaftRouter, Result, store::RegionSnapshot};
+
+    struct ScriptedReadExecutor {
+        engine: kvengine::Engine,
+        get_calls: AtomicUsize,
+        request_peer_id: AtomicU64,
+    }
+
+    impl ReadExecutor for ScriptedReadExecutor {
+        fn get_snapshot(&self, region_id: u64, _region_ver: u64) -> Result<RegionSnapshot> {
+            let snap = self
+                .engine
+                .get_snap_access(region_id)
+                .expect("test shard must exist");
+            Ok(RegionSnapshot::from_snapshot(
+                snap,
+                self.engine.get_value_cache(),
+                None,
+            ))
+        }
+
+        fn get_value(
+            &self,
+            _req: &Request,
+            region: &metapb::Region,
+            request_peer_id: u64,
+        ) -> Result<Response> {
+            self.request_peer_id
+                .store(request_peer_id, Ordering::SeqCst);
+            if self.get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(Response::default());
+            }
+            Err(Error::DataIsNotReady {
+                region_id: region.get_id(),
+                peer_id: request_peer_id,
+                safe_ts: 0,
+            })
+        }
+    }
 
     #[test]
     fn test_localreader_direct_snapshot_sets_term() {
@@ -498,6 +571,64 @@ mod tests {
             .get_snapshot(region_id, region_ver)
             .expect("snapshot should be available");
         assert_eq!(snap.term, NonZeroU64::new(7));
+    }
+
+    #[test]
+    fn test_snapshot_expired_read_error_preserves_region_and_peer() {
+        let error = snapshot_read_error(
+            kvengine::Error::SnapshotExpired {
+                region_id: 42,
+                file_id: 7,
+                path: PathBuf::from("missing.sst"),
+            },
+            9,
+        );
+        let Error::DataIsNotReady {
+            region_id,
+            peer_id,
+            safe_ts,
+        } = error
+        else {
+            panic!("snapshot expiration must map to DataIsNotReady");
+        };
+        assert_eq!((region_id, peer_id, safe_ts), (42, 9, 0));
+    }
+
+    #[test]
+    fn test_read_batch_expiration_discards_responses_and_snapshot() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let executor = ScriptedReadExecutor {
+            engine: test_engine.engine.clone(),
+            get_calls: AtomicUsize::new(0),
+            request_peer_id: AtomicU64::new(0),
+        };
+        let mut region = metapb::Region::default();
+        region.set_id(1);
+        let region = Arc::new(region);
+        let mut request = RaftCmdRequest::default();
+        request.mut_header().set_peer({
+            let mut peer = metapb::Peer::default();
+            peer.set_id(9);
+            peer
+        });
+        for cmd_type in [CmdType::Get, CmdType::Snap, CmdType::Get] {
+            let mut subrequest = Request::default();
+            subrequest.set_cmd_type(cmd_type);
+            request.mut_requests().push(subrequest);
+        }
+
+        let response = executor.execute(&request, &region, None, None);
+
+        assert!(response.snapshot.is_none());
+        assert!(response.response.get_responses().is_empty());
+        let data_is_not_ready = response
+            .response
+            .get_header()
+            .get_error()
+            .get_data_is_not_ready();
+        assert_eq!(data_is_not_ready.region_id, 1);
+        assert_eq!(data_is_not_ready.peer_id, 9);
+        assert_eq!(executor.request_peer_id.load(Ordering::SeqCst), 9);
     }
 }
 

@@ -217,6 +217,12 @@ impl From<ErrorInner> for Error {
     }
 }
 
+impl From<kvengine::Error> for ErrorInner {
+    fn from(error: kvengine::Error) -> Self {
+        ErrorInner::Mvcc(crate::storage::mvcc::ErrorInner::CloudKvEngine(error).into())
+    }
+}
+
 impl<T: Into<ErrorInner>> From<T> for Error {
     #[inline]
     default fn from(err: T) -> Self {

@@ -203,16 +203,20 @@ pub async fn remote_handle_request(
         .remote_worker_addr
         .clone();
     let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
-    let mut resp = Response::default();
-    resp.merge_from_bytes(&resp_body)
-        .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
+    decode_remote_response(tag, &resp_body)
+}
 
+fn decode_remote_response(tag: &str, response_body: &[u8]) -> Result<Response> {
+    let mut response = Response::default();
+    response
+        .merge_from_bytes(response_body)
+        .map_err(|error| Error::Other(format!("{tag}: decode response failed: {error:?}")))?;
     debug_assert!(
-        !resp.has_region_error() && !resp.has_locked(),
+        !response.has_locked(),
         "unexpected error in remote cop resp: {:?}",
-        resp
+        response
     );
-    Ok(resp)
+    Ok(response)
 }
 
 pub async fn remote_handle_request_with_retry(
@@ -595,14 +599,25 @@ pub(crate) fn try_remote_dag_handler(
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
     paging_size: Option<u64>,
-) -> Option<Box<dyn RequestHandler>> {
-    let remote_ctx = remote_ctx?;
-    let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
+) -> Result<Option<Box<dyn RequestHandler>>> {
+    let Some(remote_ctx) = remote_ctx else {
+        return Ok(None);
+    };
+    let Some(candidate) =
+        evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)
+    else {
+        return Ok(None);
+    };
     let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
+    let Some(snap) = snap.cloned() else {
+        return Ok(None);
+    };
+    let Some(worker_addr) = remote_ctx
         .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
+        .get(snap.get_keyspace_id(), start_ts)
+    else {
+        return Ok(None);
+    };
     let kv_cfg = remote_ctx.kvengine_config.value();
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
@@ -611,7 +626,12 @@ pub(crate) fn try_remote_dag_handler(
         ranges.push((start, end))
     }
     let blocks_size = if ranges.len() < kv_cfg.remote_coprocessor_num_ranges {
-        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges))
+        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges).map_err(|error| {
+            let error = kvengine::snapshot_table_error(error, snap.get_id());
+            Error::from(crate::storage::mvcc::Error::from(
+                crate::storage::mvcc::ErrorInner::CloudKvEngine(error),
+            ))
+        })?)
     } else {
         // skip calculate blocks size if the number of ranges is too large.
         RemoteBlocksSize::RangeCountFallback(kv_cfg.remote_coprocessor_min_blocks_size)
@@ -628,10 +648,10 @@ pub(crate) fn try_remote_dag_handler(
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
     if blocks_size_value < min_blocks_size {
-        return None;
+        return Ok(None);
     }
     if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
-        return None;
+        return Ok(None);
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
@@ -649,7 +669,7 @@ pub(crate) fn try_remote_dag_handler(
     if cop_req.get_paging_size() != u32::MAX as u64 {
         COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL.inc();
     }
-    Some(
+    Ok(Some(
         RemoteDagDispatcher::new(
             cop_req,
             snap,
@@ -661,7 +681,7 @@ pub(crate) fn try_remote_dag_handler(
             req_ctx.deadline,
         )
         .into_boxed(),
-    )
+    ))
 }
 
 pub(crate) fn try_remote_db9_handler(
@@ -669,16 +689,23 @@ pub(crate) fn try_remote_db9_handler(
     db9: &Db9DagRequest,
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
-) -> Option<Box<dyn RequestHandler>> {
-    let remote_ctx = remote_ctx?;
+) -> Result<Option<Box<dyn RequestHandler>>> {
+    let Some(remote_ctx) = remote_ctx else {
+        return Ok(None);
+    };
     if !is_remote_db9_static_candidate(db9) {
-        return None;
+        return Ok(None);
     }
     let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
+    let Some(snap) = snap.cloned() else {
+        return Ok(None);
+    };
+    let Some(worker_addr) = remote_ctx
         .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
+        .get(snap.get_keyspace_id(), start_ts)
+    else {
+        return Ok(None);
+    };
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -687,7 +714,12 @@ pub(crate) fn try_remote_db9_handler(
     }
     let kv_cfg = remote_ctx.kvengine_config.value();
     let blocks_size = if ranges.len() < kv_cfg.remote_coprocessor_num_ranges {
-        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges))
+        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges).map_err(|error| {
+            let error = kvengine::snapshot_table_error(error, snap.get_id());
+            Error::from(crate::storage::mvcc::Error::from(
+                crate::storage::mvcc::ErrorInner::CloudKvEngine(error),
+            ))
+        })?)
     } else {
         // skip calculate blocks size if the number of ranges is too large.
         RemoteBlocksSize::RangeCountFallback(kv_cfg.remote_coprocessor_min_blocks_size)
@@ -700,10 +732,10 @@ pub(crate) fn try_remote_db9_handler(
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
     if blocks_size_value < min_blocks_size {
-        return None;
+        return Ok(None);
     }
     if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
-        return None;
+        return Ok(None);
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
@@ -717,7 +749,7 @@ pub(crate) fn try_remote_db9_handler(
         "query_digest" => &query_digest,
     );
     let cop_req = build_remote_db9_request(db9, req_ctx);
-    Some(
+    Ok(Some(
         RemoteDagDispatcher::new(
             cop_req,
             snap,
@@ -729,7 +761,7 @@ pub(crate) fn try_remote_db9_handler(
             req_ctx.deadline,
         )
         .into_boxed(),
-    )
+    ))
 }
 
 pub(crate) fn unsupported_remote_db9_request_reason(db9: &Db9DagRequest) -> Option<&'static str> {
@@ -1577,6 +1609,24 @@ mod tests {
     use tipb::{Expr, ResourceGroupTag, ScalarFuncSig};
 
     use super::*;
+
+    #[test]
+    fn test_decode_remote_response_preserves_region_error_as_success() {
+        let mut response = Response::default();
+        let mut data_is_not_ready = kvproto::errorpb::DataIsNotReady::default();
+        data_is_not_ready.set_region_id(42);
+        response
+            .mut_region_error()
+            .set_data_is_not_ready(data_is_not_ready);
+        let response_body = response.write_to_bytes().unwrap();
+
+        let decoded = decode_remote_response("test", &response_body).unwrap();
+
+        assert_eq!(
+            decoded.get_region_error().get_data_is_not_ready().region_id,
+            42
+        );
+    }
 
     struct OkRequestHandler {
         calls: Arc<AtomicUsize>,

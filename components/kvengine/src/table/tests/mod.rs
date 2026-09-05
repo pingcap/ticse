@@ -185,15 +185,16 @@ impl SimpleIterator {
 
 #[maybe_async::async_trait]
 impl Iterator for SimpleIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> crate::table::Result<()> {
         self.next_inner();
 
         if self.valid() {
             assert!(self.value_is_sync(), "next: value is async: {:?}", self);
         }
+        Ok(())
     }
 
-    async fn next_async(&mut self) {
+    async fn next_async(&mut self) -> crate::table::Result<()> {
         self.next_inner();
 
         if self.valid() {
@@ -203,6 +204,7 @@ impl Iterator for SimpleIterator {
                 self
             );
         }
+        Ok(())
     }
 
     fn is_next_sync(&self) -> bool {
@@ -218,7 +220,7 @@ impl Iterator for SimpleIterator {
             .is_some_and(|entry_idx| self.vals_is_sync[entry_idx])
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> crate::table::Result<bool> {
         let ok = self.next_version_inner();
 
         if ok {
@@ -228,10 +230,10 @@ impl Iterator for SimpleIterator {
                 self
             );
         }
-        ok
+        Ok(ok)
     }
 
-    async fn next_version_async(&mut self) -> bool {
+    async fn next_version_async(&mut self) -> crate::table::Result<bool> {
         let ok = self.next_version_inner();
 
         if ok {
@@ -241,7 +243,7 @@ impl Iterator for SimpleIterator {
                 self
             );
         }
-        ok
+        Ok(ok)
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -252,7 +254,7 @@ impl Iterator for SimpleIterator {
     }
 
     #[maybe_async]
-    async fn rewind(&mut self) {
+    async fn rewind(&mut self) -> crate::table::Result<()> {
         if !self.reversed {
             self.idx = 0;
             self.ver_idx = 0;
@@ -260,10 +262,11 @@ impl Iterator for SimpleIterator {
             self.idx = self.latest_offsets.len() as i32 - 1;
             self.ver_idx = 0;
         }
+        Ok(())
     }
 
     #[maybe_async]
-    async fn seek(&mut self, key: InnerKey<'_>) {
+    async fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
         self.idx = search(self.latest_offsets.len(), |idx| {
             self.keys[self.latest_offsets[idx]].chunk().cmp(key.deref()) != Less
         }) as i32;
@@ -271,6 +274,7 @@ impl Iterator for SimpleIterator {
         if self.reversed && (!self.valid() || self.key().cmp(&key) != Equal) {
             self.idx -= 1;
         }
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -295,7 +299,7 @@ async fn get_all(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>) {
         let key_b = Bytes::copy_from_slice(it.key().deref());
         keys.push(key_b);
         vals.push(Bytes::copy_from_slice(it.value().get_value()));
-        next!(it).await;
+        next!(it).await.unwrap();
     }
     (keys, vals)
 }
@@ -312,7 +316,7 @@ async fn get_all_versions(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>, Vec
         let val = it.value();
         vals.push(Bytes::copy_from_slice(val.get_value()));
         vers.push(val.version);
-        it.next_all_version().await;
+        it.next_all_version().await.unwrap();
     }
     (keys, vals, vers)
 }
@@ -436,17 +440,17 @@ async fn verify_iter_core(
         verify_kv(it, ref_it)?;
 
         if check_versions {
-            while next_version!(it).await {
-                let ok = next_version!(ref_it).await;
+            while next_version!(it).await? {
+                let ok = next_version!(ref_it).await?;
                 prop_assert!(ok);
                 verify_kv(it, ref_it)?;
             }
-            let ok = next_version!(ref_it).await;
+            let ok = next_version!(ref_it).await?;
             prop_assert!(!ok);
         }
 
-        next!(it).await;
-        next!(ref_it).await;
+        next!(it).await?;
+        next!(ref_it).await?;
     }
     prop_assert!(!ref_it.valid());
     Ok(())
@@ -459,11 +463,11 @@ async fn init_iter(
     seek_key: Option<InnerKey<'_>>,
 ) {
     if let Some(key) = seek_key {
-        it.seek(key).await;
-        ref_iter.seek(key).await;
+        it.seek(key).await.unwrap();
+        ref_iter.seek(key).await.unwrap();
     } else {
-        it.rewind().await;
-        ref_iter.rewind().await;
+        it.rewind().await.unwrap();
+        ref_iter.rewind().await.unwrap();
     }
 }
 
@@ -485,7 +489,7 @@ fn test_simple_iterator() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
     let mut it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false, 1));
-    it.rewind();
+    it.rewind().unwrap();
     let (n_keys, n_vals) = get_all(it.as_mut());
     for i in 0..keys.len() {
         assert_eq!(keys[i].as_bytes(), n_keys[i]);
@@ -511,7 +515,7 @@ async fn test_simple_iterator_async() {
     {
         let mut it = Box::new(SimpleIterator::from_kvs(kvs.clone(), false));
 
-        it.rewind_async().await;
+        it.rewind_async().await.unwrap();
         let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
         assert_eq!(
             n_keys,
@@ -528,7 +532,7 @@ async fn test_simple_iterator_async() {
                 .collect::<Vec<_>>()
         );
 
-        it.rewind_async().await;
+        it.rewind_async().await.unwrap();
         let (n_keys, n_vals, n_vers) = get_all_versions_async(it.as_mut()).await;
         assert_eq!(
             n_keys,
@@ -551,7 +555,7 @@ async fn test_simple_iterator_async() {
     {
         let mut it = Box::new(SimpleIterator::from_kvs(kvs, true));
 
-        it.rewind_async().await;
+        it.rewind_async().await.unwrap();
         let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
         assert_eq!(
             n_keys,
@@ -568,7 +572,7 @@ async fn test_simple_iterator_async() {
                 .collect::<Vec<_>>()
         );
 
-        it.rewind_async().await;
+        it.rewind_async().await.unwrap();
         let (n_keys, n_vals, _) = get_all_versions_async(it.as_mut()).await;
         assert_eq!(
             n_keys,

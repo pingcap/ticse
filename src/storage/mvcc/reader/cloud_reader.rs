@@ -320,7 +320,7 @@ impl CloudReader {
         start_ts: TimeStamp,
     ) -> Result<TxnCommitRecord> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, 0).await;
+        let item = self.snapshot.try_get(WRITE_CF, &raw_key, 0).await?;
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
             if let Some(record) = Self::get_commit_by_item(&user_meta, item.get_value(), start_ts) {
@@ -329,14 +329,14 @@ impl CloudReader {
         }
         let mut data_iter = self
             .snapshot
-            .new_iterator(WRITE_CF, false, true, None, self.fill_cache)
-            .await;
+            .try_new_iterator(WRITE_CF, false, true, None, self.fill_cache)
+            .await?;
         let mut next_key = Vec::with_capacity(raw_key.len() + 1);
         next_key.extend_from_slice(&raw_key);
         next_key.push(0);
         data_iter
-            .set_range(Bytes::from(raw_key), Bytes::from(next_key))
-            .await;
+            .try_set_range(Bytes::from(raw_key), Bytes::from(next_key))
+            .await?;
         while data_iter.valid() {
             debug_assert!(!kvengine::table::is_deleted(data_iter.meta()));
             // TODO: remove this check, iterator should not return deleted records.
@@ -354,9 +354,9 @@ impl CloudReader {
             if let Some(record) = Self::get_commit_by_item(&user_meta, data_iter.val(), start_ts) {
                 return Ok(record);
             }
-            data_iter.next().await;
+            data_iter.try_next().await?;
         }
-        match self.get_extra(key, start_ts) {
+        match self.get_extra(key, start_ts)? {
             Some((commit_ts, write)) => Ok(TxnCommitRecord::SingleRecord { commit_ts, write }),
             None => Ok(TxnCommitRecord::None {
                 overlapped_write: None,
@@ -506,12 +506,16 @@ impl CloudReader {
     // EXTRA_CF encoding changed in PR #3484 (reverse-bits -> TiKV-style desc).
     // To avoid missing historical records, try the alternative encoding when
     // the primary lookup misses.
-    fn lookup_extra_user_meta(&self, raw_key: &[u8], start_ts: TimeStamp) -> Option<UserMeta> {
+    fn lookup_extra_user_meta(
+        &self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
         let start_ts_u64 = start_ts.into_inner();
         let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64);
-        let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
+        let item = self.snapshot.try_get(EXTRA_CF, &extra_key, 0)?;
         if item.exists() {
-            return Some(UserMeta::from_slice(item.user_meta()));
+            return Ok(Some(UserMeta::from_slice(item.user_meta())));
         }
 
         let candidates = [
@@ -522,12 +526,12 @@ impl CloudReader {
             if candidate.as_ref() == extra_key.as_ref() {
                 continue;
             }
-            let item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
+            let item = self.snapshot.try_get(EXTRA_CF, candidate.as_ref(), 0)?;
             if item.exists() {
-                return Some(UserMeta::from_slice(item.user_meta()));
+                return Ok(Some(UserMeta::from_slice(item.user_meta())));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Check for self-rollback using point lookup optimization.
@@ -537,7 +541,7 @@ impl CloudReader {
         start_ts: TimeStamp,
     ) -> Result<Option<UserMeta>> {
         Ok(self
-            .lookup_extra_user_meta(raw_key, start_ts)
+            .lookup_extra_user_meta(raw_key, start_ts)?
             .filter(UserMeta::is_rollback))
     }
 
@@ -549,11 +553,14 @@ impl CloudReader {
         params: &ScanParams,
     ) -> Result<Option<UserMeta>> {
         let conflict_threshold = params.conflict_threshold.into_inner();
-        let mut extra_iter = self.cached_extra_cf_iter.take().unwrap_or_else(|| {
-            self.snapshot
-                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache)
-        });
-        extra_iter.seek(raw_key);
+        let mut extra_iter = match self.cached_extra_cf_iter.take() {
+            Some(iter) => iter,
+            None => {
+                self.snapshot
+                    .try_new_iterator(EXTRA_CF, false, false, None, self.fill_cache)?
+            }
+        };
+        extra_iter.try_seek(raw_key)?;
 
         let mut iterations = 0usize;
         let mut result = None;
@@ -568,7 +575,7 @@ impl CloudReader {
             validate_extra_key_matches_raw_key(raw_key, extra_iter.key())?;
 
             if kvengine::table::is_deleted(extra_iter.meta()) {
-                extra_iter.next();
+                extra_iter.try_next()?;
                 continue;
             }
 
@@ -583,7 +590,7 @@ impl CloudReader {
                 result = Some(um);
                 break;
             }
-            extra_iter.next();
+            extra_iter.try_next()?;
         }
         Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Legacy, iterations);
         self.cached_extra_cf_iter = Some(extra_iter);
@@ -600,15 +607,20 @@ impl CloudReader {
         let raw_inner_key = InnerKey::from_outer_key(raw_key);
         let conflict_threshold = params.conflict_threshold.into_inner();
         let mut prune_stats = kvengine::read::TsFilterStats::default();
-        let mut extra_iter = self.snapshot.build_pruned_extra_cf_iter(
+        let mut extra_iter = self.snapshot.try_build_pruned_extra_cf_iter(
             raw_key,
             params.pruning_threshold.into_inner(),
             self.fill_cache,
             &mut prune_stats,
-        );
+        )?;
         Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
 
-        extra_iter.seek(raw_inner_key);
+        extra_iter.seek(raw_inner_key).map_err(|error| {
+            ErrorInner::CloudKvEngine(kvengine::snapshot_table_error(
+                error,
+                self.snapshot.get_id(),
+            ))
+        })?;
 
         if !extra_iter.valid() {
             Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, 0);
@@ -625,7 +637,12 @@ impl CloudReader {
             validate_extra_key_matches_raw_key(raw_inner_key.deref(), extra_iter.key().deref())?;
 
             if extra_iter.value().is_deleted() {
-                extra_iter.next();
+                extra_iter.next().map_err(|error| {
+                    ErrorInner::CloudKvEngine(kvengine::snapshot_table_error(
+                        error,
+                        self.snapshot.get_id(),
+                    ))
+                })?;
                 continue;
             }
 
@@ -644,7 +661,12 @@ impl CloudReader {
                 Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
                 return Ok(Some(um));
             }
-            extra_iter.next();
+            extra_iter.next().map_err(|error| {
+                ErrorInner::CloudKvEngine(kvengine::snapshot_table_error(
+                    error,
+                    self.snapshot.get_id(),
+                ))
+            })?;
         }
         Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
         Ok(None)
@@ -652,8 +674,12 @@ impl CloudReader {
 
     // do not use it for conflict check, use `check_write_conflict_in_extra_cf`
     // instead.
-    pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
-        let raw_key = key.to_raw().unwrap();
+    pub fn get_extra(
+        &mut self,
+        key: &Key,
+        start_ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
+        let raw_key = key.to_raw()?;
         self.get_extra_with_raw_key(&raw_key, start_ts)
     }
 
@@ -661,25 +687,27 @@ impl CloudReader {
         &mut self,
         raw_key: &[u8],
         start_ts: TimeStamp,
-    ) -> Option<(TimeStamp, Write)> {
-        let user_meta = self.lookup_extra_user_meta(raw_key, start_ts)?;
-        Some(if user_meta.is_rollback() {
+    ) -> Result<Option<(TimeStamp, Write)>> {
+        let Some(user_meta) = self.lookup_extra_user_meta(raw_key, start_ts)? else {
+            return Ok(None);
+        };
+        Ok(Some(if user_meta.is_rollback() {
             (start_ts, Write::new(WriteType::Rollback, start_ts, None))
         } else {
             (
                 user_meta.commit_ts.into(),
                 Write::new(WriteType::Lock, start_ts, None),
             )
-        })
+        }))
     }
 
     pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
-        let raw_key = key.to_raw().unwrap();
+        let raw_key = key.to_raw()?;
         self.load_lock_with_raw_key(&raw_key)
     }
 
     pub fn load_lock_with_raw_key(&mut self, raw_key: &[u8]) -> Result<Option<LockOrSharedLocks>> {
-        let item = self.snapshot.get(LOCK_CF, raw_key, 0);
+        let item = self.snapshot.try_get(LOCK_CF, raw_key, 0)?;
         self.statistics.lock.get += 1;
         self.statistics.lock.flow_stats.read_keys += 1;
         self.statistics.lock.flow_stats.read_bytes += item.value_len();
@@ -699,7 +727,10 @@ impl CloudReader {
         _gc_fence_limit: Option<TimeStamp>,
     ) -> Result<Option<Value>> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner()).await;
+        let item = self
+            .snapshot
+            .try_get(WRITE_CF, &raw_key, ts.into_inner())
+            .await?;
         self.statistics.write.get += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
         self.statistics.write.flow_stats.read_keys += 1;
@@ -734,9 +765,9 @@ impl CloudReader {
         let mut res = vec![];
         let mut cursor = self
             .snapshot
-            .new_iterator(WRITE_CF, false, true, None, self.fill_cache)
-            .await;
-        cursor.seek(&raw_key).await;
+            .try_new_iterator(WRITE_CF, false, true, None, self.fill_cache)
+            .await?;
+        cursor.try_seek(&raw_key).await?;
 
         while cursor.valid() {
             if cursor.key() != raw_key {
@@ -750,7 +781,7 @@ impl CloudReader {
                     res.push(parsed);
                 }
             }
-            cursor.next().await;
+            cursor.try_next().await?;
         }
         Ok(res)
     }
@@ -771,7 +802,10 @@ impl CloudReader {
         raw_key: &[u8],
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
-        let item = self.snapshot.get(WRITE_CF, raw_key, ts.into_inner()).await;
+        let item = self
+            .snapshot
+            .try_get(WRITE_CF, raw_key, ts.into_inner())
+            .await?;
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -805,8 +839,8 @@ impl CloudReader {
         let raw_key = key.to_raw()?;
         let item = self
             .snapshot
-            .get(WRITE_CF, &raw_key, start_ts.into_inner())
-            .await;
+            .try_get(WRITE_CF, &raw_key, start_ts.into_inner())
+            .await?;
         if item.value_len() > 0 {
             return Ok(OldValue::value(item.get_value().to_vec()));
         }
@@ -820,7 +854,7 @@ impl CloudReader {
     ) -> Result<kvengine::read::Iterator> {
         let mut lock_iter =
             self.snapshot
-                .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
+                .try_new_iterator(LOCK_CF, false, false, None, self.fill_cache)?;
         let lower_bound: Bytes = if let Some(start) = start {
             Bytes::from(start.to_raw()?)
         } else {
@@ -831,7 +865,7 @@ impl CloudReader {
         } else {
             self.snapshot.clone_end_key()
         };
-        if lock_iter.set_range(lower_bound, upper_bound) {
+        if lock_iter.try_set_range(lower_bound, upper_bound)? {
             self.statistics.lock.seek += 1;
         }
         self.statistics.lock.seek_tombstone += lock_iter.take_skipped_tombstones();
@@ -927,7 +961,7 @@ impl CloudReader {
                 is_remain = true;
                 break;
             }
-            lock_iter.next();
+            lock_iter.try_next()?;
             self.statistics.lock.next += 1;
             self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
             if self.take_lock_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
@@ -1074,8 +1108,8 @@ impl CloudReader {
     ) -> Result<Option<(TimeStamp, Write)>> {
         let item = self
             .snapshot
-            .get_newer(WRITE_CF, raw_key, ts.into_inner())
-            .await;
+            .try_get_newer(WRITE_CF, raw_key, ts.into_inner())
+            .await?;
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
             let (commit_ts, write) = parse_write(&user_meta, item.get_value());
@@ -1087,33 +1121,33 @@ impl CloudReader {
     /// Return the first committed key for which `start_ts` equals to `ts`
     // TODO: support async.
     pub fn seek_ts(&mut self, ts: TimeStamp) -> Result<Option<Key>> {
-        let mut it = self
-            .snapshot
-            .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
-        it.rewind();
+        let mut it =
+            self.snapshot
+                .try_new_iterator(WRITE_CF, false, true, None, self.fill_cache)?;
+        it.try_rewind()?;
         while it.valid() {
             debug_assert!(!kvengine::table::is_deleted(it.meta()));
             // TODO: remove this check, iterator should not return deleted records.
             if kvengine::table::is_deleted(it.meta()) {
-                it.next();
+                it.try_next()?;
                 continue;
             }
             let user_meta = UserMeta::from_slice(it.user_meta());
             if user_meta.start_ts == ts.into_inner() {
                 return Ok(Some(Key::from_raw(it.key())));
             }
-            it.next()
+            it.try_next()?
         }
         Ok(None)
     }
 
     pub fn get_extras(&mut self, key: &Key) -> Result<Vec<(TimeStamp, Write)>> {
-        let raw_key = key.to_raw().unwrap();
+        let raw_key = key.to_raw()?;
         let mut writes = vec![];
         let mut extra_iter = self
             .snapshot
-            .new_iterator(EXTRA_CF, false, false, None, true);
-        extra_iter.seek(&raw_key);
+            .try_new_iterator(EXTRA_CF, false, false, None, true)?;
+        extra_iter.try_seek(&raw_key)?;
         while extra_iter.valid() {
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
@@ -1127,7 +1161,7 @@ impl CloudReader {
                 (um.commit_ts, WriteType::Lock)
             };
             writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
-            extra_iter.next();
+            extra_iter.try_next()?;
         }
         Ok(writes)
     }

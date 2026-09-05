@@ -1619,12 +1619,18 @@ impl Engine {
                 delete.set_level(0);
                 delete.set_cf(-1);
                 deletes.push(delete);
-            } else if del_prefixes
-                .inner_delete_bounds()
-                .any(|bound| t.has_data_in_bound(bound))
-            {
-                overlaps.push((t.id(), 0, -1));
-                total_size += t.size();
+            } else {
+                let mut has_data = false;
+                for bound in del_prefixes.inner_delete_bounds() {
+                    if t.has_data_in_bound(bound)? {
+                        has_data = true;
+                        break;
+                    }
+                }
+                if has_data {
+                    overlaps.push((t.id(), 0, -1));
+                    total_size += t.size();
+                }
             }
         }
         for cf in 0..NUM_CFS {
@@ -1641,7 +1647,7 @@ impl Engine {
                         deletes.push(delete);
                     } else if t
                         .has_any_overlap_async(del_prefixes.inner_delete_bounds())
-                        .await
+                        .await?
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
                         total_size += t.size();
@@ -5141,8 +5147,8 @@ async fn compact_destroy_range(
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
-                    let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    let mut iter = cf_t.new_iterator(false, false)?;
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5152,7 +5158,7 @@ async fn compact_destroy_range(
                             builder.add(cf, key, &iter.value(), None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -5174,8 +5180,8 @@ async fn compact_destroy_range(
                 ctx.checksum_type,
                 ctx.encryption_key.clone(),
             );
-            let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            let mut iter = t.new_iterator(false, false)?;
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5185,7 +5191,7 @@ async fn compact_destroy_range(
                     builder.add(key, &iter.value(), None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -5437,8 +5443,8 @@ async fn compact_truncate_ts(
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
-                    let mut iter = cf_t.new_iterator(false, false);
-                    iter.rewind();
+                    let mut iter = cf_t.new_iterator(false, false)?;
+                    iter.rewind()?;
                     while iter.valid() {
                         let key = iter.key();
                         let value = iter.value();
@@ -5448,7 +5454,7 @@ async fn compact_truncate_ts(
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -5470,8 +5476,8 @@ async fn compact_truncate_ts(
                 checksum_type,
                 ctx.encryption_key.clone(),
             );
-            let mut iter = t.new_iterator(false, false);
-            iter.rewind();
+            let mut iter = t.new_iterator(false, false)?;
+            iter.rewind()?;
             while iter.valid() {
                 let key = iter.key();
                 let value = iter.value();
@@ -5481,7 +5487,7 @@ async fn compact_truncate_ts(
                     builder.add(key, &value, None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -5716,8 +5722,8 @@ async fn compact_trim_over_bound(
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
-                    let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    let mut iter = cf_t.new_iterator(false, false)?;
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5725,7 +5731,7 @@ async fn compact_trim_over_bound(
                         }
                         builder.add(cf, key, &iter.value(), None)?;
                         output_rows += 1;
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -5747,8 +5753,8 @@ async fn compact_trim_over_bound(
                 checksum_tp,
                 ctx.encryption_key.clone(),
             );
-            let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            let mut iter = t.new_iterator(false, false)?;
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5756,7 +5762,7 @@ async fn compact_trim_over_bound(
                 }
                 builder.add(key, &iter.value(), None)?;
                 output_rows += 1;
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -6344,14 +6350,14 @@ async fn compact_for_cf(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek(start);
+    iter.seek(start)?;
     while iter.valid() && iter.key() < end {
         let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
-                iter.next_all_version();
+                iter.next_all_version()?;
                 continue;
             }
         } else {
@@ -6411,7 +6417,7 @@ async fn compact_for_cf(
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
-                    iter.next_all_version();
+                    iter.next_all_version()?;
                     continue;
                 }
             } else {
@@ -6427,11 +6433,11 @@ async fn compact_for_cf(
                             )?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                         continue;
                     }
                 }
@@ -6531,7 +6537,7 @@ async fn compact_for_cf(
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
         }
-        iter.next_all_version();
+        iter.next_all_version()?;
     }
     if !sst_builder.is_empty() {
         cnt += 1;
@@ -6641,7 +6647,7 @@ async fn l0_compact(
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
-                let iter = tbl.new_iterator(false, false);
+                let iter = tbl.new_iterator(false, false)?;
                 iters.push(iter);
             }
         }
@@ -6795,7 +6801,7 @@ async fn major_compact(
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
-                let iter = tbl.new_iterator(false, false);
+                let iter = tbl.new_iterator(false, false)?;
                 iters.push(iter);
             }
         }
@@ -6964,7 +6970,7 @@ async fn transform_for_columnar(
             .into();
         let mut iters: Vec<Box<dyn Iterator>> = Vec::with_capacity(tbls.len());
         for tbl in tbls {
-            iters.push(tbl.new_iterator(false, false));
+            iters.push(tbl.new_iterator(false, false)?);
         }
         let mut compact_reader = RowToColumnarReader::new(
             schema.clone(),
@@ -7414,7 +7420,7 @@ async fn convert_row_file_to_columnar_file(
         let mut iters: Vec<Box<dyn crate::table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
-                iters.push(tbl.new_iterator(false, false));
+                iters.push(tbl.new_iterator(false, false)?);
             }
         }
         if iters.is_empty() {

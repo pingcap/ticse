@@ -20,10 +20,12 @@ struct RocksEntriesIterator {
 
     cur_entry: Option<Entry>,
     result: crate::Result<()>,
+    error: Option<table::Error>,
 }
 
 impl table::Iterator for RocksEntriesIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> table::Result<()> {
+        self.check_error()?;
         let res = self.move_to_next_entry().and_then(|has_next| {
             if has_next {
                 self.fill_cur_entry()
@@ -35,18 +37,19 @@ impl table::Iterator for RocksEntriesIterator {
         self.handle_result(res)
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> table::Result<bool> {
+        self.check_error()?;
         unreachable!()
     }
 
-    fn rewind(&mut self) {
-        self.result = Ok(());
-
+    fn rewind(&mut self) -> table::Result<()> {
+        self.check_error()?;
         let res = self.rewind_impl().and_then(|_| self.fill_cur_entry());
-        self.handle_result(res);
+        self.handle_result(res)
     }
 
-    fn seek(&mut self, _key: InnerKey<'_>) {
+    fn seek(&mut self, _key: InnerKey<'_>) -> table::Result<()> {
+        self.check_error()?;
         unreachable!()
     }
 
@@ -65,7 +68,7 @@ impl table::Iterator for RocksEntriesIterator {
     }
 
     fn valid(&self) -> bool {
-        self.cur_entry.is_some()
+        self.error.is_none() && self.cur_entry.is_some()
     }
 }
 
@@ -88,19 +91,33 @@ impl RocksEntriesIterator {
             write: RocksMultiFileIterator::new(importer, write_metas),
             cur_entry: None,
             result: Ok(()),
+            error: None,
         }
     }
 
-    fn handle_result(&mut self, res: crate::Result<()>) {
+    fn handle_result(&mut self, res: crate::Result<()>) -> table::Result<()> {
         if let Err(err) = res {
+            let table_err = table::Error::Other(err.to_string());
             error!(
                 ?err;
                 "RocksEntriesIterator: encountered an error, the backup data may be invalid."
             );
-            self.result = Err(err);
+            self.cur_entry = None;
+            if self.result.is_ok() {
+                self.result = Err(err);
+            }
+            self.error.get_or_insert(table_err.clone());
             self.write.make_invalid();
             self.default.make_invalid();
+            return Err(table_err);
         }
+        Ok(())
+    }
+
+    fn check_error(&self) -> table::Result<()> {
+        self.error
+            .as_ref()
+            .map_or(Ok(()), |error| Err(error.clone()))
     }
 
     fn ingest_id(&self) -> &[u8] {
@@ -311,9 +328,9 @@ pub(crate) fn convert_sst(
     let region_ver = req.get_header().get_region_epoch().get_version();
     let mut it = RocksEntriesIterator::new(importer, req);
     let ingest_id = it.ingest_id().to_vec();
-    let cs = kv.build_ingest_files(region_id, region_ver, &mut it, ingest_id, shard_meta)?;
+    let cs = kv.build_ingest_files(region_id, region_ver, &mut it, ingest_id, shard_meta);
     it.result?;
-    Ok(cs)
+    Ok(cs?)
 }
 
 struct Entry {

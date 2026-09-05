@@ -1104,7 +1104,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         paging_size,
-                    );
+                    )?;
                     let remote_tag = snap
                         .get_kvengine_snap()
                         .map(|snap| remote_cop_request_tag(snap, req_ctx))
@@ -1229,7 +1229,7 @@ impl<E: Engine> Endpoint<E> {
                             &db9,
                             req_ctx,
                             remote_ctx,
-                        ) {
+                        )? {
                             with_tls_tracker(|tracker| {
                                 // Remote handlers must mark the request before returning so the
                                 // endpoint keeps the remote dispatch precharge instead of refunding
@@ -2082,14 +2082,15 @@ impl<E: Engine> Endpoint<E> {
                         let res = fut.await;
                         match res {
                             Ok(mut resp) => {
-                                response.set_data(resp.take_data());
                                 if let Some(err) = resp.region_error.take() {
                                     response.set_region_error(err);
+                                } else {
+                                    response.set_data(resp.take_data());
+                                    if let Some(lock_info) = resp.locked.take() {
+                                        response.set_locked(lock_info);
+                                    }
+                                    response.set_other_error(resp.take_other_error());
                                 }
-                                if let Some(lock_info) = resp.locked.take() {
-                                    response.set_locked(lock_info);
-                                }
-                                response.set_other_error(resp.take_other_error());
                                 // keep the exec details already generated.
                                 response.set_exec_details_v2(resp.take_exec_details_v2());
                                 GLOBAL_TRACKERS.with_tracker(cur_tracker, |tracker| {
@@ -3051,6 +3052,7 @@ fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: 
         "batch cop task error-response";
         "err" => %e
     );
+    batch_resp.clear_data();
     let tag;
     make_error_response_common!(batch_resp, tag, e);
 }
@@ -7085,7 +7087,13 @@ mod tests {
             resp.set_data(vec![1, 2, i]);
             responses.push(Ok(resp));
         }
-        responses.push(Err(box_err!("foo")));
+        responses.push(Err(Error::from(crate::storage::mvcc::Error::from(
+            crate::storage::mvcc::ErrorInner::CloudKvEngine(kvengine::Error::SnapshotExpired {
+                region_id: 42,
+                file_id: 7,
+                path: "/tmp/missing-snapshot.sst".into(),
+            }),
+        ))));
 
         let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(responses).into_boxed()));
         let resp_vec = block_on_stream(
@@ -7099,7 +7107,10 @@ mod tests {
             assert_eq!(resp.get_data(), [1, 2, i as u8]);
         }
         assert_eq!(resp_vec[5].get_data().len(), 0);
-        assert!(!resp_vec[5].get_other_error().is_empty());
+        let data_is_not_ready = resp_vec[5].get_region_error().get_data_is_not_ready();
+        assert_eq!(data_is_not_ready.region_id, 42);
+        assert_eq!(data_is_not_ready.peer_id, 0);
+        assert_eq!(data_is_not_ready.safe_ts, 0);
     }
 
     #[test]
@@ -7803,6 +7814,23 @@ mod tests {
             "message should contain original error, got: {}",
             region_err.get_message()
         );
+    }
+
+    #[test]
+    fn test_make_error_response_snapshot_expired() {
+        let response = make_error_response(Error::from(crate::storage::mvcc::Error::from(
+            crate::storage::mvcc::ErrorInner::CloudKvEngine(kvengine::Error::SnapshotExpired {
+                region_id: 42,
+                file_id: 7,
+                path: "/tmp/missing-snapshot.sst".into(),
+            }),
+        )));
+
+        assert!(response.get_data().is_empty());
+        let data_is_not_ready = response.get_region_error().get_data_is_not_ready();
+        assert_eq!(data_is_not_ready.region_id, 42);
+        assert_eq!(data_is_not_ready.peer_id, 0);
+        assert_eq!(data_is_not_ready.safe_ts, 0);
     }
 
     #[test]
@@ -9029,6 +9057,28 @@ mod tests {
             "message should contain original CPU throttle info, got: {}",
             region_err.get_message()
         );
+    }
+
+    #[test]
+    fn test_snapshot_expired_batch_response_discards_data() {
+        let mut response = coppb::StoreBatchTaskResponse::new();
+        response.set_data(vec![1, 2, 3]);
+        make_error_batch_response(
+            &mut response,
+            Error::from(crate::storage::mvcc::Error::from(
+                crate::storage::mvcc::ErrorInner::CloudKvEngine(kvengine::Error::SnapshotExpired {
+                    region_id: 42,
+                    file_id: 7,
+                    path: "/tmp/missing-snapshot.sst".into(),
+                }),
+            )),
+        );
+
+        assert!(response.get_data().is_empty());
+        let data_is_not_ready = response.get_region_error().get_data_is_not_ready();
+        assert_eq!(data_is_not_ready.region_id, 42);
+        assert_eq!(data_is_not_ready.peer_id, 0);
+        assert_eq!(data_is_not_ready.safe_ts, 0);
     }
 
     #[test]

@@ -2586,7 +2586,15 @@ impl<'a> PeerMsgHandler<'a> {
                 || estimated_entries >= region_max_entries
                 || table_count > max_tables_threshold
             {
-                if let Some(k) = shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0) {
+                let split_key = match shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0)
+                {
+                    Ok(split_key) => split_key,
+                    Err(error) => {
+                        warn!("failed to get region split key"; "region_id" => self.region_id(), "error" => ?error);
+                        return false;
+                    }
+                };
+                if let Some(k) = split_key {
                     info!(
                         "region {} split, estimated size {}, estimated entries {}, table count {}, max_size {}",
                         self.peer.tag(),

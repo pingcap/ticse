@@ -875,7 +875,7 @@ impl Delegate {
 
         let mut iter =
             SkipOpTxnFileIterator::new(TxnFileIterator::new(txn_file, false), true, true);
-        iter.rewind();
+        iter.rewind().map_err(|err| Error::Other(Box::new(err)))?;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(loader.keyspace_id);
 
         if txn_file_ref.is_locked() {
@@ -959,7 +959,7 @@ impl Delegate {
                 self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
                 rows_size = 0;
             }
-            iter.next();
+            iter.next().map_err(|err| Error::Other(Box::new(err)))?;
         }
 
         self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)
@@ -1016,7 +1016,7 @@ impl Delegate {
                 self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
                 rows_size = 0;
             }
-            iter.next();
+            iter.next().map_err(|err| Error::Other(Box::new(err)))?;
         }
 
         self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)
@@ -1056,7 +1056,7 @@ impl Delegate {
                 self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
                 rows_size = 0;
             }
-            iter.next();
+            iter.next().map_err(|err| Error::Other(Box::new(err)))?;
         }
 
         self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)

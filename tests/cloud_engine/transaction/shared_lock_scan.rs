@@ -293,7 +293,7 @@ fn test_cloud_delta_scanner_skips_shared_lock_wrapper() {
     write_lock_values(&engine, shard_id, &[(raw_key, shared_locks.to_bytes())]);
 
     let snapshot = engine.get_snap_access(shard_id).unwrap();
-    let mut scanner = CloudDeltaScanner::new(snapshot, 0, None, None, false);
+    let mut scanner = CloudDeltaScanner::new(snapshot, 0, None, None, false).unwrap();
     scanner.init().unwrap();
     assert!(scanner.next_entry().unwrap().is_none());
 }

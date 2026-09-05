@@ -250,6 +250,23 @@ pub fn get_tag_from_header(header: &errorpb::Error) -> &'static str {
 
 pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
     match e {
+        Error(box ErrorInner::CloudKvEngine(kvengine::Error::SnapshotExpired {
+            region_id,
+            ..
+        }))
+        | Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+            box MvccErrorInner::CloudKvEngine(kvengine::Error::SnapshotExpired {
+                region_id, ..
+            }),
+        ))))) => {
+            let mut data_is_not_ready = errorpb::DataIsNotReady::default();
+            data_is_not_ready.set_region_id(*region_id);
+            data_is_not_ready.set_peer_id(0);
+            data_is_not_ready.set_safe_ts(0);
+            let mut error = errorpb::Error::default();
+            error.set_data_is_not_ready(data_is_not_ready);
+            Some(error)
+        }
         // TODO: use `Error::cause` instead.
         Error(box ErrorInner::Kv(KvError(box KvErrorInner::Request(ref e))))
         | Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Engine(KvError(
@@ -564,6 +581,8 @@ impl TryFrom<SharedError> for Error {
 
 #[cfg(test)]
 mod test {
+    use std::path::PathBuf;
+
     use kvproto::kvrpcpb::{LockUpgradeConflictReason, WriteConflictReason};
 
     use super::*;
@@ -577,6 +596,27 @@ mod test {
             let region_error = extract_region_error_from_error(&error.into()).unwrap();
 
             assert_eq!(region_error.get_server_is_busy().reason, reason);
+        }
+    }
+
+    #[test]
+    fn test_extract_snapshot_expired_as_data_is_not_ready() {
+        let snapshot_expired = || kvengine::Error::SnapshotExpired {
+            region_id: 42,
+            file_id: 7,
+            path: PathBuf::from("missing.sst"),
+        };
+        let direct = Error::from(ErrorInner::CloudKvEngine(snapshot_expired()));
+        let nested = Error::from(TxnError::from(MvccError::from(
+            MvccErrorInner::CloudKvEngine(snapshot_expired()),
+        )));
+
+        for error in [&direct, &nested] {
+            let region_error = extract_region_error_from_error(error).unwrap();
+            let data_is_not_ready = region_error.get_data_is_not_ready();
+            assert_eq!(data_is_not_ready.region_id, 42);
+            assert_eq!(data_is_not_ready.peer_id, 0);
+            assert_eq!(data_is_not_ready.safe_ts, 0);
         }
     }
 

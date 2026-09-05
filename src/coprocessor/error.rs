@@ -105,6 +105,18 @@ impl From<KvError> for Error {
 impl From<MvccError> for Error {
     fn from(err: MvccError) -> Self {
         match err {
+            MvccError(box MvccErrorInner::CloudKvEngine(kvengine::Error::SnapshotExpired {
+                region_id,
+                ..
+            })) => {
+                let mut data_is_not_ready = kvproto::errorpb::DataIsNotReady::default();
+                data_is_not_ready.set_region_id(region_id);
+                data_is_not_ready.set_peer_id(0);
+                data_is_not_ready.set_safe_ts(0);
+                let mut error = kvproto::errorpb::Error::default();
+                error.set_data_is_not_ready(data_is_not_ready);
+                Error::Region(error)
+            }
             MvccError(box MvccErrorInner::KeyIsLocked(info)) => Error::Locked(info),
             MvccError(box MvccErrorInner::Kv(kv_error)) => Error::from(kv_error),
             e => Error::Other(e.to_string()),
@@ -165,5 +177,31 @@ impl ErrorCodeExt for Error {
             Error::MemoryQuotaExceeded => error_code::coprocessor::MEMORY_QUOTA_EXCEEDED,
             Error::Other(_) => error_code::UNKNOWN,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn test_snapshot_expired_mvcc_error_becomes_region_error() {
+        let error = Error::from(MvccError::from(MvccErrorInner::CloudKvEngine(
+            kvengine::Error::SnapshotExpired {
+                region_id: 42,
+                file_id: 7,
+                path: PathBuf::from("missing.sst"),
+            },
+        )));
+
+        let Error::Region(region_error) = error else {
+            panic!("snapshot expiration must remain a typed region error");
+        };
+        let data_is_not_ready = region_error.get_data_is_not_ready();
+        assert_eq!(data_is_not_ready.region_id, 42);
+        assert_eq!(data_is_not_ready.peer_id, 0);
+        assert_eq!(data_is_not_ready.safe_ts, 0);
     }
 }

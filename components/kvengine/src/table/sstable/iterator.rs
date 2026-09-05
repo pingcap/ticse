@@ -21,7 +21,7 @@ pub struct BlockIterator {
     /// Index of the current entry in the block.
     /// This is a 0-based index, meaning the first entry is at index 0.
     idx: i32,
-    err: Option<table::Error>,
+    valid: bool,
 
     // current entry fields.
     diff_key_addr: LocalAddr,
@@ -43,7 +43,7 @@ impl fmt::Debug for BlockIterator {
             .field("num_entries", &self.num_entries)
             .field("b", &LogValue::value(&self.b))
             .field("idx", &self.idx)
-            .field("err", &self.err)
+            .field("valid", &self.valid)
             .field("diff_key_addr", &self.diff_key_addr)
             .field("ver", &self.ver)
             .field("old_ver", &self.old_ver)
@@ -58,7 +58,7 @@ impl fmt::Debug for BlockIterator {
 impl BlockIterator {
     fn set_block(&mut self, b: Bytes) {
         self.b = b;
-        self.err = None;
+        self.valid = false;
         self.idx = 0;
         self.reset_current_entry();
         self.load_entries();
@@ -153,10 +153,11 @@ impl BlockIterator {
     fn set_idx(&mut self, i: i32) {
         self.idx = i;
         if i >= self.num_entries() as i32 || i < 0 {
-            self.err = Some(table::Error::Eof);
+            self.valid = false;
+            self.reset_current_entry();
             return;
         }
-        self.err = None;
+        self.valid = true;
         let cur_entry_addr = self.get_entry_addr(i as usize);
         let entry_data = cur_entry_addr.get(self.b.chunk());
 
@@ -236,9 +237,9 @@ impl fmt::Debug for TableIterator {
 }
 
 impl TableIterator {
-    pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
-        let idx = t.load_index(fill_cache);
-        Self {
+    pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> table::Result<Self> {
+        let idx = t.load_index(fill_cache)?;
+        Ok(Self {
             t,
             idx,
             old_idx: None,
@@ -253,21 +254,33 @@ impl TableIterator {
             iter_state: IterState::NewVersion,
             block_buf: vec![],
             decryption_buf: vec![],
+        })
+    }
+
+    fn reset_position(&mut self) {
+        self.iter_state = IterState::NewVersion;
+        self.bi.valid = false;
+        self.old_bi.reset_current_entry();
+        self.old_bi.valid = false;
+        self.key_buf.clear();
+    }
+
+    fn terminal_error(&self) -> table::Result<()> {
+        match &self.err {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 
-    fn reset(&mut self) {
-        self.err = None;
-        self.iter_state = IterState::NewVersion;
-        self.old_bi.reset_current_entry();
-    }
-
-    pub fn error(&self) -> &Option<table::Error> {
-        &self.err
+    fn fail(&mut self, error: table::Error) -> table::Error {
+        self.reset_position();
+        self.bi.b.clear();
+        self.old_bi.b.clear();
+        self.err.get_or_insert(error).clone()
     }
 
     #[maybe_async::both]
-    async fn set_block(&mut self, b_pos: i32) -> bool {
+    async fn set_block(&mut self, b_pos: i32) -> table::Result<()> {
         self.b_pos = b_pos;
         // Panic on a block-load I/O error instead of swallowing it: the iterator
         // stack above has no error channel, so returning would read as EOF and
@@ -283,32 +296,25 @@ impl TableIterator {
                 self.fill_cache,
             )
             .await
-            .unwrap_or_else(|err| {
-                panic!(
-                    "failed to load block: {:?}, file: {}, block: {:?}",
-                    err,
-                    self.t.id(),
-                    self.b_pos
-                );
-            });
+            .map_err(|error| self.fail(error))?;
         self.bi.set_block(block);
-        true
+        Ok(())
     }
 
     #[maybe_async::both]
-    async fn set_block_for_seek(&mut self, b_pos: usize) -> bool {
+    async fn set_block_for_seek(&mut self, b_pos: usize) -> table::Result<()> {
         let b_pos = b_pos as i32;
         if !self.bi.b.is_empty() && self.b_pos == b_pos {
-            return true;
+            return Ok(());
         }
         self.set_block(b_pos).await
     }
 
     #[maybe_async::both]
-    async fn set_old_block(&mut self, b_pos: i32) -> bool {
+    async fn set_old_block(&mut self, b_pos: i32) -> table::Result<()> {
         self.old_b_pos = b_pos;
-        let old_block = self.get_old_idx();
-        let block = match self
+        let old_block = self.get_old_idx()?;
+        let block = self
             .t
             .load_old_block(
                 &old_block,
@@ -318,81 +324,74 @@ impl TableIterator {
                 self.fill_cache,
             )
             .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                self.err = Some(e);
-                self.old_bi.b.clear();
-                self.old_bi.reset_current_entry();
-                return false;
-            }
-        };
+            .map_err(|error| self.fail(error))?;
         self.old_bi.set_block(block);
-        true
+        Ok(())
     }
 
     #[maybe_async::both]
-    async fn seek_to_first(&mut self) {
-        self.reset();
+    async fn seek_to_first(&mut self) -> table::Result<()> {
+        self.terminal_error()?;
+        self.reset_position();
         let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
-            self.err = Some(table::Error::Eof);
-            return;
+            return Ok(());
         }
-        if !self.set_block(0).await {
-            return;
-        }
+        self.set_block(0).await?;
         self.bi.seek_to_first();
         self.sync_block_iterator();
+        Ok(())
     }
 
     #[maybe_async::both]
-    async fn seek_to_last(&mut self) {
-        self.reset();
+    async fn seek_to_last(&mut self) -> table::Result<()> {
+        self.terminal_error()?;
+        self.reset_position();
         let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
-            self.err = Some(table::Error::Eof);
-            return;
+            return Ok(());
         }
-        if !self.set_block(num_blocks as i32 - 1).await {
-            return;
-        }
+        self.set_block(num_blocks as i32 - 1).await?;
         self.bi.seek_to_last();
         self.sync_block_iterator();
+        Ok(())
     }
 
     #[maybe_async::both]
-    async fn seek_in_block(&mut self, b_pos: usize, key: InnerKey<'_>) {
-        if !self.set_block_for_seek(b_pos).await {
-            return;
-        }
+    async fn seek_in_block(&mut self, b_pos: usize, key: InnerKey<'_>) -> table::Result<()> {
+        self.set_block_for_seek(b_pos).await?;
         self.bi.seek(key);
         self.sync_block_iterator();
+        Ok(())
     }
 
     #[maybe_async::both]
-    async fn seek_from_offset(&mut self, b_pos: usize, offset: usize, key: InnerKey<'_>) {
-        if !self.set_block_for_seek(b_pos).await {
-            return;
-        }
+    async fn seek_from_offset(
+        &mut self,
+        b_pos: usize,
+        offset: usize,
+        key: InnerKey<'_>,
+    ) -> table::Result<()> {
+        self.set_block_for_seek(b_pos).await?;
         self.bi.set_idx(offset as i32);
         self.sync_block_iterator();
         if self.key() >= key {
-            return;
+            return Ok(());
         }
         self.bi.seek(key);
         self.sync_block_iterator();
+        Ok(())
     }
 
     #[maybe_async::both]
-    async fn seek_inner(&mut self, key: InnerKey<'_>) {
-        self.reset();
+    async fn seek_inner(&mut self, key: InnerKey<'_>) -> table::Result<()> {
+        self.terminal_error()?;
+        self.reset_position();
         let idx = self.idx.seek_block(key);
         if idx == 0 {
             // The smallest key in our table is already strictly > key. We can return that.
             // This is like a SeekToFirst.
-            self.seek_from_offset(0, 0, key).await;
-            return;
+            return self.seek_from_offset(0, 0, key).await;
         }
 
         // block[idx].smallest is > key.
@@ -401,56 +400,58 @@ impl TableIterator {
         // 1) Everything in block[idx-1] is strictly < key. In this case, we should go
         // to the first    element of block[idx].
         // 2) Some element in block[idx-1] is >= key. We should go to that element.
-        self.seek_in_block(idx - 1, key).await;
-        if self.err.is_some() {
+        self.seek_in_block(idx - 1, key).await?;
+        if !self.bi.valid {
             // Case 1. Need to visit block[idx].
             if idx == self.idx.num_blocks() {
                 // If idx == len(itr.t.blockEndOffsets), then input key is greater than ANY
                 // element of table. There's nothing we can do. Valid() should
                 // return false as we seek to end of table.
-                return;
+                return Ok(());
             }
-            self.err = None;
             // Since block[idx].smallest is > key. This is essentially a
             // block[idx].SeekToFirst.
-            self.seek_from_offset(idx, 0, key).await;
+            self.seek_from_offset(idx, 0, key).await?;
         }
         // Case 2: No need to do anything. We already did the seek in
         // block[idx-1].
+        Ok(())
     }
 
     #[maybe_async::both]
-    async fn seek_for_prev(&mut self, key: InnerKey<'_>) {
+    async fn seek_for_prev(&mut self, key: InnerKey<'_>) -> table::Result<()> {
         // TODO: Optimize this. We shouldn't have to take a Prev step.
-        self.seek_inner(key).await;
-        if self.key() != key {
-            self.prev_inner().await;
+        self.seek_inner(key).await?;
+        if !self.valid() {
+            self.seek_to_last().await?;
+        } else if self.key() != key {
+            self.prev_inner().await?;
         }
+        Ok(())
     }
 
     #[maybe_async::both(Recursion)]
-    async fn next_inner(&mut self) {
-        self.err = None;
+    async fn next_inner(&mut self) -> table::Result<()> {
+        self.terminal_error()?;
         self.iter_state = IterState::NewVersion;
         if self.b_pos >= self.idx.num_blocks() as i32 {
-            self.err = Some(table::Error::Eof);
-            return;
+            self.reset_position();
+            return Ok(());
         }
         if self.bi.b.is_empty() {
-            if !self.set_block(self.b_pos).await {
-                return;
-            }
+            self.set_block(self.b_pos).await?;
             self.bi.seek_to_first();
             self.sync_block_iterator();
-            return;
+            return Ok(());
         }
         self.bi.next();
         self.sync_block_iterator();
-        if self.err.is_some() {
+        if !self.bi.valid {
             self.b_pos += 1;
             self.bi.b.clear();
-            self.next_inner().await;
+            self.next_inner().await?;
         }
+        Ok(())
     }
 
     fn is_next_sync_inner(&self) -> bool {
@@ -458,29 +459,28 @@ impl TableIterator {
     }
 
     #[maybe_async::both(Recursion)]
-    async fn prev_inner(&mut self) {
-        self.err = None;
+    async fn prev_inner(&mut self) -> table::Result<()> {
+        self.terminal_error()?;
         self.iter_state = IterState::NewVersion;
         if self.b_pos < 0 {
-            self.err = Some(table::Error::Eof);
-            return;
+            self.reset_position();
+            return Ok(());
         }
         if self.bi.b.is_empty() {
-            if !self.set_block(self.b_pos).await {
-                return;
-            }
+            self.set_block(self.b_pos).await?;
             self.bi.seek_to_last();
             self.sync_block_iterator();
-            return;
+            return Ok(());
         }
 
         self.bi.prev();
         self.sync_block_iterator();
-        if self.err.is_some() {
+        if !self.bi.valid {
             self.b_pos -= 1;
             self.bi.b.clear();
-            self.prev_inner().await;
+            self.prev_inner().await?;
         }
+        Ok(())
     }
 
     fn is_prev_sync_inner(&self) -> bool {
@@ -488,13 +488,11 @@ impl TableIterator {
     }
 
     fn sync_block_iterator(&mut self) {
-        if self.bi.err.is_none() {
+        if self.bi.valid {
             self.key_buf.truncate(0);
             self.key_buf
                 .extend_from_slice(self.bi.get_common_prefix().deref());
             self.key_buf.extend_from_slice(self.bi.get_diff_key());
-        } else {
-            self.err = self.bi.err.clone();
         }
     }
 
@@ -517,33 +515,36 @@ impl TableIterator {
             && &key[old_common_prefix.len()..] == self.old_bi.get_diff_key()
     }
 
-    fn get_old_idx(&mut self) -> Arc<Index> {
+    fn get_old_idx(&mut self) -> table::Result<Arc<Index>> {
         if self.old_idx.is_none() {
-            let old_idx = self.t.load_old_index(self.fill_cache);
+            let old_idx = self
+                .t
+                .load_old_index(self.fill_cache)
+                .map_err(|error| self.fail(error))?;
             self.old_idx = Some(old_idx);
         }
-        self.old_idx.as_ref().unwrap().clone()
+        Ok(self.old_idx.as_ref().unwrap().clone())
     }
 
     #[maybe_async::both]
-    async fn seek_old_block(&mut self) -> Option<table::Error> {
+    async fn seek_old_block(&mut self) -> table::Result<()> {
         assert!(self.iter_state == IterState::NewVersion);
-        let old_idx = self.get_old_idx();
+        let old_idx = self.get_old_idx()?;
         let mut old_b_pos = old_idx.seek_block(self.key()) as i32 - 1;
         if old_b_pos == -1 {
             old_b_pos = 0;
         }
         if (self.old_bi.b.is_empty() || old_b_pos != self.old_b_pos)
-            && !self.set_old_block(old_b_pos).await
+            && self.set_old_block(old_b_pos).await.is_err()
         {
-            return self.err.clone().or_else(|| self.old_bi.err.clone());
+            return self.terminal_error();
         }
         self.old_bi
             .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
-        assert!(self.old_bi.err.is_none());
+        assert!(self.old_bi.valid);
         assert!(self.bi.old_ver == self.old_bi.ver);
         self.iter_state = IterState::OldVersion;
-        None
+        Ok(())
     }
 
     pub fn set_reversed(&mut self, reversed: bool) {
@@ -554,11 +555,11 @@ impl TableIterator {
 #[maybe_async::async_trait]
 impl table::Iterator for TableIterator {
     #[maybe_async]
-    async fn next(&mut self) {
+    async fn next(&mut self) -> table::Result<()> {
         if !self.reversed {
-            self.next_inner().await;
+            self.next_inner().await
         } else {
-            self.prev_inner().await;
+            self.prev_inner().await
         }
     }
 
@@ -577,12 +578,13 @@ impl table::Iterator for TableIterator {
     }
 
     #[maybe_async]
-    async fn next_version(&mut self) -> bool {
+    async fn next_version(&mut self) -> table::Result<bool> {
+        self.terminal_error()?;
         if self.bi.old_ver == 0 {
-            return false;
+            return Ok(false);
         }
         if self.iter_state == IterState::OldVersioDone {
-            return false;
+            return Ok(false);
         }
         if self.same_old_key() {
             if self.iter_state == IterState::NewVersion {
@@ -595,36 +597,19 @@ impl table::Iterator for TableIterator {
                 // version.
                 self.old_bi.next();
             }
-            if self.old_bi.err.is_some() {
+            if !self.old_bi.valid {
                 self.iter_state = IterState::OldVersioDone;
-                return false;
+                return Ok(false);
             }
             if !self.same_old_key() {
                 self.iter_state = IterState::OldVersioDone;
-                return false;
+                return Ok(false);
             }
             self.iter_state = IterState::OldVersion;
-            return true;
+            return Ok(true);
         }
-        self.err = self.seek_old_block().await;
-        // Same fail-stop rule as set_block, for the old-version block. A
-        // load_old_block error reaches here as self.err, and this assert
-        // panics on it instead of continuing. The old-version path has no
-        // error channel either, so continuing would silently drop the older
-        // version and return a wrong result.
-        assert!(
-            self.err.is_none(),
-            "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",
-            self.err,
-            self.t.id(),
-            self.key(),
-            self.b_pos,
-            self.old_b_pos,
-            self.bi.old_ver,
-            self.old_bi.ver,
-            self.old_bi.err,
-        );
-        true
+        self.seek_old_block().await?;
+        Ok(true)
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -635,20 +620,20 @@ impl table::Iterator for TableIterator {
     }
 
     #[maybe_async]
-    async fn rewind(&mut self) {
+    async fn rewind(&mut self) -> table::Result<()> {
         if !self.reversed {
-            self.seek_to_first().await;
+            self.seek_to_first().await
         } else {
-            self.seek_to_last().await;
+            self.seek_to_last().await
         }
     }
 
     #[maybe_async]
-    async fn seek(&mut self, key: InnerKey<'_>) {
+    async fn seek(&mut self, key: InnerKey<'_>) -> table::Result<()> {
         if !self.reversed {
-            self.seek_inner(key).await;
+            self.seek_inner(key).await
         } else {
-            self.seek_for_prev(key).await;
+            self.seek_for_prev(key).await
         }
     }
 
@@ -671,7 +656,7 @@ impl table::Iterator for TableIterator {
     }
 
     fn valid(&self) -> bool {
-        self.err.is_none()
+        self.err.is_none() && self.bi.valid
     }
 
     #[cfg(debug_assertions)]
@@ -714,7 +699,7 @@ mod tests {
         iterator.set_block(block_data.clone());
 
         assert_eq!(iterator.b, block_data);
-        assert!(iterator.err.is_none());
+        assert!(!iterator.valid);
         assert_eq!(iterator.idx, 0);
         assert_eq!(iterator.num_entries, 2);
     }
@@ -764,7 +749,7 @@ mod tests {
 
         iterator.next();
         assert_eq!(iterator.idx, 3); // Should be out of bounds
-        assert!(iterator.err.is_some()); // Should set an error
+        assert!(!iterator.valid);
     }
 
     #[test]
@@ -783,7 +768,7 @@ mod tests {
 
         iterator.prev();
         assert_eq!(iterator.idx, -1); // Should be out of bounds
-        assert!(iterator.err.is_some()); // Should set an error
+        assert!(!iterator.valid);
     }
 
     #[test]

@@ -1022,20 +1022,20 @@ impl Shard {
     }
 
     /// Get suggest key for region split.
-    pub fn get_suggest_split_key(&self, bucket_size: u64) -> Option<Bytes> {
-        let candidate_keys = self.get_candidate_inner_keys(bucket_size);
+    pub fn get_suggest_split_key(&self, bucket_size: u64) -> Result<Option<Bytes>> {
+        let candidate_keys = self.get_candidate_inner_keys(bucket_size)?;
         if candidate_keys.is_empty() {
-            return None;
+            return Ok(None);
         }
         let split_idx = candidate_keys.len() * 2 / 3;
-        Some(self.to_outer_key(candidate_keys[split_idx].as_ref()))
+        Ok(Some(self.to_outer_key(candidate_keys[split_idx].as_ref())))
     }
 
     fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Bytes {
         [self.keyspace_prefix(), inner_key.deref()].concat().into()
     }
 
-    fn get_candidate_inner_keys(&self, bucket_size: u64) -> Vec<OwnedInnerKey> {
+    fn get_candidate_inner_keys(&self, bucket_size: u64) -> Result<Vec<OwnedInnerKey>> {
         let data = self.get_data();
         let mut ln_tables = 0;
         data.for_each_level(|_, lvl| {
@@ -1067,7 +1067,7 @@ impl Shard {
                             // ignore small l0 table.
                             continue;
                         }
-                        let idx = tbl.load_index(true);
+                        let idx = tbl.load_index(true)?;
                         if idx.num_blocks() <= step {
                             continue;
                         }
@@ -1084,16 +1084,20 @@ impl Shard {
             }
         }
         candidate_inner_keys.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
-        candidate_inner_keys
+        Ok(candidate_inner_keys)
     }
 
-    pub fn get_evenly_split_keys(&self, count: usize, bucket_size: u64) -> Option<Vec<Bytes>> {
+    pub fn get_evenly_split_keys(
+        &self,
+        count: usize,
+        bucket_size: u64,
+    ) -> Result<Option<Vec<Bytes>>> {
         if count <= 1 {
-            return None;
+            return Ok(None);
         }
-        let candidate_inner_keys = self.get_candidate_inner_keys(bucket_size);
+        let candidate_inner_keys = self.get_candidate_inner_keys(bucket_size)?;
         if candidate_inner_keys.len() < 2 {
-            return None;
+            return Ok(None);
         }
         // Split at table boundaries.
         let steps = evenly_distribute(candidate_inner_keys.len(), count);
@@ -1105,7 +1109,7 @@ impl Shard {
             key_idx += step;
         }
         split_keys.dedup();
-        Some(split_keys)
+        Ok(Some(split_keys))
     }
 
     /// Finds an approximate half-split key in the raw outer-key range
@@ -4330,13 +4334,13 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         match self.get_table(key) {
             Some(t) => {
                 self.get_in_table(key, version, key_hash, t, out_val_owner)
                     .await
             }
-            None => table::Value::new(),
+            None => Ok(table::Value::new()),
         }
     }
 
@@ -4348,7 +4352,7 @@ impl LevelHandler {
         key_hash: u64,
         tbl: &SsTable,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         tbl.get(key, version, key_hash, out_val_owner, self.level)
             .await
     }
@@ -4406,16 +4410,16 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         if let Some(tbl) = self.get_table(key) {
             return tbl
                 .get_newer(key, version, key_hash, out_val_owner, self.level)
                 .await;
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn get_data_bound(&self) -> Option<DataBound<'_>> {
@@ -4427,7 +4431,7 @@ impl LevelHandler {
         Some(DataBound::new(first.smallest(), last.biggest(), true))
     }
 
-    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
+    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> table::Result<usize> {
         let mut blocks_size = 0;
         let mut prev_table_id = 0;
         let mut prev_block_right = 0;
@@ -4441,7 +4445,7 @@ impl LevelHandler {
             }
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
-            let first_idx = first_table.load_index(true);
+            let first_idx = first_table.load_index(true)?;
             let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
             let first_block_left = first_idx.seek_block(start_key).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
@@ -4466,14 +4470,14 @@ impl LevelHandler {
                 }
             }
             let last_table = overlap_tables.last().unwrap();
-            let last_idx = last_table.load_index(true);
+            let last_idx = last_table.load_index(true)?;
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key);
             let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
             blocks_size += last_block_right * last_avg_block_size;
             prev_table_id = last_table.id();
             prev_block_right = last_block_right;
         }
-        blocks_size
+        Ok(blocks_size)
     }
 }
 

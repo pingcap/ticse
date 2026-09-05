@@ -23,14 +23,14 @@ pub async fn has_data_in_range<S: Snapshot>(
         let raw_left = std::cmp::max(left.to_raw().unwrap(), snap.clone_start_key().to_vec());
         let mut raw_right = std::cmp::min(right.to_raw().unwrap(), snap.clone_end_key().to_vec());
         let mut iter = snap
-            .new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
-            .await;
-        iter.seek(&raw_left).await;
+            .try_new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
+            .await?;
+        iter.try_seek(&raw_left).await?;
         if iter.valid() && iter.key() < raw_right.as_slice() {
             return Ok(true);
         }
-        let mut extra_iter = snap.new_iterator(EXTRA_CF, false, false, Some(u64::MAX), true);
-        extra_iter.seek(&raw_left);
+        let mut extra_iter = snap.try_new_iterator(EXTRA_CF, false, false, Some(u64::MAX), true)?;
+        extra_iter.try_seek(&raw_left)?;
         raw_right.put_u64(u64::MAX);
         return Ok(extra_iter.valid() && extra_iter.key() < raw_right.as_slice());
     }

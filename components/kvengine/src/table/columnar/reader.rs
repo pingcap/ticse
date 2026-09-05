@@ -3228,11 +3228,11 @@ impl ColumnarReader for ColumnarRowTableReader {
             encode_common_handle_row_key(self.schema.table_id, handle)
         };
         if self.iter.is_cf_sync(WRITE_CF) {
-            self.iter.seek(InnerKey::from_inner_buf(&row_key));
+            self.iter.seek(InnerKey::from_inner_buf(&row_key))?;
         } else {
             self.iter
                 .seek_async(InnerKey::from_inner_buf(&row_key))
-                .await;
+                .await?;
         }
         Ok(())
     }
@@ -3250,9 +3250,9 @@ impl ColumnarReader for ColumnarRowTableReader {
                 .await?;
             read_rows += 1;
             if self.iter.is_cf_sync(WRITE_CF) {
-                self.iter.next_all_version();
+                self.iter.next_all_version()?;
             } else {
-                self.iter.next_all_version_async().await;
+                self.iter.next_all_version_async().await?;
             }
         }
         Ok(read_rows)
@@ -3273,8 +3273,8 @@ impl PrefixedRowIterator {
 #[maybe_async::async_trait]
 impl table::Iterator for PrefixedRowIterator {
     #[maybe_async]
-    async fn next(&mut self) {
-        self.iter.next().await;
+    async fn next(&mut self) -> table::Result<()> {
+        self.iter.next().await
     }
 
     fn is_next_sync(&self) -> bool {
@@ -3282,7 +3282,7 @@ impl table::Iterator for PrefixedRowIterator {
     }
 
     #[maybe_async]
-    async fn next_version(&mut self) -> bool {
+    async fn next_version(&mut self) -> table::Result<bool> {
         self.iter.next_version().await
     }
 
@@ -3291,13 +3291,13 @@ impl table::Iterator for PrefixedRowIterator {
     }
 
     #[maybe_async]
-    async fn rewind(&mut self) {
-        self.iter.rewind().await;
+    async fn rewind(&mut self) -> table::Result<()> {
+        self.iter.rewind().await
     }
 
     #[maybe_async]
-    async fn seek(&mut self, key: InnerKey<'_>) {
-        self.iter.seek(key).await;
+    async fn seek(&mut self, key: InnerKey<'_>) -> table::Result<()> {
+        self.iter.seek(key).await
     }
 
     fn is_cf_sync(&self, cf: usize) -> bool {
@@ -3426,7 +3426,7 @@ impl ColumnarReader for RowMvccReader {
         self.row_reader
             .iter
             .seek_async(InnerKey::from_inner_buf(&row_key))
-            .await;
+            .await?;
         Ok(())
     }
 
@@ -3442,11 +3442,11 @@ impl ColumnarReader for RowMvccReader {
             while self.row_reader.iter.valid()
                 && self.row_reader.iter.value().version > self.read_ts
             {
-                if next_version_async!(self.row_reader.iter) {
+                if next_version_async!(self.row_reader.iter)? {
                     continue;
                 }
                 // No more versions for this handle across all sources.
-                next_async!(self.row_reader.iter);
+                next_async!(self.row_reader.iter)?;
             }
             if !self.row_reader.iter.valid() {
                 break;
@@ -3454,7 +3454,7 @@ impl ColumnarReader for RowMvccReader {
             if self.row_reader.iter.value().version > self.read_ts {
                 // A safety net: in case the iterator can't advance versions but
                 // also can't advance keys, avoid an infinite loop.
-                next_async!(self.row_reader.iter);
+                next_async!(self.row_reader.iter)?;
                 continue;
             }
 
@@ -3468,7 +3468,7 @@ impl ColumnarReader for RowMvccReader {
             read_rows += 1;
 
             // Skip remaining versions of the same handle.
-            next_async!(self.row_reader.iter);
+            next_async!(self.row_reader.iter)?;
         }
         Ok(read_rows)
     }
@@ -3551,7 +3551,7 @@ impl ColumnarFilterReader for RowToColumnarReader {
         self.row_reader
             .iter
             .seek_async(InnerKey::from_inner_buf(&start_row_key))
-            .await;
+            .await?;
         Ok(())
     }
 
@@ -3567,7 +3567,7 @@ impl ColumnarFilterReader for RowToColumnarReader {
         self.row_reader
             .iter
             .seek_async(InnerKey::from_inner_buf(&start_row_key))
-            .await;
+            .await?;
         Ok(())
     }
 
@@ -3623,7 +3623,7 @@ impl ColumnarFilterReader for RowToColumnarReader {
                         .await?;
                     read_row += 1;
                 }
-                next_async!(self.row_reader.iter);
+                next_async!(self.row_reader.iter)?;
                 continue;
             }
 
@@ -3633,8 +3633,8 @@ impl ColumnarFilterReader for RowToColumnarReader {
                 .await?;
 
             read_row += 1;
-            if !next_version_async!(self.row_reader.iter) {
-                next_async!(self.row_reader.iter);
+            if !next_version_async!(self.row_reader.iter)? {
+                next_async!(self.row_reader.iter)?;
             }
         }
 

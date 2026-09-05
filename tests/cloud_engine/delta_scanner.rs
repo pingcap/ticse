@@ -390,7 +390,8 @@ fn delta_scanner_multi_versions_same_key() {
         let upper = Key::from_raw(&upper_raw);
         // Scan delta from 0 to include all versions
         let mut scanner =
-            CloudDeltaScanner::new(snap.clone(), 0, Some(lower.clone()), Some(upper), filter_ts);
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower.clone()), Some(upper), filter_ts)
+                .unwrap();
         scanner.init().unwrap();
 
         let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
@@ -438,7 +439,8 @@ fn delta_scanner_versions_and_lock_on_same_key() {
         let lower = Key::from_raw(&k);
         let upper = Key::from_raw(&upper_raw);
         let mut scanner =
-            CloudDeltaScanner::new(snap.clone(), 0, Some(lower.clone()), Some(upper), filter_ts);
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower.clone()), Some(upper), filter_ts)
+                .unwrap();
         scanner.init().unwrap();
 
         let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
@@ -491,7 +493,7 @@ fn delta_scanner_mixed_keys_committed_and_uncommitted() {
         let lower = Key::from_raw(&k1);
         let upper = Key::from_raw(&upper_raw);
         let mut scanner =
-            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts);
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts).unwrap();
         scanner.init().unwrap();
 
         let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
@@ -548,7 +550,8 @@ fn delta_scanner_filtered_by_start_ts() {
             Some(lower.clone()),
             Some(upper),
             filter_ts,
-        );
+        )
+        .unwrap();
         scanner.init().unwrap();
 
         let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
@@ -647,7 +650,7 @@ fn randomized_writes_and_verify(key_space: usize) {
         let lower = Key::from_raw(&min_key);
         let upper = Key::from_raw(&upper_raw);
         let mut scanner =
-            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts);
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts).unwrap();
         scanner.init().unwrap();
 
         // Collect results using SeqAgg and verify both set-equality and
@@ -705,7 +708,7 @@ fn delta_scanner_filter_pessimistic_locks() {
         let lower = Key::from_raw(&k1);
         let upper = Key::from_raw(&upper_raw);
         let mut scanner =
-            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts);
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts).unwrap();
         scanner.init().unwrap();
 
         let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
@@ -760,7 +763,7 @@ fn delta_scanner_filter_lock_type_locks() {
         let lower = Key::from_raw(&k1);
         let upper = Key::from_raw(&upper_raw);
         let mut scanner =
-            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts);
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts).unwrap();
         scanner.init().unwrap();
 
         let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();

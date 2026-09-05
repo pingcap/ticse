@@ -11,7 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kvengine::new_blob_filename;
+use grpcio::{ChannelBuilder, EnvBuilder};
+use kvengine::{
+    NUM_CFS, new_blob_filename, parse_file_id_from_path, table::sstable::BlockCacheType,
+};
+use kvproto::{
+    kvrpcpb::{GetRequest, GetResponse},
+    tikvpb::TikvClient,
+};
 use security::SecurityConfig;
 use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, alloc_node_id,
@@ -20,11 +27,11 @@ use test_cloud_server::{
     oss::prepare_dfs,
 };
 use test_pd_client::PdWrapper;
-use tikv::config::TikvConfig;
+use tikv::{config::TikvConfig, storage::pause_next_kv_get_after_snapshot};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 use uuid::Uuid;
 
-use crate::cases::{i_to_key, i_to_keyspace_key, i_to_val};
+use crate::cases::{FailpointGuard, cfg_notify_hit, i_to_key, i_to_keyspace_key, i_to_val};
 
 fn kvengine_local_dirs(config: &TikvConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(1 + config.kvengine.extra_dirs.len());
@@ -60,6 +67,163 @@ fn list_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> Vec<PathBuf> {
 
 fn count_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> usize {
     list_files_with_ext_in_dirs(dirs, ext).len()
+}
+
+fn raw_get(client: &mut test_cloud_server::client::ClusterClient, key: &[u8]) -> GetResponse {
+    let region_id = client.get_region_id(key);
+    let ctx = client.new_rpc_ctx(region_id, key).unwrap();
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+    let mut req = GetRequest::default();
+    req.set_context(ctx);
+    req.set_key(key.to_vec());
+    req.set_version(u64::MAX);
+    kv_client.kv_get(&req).unwrap()
+}
+
+#[test]
+fn test_retired_sst_snapshot_requires_fd_eviction_before_data_is_not_ready() {
+    run_retired_sst_snapshot_lifecycle(false);
+}
+
+#[test]
+fn test_async_retired_sst_snapshot_returns_data_is_not_ready() {
+    run_retired_sst_snapshot_lifecycle(true);
+}
+
+fn run_retired_sst_snapshot_lifecycle(force_async: bool) {
+    let node_id = alloc_node_id();
+    let mut cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(100);
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::hours(1);
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        cfg.kvengine.block_cache_type = BlockCacheType::None;
+        cfg.readpool.unified.min_thread_count = 4;
+        cfg.readpool.unified.max_thread_count = 4;
+        cfg.server.grpc_concurrency = 4;
+        cfg.server.grpc_keepalive_time = ReadableDuration::secs(60);
+        cfg.server.grpc_keepalive_timeout = ReadableDuration::secs(60);
+    });
+    let compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    let mut client = cluster.new_client();
+    let key = i_to_key(0);
+    let expected = i_to_val(0);
+    let region_id = client.get_region_id(&key);
+    for start in (0..1_000).step_by(100) {
+        client.put_kv(start..start + 100, i_to_key, i_to_val);
+        cluster.flush_memtable(region_id).unwrap();
+        assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    }
+
+    let engine = cluster.get_kvengine(node_id);
+    must_wait(
+        || engine.get_shard_stat(region_id).compaction_score > 1.0,
+        10,
+        || "test setup did not create compactable L0 SSTs".to_owned(),
+    );
+    let old_paths = list_files_with_ext_in_dirs(
+        &kvengine_local_dirs(cluster.get_node_config(node_id)),
+        "sst",
+    );
+    let old_ids = old_paths
+        .iter()
+        .map(|path| parse_file_id_from_path(path).unwrap())
+        .collect::<Vec<_>>();
+    assert!(!old_ids.is_empty(), "test setup created no SSTs");
+
+    let primed_response = raw_get(&mut client, &key);
+    assert!(!primed_response.has_region_error(), "{:?}", primed_response);
+    assert_eq!(primed_response.get_value(), expected);
+
+    let _async_guard = force_async
+        .then(|| FailpointGuard::new().cfg("kvengine_force_async_snapshot", "return(false)"));
+    let (async_dispatch_rx, _async_dispatch_guard) = if force_async {
+        let (rx, guard) = cfg_notify_hit("kv_get_async_dispatch");
+        (Some(rx), Some(guard))
+    } else {
+        (None, None)
+    };
+    let (entered_rx, resume_expired) = pause_next_kv_get_after_snapshot(region_id);
+    let mut expired_req = GetRequest::default();
+    let expired_ctx = client.new_rpc_ctx(region_id, &key).unwrap();
+    expired_req.set_context(expired_ctx);
+    expired_req.set_key(key.clone());
+    expired_req.set_version(u64::MAX);
+    let fresh_req = expired_req.clone();
+    let server_addr = cluster.get_node_config(node_id).server.addr.clone();
+    let env = Arc::new(EnvBuilder::new().cq_count(1).build());
+    let channel = ChannelBuilder::new(env)
+        .keepalive_time(Duration::from_secs(60))
+        .keepalive_timeout(Duration::from_secs(60))
+        .connect(&server_addr);
+    let expired_tikv = TikvClient::new(channel);
+    let expired_request = thread::spawn(move || expired_tikv.kv_get(&expired_req).unwrap());
+    entered_rx
+        .blocking_recv()
+        .expect("get did not retain the old snapshot");
+
+    drop(compact_guard);
+    must_wait(
+        || engine.get_shard_stat(region_id).l0_table_count == 0,
+        30,
+        || "compaction did not replace the retained snapshots' L0 SSTs".to_owned(),
+    );
+    let current_ids = (0..NUM_CFS)
+        .flat_map(|cf| engine.get_cf_levels_files(region_id, cf))
+        .flatten()
+        .map(|(id, ..)| id)
+        .collect::<Vec<_>>();
+    assert!(
+        old_ids.iter().all(|id| !current_ids.contains(id)),
+        "compaction metadata still references an old SST"
+    );
+
+    let (fresh_entered_rx, resume_fresh) = pause_next_kv_get_after_snapshot(region_id);
+    let fresh_env = Arc::new(EnvBuilder::new().cq_count(1).build());
+    let fresh_channel = ChannelBuilder::new(fresh_env)
+        .keepalive_time(Duration::from_secs(60))
+        .keepalive_timeout(Duration::from_secs(60))
+        .connect(&server_addr);
+    let fresh_tikv = TikvClient::new(fresh_channel);
+    let fresh_request = thread::spawn(move || fresh_tikv.kv_get(&fresh_req).unwrap());
+    fresh_entered_rx
+        .blocking_recv()
+        .expect("fresh get did not retain the replacement snapshot");
+
+    for path in &old_paths {
+        std::fs::remove_file(path).unwrap();
+    }
+
+    for file_id in &old_ids {
+        engine.remove_fd_cache(*file_id);
+    }
+    resume_expired.send(()).unwrap();
+    let expired_response = expired_request.join().unwrap();
+    assert!(
+        expired_response.has_region_error(),
+        "{:?}",
+        expired_response
+    );
+    let region_error = expired_response.get_region_error();
+    assert!(
+        region_error.has_data_is_not_ready(),
+        "{:?}",
+        expired_response
+    );
+    let expired = region_error.get_data_is_not_ready();
+    assert_eq!(expired.get_region_id(), region_id);
+    assert_eq!(expired.get_peer_id(), 0);
+    assert_eq!(expired.get_safe_ts(), 0);
+
+    resume_fresh.send(()).unwrap();
+    let fresh_response = fresh_request.join().unwrap();
+    assert!(!fresh_response.has_region_error(), "{:?}", fresh_response);
+    assert_eq!(fresh_response.get_value(), expected);
+    if let Some(async_dispatch_rx) = async_dispatch_rx {
+        async_dispatch_rx
+            .blocking_recv()
+            .expect("expired get did not use async read dispatch");
+    }
+    cluster.stop();
 }
 
 // To reproduce https://github.com/tidbcloud/cloud-storage-engine/issues/3281, where file gc

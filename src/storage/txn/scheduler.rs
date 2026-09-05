@@ -560,7 +560,11 @@ impl<L: LockManager> SchedulerInner<L> {
         let tctx = task_slot.get_mut(&cid).unwrap_or_else(|| {
             panic!("cid {} not in task slot", cid);
         });
-        if self.latches.acquire(&mut tctx.lock, cid) {
+        if self
+            .latches
+            .acquire(&mut tctx.lock, cid)
+            .map_err(|err| (tctx.lock.region_id, StorageError::from(err)))?
+        {
             // Check deadline early.
             // TODO: implement a fast path to release without acquiring the latch.
             if let Err(e) = tctx.task.as_ref().unwrap().cmd.deadline().check() {
@@ -937,7 +941,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
 
-        if self.inner.latches.acquire(&mut tctx.lock, cid) {
+        let acquired = match self.inner.latches.acquire(&mut tctx.lock, cid) {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                drop(task_slot);
+                self.finish_with_err_without_release_latch(cid, err);
+                return;
+            }
+        };
+        if acquired {
             fail_point!("txn_scheduler_acquire_success");
             tctx.on_schedule();
             let task = tctx.task.take().unwrap();
@@ -2666,6 +2678,16 @@ mod tests {
     use api_version::ApiV2;
     use cloud_server::mock_kv_engine::TestKvEngine;
     use futures_executor::block_on;
+    use kvengine::{
+        EncryptionState, GLOBAL_SHARD_END_KEY, UserMeta,
+        table::{
+            InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder,
+            TxnCtx, TxnFile, TxnFileId,
+            file::{FdCache, LocalFile},
+            sstable::BlockCache,
+        },
+        util::test_util::KeyBuilder,
+    };
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
@@ -2799,6 +2821,289 @@ mod tests {
         (new_test_scheduler_with_engine(engine.clone()), engine)
     }
 
+    struct LocalTxnFileFixture {
+        txn_file: TxnFile,
+        path: std::path::PathBuf,
+        fd_cache: FdCache,
+        temp_dir: tempfile::TempDir,
+    }
+
+    impl LocalTxnFileFixture {
+        fn new(start_ts: u64, key_builder: &KeyBuilder) -> Self {
+            let mut builder = TxnChunkBuilder::new(start_ts, 64, None, TXN_FILE_FORMAT_V2);
+            for index in 100..200 {
+                let key = key_builder.i_to_key(index);
+                builder.add_entry(
+                    InnerKey::from_outer_key(&key),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    &key,
+                );
+            }
+            let mut data = vec![];
+            builder.finish(&mut data);
+            let temp_dir = tempfile::tempdir().unwrap();
+            let path = temp_dir.path().join("scheduler-txn-file");
+            std::fs::write(&path, data).unwrap();
+            let fd_cache = FdCache::new(2);
+            let local_file = Arc::new(
+                LocalFile::open_ext(start_ts, path.clone(), None, Some(fd_cache.clone()), false)
+                    .unwrap(),
+            );
+            let chunk =
+                TxnChunk::new(local_file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            let user_meta = UserMeta::new(start_ts, start_ts + 1).to_array().to_vec();
+            let txn_ctx = TxnCtx::new(
+                user_meta.into(),
+                vec![].into(),
+                start_ts + 1,
+                InnerKey::from_inner_buf(b""),
+                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+            );
+            let txn_file =
+                TxnFile::new(TxnFileId::new(1, 1, start_ts), vec![chunk], txn_ctx).unwrap();
+            Self {
+                txn_file,
+                path,
+                fd_cache,
+                temp_dir,
+            }
+        }
+
+        fn expire(self) -> (TxnFile, std::path::PathBuf) {
+            self.txn_file.expire_ttl_cache();
+            self.fd_cache.remove(self.txn_file.start_ts());
+            drop(self.temp_dir);
+            (self.txn_file, self.path)
+        }
+    }
+
+    fn txn_file_lock(txn_file: TxnFile, region_id: u64) -> Lock {
+        let mut lock = Lock::new(42, &[], None);
+        lock.set_region_id_start_ts(region_id, txn_file.start_ts());
+        lock.txn_file = Some(TxnFileLatchTarget::Present(txn_file));
+        lock
+    }
+
+    fn pause_command(key: Key, region_id: u64) -> Command {
+        let mut context = Context::default();
+        context.set_region_id(region_id);
+        commands::Pause::new(vec![key], 0, context).cmd
+    }
+
+    fn counting_boolean_callback(
+        callback_count: Arc<AtomicUsize>,
+    ) -> (
+        SchedulerTaskCallback,
+        std_mpsc::Receiver<crate::storage::Result<()>>,
+    ) {
+        let (result_tx, result_rx) = std_mpsc::channel();
+        let callback = StorageCallback::Boolean(Box::new(move |result| {
+            callback_count.fetch_add(1, Ordering::SeqCst);
+            result_tx.send(result).unwrap();
+        }));
+        (
+            SchedulerTaskCallback::NormalRequestCallback(callback),
+            result_rx,
+        )
+    }
+
+    #[test]
+    fn test_initial_latch_enoent_completes_without_release_and_callback_once() {
+        let (scheduler, _) = new_test_scheduler();
+        let key_builder = KeyBuilder::new(42, "t_");
+        let (missing_txn_file, missing_path) = LocalTxnFileFixture::new(91, &key_builder).expire();
+        let mut holder_lock = txn_file_lock(missing_txn_file, 7);
+        assert!(
+            scheduler
+                .inner
+                .latches
+                .acquire(&mut holder_lock, 1)
+                .unwrap()
+        );
+        let key = Key::from_raw(&key_builder.i_to_key(150));
+        let mut prepared_lock = Lock::new(42, std::slice::from_ref(&key), None);
+        prepared_lock.set_region_id_start_ts(7, 1000);
+        let callback_count = Arc::new(AtomicUsize::new(0));
+        let (callback, result_rx) = counting_boolean_callback(callback_count.clone());
+        let cid = scheduler.inner.gen_id();
+
+        scheduler.schedule_command(
+            Some(cid),
+            pause_command(key, 7),
+            callback,
+            Some(prepared_lock),
+        );
+
+        let result = result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            result,
+            Err(StorageError(box StorageErrorInner::CloudKvEngine(
+                kvengine::Error::SnapshotExpired {
+                    region_id: 7,
+                    file_id: 91,
+                    path,
+                }
+            ))) if path == missing_path
+        ));
+        assert_eq!(callback_count.load(Ordering::SeqCst), 1);
+        assert!(!scheduler.inner.get_task_slot(cid).contains_key(&cid));
+        assert!(
+            scheduler
+                .inner
+                .latches
+                .release(&holder_lock, 1, None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_wakeup_latch_enoent_uses_error_channel_and_callback_once() {
+        let (scheduler, _) = new_test_scheduler();
+        let key_builder = KeyBuilder::new(42, "t_");
+        let holder_fixture = LocalTxnFileFixture::new(90, &key_builder);
+        let mut holder_lock = txn_file_lock(holder_fixture.txn_file.clone(), 8);
+        assert!(
+            scheduler
+                .inner
+                .latches
+                .acquire(&mut holder_lock, 1)
+                .unwrap()
+        );
+
+        let key = Key::from_raw(&key_builder.i_to_key(150));
+        let mut waking_lock = Lock::new(42, std::slice::from_ref(&key), None);
+        waking_lock.set_region_id_start_ts(8, 1000);
+        let waking_count = Arc::new(AtomicUsize::new(0));
+        let (waking_callback, waking_rx) = counting_boolean_callback(waking_count.clone());
+        let waking_cid = scheduler.inner.gen_id();
+        let waking_context = scheduler.inner.new_task_context(
+            Task::new(
+                waking_cid,
+                TrackerToken::default(),
+                TraceContext::default(),
+                pause_command(key.clone(), 8),
+            ),
+            waking_callback,
+            Some(waking_lock),
+        );
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(waking_cid)
+                .insert(waking_cid, waking_context)
+                .is_none()
+        );
+        assert!(
+            !scheduler
+                .inner
+                .latches
+                .acquire(
+                    &mut scheduler
+                        .inner
+                        .get_task_slot(waking_cid)
+                        .get_mut(&waking_cid)
+                        .unwrap()
+                        .lock,
+                    waking_cid,
+                )
+                .unwrap()
+        );
+
+        let (missing_txn_file, missing_path) = LocalTxnFileFixture::new(92, &key_builder).expire();
+        let missing_lock = txn_file_lock(missing_txn_file, 8);
+        let missing_count = Arc::new(AtomicUsize::new(0));
+        let (missing_callback, missing_rx) = counting_boolean_callback(missing_count.clone());
+        let missing_cid = scheduler.inner.gen_id();
+        let missing_context = scheduler.inner.new_task_context(
+            Task::new(
+                missing_cid,
+                TrackerToken::default(),
+                TraceContext::default(),
+                pause_command(key, 8),
+            ),
+            missing_callback,
+            Some(missing_lock),
+        );
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(missing_cid)
+                .insert(missing_cid, missing_context)
+                .is_none()
+        );
+        assert!(
+            !scheduler
+                .inner
+                .latches
+                .acquire(
+                    &mut scheduler
+                        .inner
+                        .get_task_slot(missing_cid)
+                        .get_mut(&missing_cid)
+                        .unwrap()
+                        .lock,
+                    missing_cid,
+                )
+                .unwrap()
+        );
+
+        let wakes = scheduler.inner.latches.release(&holder_lock, 1, None);
+        assert!(wakes.iter().any(|task| task.cid == waking_cid));
+        assert!(wakes.iter().any(|task| task.cid == missing_cid));
+        let (region_id, error) = match scheduler.inner.acquire_lock_on_wakeup(waking_cid) {
+            Err(error) => error,
+            Ok(_) => panic!("wakeup unexpectedly acquired a missing txn-file latch"),
+        };
+        assert_eq!(region_id, 8);
+        assert!(matches!(
+            error,
+            StorageError(box StorageErrorInner::CloudKvEngine(
+                kvengine::Error::SnapshotExpired {
+                    region_id: 8,
+                    file_id: 92,
+                    path: ref error_path,
+                }
+            )) if error_path == &missing_path
+        ));
+        assert!(
+            scheduler.inner.get_task_slot(waking_cid)[&waking_cid]
+                .cb
+                .is_some()
+        );
+
+        scheduler.finish_with_err(waking_cid, error);
+
+        assert!(
+            waking_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(waking_count.load(Ordering::SeqCst), 1);
+        assert!(
+            !scheduler
+                .inner
+                .get_task_slot(waking_cid)
+                .contains_key(&waking_cid)
+        );
+        let successor_task = scheduler
+            .inner
+            .acquire_lock_on_wakeup(missing_cid)
+            .unwrap()
+            .unwrap();
+        drop(successor_task);
+        scheduler.finish_with_err(missing_cid, StorageErrorInner::DeadlineExceeded);
+        assert!(
+            missing_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(missing_count.load(Ordering::SeqCst), 1);
+        drop(holder_fixture);
+    }
+
     fn push_test_waiter<E: Engine>(
         scheduler: &Scheduler<E, MockLockManager>,
         key: &Key,
@@ -2924,7 +3229,13 @@ mod tests {
             )),
             None,
         );
-        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+        assert!(
+            scheduler
+                .inner
+                .latches
+                .acquire(&mut tctx.lock, cid)
+                .unwrap()
+        );
         assert!(
             scheduler
                 .inner
@@ -2990,7 +3301,7 @@ mod tests {
         let cid = scheduler.inner.gen_id();
         let cmd = commands::Pause::new(vec![latched_key], 0, Context::default()).cmd;
         let mut lock = cmd.gen_lock();
-        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
+        assert!(scheduler.inner.latches.acquire(&mut lock, cid).unwrap());
 
         let hints = vec![scheduler_upgrade_hint(&missing_key, 10.into())];
         assert!(lock.acquired());
@@ -3093,7 +3404,13 @@ mod tests {
                 SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(callback)),
                 None,
             );
-            assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+            assert!(
+                scheduler
+                    .inner
+                    .latches
+                    .acquire(&mut tctx.lock, cid)
+                    .unwrap()
+            );
             tctx.task.take();
             assert!(
                 scheduler
@@ -3248,7 +3565,13 @@ mod tests {
             ))),
             None,
         );
-        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+        assert!(
+            scheduler
+                .inner
+                .latches
+                .acquire(&mut tctx.lock, cid)
+                .unwrap()
+        );
         tctx.on_schedule();
         let task = tctx.task.take().unwrap();
         assert!(
@@ -3620,7 +3943,7 @@ mod tests {
 
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
         let cid = scheduler.inner.gen_id();
-        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
+        assert!(scheduler.inner.latches.acquire(&mut lock, cid).unwrap());
 
         let mut req = BatchRollbackRequest::default();
         req.mut_context().max_execution_duration_ms = 100;
@@ -3670,7 +3993,7 @@ mod tests {
         // Acquire the latch, so that next command(req2) can't require all latches.
         let mut lock = Lock::new(0, &[Key::from_raw(b"d")], None);
         let cid = scheduler.inner.gen_id();
-        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
+        assert!(scheduler.inner.latches.acquire(&mut lock, cid).unwrap());
 
         engine.trigger_not_leader();
 
@@ -3875,7 +4198,7 @@ mod tests {
 
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
         let cid = scheduler.inner.gen_id();
-        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
+        assert!(scheduler.inner.latches.acquire(&mut lock, cid).unwrap());
 
         // Push lots of requests in the queue.
         for _ in 0..65536 {

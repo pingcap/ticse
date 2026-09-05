@@ -381,31 +381,37 @@ fn run_deep_chain_profile(backend: Backend) {
         let mut value_owner = Vec::new();
         let start = Instant::now();
         for _ in 0..get_repeats {
-            black_box(table.get_cf(WRITE_CF).get(
-                InnerKey::from_inner_buf(b"hot-key"),
-                u64::MAX,
-                &mut value_owner,
-            ));
+            black_box(
+                table
+                    .get_cf(WRITE_CF)
+                    .get(
+                        InnerKey::from_inner_buf(b"hot-key"),
+                        u64::MAX,
+                        &mut value_owner,
+                    )
+                    .unwrap(),
+            );
             value_owner.clear();
         }
         let get_latest_ns = elapsed_ns(start) / get_repeats as u128;
 
         let start = Instant::now();
         for _ in 0..get_repeats {
-            black_box(table.get_cf(WRITE_CF).get(
-                InnerKey::from_inner_buf(b"hot-key"),
-                1,
-                &mut value_owner,
-            ));
+            black_box(
+                table
+                    .get_cf(WRITE_CF)
+                    .get(InnerKey::from_inner_buf(b"hot-key"), 1, &mut value_owner)
+                    .unwrap(),
+            );
             value_owner.clear();
         }
         let get_oldest_ns = elapsed_ns(start) / get_repeats as u128;
 
         let mut iterator = table.get_cf(WRITE_CF).new_iterator(false);
-        iterator.rewind();
+        iterator.rewind().unwrap();
         let start = Instant::now();
         let mut traversed_versions = 1;
-        while iterator.next_version() {
+        while iterator.next_version().unwrap() {
             black_box(iterator.value());
             traversed_versions += 1;
         }
@@ -613,11 +619,10 @@ fn main() {
             bencher.iter(|| {
                 let mut value_owner = Vec::new();
                 for key in &scan_keys {
-                    let value = table.get_cf(WRITE_CF).get(
-                        InnerKey::from_inner_buf(key),
-                        u64::MAX,
-                        &mut value_owner,
-                    );
+                    let value = table
+                        .get_cf(WRITE_CF)
+                        .get(InnerKey::from_inner_buf(key), u64::MAX, &mut value_owner)
+                        .unwrap();
                     black_box(value.get_value());
                     value_owner.clear();
                 }
@@ -630,11 +635,10 @@ fn main() {
                 bencher.iter(|| {
                     let mut value_owner = Vec::new();
                     for key in &missing_keys {
-                        let value = table.get_cf(WRITE_CF).get(
-                            InnerKey::from_inner_buf(key),
-                            u64::MAX,
-                            &mut value_owner,
-                        );
+                        let value = table
+                            .get_cf(WRITE_CF)
+                            .get(InnerKey::from_inner_buf(key), u64::MAX, &mut value_owner)
+                            .unwrap();
                         black_box(value.get_value());
                         value_owner.clear();
                     }
@@ -645,11 +649,11 @@ fn main() {
         group.bench_function(BenchmarkId::new("scan", backend.name()), |bencher| {
             bencher.iter(|| {
                 let mut iterator = table.get_cf(WRITE_CF).new_iterator(false);
-                iterator.rewind();
+                iterator.rewind().unwrap();
                 while iterator.valid() {
                     black_box(iterator.key());
                     black_box(iterator.value());
-                    iterator.next();
+                    iterator.next().unwrap();
                 }
             });
         });
@@ -659,11 +663,11 @@ fn main() {
             |bencher| {
                 bencher.iter(|| {
                     let mut iterator = table.get_cf(WRITE_CF).new_iterator(true);
-                    iterator.rewind();
+                    iterator.rewind().unwrap();
                     while iterator.valid() {
                         black_box(iterator.key());
                         black_box(iterator.value());
-                        iterator.next();
+                        iterator.next().unwrap();
                     }
                 });
             },
@@ -682,11 +686,14 @@ fn main() {
                 bencher.iter(|| {
                     let mut value_owner = Vec::new();
                     for _ in 0..ENTRY_COUNT {
-                        let value = table.get_cf(WRITE_CF).get(
-                            InnerKey::from_inner_buf(&hot_key[0]),
-                            u64::MAX,
-                            &mut value_owner,
-                        );
+                        let value = table
+                            .get_cf(WRITE_CF)
+                            .get(
+                                InnerKey::from_inner_buf(&hot_key[0]),
+                                u64::MAX,
+                                &mut value_owner,
+                            )
+                            .unwrap();
                         black_box(value.get_value());
                         value_owner.clear();
                     }
@@ -696,11 +703,10 @@ fn main() {
                 bencher.iter(|| {
                     let mut value_owner = Vec::new();
                     for _ in 0..ENTRY_COUNT {
-                        let value = table.get_cf(WRITE_CF).get(
-                            InnerKey::from_inner_buf(&hot_key[0]),
-                            1,
-                            &mut value_owner,
-                        );
+                        let value = table
+                            .get_cf(WRITE_CF)
+                            .get(InnerKey::from_inner_buf(&hot_key[0]), 1, &mut value_owner)
+                            .unwrap();
                         black_box(value.get_value());
                         value_owner.clear();
                     }
@@ -718,11 +724,11 @@ fn main() {
             group.bench_function(BenchmarkId::new(direction, backend.name()), |bencher| {
                 bencher.iter(|| {
                     let mut iterator = table.get_cf(WRITE_CF).new_iterator(reversed);
-                    iterator.rewind();
+                    iterator.rewind().unwrap();
                     while iterator.valid() {
                         black_box(iterator.key());
                         black_box(iterator.value());
-                        iterator.next();
+                        iterator.next().unwrap();
                     }
                 });
             });
@@ -746,12 +752,12 @@ fn main() {
                     bencher.iter(|| {
                         let mut iterator = table.get_cf(WRITE_CF).new_iterator(reversed);
                         for key in &seek_keys {
-                            iterator.seek(InnerKey::from_inner_buf(key));
+                            iterator.seek(InnerKey::from_inner_buf(key)).unwrap();
                             for _ in 0..scan_length {
                                 assert!(iterator.valid());
                                 black_box(iterator.key());
                                 black_box(iterator.value());
-                                iterator.next();
+                                iterator.next().unwrap();
                             }
                         }
                     });

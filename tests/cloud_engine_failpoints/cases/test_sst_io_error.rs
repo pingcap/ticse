@@ -5,15 +5,12 @@ use std::sync::Arc;
 use cloud_encryption::EncryptionState;
 use kvengine::table::{
     ChecksumType, InnerKey, Iterator as TableIteratorTrait, NO_COMPRESSION, Value,
-    file::LocalFile,
+    file::{File, LocalFile},
     sstable::{BlockCache, BlockCacheType, Builder, SsTable},
 };
 
-// A block-load I/O error must fail-stop (panic), not silently leave the
-// iterator empty.
 #[test]
-#[should_panic(expected = "failed to load block")]
-fn test_set_block_panics_on_io_failure() {
+fn test_set_block_returns_io_failure() {
     let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
     let key = b"key00";
     let value_buf = Value::encode_buf(0, &[0], 0, key);
@@ -33,10 +30,25 @@ fn test_set_block_panics_on_io_failure() {
     let local_file = LocalFile::open(1, sst_path).unwrap();
     let cache = BlockCache::new(BlockCacheType::None, 0, 0);
     let sst = SsTable::new(Arc::new(local_file), cache, EncryptionState::Disabled).unwrap();
-    let mut iter = sst.new_iterator(false, false);
+    let mut iter = sst.new_iterator(false, false).unwrap();
 
     fail::cfg("local_file_read_io_error", "return").unwrap();
-    iter.rewind();
+    let err = iter.rewind().unwrap_err();
+    assert!(matches!(err, kvengine::table::Error::Io(_)));
+    assert!(!iter.valid());
+}
+
+#[test]
+fn test_already_open_local_file_reads_after_path_is_unlinked() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let path = tmp_dir.path().join("open-unlinked.sst");
+    std::fs::write(&path, b"retained descriptor").unwrap();
+    let local_file = LocalFile::open(42, path.clone()).unwrap();
+
+    assert_eq!(local_file.read(0, 8).unwrap(), &b"retained"[..]);
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(local_file.read(9, 10).unwrap(), &b"descriptor"[..]);
 }
 
 // Build a NO_COMPRESSION SST whose keys span multiple data blocks.
@@ -65,23 +77,27 @@ fn build_multi_block_sst(tmp_dir: &std::path::Path) -> SsTable {
     SsTable::new(Arc::new(local_file), cache, EncryptionState::Disabled).unwrap()
 }
 
-// A block-load failure in the middle of a scan must fail-stop (panic), not
-// silently truncate the result set. The first data block loads, then every
-// later data block read fails with an injected I/O error (transient S3/IA
-// jitter mid-scan).
 #[test]
-#[should_panic(expected = "failed to load block")]
-fn test_scan_panics_on_block_io_error_no_silent_truncation() {
+fn test_scan_returns_block_io_error_without_silent_truncation() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let sst = build_multi_block_sst(tmp_dir.path());
     // new_iterator loads the index via read_table_meta (not the failpoint'd
     // read), so the failpoint below only affects data-block reads.
-    let mut iter = sst.new_iterator(false, false);
+    let mut iter = sst.new_iterator(false, false).unwrap();
 
     // First data-block read succeeds; every later one fails.
     fail::cfg("local_file_read_io_error", "1*off->return").unwrap();
-    iter.rewind();
-    while iter.valid() {
-        iter.next();
-    }
+    iter.rewind().unwrap();
+    let mut scanned = 0;
+    let error = loop {
+        scanned += 1;
+        match iter.next() {
+            Ok(()) if iter.valid() => {}
+            Ok(()) => panic!("scan exhausted without returning the injected error"),
+            Err(err) => break err,
+        }
+    };
+    assert!(scanned > 0);
+    assert!(matches!(error, kvengine::table::Error::Io(_)));
+    assert!(!iter.valid());
 }

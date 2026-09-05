@@ -352,23 +352,29 @@ impl TxnFileCommand {
     fn get_conflict_lock(
         &self,
         snap_access: &SnapAccess,
-    ) -> Option<(Vec<u8>, txn_types::LockOrSharedLocks)> {
-        if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(self.txn_file())
+    ) -> MvccResult<Option<(Vec<u8>, txn_types::LockOrSharedLocks)>> {
+        if let Some((key, conflict_lock)) = snap_access
+            .get_txn_file_conflict_lock(self.txn_file())
+            .map_err(|error| kvengine::snapshot_table_error(error, snap_access.get_id()))?
         {
-            return Some((key, conflict_lock));
+            return Ok(Some((key, conflict_lock)));
         }
-        None
+        Ok(None)
     }
 
     #[maybe_async::both]
-    async fn get_conflict_write(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, UserMeta)> {
+    async fn get_conflict_write(
+        &self,
+        snap_access: &SnapAccess,
+    ) -> MvccResult<Option<(Vec<u8>, UserMeta)>> {
         if let Some((key, um)) = snap_access
             .get_txn_file_conflict_write(self.txn_file())
             .await
+            .map_err(|error| kvengine::snapshot_table_error(error, snap_access.get_id()))?
         {
-            return Some((key, um));
+            return Ok(Some((key, um)));
         }
-        None
+        Ok(None)
     }
 
     // TODO: choose best match algorithm based on stats.
@@ -377,6 +383,7 @@ impl TxnFileCommand {
         if let Some(already_exist_key) = snap_access
             .check_txn_file_constraint(self.txn_file(), self.ts().into_inner())
             .await
+            .map_err(|error| kvengine::snapshot_table_error(error, snap_access.get_id()))?
         {
             return Err(ErrorInner::AlreadyExist {
                 key: already_exist_key,
@@ -405,7 +412,9 @@ impl TxnFileCommand {
             .new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true)
             .await;
         snap_iter.set_range(start_key.into(), end_key.into()).await;
-        txn_file_iter.rewind();
+        txn_file_iter
+            .rewind()
+            .map_err(|err| MvccError::from(ErrorInner::Other(Box::new(err))))?;
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
             let snap_key = snap_iter.key();
@@ -424,10 +433,14 @@ impl TxnFileCommand {
                         .into());
                     }
                     snap_iter.next().await;
-                    txn_file_iter.next();
+                    txn_file_iter
+                        .next()
+                        .map_err(|err| MvccError::from(ErrorInner::Other(Box::new(err))))?;
                 }
                 Ordering::Greater => {
-                    txn_file_iter.next();
+                    txn_file_iter
+                        .next()
+                        .map_err(|err| MvccError::from(ErrorInner::Other(Box::new(err))))?;
                 }
             }
         }
@@ -491,7 +504,11 @@ impl TxnFileCommand {
     ) -> MvccResult<ProcessResult> {
         self.txn_file().validate()?;
 
-        if !self.txn_file().has_data_in_bound(snap_access.data_bound()) {
+        if !self
+            .txn_file()
+            .has_data_in_bound(snap_access.data_bound())
+            .map_err(|err| MvccError::from(ErrorInner::Other(Box::new(err))))?
+        {
             error!("process_prewrite: txn file has no data in region"; "start_ts" => self.ts());
             return Err(box_err!("txn file has no data in region"));
         }
@@ -510,7 +527,7 @@ impl TxnFileCommand {
                     return Err(err.into());
                 }
             }
-            if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
+            if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access)? {
                 match conflict_lock {
                     Either::Left(conflict_lock) => {
                         if conflict_lock.ts != self.ts() {
@@ -543,7 +560,7 @@ impl TxnFileCommand {
                 }
                 .into());
             }
-            if let Some((key, conflict_um)) = self.get_conflict_write(snap_access).await {
+            if let Some((key, conflict_um)) = self.get_conflict_write(snap_access).await? {
                 let lock_prefix = self.lock_prefix.as_ref().unwrap();
                 return Err(ErrorInner::WriteConflict {
                     start_ts: self.ts(),
@@ -585,7 +602,11 @@ impl TxnFileCommand {
             self.lock_prefix.as_ref().unwrap().for_update_ts
         );
 
-        if !self.txn_file().has_data_in_bound(snap_access.data_bound()) {
+        if !self
+            .txn_file()
+            .has_data_in_bound(snap_access.data_bound())
+            .map_err(|err| MvccError::from(ErrorInner::Other(Box::new(err))))?
+        {
             error!("process_pessimistic_prewrite: txn file has no data in region"; "start_ts" => self.ts());
             return Err(box_err!("txn file has no data in region"));
         }
@@ -641,7 +662,8 @@ impl TxnFileCommand {
             };
             self.txn_file()
                 .iter_check_entries(snap_access.data_bound(), &mut checker)
-                .await;
+                .await
+                .map_err(|err| MvccError::from(ErrorInner::Other(Box::new(err))))?;
             if let Some(err) = checker.err.take() {
                 return Err(err);
             }
@@ -754,8 +776,9 @@ impl TxnFileCommand {
             return Ok(false);
         }
 
-        let is_primary_txn_file =
-            lock_txn_file.contains_key(InnerKey::from_outer_key(&lock.primary));
+        let is_primary_txn_file = lock_txn_file
+            .contains_key(InnerKey::from_outer_key(&lock.primary))
+            .map_err(|err| MvccError::from(ErrorInner::Other(Box::new(err))))?;
         if !is_primary_txn_file {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
@@ -1073,7 +1096,9 @@ impl TxnFileCommand {
         primary_key: Vec<u8>,
         advise_ttl: u64,
     ) -> MvccResult<ProcessResult> {
-        let item = snap_access.get(LOCK_CF, &primary_key, 0);
+        let item = snap_access
+            .try_get(LOCK_CF, &primary_key, 0)
+            .map_err(MvccError::from)?;
         let start_ts = TimeStamp::new(self.start_ts);
         if item.is_value_empty() {
             return Err(ErrorInner::TxnNotFound {
@@ -1656,7 +1681,7 @@ impl TxnFilePessimisticActionChecker {
     ) -> MvccResult<()> {
         if let Some((ts, write)) = self
             .reader
-            .get_extra_with_raw_key(&self.current_raw_key, self.start_ts)
+            .get_extra_with_raw_key(&self.current_raw_key, self.start_ts)?
         {
             return self.write_conflict_error(
                 self.current_raw_key.clone(),
@@ -1854,13 +1879,18 @@ impl TxnFilePessimisticActionChecker {
 #[maybe_async::async_trait]
 impl kvengine::table::txn_file::EntryChecker for TxnFilePessimisticActionChecker {
     #[maybe_async]
-    async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool {
+    async fn check(
+        &mut self,
+        op: u8,
+        action: u8,
+        key: InnerKey<'_>,
+    ) -> kvengine::table::Result<bool> {
         self.set_current_inner_key(key);
         if let Err(e) = self.check_pessimistic_action(op, action).await {
             self.err = Some(e);
-            return false;
+            return Ok(false);
         }
-        true
+        Ok(true)
     }
 }
 

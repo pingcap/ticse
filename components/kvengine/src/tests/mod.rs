@@ -811,7 +811,7 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
 
     let snap = SnapAccess::new(&shard);
     let mut iter = snap.new_delta_write_iterator(since_ts);
-    iter.rewind();
+    iter.rewind().unwrap();
 
     let mut expected = 5;
     while iter.valid() {
@@ -830,7 +830,7 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
         };
         assert_eq!(iter.value().version, expected_version);
         expected += 1;
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(expected, 25);
 }
@@ -1423,7 +1423,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
         shard.set_data_opt(builder.build(), false);
 
-        let key = shard.get_suggest_split_key(1);
+        let key = shard.get_suggest_split_key(1).unwrap();
         assert_eq!(
             key.map(|k| k.to_vec()),
             expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
@@ -1603,7 +1603,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
         shard.set_data_opt(builder.build(), false);
 
-        let split_keys = shard.get_evenly_split_keys(split_count, 1);
+        let split_keys = shard.get_evenly_split_keys(split_count, 1).unwrap();
         assert_eq!(
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
@@ -2075,7 +2075,7 @@ fn test_build_pruned_extra_cf_iters_never_prunes_writable_memtable() {
     assert_eq!(stats.candidate_memtables, 1);
     assert_eq!(stats.pruned_memtables_by_max_ts, 0);
     assert_eq!(stats.surviving_memtables, 1);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(iter.valid());
 }
 
@@ -2111,7 +2111,7 @@ fn test_build_pruned_extra_cf_iters_uses_per_cf_memtable_max_ts() {
     assert_eq!(stats.candidate_memtables, 1);
     assert_eq!(stats.pruned_memtables_by_max_ts, 1);
     assert_eq!(stats.surviving_memtables, 0);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(!iter.valid());
 }
 
@@ -2159,12 +2159,12 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
     assert_eq!(stats.candidate_stables, 1);
     assert_eq!(stats.pruned_stables_by_max_ts, 1);
     assert_eq!(stats.surviving_stables, 0);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(iter.valid());
     let um = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
     assert_eq!(um.start_ts, 400);
     assert_eq!(um.commit_ts, 400);
-    iter.next();
+    iter.next().unwrap();
     assert!(!iter.valid() || !iter.key().starts_with(raw_key));
 }
 
@@ -2336,7 +2336,7 @@ fn collect_pruned_extra_cf_user_metas(
 ) -> (read::TsFilterStats, Vec<UserMeta>) {
     let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     if !iter.valid() {
         return (stats, Vec::new());
     }
@@ -2349,7 +2349,7 @@ fn collect_pruned_extra_cf_user_metas(
                 iter.key().deref(),
             ));
         }
-        iter.next();
+        iter.next().unwrap();
     }
     (stats, metas)
 }
@@ -2543,10 +2543,10 @@ fn collect_full_extra_cf_conflicts(
         }
         read::TableRef::L0(l0_tbl) => {
             if let Some(tbl) = l0_tbl.get_cf(EXTRA_CF) {
-                iters.push(tbl.new_iterator(false, true));
+                iters.push(tbl.new_iterator(false, true).unwrap());
             }
         }
-        read::TableRef::SsTable(tbl) => iters.push(tbl.new_iterator(false, true)),
+        read::TableRef::SsTable(tbl) => iters.push(tbl.new_iterator(false, true).unwrap()),
     });
 
     if iters.is_empty() {
@@ -2554,7 +2554,7 @@ fn collect_full_extra_cf_conflicts(
     }
 
     let mut iter = table::new_merge_iterator(iters, false);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     let mut conflicts = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
         if !iter.value().is_deleted() {
@@ -2563,7 +2563,7 @@ fn collect_full_extra_cf_conflicts(
                 conflicts.push((user_meta.start_ts, user_meta.commit_ts));
             }
         }
-        iter.next();
+        iter.next().unwrap();
     }
     conflicts
 }
@@ -2575,7 +2575,7 @@ fn collect_pruned_extra_cf_conflicts(
 ) -> Vec<(u64, u64)> {
     let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     if !iter.valid() {
         return Vec::new();
     }
@@ -2587,7 +2587,7 @@ fn collect_pruned_extra_cf_conflicts(
                 conflicts.push((user_meta.start_ts, user_meta.commit_ts));
             }
         }
-        iter.next();
+        iter.next().unwrap();
     }
     conflicts
 }

@@ -467,6 +467,9 @@ impl TxnChunkManagerCore {
 
     // NOTE: used by test & TiFlash proxy.
     pub fn unsafe_remove(&self, txn_chunk_id: u64) -> bool {
+        if let Some(chunk) = self.get(txn_chunk_id) {
+            chunk.expire_hash_index_cache();
+        }
         let _ = self.remove_chunk_file(txn_chunk_id);
         self.txn_chunks.remove(&txn_chunk_id).is_some()
     }
@@ -496,6 +499,9 @@ impl TxnChunkManagerCore {
                     }
                 };
                 if to_remove {
+                    if let Some(chunk_data) = guard.as_ref() {
+                        chunk_data.chunk.expire_hash_index_cache();
+                    }
                     let _ = self.remove_chunk_file(txn_chunk_id);
                     *guard = None;
 

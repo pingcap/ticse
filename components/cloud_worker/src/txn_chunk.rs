@@ -342,13 +342,13 @@ mod tests {
         let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
         let txn_file = TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
         let mut iter = TxnFileIterator::new(txn_file, false);
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut i = 0;
         while iter.valid() {
             assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
             assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
             assert_eq!(iter.get_op(), 1);
-            iter.next();
+            iter.next().unwrap();
             i += 1;
         }
         assert_eq!(i, 100);
@@ -424,13 +424,13 @@ mod tests {
         let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
         let txn_file = TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
         let mut iter = TxnFileIterator::new(txn_file, false);
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut i = 0;
         while iter.valid() {
             assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
             assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
             assert_eq!(iter.get_op(), 1);
-            iter.next();
+            iter.next().unwrap();
             i += 1;
         }
         assert_eq!(i, 100);

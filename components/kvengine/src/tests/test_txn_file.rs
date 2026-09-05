@@ -98,7 +98,10 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
     .unwrap();
 
     let snap = engine.get_snap_access(1).unwrap();
-    let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
+    let (key, lock) = snap
+        .get_txn_file_conflict_lock(&conflict_txn_file)
+        .unwrap()
+        .unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
         Either::Left(lock) => panic!("unexpected non-shared lock: {:?}", lock),
@@ -107,6 +110,22 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
             assert!(shared_locks.contains_start_ts(1002.into()));
         }
     }
+}
+
+#[test]
+fn test_txn_file_conflict_lock_returns_invalid_lock_error() {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let key = engine.key_builder().i_to_outer_key(300);
+    let mut wb = WriteBatch::new(1);
+    wb.put(LOCK_CF, &key, b"invalid lock", 0, &[], 0);
+    write_data(wb, &tx);
+    let txn_file = build_txn_file(&engine, 250, 350, 2000, None, |_| OP_PUT, None);
+    let snap = engine.get_snap_access(1).unwrap();
+
+    let error = snap.get_txn_file_conflict_lock(&txn_file).unwrap_err();
+
+    assert!(matches!(error, crate::table::Error::Other(_)));
 }
 
 #[rstest]
@@ -131,7 +150,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
             }
         };
         let already_exist_key =
-            check_txn_file_constraint(&engine, start, end, start_ts, op_fn, enc_key);
+            check_txn_file_constraint(&engine, start, end, start_ts, op_fn, enc_key)?;
         let expected = expected.map(|i| kb.i_to_outer_key(i));
         if already_exist_key != expected {
             bail!(
@@ -270,10 +289,14 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     let snap = engine.get_snap_access(1).unwrap();
     let (key, um) = snap
         .get_txn_file_conflict_write(&conflict_txn_file)
+        .unwrap()
         .unwrap();
     assert_eq!(key, kb.i_to_outer_key(250));
     assert_eq!(um.start_ts, txn1_start_ts);
-    let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
+    let (key, lock) = snap
+        .get_txn_file_conflict_lock(&conflict_txn_file)
+        .unwrap()
+        .unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
         Either::Left(lock) => assert_eq!(lock.ts.into_inner(), txn2_start_ts),
@@ -286,8 +309,16 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
         conflict_ctx,
     )
     .unwrap();
-    assert!(snap.get_txn_file_conflict_write(&empty_txn_file).is_none());
-    assert!(snap.get_txn_file_conflict_lock(&empty_txn_file).is_none());
+    assert!(
+        snap.get_txn_file_conflict_write(&empty_txn_file)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snap.get_txn_file_conflict_lock(&empty_txn_file)
+            .unwrap()
+            .is_none()
+    );
 
     verify_write(&engine, 200, 300, kb);
     verify_lock(&engine, 300, 400, kb);
@@ -352,7 +383,10 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
                 conflict_ctx.clone(),
             )
             .unwrap();
-            match snap.get_txn_file_conflict_write(&conflict_txn_file) {
+            match snap
+                .get_txn_file_conflict_write(&conflict_txn_file)
+                .unwrap()
+            {
                 Some((key, um)) => {
                     let (conflict_key, conflict_start_ts, conflict_commit_ts) = expected.unwrap();
                     assert_eq!(key, kb.i_to_outer_key(conflict_key));
@@ -877,10 +911,10 @@ fn check_txn_file_constraint<F: Fn(usize) -> u8>(
     start_ts: u64,
     op_fn: F,
     enc_key: Option<&EncryptionKey>,
-) -> Option<Vec<u8> /* already_exist_key */> {
+) -> anyhow::Result<Option<Vec<u8> /* already_exist_key */>> {
     let txn_file = build_txn_file(engine, start, end, start_ts, None, op_fn, enc_key);
     let snap = engine.get_snap_access(1).unwrap();
-    snap.check_txn_file_constraint(&txn_file, start_ts)
+    Ok(snap.check_txn_file_constraint(&txn_file, start_ts)?)
 }
 
 fn make_user_meta(start_ts: u64, commit_ts: u64) -> Vec<u8> {

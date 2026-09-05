@@ -272,7 +272,8 @@ fn print_cf_dump_body(tbl: &SsTable, cf: usize, indent: usize) {
 }
 
 fn print_write_cf_dump_body(tbl: &SsTable, indent: usize) {
-    let result = collect_write_cf_dump(tbl);
+    let result = collect_write_cf_dump(tbl)
+        .unwrap_or_else(|err| panic!("failed to dump SST {}: {}", tbl.id(), err));
     let indent = " ".repeat(indent);
     if result.entries.is_empty() {
         println!("{}No row-record keys found.", indent);
@@ -300,7 +301,8 @@ fn print_write_cf_dump_body(tbl: &SsTable, indent: usize) {
 }
 
 fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) {
-    let entries = collect_raw_cf_dump(tbl);
+    let entries = collect_raw_cf_dump(tbl)
+        .unwrap_or_else(|err| panic!("failed to dump SST {}: {}", tbl.id(), err));
     let indent = " ".repeat(indent);
     if entries.is_empty() {
         println!("{}No entries found.", indent);
@@ -322,32 +324,32 @@ fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) {
     }
 }
 
-fn collect_write_cf_dump(tbl: &SsTable) -> WriteCfDumpResult {
-    let mut iter = tbl.new_iterator(false, true);
+fn collect_write_cf_dump(tbl: &SsTable) -> kvengine::table::Result<WriteCfDumpResult> {
+    let mut iter = tbl.new_iterator(false, true)?;
     let mut result = WriteCfDumpResult::default();
-    iter.rewind();
+    iter.rewind()?;
     while iter.valid() {
         collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
-        while iter.next_version() {
+        while iter.next_version()? {
             collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
         }
-        iter.next();
+        iter.next()?;
     }
-    result
+    Ok(result)
 }
 
-fn collect_raw_cf_dump(tbl: &SsTable) -> Vec<RawCfDumpEntry> {
-    let mut iter = tbl.new_iterator(false, true);
+fn collect_raw_cf_dump(tbl: &SsTable) -> kvengine::table::Result<Vec<RawCfDumpEntry>> {
+    let mut iter = tbl.new_iterator(false, true)?;
     let mut entries = Vec::new();
-    iter.rewind();
+    iter.rewind()?;
     while iter.valid() {
         entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
-        while iter.next_version() {
+        while iter.next_version()? {
             entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
         }
-        iter.next();
+        iter.next()?;
     }
-    entries
+    Ok(entries)
 }
 
 fn collect_current_write_cf_entry(
@@ -428,7 +430,9 @@ pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
     println!("{}total_blob_size: {}", indent, tbl.total_blob_size());
     println!("{}encryption_ver: {}", indent, tbl.encryption_ver());
 
-    let idx = tbl.load_index(true);
+    let idx = tbl
+        .load_index(true)
+        .unwrap_or_else(|err| panic!("failed to load SST {} index: {}", tbl.id(), err));
     println!("{}num_blocks: {}", indent, idx.num_blocks());
 }
 

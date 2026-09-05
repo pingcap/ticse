@@ -343,11 +343,11 @@ impl<S: Snapshot> CloudStore<S> {
         tikv_util::set_current_region(snap.get_id());
 
         let raw_key = user_key.to_raw()?;
-        let item = snap.get(
+        let item = snap.try_get(
             LOCK_CF,
             &raw_key,
             snap.get_mem_table_snap_version().into_inner(),
-        );
+        )?;
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -390,14 +390,14 @@ impl<S: Snapshot> CloudStore<S> {
             // be reused by a later timestamp just because the snapshot data
             // version still matches. `has_newer` intentionally does not resolve
             // a hidden blob value because only version existence matters here.
-            if snap.has_newer(WRITE_CF, &raw_key, start_ts).await {
+            if snap.try_has_newer(WRITE_CF, &raw_key, start_ts).await? {
                 mark_met_newer_ts_data(met_newer_ts_data);
             }
         }
         let item = if let Some(cache) = value_cache {
             if let Some(val) = cache.get(snap, &raw_key, start_ts, has_lock) {
                 let hit_item = if cache.is_double_check() {
-                    let origin_item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+                    let origin_item = snap.try_get(WRITE_CF, &raw_key, start_ts).await?;
                     if !cached_value_is_logically_equivalent(&origin_item, &val) {
                         error!(
                             "value cache mismatch: read missing or invalid";
@@ -421,9 +421,9 @@ impl<S: Snapshot> CloudStore<S> {
             // use start_ts to get again. If the we use start_ts first to get the value,
             // we do not know if the value can be cached, because the value may be updated
             // after the start_ts.
-            let mut item = snap.get(WRITE_CF, &raw_key, u64::MAX).await;
+            let mut item = snap.try_get(WRITE_CF, &raw_key, u64::MAX).await?;
             if item.version > start_ts {
-                item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+                item = snap.try_get(WRITE_CF, &raw_key, start_ts).await?;
             } else if item.user_meta_len() > 0 && !has_lock {
                 let um = UserMeta::from_slice(item.user_meta());
                 let val = ValueCacheValue::new(
@@ -436,7 +436,7 @@ impl<S: Snapshot> CloudStore<S> {
             }
             item
         } else {
-            snap.get(WRITE_CF, &raw_key, start_ts).await
+            snap.try_get(WRITE_CF, &raw_key, start_ts).await?
         };
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
@@ -459,10 +459,10 @@ impl<S: Snapshot> CloudStore<S> {
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
         let mut stats = Statistics::default();
-        let mut iter = self
-            .snapshot
-            .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
-        if iter.set_range(lower_bound, upper_bound) {
+        let mut iter =
+            self.snapshot
+                .try_new_iterator(LOCK_CF, false, false, None, self.fill_cache)?;
+        if iter.try_set_range(lower_bound, upper_bound)? {
             stats.lock.seek += 1;
         }
         stats.lock.seek_tombstone += iter.take_skipped_tombstones();
@@ -550,7 +550,7 @@ pub fn check_locks(
 ) -> mvcc::Result<()> {
     while lock_iter.valid() {
         check_current_lock(lock_iter, bypass_locks, start_ts, stats, met_newer_ts_data)?;
-        lock_iter.next();
+        lock_iter.try_next()?;
         stats.lock.next_tombstone += lock_iter.take_skipped_tombstones();
     }
     Ok(())
@@ -781,17 +781,16 @@ impl CloudDeltaScanner {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
         filter_by_ts: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         let stats = Statistics::default();
-        let lock_iter = snap.new_iterator(LOCK_CF, false, false, None, false);
+        let lock_iter = snap.try_new_iterator(LOCK_CF, false, false, None, false)?;
         let iter = if filter_by_ts {
-            snap.new_delta_iterator(false, start_ts)
+            snap.try_new_delta_iterator(false, start_ts)?
         } else {
-            snap.new_iterator(WRITE_CF, false, true, None, false)
+            snap.try_new_iterator(WRITE_CF, false, true, None, false)?
         };
-        let (lower_bound, upper_bound) =
-            verify_range(&snap, lower_bound, upper_bound).unwrap_or((Bytes::new(), Bytes::new()));
-        Self {
+        let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
+        Ok(Self {
             lock_iter,
             start_ts,
             iter,
@@ -802,21 +801,21 @@ impl CloudDeltaScanner {
             is_started: false,
             current_raw_key: vec![],
             snap,
-        }
+        })
     }
 
     #[maybe_async::both]
     pub async fn init(&mut self) -> Result<()> {
         if self
             .lock_iter
-            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
+            .try_set_range(self.lower_bound.clone(), self.upper_bound.clone())?
         {
             self.stats.lock.seek += 1;
         }
         self.stats.lock.seek_tombstone += self.lock_iter.take_skipped_tombstones();
         if self
             .iter
-            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
+            .try_set_range(self.lower_bound.clone(), self.upper_bound.clone())?
         {
             self.stats.write.seek += 1;
         }
@@ -828,13 +827,13 @@ impl CloudDeltaScanner {
     }
 
     #[maybe_async::both]
-    async fn get_old_value(&self, key: &[u8], before_ts: u64) -> OldValue {
-        let item = self.snap.get(WRITE_CF, key, before_ts - 1).await;
+    async fn get_old_value(&self, key: &[u8], before_ts: u64) -> Result<OldValue> {
+        let item = self.snap.try_get(WRITE_CF, key, before_ts - 1).await?;
         let v = item.get_value();
         if v.is_empty() {
-            OldValue::None
+            Ok(OldValue::None)
         } else {
-            OldValue::value(v.to_vec())
+            Ok(OldValue::value(v.to_vec()))
         }
     }
 
@@ -860,13 +859,13 @@ impl CloudDeltaScanner {
                     {
                         Either::Left(lock) => lock,
                         Either::Right(_) => {
-                            self.lock_iter.next().await;
+                            self.lock_iter.try_next().await?;
                             continue;
                         }
                     };
                     // ignore pessimistic or SELECT FOR UPDATE lock.
                     if lock.lock_type == LockType::Pessimistic || lock.lock_type == LockType::Lock {
-                        self.lock_iter.next().await;
+                        self.lock_iter.try_next().await?;
                         self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
                         self.stats.lock.next += 1;
                         self.stats.lock.flow_stats.read_keys += 1;
@@ -882,10 +881,10 @@ impl CloudDeltaScanner {
                         // if `lock.key == write.key` => old value is `write.val`
                         old_value: self
                             .get_old_value(self.lock_iter.key(), lock_ts.into_inner())
-                            .await,
+                            .await?,
                     };
 
-                    self.lock_iter.next().await;
+                    self.lock_iter.try_next().await?;
                     self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
                     self.stats.lock.next += 1;
                     self.stats.lock.flow_stats.read_keys += 1;
@@ -908,7 +907,7 @@ impl CloudDeltaScanner {
                         "user_meta" => ?user_meta,
                         "start_ts" => ?self.start_ts,
                     );
-                    self.iter.next().await;
+                    self.iter.try_next().await?;
                     if !self.iter.valid() || self.iter.key() != self.current_raw_key {
                         self.current_raw_key.truncate(0);
                         if self.iter.valid() {
@@ -922,14 +921,14 @@ impl CloudDeltaScanner {
                 let val_len = val.len();
                 let val_vec = val.to_vec();
 
-                self.iter.next().await;
+                self.iter.try_next().await?;
                 self.stats.write.next += 1;
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += key_len + val_len;
                 let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
                     let old_value = if self.filter_by_ts {
                         self.get_old_value(&self.current_raw_key, user_meta.commit_ts)
-                            .await
+                            .await?
                     } else {
                         OldValue::None
                     };
@@ -1005,10 +1004,10 @@ impl CloudStoreScanner {
         load_commit_ts: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
-        let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
+        let lock_iter = snap.try_new_iterator(LOCK_CF, desc, false, None, fill_cache)?;
         let iter = snap
-            .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
-            .await;
+            .try_new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
+            .await?;
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         Ok(Self {
             snap,
@@ -1041,7 +1040,7 @@ impl CloudStoreScanner {
     async fn init(&mut self, checkpointed_entries: &mut usize) -> Result<()> {
         if self
             .lock_iter
-            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
+            .try_set_range(self.lower_bound.clone(), self.upper_bound.clone())?
         {
             self.stats.lock.seek += 1;
         };
@@ -1057,7 +1056,7 @@ impl CloudStoreScanner {
                 &mut self.stats,
                 &mut self.met_newer_ts_data,
             )?;
-            self.lock_iter.next();
+            self.lock_iter.try_next()?;
             self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
             if self.take_reschedule_checkpoint_due(checkpointed_entries) {
                 self.check_reschedule().await;
@@ -1065,8 +1064,8 @@ impl CloudStoreScanner {
         }
         if self
             .iter
-            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
-            .await
+            .try_set_range(self.lower_bound.clone(), self.upper_bound.clone())
+            .await?
         {
             self.stats.write.seek += 1;
         }
@@ -1107,7 +1106,7 @@ impl CloudStoreScanner {
     async fn next_inner(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
         let mut checkpointed_entries = self.scanned_entries();
         if self.is_started {
-            self.iter.next().await;
+            self.iter.try_next().await?;
             if self.take_reschedule_checkpoint_due(&mut checkpointed_entries) {
                 self.check_reschedule().await;
             }
@@ -1136,7 +1135,7 @@ impl CloudStoreScanner {
                 return Ok(Some((key, user_meta, val.to_vec())));
             }
             self.stats.write.next_tombstone += 1;
-            self.iter.next().await;
+            self.iter.try_next().await?;
             if self.take_reschedule_checkpoint_due(&mut checkpointed_entries) {
                 self.check_reschedule().await;
             }
@@ -1838,7 +1837,8 @@ mod tests {
             Some(Key::from_raw(&kb.i_to_outer_key(101))),
             Some(Key::from_raw(&kb.i_to_outer_key(106))),
             true,
-        );
+        )
+        .unwrap();
         scanner.init().unwrap();
         let stats = scanner.take_statistics();
         assert_eq!(stats.lock.seek, 1);
@@ -1854,7 +1854,8 @@ mod tests {
             Some(Key::from_raw(&active_key)),
             Some(Key::from_raw(&kb.i_to_outer_key(106))),
             true,
-        );
+        )
+        .unwrap();
         scanner.init().unwrap();
         let stats = scanner.take_statistics();
         assert_eq!(stats.lock.seek, 1);
@@ -1925,7 +1926,8 @@ mod tests {
             Some(Key::from_raw(&filtered_key)),
             Some(Key::from_raw(&kb.i_to_outer_key(204))),
             true,
-        );
+        )
+        .unwrap();
         scanner.init().unwrap();
         let stats = scanner.take_statistics();
         assert_eq!(stats.lock.seek, 1);

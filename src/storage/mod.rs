@@ -109,6 +109,55 @@ use tracker::{
 };
 use txn_types::{Key, KvPair, Lock, TimeStamp, TsSet, Value};
 
+#[cfg(feature = "testexport")]
+struct KvGetSnapshotPause {
+    region_id: u64,
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "testexport")]
+static KV_GET_SNAPSHOT_PAUSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<KvGetSnapshotPause>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Registers a test-only pause immediately after the next KV get acquires its
+/// snapshot.
+#[cfg(feature = "testexport")]
+pub fn pause_next_kv_get_after_snapshot(
+    region_id: u64,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    KV_GET_SNAPSHOT_PAUSES
+        .lock()
+        .unwrap()
+        .push_back(KvGetSnapshotPause {
+            region_id,
+            entered: entered_tx,
+            resume: resume_rx,
+        });
+    (entered_rx, resume_tx)
+}
+
+#[cfg(feature = "testexport")]
+async fn pause_kv_get_after_snapshot(region_id: u64) {
+    let pause = {
+        let mut pauses = KV_GET_SNAPSHOT_PAUSES.lock().unwrap();
+        pauses
+            .iter()
+            .position(|pause| pause.region_id == region_id)
+            .and_then(|position| pauses.remove(position))
+    };
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.resume.await;
+    }
+}
+
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
@@ -766,6 +815,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let is_sync = snapshot.is_sync();
             let stage_snap_recv_ts = Instant::now();
             let value_task = move |nested_stage_scheduled_ts: Option<Instant>| async move {
+                #[cfg(feature = "testexport")]
+                pause_kv_get_after_snapshot(ctx.get_region_id()).await;
                 // Borrow the request key so an async Get does not retain a second
                 // encoded point range while the read is in flight.
                 let query_guard = if defer_read_query {
@@ -796,14 +847,17 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         } else {
                             snap_store.get(&key, &mut statistics)
                         }
-                    } else if let Some(sample) = quota_sample.as_mut() {
-                        let (cpu_time, result) = sample
-                            .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
-                            .await;
-                        sample.add_cpu_time(cpu_time);
-                        result
                     } else {
-                        snap_store.get_async(&key, &mut statistics).await
+                        fail_point!("kv_get_async_dispatch");
+                        if let Some(sample) = quota_sample.as_mut() {
+                            let (cpu_time, result) = sample
+                                .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
+                                .await;
+                            sample.add_cpu_time(cpu_time);
+                            result
+                        } else {
+                            snap_store.get_async(&key, &mut statistics).await
+                        }
                     };
                     // map storage::txn::Error -> storage::Error
                     res.map_err(Error::from).inspect(|_| {

@@ -2233,7 +2233,13 @@ impl ClusterDataStats {
                     Some(region),
                 ));
             }
-            let expected_bucket_count = shard_expected_bucket_count(shard.as_ref(), bucket_size);
+            let expected_bucket_count = shard_expected_bucket_count(shard.as_ref(), bucket_size)
+                .map_err(|error| {
+                    (
+                        format!("failed to calculate shard bucket count: {error}"),
+                        Some(region.clone()),
+                    )
+                })?;
             let buckets = pd_client.get_buckets(region_id);
             let actual_bucket_count = if let Some(buckets) = &buckets {
                 for i in 1..buckets.meta.keys.len() {
@@ -2371,6 +2377,7 @@ impl RegionShardStats {
     }
 }
 
+#[cfg(test)]
 fn planned_bucket_count(
     estimated_size: u64,
     has_vector_index: bool,
@@ -2388,20 +2395,24 @@ fn planned_bucket_count(
     split_keys_len(expected_bucket_count as usize, origin_bucket_size) as u64 + 1
 }
 
-fn shard_expected_bucket_count(shard: &kvengine::Shard, origin_bucket_size: u64) -> u64 {
+fn shard_expected_bucket_count(
+    shard: &kvengine::Shard,
+    origin_bucket_size: u64,
+) -> kvengine::Result<u64> {
     // Mirror `Peer::update_buckets`: estimate the requested bucket count from
     // shard size, then let split candidates cap the final number of buckets.
-    planned_bucket_count(
-        shard.get_estimated_size(),
-        shard.has_vector_index(),
-        origin_bucket_size,
-        |expected_bucket_count, bucket_size| {
-            shard
-                .get_evenly_split_keys(expected_bucket_count, bucket_size)
-                .map(|keys| keys.len())
-                .unwrap_or(0)
-        },
-    )
+    let mut bucket_size = origin_bucket_size;
+    if shard.has_vector_index() {
+        bucket_size = bucket_size.saturating_mul(2);
+    }
+    let expected_bucket_count = shard.get_estimated_size().div_ceil(bucket_size);
+    if expected_bucket_count <= 1 {
+        return Ok(1);
+    }
+    Ok(shard
+        .get_evenly_split_keys(expected_bucket_count as usize, origin_bucket_size)?
+        .map_or(0, |keys| keys.len()) as u64
+        + 1)
 }
 
 pub enum MajorCompactionTarget {

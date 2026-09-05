@@ -55,14 +55,16 @@ pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
     if let Some(mut head) = args.head {
         println!("Head {}:", head);
         let mut iter = TxnChunkIterator::new(txn_chunk, false);
-        iter.rewind();
+        iter.rewind()
+            .unwrap_or_else(|err| panic!("failed to rewind txn chunk {}: {}", args.id, err));
         while iter.valid() && head > 0 {
             println!(
                 "{}: {}",
                 Value::key(iter.key().deref()),
                 Value::value(iter.get_value())
             );
-            iter.next();
+            iter.next()
+                .unwrap_or_else(|err| panic!("failed to iterate txn chunk {}: {}", args.id, err));
             head -= 1;
         }
     }

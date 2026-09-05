@@ -2749,7 +2749,7 @@ impl StatusServer {
             }
             // Handle table NotFound error
             Err(kvengine::Error::TableError(ref e))
-                if matches!(e, kvengine::table::Error::NotFound) =>
+                if matches!(e, kvengine::table::Error::LocalFileNotFound { .. }) =>
             {
                 make_response(StatusCode::NOT_FOUND, "")
             }
@@ -5022,7 +5022,7 @@ fn is_not_found_error(err: &kvengine::Error) -> bool {
     match err {
         kvengine::Error::Io { err, .. } if err.kind() == std::io::ErrorKind::NotFound => true,
         kvengine::Error::TableError(e) => match e {
-            kvengine::table::Error::NotFound => true,
+            kvengine::table::Error::LocalFileNotFound { .. } => true,
             kvengine::table::Error::Io(msg) => {
                 msg.contains("NotFound") || msg.contains("No such file")
             }

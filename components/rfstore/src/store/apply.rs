@@ -977,10 +977,12 @@ impl Applier {
         snap: &SnapAccess,
         wb: &mut kvengine::WriteBatch,
         txn_file: &TxnFile,
-    ) {
+    ) -> std::result::Result<(), ApplyLogError> {
         let start = Instant::now_coarse();
         let mut checker = CollectPessimisticLockChecker::default();
-        txn_file.iter_check_entries(snap.data_bound(), &mut checker);
+        txn_file
+            .iter_check_entries(snap.data_bound(), &mut checker)
+            .map_err(|err| ApplyLogError::Error(crate::Error::Other(Box::new(err))))?;
         let count = checker.locks.len();
         let dur = start.saturating_elapsed();
         RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR.observe(dur.as_secs_f64());
@@ -988,6 +990,7 @@ impl Applier {
         for lock in checker.locks {
             wb.delete_with_inner_key(LOCK_CF, InnerKey::from_inner_buf(&lock), 0);
         }
+        Ok(())
     }
 
     pub(crate) fn exec_txn_file_ref(
@@ -997,11 +1000,13 @@ impl Applier {
         txn_file_ref: TxnFileRef,
         prepared_txn_file: Option<TxnFile>,
         log_index: u64,
-    ) -> std::result::Result<(), EncryptionApplyPause> {
+    ) -> std::result::Result<(), ApplyLogError> {
         debug!("{} apply txn file ref {:?}", self.tag(), txn_file_ref);
         if !txn_file_ref.user_meta.is_empty() {
             let txn_file_um = UserMeta::from_slice(&txn_file_ref.user_meta);
-            let snap = self.checked_snap_for_apply(engine, log_index)?;
+            let snap = self
+                .checked_snap_for_apply(engine, log_index)
+                .map_err(ApplyLogError::EncryptionPause)?;
             let start_ts = txn_file_ref.start_ts;
             let lock_txn_file_opt = snap.get_lock_txn_file(start_ts);
             if lock_txn_file_opt.is_none() {
@@ -1015,10 +1020,12 @@ impl Applier {
             // Cleanup pessimistic locks in the txn-file final phase so prewrite
             // does not create a same-version lock tombstone.
             if !lock.for_update_ts.is_zero() {
-                self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file);
+                self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file)?;
             }
             let primary_key = lock.primary.as_slice();
-            let is_primary = lock_txn_file.contains_key(InnerKey::from_outer_key(primary_key));
+            let is_primary = lock_txn_file
+                .contains_key(InnerKey::from_outer_key(primary_key))
+                .map_err(|err| ApplyLogError::Error(crate::Error::Other(Box::new(err))))?;
             if is_primary {
                 if txn_file_um.is_rollback() {
                     let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
@@ -1304,9 +1311,19 @@ impl Applier {
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 let prepared_txn_file = self.take_prepared_txn_file(log_index);
-                encryption_pause = self
-                    .exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file, log_index)
-                    .err();
+                match self.exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file, log_index)
+                {
+                    Ok(()) => {}
+                    Err(ApplyLogError::EncryptionPause(pause)) => {
+                        encryption_pause = Some(pause);
+                    }
+                    Err(err) => {
+                        drop(wb_ref);
+                        self.clear_caches();
+                        ctx.observer = observer;
+                        return Err(err);
+                    }
+                }
             }
             CustomRaftLogType::SharedLockWritePut
             | CustomRaftLogType::SharedLockLockPut
@@ -3705,11 +3722,16 @@ impl EntryChecker for CollectPessimisticLockChecker {
     }
 
     #[maybe_async]
-    async fn check(&mut self, _op: u8, action: u8, key: InnerKey<'_>) -> bool {
+    async fn check(
+        &mut self,
+        _op: u8,
+        action: u8,
+        key: InnerKey<'_>,
+    ) -> kvengine::table::Result<bool> {
         if action == PessimisticAction::DoCheck as u8 {
             self.locks.push(key.to_vec());
         }
-        true
+        Ok(true)
     }
 }
 

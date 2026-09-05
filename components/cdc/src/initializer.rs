@@ -280,7 +280,7 @@ impl Initializer {
         if self.downstream_state.load() == DownstreamState::Stopped {
             return on_cancel();
         }
-        let filter_by_ts = self.ts_filter_is_helpful(&snap.snap, &start_key, &end_key);
+        let filter_by_ts = self.ts_filter_is_helpful(&snap.snap, &start_key, &end_key)?;
 
         let upper_boundary = if end_key.as_encoded().is_empty() {
             // Region upper boundary could be an empty slice.
@@ -295,7 +295,7 @@ impl Initializer {
             Some(start_key),
             upper_boundary,
             filter_by_ts,
-        );
+        )?;
 
         fail_point!("cdc_incremental_scan_start");
         let mut done = false;
@@ -527,9 +527,14 @@ impl Initializer {
         StdInstant::now() + self.incremental_scan_timeout
     }
 
-    fn ts_filter_is_helpful(&self, snap: &SnapAccess, start_key: &Key, end_key: &Key) -> bool {
+    fn ts_filter_is_helpful(
+        &self,
+        snap: &SnapAccess,
+        start_key: &Key,
+        end_key: &Key,
+    ) -> Result<bool> {
         if self.ts_filter_ratio < f64::EPSILON {
-            return false;
+            return Ok(false);
         }
 
         let hint_min_ts = self.checkpoint_ts.into_inner();
@@ -541,7 +546,11 @@ impl Initializer {
             false,
         );
         let (mut total_bytes, mut filtered_bytes, mut tables) = (0u64, 0u64, 0u64);
+        let mut table_error = None;
         snap.iter_tables(WRITE_CF, |tbl| {
+            if table_error.is_some() {
+                return;
+            }
             tables += 1;
             match tbl {
                 TableRef::Memtable(m) => {
@@ -553,20 +562,35 @@ impl Initializer {
                 }
                 TableRef::L0(l) => {
                     if let Some(tbl) = l.get_cf(WRITE_CF) {
-                        if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
+                        if tbl.max_ts < hint_min_ts {
                             filtered_bytes += tbl.kv_size;
+                        } else {
+                            match tbl.has_overlap(range) {
+                                Ok(false) => filtered_bytes += tbl.kv_size,
+                                Ok(true) => {}
+                                Err(err) => table_error = Some(err),
+                            }
                         }
                         total_bytes += tbl.kv_size;
                     }
                 }
                 TableRef::SsTable(tbl) => {
-                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
+                    if tbl.max_ts < hint_min_ts {
                         filtered_bytes += tbl.kv_size;
+                    } else {
+                        match tbl.has_overlap(range) {
+                            Ok(false) => filtered_bytes += tbl.kv_size,
+                            Ok(true) => {}
+                            Err(err) => table_error = Some(err),
+                        }
                     }
                     total_bytes += tbl.kv_size;
                 }
             }
         });
+        if let Some(err) = table_error {
+            return Err(Error::Other(Box::new(err)));
+        }
 
         let valid_bytes = total_bytes.saturating_sub(filtered_bytes);
         let use_ts_filter = valid_bytes as f64 <= total_bytes as f64 * self.ts_filter_ratio;
@@ -576,7 +600,7 @@ impl Initializer {
             "mvcc_bytes" => total_bytes,
             "filtered_bytes" => filtered_bytes,
             "tables" => tables);
-        use_ts_filter
+        Ok(use_ts_filter)
     }
 }
 

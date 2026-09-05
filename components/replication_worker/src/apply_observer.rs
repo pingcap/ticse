@@ -455,7 +455,8 @@ impl CdcApplyObserver {
                 true, // skip_lock, we need PUT/DELETE only.
                 true, // skip_check_not_exist
             );
-            iter.rewind();
+            iter.rewind()
+                .unwrap_or_else(|err| panic!("{} rewind txn file failed: {:?}", tag, err));
 
             if is_locked {
                 let lock_ts = lock_prefix.unwrap().ts;
@@ -464,7 +465,8 @@ impl CdcApplyObserver {
                     if !is_index_key(&key) {
                         event_builder.track_txn_file_lock(&key, lock_ts);
                     }
-                    iter.next();
+                    iter.next()
+                        .unwrap_or_else(|err| panic!("{} iterate txn file failed: {:?}", tag, err));
                 }
                 REP_TXN_FILE_COUNTER_VEC.lock.inc();
             } else if is_commit {
@@ -476,7 +478,8 @@ impl CdcApplyObserver {
                         event_builder.add_txn_file_row(&key, value, start_ts);
                         event_builder.untrack_txn_file_lock(&key, start_ts);
                     }
-                    iter.next();
+                    iter.next()
+                        .unwrap_or_else(|err| panic!("{} iterate txn file failed: {:?}", tag, err));
                 }
                 event_builder.fetch_old_values().await;
                 REP_TXN_FILE_COUNTER_VEC.commit.inc();
@@ -487,7 +490,8 @@ impl CdcApplyObserver {
                     if !is_index_key(&key) {
                         event_builder.untrack_txn_file_lock(&key, start_ts);
                     }
-                    iter.next();
+                    iter.next()
+                        .unwrap_or_else(|err| panic!("{} iterate txn file failed: {:?}", tag, err));
                 }
                 REP_TXN_FILE_COUNTER_VEC.rollback.inc();
             } else {

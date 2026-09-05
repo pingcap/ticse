@@ -221,10 +221,10 @@ pub enum TxnFileLatchTarget {
 }
 
 impl TxnFileLatchTarget {
-    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
+    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> kvengine::table::Result<bool> {
         match self {
             TxnFileLatchTarget::Present(txn_file) => txn_file.key_hash_exists(key_hashes),
-            TxnFileLatchTarget::Missing { .. } => false,
+            TxnFileLatchTarget::Missing { .. } => Ok(false),
         }
     }
 }

@@ -613,6 +613,15 @@ impl FdCache {
     }
 
     pub fn get(&self, file_id: u64, path: &Path) -> table::Result<Arc<std::fs::File>> {
+        self.get_with_open(file_id, path, |path| std::fs::File::open(path))
+    }
+
+    fn get_with_open(
+        &self,
+        file_id: u64,
+        path: &Path,
+        open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    ) -> table::Result<Arc<std::fs::File>> {
         let now_ns = tikv_util::time::precise_time_ns();
         match self.cache.get_value_or_guard(&file_id, None) {
             GuardResult::Value(v) => {
@@ -620,9 +629,24 @@ impl FdCache {
                 Ok(v.file.clone())
             }
             GuardResult::Guard(holder) => {
-                let file = Arc::new(std::fs::File::open(path).table_ctx(file_id, "FdCache::get")?);
+                let file = Arc::new(match open(path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(table::Error::LocalFileNotFound {
+                            file_id,
+                            path: path.to_path_buf(),
+                        });
+                    }
+                    Err(error) => {
+                        return Err::<std::fs::File, _>(error)
+                            .table_ctx(file_id, "FdCache::get")
+                            .map(Arc::new);
+                    }
+                });
                 let fd = Arc::new(CachedFd::new(file, now_ns));
-                let _ = holder.insert(fd.clone());
+                if let Err(fd) = holder.insert(fd.clone()) {
+                    return Ok(fd.file.clone());
+                }
                 Ok(fd.file.clone())
             }
             GuardResult::Timeout => unreachable!(),
@@ -665,13 +689,54 @@ impl FdCache {
 
 #[cfg(test)]
 mod tests {
-    use std::{intrinsics::black_box, ops::Deref, time::Duration};
+    use std::{intrinsics::black_box, io, ops::Deref, sync::Arc, time::Duration};
 
     use aligned_vec::{AVec, ConstAlign};
     use bytes::Bytes;
     use rand::Rng;
 
-    use crate::table::file::{MmapData, TtlCache};
+    use crate::table::{
+        Error,
+        file::{FdCache, MmapData, TtlCache},
+    };
+
+    #[test]
+    fn test_fd_cache_preserves_local_file_not_found_and_releases_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.sst");
+        let cache = FdCache::new(1);
+
+        match cache.get(42, &path).unwrap_err() {
+            Error::LocalFileNotFound {
+                file_id,
+                path: error_path,
+            } => {
+                assert_eq!(file_id, 42);
+                assert_eq!(error_path, path);
+            }
+            error => panic!("unexpected error: {:?}", error),
+        }
+
+        std::fs::write(&path, b"data").unwrap();
+        assert_eq!(cache.get(42, &path).unwrap().metadata().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn test_fd_cache_preserves_non_not_found_io_and_releases_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.sst");
+        std::fs::write(&path, b"data").unwrap();
+        let cache = FdCache::new(1);
+
+        let error = cache
+            .get_with_open(43, &path, |_| Err(io::Error::other("injected open error")))
+            .unwrap_err();
+        assert!(matches!(error, Error::Io(message) if message.contains("injected open error")));
+
+        let file = cache.get(43, &path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 4);
+        assert!(Arc::strong_count(&file) >= 2);
+    }
 
     #[test]
     fn test_mmap_data_to_aligned() {

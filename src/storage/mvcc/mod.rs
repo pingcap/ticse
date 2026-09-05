@@ -39,6 +39,9 @@ pub enum SharedLocksShrinkReason {
 #[derive(Debug, Error)]
 pub enum ErrorInner {
     #[error("{0}")]
+    CloudKvEngine(#[from] kvengine::Error),
+
+    #[error("{0}")]
     Kv(#[from] crate::storage::kv::Error),
 
     #[error("{0}")]
@@ -357,7 +360,7 @@ impl ErrorInner {
                 reason: *reason,
             }),
             ErrorInner::PrimaryMismatch(l) => Some(ErrorInner::PrimaryMismatch(l.clone())),
-            ErrorInner::Io(_) | ErrorInner::Other(_) => None,
+            ErrorInner::CloudKvEngine(_) | ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
     }
 }
@@ -444,6 +447,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl ErrorCodeExt for Error {
     fn error_code(&self) -> ErrorCode {
         match self.0.as_ref() {
+            ErrorInner::CloudKvEngine(_) => error_code::engine::ENGINE,
             ErrorInner::Kv(e) => e.error_code(),
             ErrorInner::Io(_) => error_code::storage::IO,
             ErrorInner::Codec(e) => e.error_code(),

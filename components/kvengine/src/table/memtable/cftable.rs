@@ -215,7 +215,8 @@ impl CfTableCore {
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
-            iter.seek(bound.lower_bound);
+            iter.seek(bound.lower_bound)
+                .unwrap_or_else(|err| unreachable!("memtable seek failed: {}", err));
             if iter.valid() && !bound.less_than_key(iter.key()) {
                 return true;
             }
@@ -376,7 +377,7 @@ mod tests {
         for cf in 0..NUM_CFS {
             let tbl = table.get_cf(cf);
             let mut it = tbl.new_iterator(false);
-            it.rewind();
+            it.rewind().unwrap();
             assert!(it.valid());
             assert_eq!(it.key().deref(), format!("key_{}", cf).as_bytes());
         }

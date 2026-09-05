@@ -500,7 +500,7 @@ fn test_columnar_major_compaction() {
     info!("mvcc_reader read block with {} rows", mvcc_reader_counts);
     let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
     for tbl in [l1_tbl_0, l1_tbl_1, l2_tbl_0, l2_tbl_1] {
-        let iter = tbl.new_iterator(false, false);
+        let iter = tbl.new_iterator(false, false).unwrap();
         let reader = ColumnarRowTableReader::new(schema.clone(), iter, None, false, None).unwrap();
         columnar_readers.push(Box::new(reader));
     }
@@ -765,7 +765,7 @@ fn test_columnar_major_compaction_multiple_tables() {
             if table_id < min_table_id || table_id > max_table_id {
                 continue;
             }
-            let iter = tbl.new_iterator(false, false);
+            let iter = tbl.new_iterator(false, false).unwrap();
             let reader =
                 ColumnarRowTableReader::new(schema.clone(), iter, None, false, None).unwrap();
             columnar_readers.push(Box::new(reader));

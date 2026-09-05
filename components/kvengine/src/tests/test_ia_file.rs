@@ -95,8 +95,8 @@ pub(crate) async fn verify_table_by_scan(
     ver: u64,
 ) {
     let mut i = begin;
-    let mut it = t.new_iterator(false, false);
-    it.rewind().await;
+    let mut it = t.new_iterator(false, false).unwrap();
+    it.rewind().await.unwrap();
     while it.valid() {
         let key = it.key();
         assert_eq!(kb.i_to_inner_key(i).as_ref(), key);
@@ -104,7 +104,7 @@ pub(crate) async fn verify_table_by_scan(
         assert_eq!(val.version, ver);
         assert_eq!(val.get_value(), key.repeat(2));
 
-        next!(it).await;
+        next!(it).await.unwrap();
         i += 1;
     }
     assert_eq!(i, end);

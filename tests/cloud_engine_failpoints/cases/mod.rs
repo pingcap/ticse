@@ -136,6 +136,18 @@ pub(crate) fn cfg_notify_once(name: &'static str) -> (Receiver<Sender<()>>, Fail
     (rx, guard)
 }
 
+pub(crate) fn cfg_notify_hit(name: &'static str) -> (Receiver<()>, FailpointGuard) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let pack = std::sync::Mutex::new(Some(tx));
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
+        if let Some(tx) = pack.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+
+    (rx, guard)
+}
+
 pub(crate) fn cfg_notify_after(
     name: &'static str,
     skipped_hits: usize,

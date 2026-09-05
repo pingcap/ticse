@@ -70,7 +70,7 @@ pub fn build_fts_delta_readers(
 
         if !cache.is_enabled() {
             // Cache disabled: brute-force fallback.
-            let iter = l0_write.new_iterator(false, true);
+            let iter = l0_write.new_iterator(false, true)?;
             fallback_readers.push(Box::new(ColumnarRowTableReader::new(
                 read_row_schema.clone(),
                 iter,

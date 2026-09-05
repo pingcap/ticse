@@ -4,6 +4,7 @@
 use std::{
     fmt::{Debug, Display},
     io,
+    path::PathBuf,
 };
 
 use crate::{dfs, table};
@@ -32,6 +33,14 @@ pub enum Error {
     ErrOpen(String),
     #[error("table error {0}")]
     TableError(table::Error),
+    #[error(
+        "snapshot for region {region_id} expired because local file {file_id} is missing at {path:?}"
+    )]
+    SnapshotExpired {
+        region_id: u64,
+        file_id: u64,
+        path: PathBuf,
+    },
     #[error("dfs error {0}")]
     DfsError(dfs::Error),
     #[error("IO error {ctx}: {err}")]
@@ -60,6 +69,17 @@ pub enum Error {
     MemoryLimitExceeded(u64 /* exceeded size */),
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
+}
+
+pub fn snapshot_table_error(error: table::Error, region_id: u64) -> Error {
+    match error {
+        table::Error::LocalFileNotFound { file_id, path } => Error::SnapshotExpired {
+            region_id,
+            file_id,
+            path,
+        },
+        other => Error::TableError(other),
+    }
 }
 
 impl From<table::Error> for Error {
@@ -190,4 +210,32 @@ where
     E: Debug,
 {
     format!("{ctx}:{file_id}: {err:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, snapshot_table_error};
+    use crate::table;
+
+    #[test]
+    fn test_snapshot_table_error_classifies_only_missing_local_file() {
+        let path = std::path::PathBuf::from("/tmp/owned-missing.sst");
+
+        let expired =
+            snapshot_table_error(table::Error::LocalFileNotFound { file_id: 19, path }, 23);
+        let ordinary = snapshot_table_error(table::Error::InvalidFileSize, 23);
+
+        assert!(matches!(
+            expired,
+            Error::SnapshotExpired {
+                region_id: 23,
+                file_id: 19,
+                path
+            } if path == std::path::Path::new("/tmp/owned-missing.sst")
+        ));
+        assert!(matches!(
+            ordinary,
+            Error::TableError(table::Error::InvalidFileSize)
+        ));
+    }
 }

@@ -401,7 +401,7 @@ async fn build_delta_index(
             let Some(l0_write) = l0.get_cf(crate::WRITE_CF) else {
                 return Ok(None);
             };
-            let iter = l0_write.new_iterator(false, true);
+            let iter = l0_write.new_iterator(false, true)?;
             Box::new(ColumnarRowTableReader::new(
                 schema.clone(),
                 iter,
