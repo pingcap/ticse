@@ -485,7 +485,7 @@ impl Engine {
                 encryption_key.clone(),
             );
             write_cf_builder.set_snap_version(m.get_snap_version());
-            let mut it = m.get_cf(WRITE_CF).new_iterator(false);
+            let mut it = m.get_cf(WRITE_CF).new_flush_iterator();
             it.seek(start)?;
             let mut last_key = vec![];
             while it.valid() {
@@ -529,7 +529,7 @@ impl Engine {
             if skl.is_empty() {
                 continue;
             }
-            let mut it = skl.new_iterator(false);
+            let mut it = skl.new_flush_iterator();
             // If CF is not managed, we only need to keep the latest version.
             let rc = !CF_MANAGED[cf];
             let mut prev_key = BytesMut::new();

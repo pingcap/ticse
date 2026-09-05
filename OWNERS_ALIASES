@@ -17,6 +17,9 @@ aliases:
     - lcwangchao
     - ekexium
     - breezewish
+  sig-reviewers:
+    - 0xPoe
+    - winoros
   sig-critical-approvers:
     - zhangjinpeng87
     - likidu
