@@ -248,7 +248,34 @@ pub struct MergedEngineConfig {
     pub raft_write_batch_size: ReadableSize,
     pub force_ia: bool,
     pub get_latest_backup_timeout: ReadableDuration,
+    #[serde(
+        default = "merged_engine_meta_pack_default",
+        deserialize_with = "deserialize_merged_engine_meta_pack"
+    )]
     pub meta_pack: MetaPackConfig,
+}
+
+fn merged_engine_meta_pack_default() -> MetaPackConfig {
+    MetaPackConfig {
+        enabled: true,
+        ..MetaPackConfig::default()
+    }
+}
+
+fn deserialize_merged_engine_meta_pack<'de, D>(
+    deserializer: D,
+) -> std::result::Result<MetaPackConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    let fields = value
+        .as_object_mut()
+        .ok_or_else(|| serde::de::Error::custom("meta-pack must be a table"))?;
+    fields
+        .entry("enabled")
+        .or_insert(serde_json::Value::Bool(true));
+    <MetaPackConfig as serde::Deserialize>::deserialize(value).map_err(serde::de::Error::custom)
 }
 
 impl Default for MergedEngineConfig {
@@ -261,8 +288,15 @@ impl Default for MergedEngineConfig {
             raft_write_batch_size: ReadableSize::mb(4),
             force_ia: true,
             get_latest_backup_timeout: ReadableDuration::minutes(30),
-            meta_pack: MetaPackConfig::default(),
+            meta_pack: merged_engine_meta_pack_default(),
         }
+    }
+}
+
+impl MergedEngineConfig {
+    /// Validates configuration required before opening a merged engine.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        self.meta_pack.validate()
     }
 }
 
@@ -1079,7 +1113,9 @@ impl MergedEngine {
 
         self.region_info_accessor.stop();
         if let Some(meta_packer) = self.meta_packer.take() {
-            meta_packer.stop();
+            if let Err(err) = meta_packer.stop() {
+                error!("failed to stop MetaPacker: {:?}", err);
+            }
         }
         self.raft.stop_worker(false);
         self.raft.close_writer();
@@ -2609,6 +2645,18 @@ impl MergedEngine {
 #[cfg(test)]
 mod large_memtable_tests {
     use super::*;
+
+    #[test]
+    fn test_meta_pack_remains_enabled_by_default() {
+        assert!(MergedEngineConfig::default().meta_pack.enabled);
+    }
+
+    #[test]
+    fn test_meta_pack_limits_are_validated() {
+        let mut config = MergedEngineConfig::default();
+        config.meta_pack.max_live_metas = 0;
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn test_replay_engine_enables_crossbeam_memtable() {

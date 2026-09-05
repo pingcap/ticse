@@ -794,14 +794,22 @@ Why:
 
 ### 13.4 Meta Pack And Tiny Metadata
 
-- Engine can consume a MetaPack that stores "tiny" SST metadata.
-- Tiny metadata includes footer, properties, and optional IA segment offsets.
-- When available, it avoids full footer reads during startup and preparation.
+- MetaPack is a local, non-authoritative cache for non-L0 SST footer,
+  properties, and optional IA segment offsets.
+- Parsing is descriptor-based and bounded before allocation. Configured budgets
+  cap pack bytes, live file IDs, queued records, and encoded pending bytes.
+  Foreground producers never block when either queue budget is exhausted.
+- If an append would exceed the pack or live-ID budget, compaction gets one
+  chance to make room; otherwise the writer becomes read-only for the process.
+  Partial-write failures also retain their byte charge and become read-only.
+- Compaction is failure-atomic: it writes, flushes, and syncs a separate file,
+  renames only a complete generation, and updates in-memory state afterward.
 
 Why:
 
 - DFS round trips dominate startup with many small files;
-- Tiny metadata keeps recovery fast without loading full table data.
+- Bounded, validated cache reads reduce metadata IO without weakening recovery
+  correctness or allowing local cache damage to prevent physical recovery.
 
 ## 14. Flush Implementation Details
 

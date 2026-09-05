@@ -1192,6 +1192,7 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        self.replication_worker.merged_engine.validate()?;
         Ok(())
     }
 
@@ -1297,5 +1298,43 @@ report-wru = false
         let dumped = toml::to_string_pretty(&cfg).unwrap();
         assert!(!dumped.contains("\nreport-wru = true"));
         assert!(dumped.contains("[load-data]\nreport-wru = false"));
+    }
+
+    #[test]
+    fn test_replication_meta_pack_limits_are_validated() {
+        let mut config = Config::default();
+        config
+            .replication_worker
+            .merged_engine
+            .meta_pack
+            .max_pending_bytes = ReadableSize(0);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_replication_meta_pack_enablement_deserialization() {
+        let cases = [
+            ("", true),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nmax-pending = 1000",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = true",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = false",
+                false,
+            ),
+        ];
+
+        for (toml, expected) in cases {
+            let config: Config = toml::from_str(toml).unwrap();
+            assert_eq!(
+                config.replication_worker.merged_engine.meta_pack.enabled, expected,
+                "config: {toml}"
+            );
+        }
     }
 }
