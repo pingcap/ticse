@@ -1053,6 +1053,15 @@ Storage class update flow.
   regions. The worker keeps a local transiting-region map, so duplicate tasks
   for the same region are skipped. A low-frequency timer remains only as a
   stuck-slot guard and removes entries when the configured wait timeout expires.
+- `checked_schema_ver` is published only after the originating storage-class
+  command's callback confirms that preceding metadata changes have finished
+  applying. An unchanged spec still goes through Raft as a deduplicated barrier;
+  this avoids completing STANDARD -> IA -> STANDARD against the initial state.
+  Only these callbacks wait for asynchronous file preparation; normal writes
+  continue. Timeout releases a limiter slot, not the completion fence.
+- Storage-class commands retain the originating leader term, peer, and epoch and
+  are not automatically resent. A later schema check retries the current target.
+  Schema metadata keeps its version even when no table requires a schema file.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.

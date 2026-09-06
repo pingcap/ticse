@@ -75,7 +75,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClass;
 use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
@@ -884,8 +884,9 @@ impl StatusServer {
     }
 
     // URI: /kvengine/storage_class_status
-    // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD
-    // Collect the applied storage class status of the local table replicas.
+    // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD[&schema_version=xxx]
+    // schema_version defaults to 0 for compatibility with old clients.
+    // Collect the schema-version-fenced immediate tier of local table replicas.
     fn collect_storage_class_status(
         req: Request<Body>,
         ctx: &StatusContext,
@@ -909,10 +910,13 @@ impl StatusServer {
             Ok(id) => id,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
+        let schema_version = match get_storage_class_schema_version(&query_pairs) {
+            Ok(schema_version) => schema_version,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
         let target = match query_pairs.get("target").unwrap().as_ref() {
-            "IA" => StorageClassSpec::from(StorageClass::Ia),
-            // CSE represents STANDARD by omitting the storage class property.
-            "STANDARD" => StorageClassSpec::default(),
+            "IA" => StorageClass::Ia,
+            "STANDARD" => StorageClass::Standard,
             target => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
@@ -929,9 +933,13 @@ impl StatusServer {
         let ids = ctx
             .region_info_accessor
             .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
-        let resp = ctx
-            .kvengine
-            .collect_storage_class_status(keyspace_id, table_id, target, ids);
+        let resp = ctx.kvengine.collect_storage_class_status(
+            keyspace_id,
+            table_id,
+            target,
+            schema_version,
+            ids,
+        );
         let resp_json = serde_json::to_string_pretty(&resp).unwrap();
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
@@ -4141,6 +4149,20 @@ fn get_optional_uint_param(
         .transpose()
 }
 
+fn get_storage_class_schema_version(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+) -> std::result::Result<i64, String> {
+    let Some(value) = query_pairs.get("schema_version") else {
+        return Ok(0);
+    };
+    let schema_version = i64::from_str(value)
+        .map_err(|_| "invalid schema_version: expected a non-negative integer".to_owned())?;
+    if schema_version < 0 {
+        return Err("invalid schema_version: expected a non-negative integer".to_owned());
+    }
+    Ok(schema_version)
+}
+
 fn get_online_snapshot_branch_ts(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
 ) -> std::result::Result<Option<u64>, String> {
@@ -5352,7 +5374,8 @@ mod tests {
         ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES, ONLINE_SNAPSHOT_MAX_TTL,
         ONLINE_SNAPSHOT_MEMORY_PERMITS, ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES,
         get_bounded_duration_param, get_first_path_segment, get_optional_uint_param,
-        online_snapshot_dump_concurrency, online_snapshot_memory_permits,
+        get_storage_class_schema_version, online_snapshot_dump_concurrency,
+        online_snapshot_memory_permits,
     };
     use crate::StatusServer;
 
@@ -5390,6 +5413,29 @@ mod tests {
             err,
             "invalid expected_conf_ver: expected an unsigned integer"
         );
+    }
+
+    #[test]
+    fn test_get_storage_class_schema_version_defaults_and_validates() {
+        for (query, expected) in [("", 0), ("schema_version=0", 0), ("schema_version=42", 42)] {
+            let query_pairs = url::form_urlencoded::parse(query.as_bytes()).collect();
+            assert_eq!(
+                get_storage_class_schema_version(&query_pairs).unwrap(),
+                expected
+            );
+        }
+
+        for query in [
+            "schema_version=-1",
+            "schema_version=invalid",
+            "schema_version=9223372036854775808",
+        ] {
+            let query_pairs = url::form_urlencoded::parse(query.as_bytes()).collect();
+            assert_eq!(
+                get_storage_class_schema_version(&query_pairs).unwrap_err(),
+                "invalid schema_version: expected a non-negative integer"
+            );
+        }
     }
 
     #[test]

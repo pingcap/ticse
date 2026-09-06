@@ -1032,6 +1032,10 @@ Why:
 - Schema updates arrive as UpdateSchemaMeta ChangeSets.
 - ShardData keeps `schema_version` and `restore_version`
   even if the schema file is temporarily unavailable.
+- Storage-class status counts a shard as ready only after its checked schema
+  version reaches the requested DDL version and its immediate tier matches.
+  Lifecycle rules do not change that immediate-tier readiness condition. Read
+  the checked version before the applied spec to respect its publication order.
 - `columnar_table_ids` tracks tables that have completed columnar major
   compaction, and influences conversion, vector index, and FTS scheduling.
 

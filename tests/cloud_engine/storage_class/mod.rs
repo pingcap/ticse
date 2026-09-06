@@ -9,7 +9,7 @@ use std::{
 use bytes::Bytes;
 use hyper::{Body, Request, StatusCode};
 use kvengine::{
-    self, STORAGE_CLASS_KEY, StorageClassStatusResp,
+    self, StorageClassStatusResp,
     table::{BoundedDataSet, DataBound, sstable::BlockCacheType},
     table_id::encode_table_prefix_key,
 };
@@ -47,6 +47,7 @@ const FREQ_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 
 #[rstest]
 #[case::ordinary(false)]
+#[case::partitioned(true)]
 fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_storage_class_with_schema_manager");
@@ -98,10 +99,10 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     let table_start_key = encode_table_prefix_key(backend_table_id);
     let table_end_key = encode_table_prefix_key(backend_table_id + 1);
     let table_bound = DataBound::new(table_start_key.as_ref(), table_end_key.as_ref(), false);
-    let table_region_id = client.get_region_id(&gen_row_key(keyspace_id, backend_table_id, 0));
 
     let mut schema_version = 10;
     let mut update_schema = |client: &mut ClusterClient, sc_spec: StorageClassSpec| {
+        let applied_schema_version = schema_version;
         let kv_pairs = generate_storage_class_schema_data_for_test(
             keyspace_id,
             db_id,
@@ -115,10 +116,11 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         .unwrap();
         put_kv_pairs(client, kv_pairs);
         schema_version += 1;
+        applied_schema_version
     };
 
     // Init schema data
-    update_schema(&mut client, StorageClassSpec::default());
+    let initial_standard_schema_version = update_schema(&mut client, StorageClassSpec::default());
 
     // Create WriteCF ln files
     client.put_kv(
@@ -163,10 +165,21 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         10,
         || "storage class status did not become STANDARD".to_string(),
     );
+    let future_status = dfs
+        .get_runtime()
+        .block_on(request_storage_class_status_at_version(
+            &status_addr,
+            keyspace_id,
+            backend_table_id,
+            "STANDARD",
+            initial_standard_schema_version,
+        ));
+    assert!(future_status.total > 0);
+    assert_eq!(future_status.ready, 0);
 
     // Change Local files to IA
     let sc_spec_ia = StorageClassSpec::from(StorageClass::Ia);
-    update_schema(&mut client, sc_spec_ia.clone());
+    let ia_schema_version = update_schema(&mut client, sc_spec_ia.clone());
     let mut num_ia_files = 0usize;
     must_wait(
         || {
@@ -189,12 +202,31 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         10,
         || "failed to reload ia file".to_string(),
     );
-    let ia_status = dfs.get_runtime().block_on(request_storage_class_status(
-        &status_addr,
-        keyspace_id,
-        backend_table_id,
-        "IA",
-    ));
+    must_wait(
+        || {
+            let status = dfs
+                .get_runtime()
+                .block_on(request_storage_class_status_at_version(
+                    &status_addr,
+                    keyspace_id,
+                    backend_table_id,
+                    "IA",
+                    ia_schema_version,
+                ));
+            status.total > 0 && status.ready == status.total
+        },
+        10,
+        || format!("storage class status did not become IA at schema version {ia_schema_version}"),
+    );
+    let ia_status = dfs
+        .get_runtime()
+        .block_on(request_storage_class_status_at_version(
+            &status_addr,
+            keyspace_id,
+            backend_table_id,
+            "IA",
+            ia_schema_version,
+        ));
     assert!(ia_status.total > 0);
     assert_eq!(ia_status.ready, ia_status.total);
     let standard_status = dfs.get_runtime().block_on(request_storage_class_status(
@@ -212,6 +244,7 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
             keyspace_id,
             backend_table_id,
             Some("ARCHIVE"),
+            None,
         ))
         .status();
     assert_eq!(invalid_target_status, StatusCode::BAD_REQUEST);
@@ -222,9 +255,21 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
             keyspace_id,
             backend_table_id,
             None,
+            None,
         ))
         .status();
     assert_eq!(missing_target_status, StatusCode::BAD_REQUEST);
+    let invalid_schema_version_status = dfs
+        .get_runtime()
+        .block_on(request_storage_class_status_response(
+            &status_addr,
+            keyspace_id,
+            backend_table_id,
+            Some("IA"),
+            Some(-1),
+        ))
+        .status();
+    assert_eq!(invalid_schema_version_status, StatusCode::BAD_REQUEST);
 
     must_wait(
         || {
@@ -257,6 +302,8 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         |i: usize| gen_row_key(keyspace_id, backend_table_id, i),
         |i: usize| gen_row_val(&ctx, i),
     );
+    // The IA schema can split the original region at the table boundaries.
+    let table_region_id = client.get_region_id(&gen_row_key(keyspace_id, backend_table_id, 0));
     cluster.flush_memtable(table_region_id).unwrap();
     assert!(cluster.wait_for_memtable_flushed(table_region_id, Duration::from_secs(10)));
     must_wait(
@@ -284,7 +331,7 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     client.verify_data_with_ref_store();
 
     // Change IA files to Local files
-    update_schema(&mut client, StorageClass::Standard.into());
+    let reset_standard_schema_version = update_schema(&mut client, StorageClass::Standard.into());
     must_wait(
         || {
             let all_id_vers = kvengine.get_all_shard_id_vers();
@@ -295,9 +342,8 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
                     {
                         return false;
                     }
-                    if shard.get_schema_file().is_some()
-                        || shard.get_property(STORAGE_CLASS_KEY).is_some()
-                    {
+                    // Empty property values also represent the default tier.
+                    if shard.get_storage_class_spec() != StorageClassSpec::default() {
                         return false;
                     }
                     let (_, sst_ia_file_ids) = shard.get_local_sst_files();
@@ -307,7 +353,28 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
             true
         },
         10,
-        || "failed to reload local file or remove storage class property".to_string(),
+        || "failed to reload local files or restore the default storage class".to_string(),
+    );
+    must_wait(
+        || {
+            let status = dfs
+                .get_runtime()
+                .block_on(request_storage_class_status_at_version(
+                    &status_addr,
+                    keyspace_id,
+                    backend_table_id,
+                    "STANDARD",
+                    reset_standard_schema_version,
+                ));
+            status.total > 0 && status.ready == status.total
+        },
+        10,
+        || {
+            format!(
+                "storage class status did not become STANDARD at schema version \
+                 {reset_standard_schema_version}"
+            )
+        },
     );
     let standard_status = dfs.get_runtime().block_on(request_storage_class_status(
         &status_addr,
@@ -319,6 +386,33 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     assert_eq!(standard_status.ready, standard_status.total);
     client.verify_data_with_ref_store();
 
+    // Re-publish the same explicit STANDARD setting. The schema version still
+    // needs to advance so status cannot mistake an older STANDARD state for
+    // completion of this update.
+    let repeated_standard_schema_version =
+        update_schema(&mut client, StorageClass::Standard.into());
+    must_wait(
+        || {
+            let status = dfs
+                .get_runtime()
+                .block_on(request_storage_class_status_at_version(
+                    &status_addr,
+                    keyspace_id,
+                    backend_table_id,
+                    "STANDARD",
+                    repeated_standard_schema_version,
+                ));
+            status.total > 0 && status.ready == status.total
+        },
+        10,
+        || {
+            format!(
+                "storage class status did not republish STANDARD at schema version \
+                 {repeated_standard_schema_version}"
+            )
+        },
+    );
+
     // Change to auto IA (unspecified -> IA)
     {
         let sc_spec_auto = StorageClassSpec {
@@ -328,7 +422,7 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
                 transit_after: Duration::from_secs(1),
             }],
         };
-        update_schema(&mut client, sc_spec_auto.clone());
+        let auto_ia_schema_version = update_schema(&mut client, sc_spec_auto.clone());
         must_wait(
             || {
                 let all_id_vers = kvengine.get_all_shard_id_vers();
@@ -346,6 +440,27 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
             },
             10,
             || "failed to update schema to auto IA".to_string(),
+        );
+        must_wait(
+            || {
+                let status = dfs
+                    .get_runtime()
+                    .block_on(request_storage_class_status_at_version(
+                        &status_addr,
+                        keyspace_id,
+                        backend_table_id,
+                        "STANDARD",
+                        auto_ia_schema_version,
+                    ));
+                status.total > 0 && status.ready == status.total
+            },
+            10,
+            || {
+                format!(
+                    "storage class status did not become STANDARD with transition rules at schema \
+                     version {auto_ia_schema_version}"
+                )
+            },
         );
         client.verify_data_with_ref_store();
     }
@@ -809,12 +924,41 @@ async fn request_storage_class_status(
     table_id: i64,
     target: &str,
 ) -> StorageClassStatusResp {
-    let resp =
-        request_storage_class_status_response(status_addr, keyspace_id, table_id, Some(target))
-            .await;
+    let resp = request_storage_class_status_response(
+        status_addr,
+        keyspace_id,
+        table_id,
+        Some(target),
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
+    let status: StorageClassStatusResp = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status.schema_version, 0);
+    status
+}
+
+async fn request_storage_class_status_at_version(
+    status_addr: &str,
+    keyspace_id: u32,
+    table_id: i64,
+    target: &str,
+    schema_version: i64,
+) -> StorageClassStatusResp {
+    let resp = request_storage_class_status_response(
+        status_addr,
+        keyspace_id,
+        table_id,
+        Some(target),
+        Some(schema_version),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    let status: StorageClassStatusResp = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status.schema_version, schema_version);
+    status
 }
 
 async fn request_storage_class_status_response(
@@ -822,12 +966,16 @@ async fn request_storage_class_status_response(
     keyspace_id: u32,
     table_id: i64,
     target: Option<&str>,
+    schema_version: Option<i64>,
 ) -> hyper::Response<Body> {
     let target = target
         .map(|target| format!("&target={target}"))
         .unwrap_or_default();
+    let schema_version = schema_version
+        .map(|schema_version| format!("&schema_version={schema_version}"))
+        .unwrap_or_default();
     let uri = format!(
-        "http://{status_addr}/kvengine/storage_class_status?keyspace_id={keyspace_id}&table_id={table_id}{target}"
+        "http://{status_addr}/kvengine/storage_class_status?keyspace_id={keyspace_id}&table_id={table_id}{target}{schema_version}"
     )
     .parse::<hyper::Uri>()
     .unwrap();

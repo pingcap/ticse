@@ -220,10 +220,14 @@ pub struct ColumnarStatusResp {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct StorageClassStatusResp {
-    /// Local replicas whose applied storage class matches the requested target.
+    /// Local replicas whose applied immediate tier matches the requested
+    /// target and whose checked schema version reaches the requested version.
     pub ready: u64,
     /// Local replicas that overlap the physical table range.
     pub total: u64,
+    /// Requested schema version, echoed for client-side response validation.
+    #[serde(rename = "schema_version")]
+    pub schema_version: i64,
 }
 
 impl super::Engine {
@@ -534,14 +538,19 @@ impl super::Engine {
         }
     }
 
-    /// Collects the storage class status of the given local replicas.
+    /// Collects the immediate storage class tier of the given local replicas.
+    ///
+    /// Lifecycle transition rules do not affect readiness because they control
+    /// future file transitions rather than the currently applied default tier.
     pub fn collect_storage_class_status(
         &self,
         keyspace_id: u32,
         table_id: i64,
-        target: StorageClassSpec,
+        target: StorageClass,
+        schema_version: i64,
         shard_ids: Vec<u64>,
     ) -> StorageClassStatusResp {
+        debug_assert!(schema_version >= 0);
         let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let mut table_lower_key = prefix.clone();
         Self::append_table_prefix(&mut table_lower_key, table_id);
@@ -551,7 +560,11 @@ impl super::Engine {
             InnerKey::from_outer_end_key(&table_upper_key),
             false,
         );
-        let mut resp = StorageClassStatusResp::default();
+        let target = normalized_storage_class_tier(target);
+        let mut resp = StorageClassStatusResp {
+            schema_version,
+            ..Default::default()
+        };
         for shard_id in shard_ids {
             if let Some(shard) = self.get_shard(shard_id) {
                 if !shard.is_active()
@@ -561,7 +574,14 @@ impl super::Engine {
                     continue;
                 }
                 resp.total += 1;
-                if shard.get_storage_class_spec() == target {
+                // The schema worker publishes the applied spec before storing the
+                // checked version with Release ordering. Read the version with
+                // Acquire before taking the spec snapshot.
+                if shard.get_checked_schema_ver() < schema_version {
+                    continue;
+                }
+                let applied_tier = shard.get_storage_class_spec().default_tier;
+                if normalized_storage_class_tier(applied_tier) == target {
                     resp.ready += 1;
                 }
             }
@@ -595,6 +615,13 @@ impl super::Engine {
                 .then(a.index_id.cmp(&b.index_id))
         });
         Ok(res_vec)
+    }
+}
+
+fn normalized_storage_class_tier(tier: StorageClass) -> StorageClass {
+    match tier {
+        StorageClass::Standard => StorageClass::Unspecified,
+        tier => tier,
     }
 }
 
@@ -1402,6 +1429,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use schema::schema::StorageClassTransitRule;
+
     use super::*;
     use crate::{
         LOCK_CF, STORAGE_CLASS_KEY,
@@ -1552,56 +1583,120 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_storage_class_status() {
+    fn test_collect_storage_class_status_uses_schema_version_and_immediate_tier() {
         let (engine, _) = new_test_engine_api_v2();
         let table_id = 42;
-        let ia_target = StorageClassSpec::from(StorageClass::Ia);
-
-        let status =
-            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
-        assert_eq!(status.ready, 0);
-        assert_eq!(status.total, 1);
-
+        let schema_version = 42;
+        let ia_spec = StorageClassSpec::from(StorageClass::Ia);
         let shard = engine.get_shard(1).unwrap();
-        shard.set_property(STORAGE_CLASS_KEY, &ia_target.marshal());
-        let status =
-            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
-        assert_eq!(status.ready, 1);
-        assert_eq!(status.total, 1);
+        shard.set_checked_schema_ver(schema_version);
 
         let status = engine.collect_storage_class_status(
             KEYSPACE_ID,
             table_id,
-            StorageClassSpec::default(),
+            StorageClass::Ia,
+            schema_version,
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+        assert_eq!(status.schema_version, schema_version);
+
+        shard.set_property(STORAGE_CLASS_KEY, &ia_spec.marshal());
+        shard.set_checked_schema_ver(schema_version - 1);
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClass::Ia,
+            schema_version,
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+        assert_eq!(status.schema_version, schema_version);
+
+        let legacy_status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClass::Ia,
+            0,
+            vec![1],
+        );
+        assert_eq!(legacy_status.ready, 1);
+        assert_eq!(legacy_status.total, 1);
+        assert_eq!(legacy_status.schema_version, 0);
+
+        shard.set_checked_schema_ver(schema_version);
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClass::Ia,
+            schema_version,
+            vec![1],
+        );
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+        assert_eq!(status.schema_version, schema_version);
+
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["schema_version"], schema_version);
+        assert!(json.get("schema-version").is_none());
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClass::Standard,
+            schema_version,
             vec![1],
         );
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
-        shard.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
+        let standard_with_ia_rule = StorageClassSpec {
+            default_tier: StorageClass::Unspecified,
+            transit_rules: vec![StorageClassTransitRule {
+                tier: StorageClass::Ia,
+                transit_after: Duration::from_secs(86400),
+            }],
+        };
+        shard.set_property(STORAGE_CLASS_KEY, &standard_with_ia_rule.marshal());
         let status = engine.collect_storage_class_status(
             KEYSPACE_ID,
             table_id,
-            StorageClassSpec::default(),
+            StorageClass::Standard,
+            schema_version,
             vec![1],
         );
         assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClass::Ia,
+            schema_version,
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
         let status = engine.collect_storage_class_status(
             KEYSPACE_ID + 1,
             table_id,
-            StorageClassSpec::default(),
+            StorageClass::Standard,
+            schema_version,
             vec![1],
         );
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 0);
+        assert_eq!(status.schema_version, schema_version);
 
         shard.set_active(false);
         let status = engine.collect_storage_class_status(
             KEYSPACE_ID,
             table_id,
-            StorageClassSpec::default(),
+            StorageClass::Standard,
+            schema_version,
             vec![1],
         );
         assert_eq!(status.ready, 0);
