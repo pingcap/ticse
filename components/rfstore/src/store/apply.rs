@@ -4,7 +4,7 @@
 use std::{
     cell::{RefCell, RefMut},
     cmp::min,
-    collections::{HashMap, HashSet, VecDeque, vec_deque},
+    collections::{HashMap, VecDeque, vec_deque},
     fmt::{self, Debug, Formatter},
     mem,
     ops::RangeBounds,
@@ -106,51 +106,6 @@ pub(crate) struct PendingCmd {
 impl PendingCmd {
     pub(crate) fn new(index: u64, term: u64, cb: Callback) -> Self {
         Self { index, term, cb }
-    }
-}
-
-struct StorageClassCallback {
-    index: u64,
-    cb: Callback,
-    response: RaftCmdResponse,
-}
-
-/// Raft-applied storage-class commands waiting for earlier metadata changes.
-/// Unlike pausing apply, retaining only these callbacks leaves ordinary writes
-/// runnable while storage-class files are being materialized.
-#[derive(Default)]
-struct StorageClassCallbacks {
-    queue: VecDeque<StorageClassCallback>,
-}
-
-impl StorageClassCallbacks {
-    fn complete_ready(&mut self, first_pending_sequence: Option<u64>) {
-        while self.queue.front().is_some_and(|pending| {
-            first_pending_sequence.is_none_or(|sequence| sequence > pending.index)
-        }) {
-            let pending = self.queue.pop_front().unwrap();
-            pending.cb.invoke_with_response(pending.response);
-        }
-    }
-
-    fn fail_all(&mut self, term: u64, reason: &str) {
-        for pending in self.queue.drain(..) {
-            pending
-                .cb
-                .invoke_with_response(err_resp(Error::Other(box_err!("{}", reason)), term));
-        }
-    }
-}
-
-impl Drop for StorageClassCallbacks {
-    fn drop(&mut self) {
-        for pending in self.queue.drain(..) {
-            notify_stale_req(
-                pending.response.get_header().get_current_term(),
-                pending.cb,
-                "storage class apply barrier dropped",
-            );
-        }
     }
 }
 
@@ -353,11 +308,6 @@ pub struct Applier {
     /// The commands waiting to be committed and applied
     pub(crate) pending_cmds: PendingCmdQueue,
 
-    storage_class_callbacks: StorageClassCallbacks,
-    // Preparation can finish before the corresponding Raft log is applied.
-    // Remember only those failures until that log's callback is handled.
-    failed_storage_class_changes: HashSet<u64>,
-
     pub(crate) apply_state: RaftApplyState,
 
     pub(crate) lock_cache: HashMap<Vec<u8>, Vec<u8>>,
@@ -558,8 +508,6 @@ impl Applier {
             stopped: false,
             pending_remove: false,
             pending_cmds: PendingCmdQueue::default(),
-            storage_class_callbacks: StorageClassCallbacks::default(),
-            failed_storage_class_changes: HashSet::default(),
             lock_cache: HashMap::default(),
             last_lock_cache_len: 0,
             last_lock_cache_cap: 0,
@@ -699,8 +647,6 @@ impl Applier {
             stopped: false,
             pending_remove: false,
             pending_cmds: PendingCmdQueue::default(),
-            storage_class_callbacks: StorageClassCallbacks::default(),
-            failed_storage_class_changes: HashSet::default(),
             lock_cache: HashMap::default(),
             last_lock_cache_len: 0,
             last_lock_cache_cap: 0,
@@ -1546,24 +1492,7 @@ impl Applier {
         // store will call it after handing exec result.
         bind_term(&mut cmd.response, ctx.exec_log_term);
         let cmd_cb = self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change);
-        let mut response = cmd.response.clone();
-        let storage_class_barrier = cmd_cb.is_some()
-            && !response.get_header().has_error()
-            && rlog::get_custom_log(&cmd.request).is_some_and(|log| {
-                log.get_type() == CustomRaftLogType::EngineMeta
-                    && log
-                        .get_change_set()
-                        .is_ok_and(|cs| is_storage_class_change_set(&cs))
-            });
-        if self
-            .failed_storage_class_changes
-            .remove(&ctx.exec_log_index)
-        {
-            response = err_resp(
-                Error::Other(box_err!("storage class change set failed to apply")),
-                ctx.exec_log_term,
-            );
-        }
+        let response = cmd.response.clone();
 
         if ctx.coprocessor_host.is_some() {
             debug_assert_eq!(ctx.cmd_batch.len(), 1);
@@ -1575,42 +1504,8 @@ impl Applier {
             for tracker in cmd_cb.write_trackers() {
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
-            self.notify_command_callback(
-                ctx.exec_log_index,
-                storage_class_barrier,
-                cmd_cb,
-                response,
-            );
+            cmd_cb.invoke_with_response(response);
         }
-    }
-
-    fn notify_command_callback(
-        &mut self,
-        index: u64,
-        storage_class_barrier: bool,
-        cb: Callback,
-        response: RaftCmdResponse,
-    ) {
-        if storage_class_barrier && !response.get_header().has_error() {
-            self.storage_class_callbacks
-                .queue
-                .push_back(StorageClassCallback {
-                    index,
-                    cb,
-                    response,
-                });
-            self.complete_storage_class_callbacks();
-        } else {
-            cb.invoke_with_response(response);
-        }
-    }
-
-    fn complete_storage_class_callbacks(&mut self) {
-        self.storage_class_callbacks.complete_ready(
-            self.scheduled_change_sets
-                .front()
-                .map(|scheduled| scheduled.sequence),
-        );
     }
 
     fn find_callback(&mut self, index: u64, term: u64, is_conf_change: bool) -> Option<Callback> {
@@ -2284,23 +2179,13 @@ impl Applier {
                         self.notify_storage_class_transition_applied(ctx, region_id);
                     }
                 }
-                Err(err) => {
-                    warn!(
-                        "{} failed to apply change set to kvengine, err {:?}, change set {:?}",
-                        self.tag(),
-                        err,
-                        cs_pb
-                    );
-                    self.storage_class_callbacks.fail_all(
-                        self.term,
-                        "change set failed before the storage class apply barrier",
-                    );
-                    if notify_storage_class_transition && seq > self.apply_state.applied_index {
-                        self.failed_storage_class_changes.insert(seq);
-                    }
-                }
+                Err(err) => warn!(
+                    "{} failed to apply change set to kvengine, err {:?}, change set {:?}",
+                    self.tag(),
+                    err,
+                    cs_pb
+                ),
             }
-            self.complete_storage_class_callbacks();
 
             if self
                 .paused_apply_queue
@@ -2387,10 +2272,6 @@ impl Applier {
     }
 
     fn clear_all_commands_as_stale(&mut self) {
-        self.storage_class_callbacks.fail_all(
-            self.term,
-            "storage class apply barrier invalidated by reregistration",
-        );
         for mut apply in self.paused_apply_queue.drain(..) {
             for proposal in apply.cbs.drain(..) {
                 notify_stale_req(self.term, proposal.cb, "reregistration");
@@ -2431,10 +2312,6 @@ impl Applier {
         );
         self.stopped = true;
         self.lock_cache = HashMap::new();
-        self.storage_class_callbacks.fail_all(
-            self.term,
-            "region removed before storage class apply barrier",
-        );
         for mut apply in self.paused_apply_queue.drain(..) {
             for proposal in apply.cbs.drain(..) {
                 notify_req_region_removed(self.region.get_id(), proposal.cb);
@@ -3069,10 +2946,7 @@ impl Applier {
     }
 
     pub(crate) fn update_memory_trace(&mut self, event: &mut TraceEvent) {
-        let pending_cmds = self.pending_cmds.approximate_heap_size()
-            + self.storage_class_callbacks.queue.capacity()
-                * mem::size_of::<StorageClassCallback>()
-            + self.failed_storage_class_changes.capacity() * mem::size_of::<u64>();
+        let pending_cmds = self.pending_cmds.approximate_heap_size();
         let task = ApplyMemoryTrace { pending_cmds };
 
         if let Some(e) = self.trace.reset(task) {
@@ -4238,163 +4112,6 @@ mod tests {
 
     use super::*;
     use crate::store::tests::new_test_engines;
-
-    fn new_storage_class_test_callback() -> (Callback, std::sync::mpsc::Receiver<RaftCmdResponse>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let callback = Callback::write(Box::new(move |response| {
-            let _ = tx.send(response.response);
-        }));
-        (callback, rx)
-    }
-
-    fn apply_storage_class_test_callback(
-        applier: &mut Applier,
-        ctx: &mut ApplyContext,
-        index: u64,
-        storage_class: bool,
-    ) -> std::sync::mpsc::Receiver<RaftCmdResponse> {
-        let (cb, rx) = new_storage_class_test_callback();
-        applier
-            .pending_cmds
-            .append_normal(PendingCmd::new(index, 1, cb));
-        let mut request = RaftCmdRequest::default();
-        if storage_class {
-            let mut cs = kvengine::new_change_set(applier.region_id(), applier.region_version());
-            cs.set_property_key(STORAGE_CLASS_KEY.to_owned());
-            let mut builder = CustomBuilder::new();
-            builder.set_change_set(&cs);
-            request.set_custom_request(builder.build());
-        }
-        ctx.exec_log_index = index;
-        ctx.exec_log_term = 1;
-        applier.handle_apply_result(
-            ctx,
-            Cmd::new(index, 1, request, RaftCmdResponse::default()),
-            &ApplyResult::None,
-            false,
-        );
-        rx
-    }
-
-    #[test]
-    fn test_storage_class_callback_barrier_waits_without_blocking_writes() {
-        use ::schema::schema::{StorageClass, StorageClassSpec};
-
-        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
-        let engine = test_engine.engine.clone();
-        let mut ctx = test_util::new_test_apply_ctx(engine.clone());
-        let mut applier = Applier::new_for_test();
-        let shard = engine.get_shard(1).unwrap();
-        let mut to_ia = kvengine::new_change_set(shard.id, shard.ver);
-        to_ia.set_sequence(7);
-        to_ia.set_property_key(STORAGE_CLASS_KEY.to_owned());
-        to_ia.set_property_value(StorageClassSpec::from(StorageClass::Ia).marshal());
-        let mut to_standard = kvengine::new_change_set(shard.id, shard.ver);
-        to_standard.set_sequence(8);
-        to_standard.set_property_key(STORAGE_CLASS_KEY.to_owned());
-        for sequence in [7, 8, 12] {
-            applier.scheduled_change_sets.push_back(ScheduledChangeSet {
-                sequence,
-                change_set_type: ChangeSetType::Normal,
-            });
-        }
-
-        // An older IA materialization and the return to Standard are pending.
-        // The Standard barrier at index 9 was deduplicated by preprocess, so it
-        // has no scheduled ChangeSet of its own.
-        let ia_rx = apply_storage_class_test_callback(&mut applier, &mut ctx, 7, true);
-        let standard_rx = apply_storage_class_test_callback(&mut applier, &mut ctx, 9, true);
-        ia_rx.try_recv().unwrap_err();
-        standard_rx.try_recv().unwrap_err();
-
-        let write_rx = apply_storage_class_test_callback(&mut applier, &mut ctx, 10, false);
-        assert!(!write_rx.try_recv().unwrap().get_header().has_error());
-        assert_eq!(applier.apply_state.applied_index, 10);
-        assert!(!applier.is_paused());
-
-        applier
-            .prepared_change_sets
-            .insert(7, ChangeSet::new(to_ia));
-        applier.apply_prepared_change_set(&mut ctx);
-        assert!(!ia_rx.try_recv().unwrap().get_header().has_error());
-        standard_rx.try_recv().unwrap_err();
-        assert_eq!(
-            shard.get_storage_class_spec().default_tier,
-            StorageClass::Ia
-        );
-
-        // Finishing metadata through index 8 releases the deduplicated barrier;
-        // the unrelated pending ChangeSet at index 12 must not delay it.
-        applier
-            .prepared_change_sets
-            .insert(8, ChangeSet::new(to_standard));
-        applier.apply_prepared_change_set(&mut ctx);
-        assert!(!standard_rx.try_recv().unwrap().get_header().has_error());
-        assert_eq!(shard.get_storage_class_spec(), StorageClassSpec::default());
-        assert_eq!(applier.scheduled_change_sets.front().unwrap().sequence, 12);
-    }
-
-    #[test]
-    fn test_storage_class_callback_reports_apply_failure() {
-        for raft_applied_first in [false, true] {
-            let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
-            let mut ctx = test_util::new_test_apply_ctx(test_engine.engine.clone());
-            let mut applier = Applier::new_for_test();
-            let mut cs = kvengine::new_change_set(u64::MAX, 1);
-            cs.set_sequence(7);
-            cs.set_property_key(STORAGE_CLASS_KEY.to_owned());
-            applier.scheduled_change_sets.push_back(ScheduledChangeSet {
-                sequence: 7,
-                change_set_type: ChangeSetType::Normal,
-            });
-            applier.prepared_change_sets.insert(7, ChangeSet::new(cs));
-
-            // Failure must reach the callback regardless of whether metadata
-            // preparation/apply or the corresponding Raft log finishes first.
-            let failed_rx = if raft_applied_first {
-                let rx = apply_storage_class_test_callback(&mut applier, &mut ctx, 7, true);
-                rx.try_recv().unwrap_err();
-                applier.apply_prepared_change_set(&mut ctx);
-                rx
-            } else {
-                applier.apply_prepared_change_set(&mut ctx);
-                apply_storage_class_test_callback(&mut applier, &mut ctx, 7, true)
-            };
-            assert!(failed_rx.try_recv().unwrap().get_header().has_error());
-            assert!(applier.failed_storage_class_changes.is_empty());
-
-            // Failure is scoped to that operation, not every subsequent barrier.
-            let retry_rx = apply_storage_class_test_callback(&mut applier, &mut ctx, 8, true);
-            assert!(!retry_rx.try_recv().unwrap().get_header().has_error());
-        }
-    }
-
-    #[test]
-    fn test_storage_class_callback_cleanup_reports_error() {
-        for cleanup in 0..3 {
-            let mut applier = Applier::new_for_test();
-            applier.scheduled_change_sets.push_back(ScheduledChangeSet {
-                sequence: 7,
-                change_set_type: ChangeSetType::Normal,
-            });
-            let (cb, rx) = new_storage_class_test_callback();
-            applier.notify_command_callback(9, true, cb, RaftCmdResponse::default());
-            rx.try_recv().unwrap_err();
-            match cleanup {
-                0 => applier.destroy(),
-                1 => applier.handle_registration(MsgRegistration {
-                    peer: applier.peer.clone(),
-                    term: applier.term + 1,
-                    apply_generation: applier.apply_generation + 1,
-                    apply_state: applier.apply_state,
-                    region: applier.region.clone(),
-                    encryption_state: EncryptionState::Disabled,
-                }),
-                _ => drop(applier),
-            }
-            assert!(rx.try_recv().unwrap().get_header().has_error());
-        }
-    }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);

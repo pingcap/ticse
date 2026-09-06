@@ -1140,7 +1140,7 @@ Storage engine operations.
 - Columnar build and cleanup.
 - Storage-class status accepts an optional nonnegative `schema_version` (default
   zero) and echoes that version as `schema_version` in JSON. Consumers that need
-  version-fenced completion must reject responses without a matching echo;
+  schema-version-aware status must reject responses without a matching echo;
   older servers ignore unknown query parameters.
 
 Backup and WAL tracking notes.

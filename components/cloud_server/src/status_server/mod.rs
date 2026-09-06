@@ -886,7 +886,8 @@ impl StatusServer {
     // URI: /kvengine/storage_class_status
     // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD[&schema_version=xxx]
     // schema_version defaults to 0 for compatibility with old clients.
-    // Collect the schema-version-fenced immediate tier of local table replicas.
+    // Collect the immediate tier of local table replicas, filtered by schema
+    // version.
     fn collect_storage_class_status(
         req: Request<Body>,
         ctx: &StatusContext,

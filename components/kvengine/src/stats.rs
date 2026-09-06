@@ -574,7 +574,7 @@ impl super::Engine {
                     continue;
                 }
                 resp.total += 1;
-                // The schema worker publishes the applied spec before storing the
+                // The schema worker observes the applied spec before storing the
                 // checked version with Release ordering. Read the version with
                 // Acquire before taking the spec snapshot.
                 if shard.get_checked_schema_ver() < schema_version {

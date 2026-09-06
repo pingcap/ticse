@@ -2780,24 +2780,18 @@ impl PreprocessRef<'_> {
                 "version" => cs.get_shard_ver(),
             );
         } else if shard_meta.is_duplicated_change_set(&mut cs) {
+            if self.is_leader {
+                ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
+            }
             rejected = Some(PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
                 report_err: None,
             });
-            if cs.get_property_key() == kvengine::STORAGE_CLASS_KEY {
-                // An unchanged spec is an intentional schema-version barrier.
-                debug!("storage class spec already matches";
-                    "region" => tag, "seq" => cs.get_sequence());
-            } else {
-                if self.is_leader {
-                    ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
-                }
-                warn!(
-                    "shard meta is duplicated change set";
-                    "region" => tag,
-                    "seq" => cs.get_sequence(),
-                );
-            }
+            warn!(
+                "shard meta is duplicated change set";
+                "region" => tag,
+                "seq" => cs.get_sequence(),
+            );
         } else if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             // Level selection happens before proposal, so a compaction can
