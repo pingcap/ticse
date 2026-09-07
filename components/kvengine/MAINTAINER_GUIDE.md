@@ -373,6 +373,11 @@ Memtable storage invariants:
   `Value` views, so a removed chain can be reclaimed after its active readers
   release it. Uniquely owned version tails are detached iteratively during
   destruction to avoid recursive drops for hot keys with deep version chains.
+- Leaving the writable slot permanently seals every CF in a memtable
+  generation under the existing Crossbeam writer locks. Production flush uses
+  a dedicated forward iterator that borrows map entries and immutable version
+  nodes without per-key or per-version `Arc` operations. The normal concurrent
+  iterator remains owning, and writing a sealed Crossbeam memtable is a bug.
 - The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
   Its wrapper owns the same skiplist and explicitly drops the entry first. Its
   `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
