@@ -181,7 +181,7 @@ fn intersect_raw_range(region: &Region, raw_range: &KeyRange) -> Option<(Vec<u8>
     (end.is_empty() || start < end).then_some((start, end))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BucketSplitDecision {
     SplitKey(Vec<u8>),
     CheckSst {
@@ -217,7 +217,7 @@ fn decide_bucket_split(
     };
 
     let Some(bucket_meta) = bucket_meta else {
-        return check_sst_for_region(region);
+        return check_sst_for_encoded_range(&start, &end);
     };
     let keys = &bucket_meta.keys;
     if bucket_meta.region_id != region.get_id()
@@ -226,7 +226,7 @@ fn decide_bucket_split(
         || keys.first().map(Vec::as_slice) != Some(region.get_start_key())
         || keys.last().map(Vec::as_slice) != Some(region.get_end_key())
     {
-        return check_sst_for_region(region);
+        return check_sst_for_encoded_range(&start, &end);
     }
 
     let ordered_before_end = keys[..keys.len() - 1]
@@ -235,7 +235,7 @@ fn decide_bucket_split(
     let end_is_ordered =
         keys.last().is_some_and(Vec::is_empty) || keys[keys.len() - 2] < keys[keys.len() - 1];
     if !ordered_before_end || !end_is_ordered {
-        return check_sst_for_region(region);
+        return check_sst_for_encoded_range(&start, &end);
     }
 
     // The first and last entries are Region bounds, not split candidates.
@@ -254,20 +254,14 @@ fn decide_bucket_split(
         }
     }
 
-    // The Region is already CPU hot. If its preferred request span is too
-    // narrow, use the middle current bucket boundary rather than skipping it.
-    if let Some(split_key) = internal_keys.get(internal_keys.len() / 2) {
-        return BucketSplitDecision::SplitKey(split_key.clone());
-    }
-
-    check_sst_for_region(region)
+    // No bucket key sits inside the hot span. Ask SST metadata for a key in
+    // that span instead of splitting at a Region-wide bucket boundary.
+    check_sst_for_encoded_range(&start, &end)
 }
 
-fn check_sst_for_region(region: &Region) -> BucketSplitDecision {
-    let (Some(start_key), Some(end_key)) = (
-        decode_region_key(region.get_start_key()),
-        decode_region_key(region.get_end_key()),
-    ) else {
+fn check_sst_for_encoded_range(start: &[u8], end: &[u8]) -> BucketSplitDecision {
+    let (Some(start_key), Some(end_key)) = (decode_region_key(start), decode_region_key(end))
+    else {
         return BucketSplitDecision::NoCandidate;
     };
     BucketSplitDecision::CheckSst { start_key, end_key }
@@ -4953,11 +4947,17 @@ mod tests {
 
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"e")),
-            BucketSplitDecision::SplitKey(encode_bytes(b"f"))
+            BucketSplitDecision::CheckSst {
+                start_key: b"d".to_vec(),
+                end_key: b"e".to_vec(),
+            }
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"f")),
-            BucketSplitDecision::SplitKey(encode_bytes(b"f"))
+            BucketSplitDecision::CheckSst {
+                start_key: b"d".to_vec(),
+                end_key: b"f".to_vec(),
+            }
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"zz")),
@@ -4985,12 +4985,16 @@ mod tests {
     }
 
     #[test]
-    fn test_decide_bucket_split_checks_whole_region_ssts_without_usable_bucket() {
+    fn test_decide_bucket_split_checks_hot_range_ssts_without_usable_bucket() {
         let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
         let (region, mut buckets) = region_with_buckets(&keys);
-        let expected = BucketSplitDecision::CheckSst {
-            start_key: b"b".to_vec(),
-            end_key: b"z".to_vec(),
+        let hot_de = BucketSplitDecision::CheckSst {
+            start_key: b"d".to_vec(),
+            end_key: b"e".to_vec(),
+        };
+        let hot_ci = BucketSplitDecision::CheckSst {
+            start_key: b"c".to_vec(),
+            end_key: b"i".to_vec(),
         };
 
         let (bounds_only_region, bounds_only) =
@@ -5001,24 +5005,24 @@ mod tests {
                 Some(&bounds_only),
                 &raw_range(b"d", b"e"),
             ),
-            expected
+            hot_de.clone()
         );
         assert_eq!(
             decide_bucket_split(&region, None, &raw_range(b"d", b"e")),
-            expected
+            hot_de
         );
 
         buckets.region_epoch.set_version(6);
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"c", b"i")),
-            expected
+            hot_ci.clone()
         );
 
         buckets.region_epoch.set_version(7);
         buckets.keys.swap(1, 2);
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"c", b"i")),
-            expected
+            hot_ci
         );
 
         assert_eq!(
@@ -5031,8 +5035,8 @@ mod tests {
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"e")),
             BucketSplitDecision::CheckSst {
-                start_key: Vec::new(),
-                end_key: Vec::new(),
+                start_key: b"d".to_vec(),
+                end_key: b"e".to_vec(),
             }
         );
     }
