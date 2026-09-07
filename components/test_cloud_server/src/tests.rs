@@ -8,12 +8,12 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use futures::executor::block_on;
 use hyper::{Body, Method, Request, StatusCode, Uri};
-use kvengine::dfs;
+use kvengine::{CompactionRequest, TableRef, WRITE_CF, dfs, table::sstable::BlockFormat};
 use kvproto::{metapb, pdpb};
 use pd_client::{
     PdClient,
@@ -36,6 +36,10 @@ use crate::{
     oss::prepare_dfs,
     try_wait, try_wait_result_async, wait_region_state,
 };
+
+const PRE_SPLIT_COMPACTOR_PROTOCOL: u32 = 3;
+const SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL: u32 = 4;
+const UNSUPPORTED_COMPACTOR_PROTOCOL: u32 = 5;
 
 fn tikv_worker_shutdown_test_options() -> TikvWorkerOptions {
     TikvWorkerOptions {
@@ -724,6 +728,196 @@ fn test_pd_control() {
     cluster.stop();
 }
 
+async fn post_worker_compaction(
+    worker_endpoint: &str,
+    request: serde_json::Value,
+) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{worker_endpoint}/compact"))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+        .unwrap();
+    let response = hyper::Client::new().request(request).await.unwrap();
+    let status = response.status();
+    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn assert_worker_compaction_protocol_admission(worker_endpoint: &str) {
+    let request = CompactionRequest {
+        compactor_version: SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL,
+        block_format: BlockFormat::BlockV1,
+        ..Default::default()
+    };
+    let mut json = serde_json::to_value(request).unwrap();
+
+    json["compactor-version"] = serde_json::json!(PRE_SPLIT_COMPACTOR_PROTOCOL);
+    json["block-format"] = serde_json::json!("split-columns-block");
+    let (status, body) = post_worker_compaction(worker_endpoint, json.clone()).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(body.contains("SplitColumnsBlock requires compactor protocol"));
+
+    json["compactor-version"] = serde_json::json!(UNSUPPORTED_COMPACTOR_PROTOCOL);
+    json["block-format"] = serde_json::json!("block");
+    let (status, body) = post_worker_compaction(worker_endpoint, json.clone()).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(body.contains("unsupported compactor_version"));
+
+    json.as_object_mut().unwrap().remove("compactor-version");
+    let (status, body) = post_worker_compaction(worker_endpoint, json.clone()).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(body.contains("unsupported compactor_version 0"));
+
+    json["compactor-version"] = serde_json::json!(SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL);
+    json["block-format"] = serde_json::json!("unknown");
+    let (status, body) = post_worker_compaction(worker_endpoint, json).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unknown variant"));
+}
+
+fn wait_for_worker_compactor_registration(
+    cluster: &ServerCluster,
+    node_ids: &[u16],
+    runtime: &Runtime,
+) {
+    let security_mgr = Arc::new(SecurityManager::default());
+    for &node_id in node_ids {
+        let tikv_ctl = RestfulClient::new(
+            "tikv_ctl",
+            vec![cluster.status_addr(node_id)],
+            security_mgr.clone(),
+        )
+        .unwrap();
+        let registered = try_wait(
+            || {
+                let compactors: Vec<String> = runtime
+                    .block_on(tikv_ctl.get("kvengine/compactor"))
+                    .unwrap();
+                !compactors.is_empty()
+            },
+            10,
+        );
+        assert!(registered);
+    }
+}
+
+fn write_cf_sst_formats(
+    cluster: &ServerCluster,
+    node_id: u16,
+    key: &[u8],
+) -> Vec<(u64, BlockFormat)> {
+    let snapshot = cluster.get_snap(node_id, key);
+    let mut formats = Vec::new();
+    snapshot.iter_tables(WRITE_CF, |table| match table {
+        TableRef::Memtable(_) => {}
+        TableRef::L0(l0) => {
+            if let Some(table) = l0.get_cf(WRITE_CF) {
+                formats.push((table.id(), table.data_block_format_for_test()));
+            }
+        }
+        TableRef::SsTable(table) => formats.push((table.id(), table.data_block_format_for_test())),
+    });
+    formats
+}
+
+fn assert_write_cf_contents(cluster: &ServerCluster, node_id: u16, key: &[u8], read_ts: u64) {
+    let snapshot = cluster.get_snap(node_id, key);
+    let mut iter = snapshot.new_iterator(WRITE_CF, false, false, Some(read_ts), true);
+    iter.rewind();
+
+    let mut index = 0;
+    while iter.valid() {
+        assert_eq!(iter.key(), &i_to_key(index)[KEYSPACE_PREFIX_LEN..]);
+        assert_eq!(iter.val(), i_to_val(index));
+        index += 1;
+        iter.next();
+    }
+    assert_eq!(index, 100);
+}
+
+#[test]
+fn test_split_columns_block_flush_survives_restart() {
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_split_block_restart");
+
+    let node_ids = alloc_node_id_vec(1);
+    let node_id = node_ids[0];
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.dfs.allow_fallback_local = false;
+        conf.kvengine.compaction_request_version = SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL;
+        conf.kvengine.block_format = BlockFormat::SplitColumnsBlock;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.wait_region_replicated(&i_to_key(0), 1);
+    assert_eq!(
+        cluster.get_kvengine(node_id).block_format(),
+        BlockFormat::SplitColumnsBlock
+    );
+
+    // Flush data written under the startup configuration and inspect the
+    // installed WRITE_CF table before restarting the node.
+    let mut client = cluster.new_client();
+    let commit_ts = client.put_kv(0..100, i_to_key, i_to_val);
+    let region_id = client.get_region_by_key(&i_to_key(0)).id;
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+
+    let formats = write_cf_sst_formats(&cluster, node_id, &i_to_key(0));
+    assert!(!formats.is_empty());
+    assert!(
+        formats
+            .iter()
+            .all(|(_, format)| *format == BlockFormat::SplitColumnsBlock),
+        "unexpected pre-restart table formats: {:?}",
+        formats,
+    );
+    let pre_restart_table_ids: BTreeSet<_> = formats.iter().map(|(id, _)| *id).collect();
+    assert_write_cf_contents(&cluster, node_id, &i_to_key(0), commit_ts.into_inner());
+
+    // Restart with the saved static configuration and verify the recovered
+    // data through a newly constructed client.
+    drop(client);
+    cluster.restart_node(node_id, Duration::ZERO, false, |_, _| {});
+    cluster.wait_region_replicated(&i_to_key(0), 1);
+    assert_eq!(
+        cluster.get_kvengine(node_id).block_format(),
+        BlockFormat::SplitColumnsBlock
+    );
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+
+    // Prove the same flushed WRITE_CF tables were reopened instead of serving
+    // the recovered data from a replayed WAL memtable.
+    let formats = write_cf_sst_formats(&cluster, node_id, &i_to_key(0));
+    assert!(!formats.is_empty());
+    assert!(
+        formats
+            .iter()
+            .all(|(_, format)| *format == BlockFormat::SplitColumnsBlock),
+        "unexpected post-restart table formats: {:?}",
+        formats,
+    );
+    let post_restart_table_ids: BTreeSet<_> = formats.iter().map(|(id, _)| *id).collect();
+    assert_eq!(post_restart_table_ids, pre_restart_table_ids);
+
+    let mut restarted_client = cluster.new_client();
+    assert_eq!(restarted_client.verify_data_with_ref_store(), (100, 0));
+    for index in 0..100 {
+        assert_eq!(
+            restarted_client
+                .get_key_version(&i_to_key(index), commit_ts.into_inner())
+                .unwrap(),
+            Some(i_to_val(index)),
+        );
+    }
+    assert_write_cf_contents(&cluster, node_id, &i_to_key(0), commit_ts.into_inner());
+
+    cluster.stop();
+    oss.shutdown();
+}
+
 #[test]
 fn test_tikv_worker() {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
@@ -732,6 +926,7 @@ fn test_tikv_worker() {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.dfs = dfs_config.clone();
+        conf.dfs.allow_fallback_local = false;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
     })
     .pd(pd_wrapper)
@@ -743,26 +938,15 @@ fn test_tikv_worker() {
     cluster.wait_pd_region_count(3);
 
     let rt = Runtime::new().unwrap();
+    wait_for_worker_compactor_registration(&cluster, &node_ids, &rt);
 
-    let security_mgr = Arc::new(SecurityManager::default());
-    for node_id in node_ids {
-        let tikv_ctl = RestfulClient::new(
-            "tikv_ctl",
-            vec![cluster.status_addr(node_id)],
-            security_mgr.clone(),
-        )
-        .unwrap();
-        let ok = try_wait(
-            || {
-                let compactors: Vec<String> =
-                    rt.block_on(tikv_ctl.get("kvengine/compactor")).unwrap();
-                !compactors.is_empty()
-            },
-            10,
-        );
-        assert!(ok);
-    }
+    let worker_endpoint = cluster.tikv_worker_endpoints().pop().unwrap();
+    rt.block_on(assert_worker_compaction_protocol_admission(
+        &worker_endpoint,
+    ));
 
+    let completed_remote_compactions =
+        cloud_worker::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM.get_sample_count();
     rt.block_on(async {
         let mut txn_client = cluster.new_txn_client().await;
 
@@ -793,9 +977,146 @@ fn test_tikv_worker() {
                 .await
                 .unwrap();
             assert_eq!(verified, 90);
+
+            let formats = write_cf_sst_formats(&cluster, node_ids[0], &i_to_key(0));
+            assert!(!formats.is_empty());
+            assert!(
+                formats
+                    .iter()
+                    .all(|(_, format)| *format == BlockFormat::BlockV1),
+                "unexpected default-protocol table formats: {:?}",
+                formats,
+            );
         }
 
-        assert!(cloud_worker::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM.get_sample_count() > 0);
+        assert!(
+            cloud_worker::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM.get_sample_count()
+                > completed_remote_compactions
+        );
+    });
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_writes_split_block_with_v4_request() {
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_split_block_compaction");
+
+    let node_ids = alloc_node_id_vec(1);
+    let node_id = node_ids[0];
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.dfs.allow_fallback_local = false;
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
+        conf.kvengine.compaction_request_version = SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL;
+        conf.kvengine.block_format = BlockFormat::BlockV1;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+
+    let mut client = cluster.new_client();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+    cluster.wait_pd_region_count(3);
+
+    let runtime = Runtime::new().unwrap();
+    wait_for_worker_compactor_registration(&cluster, &node_ids, &runtime);
+
+    runtime.block_on(async {
+        let mut txn_client = cluster.new_txn_client().await;
+
+        client.put_kv(0..100, i_to_key, i_to_val);
+        client.verify_data_with_ref_store();
+        let mut ref_store = client.dump_ref_store();
+
+        let region_id = client.get_region_by_key(&i_to_key(0)).id;
+        cluster.flush_memtable(region_id).unwrap();
+        assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+
+        let source_tables = write_cf_sst_formats(&cluster, node_id, &i_to_key(0));
+        assert!(!source_tables.is_empty());
+        assert!(
+            source_tables
+                .iter()
+                .all(|(_, format)| *format == BlockFormat::BlockV1)
+        );
+        let source_ids: BTreeSet<_> = source_tables.iter().map(|(id, _)| *id).collect();
+
+        // First prove that protocol v4 remains executable while the staged
+        // rollout still writes Block V1.
+        let key80 = i_to_key(80);
+        let key90 = i_to_key(90);
+        let prefix08 = &key80.as_slice()[..key80.len() - 1];
+        let prefix09 = &key90.as_slice()[..key90.len() - 1];
+        txn_client
+            .kv_unsafe_destroy_range(prefix08, prefix09, Duration::from_secs(10))
+            .await
+            .unwrap();
+        ref_store.destroy_range(&key80, &key90);
+        cluster.wait_for_destroy_range(Duration::from_secs(10));
+
+        let block_v1_tables = write_cf_sst_formats(&cluster, node_id, &i_to_key(0));
+        assert!(!block_v1_tables.is_empty());
+        assert!(
+            block_v1_tables
+                .iter()
+                .all(|(_, format)| *format == BlockFormat::BlockV1),
+            "unexpected protocol-v4 Block V1 formats: {:?}",
+            block_v1_tables,
+        );
+        assert!(
+            block_v1_tables
+                .iter()
+                .all(|(id, _)| !source_ids.contains(id)),
+            "source tables were not rewritten: source={:?}, rewritten={:?}",
+            source_tables,
+            block_v1_tables,
+        );
+        let block_v1_ids: BTreeSet<_> = block_v1_tables.iter().map(|(id, _)| *id).collect();
+
+        // Switch only the online format after the v4 remote path is healthy.
+        cluster
+            .get_kvengine(node_id)
+            .opts
+            .set_block_format(BlockFormat::SplitColumnsBlock);
+
+        let key60 = i_to_key(60);
+        let key70 = i_to_key(70);
+        let prefix06 = &key60.as_slice()[..key60.len() - 1];
+        let prefix07 = &key70.as_slice()[..key70.len() - 1];
+        txn_client
+            .kv_unsafe_destroy_range(prefix06, prefix07, Duration::from_secs(10))
+            .await
+            .unwrap();
+        ref_store.destroy_range(&key60, &key70);
+        cluster.wait_for_destroy_range(Duration::from_secs(10));
+
+        let split_tables = write_cf_sst_formats(&cluster, node_id, &i_to_key(0));
+        assert!(!split_tables.is_empty());
+        assert!(
+            split_tables
+                .iter()
+                .all(|(_, format)| *format == BlockFormat::SplitColumnsBlock),
+            "unexpected Split table formats: {:?}",
+            split_tables,
+        );
+        assert!(
+            split_tables
+                .iter()
+                .all(|(id, _)| !block_v1_ids.contains(id)),
+            "Block V1 tables were not rewritten: block_v1={:?}, split={:?}",
+            block_v1_tables,
+            split_tables,
+        );
+
+        let verified = txn_client
+            .verify_data_by_scan(&ref_store, None)
+            .await
+            .unwrap();
+        assert_eq!(verified, 80);
     });
 
     cluster.stop();

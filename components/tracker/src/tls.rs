@@ -13,17 +13,36 @@ use trace_event::types::TraceContext;
 
 use crate::{GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, Tracker, slab::TrackerToken};
 
+#[derive(Clone, Copy)]
+struct TlsTrackerState {
+    token: TrackerToken,
+    pending_cache_misses: u64,
+}
+
 thread_local! {
-    static TLS_TRACKER_TOKEN: Cell<TrackerToken> = const { Cell::new(INVALID_TRACKER_TOKEN) };
+    static TLS_TRACKER_STATE: Cell<TlsTrackerState> = const { Cell::new(TlsTrackerState {
+        token: INVALID_TRACKER_TOKEN,
+        pending_cache_misses: 0,
+    }) };
     // TODO: This might be better to be moved to trace_event module and properly referenced by the
     //   `TrackedFuture`.
     static TLS_TRACE_CTX: Cell<TraceContext> = Cell::new(TraceContext::default());
 }
 
 pub fn set_tls_tracker_token(token: TrackerToken) {
-    TLS_TRACKER_TOKEN.with(|c| {
-        c.set(token);
-    })
+    let previous = get_tls_tracker_token();
+    if previous != token {
+        flush_pending_cache_misses(previous);
+    }
+    replace_tls_tracker_token(token);
+}
+
+fn replace_tls_tracker_token(token: TrackerToken) {
+    TLS_TRACKER_STATE.with(|state| {
+        let mut current = state.get();
+        current.token = token;
+        state.set(current);
+    });
 }
 
 pub fn set_tls_trace_ctx(v: TraceContext) {
@@ -39,7 +58,7 @@ pub fn clear_tls_trace_ctx() {
 }
 
 pub fn get_tls_tracker_token() -> TrackerToken {
-    TLS_TRACKER_TOKEN.with(|c| c.get())
+    TLS_TRACKER_STATE.with(|state| state.get().token)
 }
 
 pub fn get_tls_trace_ctx() -> TraceContext {
@@ -55,9 +74,43 @@ pub fn with_tls_tracker<F>(mut f: F)
 where
     F: FnMut(&mut Tracker),
 {
-    TLS_TRACKER_TOKEN.with(|c| {
-        GLOBAL_TRACKERS.with_tracker(c.get(), &mut f);
+    GLOBAL_TRACKERS.with_tracker(get_tls_tracker_token(), &mut f);
+}
+
+/// Records one kvengine cache miss for the current request's RU v2 metrics.
+///
+/// Misses are buffered in TLS and merged into the global tracker at tracker
+/// boundaries, avoiding a global tracker lock for every cache miss.
+#[inline]
+pub fn record_kv_engine_cache_miss() {
+    TLS_TRACKER_STATE.with(|state| {
+        let mut current = state.get();
+        if current.token == INVALID_TRACKER_TOKEN {
+            return;
+        }
+        current.pending_cache_misses = current.pending_cache_misses.saturating_add(1);
+        state.set(current);
     });
+}
+
+pub(crate) fn take_pending_cache_misses(token: TrackerToken) -> u64 {
+    TLS_TRACKER_STATE.with(|state| {
+        let mut current = state.get();
+        if token == INVALID_TRACKER_TOKEN || token != current.token {
+            return 0;
+        }
+        let pending = current.pending_cache_misses;
+        current.pending_cache_misses = 0;
+        state.set(current);
+        pending
+    })
+}
+
+fn flush_pending_cache_misses(token: TrackerToken) {
+    if token == INVALID_TRACKER_TOKEN {
+        return;
+    }
+    GLOBAL_TRACKERS.flush_pending_cache_misses(token);
 }
 
 struct TlsContextGuard {
@@ -80,7 +133,8 @@ impl TlsContextGuard {
 
 impl Drop for TlsContextGuard {
     fn drop(&mut self) {
-        set_tls_tracker_token(self.prev_tracker);
+        flush_pending_cache_misses(get_tls_tracker_token());
+        replace_tls_tracker_token(self.prev_tracker);
         set_tls_trace_ctx(std::mem::take(&mut self.prev_trace_ctx));
     }
 }
@@ -119,6 +173,7 @@ mod tests {
         panic::{AssertUnwindSafe, catch_unwind},
         pin::Pin,
         task::{RawWaker, RawWakerVTable, Waker},
+        thread,
     };
 
     use super::*;
@@ -157,6 +212,108 @@ mod tests {
     fn assert_trace_ctx_eq(lhs: TraceContext, rhs: &TraceContext) {
         assert_eq!(lhs.trace_id, rhs.trace_id);
         assert_eq!(lhs.control_flags(), rhs.control_flags());
+    }
+
+    fn cache_miss_count(token: TrackerToken) -> u64 {
+        GLOBAL_TRACKERS
+            .with_tracker(token, |tracker| tracker.metrics.kv_engine_cache_miss)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_cache_misses_are_merged_when_tracker_changes() {
+        let first = new_test_tracker(1);
+        let second = new_test_tracker(2);
+
+        set_tls_tracker_token(first);
+        for _ in 0..3 {
+            record_kv_engine_cache_miss();
+        }
+
+        set_tls_tracker_token(second);
+        for _ in 0..5 {
+            record_kv_engine_cache_miss();
+        }
+
+        assert_eq!(cache_miss_count(first), 3);
+        assert_eq!(cache_miss_count(second), 5);
+
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(first);
+        GLOBAL_TRACKERS.remove(second);
+    }
+
+    #[test]
+    fn test_cache_misses_are_visible_when_tracker_is_removed() {
+        let token = new_test_tracker(1);
+        set_tls_tracker_token(token);
+        for _ in 0..7 {
+            record_kv_engine_cache_miss();
+        }
+
+        let tracker = GLOBAL_TRACKERS.remove(token).unwrap();
+        assert_eq!(tracker.metrics.kv_engine_cache_miss, 7);
+
+        clear_tls_tracker_token();
+    }
+
+    #[test]
+    fn test_cache_miss_without_tracker_is_not_carried_to_next_request() {
+        clear_tls_tracker_token();
+        record_kv_engine_cache_miss();
+
+        let token = new_test_tracker(1);
+        set_tls_tracker_token(token);
+        record_kv_engine_cache_miss();
+
+        assert_eq!(cache_miss_count(token), 1);
+
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(token);
+    }
+
+    struct CacheMissOnPoll {
+        first_poll: bool,
+    }
+
+    impl Future for CacheMissOnPoll {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            record_kv_engine_cache_miss();
+            if self.first_poll {
+                Poll::Ready(())
+            } else {
+                self.first_poll = true;
+                Poll::Pending
+            }
+        }
+    }
+
+    #[test]
+    fn test_cache_misses_are_flushed_when_tracked_future_moves_threads() {
+        let token = new_test_tracker(1);
+        set_tls_tracker_token(token);
+        let future = Box::pin(TrackedFuture::new(CacheMissOnPoll { first_poll: false }));
+        clear_tls_tracker_token();
+
+        let future = thread::spawn(move || {
+            let mut future = future;
+            assert!(matches!(poll_once(future.as_mut()), Poll::Pending));
+            future
+        })
+        .join()
+        .unwrap();
+
+        thread::spawn(move || {
+            let mut future = future;
+            assert!(matches!(poll_once(future.as_mut()), Poll::Ready(())));
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(cache_miss_count(token), 2);
+        GLOBAL_TRACKERS.remove(token);
     }
 
     #[test]
@@ -203,6 +360,7 @@ mod tests {
         set_tls_tracker_token(captured_tracker);
         set_tls_trace_ctx(captured_trace_ctx.clone());
         let mut future = std::pin::pin!(TrackedFuture::new(async {
+            record_kv_engine_cache_miss();
             panic!("tracked future panic");
         }));
 
@@ -213,6 +371,7 @@ mod tests {
         result.unwrap_err();
         assert_eq!(get_tls_tracker_token(), prev_tracker);
         assert_trace_ctx_eq(get_tls_trace_ctx(), &prev_trace_ctx);
+        assert_eq!(cache_miss_count(captured_tracker), 1);
 
         clear_tls_tracker_token();
         clear_tls_trace_ctx();

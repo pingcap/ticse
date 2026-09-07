@@ -10,7 +10,6 @@ use tracker::{
 };
 
 use crate::{
-    Iterator,
     ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
     next, next_async,
     table::{

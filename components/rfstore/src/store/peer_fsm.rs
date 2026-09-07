@@ -2335,13 +2335,14 @@ impl<'a> PeerMsgHandler<'a> {
         let importer = self.ctx.global.importer.clone();
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
+        let block_format = kv.block_format();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap().clone();
         spawn_anonymous_thread_with!(move || {
             STORE_INGEST_CONVERT_TASK_STATUS
                 .with_label_values(&["running"])
                 .inc();
             tikv_util::set_current_region(shard_meta.id);
-            match convert_sst(kv, importer, &msg, shard_meta) {
+            match convert_sst(kv, importer, &msg, shard_meta, block_format) {
                 Ok(cs) => {
                     // Make ingest command.
                     let mut cmd = RaftCmdRequest::default();

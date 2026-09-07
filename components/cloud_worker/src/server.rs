@@ -18,8 +18,8 @@ use hyper::{
     service::{make_service_fn, service_fn},
 };
 use kvengine::{
-    CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
+    CompactionCtx, CompactionRequest, CompactionType, INCOMPATIBLE_COMPACTOR_ERROR_CODE,
+    IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -76,7 +76,7 @@ use crate::{
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::WorkerLimiter,
+    worker_limiter::{Permit, WorkerLimiter},
     write_sst,
     write_sst::WriteSstManager,
 };
@@ -265,28 +265,57 @@ async fn handle_compaction(
     }
     let comp_req = result.unwrap();
 
+    match admit_compaction_request(&comp_req, &ctx.compaction_limiter).await {
+        Ok(_permit) => handle_compaction_internal(ctx, comp_req).await,
+        Err(response) => Ok(response),
+    }
+}
+
+/// Validates a compaction request before admitting it to the worker queue.
+async fn admit_compaction_request(
+    comp_req: &CompactionRequest,
+    compaction_limiter: &WorkerLimiter,
+) -> std::result::Result<Permit, Response<Body>> {
+    if let Err(err) = comp_req.validate_compactor_compatibility() {
+        warn!(
+            "received incompatible compaction request: {}; engine_id={}, shard_id={}, shard_ver={}, compactor_version={}, block_format={:?}",
+            err,
+            comp_req.engine_id,
+            comp_req.shard_id,
+            comp_req.shard_ver,
+            comp_req.compactor_version,
+            comp_req.block_format,
+        );
+        return Err(Response::builder()
+            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
+            .body(err.to_string().into())
+            .unwrap());
+    }
+
     let keyspace_id = 0; // Keyspace is not supported yet.
     // Try to acquire a permit with timeout
-    let timeout = ctx.compaction_limiter.wait_timeout();
-    let res =
-        tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(keyspace_id)).await;
+    let timeout = compaction_limiter.wait_timeout();
+    let res = tokio::time::timeout(timeout, compaction_limiter.acquire_permit(keyspace_id)).await;
 
     match res {
-        Ok(Some(_permit)) => handle_compaction_internal(ctx, comp_req).await,
+        Ok(Some(permit)) => Ok(permit),
         Ok(None) => {
             // Queue is full
             REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
-            http_response!(
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "compaction request wait queue is full"
-            )
+            Err(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from("compaction request wait queue is full"))
+                .unwrap())
         }
         Err(_) => {
             // Timeout
             REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC
                 .wait_timeout
                 .inc();
-            http_response!(http::StatusCode::SERVICE_UNAVAILABLE, "wait permit timeout")
+            Err(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from("wait permit timeout"))
+                .unwrap())
         }
     }
 }
@@ -316,9 +345,9 @@ async fn handle_compaction_internal(
 
 /// Execute a remote compaction request submitted by a tikv node.
 ///
-/// Performs three layers of admission control before building a
-/// `CompactionCtx` and delegating to `kvengine::local_compact` on a
-/// thread-pool worker.
+/// Performs request-specific vector and memory admission before building a
+/// `CompactionCtx` and delegating to `kvengine::local_compact` on a thread-pool
+/// worker. Protocol and global queue admission happen in the caller.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,
@@ -329,18 +358,6 @@ async fn execute_remote_compaction(
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
     let master_key = ctx.master_key.clone();
-
-    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
-        warn!(
-            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
-            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
-        );
-        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
-        return Ok(hyper::Response::builder()
-            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
-            .body(err_str.into())
-            .unwrap());
-    }
 
     if comp_req.input_size == 0 {
         warn!("input_size not set: {:?}", comp_req);

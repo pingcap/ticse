@@ -469,7 +469,14 @@ Design rationale:
 
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
-- Validate compactor version for compatibility.
+- Use the request's `BlockFormat` snapshot for WRITE_CF output. The worker does
+  not consult a local CSE `/config` value, so remote retries and CSE-side local
+  fallback preserve the format selected when the request was created.
+- Validate the request through
+  `CompactionRequest::validate_compactor_compatibility` before resource
+  admission. `kvengine::local_compact` invokes the same validation before
+  execution, so the HTTP boundary and the shared local/remote executor accept
+  exactly the same protocol-version range.
 - Special-case vector-index compaction: try to acquire a
   vector-index permit without waiting.
 - Acquire a memory guard for `input_size * 2`.
@@ -490,7 +497,7 @@ Why vector-index compaction is fail-fast:
 Error semantics:
 - `503` for memory limit or throttled vector-index compaction.
 - Custom error code (`INCOMPATIBLE_COMPACTOR_ERROR_CODE`)
-  for incompatible compactor version.
+  for an incompatible compaction request, before memory or DFS work begins.
 - `500` for other failures.
 
 --------------------------------------------------------------------------

@@ -16,7 +16,68 @@ const SLAB_SHARD_INIT_CAPACITY: usize = 256;
 const SLAB_SHARD_MAX_CAPACITY: usize = 4096;
 
 lazy_static! {
-    pub static ref GLOBAL_TRACKERS: ShardedSlab = ShardedSlab::new(SLAB_SHARD_INIT_CAPACITY);
+    pub static ref GLOBAL_TRACKERS: GlobalTrackers =
+        GlobalTrackers(ShardedSlab::new(SLAB_SHARD_INIT_CAPACITY));
+}
+
+/// The process-wide request tracker registry.
+///
+/// Besides storing trackers, this wrapper merges RU metrics buffered by the
+/// current thread before a tracker is observed or removed.
+pub struct GlobalTrackers(ShardedSlab);
+
+impl GlobalTrackers {
+    /// Inserts a request tracker and returns its token.
+    pub fn insert(&self, tracker: Tracker) -> TrackerToken {
+        self.0.insert(tracker)
+    }
+
+    /// Removes and returns the tracker identified by `token`.
+    pub fn remove(&self, token: TrackerToken) -> Option<Tracker> {
+        let pending_cache_misses = crate::tls::take_pending_cache_misses(token);
+        self.0.remove_with(token, |tracker| {
+            tracker.metrics.kv_engine_cache_miss = tracker
+                .metrics
+                .kv_engine_cache_miss
+                .saturating_add(pending_cache_misses);
+        })
+    }
+
+    /// Runs `f` with the tracker identified by `token`.
+    pub fn with_tracker<F, T>(&self, token: TrackerToken, f: F) -> Option<T>
+    where
+        F: FnOnce(&mut Tracker) -> T,
+    {
+        let pending_cache_misses = crate::tls::take_pending_cache_misses(token);
+        self.0.with_tracker(token, |tracker| {
+            tracker.metrics.kv_engine_cache_miss = tracker
+                .metrics
+                .kv_engine_cache_miss
+                .saturating_add(pending_cache_misses);
+            f(tracker)
+        })
+    }
+
+    /// Runs `f` with every active tracker.
+    pub fn for_each<F>(&self, f: F)
+    where
+        F: FnMut(&mut Tracker),
+    {
+        self.0.for_each(f)
+    }
+
+    pub(crate) fn flush_pending_cache_misses(&self, token: TrackerToken) {
+        let pending_cache_misses = crate::tls::take_pending_cache_misses(token);
+        if pending_cache_misses == 0 {
+            return;
+        }
+        self.0.with_tracker(token, |tracker| {
+            tracker.metrics.kv_engine_cache_miss = tracker
+                .metrics
+                .kv_engine_cache_miss
+                .saturating_add(pending_cache_misses);
+        });
+    }
 }
 
 fn next_shard_id() -> usize {
@@ -30,12 +91,12 @@ fn next_shard_id() -> usize {
     })
 }
 
-pub struct ShardedSlab {
+struct ShardedSlab {
     shards: [CachePadded<Mutex<TrackerSlab>>; SLAB_SHARD_COUNT],
 }
 
 impl ShardedSlab {
-    pub fn new(capacity_per_shard: usize) -> ShardedSlab {
+    fn new(capacity_per_shard: usize) -> ShardedSlab {
         let shards = array::from_fn(|shard_id| {
             CachePadded::new(Mutex::new(TrackerSlab::with_capacity(
                 shard_id as u32,
@@ -45,21 +106,33 @@ impl ShardedSlab {
         ShardedSlab { shards }
     }
 
-    pub fn insert(&self, tracker: Tracker) -> TrackerToken {
+    fn insert(&self, tracker: Tracker) -> TrackerToken {
         let shard_id = next_shard_id();
         self.shards[shard_id].lock().insert(tracker)
     }
 
-    pub fn remove(&self, token: TrackerToken) -> Option<Tracker> {
+    #[cfg(test)]
+    fn remove(&self, token: TrackerToken) -> Option<Tracker> {
+        self.remove_with(token, |_| {})
+    }
+
+    fn remove_with(
+        &self,
+        token: TrackerToken,
+        before_remove: impl FnOnce(&mut Tracker),
+    ) -> Option<Tracker> {
         if token != INVALID_TRACKER_TOKEN {
             let shard_id = token.shard_id();
-            self.shards[shard_id as usize].lock().remove(token)
+            let mut shard = self.shards[shard_id as usize].lock();
+            let tracker = shard.get_mut(token)?;
+            before_remove(tracker);
+            shard.remove(token)
         } else {
             None
         }
     }
 
-    pub fn with_tracker<F, T>(&self, token: TrackerToken, f: F) -> Option<T>
+    fn with_tracker<F, T>(&self, token: TrackerToken, f: F) -> Option<T>
     where
         F: FnOnce(&mut Tracker) -> T,
     {
@@ -71,7 +144,7 @@ impl ShardedSlab {
         }
     }
 
-    pub fn for_each<F>(&self, mut f: F)
+    fn for_each<F>(&self, mut f: F)
     where
         F: FnMut(&mut Tracker),
     {

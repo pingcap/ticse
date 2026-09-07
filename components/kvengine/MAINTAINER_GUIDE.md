@@ -653,7 +653,81 @@ or a range without an internal boundary produce no candidate; row data is never
 scanned. Auto-IA validates the same footer bounds before reading a property from
 a standalone SST metadata file.
 
-### 10.4 File Types
+### 10.4 SST Data-Block Formats
+
+- The versioned SST property `data_block_format = 2` selects
+  SplitColumnsBlock V1 for current and old-version sections. A missing property
+  means Block V1. Persisted IDs are immutable; an incompatible layout needs a
+  new ID, body magic, and compactor protocol.
+- One SST uses one codec for both data sections, although the sections and
+  indexes remain physically separate and different SSTs may use different
+  formats. `SsTable` is the reader selection boundary: `new_iterator` selects
+  scans and `get` selects point reads.
+- `kvengine.block-format` accepts `block` or `split-columns-block`, defaults
+  to `block` for rolling-upgrade and rollback safety, and is snapshotted when
+  flush, row compaction, or legacy restore creates a job. It applies only to
+  WRITE_CF; LOCK_CF and EXTRA_CF stay on Block V1. `BlockFormat::default()`
+  intentionally remains Block V1 so older compaction requests without this
+  field retain their original behavior. Once a Split writer is selected,
+  fallback records remain inside the Split wire rather than switching an
+  individual block to Block V1.
+- Bulk load and the cloud-worker `/write_sst` endpoint keep using the public
+  Block V1 builder and do not follow `kvengine.block-format`; later row
+  compaction may rewrite those SSTs into the selected format.
+- `BlockWriter<B>` owns compression, checksum, encryption, addressing, and
+  indexes for both codecs. It encodes one selected body exactly once.
+- Split V1 bodies start with `SPLT` and keep keys, row metadata, user metadata,
+  raw values, BlobRefs, old-version links, and column data in separate streams.
+  Byte-plane fixed-width fields and checkpoints every 64 rows keep access
+  bounded without interleaving unrelated values. Rank checkpoint payloads use
+  the same outer block-checksum contract as Block V1. Random access trusts the
+  selected checkpoint and scans only within its stride; readers still validate
+  exact checkpoint extents and derived locator ranges. Block open validates the
+  first row checkpoint but does not scan later row or column checkpoint payloads.
+  With `ChecksumType::None`, an in-range checkpoint corruption may therefore go
+  undetected, matching Block V1 offset semantics. The writer derives bitmaps,
+  rank checkpoints, and value counts from one state traversal and rejects any
+  layout or count drift before serialization. Table runs own contiguous column
+  areas whose directory entries store segment lengths.
+- RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
+  Valid rows within bounded workspace limits are transposed into schema-blind
+  columns; malformed, non-RowV2, or resource-boundary rows fall back losslessly
+  to `RawValue`. Tombstones and BlobRefs are separate record kinds and never
+  enter column value ordinals.
+- Each column deterministically chooses Base or Dictionary encoding from the
+  complete serialized cost. Split checks the exact prospective body before
+  admitting a row and rotates only at a key boundary. `estimated_size` and
+  `uncompressed_size` therefore describe the selected body; Block V1 keeps its
+  historical retrospective rotation behavior.
+- The public `Iterator` interface remains format-agnostic. Split reads scalar
+  metadata without materializing a value and reconstructs only the selected
+  RowV2 row, caching it until navigation. With cache filling enabled, the block
+  cache retains one parsed Split view and includes its backing body, view, and
+  shared-allocation overhead in the cache weight. Iterators retain parsed views
+  through `Arc`; cache-neutral reads construct the same pointer-backed view
+  without inserting it. Row projection is not exposed here.
+- `Error::Eof` is the only normal block boundary. Decoder and corruption errors
+  fail stop rather than appearing as a miss. An error from `Builder::add`
+  invalidates the enclosing builder; callers must discard it.
+- A remote compactor requires protocol version 4 to write SplitColumnsBlock.
+  Protocol version 3 remains valid for Block V1 output but cannot select
+  SplitColumnsBlock; versions below 3 are no longer executable. The Block V1
+  request token remains the legacy `"block"`
+  on that JSON wire and in persisted configuration even though the Rust variant
+  is `BlockV1`; new readers also accept `block-v1` as an alias.
+
+`SplitColumnsBlock` is unrelated to analytical `table::columnar::Block` and to
+`flush_split_l0`, which splits physical L0 files.
+
+Why:
+
+- Persisting the format keeps legacy and newer SSTs with different file-level
+  formats self-describing.
+- Selecting readers at the SST boundary and writers at builder construction
+  keeps concrete codecs out of higher-level L0 callers while sharing outer SST
+  machinery.
+
+### 10.5 File Types
 
 kvengine uses multiple file types with different lifecycles:
 
@@ -890,6 +964,28 @@ Why:
 - Request is JSON-serialized and includes a required protocol version.
 - Request carries exported encryption key material when needed.
 - Response is a ChangeSet applied via the normal Raft path.
+- SplitColumnsBlock changes only the request protocol: workers must be rebuilt
+  with the shared `kvengine` executor and accept protocol 4. Worker registration
+  remains a URL and the ChangeSet response wire is unchanged.
+
+Rollout order:
+
+- Upgrade every peer that may read an SST, then every remote worker.
+- Restart stores with `compaction-request-version = 4` while keeping
+  `block-format = "block"`; the protocol option is not online-configurable.
+- Verify that v4 requests complete remotely before enabling Split: the worker
+  success histogram count must advance, with no incompatible-worker or local-
+  fallback warnings. A successful compaction alone is insufficient because it
+  may have fallen back locally.
+- Enable `split-columns-block` online only after the v4 remote path is healthy.
+- Registration has no capability field, and a 501 response falls back locally
+  (or fails when fallback is disabled) without trying another worker. Therefore
+  no v3 worker may remain when stores start sending v4 requests.
+- After a Split SST is visible, do not roll any reader back below Split support
+  until all such SSTs have been removed or rewritten.
+- Before any Split SST exists, rolling a store back to a v3 binary also requires
+  restoring `compaction-request-version = 3` in that restart. An old store may
+  parse the numeric v4 setting but cannot execute a v4 local fallback.
 
 Fallback behavior:
 

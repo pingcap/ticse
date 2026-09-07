@@ -2,27 +2,41 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    convert::TryFrom,
     error::Error,
 };
 
-use online_config::OnlineConfig;
+use online_config::{ConfigValue, OnlineConfig};
 use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
-    compaction::CURRENT_COMPACTOR_VERSION,
+    compaction::{MIN_SUPPORTED_COMPACTOR_PROTOCOL, validate_compactor_protocol},
     ia::{
         manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
         util::IaConfig,
     },
     table::{
-        ChecksumType, blobtable::builder::BlobTableBuildOptions,
-        columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
+        ChecksumType,
+        blobtable::builder::BlobTableBuildOptions,
+        columnar::ColumnarTableBuildOptions,
+        fts::FtsBuildOptions,
+        sstable::{BlockCacheType, BlockFormat},
         vector_index::VectorIndexBuildOptions,
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
+/// Keep default Block V1 requests readable by a v3 worker during rolling
+/// upgrades. SplitColumnsBlock is opt-in and requires protocol v4 explicitly.
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = MIN_SUPPORTED_COMPACTOR_PROTOCOL;
+
+/// Default format for data blocks in newly written WRITE_CF SSTs.
+///
+/// Keep Block V1 as the rollout default until every peer that may read a new
+/// SST supports SplitColumnsBlock. This policy is distinct from
+/// `BlockFormat::default()`, which preserves the Block V1 semantics of legacy
+/// compaction requests that omit `block-format`.
+pub(crate) const DEFAULT_WRITE_CF_BLOCK_FORMAT: BlockFormat = BlockFormat::BlockV1;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
@@ -88,6 +102,36 @@ impl Default for PerKeyspaceConfig {
     }
 }
 
+impl From<BlockFormat> for ConfigValue {
+    fn from(format: BlockFormat) -> Self {
+        let value = match format {
+            BlockFormat::BlockV1 => "block",
+            BlockFormat::SplitColumnsBlock => "split-columns-block",
+        };
+        Self::String(value.to_owned())
+    }
+}
+
+impl TryFrom<ConfigValue> for BlockFormat {
+    type Error = String;
+
+    fn try_from(value: ConfigValue) -> Result<Self, Self::Error> {
+        match value {
+            ConfigValue::String(value) => match value.as_str() {
+                "block-v1" | "block" => Ok(Self::BlockV1),
+                "split-columns-block" => Ok(Self::SplitColumnsBlock),
+                _ => Err(format!(
+                    "kvengine.block-format must be \"block\" or \
+                     \"split-columns-block\", got {value:?}"
+                )),
+            },
+            value => Err(format!(
+                "kvengine.block-format must be a string, got {value:?}"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -95,6 +139,10 @@ pub struct Config {
     /// The maximum delay duration for delete range.
     #[online_config(skip)]
     pub max_del_range_delay: ReadableDuration,
+    /// Remote-compaction request protocol emitted by newly created tasks.
+    ///
+    /// The value is snapshotted into each task so remote execution and local
+    /// fallback use the same protocol and block-format policy.
     #[online_config(skip)]
     pub compaction_request_version: u32,
     /// The ratio threshold of tombstone entries to trigger compaction.
@@ -186,6 +234,13 @@ pub struct Config {
     /// If enabled, flush large L0 file will split into multiple files.
     #[online_config(skip)]
     pub flush_split_l0: bool,
+
+    /// Selects the data-block format used by flush, row compaction, and legacy
+    /// restore for WRITE_CF SSTs. Bulk load and the cloud-worker `/write_sst`
+    /// endpoint remain on Block V1. Existing SSTs are not rewritten when this
+    /// option changes. Enable SplitColumnsBlock only after every peer that may
+    /// read the resulting SST supports it.
+    pub block_format: BlockFormat,
 
     /// Use Crossbeam-backed memtables for serving shards. Set to false to use
     /// Arena for those memtables. This is a startup-only rollout switch.
@@ -322,6 +377,7 @@ impl Default for Config {
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
+            block_format: DEFAULT_WRITE_CF_BLOCK_FORMAT,
             enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
@@ -359,6 +415,14 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if let Err(error) =
+            validate_compactor_protocol(self.block_format, self.compaction_request_version)
+        {
+            return Err(format!(
+                "invalid kvengine.block-format and kvengine.compaction-request-version combination: {error}"
+            )
+            .into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -464,6 +528,10 @@ impl Config {
 }
 
 #[cfg(test)]
+#[path = "tests/config_block_format.rs"]
+mod block_format_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -531,6 +599,7 @@ mod tests {
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
+        new_cfg.block_format = BlockFormat::SplitColumnsBlock;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -543,6 +612,7 @@ mod tests {
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
+            "block_format",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",

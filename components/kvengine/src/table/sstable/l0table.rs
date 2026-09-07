@@ -367,20 +367,22 @@ impl BoundedDataSet for L0TableCore {
     }
 }
 
-// Used to build L0Table from key value pairs.
-//
-// For detailed table format specification, refer to the comment above
-// `L0Table`.
+/// Builds an L0 table from key-value pairs.
+///
+/// The constructor selects WRITE_CF's format once. LOCK_CF and EXTRA_CF always
+/// use Block V1. For the detailed table format, see the comment above
+/// [`L0Table`].
 pub struct L0Builder {
-    // A vector of builders used to construct the L0 table.
-    // Each builder is responsible for adding key-value pairs and managing their respective states.
-    builders: Vec<Builder>,
+    write_builder: FormatBuilder,
+    // LOCK_CF and EXTRA_CF always use Block V1.
+    non_write_builders: Vec<Builder>,
     version: SnapVersion,
     count: usize,
     fid: u64,
 }
 
 impl L0Builder {
+    /// Creates an L0 builder that writes BlockV1 data blocks in every CF.
     pub fn new(
         fid: u64,
         block_size: usize,
@@ -388,26 +390,58 @@ impl L0Builder {
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
-        let mut builders = Vec::with_capacity(4);
-        for _ in 0..NUM_CFS {
-            let builder = Builder::new(
+        Self::new_with_format(
+            BlockFormat::BlockV1,
+            fid,
+            block_size,
+            version,
+            checksum_type,
+            encryption_key,
+        )
+    }
+
+    /// Creates an L0 builder with `write_block_format` selected for WRITE_CF.
+    pub(crate) fn new_with_format(
+        write_block_format: BlockFormat,
+        fid: u64,
+        block_size: usize,
+        version: SnapVersion,
+        checksum_type: ChecksumType,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
+        let write_builder = FormatBuilder::new(
+            write_block_format,
+            fid,
+            block_size,
+            NO_COMPRESSION,
+            0,
+            checksum_type,
+            encryption_key.clone(),
+        );
+        let mut non_write_builders = Vec::with_capacity(NUM_CFS - 1);
+        for _ in (WRITE_CF + 1)..NUM_CFS {
+            non_write_builders.push(Builder::new(
                 fid,
                 block_size,
                 NO_COMPRESSION,
                 0,
                 checksum_type,
                 encryption_key.clone(),
-            );
-            builders.push(builder);
+            ));
         }
         Self {
-            builders,
+            write_builder,
+            non_write_builders,
             version,
             count: 0,
             fid,
         }
     }
 
+    /// Adds one entry to its column-family builder.
+    ///
+    /// If the inner builder returns an error, this entire L0 builder must be
+    /// discarded because that inner builder may have been partially updated.
     pub fn add(
         &mut self,
         cf: usize,
@@ -415,19 +449,30 @@ impl L0Builder {
         val: &Value,
         external_link: Option<BlobRef>,
     ) -> Result<()> {
-        self.builders[cf].add(key, val, external_link)?;
+        if cf == WRITE_CF {
+            self.write_builder.add(key, val, external_link)?;
+        } else {
+            self.non_write_builders[cf - 1].add(key, val, external_link)?;
+        }
         self.count += 1;
         Ok(())
     }
 
     pub fn finish(&mut self) -> Result<(L0Create, Bytes)> {
-        let mut estimated_size = 0;
-        for builder in &self.builders {
-            estimated_size += builder.estimated_size();
-        }
+        let estimated_size = self.write_builder.estimated_size()
+            + self
+                .non_write_builders
+                .iter()
+                .map(Builder::estimated_size)
+                .sum::<usize>();
         let mut buf = Vec::with_capacity(estimated_size);
         let mut offsets = Vec::with_capacity(NUM_CFS);
-        for builder in &mut self.builders {
+        let offset = buf.len() as u32;
+        offsets.push(offset);
+        if !self.write_builder.is_empty() {
+            self.write_builder.finish(offset, &mut buf)?;
+        }
+        for builder in &mut self.non_write_builders {
             let offset = buf.len() as u32;
             offsets.push(offset);
             if !builder.is_empty() {
@@ -448,7 +493,13 @@ impl L0Builder {
     fn smallest_biggest(&self) -> (Vec<u8>, Vec<u8>) {
         let mut smallest_buf = vec![];
         let mut biggest_buf = vec![];
-        for builder in &self.builders {
+        if !self.write_builder.smallest().is_empty() {
+            smallest_buf.extend_from_slice(self.write_builder.smallest());
+        }
+        if !self.write_builder.biggest().is_empty() {
+            biggest_buf.extend_from_slice(self.write_builder.biggest());
+        }
+        for builder in &self.non_write_builders {
             if !builder.get_smallest().is_empty()
                 && (smallest_buf.is_empty() || builder.get_smallest() < smallest_buf.as_slice())
             {
@@ -464,21 +515,22 @@ impl L0Builder {
     }
 
     pub fn total_blob_size(&self) -> u64 {
-        let mut total_blob_size = 0;
-        for builder in &self.builders {
-            total_blob_size += builder.get_total_blob_size();
-        }
-        total_blob_size
+        self.write_builder.total_blob_size()
+            + self
+                .non_write_builders
+                .iter()
+                .map(Builder::get_total_blob_size)
+                .sum::<u64>()
     }
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
-
-    pub fn get_fid(&self) -> u64 {
-        self.fid
-    }
 }
+
+#[cfg(test)]
+#[path = "tests/l0table_block_format.rs"]
+mod block_format_tests;
 
 #[cfg(test)]
 mod tests {
@@ -523,7 +575,7 @@ mod tests {
     fn test_l0_builder_basic() {
         // Test the creation of a new L0Builder instance
         let mut builder = L0Builder::new(1, 1024, 1.into(), ChecksumType::Crc32c, None);
-        assert_eq!(builder.get_fid(), 1); // Ensure the fid is set correctly
+        assert_eq!(builder.fid, 1); // Ensure the fid is set correctly
         assert!(builder.is_empty()); // Ensure the builder is empty upon creation
 
         // Test adding a key-value pair to the L0Builder

@@ -229,6 +229,7 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
+        let update_block_format_opt = change.contains_key("block_format");
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects)?;
         }
@@ -242,6 +243,10 @@ impl ConfigManager for KvEngineConfigManager {
                 .set_compaction_old_data_ratio(cfg.compaction_old_data_ratio);
             self.opts
                 .set_compaction_old_data_size(cfg.compaction_old_data_size.0);
+        }
+        if update_block_format_opt {
+            let cfg = self.config.value();
+            self.opts.set_block_format(cfg.block_format);
         }
         if update_file_gc_ratio_opts {
             let cfg = self.config.value();

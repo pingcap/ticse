@@ -897,6 +897,11 @@ After persistence.
 - It schedules `ApplyMsg::Registration` and `ApplyMsg::PrepareChangeSet`.
 - Apply then ingests the snapshot change set into kvengine.
 
+Legacy SST ingest conversion.
+- `propose_ingest_sst` snapshots the CSE `BlockFormat` before spawning the
+  conversion task and passes it through to kvengine. Online changes therefore
+  affect only conversion tasks created after the change.
+
 Why snapshots are separated.
 - Raft snapshot application must be durable before kvengine ingest.
 - Applying the change set can be expensive and must run off the raft loop.

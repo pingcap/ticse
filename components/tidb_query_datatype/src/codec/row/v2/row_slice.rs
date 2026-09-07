@@ -7,7 +7,7 @@ use std::{
 };
 
 use codec::prelude::*;
-use num_traits::PrimInt;
+use num_traits::{PrimInt, ToPrimitive};
 
 use crate::codec::{Error, Result};
 
@@ -208,6 +208,171 @@ impl RowSlice<'_> {
     }
 }
 
+impl<'a> RowSlice<'a> {
+    /// Visits every encoded column in increasing column-ID order.
+    ///
+    /// `value` is `None` for an encoded SQL `NULL` and `Some` for a non-null
+    /// value. Column IDs absent from the row are not visited. Before invoking
+    /// `visitor`, this method validates the complete RowV2 layout, including
+    /// flags, ordered and disjoint IDs, offsets, and the canonical BIG form.
+    pub fn for_each_column(&self, mut visitor: impl FnMut(u32, Option<&'a [u8]>)) -> Result<()> {
+        match self {
+            RowSlice::Small {
+                origin,
+                non_null_ids,
+                null_ids,
+                offsets,
+                values,
+            } => visit_columns(
+                origin,
+                false,
+                non_null_ids,
+                null_ids,
+                offsets,
+                values.slice,
+                &mut visitor,
+            ),
+            RowSlice::Big {
+                origin,
+                non_null_ids,
+                null_ids,
+                offsets,
+                values,
+            } => visit_columns(
+                origin,
+                true,
+                non_null_ids,
+                null_ids,
+                offsets,
+                values.slice,
+                &mut visitor,
+            ),
+        }
+    }
+}
+
+fn visit_columns<'a, I, O>(
+    origin: &[u8],
+    is_big: bool,
+    non_null_ids: &LeBytes<'a, I>,
+    null_ids: &LeBytes<'a, I>,
+    offsets: &LeBytes<'a, O>,
+    values: &'a [u8],
+    visitor: &mut impl FnMut(u32, Option<&'a [u8]>),
+) -> Result<()>
+where
+    I: PrimInt + ToPrimitive,
+    O: PrimInt + ToPrimitive,
+{
+    let expected_flags = if is_big { super::Flags::BIG.bits } else { 0 };
+    if origin.get(1).copied() != Some(expected_flags) {
+        return Err(corrupted_row_v2("unknown or inconsistent flags"));
+    }
+    if offsets.len() != non_null_ids.len() {
+        return Err(corrupted_row_v2("non-null column and offset counts differ"));
+    }
+
+    validate_column_ids(non_null_ids)?;
+    validate_column_ids(null_ids)?;
+
+    let mut non_null_scan = 0usize;
+    let mut null_scan = 0usize;
+    while non_null_scan < non_null_ids.len() && null_scan < null_ids.len() {
+        let non_null_id = column_id(non_null_ids, non_null_scan)?;
+        let null_id = column_id(null_ids, null_scan)?;
+        match non_null_id.cmp(&null_id) {
+            Less => non_null_scan += 1,
+            Greater => null_scan += 1,
+            Equal => {
+                return Err(corrupted_row_v2(
+                    "column is encoded as both null and non-null",
+                ));
+            }
+        }
+    }
+
+    let mut previous_end = 0usize;
+    for index in 0..offsets.len() {
+        let end = read_primitive(offsets, index)?
+            .to_usize()
+            .ok_or_else(|| corrupted_row_v2("column offset exceeds usize"))?;
+        if end < previous_end || end > values.len() {
+            return Err(corrupted_row_v2("column offsets are invalid"));
+        }
+        previous_end = end;
+    }
+    if previous_end != values.len() {
+        return Err(corrupted_row_v2(
+            "column offsets do not consume the value section",
+        ));
+    }
+
+    let max_non_null_id = last_column_id(non_null_ids)?;
+    let max_null_id = last_column_id(null_ids)?;
+    let max_id = max_non_null_id.max(max_null_id);
+    if is_big != (max_id > u8::MAX as u32 || values.len() > u16::MAX as usize) {
+        return Err(corrupted_row_v2("non-canonical BIG flag"));
+    }
+
+    let mut non_null_index = 0usize;
+    let mut null_index = 0usize;
+    previous_end = 0;
+    while non_null_index < non_null_ids.len() || null_index < null_ids.len() {
+        let take_non_null = non_null_index < non_null_ids.len()
+            && (null_index == null_ids.len()
+                || column_id(non_null_ids, non_null_index)? < column_id(null_ids, null_index)?);
+        if take_non_null {
+            let id = column_id(non_null_ids, non_null_index)?;
+            let end = read_primitive(offsets, non_null_index)?
+                .to_usize()
+                .ok_or_else(|| corrupted_row_v2("column offset exceeds usize"))?;
+            visitor(id, Some(&values[previous_end..end]));
+            previous_end = end;
+            non_null_index += 1;
+        } else {
+            visitor(column_id(null_ids, null_index)?, None);
+            null_index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_column_ids<T: PrimInt + ToPrimitive>(ids: &LeBytes<'_, T>) -> Result<()> {
+    let mut previous = 0u32;
+    for index in 0..ids.len() {
+        let id = column_id(ids, index)?;
+        if id == 0 || id <= previous {
+            return Err(corrupted_row_v2(
+                "column IDs are zero, duplicated, or unordered",
+            ));
+        }
+        previous = id;
+    }
+    Ok(())
+}
+
+fn last_column_id<T: PrimInt + ToPrimitive>(ids: &LeBytes<'_, T>) -> Result<u32> {
+    if ids.len() == 0 {
+        Ok(0)
+    } else {
+        column_id(ids, ids.len() - 1)
+    }
+}
+
+fn column_id<T: PrimInt + ToPrimitive>(ids: &LeBytes<'_, T>, index: usize) -> Result<u32> {
+    read_primitive(ids, index)?
+        .to_u32()
+        .ok_or_else(|| corrupted_row_v2("column ID exceeds u32"))
+}
+
+fn read_primitive<T: PrimInt>(values: &LeBytes<'_, T>, index: usize) -> Result<T> {
+    values.get(index).ok_or(Error::ColumnOffset(index))
+}
+
+fn corrupted_row_v2(reason: &str) -> Error {
+    Error::CorruptedData(format!("invalid RowV2: {reason}"))
+}
+
 /// Decodes `len` number of ints from `buf` in little endian
 ///
 /// Note:
@@ -293,6 +458,10 @@ impl<'a, T: PrimInt> LeBytes<'a, T> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/row_slice_column_visit.rs"]
+mod column_visit_tests;
 
 #[cfg(test)]
 mod tests {

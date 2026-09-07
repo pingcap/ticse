@@ -938,6 +938,10 @@ impl MetaPackWorker {
 }
 
 #[cfg(test)]
+#[path = "sstable/tests/tiny_meta_block_format.rs"]
+mod block_format_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{ops::Deref, sync::Arc};
 
@@ -1575,12 +1579,11 @@ mod tests {
 
         let mut buf = Vec::with_capacity(builder.estimated_size());
         let res = builder.finish(0, &mut buf).unwrap();
+        let mut footer = sstable::Footer::default();
+        footer.unmarshal(&buf[buf.len() - sstable::FOOTER_SIZE..]);
+        let tiny_meta_offset = footer.tiny_meta_offset() as u64;
         let file_data = Bytes::from(buf);
-        (
-            file_data,
-            res.tiny_meta_offset as u64,
-            res.meta_offset as u64,
-        )
+        (file_data, tiny_meta_offset, res.meta_offset as u64)
     }
 
     // Helper function to create a valid TinyMeta

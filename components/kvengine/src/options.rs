@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use crossbeam::atomic::AtomicCell;
 use dyn_clone::DynClone;
 
 use self::config::{
@@ -23,12 +24,13 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
         DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
+        DEFAULT_WRITE_CF_BLOCK_FORMAT,
     },
     ia::util::IaConfig,
     table::{
         blobtable, columnar,
         fts::FtsBuildOptions,
-        sstable,
+        sstable::{self, BlockFormat},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
         vector_index::VectorIndexBuildOptions,
     },
@@ -99,6 +101,8 @@ pub struct Options {
     /// Block keyspace gc safe point back to gc v1.
     pub disable_safe_point_fallback_v1: bool,
 
+    /// Remote-compaction request protocol captured by newly created tasks.
+    /// Remote execution and local fallback therefore use the same protocol.
     pub compaction_request_version: u32,
     /// The ratio threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_ratio: f64,
@@ -139,6 +143,8 @@ pub struct Options {
     build_columnar: AtomicBool,
     /// Enable building fts index.
     build_fts_index: AtomicBool,
+    /// Format for data blocks in newly written WRITE_CF SSTs.
+    block_format: AtomicCell<BlockFormat>,
     /// Enable columnar table read.
     pub read_columnar: bool,
     /// Enable gc lock & extra cf.
@@ -200,6 +206,7 @@ impl Default for Options {
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             build_fts_index: AtomicBool::new(false),
+            block_format: AtomicCell::new(DEFAULT_WRITE_CF_BLOCK_FORMAT),
             read_columnar: false,
             gc_lock_extra_cf: true,
             low_space_threshold: 0,
@@ -225,6 +232,15 @@ impl Options {
         self.build_fts_index.swap(switch, Ordering::Relaxed)
     }
 
+    /// Returns the data-block format selected for newly written WRITE_CF SSTs.
+    pub fn block_format(&self) -> BlockFormat {
+        self.block_format.load()
+    }
+
+    /// Selects the data-block format for newly written WRITE_CF SSTs.
+    pub fn set_block_format(&self, format: BlockFormat) {
+        self.block_format.store(format);
+    }
     pub fn compaction_old_data_ratio(&self) -> f64 {
         f64::from_bits(self.compaction_old_data_ratio_bits.load(Ordering::Relaxed))
     }

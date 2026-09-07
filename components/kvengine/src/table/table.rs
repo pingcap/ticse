@@ -355,8 +355,7 @@ pub struct Value {
     /// Each bit in the `meta` field indicates a specific property:
     /// - Bit 1 (BIT_DELETE): Value has been marked for deletion.
     /// - Bit 2 (BIT_HAS_OLD_VERSION): Value has an old version available.
-    /// - Bit 3 (BIT_BLOB_REF): Value is a reference to a blob (set if
-    ///   `blob_ptr` points to a `BlobRef`).
+    /// - Bit 3 (BIT_BLOB_REF): Value is a reference to a blob.
     pub meta: u8,
     /// User defined opaque meta data,
     user_meta_len: u8,
@@ -365,12 +364,13 @@ pub struct Value {
     /// The row version
     pub version: u64,
 
-    /// Pointer to blob data, which can represent two states:
-    /// 1. If `BIT_BLOB_REF` is set, this pointer points to a `BlobRef`,
-    ///    indicating that the value is a reference to external blob data.
-    /// 2. If `BIT_BLOB_REF` is not set, this pointer points to the actual blob
-    ///    data stored in memory.
-    blob_ptr: *const u8,
+    /// Optional value backing when value bytes are not contiguous with
+    /// `user_meta`.
+    ///
+    /// For an unresolved BlobRef this points to its serialized bytes. It may
+    /// also point to an ordinary value reconstructed in a decoder-owned
+    /// buffer; `meta` remains the only source of truth for BlobRef semantics.
+    separated_value_ptr: *const u8,
 }
 
 impl Value {
@@ -381,7 +381,7 @@ impl Value {
             user_meta_len: Default::default(),
             len: Default::default(),
             version: Default::default(),
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
@@ -396,7 +396,7 @@ impl Value {
             user_meta_len: 0,
             len,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
@@ -409,6 +409,27 @@ impl Value {
             buf[offset..offset + user_meta.len()].copy_from_slice(user_meta);
         }
         offset + user_meta.len()
+    }
+
+    /// Resizes `dst` for one canonical encoded value, writes its preamble, and
+    /// returns the payload region for the caller to fill.
+    pub(super) fn prepare_encoded_value<'a>(
+        dst: &'a mut Vec<u8>,
+        meta: u8,
+        version: u64,
+        user_meta: &[u8],
+        value_len: usize,
+    ) -> &'a mut [u8] {
+        assert!(user_meta.len() <= u8::MAX as usize);
+        assert!(value_len <= u32::MAX as usize);
+        let encoded_len = VALUE_VERSION_OFF
+            .checked_add(VALUE_VERSION_LEN)
+            .and_then(|len| len.checked_add(user_meta.len()))
+            .and_then(|len| len.checked_add(value_len))
+            .expect("encoded Value length must fit usize");
+        dst.resize(encoded_len, 0);
+        let value_offset = Self::encode_preamble(dst, meta, version, user_meta);
+        &mut dst[value_offset..]
     }
 
     pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
@@ -429,10 +450,10 @@ impl Value {
         debug_assert!(!self.ptr.is_null(),);
         // SAFETY: len > 0 and ptr is non-null; destination buffer is sized by caller.
         unsafe {
-            let value_ptr = if self.blob_ptr.is_null() {
+            let value_ptr = if self.separated_value_ptr.is_null() {
                 self.ptr.add(self.user_meta_len())
             } else {
-                self.blob_ptr
+                self.separated_value_ptr
             };
             ptr::copy(value_ptr, buf[offset..].as_mut_ptr(), self.value_len());
         }
@@ -456,14 +477,14 @@ impl Value {
             user_meta_len,
             len: (buf.len() - offset - user_meta_len as usize) as u32,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
     pub(crate) fn decode_with_separate_value(preamble: &[u8], value: &[u8]) -> Self {
         let mut decoded = Self::decode(preamble);
         decoded.len = value.len() as u32;
-        decoded.blob_ptr = value.as_ptr();
+        decoded.separated_value_ptr = value.as_ptr();
         decoded
     }
 
@@ -480,7 +501,34 @@ impl Value {
             user_meta_len,
             len: buf.len() as u32 - user_meta_len as u32,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
+        }
+    }
+
+    /// Creates a value whose user metadata and value bytes live in separate
+    /// backing slices. This is used by block decoders that keep the two
+    /// regions in independent arenas.
+    pub(super) fn new_with_separate_value(
+        meta: u8,
+        version: u64,
+        user_meta: &[u8],
+        value: &[u8],
+    ) -> Self {
+        assert!(user_meta.len() <= u8::MAX as usize);
+        assert!(value.len() <= u32::MAX as usize);
+        let user_meta_len = user_meta.len() as u8;
+        let value_len = value.len() as u32;
+        Self {
+            ptr: user_meta.as_ptr(),
+            meta,
+            user_meta_len,
+            len: value_len,
+            version,
+            separated_value_ptr: if value.is_empty() {
+                ptr::null()
+            } else {
+                value.as_ptr()
+            },
         }
     }
 
@@ -492,7 +540,7 @@ impl Value {
             user_meta_len: 0,
             len: 0,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
@@ -561,10 +609,10 @@ impl Value {
             return &[];
         }
         unsafe {
-            if self.blob_ptr.is_null() {
+            if self.separated_value_ptr.is_null() {
                 slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len())
             } else {
-                slice::from_raw_parts::<u8>(self.blob_ptr, self.value_len())
+                slice::from_raw_parts::<u8>(self.separated_value_ptr, self.value_len())
             }
         }
     }
@@ -596,7 +644,7 @@ impl Value {
 
     pub fn fill_in_blob(&mut self, blob: &[u8]) {
         assert!(self.is_blob_ref());
-        self.blob_ptr = blob.as_ptr();
+        self.separated_value_ptr = blob.as_ptr();
         self.len = blob.len() as u32;
         self.meta &= !BIT_BLOB_REF;
     }
@@ -660,6 +708,8 @@ pub enum Error {
     OutOfOrder(Vec<u8>, Vec<u8>),
     #[error("old-version block too large: predicted {size} bytes exceeds limit {limit} bytes")]
     OldVersionBlockTooLarge { size: usize, limit: usize },
+    #[error("current-version block too large: predicted {size} bytes exceeds limit {limit} bytes")]
+    CurrentVersionBlockTooLarge { size: usize, limit: usize },
     #[error("lz4 compress bound failed for input {input_size} bytes")]
     Lz4CompressBoundFailed { input_size: usize },
     #[error("lz4 compression failed for input {input_size} bytes")]
@@ -1371,7 +1421,7 @@ mod tests {
         assert_eq!(value.len, 0); // Length should be 0
         assert_eq!(value.version, 0); // Version should be default (0)
         assert!(value.ptr.is_null()); // Pointer should be null
-        assert!(value.blob_ptr.is_null()); // Blob pointer should be null
+        assert!(value.separated_value_ptr.is_null());
         assert!(value.is_empty()); // Value should be empty
     }
 
@@ -1407,7 +1457,7 @@ mod tests {
         assert_eq!(value.user_meta_len, 0); // User metadata length should be 0
         assert_eq!(value.len, 0); // Length should be 0
         assert_eq!(value.version, version); // Version should be the one provided
-        assert!(value.blob_ptr.is_null()); // Blob pointer should be null
+        assert!(value.separated_value_ptr.is_null());
     }
 
     #[test]
@@ -1815,7 +1865,7 @@ mod tests {
             user_meta_len: 0, // Length is 0
             len: 0,
             version: 1,
-            blob_ptr: std::ptr::null(),
+            separated_value_ptr: std::ptr::null(),
         };
         assert_eq!(value.user_meta_len(), 0);
         let user_meta = value.user_meta();

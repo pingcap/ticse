@@ -13,6 +13,9 @@ use raftstore::store::Config as RaftstoreConfig;
 use tikv::config::*;
 use tikv_util::config::ReadableDuration;
 
+const PRE_SPLIT_COMPACTOR_PROTOCOL: u32 = 3;
+const SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL: u32 = 4;
+
 fn change(name: &str, value: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
     m.insert(name.to_owned(), value.to_owned());
@@ -143,17 +146,24 @@ fn test_dispatch_change_kvengine() {
 
     use kvengine::{
         KvEngineConfig, Options, config_manager::KvEngineConfigManager, context::IaCtx,
+        table::sstable::BlockFormat,
     };
     use tikv_util::config::VersionTrack;
 
     let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.kvengine.compaction_request_version = SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL;
     cfg.validate().unwrap();
     let cfg_controller = ConfigController::new(cfg);
 
-    let kvengine_config = KvEngineConfig::default();
+    let kvengine_config = KvEngineConfig {
+        compaction_request_version: SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL,
+        ..Default::default()
+    };
     let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
     let track = Arc::new(VersionTrack::new(kvengine_config));
-    let opts = Arc::new(Options::default());
+    let mut options = Options::default();
+    options.compaction_request_version = SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL;
+    let opts = Arc::new(options);
     let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, opts.clone());
     cfg_controller.register(Module::Kvengine, Box::new(mgr));
 
@@ -216,6 +226,33 @@ fn test_dispatch_change_kvengine() {
     assert_eq!(track.value().compaction_old_data_size.0, 128 * 1024 * 1024);
     assert_eq!(opts.compaction_old_data_size(), 128 * 1024 * 1024);
 
+    assert_eq!(track.value().block_format, BlockFormat::BlockV1);
+    assert_eq!(opts.block_format(), BlockFormat::BlockV1);
+
+    cfg_controller
+        .update(change("kvengine.block-format", "split-columns-block"))
+        .unwrap();
+    assert_eq!(track.value().block_format, BlockFormat::SplitColumnsBlock);
+    assert_eq!(opts.block_format(), BlockFormat::SplitColumnsBlock);
+
+    let block_format_snapshot = track.value().clone();
+    let err = cfg_controller
+        .update(change("kvengine.block-format", "unknown"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("kvengine.block-format"),
+        "unexpected invalid block format error: {}",
+        err
+    );
+    assert_eq!(track.value().clone(), block_format_snapshot);
+    assert_eq!(opts.block_format(), BlockFormat::SplitColumnsBlock);
+
+    cfg_controller
+        .update(change("kvengine.block-format", "block"))
+        .unwrap();
+    assert_eq!(track.value().block_format, BlockFormat::BlockV1);
+    assert_eq!(opts.block_format(), BlockFormat::BlockV1);
+
     // Skip-attributed fields are rejected at the ConfigController layer.
     let snapshot_before = track.value().clone();
     let err = cfg_controller
@@ -232,6 +269,63 @@ fn test_dispatch_change_kvengine() {
     cfg_controller
         .update(change("kvengine.no-such-knob", "1"))
         .unwrap_err();
+}
+
+#[test]
+fn test_reject_split_block_format_with_old_compaction_protocol() {
+    use kvengine::{
+        KvEngineConfig, Options, config_manager::KvEngineConfigManager, context::IaCtx,
+        table::sstable::BlockFormat,
+    };
+    use tikv_util::config::VersionTrack;
+
+    let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.kvengine.compaction_request_version = PRE_SPLIT_COMPACTOR_PROTOCOL;
+    cfg.kvengine.block_format = BlockFormat::SplitColumnsBlock;
+    let startup_error = cfg.validate().unwrap_err();
+    assert!(
+        startup_error
+            .to_string()
+            .contains("compaction-request-version"),
+        "unexpected startup validation error: {}",
+        startup_error,
+    );
+
+    // Start from the compatible legacy format, then attempt the format switch
+    // through the online-config path.
+    cfg.kvengine.block_format = BlockFormat::BlockV1;
+    cfg.validate().unwrap();
+    let cfg_controller = ConfigController::new(cfg);
+
+    let kvengine_config = KvEngineConfig {
+        compaction_request_version: PRE_SPLIT_COMPACTOR_PROTOCOL,
+        block_format: BlockFormat::BlockV1,
+        ..Default::default()
+    };
+    let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
+    let track = Arc::new(VersionTrack::new(kvengine_config));
+    let mut options = Options::default();
+    options.compaction_request_version = PRE_SPLIT_COMPACTOR_PROTOCOL;
+    options.set_block_format(BlockFormat::BlockV1);
+    let opts = Arc::new(options);
+    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, opts.clone());
+    cfg_controller.register(Module::Kvengine, Box::new(mgr));
+
+    let config_snapshot = track.value().clone();
+    let error = cfg_controller
+        .update(change("kvengine.block-format", "split-columns-block"))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("compaction-request-version"),
+        "unexpected incompatible block format error: {}",
+        error,
+    );
+    assert_eq!(track.value().clone(), config_snapshot);
+    assert_eq!(opts.block_format(), BlockFormat::BlockV1);
+    assert_eq!(
+        cfg_controller.get_current().kvengine.block_format,
+        BlockFormat::BlockV1
+    );
 }
 
 #[test]

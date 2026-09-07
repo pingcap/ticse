@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cloud_encryption::EncryptionState;
 use kvengine::table::{
-    ChecksumType, InnerKey, Iterator as TableIteratorTrait, NO_COMPRESSION, Value,
+    ChecksumType, InnerKey, NO_COMPRESSION, Value,
     file::LocalFile,
     sstable::{BlockCache, BlockCacheType, Builder, SsTable},
 };

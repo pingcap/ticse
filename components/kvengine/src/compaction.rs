@@ -93,7 +93,10 @@ use crate::{
         },
         get_local_dir,
         schema_file::SchemaFile,
-        sstable::{self, BlockCache, L0Builder, SsTable, builder::TableBuilderOptions},
+        sstable::{
+            self, BlockCache, L0Builder, SsTable,
+            builder::{FormatBuilder, TableBuilderOptions},
+        },
         vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
     },
     table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
@@ -594,10 +597,44 @@ impl CompactionClient {
     }
 }
 
-/// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
-/// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
-/// new feature to remote compactor.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
+/// Highest remote-compaction request protocol supported by this binary.
+///
+/// Bump this before accepting request semantics or an output format that an
+/// older binary cannot execute.
+pub(crate) const MAX_SUPPORTED_COMPACTOR_PROTOCOL: u32 = 4;
+
+/// Oldest compactor protocol understood by the current request executor.
+pub(crate) const MIN_SUPPORTED_COMPACTOR_PROTOCOL: u32 = 3;
+
+/// Oldest compactor protocol that can write SplitColumnsBlock.
+pub(crate) const SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL: u32 = 4;
+
+/// Validates the protocol range and block-format capability of a compactor.
+///
+/// Keep this check shared by request execution and configuration validation so
+/// an accepted configuration cannot later create a permanently rejected task.
+pub(crate) fn validate_compactor_protocol(
+    block_format: sstable::BlockFormat,
+    compactor_version: u32,
+) -> std::result::Result<(), String> {
+    if !(MIN_SUPPORTED_COMPACTOR_PROTOCOL..=MAX_SUPPORTED_COMPACTOR_PROTOCOL)
+        .contains(&compactor_version)
+    {
+        return Err(format!(
+            "unsupported compactor_version {}, supported range {}..={}",
+            compactor_version, MIN_SUPPORTED_COMPACTOR_PROTOCOL, MAX_SUPPORTED_COMPACTOR_PROTOCOL,
+        ));
+    }
+    if block_format == sstable::BlockFormat::SplitColumnsBlock
+        && compactor_version < SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL
+    {
+        return Err(format!(
+            "SplitColumnsBlock requires compactor protocol {}, got {}",
+            SPLIT_COLUMNS_BLOCK_MIN_COMPACTOR_PROTOCOL, compactor_version,
+        ));
+    }
+    Ok(())
+}
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
@@ -647,9 +684,20 @@ pub struct CompactionRequest {
     pub file_ids: Vec<u64>,
 
     pub compaction_tp: CompactionType,
-    /// Required version of remote compactor.
-    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
+    /// Required compaction protocol version.
+    ///
+    /// The value must be accepted by
+    /// [`Self::validate_compactor_compatibility`]. It is snapshotted together
+    /// with `block_format`, so remote retries and local fallback validate and
+    /// execute the same task policy.
     pub compactor_version: u32,
+
+    /// Block format used for newly written WRITE_CF SST data blocks.
+    ///
+    /// The value is snapshotted when the request is created so local, remote,
+    /// and fallback compaction all use the same write policy.
+    #[serde(default)]
+    pub block_format: sstable::BlockFormat,
 
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
     pub gc_safe_point: u64,
@@ -672,6 +720,7 @@ impl std::fmt::Debug for CompactionRequest {
             .field("file_ids", &self.file_ids)
             .field("compaction_tp", &self.compaction_tp)
             .field("compactor_version", &self.compactor_version)
+            .field("block_format", &self.block_format)
             .field("gc_safe_point", &self.gc_safe_point)
             .field(
                 "exported_encryption_key",
@@ -687,6 +736,18 @@ impl std::fmt::Debug for CompactionRequest {
 }
 
 impl CompactionRequest {
+    /// Validates that this request can be executed by the current compactor.
+    ///
+    /// Both the cloud-worker HTTP boundary and [`local_compact`] use this
+    /// method, so transport admission cannot disagree with actual execution.
+    /// Format-specific minimum versions must be added here before a new block
+    /// format becomes writable remotely.
+    pub fn validate_compactor_compatibility(&self) -> Result<()> {
+        validate_compactor_protocol(self.block_format, self.compactor_version)
+            .map_err(CompactionNotRetryable)?;
+        Ok(())
+    }
+
     pub fn inner_start(&self) -> InnerKey<'_> {
         InnerKey::from_outer_key(&self.outer_start)
     }
@@ -1586,6 +1647,7 @@ impl Engine {
             file_ids: vec![],
             compaction_tp: CompactionType::Unknown,
             compactor_version: self.opts.compaction_request_version,
+            block_format: self.opts.block_format(),
             gc_safe_point: self.get_gc_safe_point(range.keyspace_id).into_inner(),
             exported_encryption_key,
             exported_encryption_meta,
@@ -4834,12 +4896,7 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if req.compactor_version != CURRENT_COMPACTOR_VERSION {
-        return Err(CompactionNotRetryable(format!(
-            "invalid compactor_version {}",
-            req.compactor_version
-        )));
-    }
+    req.validate_compactor_compatibility()?;
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
     cs.set_shard_ver(req.shard_ver);
@@ -5117,7 +5174,6 @@ async fn compact_destroy_range(
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.keyspace_id());
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -5125,14 +5181,16 @@ async fn compact_destroy_range(
         delete.set_cf(cf);
         deletes.push(delete);
         let file = table_files.remove(&id).unwrap();
-        let (data, smallest, biggest, meta_offset) = if level == 0 {
+        let (data, smallest, biggest, meta_offset, output_rows) = if level == 0 {
+            let mut output_rows = 0;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
-            let mut builder = L0Builder::new(
+            let mut builder = L0Builder::new_with_format(
+                req.block_format,
                 new_id,
                 block_size,
                 t.snap_version(),
@@ -5160,39 +5218,43 @@ async fn compact_destroy_range(
                 continue;
             }
             let (mut l0_create, data) = builder.finish()?;
-            (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
+            (
+                data,
+                l0_create.take_smallest(),
+                l0_create.take_biggest(),
+                0,
+                output_rows,
+            )
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
             stats.input_rows_from_sst += t.entries as u64;
-            let mut builder = sstable::Builder::new(
-                new_id,
-                block_size,
-                t.compression_type(),
-                compression_lvl,
-                ctx.checksum_type,
-                ctx.encryption_key.clone(),
-            );
-            let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
-            while iter.valid() {
-                let key = iter.key();
-                if key >= req.inner_end() {
-                    break;
-                }
-                if !del_prefixes.cover_prefix(key) {
-                    builder.add(key, &iter.value(), None)?;
-                    output_rows += 1;
-                }
-                iter.next_all_version();
-            }
-            if builder.is_empty() {
+            let build_result = if cf as usize == WRITE_CF {
+                build_destroy_range_sst(
+                    ctx,
+                    &t,
+                    new_id,
+                    block_size,
+                    compression_lvl,
+                    &del_prefixes,
+                    req.block_format,
+                )?
+            } else {
+                build_destroy_range_sst(
+                    ctx,
+                    &t,
+                    new_id,
+                    block_size,
+                    compression_lvl,
+                    &del_prefixes,
+                    sstable::BlockFormat::BlockV1,
+                )?
+            };
+            let Some(build_result) = build_result else {
                 continue;
-            }
-            let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf)?;
-            (buf.into(), res.smallest, res.biggest, res.meta_offset)
+            };
+            build_result
         };
         stats.output_compressed_from_sst += data.len() as u64;
         stats.output_rows_from_sst += output_rows;
@@ -5220,6 +5282,52 @@ async fn compact_destroy_range(
     destroy.set_table_deletes(deletes.into());
     destroy.set_table_creates(creates.into());
     Ok(destroy)
+}
+
+fn build_destroy_range_sst(
+    ctx: &CompactionCtx,
+    table: &SsTable,
+    new_id: u64,
+    block_size: usize,
+    compression_lvl: i32,
+    del_prefixes: &DeletePrefixes,
+    block_format: sstable::BlockFormat,
+) -> Result<Option<(Bytes, Vec<u8>, Vec<u8>, u32, u64)>> {
+    let mut builder = FormatBuilder::new(
+        block_format,
+        new_id,
+        block_size,
+        table.compression_type(),
+        compression_lvl,
+        ctx.checksum_type,
+        ctx.encryption_key.clone(),
+    );
+    let mut output_rows = 0;
+    let mut iter = table.new_iterator(false, false);
+    iter.seek(ctx.req.inner_start());
+    while iter.valid() {
+        let key = iter.key();
+        if key >= ctx.req.inner_end() {
+            break;
+        }
+        if !del_prefixes.cover_prefix(key) {
+            builder.add(key, &iter.value(), None)?;
+            output_rows += 1;
+        }
+        iter.next_all_version();
+    }
+    if builder.is_empty() {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(builder.estimated_size());
+    let res = builder.finish(0, &mut buf)?;
+    Ok(Some((
+        buf.into(),
+        res.smallest,
+        res.biggest,
+        res.meta_offset,
+        output_rows,
+    )))
 }
 
 fn clear_all_columnar_files(files: &[(u64, u32)]) -> pb::TableChange {
@@ -5412,7 +5520,6 @@ async fn compact_truncate_ts(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
@@ -5421,14 +5528,16 @@ async fn compact_truncate_ts(
         delete.set_cf(cf);
         deletes.push(delete);
 
-        let (data, smallest, biggest, meta_offset) = if level == 0 {
+        let (data, smallest, biggest, meta_offset, output_rows) = if level == 0 {
+            let mut output_rows = 0;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
-            let mut builder = L0Builder::new(
+            let mut builder = L0Builder::new_with_format(
+                req.block_format,
                 new_id,
                 block_size,
                 t.snap_version(),
@@ -5456,39 +5565,45 @@ async fn compact_truncate_ts(
                 continue;
             }
             let (mut l0_create, data) = builder.finish()?;
-            (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
+            (
+                data,
+                l0_create.take_smallest(),
+                l0_create.take_biggest(),
+                0,
+                output_rows,
+            )
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
             stats.input_rows_from_sst += t.entries as u64;
-            let mut builder = sstable::Builder::new(
-                new_id,
-                block_size,
-                t.compression_type(),
-                compression_lvl,
-                checksum_type,
-                ctx.encryption_key.clone(),
-            );
-            let mut iter = t.new_iterator(false, false);
-            iter.rewind();
-            while iter.valid() {
-                let key = iter.key();
-                let value = iter.value();
-                // Keep data in LOCK_CF. Locks would be resolved by TiDB.
-                // TODO: handle async commit
-                if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                    builder.add(key, &value, None)?;
-                    output_rows += 1;
-                }
-                iter.next_all_version();
-            }
-            if builder.is_empty() {
+            let build_result = if cf as usize == WRITE_CF {
+                build_truncate_ts_sst(
+                    ctx,
+                    &t,
+                    new_id,
+                    block_size,
+                    compression_lvl,
+                    cf as usize,
+                    truncate_ts,
+                    req.block_format,
+                )?
+            } else {
+                build_truncate_ts_sst(
+                    ctx,
+                    &t,
+                    new_id,
+                    block_size,
+                    compression_lvl,
+                    cf as usize,
+                    truncate_ts,
+                    sstable::BlockFormat::BlockV1,
+                )?
+            };
+            let Some(build_result) = build_result else {
                 continue;
-            }
-            let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf)?;
-            (buf.into(), res.smallest, res.biggest, res.meta_offset)
+            };
+            build_result
         };
         stats.output_compressed_from_sst += data.len() as u64;
         stats.output_rows_from_sst += output_rows;
@@ -5518,6 +5633,53 @@ async fn compact_truncate_ts(
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
     Ok(table_change)
+}
+
+fn build_truncate_ts_sst(
+    ctx: &CompactionCtx,
+    table: &SsTable,
+    new_id: u64,
+    block_size: usize,
+    compression_lvl: i32,
+    cf: usize,
+    truncate_ts: u64,
+    block_format: sstable::BlockFormat,
+) -> Result<Option<(Bytes, Vec<u8>, Vec<u8>, u32, u64)>> {
+    let mut builder = FormatBuilder::new(
+        block_format,
+        new_id,
+        block_size,
+        table.compression_type(),
+        compression_lvl,
+        ctx.checksum_type,
+        ctx.encryption_key.clone(),
+    );
+    let mut output_rows = 0;
+    let mut iter = table.new_iterator(false, false);
+    iter.rewind();
+    while iter.valid() {
+        let key = iter.key();
+        let value = iter.value();
+        // Keep data in LOCK_CF. Locks would be resolved by TiDB.
+        // TODO: handle async commit
+        if cf == LOCK_CF || value.version <= truncate_ts {
+            builder.add(key, &value, None)?;
+            output_rows += 1;
+        }
+        iter.next_all_version();
+    }
+    if builder.is_empty() {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(builder.estimated_size());
+    let res = builder.finish(0, &mut buf)?;
+    Ok(Some((
+        buf.into(),
+        res.smallest,
+        res.biggest,
+        res.meta_offset,
+        output_rows,
+    )))
 }
 
 async fn compact_truncate_ts_for_columnar(
@@ -5690,7 +5852,6 @@ async fn compact_trim_over_bound(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
 
@@ -5700,14 +5861,16 @@ async fn compact_trim_over_bound(
         delete.set_cf(cf);
         deletes.push(delete);
 
-        let (data, smallest, biggest, meta_offset) = if level == 0 {
+        let (data, smallest, biggest, meta_offset, output_rows) = if level == 0 {
+            let mut output_rows = 0;
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
-            let mut builder = L0Builder::new(
+            let mut builder = L0Builder::new_with_format(
+                req.block_format,
                 new_id,
                 block_size,
                 t.snap_version(),
@@ -5733,37 +5896,41 @@ async fn compact_trim_over_bound(
                 continue;
             }
             let (mut l0_create, data) = builder.finish()?;
-            (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
+            (
+                data,
+                l0_create.take_smallest(),
+                l0_create.take_biggest(),
+                0,
+                output_rows,
+            )
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
             stats.input_rows_from_sst += t.entries as u64;
-            let mut builder = sstable::Builder::new(
-                new_id,
-                block_size,
-                t.compression_type(),
-                compression_lvl,
-                checksum_tp,
-                ctx.encryption_key.clone(),
-            );
-            let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
-            while iter.valid() {
-                let key = iter.key();
-                if key >= req.inner_end() {
-                    break;
-                }
-                builder.add(key, &iter.value(), None)?;
-                output_rows += 1;
-                iter.next_all_version();
-            }
-            if builder.is_empty() {
+            let build_result = if cf as usize == WRITE_CF {
+                build_trim_over_bound_sst(
+                    ctx,
+                    &t,
+                    new_id,
+                    block_size,
+                    compression_lvl,
+                    req.block_format,
+                )?
+            } else {
+                build_trim_over_bound_sst(
+                    ctx,
+                    &t,
+                    new_id,
+                    block_size,
+                    compression_lvl,
+                    sstable::BlockFormat::BlockV1,
+                )?
+            };
+            let Some(build_result) = build_result else {
                 continue;
-            }
-            let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf)?;
-            (buf.into(), res.smallest, res.biggest, res.meta_offset)
+            };
+            build_result
         };
         stats.output_compressed_from_sst += data.len() as u64;
         stats.output_rows_from_sst += output_rows;
@@ -5793,6 +5960,49 @@ async fn compact_trim_over_bound(
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
     Ok(table_change)
+}
+
+fn build_trim_over_bound_sst(
+    ctx: &CompactionCtx,
+    table: &SsTable,
+    new_id: u64,
+    block_size: usize,
+    compression_lvl: i32,
+    block_format: sstable::BlockFormat,
+) -> Result<Option<(Bytes, Vec<u8>, Vec<u8>, u32, u64)>> {
+    let mut builder = FormatBuilder::new(
+        block_format,
+        new_id,
+        block_size,
+        table.compression_type(),
+        compression_lvl,
+        ctx.checksum_type,
+        ctx.encryption_key.clone(),
+    );
+    let mut output_rows = 0;
+    let mut iter = table.new_iterator(false, false);
+    iter.seek(ctx.req.inner_start());
+    while iter.valid() {
+        let key = iter.key();
+        if key >= ctx.req.inner_end() {
+            break;
+        }
+        builder.add(key, &iter.value(), None)?;
+        output_rows += 1;
+        iter.next_all_version();
+    }
+    if builder.is_empty() {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(builder.estimated_size());
+    let res = builder.finish(0, &mut buf)?;
+    Ok(Some((
+        buf.into(),
+        res.smallest,
+        res.biggest,
+        res.meta_offset,
+        output_rows,
+    )))
 }
 
 async fn compact_trim_over_bound_for_columnar(
@@ -5994,29 +6204,18 @@ fn persist_sst(
     id: u64,
     cf: usize,
     target_lvl: u32,
-    builder: &mut sstable::Builder,
+    builder: &mut FormatBuilder,
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
     output_compressed_bytes: &mut u64,
-) {
+) -> Result<()> {
     let mut buf = Vec::with_capacity(builder.estimated_size());
-    let res = match builder.finish(0, &mut buf) {
-        Ok(res) => res,
-        Err(err) => {
-            let err_msg = format!(
-                "persist_sst build failed: id={}, cf={}, level={}: {}",
-                id, cf, target_lvl, err
-            );
-            fs.get_runtime().spawn(async move {
-                let _ = tx
-                    .send(Err(dfs::Error::Other(err_msg)))
-                    .await
-                    .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
-            });
-            return;
-        }
-    };
+    let res = builder.finish(0, &mut buf).map_err(|err| {
+        table::Error::Other(format!(
+            "persist_sst build failed: id={id}, cf={cf}, level={target_lvl}: {err}"
+        ))
+    })?;
     *output_compressed_bytes += buf.len() as u64;
     let tbl_create = new_table_create_pb(
         id,
@@ -6039,6 +6238,7 @@ fn persist_sst(
             .await
             .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
     });
+    Ok(())
 }
 
 fn persist_blob_table(
@@ -6292,6 +6492,11 @@ async fn compact_for_cf(
     id_allocator: &mut LocalIdAllocator,
     stats: &mut CompactionFileStats,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
+    let block_format = if cf == WRITE_CF {
+        ctx.req.block_format
+    } else {
+        sstable::BlockFormat::BlockV1
+    };
     let shard_id = ctx.req.shard_id;
     let start = ctx.req.inner_start();
     let end = ctx.req.inner_end();
@@ -6301,7 +6506,8 @@ async fn compact_for_cf(
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cur_sst_id = id_allocator.alloc_id().await?;
 
-    let mut sst_builder = sstable::Builder::new(
+    let mut sst_builder = FormatBuilder::new(
+        block_format,
         cur_sst_id,
         sst_config.block_size,
         sst_config.compression_tps[target_lvl as usize - 1],
@@ -6377,7 +6583,7 @@ async fn compact_for_cf(
                         fs.clone(),
                         opts,
                         &mut output_compressed_bytes,
-                    );
+                    )?;
                     cur_sst_id = id_allocator.alloc_id().await?;
                     sst_builder.reset(cur_sst_id);
                 }
@@ -6544,7 +6750,7 @@ async fn compact_for_cf(
             fs.clone(),
             opts,
             &mut output_compressed_bytes,
-        );
+        )?;
     }
     if let Some((_, bt_builder)) = &mut blob_table_builder {
         if !bt_builder.is_empty() {
@@ -8754,7 +8960,6 @@ impl CompactRunner {
                     .inc();
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
-                self.schedule_pending_compaction();
                 false
             }
             Some(Err(FallbackLocalCompactorDisabled)) => {
@@ -8782,7 +8987,6 @@ impl CompactRunner {
                         self.engine.refresh_shard_states(&shard);
                     }
                 }
-                self.schedule_pending_compaction();
                 true
             }
             Some(Err(e)) => {
@@ -8803,7 +9007,6 @@ impl CompactRunner {
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     self.engine.refresh_shard_states(&shard);
                 }
-                self.schedule_pending_compaction();
                 true
             }
         };
@@ -8813,6 +9016,9 @@ impl CompactRunner {
                 store_bool(&shard.compacting, false);
             }
         }
+        // Every result above released the finished running slot. A retry may
+        // occupy it again; otherwise let a queued shard make progress.
+        self.schedule_pending_compaction();
     }
 
     fn compaction_applied(&mut self, id_ver: IdVer) {
@@ -8909,6 +9115,10 @@ impl CompactRunner {
 fn is_compaction_blocked(keyspace_id: u32) -> bool {
     recovery::is_in_recovery_mode() && !recovery::in_white_list(keyspace_id)
 }
+
+#[cfg(test)]
+#[path = "tests/compact_runner.rs"]
+mod compact_runner_tests;
 
 #[cfg(test)]
 mod tests {
