@@ -18,7 +18,10 @@ use grpcio::{CallOption, Channel, ChannelBuilder, Environment};
 use hyper::{Body, Client, Request};
 use kvproto::{
     brpb::{S3, StorageBackend},
-    import_sstpb::{ImportSstClient, RestoreRegionRequest, RestoreRegionSource, RewriteRule},
+    import_sstpb::{
+        DownloadRequest, DownloadRequestType, ImportSstClient, MultiIngestRequest,
+        RestoreRegionRequest, RestoreRegionSource, RewriteRule, SstMeta,
+    },
     kvrpcpb::{ApiVersion, Context, GetRequest, ScanRequest, SplitRegionRequest},
     pdpb::{GetRegionRequest, GetRegionResponse, GetStoreRequest, PdClient, RequestHeader},
     tikvpb::TikvClient,
@@ -172,6 +175,110 @@ impl ComposeClient {
         );
     }
 
+    fn legacy_download_and_ingest(
+        &self,
+        fixture: &RestoreRegionRequest,
+        start: &[u8],
+        end: &[u8],
+        round: usize,
+    ) -> Vec<Uuid> {
+        let region = self.ready_region(start, end);
+        let mut metas = Vec::new();
+        let mut uuids = Vec::new();
+        for source in fixture.get_sources() {
+            // BR allocates a fresh SST UUID when rebuilding Download requests.
+            // All peers receive the same UUID for this file within one round.
+            let uuid = Uuid::new_v4();
+            uuids.push(uuid);
+            let mut meta = SstMeta::default();
+            meta.set_uuid(uuid.as_bytes().to_vec());
+            meta.set_region_id(region.get_region().get_id());
+            meta.set_region_epoch(region.get_region().get_region_epoch().clone());
+            meta.set_api_version(ApiVersion::V2);
+            meta.set_cf_name(source.get_cf().to_owned());
+            meta.set_length(source.get_length());
+            meta.mut_range().set_start(start.to_vec());
+            meta.mut_range().set_end(end.to_vec());
+            meta.set_end_key_exclusive(true);
+            let mut download = DownloadRequest::default();
+            download.set_request_type(DownloadRequestType::Keyspace);
+            download.set_storage_backend(fixture.get_storage_backend().clone());
+            download.set_name(source.get_name().to_owned());
+            download.set_rewrite_rule(source.get_rewrite_rule().clone());
+            download.set_sst(meta.clone());
+            let mut downloaded_meta = None;
+            for peer in region.get_region().get_peers() {
+                let response = ImportSstClient::new(self.channel(peer.get_store_id()))
+                    .download_opt(&download, call_option())
+                    .expect("legacy Download transport failed");
+                assert!(
+                    !response.has_error(),
+                    "legacy Download failed: {:?}",
+                    response
+                );
+                assert!(
+                    !response.get_is_empty(),
+                    "legacy fixture unexpectedly cropped to empty"
+                );
+                // Keyspace Download accepts logical bounds/prefixes, but returns
+                // encoded MVCC bounds. BR truncates their timestamps for ingest.
+                let mut result = meta.clone();
+                result.mut_range().set_start(
+                    Key::from_encoded(response.get_range().get_start().to_vec())
+                        .truncate_ts()
+                        .unwrap()
+                        .into_encoded(),
+                );
+                result.mut_range().set_end(
+                    Key::from_encoded(response.get_range().get_end().to_vec())
+                        .truncate_ts()
+                        .unwrap()
+                        .into_encoded(),
+                );
+                // DownloadResponse reports an inclusive last key.
+                result.set_end_key_exclusive(false);
+                if let Some(previous) = &downloaded_meta {
+                    assert_eq!(previous, &result, "peers downloaded different SST bounds");
+                } else {
+                    downloaded_meta = Some(result);
+                }
+                eprintln!(
+                    "legacy Download succeeded: round={} region={} store={} cf={} uuid={}",
+                    round,
+                    region.get_region().get_id(),
+                    peer.get_store_id(),
+                    source.get_cf(),
+                    uuid.to_simple(),
+                );
+            }
+            metas.push(downloaded_meta.unwrap());
+        }
+        let current = self.ready_region(start, end);
+        assert_eq!(
+            current.get_region(),
+            region.get_region(),
+            "Region changed during Download"
+        );
+        let mut ingest = MultiIngestRequest::default();
+        ingest.set_context(Self::context(&current));
+        ingest.set_ssts(metas.into());
+        let response = ImportSstClient::new(self.channel(current.get_leader().get_store_id()))
+            .multi_ingest_opt(&ingest, call_option())
+            .expect("legacy MultiIngest transport failed");
+        assert!(
+            !response.has_error(),
+            "legacy MultiIngest failed: {:?}",
+            response
+        );
+        eprintln!(
+            "legacy MultiIngest succeeded: round={} region={} leader_store={}",
+            round,
+            current.get_region().get_id(),
+            current.get_leader().get_store_id(),
+        );
+        uuids
+    }
+
     fn assert_value(&self, key: &[u8], expected: Option<&[u8]>, version: u64) {
         let region = self.region(key);
         let mut request = GetRequest::default();
@@ -271,6 +378,7 @@ impl ComposeClient {
 enum Scenario {
     NormalAndEmpty,
     Retry,
+    LegacyRedownload,
 }
 
 #[test]
@@ -287,6 +395,14 @@ fn test_classic_restore_region_compose_retry() {
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(run_compose(Scenario::Retry));
+}
+
+#[test]
+#[ignore]
+fn test_classic_restore_legacy_redownload_compose() {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run_compose(Scenario::LegacyRedownload));
 }
 
 async fn run_compose(scenario: Scenario) {
@@ -399,6 +515,21 @@ async fn run_compose(scenario: Scenario) {
     let region = cluster.ready_region(&start, &end);
     cluster.assert_rows(&start, &end, &[], read_ts);
     cluster.assert_rows(&empty_start, &empty_end, &[], read_ts);
+    if matches!(scenario, Scenario::LegacyRedownload) {
+        let first_ids = cluster.legacy_download_and_ingest(&request, &start, &end, 1);
+        cluster.assert_rows(&start, &end, &expected, read_ts);
+        for suffix in [b"a", b"t", b"z"] {
+            cluster.assert_value(&target_key(suffix), None, read_ts);
+        }
+        eprintln!("legacy first-round data verified: commit_ts={}", commit_ts);
+        // Reuse the identical backup objects, rewrite rules and MVCC timestamps;
+        // only the per-file Download UUIDs are rebuilt for this second attempt.
+        let second_ids = cluster.legacy_download_and_ingest(&request, &start, &end, 2);
+        assert!(first_ids.iter().all(|id| !second_ids.contains(id)));
+        cluster.assert_rows(&start, &end, &expected, read_ts);
+        eprintln!("legacy redownload data verified: commit_ts={}", commit_ts);
+        return;
+    }
     cluster.restore(&mut request, &start, &end);
     cluster.assert_rows(&start, &end, &expected, read_ts);
     for suffix in [b"a", b"t", b"z"] {
