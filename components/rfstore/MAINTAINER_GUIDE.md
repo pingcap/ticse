@@ -1034,6 +1034,12 @@ Region-orchestrated Classic Restore protocol.
   names, cipher material, and key bounds. Protocol errors retain only a stable
   category and fixed safe text; dependency error strings must not cross this
   boundary.
+- `classic_restore::build_ingest_change_set` consumes a protocol-validated
+  Worker result and moves its descriptors into an ordinary `IngestFiles`
+  ChangeSet, including an explicit empty operation for zero output. The caller
+  owns Region authority checks; the adapter performs no IO or proposal and
+  adds no ingest identity. Existing `on_ingest_files` selects live ingest levels,
+  and replica preparation continues to follow the Region's storage class.
 
 Why blacklist exists.
 - Recovery sometimes needs to skip corrupted or irrelevant ranges.
