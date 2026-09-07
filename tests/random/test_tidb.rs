@@ -913,6 +913,7 @@ pub(crate) async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 pub(crate) async fn check_and_stop_components(tc: &TidbCluster) {
     tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
     tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+    close_all_tidb_pools().await;
     tc.tidb.stop_all(); // To stop background tasks.
     if let Some(tiflash) = tc.tiflash.as_ref() {
         tiflash.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
@@ -1061,22 +1062,36 @@ async fn connect_tidb_impl(
         .unwrap()
 }
 
+lazy_static::lazy_static! {
+    static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
+}
+
 pub(crate) async fn connect_tidb_opts(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
     tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
-    lazy_static::lazy_static! {
-        static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
-    }
-
     match POOLS.entry(keyspace_id) {
         DashMapEntry::Occupied(entry) => entry.get().clone(),
         DashMapEntry::Vacant(entry) => {
             let pool = connect_tidb_impl(tc, keyspace_manager, keyspace_id, tidb_opts).await;
             entry.insert(pool.clone());
             pool
+        }
+    }
+}
+
+/// Closes and removes all cached TiDB pools, so a later TiDB shutdown has no
+/// client connections to drain and exits before the supervisor's stop
+/// timeout. A later `connect_tidb*` call creates a fresh pool instead of
+/// failing on a closed one. Call this only once all TiDB traffic is done;
+/// a concurrent `connect_tidb*` may race and insert a pool that stays open.
+pub(crate) async fn close_all_tidb_pools() {
+    let keyspace_ids = POOLS.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+    for keyspace_id in keyspace_ids {
+        if let Some((_, pool)) = POOLS.remove(&keyspace_id) {
+            pool.close().await;
         }
     }
 }
