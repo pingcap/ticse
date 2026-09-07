@@ -302,9 +302,10 @@ impl PdServers {
         let (_, handle) = children.remove(&idx).unwrap();
         // pd-server and the TSO service both exit 0 on SIGTERM
         // (release-8.5-keyspace), so any stop error is a real failure.
+        let process_name = handle.process_name().to_owned();
         handle
             .stop_and_join(StopReason::Destroy)
-            .unwrap_or_else(|e| panic!("stop pd-{} failed: {}", idx, e));
+            .unwrap_or_else(|e| panic!("stop {} failed: {}", process_name, e));
     }
 
     pub async fn restart_tso_svc(&self, idx: u16, stop_dur: Duration, healthy_timeout: Duration) {
@@ -507,10 +508,13 @@ impl TidbServers {
         if !options.gc_lifetime.is_empty() {
             spec.add_env("HACK_GC_LIFE_TIME", &options.gc_lifetime);
         }
-        // tidb-server drains client connections for up to 15s on SIGTERM
-        // (gracefulCloseConnectionsTimeout in cmd/tidb-server/main.go), plus
-        // domain/storage cleanup.
-        spec.config_mut().stop_timeout = Duration::from_secs(30);
+        // tidb-server drains client connections on SIGTERM
+        // (gracefulCloseConnectionsTimeout in cmd/tidb-server/main.go); if the
+        // drain does not finish in time the supervisor escalates to SIGKILL.
+        // `stop` tolerates that forced kill, so stop-path failures are
+        // returned to the caller instead of panicking the watcher thread.
+        spec.config_mut().stop_timeout = Duration::from_secs(10);
+        spec.config_mut().panic_on_stop_failure = false;
         let handle =
             spawn_supervisor(spec).unwrap_or_else(|e| panic!("start tidb-{} failed: {}", idx, e));
         let old = self.children.insert(idx, handle);

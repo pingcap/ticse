@@ -143,6 +143,9 @@ const DFS_LOAD_MEMORY_USAGE: u64 = 256 * 1024 * 1024; // 256MB
 #[test]
 fn test_random_with_tidb() {
     init_logger();
+    let temp_dir = std::env::temp_dir();
+    tikv_util::set_panic_hook(false, temp_dir.to_str().unwrap()); // To prevent temp dirs from being dropped on error.
+
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

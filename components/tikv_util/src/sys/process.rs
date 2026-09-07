@@ -49,6 +49,13 @@ pub struct ChildSupervisorConfig {
     pub stop_timeout: Duration,
     /// How long the watcher waits for reaping after a forced `SIGKILL`.
     pub force_kill_reap_timeout: Duration,
+    /// Whether the watcher thread panics after a stop failure has been
+    /// reported to the caller through the reply channel. Keep it `true` for
+    /// fail-fast behavior; set it to `false` when the caller handles stop
+    /// failures itself, e.g. best-effort teardown that tolerates a forced
+    /// `SIGKILL` after `stop_timeout`. Failures that cannot be reported to
+    /// anyone (e.g. an unexpected exit while running) always panic.
+    pub panic_on_stop_failure: bool,
 }
 
 impl Default for ChildSupervisorConfig {
@@ -58,6 +65,7 @@ impl Default for ChildSupervisorConfig {
             stop_poll_interval: STOP_POLL_INTERVAL,
             stop_timeout: STOP_TIMEOUT,
             force_kill_reap_timeout: FORCE_KILL_REAP_TIMEOUT,
+            panic_on_stop_failure: true,
         }
     }
 }
@@ -295,7 +303,10 @@ enum SupervisorCmd {
 /// A synchronous control handle for a watcher thread that owns a child process.
 ///
 /// After `spawn_supervisor()` succeeds, later supervisor failures are surfaced
-/// by panicking in the watcher thread with a formatted [`ProcessFailure`].
+/// by panicking in the watcher thread with a formatted [`ProcessFailure`],
+/// unless the failure was already reported through a stop reply and the
+/// child was configured with
+/// [`ChildSupervisorConfig::panic_on_stop_failure`] = `false`.
 /// Callers that need fail-fast behavior should install
 /// `crate::set_panic_hook(false, ...)` before spawning the supervisor;
 /// otherwise the original failure may later appear only as
@@ -424,6 +435,11 @@ impl ChildSupervisor {
                     let send_res = self.send_reply(reply, res.clone(), "sending stop reply");
                     match (res, send_res) {
                         (Ok(()), Ok(())) => return Ok(()),
+                        // The caller received the failure and decides how to
+                        // handle it, so the watcher exits normally.
+                        (Err(_), Ok(())) if !self.spawn_spec.config.panic_on_stop_failure => {
+                            return Ok(());
+                        }
                         (Err(err), _) => return Err(err),
                         (Ok(()), Err(err)) => return Err(err),
                     }
@@ -503,6 +519,14 @@ impl ChildSupervisor {
             {
                 Some(status) => return self.validate_stop_exit(reason, status),
                 None if Instant::now() >= deadline => {
+                    warn!(
+                        "graceful stop timed out; sending SIGKILL";
+                        "owner" => self.spawn_spec.owner,
+                        "process" => &self.spawn_spec.process_name,
+                        "pid" => self.child.id(),
+                        "reason" => %reason,
+                        "timeout" => ?self.spawn_spec.config.stop_timeout,
+                    );
                     self.force_kill_and_reap_best_effort();
                     return Err(self.failure(ProcessFailureKind::StopTimeout {
                         reason,
@@ -590,8 +614,10 @@ impl ChildSupervisor {
 /// Any unexpected child exit is reported as a supervisor failure.
 ///
 /// After startup, supervisor failures panic in the watcher thread instead of
-/// being returned through [`ChildSupervisorHandle`]. Callers that need those
-/// failures to terminate the process immediately should install
+/// being returned through [`ChildSupervisorHandle`], except stop failures
+/// reported through the stop reply when the child is configured with
+/// [`ChildSupervisorConfig::panic_on_stop_failure`] = `false`. Callers that
+/// need those failures to terminate the process immediately should install
 /// `crate::set_panic_hook(false, ...)` before spawning the supervisor.
 ///
 /// On Linux, the child is configured with `PR_SET_PDEATHSIG=SIGKILL` so it
@@ -751,6 +777,7 @@ mod tests {
             stop_poll_interval: Duration::from_millis(10),
             stop_timeout: Duration::from_secs(1),
             force_kill_reap_timeout: Duration::from_secs(1),
+            panic_on_stop_failure: true,
         };
         spec
     }
@@ -1048,6 +1075,59 @@ mod tests {
             log_file: PathBuf::from("/tmp/rep-pd.log"),
             pid: Arc::new(AtomicU32::new(42)),
         };
+        let err = handle.join().unwrap_err();
+        assert_eq!(
+            err.failure,
+            ProcessFailureKind::JoinFailed {
+                op: "joining watcher thread",
+            }
+        );
+    }
+
+    #[test]
+    fn test_stop_failure_reported_to_caller_does_not_panic_watcher_when_disabled() {
+        let dir = tempfile::Builder::new()
+            .prefix("rep-local-provider-stop-")
+            .tempdir()
+            .unwrap();
+        let ready_file = dir.path().join("rep-tidb.ready");
+        let mut spec = test_spawn_spec("rep-tidb", &ignore_term_script(&ready_file), &dir);
+        spec.config_mut().panic_on_stop_failure = false;
+        let handle = spawn_supervisor(spec).unwrap();
+        wait_for_path(&ready_file, Duration::from_secs(1));
+
+        let err = handle.request_stop(StopReason::Destroy).unwrap_err();
+        assert_eq!(
+            err.failure,
+            ProcessFailureKind::StopTimeout {
+                reason: StopReason::Destroy,
+                timeout: Duration::from_secs(1),
+            }
+        );
+        // The watcher delivered the failure through the reply channel and
+        // exited normally, so joining it succeeds.
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_stop_failure_reported_to_caller_panics_watcher_by_default() {
+        let dir = tempfile::Builder::new()
+            .prefix("rep-local-provider-stop-")
+            .tempdir()
+            .unwrap();
+        let ready_file = dir.path().join("rep-tidb.ready");
+        let spec = test_spawn_spec("rep-tidb", &ignore_term_script(&ready_file), &dir);
+        let handle = spawn_supervisor(spec).unwrap();
+        wait_for_path(&ready_file, Duration::from_secs(1));
+
+        let err = handle.request_stop(StopReason::Destroy).unwrap_err();
+        assert_eq!(
+            err.failure,
+            ProcessFailureKind::StopTimeout {
+                reason: StopReason::Destroy,
+                timeout: Duration::from_secs(1),
+            }
+        );
         let err = handle.join().unwrap_err();
         assert_eq!(
             err.failure,
