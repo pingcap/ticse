@@ -419,6 +419,17 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   are duplicate delivery and are skipped, the exact next index is consumed,
   and a greater selected index fails as a hole. Completion also verifies that
   every Region reached its exported index.
+- A dedicated loader reads and decodes files in archive order, moving entries
+  into fixed replay groups with one context per group. Sorted Region IDs are
+  assigned round-robin to at most `RECOVERY_CONCURRENCY` groups (at least one).
+  Each group's Tokio FIFO holds one pending data-file batch; this bounds queued
+  batches, not bytes or KVEngine memory. Files need no global replay barrier.
+  Each replay invocation owns an isolated Tokio blocking pool with one slot per
+  replay group plus one for the loader; the coordinator occupies no pool slot.
+  DFS listing/reads and queue sends use the existing DFS runtime. Errors close a
+  Tokio watch channel to cancel loading and wake replay receives. All tasks are
+  joined before replay returns, including on failure. Replay planning, segment
+  loading, and pool orchestration live in `src/committed_log/replay.rs`.
 - Manifest construction validates only that the selected Region states form one
   exact, gap-free tree covering the keyspace. It must not read segments or add
   per-Region content preflight checks unless a concrete end-to-end failure can
