@@ -1868,17 +1868,12 @@ impl ShardMeta {
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
 
-        let merged_range = if self.range.outer_end == source.range.outer_start {
-            ShardRange::from_bytes(
-                self.range.outer_start.clone(),
-                source.range.outer_end.clone(),
-            )
-        } else {
-            ShardRange::from_bytes(
-                source.range.outer_start.clone(),
-                self.range.outer_end.clone(),
-            )
-        };
+        let merged_range = ShardRange::from_merged_adjacent(
+            self.range.outer_start.clone(),
+            self.range.outer_end.clone(),
+            source.range.outer_start.clone(),
+            source.range.outer_end.clone(),
+        );
 
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
@@ -4147,6 +4142,17 @@ mod tests {
 
         assert!(keyspace_target.range.outer_start.is_empty());
         assert_eq!(keyspace_target.range.keyspace_id, 0);
+
+        let mut last_source = ShardMeta::default();
+        last_source.range = ShardRange::new(&keyspace_101, &[]);
+        let mut left_target = ShardMeta::default();
+        left_target.range = ShardRange::new(&keyspace_100, &keyspace_101);
+
+        left_target.commit_merge(&last_source, 1);
+
+        assert_eq!(left_target.range.outer_start, keyspace_100);
+        assert!(left_target.range.outer_end.is_empty());
+        assert_eq!(left_target.range.keyspace_id, 100);
     }
 
     fn new_shard_meta_for_range(

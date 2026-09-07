@@ -1336,7 +1336,9 @@ Why:
 
 - Merge combines source and target shard data and properties.
 - Data can be cleared for source or target when keyspace boundaries differ.
-- Range bounds are updated to cover both shards.
+- Range bounds are rebuilt from the two adjacent outer ranges so `keyspace_id`
+  follows the merged start. An empty exclusive end is unbounded and must be
+  preserved; byte-wise `max` would shrink it.
 - Base version is advanced to be higher than both source and target.
 
 Why:

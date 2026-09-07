@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cmp::{max, min},
+    cmp::max,
     collections::HashMap,
     iter::Iterator,
     sync::{
@@ -487,15 +487,11 @@ impl Engine {
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_snap.outer_start, &old_shard.outer_start);
 
-        let merged_range = ShardRange::from_bytes(
-            min(
-                old_shard.outer_start.clone(),
-                source_snap.outer_start.clone().into(),
-            ),
-            max(
-                old_shard.outer_end.clone(),
-                source_snap.outer_end.clone().into(),
-            ),
+        let merged_range = ShardRange::from_merged_adjacent(
+            old_shard.outer_start.clone(),
+            old_shard.outer_end.clone(),
+            source_snap.outer_start.clone().into(),
+            source_snap.outer_end.clone().into(),
         );
 
         if clear_target {

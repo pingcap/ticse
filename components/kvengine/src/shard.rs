@@ -4983,6 +4983,23 @@ impl ShardRange {
         }
     }
 
+    /// Builds the outer range of two adjacent shards.
+    ///
+    /// An empty exclusive end is unbounded and must be kept as empty. Byte-wise
+    /// `max` would treat it as the smallest key and shrink the merged range.
+    pub(crate) fn from_merged_adjacent(
+        a_start: Bytes,
+        a_end: Bytes,
+        b_start: Bytes,
+        b_end: Bytes,
+    ) -> Self {
+        if a_end.as_ref() == b_start.as_ref() {
+            Self::from_bytes(a_start, b_end)
+        } else {
+            Self::from_bytes(b_start, a_end)
+        }
+    }
+
     /// Returns the keyspace ID at the exclusive end, attributing an exact
     /// non-zero keyspace boundary to the preceding keyspace.
     pub fn get_end_keyspace_id(&self) -> u32 {
@@ -5044,6 +5061,31 @@ mod tests {
     use protobuf::Message;
 
     use super::*;
+
+    #[test]
+    fn test_from_merged_adjacent_preserves_empty_end() {
+        let left_start = Bytes::from_static(b"a");
+        let boundary = Bytes::from_static(b"b");
+        let empty_end = Bytes::new();
+
+        let merged = ShardRange::from_merged_adjacent(
+            left_start.clone(),
+            boundary.clone(),
+            boundary.clone(),
+            empty_end.clone(),
+        );
+        assert_eq!(merged.outer_start, left_start);
+        assert!(merged.outer_end.is_empty());
+
+        let merged = ShardRange::from_merged_adjacent(
+            boundary.clone(),
+            empty_end.clone(),
+            left_start.clone(),
+            boundary.clone(),
+        );
+        assert_eq!(merged.outer_start, left_start);
+        assert!(merged.outer_end.is_empty());
+    }
 
     #[test]
     fn test_del_prefixes() {
