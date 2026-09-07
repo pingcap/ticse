@@ -37,8 +37,6 @@ use crate::{
 
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
-    /// Keeps local storage-class work visible until it is applied or discarded.
-    pub storage_class_transition_guard: Option<StorageClassTransitionGuard>,
     pub l0_tables: HashMap<u64, L0Table>,
     pub ln_tables: HashMap<u64, SsTable>,
     pub blob_tables: HashMap<u64, BlobTable>,
@@ -109,7 +107,6 @@ impl ChangeSet {
     pub fn new(change_set: kvenginepb::ChangeSet) -> Self {
         Self {
             change_set,
-            storage_class_transition_guard: None,
             l0_tables: HashMap::new(),
             ln_tables: HashMap::new(),
             blob_tables: HashMap::new(),

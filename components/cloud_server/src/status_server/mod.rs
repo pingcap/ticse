@@ -886,7 +886,7 @@ impl StatusServer {
     // URI: /kvengine/storage_class_status
     // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD
     // Collect local replicas whose immediate tier matches the target and which
-    // have no known unfinished storage-class conversion.
+    // have no pending or transiting entry in the schema worker.
     fn collect_storage_class_status(
         req: Request<Body>,
         ctx: &StatusContext,

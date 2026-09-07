@@ -25,7 +25,6 @@ mod test_remote_coprocessor;
 mod test_rfengine;
 mod test_rfstore_online_config;
 mod test_split_region;
-mod test_storage_class;
 mod test_transaction;
 mod test_trim_over_bound;
 

@@ -1139,7 +1139,7 @@ Storage engine operations.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the
-  requested target and which have no known unfinished storage-class conversion.
+  target and which have no pending or transiting entry in the schema worker.
   Lifecycle rules govern future file transitions and do not affect the requested
   immediate tier.
 

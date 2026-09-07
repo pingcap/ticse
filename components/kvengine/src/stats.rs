@@ -221,7 +221,7 @@ pub struct ColumnarStatusResp {
 #[serde(rename_all = "kebab-case")]
 pub struct StorageClassStatusResp {
     /// Local replicas whose applied immediate tier matches the requested
-    /// target and which have no known unfinished storage-class work.
+    /// target and have no pending or transiting entry in the schema worker.
     pub ready: u64,
     /// Local replicas that overlap the physical table range.
     pub total: u64,
@@ -560,13 +560,13 @@ impl super::Engine {
         for shard_id in shard_ids {
             if let Some(shard) = self.get_shard(shard_id) {
                 // `active` controls leader-only background work. Followers
-                // still contribute their applied tier and unfinished work.
+                // still contribute their applied tier.
                 if shard.keyspace_id != keyspace_id || !shard.overlap_bound(table_bound) {
                     continue;
                 }
                 resp.total += 1;
                 let pending_ops = shard.pending_ops.read().unwrap();
-                if pending_ops.storage_class_transitions != 0 {
+                if pending_ops.storage_class_transition_pending {
                     continue;
                 }
                 let applied_tier = pending_ops.storage_class_spec.default_tier;
@@ -1572,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_storage_class_status_waits_for_work_and_uses_immediate_tier() {
+    fn test_collect_storage_class_status_uses_worker_state_and_immediate_tier() {
         let (engine, _) = new_test_engine_api_v2();
         let table_id = 42;
         let ia_spec = StorageClassSpec::from(StorageClass::Ia);
@@ -1586,22 +1586,19 @@ mod tests {
         assert_eq!(status.ready, 1);
         assert_eq!(status.total, 1);
 
-        // An old matching tier is not ready while a conversion is outstanding.
-        let schema_work = shard.track_storage_class_transition();
-        let apply_work = shard.track_storage_class_transition();
+        // An old matching tier is not ready while the worker tracks a conversion.
+        shard.set_storage_class_transition_pending(true);
         let status = collect(StorageClass::Standard);
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
-        // Finishing the schema task must not hide a still-pending apply task.
-        drop(schema_work);
-        assert_eq!(collect(StorageClass::Standard).ready, 0);
+        // Applying the target still waits for the worker to observe completion.
         shard.set_property(STORAGE_CLASS_KEY, &ia_spec.marshal());
         let status = collect(StorageClass::Ia);
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
-        drop(apply_work);
+        shard.set_storage_class_transition_pending(false);
         let status = collect(StorageClass::Ia);
         assert_eq!(status.ready, 1);
         assert_eq!(status.total, 1);
@@ -1642,20 +1639,5 @@ mod tests {
         let status = collect(StorageClass::Standard);
         assert_eq!(status.ready, 1);
         assert_eq!(status.total, 1);
-    }
-
-    #[test]
-    fn test_collect_storage_class_status_recovers_after_discarded_work() {
-        let (engine, _) = new_test_engine_api_v2();
-        let shard = engine.get_shard(1).unwrap();
-        let work = shard.track_storage_class_transition();
-        let status =
-            engine.collect_storage_class_status(KEYSPACE_ID, 42, StorageClass::Standard, vec![1]);
-        assert_eq!((status.ready, status.total), (0, 1));
-
-        drop(work);
-        let status =
-            engine.collect_storage_class_status(KEYSPACE_ID, 42, StorageClass::Standard, vec![1]);
-        assert_eq!((status.ready, status.total), (1, 1));
     }
 }

@@ -2479,7 +2479,6 @@ impl Peer {
             ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
                 cs: change_set,
-                storage_class_transition_guard: None,
                 encryption_state: self.encryption_state.clone(),
                 reload_snap: None,
                 prepare_type: FilePrepareType::Local {
@@ -2991,18 +2990,8 @@ impl PreprocessRef<'_> {
             }
         }
 
-        // Track accepted storage-class work before it enters the apply queue,
-        // including on followers. The guard follows preparation through apply.
-        let storage_class_transition_guard = if cs.get_property_key() == STORAGE_CLASS_KEY {
-            ctx.kv()
-                .and_then(|kv| kv.get_shard(cs.shard_id))
-                .map(|shard| shard.track_storage_class_transition())
-        } else {
-            None
-        };
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            storage_class_transition_guard,
             encryption_state: self.encryption_state.clone(),
             reload_snap,
             prepare_type,

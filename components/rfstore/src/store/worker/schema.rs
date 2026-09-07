@@ -9,7 +9,7 @@ use std::{
 };
 
 use kvengine::{
-    STORAGE_CLASS_KEY, SchemaFileMeta, Shard, ShardMeta, StorageClassTransitionGuard,
+    STORAGE_CLASS_KEY, SchemaFileMeta, Shard, ShardMeta,
     metrics::{
         ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED,
         ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT,
@@ -37,7 +37,6 @@ pub enum SchemaTask {
     StorageClass {
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
-        transition_guard: StorageClassTransitionGuard,
     },
     StorageClassTransitionApplied {
         region_id: u64,
@@ -53,7 +52,6 @@ impl Display for SchemaTask {
             SchemaTask::StorageClass {
                 ref region,
                 ref schema_meta,
-                ..
             } => {
                 write!(
                     f,
@@ -90,7 +88,6 @@ const STORAGE_CLASS_TRANSITION_STUCK_CHECK_INTERVAL: Duration = Duration::from_s
 struct StorageClassTransitingRegion {
     tag: PeerTag,
     shard: Arc<Shard>,
-    _transition_guard: StorageClassTransitionGuard,
     target_sc_spec: StorageClassSpec,
     schema_version: i64,
     can_transit_to_other_sc: bool,
@@ -101,7 +98,7 @@ struct StorageClassTransitingRegion {
 struct StorageClassPendingRegion {
     region: Region,
     schema_meta: SchemaFileMeta,
-    _transition_guard: StorageClassTransitionGuard,
+    shard: Arc<Shard>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,13 +125,7 @@ impl Runnable for SchemaRunner {
             SchemaTask::StorageClass {
                 region,
                 schema_meta,
-                transition_guard,
-            } => {
-                self.handle_storage_class(region, schema_meta);
-                // Retain queued-task ownership until pending or transiting work
-                // has acquired its own guard.
-                drop(transition_guard);
-            }
+            } => self.handle_storage_class(region, schema_meta),
             SchemaTask::StorageClassTransitionApplied { region_id } => {
                 self.handle_storage_class_transition_applied(region_id)
             }
@@ -157,6 +148,12 @@ impl RunnableWithTimer for SchemaRunner {
 
 impl Drop for SchemaRunner {
     fn drop(&mut self) {
+        for region in self.storage_class_transiting_regions.values() {
+            region.shard.set_storage_class_transition_pending(false);
+        }
+        for region in self.storage_class_pending_regions.values() {
+            region.shard.set_storage_class_transition_pending(false);
+        }
         ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT
             .sub(self.storage_class_transiting_regions.len() as i64);
         ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING
@@ -188,7 +185,12 @@ impl SchemaRunner {
 
     fn handle_storage_class(&mut self, region: metapb::Region, schema_meta: SchemaFileMeta) {
         self.check_storage_class_transiting_regions();
-        if self.handle_storage_class_inner(region, schema_meta) {
+        let pending = self.remove_storage_class_pending_region(region.get_id());
+        let freed_slot = self.handle_storage_class_inner(region, schema_meta);
+        if let Some(pending) = pending {
+            self.clear_storage_class_transition_if_idle(&pending.shard);
+        }
+        if freed_slot {
             self.handle_storage_class_pending_regions();
         }
     }
@@ -201,7 +203,6 @@ impl SchemaRunner {
         // Return true when this run frees a storage-class transition slot,
         // so the caller can immediately move one pending region forward.
         let region_id = region.get_id();
-        let _pending_region = self.remove_storage_class_pending_region(region_id);
         let tag = self.peer_tag(&region);
         if let Ok(shard) = self
             .kv
@@ -287,12 +288,7 @@ impl SchemaRunner {
                         "max_regions" => max_regions,
                         "inflight_regions" => self.storage_class_transiting_regions.len(),
                     );
-                    self.add_storage_class_pending_region(
-                        region_id,
-                        region,
-                        schema_meta,
-                        shard.track_storage_class_transition(),
-                    );
+                    self.add_storage_class_pending_region(region_id, region, schema_meta, shard);
                     return false;
                 }
                 self.add_storage_class_transiting_region(
@@ -300,7 +296,6 @@ impl SchemaRunner {
                     StorageClassTransitingRegion {
                         tag,
                         shard: shard.clone(),
-                        _transition_guard: shard.track_storage_class_transition(),
                         target_sc_spec: sc_spec.clone(),
                         schema_version,
                         can_transit_to_other_sc,
@@ -405,11 +400,14 @@ impl SchemaRunner {
         region_id: u64,
         region: StorageClassTransitingRegion,
     ) {
+        region.shard.set_storage_class_transition_pending(true);
         let old = self
             .storage_class_transiting_regions
             .insert(region_id, region);
         debug_assert!(old.is_none());
-        if old.is_none() {
+        if let Some(old) = old {
+            self.clear_storage_class_transition_if_idle(&old.shard);
+        } else {
             ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT.inc();
         }
     }
@@ -430,17 +428,20 @@ impl SchemaRunner {
         region_id: u64,
         region: Region,
         schema_meta: SchemaFileMeta,
-        transition_guard: StorageClassTransitionGuard,
+        shard: Arc<Shard>,
     ) {
+        shard.set_storage_class_transition_pending(true);
         let old = self.storage_class_pending_regions.insert(
             region_id,
             StorageClassPendingRegion {
                 region,
                 schema_meta,
-                _transition_guard: transition_guard,
+                shard,
             },
         );
-        if old.is_none() {
+        if let Some(old) = old {
+            self.clear_storage_class_transition_if_idle(&old.shard);
+        } else {
             ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING.inc();
         }
     }
@@ -454,6 +455,23 @@ impl SchemaRunner {
             ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING.dec();
         }
         region
+    }
+
+    // A removed pending task keeps the flag until reconciliation has either
+    // replaced it in a map or discarded it. Compare the stored shard instance
+    // so cleanup of an old region cannot affect a replacement with the same ID.
+    fn clear_storage_class_transition_if_idle(&self, shard: &Arc<Shard>) {
+        let pending = self
+            .storage_class_pending_regions
+            .get(&shard.id)
+            .is_some_and(|region| Arc::ptr_eq(&region.shard, shard));
+        let transiting = self
+            .storage_class_transiting_regions
+            .get(&shard.id)
+            .is_some_and(|region| Arc::ptr_eq(&region.shard, shard));
+        if !pending && !transiting {
+            shard.set_storage_class_transition_pending(false);
+        }
     }
 
     fn check_storage_class_transiting_regions(&mut self) {
@@ -522,10 +540,10 @@ impl SchemaRunner {
             let StorageClassPendingRegion {
                 region,
                 schema_meta,
-                _transition_guard: transition_guard,
+                shard,
             } = pending_region;
             self.handle_storage_class_inner(region, schema_meta);
-            drop(transition_guard);
+            self.clear_storage_class_transition_if_idle(&shard);
         }
     }
 
@@ -579,6 +597,7 @@ impl SchemaRunner {
         ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED
             .with_label_values(&[result.as_str()])
             .inc();
+        self.clear_storage_class_transition_if_idle(&region.shard);
     }
 }
 
@@ -612,13 +631,27 @@ pub(crate) fn shard_is_matched_with_schema(shard: &Shard, schema_meta: &SchemaFi
 
 #[cfg(test)]
 mod tests {
-    use kvengine::test_engine::{KEYSPACE_ID, new_test_engine_api_v2};
+    use kvengine::{
+        IdVer,
+        table_id::encode_table_prefix_key,
+        test_engine::{KEYSPACE_ID, Splitter, new_test_engine_api_v2},
+    };
     use kvproto::raft_cmdpb::RaftCmdResponse;
     use schema::schema::StorageClass;
     use tikv_util::worker::dummy_scheduler;
 
     use super::*;
     use crate::raft_router_peer_channel;
+
+    fn storage_class_task(shard: &Shard) -> SchemaTask {
+        let mut region = Region::default();
+        region.set_id(shard.id);
+        region.mut_region_epoch().set_version(shard.ver);
+        SchemaTask::StorageClass {
+            region,
+            schema_meta: SchemaFileMeta::default(),
+        }
+    }
 
     #[test]
     fn test_storage_class_status_waits_for_schema_work_to_finish() {
@@ -633,14 +666,7 @@ mod tests {
             RaftRouter::new(peer_sender, store_sender),
             scheduler.clone(),
         );
-        let mut region = Region::default();
-        region.set_id(shard.id);
-        region.mut_region_epoch().set_version(shard.ver);
-        let new_task = || SchemaTask::StorageClass {
-            region: region.clone(),
-            schema_meta: SchemaFileMeta::default(),
-            transition_guard: shard.track_storage_class_transition(),
-        };
+        let new_task = || storage_class_task(&shard);
         let status = |target| {
             let status =
                 engine.collect_storage_class_status(KEYSPACE_ID, 42, target, vec![shard.id]);
@@ -655,10 +681,10 @@ mod tests {
             (cs, cb)
         };
 
-        // Queued work blocks an otherwise matching tier until the worker runs it.
+        // Queued work is not tracked until the worker handles it.
         assert_eq!(status(StorageClass::Standard), 1);
         scheduler.schedule(new_task()).unwrap();
-        assert_eq!(status(StorageClass::Standard), 0);
+        assert_eq!(status(StorageClass::Standard), 1);
         runner.run(
             receiver
                 .recv_timeout(Duration::from_secs(1))
@@ -667,7 +693,7 @@ mod tests {
         );
         assert_eq!(status(StorageClass::Standard), 1);
 
-        // Starting a conversion transfers ownership from the task to the region.
+        // An admitted conversion stays pending when a duplicate task arrives.
         shard.set_property(
             STORAGE_CLASS_KEY,
             &StorageClassSpec::from(StorageClass::Ia).marshal(),
@@ -710,7 +736,7 @@ mod tests {
         );
         assert_eq!(status(StorageClass::Ia), 1);
 
-        // The existing stuck-transition timeout also releases its ownership.
+        // The existing stuck-transition timeout also stops tracking the region.
         runner.run(new_task());
         let (_, cb) = next_proposal();
         cb.invoke_with_response(RaftCmdResponse::default());
@@ -721,5 +747,119 @@ mod tests {
             .timeout = Duration::ZERO;
         runner.on_timeout();
         assert_eq!(status(StorageClass::Ia), 1);
+
+        // A failed send clears the entry without waiting for a callback.
+        drop(store_receiver);
+        runner.run(new_task());
+        assert_eq!(status(StorageClass::Ia), 1);
+    }
+
+    #[test]
+    fn test_storage_class_status_waits_for_pending_work_and_clears_on_drop() {
+        let (engine, apply_sender) = new_test_engine_api_v2();
+        engine.transition_limiter().update_max_regions(1);
+        let initial = engine.get_shard(1).unwrap();
+        let mut split_key = initial
+            .to_outer_key(encode_table_prefix_key(42).as_ref())
+            .to_vec();
+        split_key.extend_from_slice(b"_r");
+        Splitter::new(
+            Vec::new(),
+            IdVer::new(initial.id, initial.ver),
+            2,
+            apply_sender.clone(),
+        )
+        .split(split_key.clone(), vec![1, 2]);
+        let first = engine.get_shard(1).unwrap();
+        let second = engine.get_shard(2).unwrap();
+        let ia_spec = StorageClassSpec::from(StorageClass::Ia).marshal();
+        first.set_property(STORAGE_CLASS_KEY, &ia_spec);
+        second.set_property(STORAGE_CLASS_KEY, &ia_spec);
+
+        let (peer_sender, _peer_receiver) = raft_router_peer_channel(0);
+        let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+        let (scheduler, _receiver) = dummy_scheduler();
+        let mut runner = SchemaRunner::new(
+            1,
+            engine.engine.clone(),
+            RaftRouter::new(peer_sender, store_sender),
+            scheduler,
+        );
+        let status = |shard_id, target| {
+            let status =
+                engine.collect_storage_class_status(KEYSPACE_ID, 42, target, vec![shard_id]);
+            assert_eq!(status.total, 1);
+            status.ready
+        };
+        let next_proposal = || {
+            let StoreMsg::GenerateEngineChangeSet(cs, cb) = store_receiver.try_recv().unwrap()
+            else {
+                panic!("expected a storage-class change set");
+            };
+            cb.invoke_with_response(RaftCmdResponse::default());
+            cs
+        };
+
+        // A full transition cap records the next region, including duplicate tasks.
+        runner.run(storage_class_task(&first));
+        let first_cs = next_proposal();
+        runner.run(storage_class_task(&second));
+        assert_eq!(status(second.id, StorageClass::Ia), 0);
+        runner.run(storage_class_task(&second));
+        assert_eq!(status(second.id, StorageClass::Ia), 0);
+        store_receiver.try_recv().unwrap_err();
+
+        // Replacing a pending shard must not let cleanup of its old instance
+        // clear the new instance's pending flag.
+        split_key.push(1);
+        Splitter::new(
+            Vec::new(),
+            IdVer::new(second.id, second.ver),
+            3,
+            apply_sender,
+        )
+        .split(split_key, vec![3, second.id]);
+        let replacement = engine.get_shard(second.id).unwrap();
+        assert!(!Arc::ptr_eq(&second, &replacement));
+        assert_eq!(status(replacement.id, StorageClass::Ia), 1);
+        runner.run(storage_class_task(&replacement));
+        assert_eq!(status(replacement.id, StorageClass::Ia), 0);
+        store_receiver.try_recv().unwrap_err();
+
+        // Finishing the first region immediately starts the pending conversion.
+        first.set_property(first_cs.get_property_key(), first_cs.get_property_value());
+        runner.run(SchemaTask::StorageClassTransitionApplied {
+            region_id: first.id,
+        });
+        let second_cs = next_proposal();
+        assert_eq!(second_cs.get_shard_id(), replacement.id);
+        assert_eq!(status(first.id, StorageClass::Standard), 1);
+        assert_eq!(status(replacement.id, StorageClass::Ia), 0);
+        replacement.set_property(second_cs.get_property_key(), second_cs.get_property_value());
+        assert_eq!(status(replacement.id, StorageClass::Standard), 0);
+        runner.run(SchemaTask::StorageClassTransitionApplied {
+            region_id: replacement.id,
+        });
+        assert_eq!(status(replacement.id, StorageClass::Standard), 1);
+
+        // Discarding a pending task that has become a no-op clears its flag.
+        first.set_property(STORAGE_CLASS_KEY, &ia_spec);
+        replacement.set_property(STORAGE_CLASS_KEY, &ia_spec);
+        runner.run(storage_class_task(&first));
+        next_proposal();
+        runner.run(storage_class_task(&replacement));
+        replacement.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
+        assert_eq!(status(replacement.id, StorageClass::Standard), 0);
+        runner.run(storage_class_task(&replacement));
+        assert_eq!(status(replacement.id, StorageClass::Standard), 1);
+
+        // Stopping the worker clears both the pending and transiting regions.
+        replacement.set_property(STORAGE_CLASS_KEY, &ia_spec);
+        runner.run(storage_class_task(&replacement));
+        assert_eq!(status(first.id, StorageClass::Ia), 0);
+        assert_eq!(status(replacement.id, StorageClass::Ia), 0);
+        drop(runner);
+        assert_eq!(status(first.id, StorageClass::Ia), 1);
+        assert_eq!(status(replacement.id, StorageClass::Ia), 1);
     }
 }

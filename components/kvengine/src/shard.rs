@@ -81,8 +81,8 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: MajorCompactionType,
     pub(crate) storage_class_spec: StorageClassSpec,
-    // Local work that can still change the applied storage class.
-    pub(crate) storage_class_transitions: usize,
+    // Whether the schema worker has a pending or transiting entry for this shard.
+    pub(crate) storage_class_transition_pending: bool,
     pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
 }
 
@@ -94,7 +94,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: MajorCompactionType::Disable,
             storage_class_spec: StorageClassSpec::default(),
-            storage_class_transitions: 0,
+            storage_class_transition_pending: false,
             gc_lock_files: HashMap::new(),
         }
     }
@@ -110,34 +110,6 @@ pub enum PendingFileType {
 pub struct PendingFileInfo {
     pub file_type: PendingFileType,
     pub file_ids: Vec<u64>,
-}
-
-/// Keeps a local replica unready while a known storage-class task is
-/// unfinished. Dropping the guard releases only this task's contribution, so
-/// overlapping schema and apply work remain visible until their own guards are
-/// dropped.
-#[must_use]
-pub struct StorageClassTransitionGuard {
-    shard: Arc<Shard>,
-}
-
-impl fmt::Debug for StorageClassTransitionGuard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StorageClassTransitionGuard")
-            .field("shard_id", &self.shard.id)
-            .field("shard_ver", &self.shard.ver)
-            .finish()
-    }
-}
-
-impl Drop for StorageClassTransitionGuard {
-    fn drop(&mut self) {
-        self.shard
-            .pending_ops
-            .write()
-            .unwrap()
-            .storage_class_transitions -= 1;
-    }
 }
 
 /// A half-split key selected from loaded WRITE SST metadata.
@@ -2984,14 +2956,14 @@ impl Shard {
         self.pending_ops.read().unwrap().storage_class_spec.clone()
     }
 
-    /// Tracks queued or running storage-class work until the returned guard is
-    /// dropped. The counter and applied spec share a lock so status observes
-    /// them together. This local observation is rebuilt as work is received.
-    pub fn track_storage_class_transition(self: &Arc<Self>) -> StorageClassTransitionGuard {
-        self.pending_ops.write().unwrap().storage_class_transitions += 1;
-        StorageClassTransitionGuard {
-            shard: self.clone(),
-        }
+    /// Mirrors the schema worker's pending or transiting entry for this shard.
+    /// Only the schema worker maintains this flag; it does not track queued
+    /// schema tasks or independent Raft preparation and apply work.
+    pub fn set_storage_class_transition_pending(&self, pending: bool) {
+        self.pending_ops
+            .write()
+            .unwrap()
+            .storage_class_transition_pending = pending;
     }
 
     #[cfg(feature = "testexport")]
