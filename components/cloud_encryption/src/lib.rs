@@ -1040,39 +1040,12 @@ pub fn set_master_key_encryption_context(
 }
 
 fn validate_master_lineage(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
-    if !older.has_master_key() || !newer.has_master_key() {
-        return Err(EncryptionKeyError::InvalidEncryptionMeta(
-            "master-key lineage validation requires both master keys".to_owned(),
-        ));
-    }
-
-    let older = older.get_master_key();
-    let newer = newer.get_master_key();
-    let mut mismatches = Vec::new();
-    if older.get_vendor() != newer.get_vendor() {
-        mismatches.push("vendor");
-    }
-    if older.get_cmek_id() != newer.get_cmek_id() {
-        mismatches.push("cmek_id");
-    }
-    if older.get_region() != newer.get_region() {
-        mismatches.push("region");
-    }
-    if older.get_endpoint() != newer.get_endpoint() {
-        mismatches.push("endpoint");
-    }
-    if master_key_encryption_context(older) != master_key_encryption_context(newer) {
-        mismatches.push("encryption_context");
-    }
-    if older.get_ciphertext() != newer.get_ciphertext() {
-        mismatches.push("ciphertext");
-    }
-    if mismatches.is_empty() {
+    if older.get_master_key() == newer.get_master_key() {
         Ok(())
     } else {
-        Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-            "master-key lineage mismatch: fields={mismatches:?}"
-        )))
+        Err(EncryptionKeyError::InvalidEncryptionMeta(
+            "master-key lineage mismatch".to_owned(),
+        ))
     }
 }
 
@@ -1099,25 +1072,22 @@ pub fn validate_meta_subset(older: &EncryptionMeta, newer: &EncryptionMeta) -> R
 
     validate_master_lineage(older, newer)?;
 
-    let mut missing = Vec::new();
-    let mut ciphertext_mismatch = Vec::new();
     for (&data_key_id, older_key) in older.get_data_keys() {
         match newer.get_data_keys().get(&data_key_id) {
-            None => missing.push(data_key_id),
+            None => {
+                return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "data key {data_key_id} is missing from newer encryption meta"
+                )));
+            }
             Some(newer_key) if older_key.get_ciphertext() != newer_key.get_ciphertext() => {
-                ciphertext_mismatch.push(data_key_id);
+                return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "data key {data_key_id} has different ciphertext"
+                )));
             }
             Some(_) => {}
         }
     }
-    if missing.is_empty() && ciphertext_mismatch.is_empty() {
-        return Ok(());
-    }
-    missing.sort_unstable();
-    ciphertext_mismatch.sort_unstable();
-    Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-        "incompatible data-key lineage: missing={missing:?}, ciphertext_mismatch={ciphertext_mismatch:?}"
-    )))
+    Ok(())
 }
 
 /// Selects the meta with the greatest current file ID after proving every

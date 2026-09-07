@@ -84,8 +84,7 @@ They are the minimum set you need to keep a correct mental model.
 
 ### Backup metadata
 - **ClusterBackupMeta**: Top-level metadata for a backup.
-  Includes backup_ts, safe_ts, store list, keyspace metadata, and canonical
-  per-keyspace V2 encryption metadata.
+  Includes backup_ts, safe_ts, store list, and keyspace metadata.
 - **StoreBackupMeta**: Per-store metadata (snapshot epoch, WAL offsets,
   wal_chunks list, per-keyspace sizes, and canonical encryption metadata from
   that Store's live shards).
@@ -198,16 +197,15 @@ Important logic that often surprises maintainers:
   the backup proceeds and records them.
 - On retry, the missing stores list is narrowed to improve success rate.
 
-After the final Store retries, backup recomputes one canonical encryption meta
-per keyspace from the Store summaries that enter `ClusterBackupMeta`. The
-greatest `current.file_id` is selected only if every older meta has the same
-master-key lineage and is its ciphertext-identical data-key subset. An
-incompatible lineage aborts publication. This aggregation must be recomputed
-after Store metadata replacement rather than incrementally cached. Each Store
+After the final Store retries, backup validates the Store encryption summaries
+that enter `ClusterBackupMeta`. For each keyspace, the greatest
+`current.file_id` is accepted only if every older meta has the same master-key
+lineage and is its ciphertext-identical data-key subset. An incompatible
+lineage aborts publication. Each Store
 summary comes from the same live-shard pass already used for backup size
 estimation; it is deliberately not tied to the Store WAL boundary. Restore
-therefore validates the canonical meta against reconstructed backup shards
-before mutating the target.
+therefore selects and validates the canonical meta from reconstructed backup
+shards before mutating the target.
 
 Why tolerate store errors at all?
 - Lightweight backup is often run frequently.
@@ -398,10 +396,8 @@ The keyspace lineage and key material are unchanged; only the current meta file
 ID advances. This keeps the restored file ID newer than metadata previously
 allocated by the target PD, which preserves TiFlash's monotonic file-ID
 expectation when an empty target was initialized with CMEK before restore.
-Restore combines the canonical `ClusterBackupMeta` field with every
-reconstructed source shard and selects the compatible maximum before target
-mutation. This handles both live-summary timing differences and legacy backups
-without the field; shard sort order is never an encryption authority.
+Restore selects the compatible maximum from every reconstructed source shard
+before target mutation. Shard sort order is never an encryption authority.
 Target lifecycle and encryption-mode compatibility remain control-plane
 responsibilities. After snapshots are retained, the existing restore flow
 synchronizes the target CMEK config from the republished metadata.

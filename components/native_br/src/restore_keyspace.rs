@@ -2312,7 +2312,7 @@ pub struct BackupCluster {
     // Derived metadata retention decided from source file IDs before truncate_ts
     // rewrites create new files.
     derived_metadata_retention: Option<HashMap<u64, DerivedMetadataRetention>>,
-    // Canonical source encryption meta from backup metadata or legacy shards.
+    // Canonical source encryption meta selected from all restored shards.
     source_encryption_meta: Option<Vec<u8>>,
     // Source meta republished with a target-PD file ID for remote restores.
     restore_encryption_meta: Option<Vec<u8>>,
@@ -2512,10 +2512,7 @@ impl BackupCluster {
             shards_need_reset_columnar: Default::default(),
             restored_schema: None,
             derived_metadata_retention: None,
-            source_encryption_meta: cluster_meta
-                .keyspace_encryption_meta
-                .get(&keyspace_id)
-                .cloned(),
+            source_encryption_meta: None,
             restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
@@ -5264,20 +5261,12 @@ impl BackupCluster {
     }
 
     fn prepare_source_encryption_meta(&mut self) -> Result<()> {
-        let stored_meta = self
-            .source_encryption_meta
-            .as_deref()
-            .map(Self::parse_source_encryption_meta)
-            .transpose()?;
-        let mut metas = self
+        let metas = self
             .shards
             .values()
             .filter_map(|shard| shard.meta.get_property(ENCRYPTION_META_KEY))
             .map(|bytes| Self::parse_source_encryption_meta(&bytes))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(meta) = stored_meta.as_ref() {
-            metas.push(meta.clone());
-        }
 
         let selected = select_max_compatible_meta(&metas).map_err(|err| {
             Error::BackupError(format!(
@@ -7130,26 +7119,6 @@ mod tests {
         .unwrap();
         assert_eq!(selected, latest_meta);
         assert_eq!(selected.get_data_keys().len(), 2);
-    }
-
-    #[test]
-    fn test_restore_selects_latest_meta_across_cluster_summary_and_shards() {
-        let (_dir, mut cluster) = new_full_range_test_cluster("mixed-encryption-meta-cuts");
-        let old_meta = new_test_encryption_meta(1, 100, 7);
-        let mut latest_meta = new_test_encryption_meta(1, 200, 8);
-        latest_meta
-            .mut_data_keys()
-            .insert(7, old_meta.get_data_keys()[&7].clone());
-        cluster.source_encryption_meta = Some(old_meta.write_to_bytes().unwrap());
-        insert_backup_shard_encryption_meta(&mut cluster, 1, Some(&latest_meta));
-
-        cluster.prepare_source_encryption_meta().unwrap();
-
-        let selected = BackupCluster::parse_source_encryption_meta(
-            cluster.get_restore_encryption_meta().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(selected, latest_meta);
     }
 
     #[test]

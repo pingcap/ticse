@@ -80,8 +80,6 @@ message ClusterBackupMeta {
     bool is_lightweight = 8;
     uint32 tolerated_err = 9;
     repeated uint64 tolerated_err_stores = 10;
-    // Canonical V2 EncryptionMeta validated across all included Store summaries.
-    map<uint32, bytes> keyspace_encryption_meta = 11;
 }
 
 message RaftLogBackupFile {
