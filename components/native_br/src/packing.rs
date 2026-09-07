@@ -303,7 +303,6 @@ impl PackContext {
             dfs: env.dfs.clone(),
             restore_conf: env.restore_conf,
             object_cache: None,
-            rfengine_cache: None,
             keyspace_id: keyspace_meta.id,
             target_keyspace_id: keyspace_meta.id,
             truncate_ts: backup_meta.backup_ts,

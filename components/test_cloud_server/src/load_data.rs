@@ -221,7 +221,7 @@ pub fn try_wait_finished(scheduler: &LoadTaskScheduler, timeout: Duration) -> Re
             error!("build task canceled"; "error_msg" => scheduler.error_msg(), "states" => ?scheduler.states());
             return Err(Error::Canceled(scheduler.error_msg()));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
     }
     Err(Error::Timeout(scheduler.states()))
 }

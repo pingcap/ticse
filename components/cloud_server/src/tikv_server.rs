@@ -26,7 +26,6 @@ use std::{
 };
 
 use api_version::{KvFormat, dispatch_api_version};
-use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_traits::{CF_DEFAULT, CF_WRITE};
@@ -47,8 +46,7 @@ use kvengine::{
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
     diagnosticspb_grpc::create_diagnostics, import_sstpb_grpc::create_import_sst,
-    kvrpcpb::ApiVersion, raft_serverpb::StoreIdent,
-    resource_usage_agent::create_resource_metering_pub_sub,
+    raft_serverpb::StoreIdent, resource_usage_agent::create_resource_metering_pub_sub,
 };
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadConfigManager, OverloadProtector, OverloadProtectorWorker};
@@ -289,8 +287,6 @@ pub struct TikvServer {
     resource_controller: ResourceController,
     legacy_admission: LegacyAdmissionRuntime,
     dfs: Arc<dyn Dfs>,
-    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
-
     #[cfg(feature = "testexport")]
     pub test_export: TestExport,
 }
@@ -531,23 +527,6 @@ impl TikvServer {
             config.storage.check_backup_ts,
         );
 
-        let mut causal_ts_provider = None;
-        // Currently, casual ts is only used in cdc.
-        if config.cdc.enable && config.storage.api_version() == ApiVersion::V2 {
-            let causal_ts_cfg = causal_ts::Config::default();
-            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
-                pd_client.clone(),
-                causal_ts_cfg.renew_interval.0,
-                causal_ts_cfg.alloc_ahead_buffer.0,
-                causal_ts_cfg.renew_batch_min_size,
-                causal_ts_cfg.renew_batch_max_size,
-            ));
-            if let Err(e) = tso {
-                fatal!("Causal timestamp provider initialize failed: {:?}", e);
-            }
-            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
-            info!("Causal timestamp provider startup.");
-        }
         let mut resource_controller = Self::init_resource_controller(&config);
         let legacy_admission = LegacyAdmissionRuntime::new(&config);
 
@@ -626,7 +605,6 @@ impl TikvServer {
             resource_controller,
             legacy_admission,
             dfs,
-            causal_ts_provider,
 
             #[cfg(feature = "testexport")]
             test_export: TestExport::default(),
@@ -644,16 +622,18 @@ impl TikvServer {
         let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
         self.init_raftkv(&store_meta);
 
-        let server_config = dispatch_api_version!(self.config.storage.api_version(), {
-            self.init_servers::<API>(store_meta)
-        });
+        let server_config = dispatch_api_version!(
+            self.config.storage.api_version(),
+            { self.init_servers::<API>(store_meta) },
+            unreachable!("API V3 is not supported on the cloud-engine branch")
+        );
 
         self.register_services();
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
-        self.run_server(server_config);
-        self.run_status_server();
+        self.run_server(server_config.clone());
+        self.run_status_server(server_config);
         spawn_auto_dump_observer(
             AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER,
             self.config.memory_profile_auto_dump.clone(),
@@ -836,6 +816,10 @@ impl TikvServer {
                 .unwrap();
             prometheus::register(Box::new(yatp::metrics::MULTILEVEL_LEVEL_ELAPSED.clone()))
                 .unwrap();
+            prometheus::register(Box::new(yatp::metrics::TASK_WAIT_DURATION.clone())).unwrap();
+            prometheus::register(Box::new(yatp::metrics::TASK_EXEC_DURATION.clone())).unwrap();
+            prometheus::register(Box::new(yatp::metrics::TASK_POLL_DURATION.clone())).unwrap();
+            prometheus::register(Box::new(yatp::metrics::TASK_EXEC_TIMES.clone())).unwrap();
         })
     }
 
@@ -865,6 +849,12 @@ impl TikvServer {
         }
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
+        cfg_controller.register(
+            tikv::config::Module::Rfengine,
+            Box::new(rfengine::RfEngineConfigManager::new(
+                self.raw_engines.raft.clone(),
+            )),
+        );
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         cfg_controller.register(
@@ -1274,7 +1264,6 @@ impl TikvServer {
                 server.env(),
                 self.security_mgr.clone(),
                 cdc_memory_quota.clone(),
-                self.causal_ts_provider.clone(),
                 self.config.raft_store.local_file_gc_timeout.0,
             );
             #[cfg(feature = "testexport")]
@@ -1479,12 +1468,13 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to start server: {}", e));
     }
 
-    fn run_status_server(&mut self) {
+    fn run_status_server(&mut self, server_config: Arc<VersionTrack<ServerConfig>>) {
         // Create a status server.
         let status_enabled = !self.config.server.status_addr.is_empty();
         if status_enabled {
             let mut status_server = match StatusServer::new(
                 self.config.server.status_thread_pool_size,
+                server_config,
                 self.cfg_controller.take().unwrap(),
                 Arc::new(self.config.security.clone()),
                 self.router.clone(),
@@ -1573,10 +1563,6 @@ impl TikvServer {
 
     pub fn get_concurrency_manager(&self) -> &ConcurrencyManager {
         &self.concurrency_manager
-    }
-
-    pub fn get_causal_ts_provider(&self) -> Option<&Arc<CausalTsProviderImpl>> {
-        self.causal_ts_provider.as_ref()
     }
 }
 
@@ -1714,9 +1700,6 @@ impl TikvServer {
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.set_build_fts_index(conf.kvengine.build_fts_index);
-        kv_opts.set_fts_new_index_use_legacy_field_layout(
-            conf.kvengine.fts_new_index_use_legacy_field_layout,
-        );
         kv_opts.read_columnar = conf.kvengine.read_columnar;
         kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;

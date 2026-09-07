@@ -31,7 +31,6 @@ backtrace = { workspace = true }
 backup = { workspace = true }
 builtin_dfs = { workspace = true }
 bytes = { workspace = true }
-causal_ts = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
 clap = "2.32"
@@ -94,6 +93,7 @@ rev_lines = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+schema = { workspace = true }
 seahash = { workspace = true }
 security = { workspace = true }
 serde = { workspace = true }

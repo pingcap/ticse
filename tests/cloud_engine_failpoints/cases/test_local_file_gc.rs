@@ -16,6 +16,7 @@ use security::SecurityConfig;
 use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, alloc_node_id,
     client::{ClusterClientOptions, CommitAction, MutateOptions, TxnWriteMethod},
+    must_wait,
     oss::prepare_dfs,
 };
 use test_pd_client::PdWrapper;
@@ -537,24 +538,32 @@ fn test_no_pending_files_leak_when_abort_change_set_apply() {
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
     });
 
-    // This test generates at least 2 changeset log, and 1 write log. We skip the
-    // first two cleanups to ensure that at least one changeset log is aborted
-    // early.
-    fail::cfg("before_cleanup_unapplied_pending_files", "2*return").unwrap();
+    // Keep cleanup disabled until a flushed change set has definitely left
+    // pending files behind.
+    fail::cfg("before_cleanup_unapplied_pending_files", "return").unwrap();
 
     let mut client = cluster.new_client();
     let shard_id = client.get_region_id(&i_to_key(0));
-    // Will generate several flush change sets.
     client.put_kv(0..100, i_to_key, i_to_val);
-    // Wait change set apply finish.
-    thread::sleep(Duration::from_secs(1));
+    cluster.flush_memtable(shard_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(shard_id, Duration::from_secs(10)));
 
     let engine = cluster.get_kvengine(node_id);
     let shard = engine.get_shard(shard_id).unwrap();
-    let pending_files = shard.get_unapplied_pending_files();
-    assert!(
-        pending_files.is_empty(),
-        "pending files should be empty after cleanup"
+    must_wait(
+        || !shard.get_unapplied_pending_files().is_empty(),
+        10,
+        || "aborted change set did not leave pending files".to_string(),
+    );
+
+    fail::remove("before_cleanup_unapplied_pending_files");
+    client.put_kv(100..101, i_to_key, i_to_val);
+    cluster.flush_memtable(shard_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(shard_id, Duration::from_secs(10)));
+    must_wait(
+        || shard.get_unapplied_pending_files().is_empty(),
+        10,
+        || "pending files were not cleaned up by the next change set".to_string(),
     );
 }
 

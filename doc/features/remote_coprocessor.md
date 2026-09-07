@@ -64,6 +64,28 @@ remote-coprocessor-topn-max-pushdown-rows = 50000
 
 The tikv-server encodes the offload request with related memtable and snapshot data, and then dispatches the encoded request to worker using http/https.
 
+### Offload decision reasons
+
+`tikv_coprocessor_remote_decision_total{result,reason}` records one primary,
+low-cardinality reason for each request that reaches the load-aware routing
+decision. Requests routed remotely use these reasons:
+
+- `blocks_size`: the estimated blocks size reaches the configured minimum.
+- `num_ranges`: the range count reaches the configured shortcut threshold.
+- `long_query_blocks_size`: query age lowers the minimum blocks-size threshold.
+- `lazy_pattern_blocks_size` / `lazy_pattern_duration`: historical executions
+  of a lazy remote pattern exceed the size or duration threshold. Size takes
+  precedence when both match.
+- `load_aware_force_blocks_size` / `load_aware_force_num_ranges`: a load-aware
+  force threshold bypasses the CPU preference.
+- `cpu_busy`: the load-aware state allows remote execution after a busy signal.
+- `no_cpu_signal`: no usable CPU signal is available, so routing fails open to
+  remote execution.
+
+Local decisions use `cpu_idle`. The metric records a single primary reason per
+decision, so its per-reason QPS sums to the total decision QPS without double
+counting.
+
 ### tikv-worker side
 
 The tikv-worker using `/coprocessor` endpoint to handle the offload request.

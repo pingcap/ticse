@@ -33,6 +33,12 @@ fn test_large_raft_entry_survives_snapshot_and_restart() {
         .last_idx;
     for index in 0u64..300 {
         cluster.must_put(b"log-gc-trigger", &index.to_le_bytes());
+        if cluster
+            .truncated_state(leader.id, 1)
+            .is_some_and(|state| state.get_index() >= large_entry_index)
+        {
+            break;
+        }
     }
     cluster.wait_log_truncated(leader.id, 1, large_entry_index);
 

@@ -9,11 +9,12 @@ use std::{
         HashMap as StdHashMap, hash_map,
     },
     iter::FromIterator,
+    str::FromStr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant as StdInstant, SystemTime},
 };
 
 use cloud_encryption::KeyspaceEncryptionConfig;
@@ -47,6 +48,7 @@ use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
 use tikv_util::{
     Either, HandyRwLock,
+    config::ReadableDuration,
     store::{QueryStats, check_key_in_region, find_peer, is_learner, new_learner_peer, new_peer},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -1115,6 +1117,12 @@ impl PdCluster {
         Ok(new_safe_point)
     }
 
+    fn remove_gc_service_safe_point(&mut self, service: &str) {
+        info!("remove_gc_service_safe_point: {}", service);
+        self.gc_service_safe_points.remove(service);
+        self.refresh_gc_safe_point();
+    }
+
     fn refresh_gc_safe_point(&mut self) -> u64 {
         self.gc_safe_point = self
             .gc_service_safe_points
@@ -1203,13 +1211,20 @@ pub struct TestPdClient {
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
+    scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
+}
+
+struct SchedulingDenyRule {
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    valid_until: StdInstant,
 }
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct GcServiceSafePoint {
     pub service: String,
     pub safe_point: u64,
-    // `expire_time` is not supported for simplicity.
+    // Positive-TTL expiration is not supported for simplicity. A zero TTL
+    // still removes the service, matching PD behavior.
     // pub expire_time: Option<Instant>,
 }
 
@@ -1229,7 +1244,73 @@ impl TestPdClient {
             feature_gate,
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
+            scheduling_deny_rules: Default::default(),
         }
+    }
+
+    /// Replaces a Region label rule used by test schedulers.
+    pub fn set_region_label_rule(
+        &self,
+        rule: &pd_client::pd_control::LabelRule,
+    ) -> std::result::Result<(), String> {
+        let deny_label = rule
+            .labels
+            .iter()
+            .find(|label| label.key == "schedule" && label.value == "deny");
+        let mut rules = self.scheduling_deny_rules.write().unwrap();
+        rules.retain(|_, rule| StdInstant::now() < rule.valid_until);
+        let Some(label) = deny_label else {
+            rules.remove(&rule.id);
+            return Ok(());
+        };
+        if rule.rule_type != "key-range" {
+            return Err(format!(
+                "unsupported schedule=deny rule type {}",
+                rule.rule_type
+            ));
+        }
+        let ttl = ReadableDuration::from_str(&label.ttl)
+            .map_err(|err| format!("invalid schedule=deny TTL {}: {err}", label.ttl))?
+            .0;
+        let valid_until = StdInstant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| format!("schedule=deny TTL {} is too large", label.ttl))?;
+        let ranges = rule
+            .data
+            .iter()
+            .map(|range| {
+                Ok((
+                    hex::decode(&range.start_key)
+                        .map_err(|err| format!("invalid schedule=deny start key: {err}"))?,
+                    hex::decode(&range.end_key)
+                        .map_err(|err| format!("invalid schedule=deny end key: {err}"))?,
+                ))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        rules.insert(
+            rule.id.clone(),
+            SchedulingDenyRule {
+                ranges,
+                valid_until,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns whether an active `schedule=deny` rule overlaps the Region.
+    pub fn is_scheduling_denied(&self, region: &metapb::Region) -> bool {
+        let now = StdInstant::now();
+        self.scheduling_deny_rules
+            .read()
+            .unwrap()
+            .values()
+            .filter(|rule| now < rule.valid_until)
+            .flat_map(|rule| &rule.ranges)
+            .any(|(start_key, end_key)| {
+                (end_key.is_empty() || region.get_start_key() < end_key.as_slice())
+                    && (region.get_end_key().is_empty()
+                        || start_key.as_slice() < region.get_end_key())
+            })
     }
 
     fn keyspace_meta_from_info(
@@ -2363,8 +2444,12 @@ impl PdClient for TestPdClient {
         &self,
         name: String,
         safe_point: TimeStamp,
-        _ttl: Duration, // `ttl` is not supported yet.
+        ttl: Duration,
     ) -> PdFuture<()> {
+        if ttl.is_zero() {
+            self.cluster.wl().remove_gc_service_safe_point(&name);
+            return Box::pin(ok(()));
+        }
         match self
             .cluster
             .wl()
@@ -2463,6 +2548,21 @@ impl PdClient for TestPdClient {
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
         let guard = self.keyspace_encryption.read().unwrap();
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
+    }
+
+    fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        fail_point!("test_pd::load_keyspace", |_| Err(Error::Other(
+            "injected load keyspace failure".into()
+        )));
+
+        let keyspace = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_values()
+            .find(|info| info.name == keyspace_name)
+            .ok_or_else(|| Error::Other(format!("keyspace not found: {keyspace_name}").into()))?;
+        self.keyspace_meta_from_info(keyspace)
     }
 
     fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {

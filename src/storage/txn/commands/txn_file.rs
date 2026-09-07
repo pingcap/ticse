@@ -21,7 +21,10 @@ use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
-use tikv_util::Either;
+use tikv_util::{
+    Either,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -29,7 +32,8 @@ use crate::storage::{
     lock_manager::LockManager,
     mvcc::{
         self, CloudReader, Error as MvccError, ErrorInner, MvccTxn, Result as MvccResult,
-        TxnCommitRecord, metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC,
+        SharedLockUpgradeHint, TxnCommitRecord,
+        metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC,
     },
     txn::{
         Command, Error, Lock, Result,
@@ -68,8 +72,10 @@ pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
         "threshold" => threshold,
     );
     let mut err = errorpb::Error::default();
-    err.mut_server_is_busy()
-        .set_reason(TXN_FILE_LOCK_LIMIT_REACHED_REASON.to_owned());
+    err.set_server_is_busy(new_server_is_busy(
+        ServerIsBusyType::TxnFile,
+        TXN_FILE_LOCK_LIMIT_REACHED_REASON,
+    ));
     Some(kv::ErrorInner::Request(err).into())
 }
 
@@ -121,6 +127,17 @@ pub struct TxnFileCommand {
 }
 
 impl TxnFileCommand {
+    fn ensure_no_shared_lock_upgrade_hints(
+        shared_lock_upgrade_hints: &[SharedLockUpgradeHint],
+    ) -> Result<()> {
+        if !shared_lock_upgrade_hints.is_empty() {
+            return Err(box_err!(
+                "txn-file command emitted shared-lock upgrade hints without per-key latches"
+            ));
+        }
+        Ok(())
+    }
+
     ///   Return a  `TypedCommand`  that encapsulates the result of executing
     /// this command.
     fn new(
@@ -1294,6 +1311,13 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             });
             write_data.backup_ts_checked = txn.take_checked_backup_ts();
         }
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
+        let hint_check = Self::ensure_no_shared_lock_upgrade_hints(&shared_lock_upgrade_hints);
+        debug_assert!(
+            hint_check.is_ok(),
+            "txn-file shared-lock upgrade hint invariant violated"
+        );
+        hint_check?;
         let result = WriteResult {
             ctx,
             to_be_write: write_data,
@@ -1302,6 +1326,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
             new_acquired_locks: vec![],
+            shared_lock_upgrade_hints: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             // TODO: fix this
@@ -1846,7 +1871,7 @@ mod tests {
     use bytes::Bytes;
     use collections::HashMap;
     use kvengine::{
-        EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
+        EncryptionState, GLOBAL_SHARD_END_KEY, IoType, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
@@ -1920,7 +1945,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
         chunk_id
     }
@@ -2033,6 +2058,25 @@ mod tests {
             start_ts: start_ts.into(),
             is_txn_file: true,
         })
+    }
+
+    #[test]
+    fn test_txn_file_rejects_shared_lock_upgrade_hints_without_per_key_latches() {
+        let shared_lock_upgrade_hints = vec![SharedLockUpgradeHint {
+            key: Key::from_raw(b"txn-file-shared-lock-upgrade-hint"),
+            sole_holder_start_ts: 42.into(),
+        }];
+
+        let err = TxnFileCommand::ensure_no_shared_lock_upgrade_hints(&shared_lock_upgrade_hints)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("shared-lock upgrade hints without per-key latches")
+        );
+
+        let mut cmd = new_missing_test_txn_file_command(42);
+        cmd.inner_cmd = Some(Box::new(test_rollback_command(42)));
+        assert!(cmd.gen_lock().required_hashes.is_empty());
     }
 
     #[derive(Debug)]

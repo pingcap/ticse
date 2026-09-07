@@ -1127,18 +1127,21 @@ Cluster and region operations.
 - Major compaction and flush control.
 
 Storage engine operations.
-- rfengine backup and WAL progress tracking.
+- `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
+  DFS worker must already be enabled and healthy.
+- `/rfengine/track_wal_progress` reports async WAL progress.
+- `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
+  `healthy`. Runtime enable and disable use `POST /config` with the
+  `rfengine.lightweight-backup` field; there is no DFS-worker-specific POST.
 - Restore shard (ChangeSet based).
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
-- Source-keyspace `RestoreShard` fence leases.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
 
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
-- WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.
 - Recovery mode management (/recovery/*).
@@ -1150,7 +1153,8 @@ Design note.
 
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
-The DFS file read path uses a semaphore to bound concurrency.
+The DFS file read path combines a configurable in-flight request limit with
+kvengine's non-blocking cache-read memory admission.
 Online `capture` and `file_refs` dumps share a separate per-Store semaphore
 sized to half of the Store's CPU quota, rounded down with a minimum concurrency
 of one, and a 512 MiB response limit. Capture also uses a 1 GiB weighted memory
@@ -1167,26 +1171,29 @@ Online snapshot control endpoints:
   Branch timestamps must exclude the zero and maximum sentinels.
 - `GET /kvengine/online-snapshot/capture/<region>` requires that Store prepare
   and returns V3 full-CF memtable data without entering the legacy snapshot
-  cache path.
+  cache path. Capture validates the local Region version; the native-BR caller
+  checks each source Region version again at that Region's final file-reference
+  observation.
 - `GET /kvengine/online-snapshot/file-refs/<region>` returns typed references
   from one stable `SnapAccess` without entering the snapshot dump path.
-- `PUT`/`DELETE /restore-shard/fence/<keyspace>` install or remove an
-  owner/TTL-scoped fence. Installation first blocks new requests and waits for
-  existing `RestoreShard` activity to drain. A `renew=true` request succeeds
-  only when the same owner's unexpired fence still exists; a Store restart or
-  lease gap is therefore reported to the branch attempt instead of silently
-  creating a new fence. Caller-controlled waits are capped at ten minutes and
-  TTLs at one day; fence expiration uses checked timer arithmetic.
+- Online `POST /restore-shard` requests carry `expected_conf_ver`; the status
+  server preserves it when routing to the Region leader, while legacy restore
+  requests omit it and retain their existing version-only behavior.
 
-Successful prepare and fence control requests use the HTTP status as their
-complete acknowledgement and return an empty body. Capture responses likewise
-do not echo request identity in headers; consumers validate the structured
-payload and the V3 memtable format instead.
+Successful prepare requests use the HTTP status as their complete
+acknowledgement and return an empty body. Capture responses likewise do not echo
+request identity in headers; consumers validate the structured payload and the
+V3 memtable format instead.
 
 Why.
 - DFS file reads can be large and block the runtime.
-- Limiting concurrency avoids memory spikes and IO starvation.
+- Request count bounds per-request overhead; byte admission bounds full source
+  buffers using spare process headroom without consuming required-load quota.
+- Larger cache reservations preserve the complete future required-load quota in
+  the process headroom check; rejected reads return HTTP 503 for fallback.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
+- Request and byte guards are acquired before allocating the source buffer and
+  stay with the response body until completion, cancellation, or drop.
 
 ### Store info cache
 Store stats are cached with a TTL.
@@ -1248,6 +1255,8 @@ Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
 
 Key metric groups.
+- Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients
+  when service and lower storage layers construct them.
 - gRPC request latency and failure counts.
 - Raft message batching and flush counters.
 - Async write and snapshot counters.
@@ -1352,7 +1361,9 @@ If status endpoints fail.
 For backup.
 - Confirm cluster id match in backup config.
 - Ensure concurrency manager backup ts is advanced.
-- Check if lightweight backup is enabled when requested.
+- Temporary backup orchestration is client-side. It changes the normal DFS
+  worker through `/config`, polls health, invokes the ordinary cloud-worker
+  instant backup, and restores the initial disabled state.
 
 For restore.
 - Validate ChangeSet input and shard range coverage.

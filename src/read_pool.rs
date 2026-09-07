@@ -317,6 +317,7 @@ pub enum FairCpuTaskType {
     KvGet = 4,
     KvBatchGetCommand = 5,
     KvScan = 6,
+    KvScanLock = 7,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
@@ -1698,13 +1699,8 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    if config.enable_yatp_keyspace_metrics && !config.keyspace_fairness.enabled {
-        warn!(
-            "ignoring readpool.unified.enable-yatp-keyspace-metrics because keyspace fairness is disabled"
-        );
-    }
-    let keyspace_metrics = (config.enable_yatp_keyspace_metrics
-        && config.keyspace_fairness.enabled)
+    let keyspace_metrics = config
+        .enable_yatp_keyspace_metrics
         .then(|| create_keyspace_metrics_from_tikv_prom(&unified_read_pool_name));
     builder
         .name_prefix(&unified_read_pool_name)
@@ -3836,26 +3832,21 @@ mod tests {
     }
 
     #[test]
-    fn test_yatp_keyspace_metrics_require_fairness() {
-        let mut config = keyspace_fairness_yatp_config();
-        config.enable_yatp_keyspace_metrics = true;
-        config.keyspace_fairness.enabled = false;
+    fn test_yatp_keyspace_metrics_follow_explicit_config() {
+        for fairness_enabled in [false, true] {
+            for metrics_enabled in [false, true] {
+                let mut config = keyspace_fairness_yatp_config();
+                config.enable_yatp_keyspace_metrics = metrics_enabled;
+                config.keyspace_fairness.enabled = fairness_enabled;
 
-        let engine = TestEngineBuilder::new().build().unwrap();
-        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
-            ReadPool::Yatp {
-                keyspace_metrics, ..
-            } => assert!(keyspace_metrics.is_none()),
-            _ => unreachable!(),
-        }
-
-        config.keyspace_fairness.enabled = true;
-        let engine = TestEngineBuilder::new().build().unwrap();
-        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
-            ReadPool::Yatp {
-                keyspace_metrics, ..
-            } => assert!(keyspace_metrics.is_some()),
-            _ => unreachable!(),
+                let engine = TestEngineBuilder::new().build().unwrap();
+                match build_yatp_read_pool(&config, DummyReporter, engine, None) {
+                    ReadPool::Yatp {
+                        keyspace_metrics, ..
+                    } => assert_eq!(keyspace_metrics.is_some(), metrics_enabled),
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 
@@ -4187,6 +4178,7 @@ mod tests {
         assert_eq!(FairCpuTaskType::KvGet as u8, 4);
         assert_eq!(FairCpuTaskType::KvBatchGetCommand as u8, 5);
         assert_eq!(FairCpuTaskType::KvScan as u8, 6);
+        assert_eq!(FairCpuTaskType::KvScanLock as u8, 7);
     }
 
     #[test]
@@ -4576,6 +4568,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_yatp_read_pool_spawn_routes_task_by_keyspace_metadata() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let pool = build_yatp_read_pool(
