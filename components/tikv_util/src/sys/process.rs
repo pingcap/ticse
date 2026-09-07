@@ -227,6 +227,7 @@ pub struct ProcessSpawnSpec {
     thread_name: String,
     program: String,
     args: Vec<String>,
+    envs: Vec<(String, String)>,
     log_file: PathBuf,
     config: ChildSupervisorConfig,
 }
@@ -247,9 +248,15 @@ impl ProcessSpawnSpec {
             thread_name: thread_name.into(),
             program,
             args,
+            envs: vec![],
             log_file,
             config: ChildSupervisorConfig::default(),
         }
+    }
+
+    /// Adds an environment variable visible to the child process.
+    pub fn add_env(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.envs.push((key.into(), value.into()));
     }
 
     /// Returns the mutable supervisor timing configuration for this child.
@@ -269,6 +276,7 @@ impl ProcessSpawnSpec {
     fn build_command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
+        cmd.envs(self.envs.iter().map(|(k, v)| (k, v)));
         with_parent_death_signal(&mut cmd);
         cmd
     }
@@ -827,6 +835,24 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for {}", path.display());
+    }
+
+    #[test]
+    fn test_spawn_child_passes_env_vars() {
+        let dir = tempfile::Builder::new()
+            .prefix("rep-local-provider-env-")
+            .tempdir()
+            .unwrap();
+        let out_file = dir.path().join("env.out");
+        let script = format!(
+            "import os\nfrom pathlib import Path\nPath({out_file:?}).write_text(os.environ.get('REP_TEST_ENV', ''))\n",
+            out_file = out_file,
+        );
+        let mut spec = test_spawn_spec("rep-env", &script, &dir);
+        spec.add_env("REP_TEST_ENV", "rep-env-value");
+        let mut child = spawn_child(&spec).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "rep-env-value");
     }
 
     #[test]
