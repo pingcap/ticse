@@ -689,6 +689,23 @@ lazy_static! {
 // back into the big block above pushes `opts!` past the default recursion
 // limit. A separate block avoids a crate-wide `#![recursion_limit]` bump.
 lazy_static! {
+    pub static ref ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_data_key_retirement_output_rejected_total",
+            "File outputs rejected because their data key is stale or retiring",
+            &["source"]
+        )
+        .unwrap();
+    pub static ref ENGINE_DATA_KEY_RETIREMENT_INVENTORY_ERROR: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_data_key_retirement_inventory_error_total",
+            "Unloaded files whose encryption metadata inventory failed",
+            &["file_type"]
+        )
+        .unwrap();
+}
+
+lazy_static! {
     pub static ref ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_file_gc_compaction_trigger_skip_counter",
         "Total number of file-level GC trigger checks that did not fire, by skip reason",

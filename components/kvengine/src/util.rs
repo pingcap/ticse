@@ -12,7 +12,7 @@ use tikv_util::box_err;
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, RETIRING_DATA_KEY_ID, ShardMeta, ShardTag,
-    UserMeta,
+    UserMeta, merge_retiring_data_key_ids,
     table::{SnapVersion, TxnFile},
 };
 
@@ -262,7 +262,12 @@ impl PropertiesHelper {
         );
         if let Some(other_retiring_data_key_id) = other.get_property(RETIRING_DATA_KEY_ID) {
             if let Some(retiring_data_key_id) = &self.retiring_data_key_id {
-                assert_eq!(retiring_data_key_id, &other_retiring_data_key_id);
+                if retiring_data_key_id != &other_retiring_data_key_id {
+                    self.retiring_data_key_id = Some(Bytes::from(merge_retiring_data_key_ids(
+                        Some(retiring_data_key_id),
+                        &other_retiring_data_key_id,
+                    )));
+                }
             } else {
                 self.retiring_data_key_id = Some(other_retiring_data_key_id);
             }
@@ -737,7 +742,7 @@ mod tests {
 
     #[test]
     fn test_properties_helper_preserves_data_key_retirement_on_split() {
-        let encoded_data_key_id = crate::encode_retiring_data_key_id(42);
+        let encoded_data_key_id = crate::encode_retiring_data_key_ids(&[42]);
         let helper = PropertiesHelper::new(
             None,
             Some(Bytes::copy_from_slice(&encoded_data_key_id)),
@@ -750,5 +755,25 @@ mod tests {
 
         assert_eq!(properties.get_keys(), &[RETIRING_DATA_KEY_ID]);
         assert_eq!(properties.get_values(), &[encoded_data_key_id]);
+    }
+
+    #[test]
+    fn test_properties_helper_unions_data_key_retirements_on_merge() {
+        let first = crate::encode_retiring_data_key_ids(&[7]);
+        let second = crate::encode_retiring_data_key_ids(&[9]);
+        let mut helper = PropertiesHelper::new(None, Some(Bytes::from(first)), 1, b"x000".to_vec());
+        let mut other = ShardMeta::default();
+        other.set_property(RETIRING_DATA_KEY_ID, &second);
+
+        helper.merge_shard_meta(&other);
+        let mut merged = ShardMeta::default();
+        helper.build_to_shard_meta(&mut merged);
+
+        assert_eq!(
+            crate::decode_retiring_data_key_ids(
+                &merged.get_property(RETIRING_DATA_KEY_ID).unwrap()
+            ),
+            Some(vec![7, 9])
+        );
     }
 }

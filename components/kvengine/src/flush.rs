@@ -23,6 +23,7 @@ use tikv_util::{
 use tokio::sync::mpsc::{UnboundedSender as Sender, unbounded_channel};
 
 use crate::{
+    metrics::ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED,
     table::{
         BoundedDataSet, InnerKey, NO_COMPRESSION, SnapVersion, memtable, memtable::CfTable,
         sstable, sstable::Builder,
@@ -710,12 +711,18 @@ impl FlushWorker {
                 }
                 Err(err) => Err(err),
             };
+            if let Ok(change_set) = &mut res {
+                change_set.set_output_encryption_ver(output_encryption_ver(output_data_key_id));
+            }
             let current_data_key_id = engine
                 .get_shard_with_ver(id_ver.id, id_ver.ver)
                 .ok()
                 .filter(|shard| shard.is_data_key_output_disallowed(output_data_key_id))
                 .map(|shard| shard.get_encryption_state().data_key_id());
             if let (true, Some(current_data_key_id)) = (res.is_ok(), current_data_key_id) {
+                ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED
+                    .with_label_values(&["flush"])
+                    .inc();
                 warn!(
                     "{} discard flush output using a stale or retiring data key",
                     id_ver;

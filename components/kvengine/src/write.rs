@@ -308,7 +308,14 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 RETIRING_DATA_KEY_ID => {
-                    shard.set_property(RETIRING_DATA_KEY_ID, v.chunk());
+                    let merged = merge_retiring_data_key_ids(
+                        shard.get_property(RETIRING_DATA_KEY_ID).as_deref(),
+                        v.chunk(),
+                    );
+                    shard.set_property(RETIRING_DATA_KEY_ID, &merged);
+                    // Seal the current memtable so committed txn chunks and
+                    // pre-fence writes are materialized with the current key.
+                    wb.set_switch_mem_table();
                     need_refresh_shard_states = true;
                 }
                 TXN_FILE_REF => {

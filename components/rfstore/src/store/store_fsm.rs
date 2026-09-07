@@ -2670,6 +2670,32 @@ impl<'a> StoreMsgHandler<'a> {
             callback.invoke_with_response(resp);
             return;
         }
+        if change_set.get_property_key() == kvengine::ENCRYPTION_META_KEY {
+            let mut new_meta = kvenginepb::EncryptionMeta::default();
+            if new_meta
+                .merge_from_bytes(change_set.get_property_value())
+                .is_ok()
+                && {
+                    self.ctx
+                        .global
+                        .engines
+                        .kv
+                        .get_shard(region_id)
+                        .is_some_and(|shard| {
+                            shard
+                                .is_data_key_output_fenced(new_meta.get_current().get_data_key_id())
+                        })
+                }
+            {
+                let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
+                resp.mut_header().mut_error().set_message(format!(
+                    "region {} cannot select a retiring data key as current",
+                    region_id
+                ));
+                callback.invoke_with_response(resp);
+                return;
+            }
+        }
         let peer = match self.ctx.try_get_peer(region_id) {
             Some(peer) => peer,
             None => {

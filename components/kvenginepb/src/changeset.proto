@@ -50,6 +50,9 @@ message ChangeSet {
   Snapshot snapshot_diff = 27;
   ClearColumnar clear_columnar_with_restore_version = 28;
   FtsUpdate fts_update = 29;
+  // Encryption header selected when an immutable-file output was generated.
+  // The leader validates it again immediately before proposing the ChangeSet.
+  uint32 output_encryption_ver = 30;
 }
 
 // A set of small changesets of the same peer.

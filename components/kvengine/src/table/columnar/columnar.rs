@@ -3,6 +3,7 @@
 use std::{convert::TryInto, sync::Arc};
 
 use aligned_vec::{AVec, avec};
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use kvenginepb::ColumnarCreate;
@@ -751,6 +752,31 @@ pub struct ColumnarFile {
 }
 
 impl ColumnarFile {
+    /// Parses the encryption header from a columnar properties block fetched
+    /// independently from the data blocks.
+    pub(crate) fn encryption_ver_from_properties(
+        footer: &ColumnarFileFooter,
+        mut properties: &[u8],
+    ) -> crate::table::Result<u32> {
+        if footer.magic != COLUMNAR_MAGIC
+            || footer.format_version != 1
+            || properties.len() != footer.properties_size as usize
+        {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        while !properties.is_empty() {
+            let (key, value, remaining) = try_parse_property(properties)?;
+            if key == PROP_KEY_ENCRYPTION_VER {
+                if value.len() != std::mem::size_of::<u32>() {
+                    return Err(crate::table::Error::InvalidFileSize);
+                }
+                return Ok(LittleEndian::read_u32(value));
+            }
+            properties = remaining;
+        }
+        Ok(0)
+    }
+
     pub fn open(
         file: Arc<dyn File>,
         cache: Option<ColumnarFileCache>,
@@ -991,6 +1017,66 @@ impl ColumnarFile {
         columnar_create
             .set_snap_version(self.get_snap_version().map(|v| v.into_inner()).unwrap_or(0));
         columnar_create
+    }
+}
+
+fn try_parse_property(mut properties: &[u8]) -> crate::table::Result<(&[u8], &[u8], &[u8])> {
+    let key_len = properties
+        .get(..2)
+        .map(LittleEndian::read_u16)
+        .ok_or(crate::table::Error::InvalidFileSize)? as usize;
+    properties = properties
+        .get(2..)
+        .ok_or(crate::table::Error::InvalidFileSize)?;
+    let key = properties
+        .get(..key_len)
+        .ok_or(crate::table::Error::InvalidFileSize)?;
+    properties = properties
+        .get(key_len..)
+        .ok_or(crate::table::Error::InvalidFileSize)?;
+    let value_len = properties
+        .get(..4)
+        .map(LittleEndian::read_u32)
+        .ok_or(crate::table::Error::InvalidFileSize)? as usize;
+    properties = properties
+        .get(4..)
+        .ok_or(crate::table::Error::InvalidFileSize)?;
+    let value = properties
+        .get(..value_len)
+        .ok_or(crate::table::Error::InvalidFileSize)?;
+    let remaining = properties
+        .get(value_len..)
+        .ok_or(crate::table::Error::InvalidFileSize)?;
+    Ok((key, value, remaining))
+}
+
+#[cfg(test)]
+mod data_key_inventory_tests {
+    use bytes::BufMut;
+
+    use super::*;
+
+    #[test]
+    fn test_parse_encryption_header_from_columnar_properties() {
+        let encryption_header = 0x0100_002a;
+        let mut properties = Vec::new();
+        properties.put_u16_le(PROP_KEY_ENCRYPTION_VER.len() as u16);
+        properties.extend_from_slice(PROP_KEY_ENCRYPTION_VER);
+        properties.put_u32_le(std::mem::size_of::<u32>() as u32);
+        properties.put_u32_le(encryption_header);
+        let footer = ColumnarFileFooter {
+            number_tables: 0,
+            properties_size: properties.len() as u32,
+            compression_type: 0,
+            checksum_type: 0,
+            format_version: 1,
+            magic: COLUMNAR_MAGIC,
+        };
+
+        assert_eq!(
+            ColumnarFile::encryption_ver_from_properties(&footer, &properties).unwrap(),
+            encryption_header
+        );
     }
 }
 

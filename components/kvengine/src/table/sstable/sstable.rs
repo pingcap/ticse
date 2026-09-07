@@ -1385,6 +1385,25 @@ pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> R
     Ok(())
 }
 
+/// Parses the encryption header from an SST properties block that was fetched
+/// independently from the data blocks.
+pub(crate) fn encryption_ver_from_properties(
+    file_id: u64,
+    footer: &Footer,
+    properties: &[u8],
+) -> Result<u32> {
+    validate_checksum(file_id, properties, footer)?;
+    let mut properties = properties.get(4..).ok_or(Error::InvalidFileSize)?;
+    while !properties.is_empty() {
+        let (key, value, remaining) = parse_prop_data(properties)?;
+        if key == PROP_KEY_ENCRYPTION_VER {
+            return parse_u32_property(value);
+        }
+        properties = remaining;
+    }
+    Ok(0)
+}
+
 #[inline]
 pub(crate) fn validate_checksum_with_fix(
     data: &[u8],

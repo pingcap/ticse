@@ -624,6 +624,12 @@ impl ShardMeta {
                 && cs.get_property_value().is_empty()
             {
                 self.properties.remove(RETIRING_DATA_KEY_ID);
+            } else if cs.get_property_key() == RETIRING_DATA_KEY_ID {
+                let merged = merge_retiring_data_key_ids(
+                    self.properties.get(RETIRING_DATA_KEY_ID).as_deref(),
+                    cs.get_property_value(),
+                );
+                self.properties.set(RETIRING_DATA_KEY_ID, &merged);
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -4454,7 +4460,7 @@ mod tests {
     #[test]
     fn test_empty_retiring_data_key_property_removes_fence() {
         let mut meta = ShardMeta::default();
-        meta.set_property(RETIRING_DATA_KEY_ID, &encode_retiring_data_key_id(42));
+        meta.set_property(RETIRING_DATA_KEY_ID, &encode_retiring_data_key_ids(&[42]));
         let mut change_set = pb::ChangeSet::default();
         change_set.set_sequence(1);
         change_set.set_property_key(RETIRING_DATA_KEY_ID.to_owned());
@@ -4462,5 +4468,22 @@ mod tests {
         meta.apply_change_set(&change_set);
 
         assert_eq!(meta.get_property(RETIRING_DATA_KEY_ID), None);
+    }
+
+    #[test]
+    fn test_retirement_property_updates_union_at_raft_apply() {
+        let mut meta = ShardMeta::default();
+        for (sequence, data_key_id) in [(1, 7), (2, 9)] {
+            let mut change_set = pb::ChangeSet::default();
+            change_set.set_sequence(sequence);
+            change_set.set_property_key(RETIRING_DATA_KEY_ID.to_owned());
+            change_set.set_property_value(encode_retiring_data_key_ids(&[data_key_id]));
+            meta.apply_change_set(&change_set);
+        }
+
+        assert_eq!(
+            decode_retiring_data_key_ids(&meta.get_property(RETIRING_DATA_KEY_ID).unwrap()),
+            Some(vec![7, 9])
+        );
     }
 }

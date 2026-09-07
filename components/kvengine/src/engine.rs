@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    convert::TryFrom,
     env, fmt,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
@@ -17,14 +18,15 @@ use std::{
     time::Duration,
 };
 
-use bytes::BufMut;
-use cloud_encryption::{EncryptionKeyManager, MasterKey};
+use bytes::{BufMut, Bytes};
+use cloud_encryption::{EncryptionKeyManager, MasterKey, data_key_id_from_encryption_header};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{DashMap, DashSet};
 use fail::fail_point;
 use file_system::IoRateLimiter;
 use fslock;
+use futures::{StreamExt, stream};
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
@@ -44,14 +46,18 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_DATA_KEY_RETIREMENT_INVENTORY_ERROR, ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED,
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC,
+    },
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
-        columnar::ColumnarMetaCache,
+        blobtable::{blobtable::BlobTable, builder::BlobFooter},
+        columnar::{ColumnarFile, ColumnarFileFooter, ColumnarMetaCache, TableOffsets},
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
-        sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
+        sstable::{BlockCache, Footer, L0Table, MAGIC_NUMBER, SsTable, parse_file_id},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
@@ -64,6 +70,9 @@ const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
 const PERCENT_DENOMINATOR: u64 = 100;
 const LEGACY_INGEST_L0_APPLY_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const LEGACY_INGEST_L0_APPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const DATA_KEY_INVENTORY_CONCURRENCY: usize = 16;
+const DATA_KEY_INVENTORY_MAX_RETRIES: usize = 3;
+const DATA_KEY_INVENTORY_MAX_ERRORS: usize = 16;
 
 // Retired entries keep old shards alive and can pin substantial memory.
 // Registry mutations are rare, so prioritize reclamation latency over batching
@@ -1157,7 +1166,11 @@ impl EngineCore {
         if !errs.is_empty() {
             return Err(errs.pop().unwrap().into());
         }
+        cs.set_output_encryption_ver(output_encryption_ver(output_data_key_id));
         if shard.is_data_key_output_disallowed(output_data_key_id) {
+            ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED
+                .with_label_values(&["ingest"])
+                .inc();
             return Err(Error::DisallowedDataKeyOutput {
                 output_data_key_id,
                 current_data_key_id: shard.get_encryption_state().data_key_id(),
@@ -1483,6 +1496,98 @@ impl EngineCore {
 
     pub fn get_dfs(&self) -> Arc<dyn dfs::Dfs> {
         self.fs.clone()
+    }
+
+    /// Inspects the complete live immutable-file inventory for one Region and
+    /// logical data-key ID. Loaded objects use cached properties; unloaded
+    /// objects use DFS footer/property range reads only.
+    pub async fn inspect_data_key_usage(
+        &self,
+        shard_id: u64,
+        data_key_id: u32,
+    ) -> Result<DataKeyUsage> {
+        for _ in 0..DATA_KEY_INVENTORY_MAX_RETRIES {
+            let shard = self.get_shard(shard_id).ok_or(Error::ShardNotFound)?;
+            let data = shard.get_data();
+            let sequence = shard.get_meta_sequence();
+            let mut usage = shard.inspect_data_key_usage_from_data(&data, data_key_id);
+            if data.unloaded_tbls.is_empty() {
+                return Ok(usage);
+            }
+
+            let options = dfs::Options::default().with_shard(shard.id, shard.ver);
+            let files: Vec<_> = data
+                .unloaded_tbls
+                .iter()
+                .map(|(&file_id, file_meta)| (file_id, file_meta.clone()))
+                .collect();
+            let fs = self.fs.clone();
+            let inspections = stream::iter(files)
+                .map(|(file_id, file_meta)| {
+                    let fs = fs.clone();
+                    async move {
+                        let result = inspect_unloaded_file_encryption(
+                            fs.as_ref(),
+                            options,
+                            file_id,
+                            &file_meta,
+                        )
+                        .await;
+                        (file_id, file_meta.file_type, result)
+                    }
+                })
+                .buffer_unordered(DATA_KEY_INVENTORY_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+
+            let current_shard = self.get_shard(shard_id).ok_or(Error::ShardNotFound)?;
+            if !Arc::ptr_eq(&shard, &current_shard)
+                || data.update_counter != shard.get_data().update_counter
+                || sequence != shard.get_meta_sequence()
+            {
+                continue;
+            }
+
+            usage.uninspected_files = 0;
+            for (file_id, file_type, result) in inspections {
+                let (file_size, encryption_versions) = match result {
+                    Ok(result) => result,
+                    Err(err) => {
+                        ENGINE_DATA_KEY_RETIREMENT_INVENTORY_ERROR
+                            .with_label_values(&[file_type.suffix()])
+                            .inc();
+                        usage.uninspected_files += 1;
+                        if usage.inspection_errors.len() < DATA_KEY_INVENTORY_MAX_ERRORS {
+                            usage.inspection_errors.push(DataKeyInspectionError {
+                                file_id,
+                                file_type,
+                                message: err.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                };
+                if !encryption_versions
+                    .iter()
+                    .any(|header| data_key_id_from_encryption_header(*header) == Some(data_key_id))
+                {
+                    continue;
+                }
+                match file_type {
+                    dfs::FileType::Sst => usage.sst.add_file(file_size),
+                    dfs::FileType::Blob => usage.blob.add_file(file_size),
+                    dfs::FileType::Columnar => usage.columnar.add_file(file_size),
+                    dfs::FileType::TxnChunk => usage.txn_chunk.add_file(file_size),
+                    _ => {}
+                }
+            }
+            return Ok(usage);
+        }
+
+        Err(box_err!(
+            "region {} changed while inspecting data-key usage",
+            shard_id
+        ))
     }
 
     pub fn get_encryption_key_manager(&self) -> Arc<EncryptionKeyManager> {
@@ -1829,6 +1934,187 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
     }
 }
 
+async fn inspect_unloaded_file_encryption(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+    file_meta: &FileMeta,
+) -> Result<(u64, Vec<u32>)> {
+    match file_meta.file_type {
+        dfs::FileType::Sst => inspect_unloaded_sst(fs, options, file_id, file_meta).await,
+        dfs::FileType::Blob => inspect_unloaded_blob(fs, options, file_id).await,
+        dfs::FileType::Columnar => inspect_unloaded_columnar(fs, options, file_id).await,
+        // These derived formats do not persist encrypted user-data blocks.
+        dfs::FileType::Schema
+        | dfs::FileType::VectorIndex
+        | dfs::FileType::FtsPackedFile
+        | dfs::FileType::FtsDedicatedFile => Ok((0, vec![0])),
+        dfs::FileType::TxnChunk | dfs::FileType::EncryptionDict => Err(box_err!(
+            "unsupported unloaded file type {} for file {}",
+            file_meta.file_type,
+            file_id
+        )),
+    }
+}
+
+async fn inspect_unloaded_sst(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+    file_meta: &FileMeta,
+) -> Result<(u64, Vec<u32>)> {
+    let options = options.with_type(dfs::FileType::Sst);
+    let file_size = fs.size(file_id, options).await?;
+    let ranges = if file_meta.level == 0 {
+        let metadata_size = L0Table::metadata_footer_size() as u64;
+        let metadata = read_dfs_range(fs, options, file_id, file_size, metadata_size).await?;
+        L0Table::sst_ranges_from_metadata_footer(file_size, &metadata)?
+    } else {
+        vec![(0, file_size)]
+    };
+    let mut encryption_versions = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        encryption_versions
+            .push(inspect_sst_range_encryption(fs, options, file_id, start, end).await?);
+    }
+    Ok((file_size, encryption_versions))
+}
+
+async fn inspect_sst_range_encryption(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+    start: u64,
+    end: u64,
+) -> Result<u32> {
+    let table_size = end
+        .checked_sub(start)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let table_size = usize::try_from(table_size).map_err(|_| table::Error::InvalidFileSize)?;
+    let footer_size = SsTable::footer_size() as u64;
+    let footer_bytes = read_dfs_range_at(fs, options, file_id, end, footer_size).await?;
+    let mut footer = Footer::default();
+    footer.unmarshal(&footer_bytes);
+    if !footer.is_match() {
+        return Err(table::Error::InvalidMagicNumber.into());
+    }
+    footer.validate_offsets(table_size)?;
+    let properties_start = start
+        .checked_add(footer.properties_offset as u64)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let properties_end = end
+        .checked_sub(footer_size)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let properties =
+        read_dfs_range_between(fs, options, file_id, properties_start, properties_end).await?;
+    Ok(table::sstable::encryption_ver_from_properties(
+        file_id,
+        &footer,
+        &properties,
+    )?)
+}
+
+async fn inspect_unloaded_blob(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+) -> Result<(u64, Vec<u32>)> {
+    let options = options.with_type(dfs::FileType::Blob);
+    let file_size = fs.size(file_id, options).await?;
+    let footer_size = BlobTable::footer_size() as u64;
+    let footer_bytes = read_dfs_range_at(fs, options, file_id, file_size, footer_size).await?;
+    let mut footer = BlobFooter::default();
+    footer.unmarshal(&footer_bytes);
+    let properties_end = file_size
+        .checked_sub(footer_size)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let properties = read_dfs_range_between(
+        fs,
+        options,
+        file_id,
+        footer.properties_offset as u64,
+        properties_end,
+    )
+    .await?;
+    let file_size_usize = usize::try_from(file_size).map_err(|_| table::Error::InvalidFileSize)?;
+    let encryption_ver =
+        BlobTable::encryption_ver_from_properties(file_size_usize, &footer, &properties)?;
+    Ok((file_size, vec![encryption_ver]))
+}
+
+async fn inspect_unloaded_columnar(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+) -> Result<(u64, Vec<u32>)> {
+    let options = options.with_type(dfs::FileType::Columnar);
+    let file_size = fs.size(file_id, options).await?;
+    let footer_size = ColumnarFileFooter::compute_size() as u64;
+    let footer_bytes = read_dfs_range_at(fs, options, file_id, file_size, footer_size).await?;
+    let footer = ColumnarFileFooter::parse(&footer_bytes);
+    let table_offsets_size = (footer.number_tables as usize)
+        .checked_mul(16)
+        .ok_or(table::Error::InvalidFileSize)? as u64;
+    debug_assert_eq!(
+        table_offsets_size,
+        TableOffsets::compute_size(footer.number_tables as usize) as u64
+    );
+    let properties_end = file_size
+        .checked_sub(footer_size)
+        .and_then(|offset| offset.checked_sub(table_offsets_size))
+        .ok_or(table::Error::InvalidFileSize)?;
+    let properties_start = properties_end
+        .checked_sub(footer.properties_size as u64)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let properties =
+        read_dfs_range_between(fs, options, file_id, properties_start, properties_end).await?;
+    let encryption_ver = ColumnarFile::encryption_ver_from_properties(&footer, &properties)?;
+    Ok((file_size, vec![encryption_ver]))
+}
+
+async fn read_dfs_range(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+    file_size: u64,
+    length: u64,
+) -> Result<Bytes> {
+    read_dfs_range_at(fs, options, file_id, file_size, length).await
+}
+
+async fn read_dfs_range_at(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+    end: u64,
+    length: u64,
+) -> Result<Bytes> {
+    let start = end
+        .checked_sub(length)
+        .ok_or(table::Error::InvalidFileSize)?;
+    read_dfs_range_between(fs, options, file_id, start, end).await
+}
+
+async fn read_dfs_range_between(
+    fs: &dyn dfs::Dfs,
+    options: dfs::Options,
+    file_id: u64,
+    start: u64,
+    end: u64,
+) -> Result<Bytes> {
+    if start > end {
+        return Err(table::Error::InvalidFileSize.into());
+    }
+    let expected_len = usize::try_from(end - start).map_err(|_| table::Error::InvalidFileSize)?;
+    let data = fs
+        .read_file(file_id, options.with_start_off(start).with_end_off(end))
+        .await?;
+    if data.len() != expected_len {
+        return Err(table::Error::InvalidFileSize.into());
+    }
+    Ok(data)
+}
+
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
     if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
         let segment_paths = opts
@@ -1894,6 +2180,67 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dfs::Dfs;
+
+    #[test]
+    fn test_unloaded_sst_inventory_reads_encryption_header() {
+        futures::executor::block_on(async {
+            let file_id = 77;
+            let data_key_id = 42;
+            let encryption_key = cloud_encryption::EncryptionKey::new(
+                vec![1; 33],
+                vec![2; 32],
+                cloud_encryption::KEY_TYPE_AES_256_CTR,
+            )
+            .with_key_id(data_key_id)
+            .unwrap();
+            let mut builder = table::sstable::Builder::new(
+                file_id,
+                4096,
+                table::NO_COMPRESSION,
+                0,
+                table::ChecksumType::default(),
+                Some(encryption_key),
+            );
+            let encoded_value = table::Value::encode_buf(0, &[0], 1, b"value");
+            builder
+                .add(
+                    table::InnerKey::from_inner_buf(b"key"),
+                    &table::Value::decode(&encoded_value),
+                    None,
+                )
+                .unwrap();
+            let mut file_data = Vec::new();
+            builder.finish(0, &mut file_data).unwrap();
+
+            let fs = dfs::InMemFs::new();
+            let options = dfs::Options::default().with_type(dfs::FileType::Sst);
+            fs.create(file_id, Bytes::from(file_data), options)
+                .await
+                .unwrap();
+            let file_meta = FileMeta {
+                cf: WRITE_CF as i8,
+                level: 1,
+                file_type: dfs::FileType::Sst,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 0,
+                table_meta_off: 0,
+                snap_version: None,
+            };
+
+            let (_, encryption_versions) = inspect_unloaded_sst(&fs, options, file_id, &file_meta)
+                .await
+                .unwrap();
+            assert_eq!(
+                encryption_versions
+                    .into_iter()
+                    .filter_map(data_key_id_from_encryption_header)
+                    .collect::<Vec<_>>(),
+                vec![data_key_id]
+            );
+        });
+    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {
