@@ -19,6 +19,7 @@ use slog_global::warn;
 use tikv_util::worker::{
     Runnable, ScheduleError, Scheduler as WorkerScheduler, Worker as TaskWorker,
 };
+use txn_types::Key;
 
 use crate::RaftRouter;
 
@@ -30,6 +31,9 @@ pub enum Task {
         region_epoch: RegionEpoch,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
+        /// Encoded Region bucket key used only if SST metadata has no in-span
+        /// candidate. Last-resort liveness split.
+        fallback_key: Option<Vec<u8>>,
     },
 }
 
@@ -130,6 +134,7 @@ impl Runnable for Runner {
                 region_epoch,
                 start_key,
                 end_key,
+                fallback_key,
             } => {
                 let _timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
                 let Some(shard) = self.current_shard(region_id, &region_epoch) else {
@@ -146,11 +151,20 @@ impl Runnable for Runner {
                         LOAD_BASE_SPLIT_EVENT.fallback_block.inc();
                         key
                     }
-                    Ok(None) => {
-                        LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
-                        CHECK_SPLIT_COUNTER.ignore.inc();
-                        return;
-                    }
+                    Ok(None) => match fallback_key {
+                        Some(key) => {
+                            // Last-resort Region-wide bucket split so a still-hot
+                            // Region can keep shrinking when the hot span has no
+                            // SST/block start.
+                            LOAD_BASE_SPLIT_EVENT.fallback_bucket.inc();
+                            Key::from_encoded(key)
+                        }
+                        None => {
+                            LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
+                            CHECK_SPLIT_COUNTER.ignore.inc();
+                            return;
+                        }
+                    },
                     Err(err) => {
                         warn!(
                             "failed to load SST index for half split";
@@ -205,6 +219,7 @@ mod tests {
             region_epoch: RegionEpoch::default(),
             start_key: Vec::new(),
             end_key: Vec::new(),
+            fallback_key: None,
         }
     }
 

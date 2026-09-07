@@ -187,6 +187,10 @@ enum BucketSplitDecision {
     CheckSst {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
+        /// Encoded Region bucket key used only if SST metadata has no in-span
+        /// candidate. Last-resort liveness split; it may sit outside the hot
+        /// span so the still-hot Region can keep shrinking.
+        fallback_key: Option<Vec<u8>>,
     },
     NoCandidate,
 }
@@ -217,7 +221,7 @@ fn decide_bucket_split(
     };
 
     let Some(bucket_meta) = bucket_meta else {
-        return check_sst_for_encoded_range(&start, &end);
+        return check_sst_for_encoded_range(&start, &end, None);
     };
     let keys = &bucket_meta.keys;
     if bucket_meta.region_id != region.get_id()
@@ -226,7 +230,7 @@ fn decide_bucket_split(
         || keys.first().map(Vec::as_slice) != Some(region.get_start_key())
         || keys.last().map(Vec::as_slice) != Some(region.get_end_key())
     {
-        return check_sst_for_encoded_range(&start, &end);
+        return check_sst_for_encoded_range(&start, &end, None);
     }
 
     let ordered_before_end = keys[..keys.len() - 1]
@@ -235,7 +239,7 @@ fn decide_bucket_split(
     let end_is_ordered =
         keys.last().is_some_and(Vec::is_empty) || keys[keys.len() - 2] < keys[keys.len() - 1];
     if !ordered_before_end || !end_is_ordered {
-        return check_sst_for_encoded_range(&start, &end);
+        return check_sst_for_encoded_range(&start, &end, None);
     }
 
     // The first and last entries are Region bounds, not split candidates.
@@ -254,17 +258,27 @@ fn decide_bucket_split(
         }
     }
 
-    // No bucket key sits inside the hot span. Ask SST metadata for a key in
-    // that span instead of splitting at a Region-wide bucket boundary.
-    check_sst_for_encoded_range(&start, &end)
+    // No bucket key sits inside the hot span. Try SST metadata in that span
+    // first. The Region-wide middle bucket is only a last-resort liveness
+    // split if SST also finds no in-span key.
+    let fallback_key = internal_keys.get(internal_keys.len() / 2).cloned();
+    check_sst_for_encoded_range(&start, &end, fallback_key)
 }
 
-fn check_sst_for_encoded_range(start: &[u8], end: &[u8]) -> BucketSplitDecision {
+fn check_sst_for_encoded_range(
+    start: &[u8],
+    end: &[u8],
+    fallback_key: Option<Vec<u8>>,
+) -> BucketSplitDecision {
     let (Some(start_key), Some(end_key)) = (decode_region_key(start), decode_region_key(end))
     else {
         return BucketSplitDecision::NoCandidate;
     };
-    BucketSplitDecision::CheckSst { start_key, end_key }
+    BucketSplitDecision::CheckSst {
+        start_key,
+        end_key,
+        fallback_key,
+    }
 }
 
 fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
@@ -2457,13 +2471,18 @@ impl<'a> PeerMsgHandler<'a> {
                     SplitSource::Load,
                 );
             }
-            BucketSplitDecision::CheckSst { start_key, end_key } => {
+            BucketSplitDecision::CheckSst {
+                start_key,
+                end_key,
+                fallback_key,
+            } => {
                 CHECK_SPLIT_COUNTER.all.inc();
                 let task = SplitCheckTask::ApproximateHalfSplit {
                     region_id,
                     region_epoch,
                     start_key,
                     end_key,
+                    fallback_key,
                 };
                 match self.ctx.global.split_check_scheduler.schedule(task) {
                     Ok(SplitCheckScheduleOutcome::Scheduled) => {}
@@ -4950,6 +4969,7 @@ mod tests {
             BucketSplitDecision::CheckSst {
                 start_key: b"d".to_vec(),
                 end_key: b"e".to_vec(),
+                fallback_key: Some(encode_bytes(b"f")),
             }
         );
         assert_eq!(
@@ -4957,6 +4977,7 @@ mod tests {
             BucketSplitDecision::CheckSst {
                 start_key: b"d".to_vec(),
                 end_key: b"f".to_vec(),
+                fallback_key: Some(encode_bytes(b"f")),
             }
         );
         assert_eq!(
@@ -4991,10 +5012,12 @@ mod tests {
         let hot_de = BucketSplitDecision::CheckSst {
             start_key: b"d".to_vec(),
             end_key: b"e".to_vec(),
+            fallback_key: None,
         };
         let hot_ci = BucketSplitDecision::CheckSst {
             start_key: b"c".to_vec(),
             end_key: b"i".to_vec(),
+            fallback_key: None,
         };
 
         let (bounds_only_region, bounds_only) =
@@ -5037,6 +5060,7 @@ mod tests {
             BucketSplitDecision::CheckSst {
                 start_key: b"d".to_vec(),
                 end_key: b"e".to_vec(),
+                fallback_key: None,
             }
         );
     }
