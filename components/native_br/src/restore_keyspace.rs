@@ -29,7 +29,7 @@ use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
 use engine_traits::ObjectCacheWithHook;
-use file_system::{IoRateLimitMode, IoRateLimiter};
+use file_system::{IoRateLimitMode, IoRateLimiter, IoType};
 use futures::{
     StreamExt,
     stream::{self, FuturesUnordered},
@@ -1548,7 +1548,7 @@ impl BackupSchemaReader {
         let mut snapshot = load()?;
         if snapshot.has_unloaded_tables() {
             self.engine
-                .load_unloaded_tables(shard.id, shard.version, false)
+                .load_unloaded_tables(shard.id, shard.version, false, IoType::Import)
                 .map_err(|err| {
                     format!(
                         "load backup shard {} version {} tables failed: {err}",
@@ -4438,8 +4438,12 @@ impl BackupCluster {
         file_id: u64,
         file_version: i64,
     ) -> Result<SchemaFile> {
-        let schema_file =
-            runtime.block_on(self.kv_engine.as_ref().unwrap().load_schema_file(file_id))?;
+        let schema_file = runtime.block_on(
+            self.kv_engine
+                .as_ref()
+                .unwrap()
+                .load_schema_file(file_id, IoType::Import),
+        )?;
         if schema_file.get_keyspace_id() != self.keyspace_id
             || schema_file.get_version() != file_version
         {
@@ -5529,6 +5533,7 @@ impl MetaApplier {
                             cs,
                             PrepareOpts {
                                 encryption_state: self.encryption_key.to_encryption_state(),
+                                io_type: IoType::Import,
                                 ..Default::default()
                             },
                         )

@@ -1238,7 +1238,7 @@ fn test_lock_cf_repeatable_read() {
         wb.set_property(TXN_FILE_REF, &txn_file_refs);
         engine
             .txn_chunk_mgr
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
         write_data(wb, &applier_tx)
     } + base_ver;

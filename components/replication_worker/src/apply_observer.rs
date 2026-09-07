@@ -6,8 +6,8 @@ use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::ToEncryptionState;
 use kvengine::{
-    IdVer, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta, WRITE_CF,
-    WriteBatch,
+    IdVer, IoType, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta,
+    WRITE_CF, WriteBatch,
     table::{
         memtable::WriteBatchEntry,
         txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
@@ -440,6 +440,7 @@ impl CdcApplyObserver {
                     &txn_file_ref,
                     is_prepared,
                     encryption_state,
+                    IoType::Export,
                 )
             });
             let txn_file = prepare_task

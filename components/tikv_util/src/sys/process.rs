@@ -2,7 +2,7 @@
 
 use std::{
     fmt, io,
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     sync::{
@@ -16,7 +16,7 @@ use std::{
 
 use nix::{
     errno::Errno,
-    libc::{self, pid_t},
+    libc::pid_t,
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
@@ -671,6 +671,10 @@ fn pid_value(pid: &Arc<AtomicU32>) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 fn with_parent_death_signal(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    use nix::libc;
+
     let parent_pid = unsafe { libc::getpid() };
     unsafe {
         cmd.pre_exec(move || {
