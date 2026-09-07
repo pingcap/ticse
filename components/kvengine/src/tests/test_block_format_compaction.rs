@@ -356,6 +356,7 @@ fn test_normal_flush_task_keeps_captured_block_format() {
         .get_cf(WRITE_CF)
         .put_batch(&mut batch, None, WRITE_CF);
     memtable.set_snap_version(SnapVersion::from(2));
+    memtable.seal();
 
     engine.opts.set_block_format(BlockFormat::SplitColumnsBlock);
     let task = FlushTask::new_normal(&shard, memtable, engine.opts.block_format());
