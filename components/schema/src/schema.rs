@@ -47,6 +47,8 @@ pub struct CiStr {
 pub struct StorageClassTransitionInfo {
     pub tier: String,
     pub after_days: u32,
+    // TiDB omits this field when it is zero.
+    #[serde(default)]
     pub after_seconds: u32,
 }
 
@@ -1216,6 +1218,46 @@ mod tests {
             StorageClassSpec::unmarshal(None),
             StorageClassSpec::default()
         )
+    }
+
+    #[test]
+    fn test_storage_class_metadata_defaults_omitted_after_seconds() {
+        for (rule_json, after_seconds) in [
+            (r#"{"tier":"IA","after_days":30}"#, 0),
+            (r#"{"tier":"IA","after_days":30,"after_seconds":0}"#, 0),
+            (r#"{"tier":"IA","after_days":30,"after_seconds":17}"#, 17),
+        ] {
+            let mut table_json = serde_json::to_value(TableInfo {
+                storage_class_tier: Some(STORAGE_CLASS_TIER_STANDARD.to_owned()),
+                partition: Some(PartitionInfo {
+                    definitions: vec![PartitionDefinition {
+                        storage_class_tier: Some(STORAGE_CLASS_TIER_STANDARD.to_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            // TiDB omits after_seconds when it is zero, for both table and
+            // partition metadata.
+            let rule: serde_json::Value = serde_json::from_str(rule_json).unwrap();
+            let rules = serde_json::json!([rule]);
+            table_json["storage_class_transitions"] = rules.clone();
+            table_json["partition"]["definitions"][0]["storage_class_transitions"] = rules;
+
+            let table: TableInfo = serde_json::from_value(table_json).unwrap();
+            let expected = StorageClassSpec {
+                default_tier: StorageClass::Unspecified,
+                transit_rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: StdDuration::from_secs(30 * 86400 + after_seconds),
+                }],
+            };
+            assert_eq!(table.storage_class_spec(), expected);
+            let partition = &table.partition.as_ref().unwrap().definitions[0];
+            assert_eq!(partition.storage_class_spec(), expected);
+        }
     }
 
     #[test]
