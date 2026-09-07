@@ -63,8 +63,8 @@ pub trait Store: Send {
     #[maybe_async]
     fn get(&self, key: &Key, statistics: &mut Statistics) -> Result<Option<Value>>;
 
-    /// Re-use last cursor to incrementally (if possible) fetch the provided
-    /// key.
+    /// Re-use last cursor to incrementally fetch the provided key when the
+    /// implementation can do so efficiently.
     #[maybe_async]
     fn incremental_get(&mut self, key: &Key) -> Result<Option<Value>>;
 
@@ -75,10 +75,11 @@ pub trait Store: Send {
     /// draining them.
     fn incremental_get_statistics(&self) -> Statistics;
 
-    /// Whether there was data > ts during previous incremental gets.
+    /// Whether incremental point gets saw MVCC state newer than the read ts.
     fn incremental_get_met_newer_ts_data(&self) -> NewerTsCheckState;
 
-    /// Whether checks the newer ts data
+    /// Whether this store instance can participate in coprocessor cacheability
+    /// checks for the source request region.
     fn is_check_has_newer_ts_data(&self) -> bool;
 
     /// Fetch the provided set of keys.

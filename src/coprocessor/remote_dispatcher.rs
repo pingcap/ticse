@@ -47,7 +47,7 @@ use crate::{
         Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result,
         decode_query_digest, metrics::*,
     },
-    storage::txn::check_locks,
+    storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
@@ -678,6 +678,10 @@ fn build_remote_dag_request(
     cop_req.ranges = req_ctx.ranges.clone().into();
     cop_req.paging_size =
         large_topn_paging_size(dag, topn_max_pushdown_rows).unwrap_or(u32::MAX as u64);
+    // Preserve only cache admission for the remote execution. The local
+    // endpoint has already handled cache-hit validation, so forwarding the
+    // client's if-match version would let the worker return an empty response.
+    cop_req.is_cache_enabled = req_ctx.cache_match_version.is_some();
     cop_req
 }
 
@@ -974,6 +978,20 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
+fn set_remote_cache_metadata(
+    resp: &mut Response,
+    is_cache_enabled: bool,
+    snapshot_write_sequence: u64,
+    origin_met_uncacheable_data: bool,
+) {
+    if is_cache_enabled {
+        if origin_met_uncacheable_data {
+            resp.set_can_be_cached(false);
+        }
+        resp.set_cache_last_version(snapshot_write_sequence);
+    }
+}
+
 pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
@@ -1010,9 +1028,14 @@ impl RemoteDagDispatcher {
         }
     }
 
-    fn check_locks(&self) -> Result<()> {
+    fn check_locks(&self) -> Result<bool> {
         let mut stats = Statistics::default();
         let mut lock_iter = self.snap.new_iterator(LOCK_CF, false, false, None, true);
+        let mut met_uncacheable_lock = if self.req.get_is_cache_enabled() {
+            NewerTsCheckState::NotMetYet
+        } else {
+            NewerTsCheckState::Unknown
+        };
         for (start, end) in &self.ranges {
             lock_iter.set_range(start.clone(), end.clone());
             check_locks(
@@ -1020,14 +1043,15 @@ impl RemoteDagDispatcher {
                 &self.bypass_locks,
                 self.req.start_ts,
                 &mut stats,
+                &mut met_uncacheable_lock,
             )?;
         }
-        Ok(())
+        Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<Vec<u8>> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body) = encode_remote_request_body(
+        let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
             &self.ranges,
             self.req.start_ts,
@@ -1056,7 +1080,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok(data),
+                Ok(data) => return Ok((data, met_newer_ts)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1099,13 +1123,24 @@ impl RemoteDagDispatcher {
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
-        self.check_locks()?;
+        let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok(data) => {
+            Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
+                // The worker snapshot message does not carry the origin
+                // shard's write sequence. Veto worker-side cache admission if
+                // the origin observed newer data omitted from the serialized
+                // request, then stamp the cache token from the exact snapshot
+                // used to build this request.
+                set_remote_cache_metadata(
+                    &mut resp,
+                    self.req.get_is_cache_enabled(),
+                    self.snap.get_write_sequence(),
+                    met_uncacheable_lock || met_newer_ts,
+                );
                 let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
@@ -1327,11 +1362,11 @@ pub fn encode_remote_request_body(
     start_ts: u64,
     snap: &SnapAccess,
     cache_key: bool,
-) -> (String, Vec<u8>) {
-    let mem_data = snap.build_mem_data(ranges, start_ts);
+) -> (String, Vec<u8>, bool) {
+    let (mem_data, met_newer_ts) = snap.build_mem_data(ranges, start_ts);
     let (key, snap_data) = snap.marshal(ranges, true, cache_key);
     let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
-    (key, req_body)
+    (key, req_body, met_newer_ts)
 }
 
 pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
@@ -2391,6 +2426,43 @@ mod tests {
         assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
         assert_eq!(req.get_paging_size_bytes(), 0);
+    }
+
+    #[test]
+    fn test_build_remote_dag_request_preserves_cache_enablement() {
+        let req_ctx = ReqContext::new(
+            Default::default(),
+            Vec::new(),
+            Duration::from_secs(100),
+            None,
+            None,
+            TimeStamp::max(),
+            Some(42),
+            None,
+        );
+        let dag = DagRequest::default();
+        let req = build_remote_dag_request(&dag, &req_ctx, 50_000);
+
+        assert!(req.get_is_cache_enabled());
+        assert_eq!(req.get_cache_if_match_version(), 0);
+    }
+
+    #[test]
+    fn test_set_remote_cache_metadata_uses_origin_evidence() {
+        let mut resp = Response::default();
+        resp.set_can_be_cached(true);
+        resp.set_cache_last_version(7);
+
+        set_remote_cache_metadata(&mut resp, true, 89, false);
+        assert!(resp.get_can_be_cached());
+        assert_eq!(resp.get_cache_last_version(), 89);
+
+        set_remote_cache_metadata(&mut resp, true, 144, true);
+        assert!(!resp.get_can_be_cached());
+        assert_eq!(resp.get_cache_last_version(), 144);
+
+        set_remote_cache_metadata(&mut resp, false, 233, false);
+        assert_eq!(resp.get_cache_last_version(), 144);
     }
 
     #[test]
