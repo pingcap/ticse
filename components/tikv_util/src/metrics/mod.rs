@@ -43,7 +43,11 @@ pub const PSI_PATH: &str = "";
 
 pub mod allocator_metrics;
 
-pub use self::metrics_reader::HistogramReader;
+mod auto_flush;
+pub use self::{
+    auto_flush::{AutoFlushHistogram, AutoFlushHistogramInner},
+    metrics_reader::HistogramReader,
+};
 
 mod metrics_reader;
 

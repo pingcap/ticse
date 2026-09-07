@@ -4,6 +4,8 @@
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
+use raftstore::store::metrics::STORE_APPLY_LOG_HISTOGRAM;
+use tikv_util::metrics::{AutoFlushHistogram, AutoFlushHistogramInner};
 
 make_auto_flush_static_metric! {
     pub label_enum RaftEntryFetchKind {
@@ -79,6 +81,8 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref STORE_APPLY_LOG_HISTOGRAM_STATIC: AutoFlushHistogram =
+        auto_flush_from!(STORE_APPLY_LOG_HISTOGRAM, AutoFlushHistogram);
     pub static ref NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES: Histogram =
         register_histogram!(
             "native_br_raft_log_export_segment_physical_bytes",
