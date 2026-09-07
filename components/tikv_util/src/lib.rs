@@ -60,6 +60,7 @@ pub mod logger;
 pub mod lru;
 pub mod math;
 pub mod memory;
+pub mod memory_budget;
 pub mod merge_range;
 pub mod metrics;
 pub mod mpsc;

@@ -289,7 +289,7 @@ based on size or policy.
 ### Request Flow Summary
 
 1. Hyper receives `/coprocessor` request.
-2. Body is read into memory (bytes).
+2. Body is read into memory, with byte admission when `cop-input-memory.enabled`.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.
    - in-memory table data.
@@ -311,6 +311,30 @@ based on size or policy.
   to avoid repeated network reads.
 - Timeouts at multiple stages prevent worker overload.
 - Per-keyspace permits ensure fairness.
+
+### HTTP input byte admission
+
+`[cop-input-memory]` is opt-in and applies only to this HTTP path. Its shared
+ledger checks `node-limit` and `keyspace-limit` together before allocating raw
+body backing. Until the existing V1 request protobuf identifies the keyspace,
+input is charged to a bounded shared `staging-limit`; reassignment preserves
+the node charge. Keyspace zero is a real account, not the staging account.
+
+Growth reserves both old and new capacities until the old allocation is freed.
+The reservation follows the `Bytes` owner across the worker runtime and permit
+queue, and is refunded only after the last clone or slice releases the backing.
+Dropping an HTTP waiter does not refund input still owned by detached work.
+Receive errors and `read-timeout` release partial input; pressure fails promptly
+with 503, fixed size limits with 413, and invalid framing with 400.
+
+`max-body-size` bounds actual input without trusting Content-Length. Allow room
+for growth peaks when sizing budgets. The defaults (256 MiB node, 128 MiB per
+keyspace, 8 MiB staging, 64 MiB body) are evaluation values, not an overall worker
+memory allocation. Hyper chunks, decoded protobufs, execution, and response
+allocations are excluded; existing snapshot/file quotas remain separate.
+`tikv_worker_cop_input_memory_bytes` exposes reserved and live capacity (the
+latter from `MemoryTrace`); these are overlapping views, not additive usage.
+Admission always uses the synchronous ledger, not sampled metrics.
 
 ### Timeouts, response size, and DFS cache
 

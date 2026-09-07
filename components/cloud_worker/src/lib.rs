@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod common;
+mod coprocessor_input;
 mod encryption;
 mod error;
 mod load_data;
@@ -68,6 +69,7 @@ use tikv_util::{
     AsyncSafeRuntime,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     memory::MemoryLimiter,
+    memory_budget::MemoryBudget,
     shutdown_runtimes,
     sys::{
         SysQuota,
@@ -385,6 +387,13 @@ fn start_server_impl(
     let strict_file_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(
         strict_file_memory_quota_cap,
     ));
+    let cop_input_memory_budget = config.cop_input_memory.enabled.then(|| {
+        MemoryBudget::new(
+            config.cop_input_memory.node_limit.0 as usize,
+            config.cop_input_memory.keyspace_limit.0 as usize,
+            config.cop_input_memory.staging_limit.0 as usize,
+        )
+    });
     info!(
         "cop-worker strict file memory quota";
         "cap" => strict_file_memory_quota_cap,
@@ -483,6 +492,7 @@ fn start_server_impl(
         rsmeter_pubsub_service,
         strict_file_memory_quota,
         strict_file_memory_quota_wait_timeout,
+        cop_input_memory_budget,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -973,6 +983,60 @@ async fn register_compactor_to_store(
 #[macro_use]
 extern crate serde_derive;
 
+/// Opt-in byte admission for the raw HTTP `/coprocessor` input backing.
+/// These limits do not include decoded requests, execution, or file memory.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct CopInputMemoryConfig {
+    pub enabled: bool,
+    /// Shared input reservation cap across all keyspaces on this worker.
+    pub node_limit: ReadableSize,
+    /// Input reservation cap for each keyspace, including buffer growth peaks.
+    pub keyspace_limit: ReadableSize,
+    /// Shared cap while receiving the prefix that identifies the keyspace.
+    pub staging_limit: ReadableSize,
+    /// Maximum wire body length; growing a buffer also reserves its old
+    /// backing.
+    pub max_body_size: ReadableSize,
+    /// Bounds the entire body receive, including clients that send slowly.
+    pub read_timeout: ReadableDuration,
+}
+
+impl Default for CopInputMemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_limit: ReadableSize::mb(256),
+            keyspace_limit: ReadableSize::mb(128),
+            staging_limit: ReadableSize::mb(8),
+            max_body_size: ReadableSize::mb(64),
+            read_timeout: ReadableDuration::secs(60),
+        }
+    }
+}
+
+impl CopInputMemoryConfig {
+    fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.staging_limit.0 < 8
+            || self.max_body_size.0 < 16
+            || self.staging_limit > self.node_limit
+            || self.keyspace_limit > self.node_limit
+            || self.max_body_size > self.keyspace_limit
+            || self.node_limit.0 > usize::MAX as u64
+            || self.read_timeout.0.is_zero()
+        {
+            return Err("cop-input-memory requires staging-limit >= 8B, max-body-size >= 16B, \
+                        staging-limit <= node-limit, max-body-size <= keyspace-limit <= node-limit, \
+                        a node-limit that fits usize, and a positive read-timeout"
+                .into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1075,6 +1139,7 @@ pub struct Config {
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
     pub resource_metering: resource_metering::Config,
     pub black_list: BlackListConfigWithReqTypes,
+    pub cop_input_memory: CopInputMemoryConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -1129,6 +1194,7 @@ impl Default for Config {
             memory_profile_auto_dump: Default::default(),
             resource_metering: Default::default(),
             black_list: BlackListConfigWithReqTypes::default(),
+            cop_input_memory: CopInputMemoryConfig::default(),
         }
     }
 }
@@ -1192,6 +1258,7 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        self.cop_input_memory.validate()?;
         Ok(())
     }
 
