@@ -7,6 +7,6 @@ mod kv;
 mod sst_service;
 
 pub use kv::Service as KvService;
-pub use sst_service::ImportSstService;
+pub use sst_service::{ImportSstService, RestoreRegionService};
 
 pub use self::diagnostics::Service as DiagnosticsService;

@@ -1,0 +1,45 @@
+# Apply after docker-compose.yml and docker-compose.classic-restore.yml.
+# This debug-only profile uses dynamic Worker registration and publishes gRPC
+# ports for the generated client. It preserves the existing named volumes.
+services:
+  tikv-1:
+    environment:
+      DFS_REMOTE_COMPACTOR_ADDR: ""
+    command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && sed '/^remote-compactor-addr[[:space:]]*=/d' /etc/tikv/tikv.toml >/tmp/restore-region-tikv.toml && exec /tikv-server --config /tmp/restore-region-tikv.toml"]
+    ports:
+      - "127.0.0.1:20161:20160"
+  tikv-2:
+    environment:
+      DFS_REMOTE_COMPACTOR_ADDR: ""
+    command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && sed '/^remote-compactor-addr[[:space:]]*=/d' /etc/tikv/tikv.toml >/tmp/restore-region-tikv.toml && exec /tikv-server --config /tmp/restore-region-tikv.toml"]
+    ports:
+      - "127.0.0.1:20162:20160"
+  tikv-3:
+    environment:
+      DFS_REMOTE_COMPACTOR_ADDR: ""
+    command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && sed '/^remote-compactor-addr[[:space:]]*=/d' /etc/tikv/tikv.toml >/tmp/restore-region-tikv.toml && exec /tikv-server --config /tmp/restore-region-tikv.toml"]
+    ports:
+      - "127.0.0.1:20163:20160"
+  tikv-worker:
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          set -- $$(hostname -i);
+          test -n "$$1" &&
+          (curl -fsS "http://$$1:19000/metrics" >/dev/null ||
+          wget -q -O - "http://$$1:19000/metrics" >/dev/null)
+    # Worker currently registers its listen SocketAddr, so resolve the container
+    # IP at startup instead of registering 0.0.0.0 or adding a new product option.
+    command:
+      - -ec
+      - |
+        set -- $$(hostname -i)
+        test -n "$$1"
+        mkdir -p /var/lib/tikv-worker /var/log/tikv-worker
+        sed -e "s/^addr = .*/addr = \"$$1:19000\"/" \
+            -e 's/^register = false/register = true/' \
+            /etc/tikv-worker/classic-restore.toml >/tmp/restore-region-worker.toml
+        # Add this root option before the first TOML table.
+        sed -i '/^register = true/a update-interval = "1s"' /tmp/restore-region-worker.toml
+        exec /tikv-worker --config /tmp/restore-region-worker.toml --log-file /var/log/tikv-worker/tikv-worker.log

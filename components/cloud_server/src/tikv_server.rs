@@ -123,7 +123,7 @@ use crate::{
     raftkv::*,
     resolve,
     server::Server,
-    service::{DiagnosticsService, ImportSstService},
+    service::{DiagnosticsService, ImportSstService, RestoreRegionService},
     setup::{
         initial_logger, initial_metric, report_advertise_addr_probe_failures,
         validate_and_persist_config,
@@ -1308,6 +1308,17 @@ impl TikvServer {
             self.config.raft_store.raft_entry_max_size,
             self.router.clone(),
             servers.importer.clone(),
+            RestoreRegionService::new(
+                self.config.server.cluster_id,
+                self.config.storage.api_version(),
+                self.config.server.classic_restore_concurrency,
+                self.raw_engines.kv.comp_client.clone(),
+                self.security_mgr
+                    .http_client_with_options(
+                        security::HttpClientOptions::default().pool_max_idle_per_host(0),
+                    )
+                    .expect("cannot create Classic Restore HTTP client"),
+            ),
         );
         if servers
             .server

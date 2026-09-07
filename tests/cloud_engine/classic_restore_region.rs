@@ -1,0 +1,461 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
+
+//! Real Compose acceptance. Restore operations use only the generated gRPC
+//! client.
+
+use std::{
+    env,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use api_version::ApiV2;
+use external_storage_export::{BackendConfig, UnpinReader, create_storage};
+use futures::io::Cursor;
+use grpcio::{CallOption, Channel, ChannelBuilder, Environment};
+use hyper::{Body, Client, Request};
+use kvproto::{
+    brpb::{S3, StorageBackend},
+    import_sstpb::{ImportSstClient, RestoreRegionRequest, RestoreRegionSource, RewriteRule},
+    kvrpcpb::{ApiVersion, Context, GetRequest, ScanRequest, SplitRegionRequest},
+    pdpb::{GetRegionRequest, GetRegionResponse, GetStoreRequest, PdClient, RequestHeader},
+    tikvpb::TikvClient,
+};
+use test_sst_importer::gen_sst_file_with_kvs;
+use txn_types::{Key, TimeStamp, Write, WriteType};
+use uuid::Uuid;
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(180);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct ComposeClient {
+    env: Arc<Environment>,
+    pd: PdClient,
+    header: RequestHeader,
+    pd_http: String,
+}
+
+impl ComposeClient {
+    fn new() -> Self {
+        let env = Arc::new(Environment::new(2));
+        let pd = PdClient::new(
+            ChannelBuilder::new(env.clone())
+                .connect(&required_env("CLASSIC_RESTORE_COMPOSE_PD_ADDR")),
+        );
+        let mut header = RequestHeader::default();
+        header.set_cluster_id(
+            required_env("CLASSIC_RESTORE_COMPOSE_CLUSTER_ID")
+                .parse()
+                .unwrap(),
+        );
+        Self {
+            env,
+            pd,
+            header,
+            pd_http: required_env("CLASSIC_RESTORE_COMPOSE_PD_URL"),
+        }
+    }
+
+    fn region(&self, key: &[u8]) -> GetRegionResponse {
+        let mut request = GetRegionRequest::default();
+        request.set_header(self.header.clone());
+        request.set_region_key(Key::from_raw(key).into_encoded());
+        let response = self.pd.get_region_opt(&request, call_option()).unwrap();
+        assert!(
+            !response.get_header().has_error(),
+            "{:?}",
+            response.get_header()
+        );
+        response
+    }
+
+    fn channel(&self, store_id: u64) -> Channel {
+        let mut request = GetStoreRequest::default();
+        request.set_header(self.header.clone());
+        request.set_store_id(store_id);
+        let response = self.pd.get_store_opt(&request, call_option()).unwrap();
+        assert!(
+            !response.get_header().has_error(),
+            "{:?}",
+            response.get_header()
+        );
+        // The isolated overlay publishes these ports; PD keeps container addresses.
+        let address = match response.get_store().get_address() {
+            "tikv-1:20160" => "127.0.0.1:20161",
+            "tikv-2:20160" => "127.0.0.1:20162",
+            "tikv-3:20160" => "127.0.0.1:20163",
+            address => panic!("unexpected Compose store address: {}", address),
+        };
+        ChannelBuilder::new(self.env.clone()).connect(address)
+    }
+
+    fn context(region: &GetRegionResponse) -> Context {
+        let mut context = Context::default();
+        context.set_region_id(region.get_region().get_id());
+        context.set_region_epoch(region.get_region().get_region_epoch().clone());
+        context.set_peer(region.get_leader().clone());
+        context.set_api_version(ApiVersion::V2);
+        context
+    }
+
+    fn split(&self, key: &[u8]) {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            let region = self.region(key);
+            if region.get_region().get_start_key() == Key::from_raw(key).as_encoded() {
+                return;
+            }
+            if region.has_leader() {
+                let mut request = SplitRegionRequest::default();
+                request.set_context(Self::context(&region));
+                request.set_split_key(key.to_vec());
+                let response = TikvClient::new(self.channel(region.get_leader().get_store_id()))
+                    .split_region_opt(&request, call_option())
+                    .unwrap();
+                assert!(response.get_errors().is_empty(), "{:?}", response);
+                if response.has_region_error() {
+                    let error = response.get_region_error();
+                    assert!(
+                        error.has_not_leader() || error.has_epoch_not_match(),
+                        "split failed: {:?}",
+                        error
+                    );
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out splitting target Region"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn ready_region(&self, start: &[u8], end: &[u8]) -> GetRegionResponse {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            let region = self.region(start);
+            if region.has_leader()
+                && region.get_region().get_peers().len() == 3
+                && region.get_pending_peers().is_empty()
+                && region.get_down_peers().is_empty()
+                && region.get_region().get_start_key() == Key::from_raw(start).as_encoded()
+                && region.get_region().get_end_key() == Key::from_raw(end).as_encoded()
+            {
+                return region;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "target Region not ready: {:?}",
+                region
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn restore(&self, request: &mut RestoreRegionRequest, start: &[u8], end: &[u8]) {
+        let region = self.ready_region(start, end);
+        request.set_context(Self::context(&region));
+        let response = ImportSstClient::new(self.channel(region.get_leader().get_store_id()))
+            .restore_region_opt(request, call_option())
+            .expect("RestoreRegion transport failed");
+        assert!(
+            !response.has_error(),
+            "RestoreRegion failed: {:?}",
+            response
+        );
+        eprintln!(
+            "RestoreRegion applied: region={} leader_store={}",
+            region.get_region().get_id(),
+            region.get_leader().get_store_id()
+        );
+    }
+
+    fn assert_value(&self, key: &[u8], expected: Option<&[u8]>, version: u64) {
+        let region = self.region(key);
+        let mut request = GetRequest::default();
+        request.set_context(Self::context(&region));
+        request.set_key(key.to_vec());
+        request.set_version(version);
+        let response = TikvClient::new(self.channel(region.get_leader().get_store_id()))
+            .kv_get_opt(&request, call_option())
+            .unwrap();
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(!response.has_error(), "{:?}", response);
+        assert_eq!(response.get_not_found(), expected.is_none());
+        assert_eq!(response.get_value(), expected.unwrap_or_default());
+    }
+
+    fn assert_rows(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        expected: &[(Vec<u8>, Vec<u8>)],
+        version: u64,
+    ) -> u64 {
+        let region = self.ready_region(start, end);
+        let mut request = ScanRequest::default();
+        request.set_context(Self::context(&region));
+        request.set_start_key(start.to_vec());
+        request.set_end_key(end.to_vec());
+        request.set_limit(100);
+        request.set_version(version);
+        let response = TikvClient::new(self.channel(region.get_leader().get_store_id()))
+            .kv_scan_opt(&request, call_option())
+            .unwrap();
+        assert!(!response.has_region_error(), "{:?}", response);
+        let rows: Vec<_> = response
+            .get_pairs()
+            .iter()
+            .map(|pair| {
+                assert!(!pair.has_error(), "{:?}", pair);
+                (pair.get_key().to_vec(), pair.get_value().to_vec())
+            })
+            .collect();
+        assert_eq!(rows, expected);
+        eprintln!(
+            "verified region={} leader_store={} rows={}",
+            region.get_region().get_id(),
+            region.get_leader().get_store_id(),
+            rows.len()
+        );
+        region.get_leader().get_store_id()
+    }
+
+    async fn transfer_leader(&self, start: &[u8], store_id: u64) {
+        let region = self.region(start);
+        if region.get_leader().get_store_id() == store_id {
+            return;
+        }
+        let body = serde_json::json!({
+            "name": "transfer-leader",
+            "region_id": region.get_region().get_id(),
+            "to_store_id": store_id,
+        });
+        let request = Request::post(format!("{}/pd/api/v1/operators", self.pd_http))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let response = tokio::time::timeout(WAIT_TIMEOUT, Client::new().request(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let status = response.status();
+        let body = tokio::time::timeout(WAIT_TIMEOUT, hyper::body::to_bytes(response.into_body()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "PD transfer-leader failed: {} {:?}",
+            status,
+            body
+        );
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            let current = self.region(start);
+            if current.get_leader().get_store_id() == store_id {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "leader did not transfer to store {}",
+                store_id
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+enum Scenario {
+    NormalAndEmpty,
+    Retry,
+}
+
+#[test]
+#[ignore]
+fn test_classic_restore_region_compose_normal_and_empty() {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run_compose(Scenario::NormalAndEmpty));
+}
+
+#[test]
+#[ignore]
+fn test_classic_restore_region_compose_retry() {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run_compose(Scenario::Retry));
+}
+
+async fn run_compose(scenario: Scenario) {
+    let cluster = ComposeClient::new();
+    let run_id = Uuid::new_v4().to_simple().to_string();
+    let source_prefix = format!(
+        "{}/{}",
+        required_env("CLASSIC_RESTORE_COMPOSE_PREFIX"),
+        run_id
+    );
+    // Use a real, enabled non-default keyspace selected from PD. CSE represents
+    // keyspace zero without a prefix, so x000000 is not a valid substitute here.
+    let keyspace_id: u32 = required_env("CLASSIC_RESTORE_COMPOSE_KEYSPACE_ID")
+        .parse()
+        .unwrap();
+    const SOURCE_KEYSPACE_ID: u32 = 0x00ff_fffe;
+    assert!((1..=0x00ff_ffff).contains(&keyspace_id));
+    assert_ne!(keyspace_id, SOURCE_KEYSPACE_ID);
+    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let target_prefix = [
+        keyspace_prefix.as_slice(),
+        b"classic-restore/",
+        run_id.as_bytes(),
+        b"/",
+    ]
+    .concat();
+    // The backup uses a distinct keyspace prefix as well as a different logical
+    // path; successful reads therefore prove the complete prefix rewrite.
+    let source_keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(SOURCE_KEYSPACE_ID);
+    let source_key_prefix = [source_keyspace_prefix.as_slice(), b"classic-backup/"].concat();
+    let target_key = |suffix: &[u8]| [target_prefix.as_slice(), suffix].concat();
+    let start = target_key(b"m");
+    let end = target_key(b"t");
+    let empty_start = target_key(b"u");
+    let empty_end = target_key(b"v");
+    let timestamp = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64)
+        << 18;
+    let commit_ts = timestamp + 10;
+    let read_ts = timestamp + 100;
+
+    // Produce genuine Classic write/default SSTs spanning both target boundaries.
+    let fixture = tempfile::tempdir().unwrap();
+    let suffixes = [b"a", b"m", b"n", b"s", b"t", b"z"];
+    let long_value = vec![b'L'; 512];
+    let mut write_rows = Vec::new();
+    let mut expected = Vec::new();
+    for suffix in suffixes {
+        let raw_key = [source_key_prefix.as_slice(), suffix].concat();
+        let value = if suffix == b"n" {
+            long_value.clone()
+        } else {
+            [b"value-".as_slice(), suffix].concat()
+        };
+        let short_value = (suffix != b"n").then(|| value.clone());
+        let write = Write::new(WriteType::Put, TimeStamp::new(timestamp), short_value)
+            .as_ref()
+            .to_bytes();
+        write_rows.push((mvcc_key(&raw_key, commit_ts), write));
+        if suffix >= b"m" && suffix < b"t" {
+            expected.push((target_key(suffix), value));
+        }
+    }
+    let write_refs: Vec<_> = write_rows
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.as_slice()))
+        .collect();
+    let (_, write_bytes) = gen_sst_file_with_kvs(fixture.path().join("write.sst"), &write_refs);
+    let default_key = mvcc_key(&[source_key_prefix.as_slice(), b"n"].concat(), timestamp);
+    let (_, default_bytes) = gen_sst_file_with_kvs(
+        fixture.path().join("default.sst"),
+        &[(default_key.as_slice(), long_value.as_slice())],
+    );
+    let host_backend = backend(
+        &required_env("CLASSIC_RESTORE_COMPOSE_MINIO_ENDPOINT"),
+        &source_prefix,
+    );
+    let storage = create_storage(&host_backend, BackendConfig::default()).unwrap();
+    let mut request = RestoreRegionRequest::default();
+    request.set_storage_backend(backend(
+        &required_env("CLASSIC_RESTORE_COMPOSE_SOURCE_ENDPOINT"),
+        &source_prefix,
+    ));
+    for (name, cf, bytes) in [
+        ("write.sst", "write", write_bytes),
+        ("default.sst", "default", default_bytes),
+    ] {
+        let length = bytes.len() as u64;
+        storage
+            .write(name, UnpinReader(Box::new(Cursor::new(bytes))), length)
+            .await
+            .unwrap();
+        let mut source = RestoreRegionSource::default();
+        source.set_name(name.to_owned());
+        source.set_length(length);
+        source.set_cf(cf.to_owned());
+        let mut rewrite = RewriteRule::default();
+        rewrite.set_old_key_prefix(source_key_prefix.to_vec());
+        rewrite.set_new_key_prefix(target_prefix.clone());
+        source.set_rewrite_rule(rewrite);
+        request.mut_sources().push(source);
+    }
+
+    // Pre-split real Regions and use their current leader/epoch from PD.
+    for key in [&start, &end, &empty_start, &empty_end] {
+        cluster.split(key);
+    }
+    let region = cluster.ready_region(&start, &end);
+    cluster.assert_rows(&start, &end, &[], read_ts);
+    cluster.assert_rows(&empty_start, &empty_end, &[], read_ts);
+    cluster.restore(&mut request, &start, &end);
+    cluster.assert_rows(&start, &end, &expected, read_ts);
+    for suffix in [b"a", b"t", b"z"] {
+        cluster.assert_value(&target_key(suffix), None, read_ts);
+    }
+
+    if matches!(scenario, Scenario::Retry) {
+        // A lost success response can cause the caller to submit the same
+        // sources. This is a real second build, not a cached BuildResult.
+        cluster.restore(&mut request, &start, &end);
+        cluster.assert_rows(&start, &end, &expected, read_ts);
+        eprintln!("RestoreRegion Compose retry acceptance passed");
+        return;
+    }
+
+    // Read through each actual peer as leader, proving follower prepare/Apply.
+    assert_eq!(region.get_region().get_peers().len(), 3);
+    for peer in region.get_region().get_peers() {
+        cluster.transfer_leader(&start, peer.get_store_id()).await;
+        let read_store = cluster.assert_rows(&start, &end, &expected, read_ts);
+        assert_eq!(read_store, peer.get_store_id());
+    }
+
+    // The same sources crop to zero rows in this separate empty Region.
+    cluster.restore(&mut request, &empty_start, &empty_end);
+    cluster.assert_rows(&empty_start, &empty_end, &[], read_ts);
+    eprintln!(
+        "RestoreRegion Compose normal acceptance passed: rewrite, bounds, three leaders, empty"
+    );
+}
+
+fn call_option() -> CallOption {
+    CallOption::default().timeout(RPC_TIMEOUT)
+}
+
+fn required_env(name: &str) -> String {
+    let value = env::var(name).unwrap_or_else(|_| panic!("missing {}", name));
+    assert!(!value.is_empty(), "empty {}", name);
+    value
+}
+
+fn backend(endpoint: &str, prefix: &str) -> StorageBackend {
+    let mut s3 = S3::default();
+    s3.set_endpoint(endpoint.to_owned());
+    s3.set_region(required_env("CLASSIC_RESTORE_COMPOSE_REGION"));
+    s3.set_bucket(required_env("CLASSIC_RESTORE_COMPOSE_BUCKET"));
+    s3.set_prefix(prefix.to_owned());
+    s3.set_access_key(required_env("CLASSIC_RESTORE_COMPOSE_ACCESS_KEY"));
+    s3.set_secret_access_key(required_env("CLASSIC_RESTORE_COMPOSE_SECRET_KEY"));
+    s3.set_force_path_style(true);
+    let mut backend = StorageBackend::default();
+    backend.set_s3(s3);
+    backend
+}
+
+fn mvcc_key(raw_key: &[u8], timestamp: u64) -> Vec<u8> {
+    Key::from_raw(raw_key)
+        .append_ts(TimeStamp::new(timestamp))
+        .into_encoded()
+}

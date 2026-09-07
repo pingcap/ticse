@@ -9,7 +9,8 @@ use super::worker_protocol::PrepareTaskResult;
 /// Converts a validated Worker result into a regular-file ingest ChangeSet.
 ///
 /// The caller must validate the result through the shared Worker protocol and
-/// check the current Region authority, including its full epoch and range.
+/// preserve the request's Region version through the existing leader, version,
+/// and range checks in the ingest path.
 /// This function only moves the supplied metadata; it performs no IO or
 /// validation and does not propose the ChangeSet. The existing
 /// `on_ingest_files` path replaces the bottom-level placeholders using the live

@@ -40,6 +40,9 @@ use tikv_util::{
 use tokio::{runtime::Runtime, time::sleep};
 use trace_event::types::TraceContext;
 
+mod restore_region;
+pub use restore_region::RestoreRegionService;
+
 /// ImportSstService provides tikv-server with the ability to ingest SST files.
 ///
 /// It saves the SST sent from client to a file and then sends a command to
@@ -52,7 +55,7 @@ pub struct ImportSstService<Router> {
     importer: Arc<SstImporter>,
     limiter: Limiter,
     task_slots: Arc<Mutex<HashSet<PathBuf>>>,
-    #[allow(dead_code)]
+    restore: RestoreRegionService,
     raft_entry_max_size: ReadableSize,
 }
 
@@ -70,6 +73,7 @@ where
         raft_entry_max_size: ReadableSize,
         router: Router,
         importer: Arc<SstImporter>,
+        restore: RestoreRegionService,
     ) -> (ImportSstService<Router>, Runtime) {
         let props = tikv_util::thread_group::current_properties();
         let threads = tokio::runtime::Builder::new_multi_thread()
@@ -95,6 +99,7 @@ where
                 importer,
                 limiter: Limiter::new(f64::INFINITY),
                 task_slots: Arc::new(Mutex::new(HashSet::default())),
+                restore,
                 raft_entry_max_size,
             },
             threads,
@@ -484,6 +489,44 @@ where
             sink.success(resp)
                 .unwrap_or_else(|e| warn!("send rpc failed"; "err" => %e)),
         );
+    }
+
+    /// Builds Region-scoped backup data on a Worker and responds after ingest
+    /// Apply.
+    fn restore_region(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: RestoreRegionRequest,
+        sink: UnarySink<IngestResponse>,
+    ) {
+        let permit = match self.restore.slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let mut response = IngestResponse::default();
+                response
+                    .mut_error()
+                    .mut_server_is_busy()
+                    .set_reason("too many concurrent RestoreRegion requests".to_owned());
+                ctx.spawn(sink.success(response).unwrap_or_else(|error| {
+                    warn!("send RestoreRegion response failed"; "err" => %error);
+                }));
+                return;
+            }
+        };
+        let service = self.clone();
+        // The importer task owns admission independently of the RPC's lifetime.
+        // A disconnected caller cannot release capacity while Apply is pending.
+        self.threads.spawn(async move {
+            let result = service.restore_region_task(req).await;
+            drop(permit);
+            let sent = match result {
+                Ok(response) => sink.success(response).await,
+                Err(error) => sink.fail(error).await,
+            };
+            if let Err(error) = sent {
+                warn!("send RestoreRegion response failed"; "err" => %error);
+            }
+        });
     }
 
     /// Ingest multiple files by sending a raft command to raftstore.

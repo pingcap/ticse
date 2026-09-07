@@ -149,6 +149,71 @@ the production S3 request shape and target DFS APIs, but it is not evidence of
 production HTTP authentication, temporary-credential rotation, or encrypted
 importer staging.
 
+## RestoreRegion End-to-End Acceptance
+
+The generated gRPC client acceptance requires the additional registration
+profile. Build and verify the debug image as above, then refresh using all three
+files (retain the existing named volumes):
+
+```bash
+cd scripts/docker-compose
+docker compose -f docker-compose.yml -f docker-compose.classic-restore.yml \
+  -f docker-compose.restore-region.yml down
+TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose \
+  -f docker-compose.yml -f docker-compose.classic-restore.yml \
+  -f docker-compose.restore-region.yml up -d
+```
+
+This profile publishes TiKV gRPC ports on `127.0.0.1:20161..20163`, removes the
+static compactor fallback from temporary TiKV configs, and enables registration
+on the restore-enabled Worker. Its numeric listen address is resolved at startup
+so it advertises an address reachable from TiKV. The coprocessor Worker remains
+unregistered. No base configuration or named-volume data is rewritten.
+
+From the repository root:
+
+```bash
+./scripts/docker-compose/run-classic-restore-region-smoke.sh
+```
+
+The runner verifies image identities and the registered Worker list on every
+Store, compiles and discovers both ignored tests, and runs
+`classic_restore_region::test_classic_restore_region_compose_normal_and_empty`
+and `classic_restore_region::test_classic_restore_region_compose_retry` with a
+20-minute execution deadline. Both must pass for the runner to succeed. Each
+test uploads genuine write/default SSTs to a unique
+MinIO source prefix and pre-splits unique keys inside the existing `local_normal`
+transactional keyspace. The runner reads its actual nonzero ID and enabled state
+from PD; the backup uses a distinct source keyspace prefix to exercise rewrite.
+Restore operations use `ImportSstClient::restore_region`; the test
+never calls Prepare, Download, or MultiIngest directly. It checks short/long
+values, rewrite and half-open boundaries, transfers leadership to all three
+peers and reads through each, repeats the same restore, and checks a zero-output
+Region. Logs identify each verified Region and leader Store. Fixture objects
+and restored test keys remain isolated for diagnostics; the runner does not
+delete volumes, reset the cluster, or claim cleanup/GC protection is tested.
+
+After exporting the same `CLASSIC_RESTORE_COMPOSE_*` environment as the runner,
+each behavior can also be executed separately for diagnosis:
+
+```bash
+cargo test --package tests --test cloud_engine --features testexport \
+  classic_restore_region::test_classic_restore_region_compose_normal_and_empty -- \
+  --exact --ignored --nocapture --test-threads=1
+cargo test --package tests --test cloud_engine --features testexport \
+  classic_restore_region::test_classic_restore_region_compose_retry -- \
+  --exact --ignored --nocapture --test-threads=1
+```
+
+The normal test covers three leaders and zero output independently of retry.
+The retry test creates a separate fixture and repeats the same restore before
+checking all rows. A retry failure remains a failed acceptance item; passing
+only the normal test does not satisfy the real-chain acceptance.
+
+This is the real-chain part of R3 acceptance. The separately targeted
+`classic_restore_region_errors` integration tests cover controlled failures and
+Store concurrency; passing only this script is not the entire R3 acceptance.
+
 ## Stop And Clean
 
 ```bash

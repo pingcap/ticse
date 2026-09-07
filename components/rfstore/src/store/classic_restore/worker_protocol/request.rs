@@ -44,7 +44,7 @@ impl PrepareRequestDecodePolicy {
     }
 }
 
-/// Transactional key encoding used by the source backup.
+/// Transactional API version selected for the rewritten target data.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApiVersion {

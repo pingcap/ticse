@@ -71,6 +71,7 @@ fn test_serde_custom_tikv_config() {
     value.memory.enable_thread_exclusive_arena = false;
     value.server = ServerConfig {
         cluster_id: 0, // KEEP IT ZERO, it is skipped by serde.
+        classic_restore_concurrency: 5,
         addr: "example.com:443".to_owned(),
         labels: HashMap::from_iter([("a".to_owned(), "b".to_owned())]),
         advertise_addr: "example.com:443".to_owned(),

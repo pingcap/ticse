@@ -297,6 +297,11 @@ pub struct RemoteCompactor {
 }
 
 impl RemoteCompactor {
+    /// Returns the selected Worker's compaction endpoint.
+    pub fn remote_url(&self) -> &str {
+        &self.remote_url
+    }
+
     pub fn new(remote_url: String, permanent: bool) -> Self {
         Self {
             remote_url,

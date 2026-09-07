@@ -1040,6 +1040,13 @@ Additional notes.
 - Import threads use IO type tagging to isolate IO metrics.
 - A periodic tick shrinks importer state to control memory usage.
 
+Classic Restore uses the same runtime but bypasses local importer file state.
+`RestoreRegion` releases its data snapshot before calling one registered Worker,
+then submits the result through the existing `IngestFiles` callback. The original
+Region version survives the remote build; logical outer-key crop bounds come from
+Region metadata intersected with each source's rewrite prefix domain. Store
+admission remains owned by the processing task even if the RPC caller disconnects.
+
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.
 These are started during register_services.

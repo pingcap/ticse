@@ -125,6 +125,11 @@ pub struct Config {
     #[online_config(skip)]
     pub cluster_id: u64,
 
+    /// Maximum concurrent Classic Restore requests, including Worker and Apply
+    /// waits.
+    #[online_config(skip)]
+    pub classic_restore_concurrency: usize,
+
     // Server listening address.
     #[online_config(skip)]
     pub addr: String,
@@ -299,6 +304,7 @@ impl Default for Config {
         let background_thread_count = if cpu_num > 16.0 { 3 } else { 2 };
         Config {
             cluster_id: DEFAULT_CLUSTER_ID,
+            classic_restore_concurrency: 2,
             addr: DEFAULT_LISTENING_ADDR.to_owned(),
             labels: HashMap::default(),
             advertise_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
@@ -373,6 +379,11 @@ impl Config {
 
     /// Validates the configuration and returns an error if it is misconfigured.
     pub fn validate(&mut self) -> Result<()> {
+        if self.classic_restore_concurrency == 0 {
+            return Err(box_err!(
+                "server.classic-restore-concurrency must be greater than zero"
+            ));
+        }
         box_try!(config::check_addr(&self.addr));
         if !self.advertise_addr.is_empty() {
             box_try!(config::check_addr(&self.advertise_addr));
@@ -634,6 +645,10 @@ mod tests {
         let base_num = calculate_cpu_quota_base_num(SysQuota::cpu_cores_quota()).clamp(1, 4);
         assert_eq!(cfg.grpc_raft_conn_num, base_num);
         assert_eq!(cfg.grpc_concurrency, base_num * 3 + 2);
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.classic_restore_concurrency = 0;
+        invalid_cfg.validate().unwrap_err();
 
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.concurrent_send_snap_limit = 0;
