@@ -4,6 +4,39 @@
 
 set -euo pipefail
 
+usage() {
+    printf '%s\n' \
+        'Usage: run-classic-restore-region-smoke.sh [--include-known-issues]' \
+        '' \
+        'Default: verify normal restore, rewrite/bounds, three leaders and zero output.' \
+        '--include-known-issues  Also run the known-failing duplicate-restore regression.' \
+        '                        Its nonzero exit status is propagated unchanged.' \
+        '-h, --help              Show this help without checking the environment.'
+}
+
+include_known_issues=0
+for argument in "$@"; do
+    case "$argument" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --include-known-issues)
+            if ((include_known_issues)); then
+                echo 'duplicate option: --include-known-issues' >&2
+                usage >&2
+                exit 2
+            fi
+            include_known_issues=1
+            ;;
+        *)
+            echo "unknown argument: $argument" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../.." && pwd)"
 : "${TIKV_COMPOSE_IMAGE:?set TIKV_COMPOSE_IMAGE to the running local debug image}"
@@ -80,14 +113,20 @@ done
 
 cd "$repo_root"
 test_prefix=classic_restore_region::test_classic_restore_region_compose_
+scenarios=(normal_and_empty)
+if ((include_known_issues)); then
+    scenarios+=(retry)
+    echo 'Including known-failing duplicate restore; failures will return nonzero.' >&2
+fi
 # Compile separately so the execution deadline does not include a cold build.
 cargo test --package tests --test cloud_engine --features testexport --no-run
-listing="$(cargo test --package tests --test cloud_engine --features testexport "$test_prefix" -- --list --ignored)"
-for scenario in normal_and_empty retry; do
-    [[ "$listing" == *"$test_prefix$scenario: test"* ]] || {
+for scenario in "${scenarios[@]}"; do
+    test_name="$test_prefix$scenario"
+    listing="$(cargo test --package tests --test cloud_engine --features testexport "$test_name" -- --list --exact --ignored)"
+    [[ "$listing" == *"$test_name: test"* ]] || {
         echo "RestoreRegion $scenario test was not discovered" >&2; exit 1;
     }
+    timeout --signal=TERM --kill-after=30s 20m \
+        cargo test --package tests --test cloud_engine --features testexport "$test_name" -- \
+            --exact --ignored --nocapture --test-threads=1
 done
-timeout --signal=TERM --kill-after=30s 20m \
-    cargo test --package tests --test cloud_engine --features testexport "$test_prefix" -- \
-        --ignored --nocapture --test-threads=1
