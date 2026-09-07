@@ -149,6 +149,13 @@ Rules of thumb:
     new keyspaces; existing shard reads still follow shard properties
   - that signal comes from loaded shard properties or, if startup sees only
     plain shards, from a real-vendor global master key that seeds legacy mode
+- Data-key retirement is a Raft-persisted region fence:
+  - `_retiring_data_key_id` allows reads with the old key but rejects immutable
+    file output that does not use the live current key
+  - loaded live-file headers are the completion proof; unknown/unloaded files
+    prevent finalization
+  - split and recovery inherit the fence, while same-keyspace merge requires
+    matching retirement state
 
 ## 4. Key Encoding, Ranges, And Versioning
 

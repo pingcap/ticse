@@ -1060,6 +1060,7 @@ impl EngineCore {
         let max_table_size = self.opts.table_builder_options.max_table_size;
         let zstd_compression_lvl = self.opts.table_builder_options.compression_lvl;
         let checksum_type = self.comp_client.checksum_type;
+        let output_data_key_id = shard.get_encryption_state().data_key_id();
         let mut builder = table::sstable::Builder::new(
             0,
             block_size,
@@ -1155,6 +1156,12 @@ impl EngineCore {
         }
         if !errs.is_empty() {
             return Err(errs.pop().unwrap().into());
+        }
+        if shard.is_data_key_output_disallowed(output_data_key_id) {
+            return Err(Error::DisallowedDataKeyOutput {
+                output_data_key_id,
+                current_data_key_id: shard.get_encryption_state().data_key_id(),
+            });
         }
         Ok(cs)
     }

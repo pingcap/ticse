@@ -307,6 +307,10 @@ impl Engine {
                     need_refresh_shard_states = true;
                     shard.properties.set(k.as_str(), v.chunk());
                 }
+                RETIRING_DATA_KEY_ID => {
+                    shard.set_property(RETIRING_DATA_KEY_ID, v.chunk());
+                    need_refresh_shard_states = true;
+                }
                 TXN_FILE_REF => {
                     self.write_txn_file_ref(&shard, wb, v.chunk());
                     need_refresh_shard_states = true;

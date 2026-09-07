@@ -11,7 +11,8 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
+    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, RETIRING_DATA_KEY_ID, ShardMeta, ShardTag,
+    UserMeta,
     table::{SnapVersion, TxnFile},
 };
 
@@ -196,7 +197,8 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 
 /// Helper for merging or splitting properties.
 ///
-/// Currently only delete prefixes are handled.
+/// Handles shard properties that need range split or multi-shard merge
+/// semantics.
 ///
 /// Splitting properties is necessary for the following scenarios:
 /// 1. `preprocess_pending_splits` (`build_split_pb`).
@@ -208,6 +210,7 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 ///    merging backup regions).
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
+    retiring_data_key_id: Option<Bytes>,
 
     /// Prefix of shard range, see `ShardRange::prefix()`.
     range_prefix: Vec<u8>,
@@ -221,12 +224,18 @@ impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
+            meta.get_property(RETIRING_DATA_KEY_ID),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
         )
     }
 
-    fn new(del_prefixes_bytes: Option<Bytes>, keyspace_id: u32, range_prefix: Vec<u8>) -> Self {
+    fn new(
+        del_prefixes_bytes: Option<Bytes>,
+        retiring_data_key_id: Option<Bytes>,
+        keyspace_id: u32,
+        range_prefix: Vec<u8>,
+    ) -> Self {
         let del_prefixes = if let Some(bs) = del_prefixes_bytes {
             DeletePrefixes::unmarshal(bs.chunk(), keyspace_id)
         } else {
@@ -234,6 +243,7 @@ impl PropertiesHelper {
         };
         Self {
             del_prefixes,
+            retiring_data_key_id,
             range_prefix,
             rewrite_range_prefix: false,
         }
@@ -250,6 +260,13 @@ impl PropertiesHelper {
                 .map(|prop| prop.to_vec()),
             other.range.keyspace_id,
         );
+        if let Some(other_retiring_data_key_id) = other.get_property(RETIRING_DATA_KEY_ID) {
+            if let Some(retiring_data_key_id) = &self.retiring_data_key_id {
+                assert_eq!(retiring_data_key_id, &other_retiring_data_key_id);
+            } else {
+                self.retiring_data_key_id = Some(other_retiring_data_key_id);
+            }
+        }
     }
 
     // TODO: pub fn merge_shard(..)
@@ -278,6 +295,9 @@ impl PropertiesHelper {
             );
             meta.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
         }
+        if let Some(retiring_data_key_id) = &self.retiring_data_key_id {
+            meta.set_property(RETIRING_DATA_KEY_ID, retiring_data_key_id);
+        }
     }
 
     fn split(&self, start_key: &[u8], end_key: &[u8]) -> DeletePrefixes {
@@ -294,6 +314,10 @@ impl PropertiesHelper {
         if !split_del_prefixes.is_empty() {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
+        }
+        if let Some(retiring_data_key_id) = &self.retiring_data_key_id {
+            props.mut_keys().push(RETIRING_DATA_KEY_ID.to_owned());
+            props.mut_values().push(retiring_data_key_id.to_vec());
         }
     }
 }
@@ -681,7 +705,8 @@ mod tests {
             .merge_prefix(b"x0101033")
             .merge_prefix(b"x0101066");
 
-        let mut helper = PropertiesHelper::new(Some(dp0.marshal().into()), 1, b"x000".to_vec());
+        let mut helper =
+            PropertiesHelper::new(Some(dp0.marshal().into()), None, 1, b"x000".to_vec());
         helper.set_rewrite_range_prefix(true);
         helper.merge(Some(dp1.marshal()), 1);
         assert_eq!(
@@ -708,5 +733,22 @@ mod tests {
                 b"x0201077".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn test_properties_helper_preserves_data_key_retirement_on_split() {
+        let encoded_data_key_id = crate::encode_retiring_data_key_id(42);
+        let helper = PropertiesHelper::new(
+            None,
+            Some(Bytes::copy_from_slice(&encoded_data_key_id)),
+            1,
+            b"x000".to_vec(),
+        );
+        let mut properties = kvenginepb::Properties::default();
+
+        helper.split_to_properties(b"", b"", &mut properties);
+
+        assert_eq!(properties.get_keys(), &[RETIRING_DATA_KEY_ID]);
+        assert_eq!(properties.get_values(), &[encoded_data_key_id]);
     }
 }

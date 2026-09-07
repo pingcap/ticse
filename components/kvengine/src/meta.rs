@@ -620,6 +620,10 @@ impl ShardMeta {
                 );
             } else if cs.get_property_key() == STORAGE_CLASS_KEY {
                 self.apply_update_storage_class(cs);
+            } else if cs.get_property_key() == RETIRING_DATA_KEY_ID
+                && cs.get_property_value().is_empty()
+            {
+                self.properties.remove(RETIRING_DATA_KEY_ID);
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -1863,6 +1867,7 @@ impl ShardMeta {
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
             self.del_property(ENCRYPTION_META_KEY);
+            self.del_property(RETIRING_DATA_KEY_ID);
         }
 
         let (clear_source, clear_target) =
@@ -4444,5 +4449,18 @@ mod tests {
             None,
             "Non-Major Case 5: Should ignore overlap with columnar files"
         );
+    }
+
+    #[test]
+    fn test_empty_retiring_data_key_property_removes_fence() {
+        let mut meta = ShardMeta::default();
+        meta.set_property(RETIRING_DATA_KEY_ID, &encode_retiring_data_key_id(42));
+        let mut change_set = pb::ChangeSet::default();
+        change_set.set_sequence(1);
+        change_set.set_property_key(RETIRING_DATA_KEY_ID.to_owned());
+
+        meta.apply_change_set(&change_set);
+
+        assert_eq!(meta.get_property(RETIRING_DATA_KEY_ID), None);
     }
 }

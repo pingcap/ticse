@@ -64,6 +64,14 @@ pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
 
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
 
+/// Extracts the logical data-key ID from a V2 file encryption header.
+///
+/// Returns `None` for unencrypted, legacy, or unknown header formats.
+pub fn data_key_id_from_encryption_header(encryption_header: u32) -> Option<u32> {
+    ((encryption_header >> 24) as u8 == ENCRYPTION_DATA_FORMAT)
+        .then_some(encryption_header & MAX_DATA_KEY_ID)
+}
+
 #[derive(Debug, Error)]
 pub enum EncryptionKeyError {
     #[error("Invalid empty master key")]
@@ -2286,6 +2294,13 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(expected, input.parse::<KmsVendor>().unwrap());
         }
+    }
+
+    #[test]
+    fn test_data_key_id_from_encryption_header() {
+        assert_eq!(data_key_id_from_encryption_header(0), None);
+        assert_eq!(data_key_id_from_encryption_header(0x0100_0042), Some(0x42));
+        assert_eq!(data_key_id_from_encryption_header(0x0200_0042), None);
     }
 
     #[test]

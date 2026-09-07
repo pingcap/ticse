@@ -1347,11 +1347,12 @@ impl Engine {
             );
             return None;
         }
+        let output_data_key_id = shard.get_encryption_state().data_key_id();
         store_bool(&shard.compacting, true);
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
-        match shard.get_compaction_priority() {
+        let result = match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { file_candidate, .. }) => {
                 let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -1506,7 +1507,23 @@ impl Engine {
                 store_bool(&shard.compacting, false);
                 None
             }
+        };
+        if shard.is_data_key_output_disallowed(output_data_key_id)
+            && result.as_ref().is_some_and(Result::is_ok)
+        {
+            let current_data_key_id = shard.get_encryption_state().data_key_id();
+            warn!(
+                "{} discard compaction output using a stale or retiring data key",
+                tag;
+                "output_data_key_id" => ?output_data_key_id,
+                "current_data_key_id" => ?current_data_key_id,
+            );
+            return Some(Err(Error::DisallowedDataKeyOutput {
+                output_data_key_id,
+                current_data_key_id,
+            }));
         }
+        result
     }
 
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {

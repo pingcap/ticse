@@ -493,6 +493,10 @@ impl TxnFileInner {
         self.chunks.iter().map(|chunk| chunk.id()).collect()
     }
 
+    pub(crate) fn chunks(&self) -> &[TxnChunk] {
+        &self.chunks
+    }
+
     pub fn chunk_ids_in_bounds(&self, bounds: &[DataBound<'_>]) -> Vec<u64> {
         self.chunks
             .iter()
@@ -825,6 +829,10 @@ impl TxnChunkInner {
 
     pub fn size(&self) -> usize {
         self.file.size() as usize
+    }
+
+    pub fn encryption_ver(&self) -> u32 {
+        self.encryption_ver
     }
 
     pub fn get_check_non_exists(&self) -> u32 {

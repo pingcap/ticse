@@ -694,8 +694,12 @@ impl FlushWorker {
         self.pool.spawn(tikv_util::init_task_local(async move {
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
+            if let Ok(shard) = engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                task.encryption_state = shard.get_encryption_state();
+            }
+            let output_data_key_id = task.encryption_state.data_key_id();
             tikv_util::set_current_region(id_ver.id);
-            let res = match task.resolve_encryption_key() {
+            let mut res = match task.resolve_encryption_key() {
                 Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
                 Ok(()) => engine.flush_initial(task).await,
                 Err(err @ Error::EncryptionKeyUnavailable(_)) => {
@@ -706,6 +710,23 @@ impl FlushWorker {
                 }
                 Err(err) => Err(err),
             };
+            let current_data_key_id = engine
+                .get_shard_with_ver(id_ver.id, id_ver.ver)
+                .ok()
+                .filter(|shard| shard.is_data_key_output_disallowed(output_data_key_id))
+                .map(|shard| shard.get_encryption_state().data_key_id());
+            if let (true, Some(current_data_key_id)) = (res.is_ok(), current_data_key_id) {
+                warn!(
+                    "{} discard flush output using a stale or retiring data key",
+                    id_ver;
+                    "output_data_key_id" => ?output_data_key_id,
+                    "current_data_key_id" => ?current_data_key_id,
+                );
+                res = Err(Error::DisallowedDataKeyOutput {
+                    output_data_key_id,
+                    current_data_key_id,
+                });
+            }
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
                 id_ver,
                 snap_version,
