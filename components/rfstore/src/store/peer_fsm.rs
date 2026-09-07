@@ -89,7 +89,7 @@ use crate::{
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
-        write_engine_meta, write_engine_meta_diff, write_export_state,
+        write_engine_meta, write_engine_meta_diff,
     },
 };
 
@@ -3605,14 +3605,8 @@ impl<'a> PeerMsgHandler<'a> {
         // export enabled, an absent or invalid state fences GC at the current
         // truncated index until a self-contained baseline has been published.
         let truncated_idx = self.peer.get_store().truncated_index();
-        let export_state = if self.ctx.cfg.enable_raft_log_export {
-            load_ready_export_state(&engines.raft, peer_id, truncated_idx)
-        } else {
-            None
-        };
         let export_fence = if self.ctx.cfg.enable_raft_log_export {
-            export_state
-                .as_ref()
+            load_ready_export_state(&engines.raft, peer_id, truncated_idx)
                 .map_or(truncated_idx, |state| state.exported_index)
         } else {
             u64::MAX
@@ -3679,16 +3673,6 @@ impl<'a> PeerMsgHandler<'a> {
         );
 
         if to_truncate_idx > truncated_idx {
-            if let Some(state) = export_state {
-                let region = self.peer.region().clone();
-                if let Err(err) =
-                    write_export_state(&mut self.ctx.raft_wb, peer_id, &region, &state)
-                {
-                    error!("failed to stage raft log export state with truncation";
-                        "tag" => self.peer.tag(), "err" => ?err);
-                    return;
-                }
-            }
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
             let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);

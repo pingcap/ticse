@@ -90,8 +90,8 @@ use crate::{
             record_txn_file_split_denied,
         },
         worker::{
-            RAFT_LOG_EXPORT_STATE_PREFIX, apply_export_state, export_state_is_ready,
-            export_state_is_valid, load_export_state, load_ready_export_state, write_export_state,
+            RAFT_LOG_EXPORT_STATE_PREFIX, apply_export_state, export_state_is_valid,
+            load_export_state, load_ready_export_state, write_export_state,
         },
     },
 };
@@ -2416,7 +2416,7 @@ impl Peer {
         // Export can finish after apply stopped at a GC fence. Retry here so
         // pending truncation does not require an unrelated subsequent entry.
         let applied_index = self.get_store().applied_index();
-        self.truncate_pending_raft_log_with_export_state(ctx, applied_index, &installed.state);
+        self.truncate_pending_raft_log(ctx, applied_index);
         if !installed.incoming_won && !installed.changed {
             return false;
         }
@@ -2471,13 +2471,13 @@ impl Peer {
         ) else {
             return;
         };
-        let Some(installed) = self.install_raft_log_export_state(ctx, state) else {
+        if self.install_raft_log_export_state(ctx, state).is_none() {
             return;
-        };
-        // Keep propagated progress memory-only. Truncation persists the current
-        // state in its own write batch, so propagation never adds WAL traffic.
+        }
+        // Reload export progress in the truncation path. A stale read can only
+        // postpone truncation.
         let applied_index = self.get_store().applied_index();
-        self.truncate_pending_raft_log_with_export_state(ctx, applied_index, &installed.state);
+        self.truncate_pending_raft_log(ctx, applied_index);
     }
 
     pub(crate) fn handle_raft_ready(
@@ -3711,24 +3711,6 @@ impl PreprocessRef<'_> {
 
 impl Peer {
     fn truncate_pending_raft_log(&mut self, ctx: &mut RaftContext, applied_index: u64) {
-        self.truncate_pending_raft_log_impl(ctx, applied_index, None);
-    }
-
-    fn truncate_pending_raft_log_with_export_state(
-        &mut self,
-        ctx: &mut RaftContext,
-        applied_index: u64,
-        export_state: &RegionExportState,
-    ) {
-        self.truncate_pending_raft_log_impl(ctx, applied_index, Some(export_state));
-    }
-
-    fn truncate_pending_raft_log_impl(
-        &mut self,
-        ctx: &mut RaftContext,
-        applied_index: u64,
-        known_export_state: Option<&RegionExportState>,
-    ) {
         if self.pending_truncate.is_none() {
             return;
         }
@@ -3744,45 +3726,27 @@ impl Peer {
             return;
         }
 
-        if self.get_store().truncated_index() < idx && idx <= applied_index {
-            let loaded_export_state =
-                if ctx.cfg.enable_raft_log_export && known_export_state.is_none() {
-                    load_ready_export_state(&ctx.global.engines.raft, self.peer_id(), idx)
-                } else {
-                    None
-                };
-            let export_state = if ctx.cfg.enable_raft_log_export {
-                let state = known_export_state.or(loaded_export_state.as_ref());
-                if state.is_none_or(|state| !export_state_is_ready(state, idx)) {
-                    info!(
-                        "{} waits for raft log export before pending truncation", self.tag();
-                        "truncate_index" => idx,
-                    );
-                    return;
-                }
-                state
-            } else {
-                None
-            };
-            if let Some(state) = export_state {
-                if let Err(err) =
-                    write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), state)
-                {
-                    error!("failed to stage raft log export state with truncation";
-                        "tag" => self.tag(), "err" => ?err);
-                    return;
-                }
-            }
-            self.mut_store()
-                .truncate_raft_log(&mut ctx.raft_wb, idx, term);
-            self.pending_truncate = None;
-            info!(
-                "{} truncate pending raft log, term {} index {}",
-                self.tag(),
-                term,
-                idx
-            );
+        let truncated_index = self.get_store().truncated_index();
+        let export_index = if ctx.cfg.enable_raft_log_export {
+            load_ready_export_state(&ctx.global.engines.raft, self.peer_id(), truncated_index)
+                .map_or(truncated_index, |state| state.exported_index)
+        } else {
+            u64::MAX
+        };
+        let max_truncate_index = applied_index.min(export_index);
+        if truncated_index >= idx || idx > max_truncate_index {
+            return;
         }
+
+        self.mut_store()
+            .truncate_raft_log(&mut ctx.raft_wb, idx, term);
+        self.pending_truncate = None;
+        info!(
+            "{} truncate pending raft log, term {} index {}",
+            self.tag(),
+            term,
+            idx
+        );
     }
 
     pub(crate) fn get_preprocessed_region(&self) -> &Region {

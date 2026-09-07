@@ -46,7 +46,10 @@ use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
-    store::{Callback, CustomBuilder, StoreMsg, cmd_resp::message_error},
+    store::{
+        Callback, CustomBuilder, StoreMsg, cmd_resp::message_error,
+        worker::raft_log_export::load_ready_export_state,
+    },
 };
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
@@ -773,7 +776,7 @@ impl ServerCluster {
         skip_shards: Option<&HashSet<kvengine::IdVer>>,
     ) -> ClusterDataStats {
         let mut stats = ClusterDataStats::default();
-        for server in self.servers.values() {
+        for (node_id, server) in &self.servers {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
             let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
@@ -791,6 +794,16 @@ impl ServerCluster {
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
+                if self.confs[node_id].raft_store.enable_raft_log_export {
+                    let export_fence = load_ready_export_state(&raft, peer_id, truncated_idx)
+                        .map_or(truncated_idx, |state| state.exported_index);
+                    stats
+                        .regions
+                        .get_mut(&shard_id)
+                        .unwrap()
+                        .export_fence
+                        .insert(store_id, export_fence);
+                }
                 truncated_indexes.push((shard_id, truncated_idx));
             }
             stats.add_truncated_index(store_id, truncated_indexes);
@@ -2231,6 +2244,8 @@ pub struct RegionShardStats {
     shard_stats: HashMap<u64, ShardStats>,
     // store_id -> truncated index
     truncated_index: HashMap<u64, u64>,
+    // store_id -> effective export fence, only when export is enabled
+    export_fence: HashMap<u64, u64>,
 }
 
 impl RegionShardStats {
@@ -2239,6 +2254,7 @@ impl RegionShardStats {
             region_id,
             shard_stats: Default::default(),
             truncated_index: Default::default(),
+            export_fence: Default::default(),
         }
     }
 
@@ -2313,12 +2329,18 @@ impl RegionShardStats {
             let Some(&truncated_index) = self.truncated_index.get(store_id) else {
                 continue;
             };
-            if truncated_index < shard_stat.write_sequence {
+            let expected_index = self
+                .export_fence
+                .get(store_id)
+                .map_or(shard_stat.write_sequence, |&fence| {
+                    shard_stat.write_sequence.min(fence)
+                });
+            if truncated_index < expected_index {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
                     store_id,
                     self.region_id,
-                    shard_stat.write_sequence,
+                    expected_index,
                     truncated_index
                 );
             }

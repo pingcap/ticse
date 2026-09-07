@@ -522,9 +522,10 @@ Optional committed-log export.
   After the immutable PUT succeeds, the worker sends each completed
   `RegionExportState` to the exact Peer and waits for its reply. The Peer owns
   lifecycle and monotonicity checks, then stores the state as opaque rfengine
-  bytes without issuing a standalone WAL sync. Rfengine does not parse or
-  interpret export state. A crash before a truncation batch persists it can
-  only cause re-export.
+  bytes. Rfengine does not parse or interpret export state. Raft-log GC reads
+  stored export progress only to derive an index fence; it does not carry or
+  rewrite `RegionExportState` in the truncation path. Reading older progress can
+  only postpone GC.
 - A baseline is eligible only after initial flush produced a self-contained
   `ShardMeta`. A state without a baseline is valid CvRDT state, but it is not a
   usable backup position or Raft-log GC fence. Restoring a snapshot joins a
