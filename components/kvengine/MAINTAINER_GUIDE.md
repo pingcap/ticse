@@ -663,14 +663,16 @@ a standalone SST metadata file.
   indexes remain physically separate and different SSTs may use different
   formats. `SsTable` is the reader selection boundary: `new_iterator` selects
   scans and `get` selects point reads.
-- `kvengine.block-format` accepts `block` or `split-columns-block`, defaults
-  to `block` for rolling-upgrade and rollback safety, and is snapshotted when
-  flush, row compaction, or legacy restore creates a job. It applies only to
-  WRITE_CF; LOCK_CF and EXTRA_CF stay on Block V1. `BlockFormat::default()`
-  intentionally remains Block V1 so older compaction requests without this
-  field retain their original behavior. Once a Split writer is selected,
-  fallback records remain inside the Split wire rather than switching an
-  individual block to Block V1.
+- `kvengine.block-format` accepts `block` or `split-columns-block` and defaults
+  to `block` for rolling-upgrade and rollback safety. It is snapshotted in each
+  `FlushTask`, legacy restore job, or constructed `CompactionRequest`; one
+  request preserves the same format through remote retry and local fallback,
+  while pending scheduler work can create a fresh request from current config.
+  The option applies only to WRITE_CF; LOCK_CF and EXTRA_CF stay on Block V1.
+  `BlockFormat::default()` intentionally remains Block V1 so older compaction
+  requests without this field retain their original behavior. Once a Split
+  writer is selected, fallback records remain inside the Split wire rather
+  than switching an individual block to Block V1.
 - Bulk load and the cloud-worker `/write_sst` endpoint keep using the public
   Block V1 builder and do not follow `kvengine.block-format`; later row
   compaction may rewrite those SSTs into the selected format.
@@ -690,15 +692,18 @@ a standalone SST metadata file.
   layout or count drift before serialization. Table runs own contiguous column
   areas whose directory entries store segment lengths.
 - RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
-  Valid rows within bounded workspace limits are transposed into schema-blind
-  columns; malformed, non-RowV2, or resource-boundary rows fall back losslessly
-  to `RawValue`. Tombstones and BlobRefs are separate record kinds and never
+  Eligible valid rows are transposed into schema-blind columns when their table
+  run has at least one column. Malformed, non-RowV2, and over-per-row-limit rows
+  fall back losslessly to `RawValue`; a table run with no columns also stays
+  raw, and a cumulative run resource-limit violation keeps every RowV2 row in
+  that run raw. Tombstones and BlobRefs are separate record kinds and never
   enter column value ordinals.
-- Each column deterministically chooses Base or Dictionary encoding from the
-  complete serialized cost. Split checks the exact prospective body before
-  admitting a row and rotates only at a key boundary. `estimated_size` and
-  `uncompressed_size` therefore describe the selected body; Block V1 keeps its
-  historical retrospective rotation behavior.
+- Each column selects among its available value encodings using serialized cost
+  plus bounded-overhead overlap and periodicity heuristics; this is not a
+  raw-size-only Base-versus-Dictionary choice. Split checks the exact
+  prospective body before admitting a row and rotates only at a key boundary.
+  `estimated_size` and `uncompressed_size` therefore describe the selected
+  body; Block V1 keeps its historical retrospective rotation behavior.
 - The public `Iterator` interface remains format-agnostic. Split reads scalar
   metadata without materializing a value and reconstructs only the selected
   RowV2 row, caching it until navigation. With cache filling enabled, the block
