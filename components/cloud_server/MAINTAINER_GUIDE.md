@@ -1128,14 +1128,11 @@ Cluster and region operations.
 
 Storage engine operations.
 - `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
-  DFS worker must already be enabled and healthy. After capture, the existing
-  live-shard size pass also derives one compatible maximum V2 encryption meta
-  per keyspace; incompatible local Region lineages fail the request.
+  DFS worker must already be enabled and healthy.
 - `/encryption/sync-latest` structurally validates and resolves the candidate
   current data key on the handling Region leader before proposing the metadata
-  through Raft. Its idempotent already-synced path resolves the persisted meta
-  too, so success after process restart still proves this Store can use it.
-  Retryable KMS failures return HTTP 503 without proposing a change.
+  through Raft. Retryable KMS failures return HTTP 503 without proposing a
+  change; an already-synced request remains an idempotent no-op.
 - `/rfengine/track_wal_progress` reports async WAL progress.
 - `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
   `healthy`. Runtime enable and disable use `POST /config` with the

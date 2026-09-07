@@ -1039,21 +1039,10 @@ pub fn set_master_key_encryption_context(
     );
 }
 
-fn validate_master_lineage(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
-    if older.get_master_key() == newer.get_master_key() {
-        Ok(())
-    } else {
-        Err(EncryptionKeyError::InvalidEncryptionMeta(
-            "master-key lineage mismatch".to_owned(),
-        ))
-    }
-}
-
-/// Validates that `older` is a ciphertext-identical data-key subset of
-/// `newer`. A keyspace ID change is allowed only as part of advancing to a
-/// newer file ID, which supports restored keyspaces without weakening lineage
-/// checks.
-pub fn validate_meta_subset(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
+/// Validates that `newer` descends from `older` according to encryption epoch
+/// history. Republishing the same current data key with a newer file ID is also
+/// allowed for restore and master-key rewrap operations.
+pub fn validate_meta_lineage(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
     validate_encryption_meta(older)?;
     validate_encryption_meta(newer)?;
 
@@ -1069,9 +1058,25 @@ pub fn validate_meta_subset(older: &EncryptionMeta, newer: &EncryptionMeta) -> R
             "encryption metas with file ID {older_file_id} have different content"
         )));
     }
+    if older_file_id == newer_file_id
+        || older.get_current().get_data_key_id() == newer.get_current().get_data_key_id()
+        || newer
+            .get_history()
+            .iter()
+            .any(|epoch| epoch == older.get_current())
+    {
+        return Ok(());
+    }
 
-    validate_master_lineage(older, newer)?;
+    Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+        "encryption meta with file ID {older_file_id} is not in the lineage of file ID {newer_file_id}"
+    )))
+}
 
+/// Validates the ciphertext-preserving data-key coverage required by the
+/// current rotation and restore format. This is intentionally separate from
+/// lineage so a future rewrap can prove key equivalence another way.
+pub fn validate_data_key_ciphertexts(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
     for (&data_key_id, older_key) in older.get_data_keys() {
         match newer.get_data_keys().get(&data_key_id) {
             None => {
@@ -1090,9 +1095,9 @@ pub fn validate_meta_subset(older: &EncryptionMeta, newer: &EncryptionMeta) -> R
     Ok(())
 }
 
-/// Selects the meta with the greatest current file ID after proving every
-/// other meta is its compatible subset.
-pub fn select_max_compatible_meta(metas: &[EncryptionMeta]) -> Result<Option<&EncryptionMeta>> {
+/// Selects the latest meta after validating lineage and ciphertext-preserving
+/// data-key coverage for every observed meta.
+pub fn select_latest_compatible_meta(metas: &[EncryptionMeta]) -> Result<Option<&EncryptionMeta>> {
     let Some(candidate) = metas
         .iter()
         .max_by_key(|meta| meta.get_current().get_file_id())
@@ -1100,7 +1105,8 @@ pub fn select_max_compatible_meta(metas: &[EncryptionMeta]) -> Result<Option<&En
         return Ok(None);
     };
     for meta in metas {
-        validate_meta_subset(meta, candidate)?;
+        validate_meta_lineage(meta, candidate)?;
+        validate_data_key_ciphertexts(meta, candidate)?;
     }
     Ok(Some(candidate))
 }
@@ -2340,16 +2346,11 @@ mod tests {
 
     use super::*;
 
-    fn lineage_meta(
-        keyspace_id: u32,
-        file_id: u64,
-        current_data_key_id: u32,
-        data_key_ids: &[u32],
-    ) -> EncryptionMeta {
+    fn initial_meta(keyspace_id: u32, file_id: u64, data_key_id: u32) -> EncryptionMeta {
         let mut meta = EncryptionMeta::default();
         meta.set_keyspace_id(keyspace_id);
         meta.mut_current().set_file_id(file_id);
-        meta.mut_current().set_data_key_id(current_data_key_id);
+        meta.mut_current().set_data_key_id(data_key_id);
         let master_key = meta.mut_master_key();
         master_key.set_vendor("aws".to_owned());
         master_key.set_cmek_id("cmk".to_owned());
@@ -2360,41 +2361,63 @@ mod tests {
             master_key,
             &BTreeMap::from([("tenant".to_owned(), "test".to_owned())]),
         );
-        for &data_key_id in data_key_ids {
-            let mut data_key = kvenginepb::DataKey::default();
-            data_key.set_ciphertext(format!("key-{data_key_id}").into_bytes());
-            meta.mut_data_keys().insert(data_key_id, data_key);
-        }
+        let mut data_key = kvenginepb::DataKey::default();
+        data_key.set_ciphertext(format!("key-{data_key_id}").into_bytes());
+        meta.mut_data_keys().insert(data_key_id, data_key);
         meta
     }
 
+    fn rotate_meta(older: &EncryptionMeta, file_id: u64, data_key_id: u32) -> EncryptionMeta {
+        let mut newer = older.clone();
+        newer.mut_history().push(older.get_current().clone());
+        newer.mut_current().set_file_id(file_id);
+        newer.mut_current().set_data_key_id(data_key_id);
+        let mut data_key = kvenginepb::DataKey::default();
+        data_key.set_ciphertext(format!("key-{data_key_id}").into_bytes());
+        newer.mut_data_keys().insert(data_key_id, data_key);
+        newer
+    }
+
     #[test]
-    fn test_select_max_compatible_meta_preserves_rotation_lineage() {
-        let meta1 = lineage_meta(7, 10, 1, &[1]);
-        let meta2 = lineage_meta(7, 20, 2, &[1, 2]);
-        let meta3 = lineage_meta(7, 30, 3, &[1, 2, 3]);
+    fn test_select_latest_compatible_meta_preserves_rotation_lineage() {
+        let meta1 = initial_meta(7, 10, 1);
+        let meta2 = rotate_meta(&meta1, 20, 2);
+        let meta3 = rotate_meta(&meta2, 30, 3);
 
         let metas = [meta2, meta1, meta3.clone()];
-        let selected = select_max_compatible_meta(&metas).unwrap().unwrap();
+        let selected = select_latest_compatible_meta(&metas).unwrap().unwrap();
         assert_eq!(selected, &meta3);
     }
 
     #[test]
-    fn test_select_max_compatible_meta_allows_restored_keyspace_id() {
-        let source = lineage_meta(7, 10, 1, &[1]);
-        let restored = lineage_meta(42, 20, 2, &[1, 2]);
+    fn test_meta_lineage_allows_republish_and_master_key_rewrap() {
+        let source = initial_meta(7, 10, 1);
+        let mut republished = source.clone();
+        republished.set_keyspace_id(42);
+        republished.mut_current().set_file_id(20);
+        republished
+            .mut_master_key()
+            .set_cmek_id("replacement-cmk".to_owned());
 
         assert_eq!(
-            select_max_compatible_meta(&[source, restored.clone()])
+            select_latest_compatible_meta(&[source.clone(), republished.clone()])
                 .unwrap()
                 .unwrap(),
-            &restored
+            &republished
         );
+
+        republished
+            .mut_data_keys()
+            .get_mut(&1)
+            .unwrap()
+            .set_ciphertext(b"rewrapped-key-1".to_vec());
+        validate_meta_lineage(&source, &republished).unwrap();
+        validate_data_key_ciphertexts(&source, &republished).unwrap_err();
     }
 
     #[test]
-    fn test_select_max_compatible_meta_rejects_same_file_id_with_different_content() {
-        let meta1 = lineage_meta(7, 10, 1, &[1]);
+    fn test_select_latest_compatible_meta_rejects_same_file_id_with_different_content() {
+        let meta1 = initial_meta(7, 10, 1);
         let mut meta2 = meta1.clone();
         meta2
             .mut_data_keys()
@@ -2402,24 +2425,24 @@ mod tests {
             .unwrap()
             .set_ciphertext(b"different".to_vec());
 
-        select_max_compatible_meta(&[meta1, meta2]).unwrap_err();
+        select_latest_compatible_meta(&[meta1, meta2]).unwrap_err();
     }
 
     #[test]
-    fn test_select_max_compatible_meta_rejects_missing_historical_key() {
-        let older = lineage_meta(7, 10, 1, &[1]);
-        let newer = lineage_meta(7, 20, 2, &[2]);
+    fn test_select_latest_compatible_meta_rejects_divergent_lineage() {
+        let older = initial_meta(7, 10, 1);
+        let newer = initial_meta(7, 20, 2);
 
-        select_max_compatible_meta(&[older, newer]).unwrap_err();
+        select_latest_compatible_meta(&[older, newer]).unwrap_err();
     }
 
     #[test]
-    fn test_select_max_compatible_meta_rejects_master_lineage_change() {
-        let older = lineage_meta(7, 10, 1, &[1]);
-        let mut newer = lineage_meta(7, 20, 2, &[1, 2]);
-        newer.mut_master_key().set_cmek_id("other-cmk".to_owned());
+    fn test_select_latest_compatible_meta_rejects_missing_historical_key() {
+        let older = initial_meta(7, 10, 1);
+        let mut newer = rotate_meta(&older, 20, 2);
+        newer.mut_data_keys().remove(&1);
 
-        select_max_compatible_meta(&[older, newer]).unwrap_err();
+        select_latest_compatible_meta(&[older, newer]).unwrap_err();
     }
 
     #[test]
@@ -3432,7 +3455,7 @@ mod tests {
         ));
     }
 
-    fn start_retrying_master_key_cache(
+    fn install_retrying_master_key_cache(
         keyspace_id: u32,
         data_key_id: u32,
     ) -> (
@@ -3466,24 +3489,28 @@ mod tests {
         let meta_bytes = meta.write_to_bytes().unwrap();
 
         let mgr = Arc::new(EncryptionKeyManager::new_for_test());
-        let err = encryption_state_from_meta_bytes(mgr.clone(), &meta_bytes, None)
-            .resolve_ready_key()
-            .expect_err("ready key resolution should fail when KMS is unavailable");
-        assert!(err.is_retryable());
-        assert!(
-            mgr.keyspace_to_encryption_entry
-                .get(&keyspace_id)
-                .unwrap()
-                .master_key_cache
-                .get(&cache_key)
-                .is_some()
-        );
+        encryption_state_from_meta_bytes(mgr.clone(), &meta_bytes, None);
+        mgr.keyspace_to_encryption_entry
+            .get(&keyspace_id)
+            .unwrap()
+            .master_key_cache
+            .insert(
+                cache_key.clone(),
+                Arc::new(Mutex::new(MasterKeyCacheState {
+                    master_key: None,
+                    last_err: Some("retryable test failure".to_owned()),
+                    retry_state: MasterKeyRetryState::Retrying,
+                })),
+            );
 
         (mgr, cache_key, data_key, meta)
     }
 
     #[test]
-    fn test_encryption_key_manager_returns_pending_state_on_kms_failure() {
+    fn test_encryption_key_manager_caches_permanent_kms_failure() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut source_config = MasterKeyConfig::default();
         source_config.vendor = "test".to_owned();
         let (source_master_key, source_master_key_ciphertext) = new_test_runtime()
@@ -3521,7 +3548,7 @@ mod tests {
         let err = key_state
             .resolve_ready_key()
             .expect_err("ready key resolution should fail when KMS is unavailable");
-        assert!(err.is_retryable());
+        assert!(!err.is_retryable());
 
         let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
         let master_key_cache = entry
@@ -3533,13 +3560,13 @@ mod tests {
             let cached = master_key_cache.lock().unwrap();
             assert!(cached.master_key.is_none());
             assert!(cached.last_err.is_some());
-            assert_eq!(cached.retry_state, MasterKeyRetryState::Retrying);
+            assert_eq!(cached.retry_state, MasterKeyRetryState::PermanentlyFailed);
         }
 
         let err = key_state
             .resolve_ready_key()
-            .expect_err("foreground path should not retry while background retry is running");
-        assert!(err.is_retryable());
+            .expect_err("foreground path should not retry a permanent failure");
+        assert!(err.to_string().contains("permanently failed"));
     }
 
     #[test]
@@ -3551,7 +3578,7 @@ mod tests {
         let data_key_id = 8;
         let shard_id = 11;
         let (mgr, retry_cache_key, data_key, mut new_meta) =
-            start_retrying_master_key_cache(keyspace_id, data_key_id);
+            install_retrying_master_key_cache(keyspace_id, data_key_id);
         mgr.register_current_key_for_shard(shard_id, data_key.with_keyspace_id(keyspace_id))
             .expect("failed to register active shard");
 
@@ -3579,7 +3606,7 @@ mod tests {
         let data_key_id = 9;
         let shard_id = 12;
         let (mgr, retry_cache_key, data_key, _) =
-            start_retrying_master_key_cache(keyspace_id, data_key_id);
+            install_retrying_master_key_cache(keyspace_id, data_key_id);
 
         mgr.register_current_key_for_shard(shard_id, data_key.with_keyspace_id(keyspace_id))
             .expect("failed to register active shard");

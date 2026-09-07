@@ -54,8 +54,6 @@ message StoreBackupMeta {
     // The estimated size each keyspace used.
     map<uint32, BackupSize> keyspace_size = 7;
     bool has_missing_commit_record = 8;
-    // Canonical V2 EncryptionMeta derived from this Store's live shards.
-    map<uint32, bytes> keyspace_encryption_meta = 9;
 }
 
 message BackupSize {

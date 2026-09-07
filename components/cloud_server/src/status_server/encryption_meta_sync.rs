@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use cloud_encryption::{
-    EncryptionKeyError, current_data_key_from_encryption_meta_bytes, validate_meta_subset,
+    EncryptionKeyError, current_data_key_from_encryption_meta_bytes, validate_data_key_ciphertexts,
+    validate_meta_lineage,
 };
 use hyper::{self, Body, Request, Response, StatusCode, header};
 use kvengine::{ENCRYPTION_META_KEY, Shard, dfs};
@@ -59,11 +60,6 @@ enum SyncCheck {
     ReadyToSync,
 }
 
-struct EncryptionMetaProperty {
-    bytes: bytes::Bytes,
-    meta: kvenginepb::EncryptionMeta,
-}
-
 impl StatusServer {
     pub(super) async fn sync_latest_encryption_meta(
         req: Request<Body>,
@@ -87,29 +83,11 @@ impl StatusServer {
                 Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
             };
 
-        match Self::validate_request(
-            &request,
-            &shard,
-            existing_meta.as_ref().map(|property| &property.meta),
-        ) {
+        match Self::validate_request(&request, &shard, existing_meta.as_ref()) {
             Ok(SyncCheck::AlreadySynced {
                 file_id,
                 data_key_id,
             }) => {
-                let property = match existing_meta.as_ref() {
-                    Some(property) => property,
-                    None => {
-                        return Ok(make_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "already-synced shard is missing encryption meta".to_string(),
-                        ));
-                    }
-                };
-                if let Err(err) =
-                    Self::resolve_current_data_key(&ctx, &request, &property.bytes, &property.meta)
-                {
-                    return Ok(make_response(err.status_code(), err.to_string()));
-                }
                 let response = EncryptionMetaSyncLatestResponse {
                     file_id,
                     data_key_id,
@@ -130,14 +108,11 @@ impl StatusServer {
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
 
-        let new_current_data_key_id = match Self::validate_new_meta(
-            &request,
-            existing_meta.as_ref().map(|property| &property.meta),
-            &new_meta,
-        ) {
-            Ok(id) => id,
-            Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
-        };
+        let new_current_data_key_id =
+            match Self::validate_new_meta(&request, existing_meta.as_ref(), &new_meta) {
+                Ok(id) => id,
+                Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
+            };
 
         if let Err(err) = Self::resolve_current_data_key(&ctx, &request, &new_meta_bytes, &new_meta)
         {
@@ -211,7 +186,7 @@ impl StatusServer {
     fn get_shard_and_encryption_meta(
         engine: &kvengine::Engine,
         request: &EncryptionMetaSyncLatestRequest,
-    ) -> Result<(Arc<Shard>, Option<EncryptionMetaProperty>), SyncLatestError> {
+    ) -> Result<(Arc<Shard>, Option<kvenginepb::EncryptionMeta>), SyncLatestError> {
         let shard = engine.get_shard(request.region_id).ok_or_else(|| {
             SyncLatestError::NotFound(format!("shard {} not found", request.region_id))
         })?;
@@ -241,13 +216,7 @@ impl StatusServer {
                 SyncLatestError::Internal(format!("failed to parse encryption meta: {}", e))
             })?;
 
-        Ok((
-            shard,
-            Some(EncryptionMetaProperty {
-                bytes: existing_meta_bytes,
-                meta: existing_meta,
-            }),
-        ))
+        Ok((shard, Some(existing_meta)))
     }
 
     fn resolve_current_data_key(
@@ -444,9 +413,14 @@ impl StatusServer {
                 )));
             }
 
-            validate_meta_subset(existing_meta, new_meta).map_err(|err| {
+            validate_meta_lineage(existing_meta, new_meta).map_err(|err| {
                 SyncLatestError::BadRequest(format!(
-                    "new encryption meta is incompatible with existing meta: {err}"
+                    "new encryption meta has incompatible lineage: {err}"
+                ))
+            })?;
+            validate_data_key_ciphertexts(existing_meta, new_meta).map_err(|err| {
+                SyncLatestError::BadRequest(format!(
+                    "new encryption meta has incompatible data keys: {err}"
                 ))
             })?;
         }

@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
-    ToEncryptionState, master_key_encryption_context, select_max_compatible_meta,
+    ToEncryptionState, master_key_encryption_context, select_latest_compatible_meta,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -2312,7 +2312,7 @@ pub struct BackupCluster {
     // Derived metadata retention decided from source file IDs before truncate_ts
     // rewrites create new files.
     derived_metadata_retention: Option<HashMap<u64, DerivedMetadataRetention>>,
-    // Canonical source encryption meta selected from all restored shards.
+    // Latest compatible source encryption meta selected from all restored shards.
     source_encryption_meta: Option<Vec<u8>>,
     // Source meta republished with a target-PD file ID for remote restores.
     restore_encryption_meta: Option<Vec<u8>>,
@@ -5268,8 +5268,8 @@ impl BackupCluster {
             .map(|bytes| Self::parse_source_encryption_meta(&bytes))
             .collect::<Result<Vec<_>>>()?;
 
-        let selected = select_max_compatible_meta(&metas).map_err(|err| {
-            Error::BackupError(format!(
+        let selected = select_latest_compatible_meta(&metas).map_err(|err| {
+            Error::Incompatible(format!(
                 "keyspace {} has incompatible source encryption metas: {}",
                 self.keyspace_id, err
             ))
@@ -5277,7 +5277,7 @@ impl BackupCluster {
         self.source_encryption_meta = selected
             .map(|meta| {
                 meta.write_to_bytes().map_err(|err| {
-                    Error::BackupError(format!(
+                    Error::Incompatible(format!(
                         "failed to encode keyspace {} source encryption meta: {}",
                         self.keyspace_id, err
                     ))
@@ -5290,7 +5290,7 @@ impl BackupCluster {
     fn parse_source_encryption_meta(bytes: &[u8]) -> Result<pb::EncryptionMeta> {
         let mut meta = pb::EncryptionMeta::default();
         meta.merge_from_bytes(bytes).map_err(|err| {
-            Error::BackupError(format!("failed to parse source encryption meta: {err}"))
+            Error::Incompatible(format!("failed to parse source encryption meta: {err}"))
         })?;
         Ok(meta)
     }
@@ -7099,10 +7099,13 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_backup_selects_latest_compatible_encryption_meta() {
-        let (_dir, mut cluster) = new_full_range_test_cluster("legacy-encryption-meta");
+    fn test_restore_selects_latest_compatible_encryption_meta() {
+        let (_dir, mut cluster) = new_full_range_test_cluster("restore-encryption-meta");
         let old_meta = new_test_encryption_meta(1, 100, 7);
         let mut latest_meta = new_test_encryption_meta(2, 200, 8);
+        latest_meta
+            .mut_history()
+            .push(old_meta.get_current().clone());
         latest_meta
             .mut_data_keys()
             .insert(7, old_meta.get_data_keys()[&7].clone());
