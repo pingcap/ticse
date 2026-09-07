@@ -14,7 +14,7 @@ use std::{
 use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
-    FilePrepareType,
+    FilePrepareType, StorageClassTransitionGuard,
     table::{TxnFile, schema_file::SchemaFile},
 };
 use kvenginepb::TxnFileRef;
@@ -200,6 +200,7 @@ pub(crate) enum ApplyMsg {
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
+        storage_class_transition_guard: Option<StorageClassTransitionGuard>,
         encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */

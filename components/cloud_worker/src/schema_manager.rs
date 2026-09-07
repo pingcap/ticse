@@ -998,11 +998,10 @@ impl SchemaManager {
                     .extend(stale_schema_ids_for_full_sync(schema_file, &live_table_ids));
             }
         }
-        // If an old storage-class setting is cleared, remove its entry from
-        // the schema file. This also covers explicit STANDARD, whose applied
-        // storage class spec normalizes to the default tier.
+        // If the old specified storage class becomes unspecified, the storage class is
+        // removed from the schema file.
         let sc_need_update_schema = table_infos.iter().any(|ti| {
-            ti.has_storage_class_setting()
+            ti.with_storage_class_spec()
                 || old_storage_class_tables
                     .as_ref()
                     .is_some_and(|tables| tables.contains(&ti.id))
@@ -1854,8 +1853,6 @@ fn build_new_schema(
     table_infos: Vec<TableInfo>,
     removed_table_ids: Vec<i64>,
 ) -> Result<Option<Vec<Schema>>> {
-    let publish_storage_class_version =
-        table_infos.iter().any(TableInfo::has_storage_class_setting);
     let mut schemas = if let Some(schema_file) = local_schema_file {
         Vec::with_capacity(table_infos.len() + schema_file.schema_count())
     } else {
@@ -1878,10 +1875,7 @@ fn build_new_schema(
         to_be_removed.sort_unstable();
 
         // Check if the schemas contains in schema file to avoid useless update.
-        if !publish_storage_class_version
-            && schema_file.contains(&schemas)
-            && !schema_file.has_overlap_ids(&to_be_removed)
-        {
+        if schema_file.contains(&schemas) && !schema_file.has_overlap_ids(&to_be_removed) {
             // The schema has no change or not relevant, skip.
             return Ok(None);
         }
@@ -2076,8 +2070,7 @@ mod tests {
         },
     };
     use schema::schema::{
-        ColumnInfo, FieldType, STATE_PUBLIC, STORAGE_CLASS_TIER_STANDARD, StorageClass,
-        StorageClassSpec, TableInfo, TiFlashReplica,
+        ColumnInfo, FieldType, STATE_PUBLIC, StorageClassSpec, TableInfo, TiFlashReplica,
     };
     use tikv_util::info;
 
@@ -2155,14 +2148,6 @@ mod tests {
                 available: false,
                 available_partition_ids: None,
             }),
-            ..Default::default()
-        }
-    }
-
-    fn standard_table_info(id: i64) -> TableInfo {
-        TableInfo {
-            id,
-            storage_class_tier: Some(STORAGE_CLASS_TIER_STANDARD.to_owned()),
             ..Default::default()
         }
     }
@@ -2584,55 +2569,5 @@ mod tests {
             .map(|schema| schema.table_id)
             .collect::<Vec<_>>();
         assert_eq!(ids, vec![492]);
-    }
-
-    #[test]
-    fn test_explicit_standard_schema_is_preserved_and_republished() {
-        let keyspace_id = 100;
-        let table_id = 487;
-        let standard_table = standard_table_info(table_id);
-
-        let schemas = build_new_schema(None, vec![standard_table.clone()], vec![])
-            .unwrap()
-            .unwrap();
-        assert_eq!(schemas.len(), 1);
-        assert!(!schemas[0].with_columnar());
-        assert_eq!(
-            schemas[0].get_storage_class_spec().default_tier,
-            StorageClass::Standard
-        );
-
-        let file = Arc::new(InMemFile::new(
-            100,
-            Bytes::from(build_schema_file(keyspace_id, 10, schemas.clone(), 0)),
-        ));
-        let local_schema_file = SchemaFile::open(file).unwrap();
-        let old_storage_class_tables = local_schema_file.tables_with_storage_class();
-        assert!(old_storage_class_tables.contains(&table_id));
-
-        let republished = build_new_schema(Some(&local_schema_file), vec![standard_table], vec![])
-            .unwrap()
-            .unwrap();
-        assert_eq!(republished, schemas);
-
-        let cleared_table = TableInfo {
-            id: table_id,
-            ..Default::default()
-        };
-        let cleared = build_new_schema(Some(&local_schema_file), vec![cleared_table], vec![])
-            .unwrap()
-            .unwrap();
-        assert!(cleared.is_empty());
-
-        let ordinary_table = TableInfo {
-            id: table_id + 1,
-            ..Default::default()
-        };
-        assert!(
-            build_new_schema(None, vec![ordinary_table], vec![])
-                .unwrap()
-                .unwrap()
-                .is_empty()
-        );
     }
 }

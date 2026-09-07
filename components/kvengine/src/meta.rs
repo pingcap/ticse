@@ -2570,7 +2570,7 @@ impl SchemaFileMeta {
     }
 
     pub fn to_snapshot(&self, snap: &mut pb::Snapshot) {
-        if self.has_value() {
+        if self.is_valid() || self.schema_restore_ver > 0 {
             let mut sm = SchemaMeta::new();
             sm.set_file_id(self.schema_file_id);
             sm.set_version(self.schema_file_ver);
@@ -2625,22 +2625,6 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         field
-    }
-
-    #[test]
-    fn test_storage_class_schema_version_without_file_survives_snapshot() {
-        let schema_meta = SchemaFileMeta {
-            schema_file_id: 0,
-            schema_file_ver: 102,
-            schema_restore_ver: 0,
-        };
-        let mut snapshot = pb::Snapshot::default();
-        schema_meta.to_snapshot(&mut snapshot);
-        assert!(snapshot.has_schema_meta());
-        let restored = SchemaFileMeta::from_snapshot(&snapshot);
-        assert!(!restored.is_valid());
-        assert_eq!(restored.file_ver(), 102);
-        assert_eq!(restored.restore_ver(), 0);
     }
 
     // Helper to create a ShardMeta with files for testing.

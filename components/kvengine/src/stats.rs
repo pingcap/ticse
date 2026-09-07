@@ -221,13 +221,10 @@ pub struct ColumnarStatusResp {
 #[serde(rename_all = "kebab-case")]
 pub struct StorageClassStatusResp {
     /// Local replicas whose applied immediate tier matches the requested
-    /// target and whose checked schema version reaches the requested version.
+    /// target and which have no known unfinished storage-class work.
     pub ready: u64,
     /// Local replicas that overlap the physical table range.
     pub total: u64,
-    /// Requested schema version, echoed for client-side response validation.
-    #[serde(rename = "schema_version")]
-    pub schema_version: i64,
 }
 
 impl super::Engine {
@@ -547,10 +544,8 @@ impl super::Engine {
         keyspace_id: u32,
         table_id: i64,
         target: StorageClass,
-        schema_version: i64,
         shard_ids: Vec<u64>,
     ) -> StorageClassStatusResp {
-        debug_assert!(schema_version >= 0);
         let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let mut table_lower_key = prefix.clone();
         Self::append_table_prefix(&mut table_lower_key, table_id);
@@ -561,26 +556,20 @@ impl super::Engine {
             false,
         );
         let target = normalized_storage_class_tier(target);
-        let mut resp = StorageClassStatusResp {
-            schema_version,
-            ..Default::default()
-        };
+        let mut resp = StorageClassStatusResp::default();
         for shard_id in shard_ids {
             if let Some(shard) = self.get_shard(shard_id) {
-                if !shard.is_active()
-                    || shard.keyspace_id != keyspace_id
-                    || !shard.overlap_bound(table_bound)
-                {
+                // `active` controls leader-only background work. Followers
+                // still contribute their applied tier and unfinished work.
+                if shard.keyspace_id != keyspace_id || !shard.overlap_bound(table_bound) {
                     continue;
                 }
                 resp.total += 1;
-                // The schema worker observes the applied spec before storing the
-                // checked version with Release ordering. Read the version with
-                // Acquire before taking the spec snapshot.
-                if shard.get_checked_schema_ver() < schema_version {
+                let pending_ops = shard.pending_ops.read().unwrap();
+                if pending_ops.storage_class_transitions != 0 {
                     continue;
                 }
-                let applied_tier = shard.get_storage_class_spec().default_tier;
+                let applied_tier = pending_ops.storage_class_spec.default_tier;
                 if normalized_storage_class_tier(applied_tier) == target {
                     resp.ready += 1;
                 }
@@ -1583,75 +1572,47 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_storage_class_status_uses_schema_version_and_immediate_tier() {
+    fn test_collect_storage_class_status_waits_for_work_and_uses_immediate_tier() {
         let (engine, _) = new_test_engine_api_v2();
         let table_id = 42;
-        let schema_version = 42;
         let ia_spec = StorageClassSpec::from(StorageClass::Ia);
         let shard = engine.get_shard(1).unwrap();
-        shard.set_checked_schema_ver(schema_version);
+        let collect =
+            |target| engine.collect_storage_class_status(KEYSPACE_ID, table_id, target, vec![1]);
 
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Ia,
-            schema_version,
-            vec![1],
-        );
-        assert_eq!(status.ready, 0);
-        assert_eq!(status.total, 1);
-        assert_eq!(status.schema_version, schema_version);
-
-        shard.set_property(STORAGE_CLASS_KEY, &ia_spec.marshal());
-        shard.set_checked_schema_ver(schema_version - 1);
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Ia,
-            schema_version,
-            vec![1],
-        );
-        assert_eq!(status.ready, 0);
-        assert_eq!(status.total, 1);
-        assert_eq!(status.schema_version, schema_version);
-
-        let legacy_status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Ia,
-            0,
-            vec![1],
-        );
-        assert_eq!(legacy_status.ready, 1);
-        assert_eq!(legacy_status.total, 1);
-        assert_eq!(legacy_status.schema_version, 0);
-
-        shard.set_checked_schema_ver(schema_version);
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Ia,
-            schema_version,
-            vec![1],
-        );
+        // Followers can report their applied tier without a schema-worker check.
+        assert_eq!(shard.get_checked_schema_ver(), 0);
+        let status = collect(StorageClass::Standard);
         assert_eq!(status.ready, 1);
         assert_eq!(status.total, 1);
-        assert_eq!(status.schema_version, schema_version);
 
-        let json = serde_json::to_value(&status).unwrap();
-        assert_eq!(json["schema_version"], schema_version);
-        assert!(json.get("schema-version").is_none());
-
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Standard,
-            schema_version,
-            vec![1],
-        );
+        // An old matching tier is not ready while a conversion is outstanding.
+        let schema_work = shard.track_storage_class_transition();
+        let apply_work = shard.track_storage_class_transition();
+        let status = collect(StorageClass::Standard);
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
+        // Finishing the schema task must not hide a still-pending apply task.
+        drop(schema_work);
+        assert_eq!(collect(StorageClass::Standard).ready, 0);
+        shard.set_property(STORAGE_CLASS_KEY, &ia_spec.marshal());
+        let status = collect(StorageClass::Ia);
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        drop(apply_work);
+        let status = collect(StorageClass::Ia);
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json, serde_json::json!({ "ready": 1, "total": 1 }));
+
+        let status = collect(StorageClass::Standard);
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        // Future lifecycle transitions do not block the immediate STANDARD tier.
         let standard_with_ia_rule = StorageClassSpec {
             default_tier: StorageClass::Unspecified,
             transit_rules: vec![StorageClassTransitRule {
@@ -1660,23 +1621,11 @@ mod tests {
             }],
         };
         shard.set_property(STORAGE_CLASS_KEY, &standard_with_ia_rule.marshal());
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Standard,
-            schema_version,
-            vec![1],
-        );
+        let status = collect(StorageClass::Standard);
         assert_eq!(status.ready, 1);
         assert_eq!(status.total, 1);
 
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Ia,
-            schema_version,
-            vec![1],
-        );
+        let status = collect(StorageClass::Ia);
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
@@ -1684,22 +1633,29 @@ mod tests {
             KEYSPACE_ID + 1,
             table_id,
             StorageClass::Standard,
-            schema_version,
             vec![1],
         );
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 0);
-        assert_eq!(status.schema_version, schema_version);
 
         shard.set_active(false);
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClass::Standard,
-            schema_version,
-            vec![1],
-        );
-        assert_eq!(status.ready, 0);
-        assert_eq!(status.total, 0);
+        let status = collect(StorageClass::Standard);
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+    }
+
+    #[test]
+    fn test_collect_storage_class_status_recovers_after_discarded_work() {
+        let (engine, _) = new_test_engine_api_v2();
+        let shard = engine.get_shard(1).unwrap();
+        let work = shard.track_storage_class_transition();
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, 42, StorageClass::Standard, vec![1]);
+        assert_eq!((status.ready, status.total), (0, 1));
+
+        drop(work);
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, 42, StorageClass::Standard, vec![1]);
+        assert_eq!((status.ready, status.total), (1, 1));
     }
 }

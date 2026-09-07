@@ -20,8 +20,8 @@ use protobuf::Message;
 use schema::schema::{
     ColumnInfo as TiDbColumnInfo, FullTextIndexFieldInfo,
     FullTextIndexFieldOption as TiDbFullTextIndexFieldOption, FullTextIndexInfo,
-    FullTextNgramOption, IndexInfo, STORAGE_CLASS_TIER_STANDARD, StorageClass, StorageClassSpec,
-    TableInfo, VectorIndexInfo, convert_column_infos_to_tipb,
+    FullTextNgramOption, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb,
 };
 use tidb_query_datatype::{
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
@@ -567,10 +567,7 @@ pub fn build_schema_file(
 pub fn schema_from_table_info(table_info: &TableInfo) -> schema::schema::Result<Schema> {
     let mut builder = SchemaBufBuilder::new(table_info.id);
     builder
-        .storage_class_spec(storage_class_spec_for_schema(
-            table_info.storage_class_tier.as_deref(),
-            table_info.storage_class_spec(),
-        ))
+        .storage_class_spec(table_info.storage_class_spec())
         .partitions(table_info_to_partition_storage_classes(table_info));
 
     if table_info.with_columnar() {
@@ -630,30 +627,9 @@ fn table_info_to_partition_storage_classes(
         partition
             .definitions
             .iter()
-            .map(|definition| {
-                (
-                    definition.id,
-                    storage_class_spec_for_schema(
-                        definition.storage_class_tier.as_deref(),
-                        definition.storage_class_spec(),
-                    ),
-                )
-            })
+            .map(|definition| (definition.id, definition.storage_class_spec()))
             .collect()
     })
-}
-
-fn storage_class_spec_for_schema(
-    tier: Option<&str>,
-    mut spec: StorageClassSpec,
-) -> StorageClassSpec {
-    if tier == Some(STORAGE_CLASS_TIER_STANDARD) {
-        // Preserve explicit STANDARD as a schema-only marker so index-only
-        // regions receive the schema-version fence. The schema worker
-        // normalizes the applied shard target back to the default tier.
-        spec.default_tier = StorageClass::Standard;
-    }
-    spec
 }
 
 fn vector_indexes_from_table_info(
@@ -1248,8 +1224,8 @@ mod tests {
     use api_version::{ApiV2, api_v2::TIDB_META_KEY_PREFIX};
     use bytes::Bytes;
     use schema::schema::{
-        CiStr, FieldType, FullTextPathHierarchyOption, IndexColumn, PartitionDefinition,
-        PartitionInfo, STATE_PUBLIC, StorageClassSpec, TiFlashReplica,
+        CiStr, FieldType, FullTextPathHierarchyOption, IndexColumn, STATE_PUBLIC, StorageClass,
+        StorageClassSpec, TiFlashReplica,
     };
     use tidb_query_datatype::{
         Collation::Utf8Mb4GeneralCi, FieldTypeTp, codec::table::RECORD_PREFIX_SEP,
@@ -2258,112 +2234,6 @@ mod tests {
                 case
             );
         }
-    }
-
-    #[test]
-    fn test_explicit_standard_schema_overlaps_index_only_region() {
-        let keyspace_id = 1;
-        let table_id = 10;
-        let schema_version = 1234;
-        let index_start = encode_table_key(keyspace_id, table_id, false, b"012");
-        let index_end = encode_table_key(keyspace_id, table_id, false, b"123");
-
-        let standard_schema = schema_from_table_info(&TableInfo {
-            id: table_id,
-            storage_class_tier: Some(STORAGE_CLASS_TIER_STANDARD.to_owned()),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(!standard_schema.with_columnar());
-        assert_eq!(
-            standard_schema.get_storage_class_spec().default_tier,
-            StorageClass::Standard
-        );
-        let standard_file = SchemaFile::open(Arc::new(InMemFile::new(
-            100,
-            build_schema_file(keyspace_id, schema_version, vec![standard_schema], 0).into(),
-        )))
-        .unwrap();
-        assert!(standard_file.overlap(&index_start, &index_end, keyspace_id));
-        assert_eq!(
-            standard_file
-                .get_table(table_id)
-                .unwrap()
-                .get_storage_class_spec()
-                .default_tier,
-            StorageClass::Standard
-        );
-
-        let columnar_schema = schema_from_table_info(&columnar_table_info(table_id)).unwrap();
-        assert!(columnar_schema.with_columnar());
-        let columnar_file = SchemaFile::open(Arc::new(InMemFile::new(
-            101,
-            build_schema_file(keyspace_id, schema_version, vec![columnar_schema], 0).into(),
-        )))
-        .unwrap();
-        assert!(!columnar_file.overlap(&index_start, &index_end, keyspace_id));
-
-        let mut columnar_standard_table = columnar_table_info(table_id);
-        columnar_standard_table.storage_class_tier = Some(STORAGE_CLASS_TIER_STANDARD.to_owned());
-        let columnar_standard_schema = schema_from_table_info(&columnar_standard_table).unwrap();
-        assert!(columnar_standard_schema.with_columnar());
-        assert_eq!(
-            columnar_standard_schema
-                .get_storage_class_spec()
-                .default_tier,
-            StorageClass::Standard
-        );
-        let columnar_standard_file = SchemaFile::open(Arc::new(InMemFile::new(
-            102,
-            build_schema_file(
-                keyspace_id,
-                schema_version,
-                vec![columnar_standard_schema],
-                0,
-            )
-            .into(),
-        )))
-        .unwrap();
-        assert!(columnar_standard_file.overlap(&index_start, &index_end, keyspace_id));
-
-        let partition_id = table_id + 10;
-        let partitioned_standard_schema = schema_from_table_info(&TableInfo {
-            id: table_id + 1,
-            partition: Some(PartitionInfo {
-                definitions: vec![PartitionDefinition {
-                    id: partition_id,
-                    storage_class_tier: Some(STORAGE_CLASS_TIER_STANDARD.to_owned()),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .unwrap();
-        let partitioned_standard_file = SchemaFile::open(Arc::new(InMemFile::new(
-            103,
-            build_schema_file(
-                keyspace_id,
-                schema_version,
-                vec![partitioned_standard_schema],
-                0,
-            )
-            .into(),
-        )))
-        .unwrap();
-        assert_eq!(
-            partitioned_standard_file
-                .get_table(partition_id)
-                .unwrap()
-                .get_storage_class_spec()
-                .default_tier,
-            StorageClass::Standard
-        );
-        assert!(partitioned_standard_file.overlap(
-            &encode_table_key(keyspace_id, partition_id, false, b"012"),
-            &encode_table_key(keyspace_id, partition_id, false, b"123"),
-            keyspace_id,
-        ));
     }
 
     #[test]

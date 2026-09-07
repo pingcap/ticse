@@ -1138,10 +1138,10 @@ Storage engine operations.
 - Metadata-only typed Region file-reference dumps.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
-- Storage-class status accepts an optional nonnegative `schema_version` (default
-  zero) and echoes that version as `schema_version` in JSON. Consumers that need
-  schema-version-aware status must reject responses without a matching echo;
-  older servers ignore unknown query parameters.
+- Storage-class status counts local replicas whose immediate tier matches the
+  requested target and which have no known unfinished storage-class conversion.
+  Lifecycle rules govern future file transitions and do not affect the requested
+  immediate tier.
 
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.

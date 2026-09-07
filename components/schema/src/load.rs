@@ -188,7 +188,7 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
-    use crate::schema::{CiStr, ColumnInfo, DbInfo, FieldType, STORAGE_CLASS_TIER_STANDARD};
+    use crate::schema::{CiStr, ColumnInfo, DbInfo, FieldType};
 
     const TIDB_DBS: &[u8] = b"DBs";
 
@@ -277,10 +277,6 @@ mod tests {
             serde_json::to_vec(&public_columnar_table(502)).unwrap(),
         );
         kv.data.insert(
-            schema_data_key(keyspace_id, 163, 503),
-            serde_json::to_vec(&public_standard_table(503)).unwrap(),
-        );
-        kv.data.insert(
             schema_data_key(keyspace_id, 164, 601),
             serde_json::to_vec(&public_table(601)).unwrap(),
         );
@@ -295,13 +291,8 @@ mod tests {
 
         assert_eq!(dbs.len(), 1);
         assert_eq!(dbs[0].id, 163);
-        let mut table_ids = dbs[0]
-            .tables
-            .iter()
-            .map(|table| table.id)
-            .collect::<Vec<_>>();
-        table_ids.sort_unstable();
-        assert_eq!(table_ids, vec![502, 503]);
+        assert_eq!(dbs[0].tables.len(), 1);
+        assert_eq!(dbs[0].tables[0].id, 502);
     }
 
     fn public_db(id: i64) -> DbInfo {
@@ -343,13 +334,6 @@ mod tests {
                 ..Default::default()
             }]),
             comment: "columnar_engine".to_string(),
-            ..public_table(id)
-        }
-    }
-
-    fn public_standard_table(id: i64) -> TableInfo {
-        TableInfo {
-            storage_class_tier: Some(STORAGE_CLASS_TIER_STANDARD.to_owned()),
             ..public_table(id)
         }
     }

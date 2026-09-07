@@ -1053,13 +1053,13 @@ Storage class update flow.
   regions. The worker keeps a local transiting-region map, so duplicate tasks
   for the same region are skipped. A low-frequency timer remains only as a
   stuck-slot guard and removes entries when the configured wait timeout expires.
-- `checked_schema_ver` advances when the schema worker observes the target spec;
-  an unchanged target does not submit a Raft command. A tracked transition blocks
-  newer checks until it completes or times out. Timeout releases tracking without
-  cancelling the old command, so a later matching observation may report completion
-  before that command applies. Status accepts this edge and does not retract a
-  completion already recorded by TiDB. Schema metadata retains its version even
-  when no table requires a schema file.
+- Storage-class status guards cover queued schema tasks, pending/inflight
+  entries, and accepted Raft conversions on every replica through file preparation
+  and apply. Dropping work releases its guard; schema timeout releases its guard
+  without cancelling a proposal. Status does not use `checked_schema_ver`, which
+  remains an internal schema-check optimization. Completion is an observation of
+  known local work, not proof that every replica has processed a requested DDL;
+  restart, shard replacement and as-yet-unseen commands can still race with it.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.

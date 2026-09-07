@@ -78,7 +78,7 @@ pub struct TableInfo {
 impl TableInfo {
     #[inline]
     pub fn with_required_changes(&self) -> bool {
-        self.with_columnar() || self.has_storage_class_setting()
+        self.with_columnar() || self.with_storage_class_spec()
     }
 
     pub fn with_columnar(&self) -> bool {
@@ -99,23 +99,6 @@ impl TableInfo {
 
     pub fn with_storage_class_spec(&self) -> bool {
         self.storage_class_spec().is_specified() || self.partition_with_storage_class_spec()
-    }
-
-    /// Returns whether TiDB metadata explicitly configures storage class for
-    /// this table or one of its partitions.
-    ///
-    /// Explicit `STANDARD` is intentionally included even though CSE
-    /// normalizes its storage class spec to the default tier. Keeping that
-    /// metadata lets schema versions fence `STANDARD` transitions.
-    pub fn has_storage_class_setting(&self) -> bool {
-        self.storage_class_tier.is_some()
-            || self.storage_class_spec().is_specified()
-            || self.partition.as_ref().is_some_and(|partition| {
-                partition
-                    .definitions
-                    .iter()
-                    .any(PartitionDefinition::has_storage_class_setting)
-            })
     }
 
     fn partition_with_storage_class_spec(&self) -> bool {
@@ -355,10 +338,6 @@ pub struct PartitionDefinition {
 }
 
 impl PartitionDefinition {
-    fn has_storage_class_setting(&self) -> bool {
-        self.storage_class_tier.is_some() || self.storage_class_spec().is_specified()
-    }
-
     pub fn with_storage_class_spec(&self) -> bool {
         self.storage_class_spec().is_specified()
     }
@@ -1216,29 +1195,5 @@ mod tests {
             StorageClassSpec::unmarshal(None),
             StorageClassSpec::default()
         )
-    }
-
-    #[test]
-    fn test_has_storage_class_setting_keeps_explicit_standard() {
-        let mut table = TableInfo::default();
-        assert!(!table.has_storage_class_setting());
-        assert!(!table.with_required_changes());
-
-        table.storage_class_tier = Some(STORAGE_CLASS_TIER_STANDARD.to_owned());
-        assert!(!table.with_storage_class_spec());
-        assert!(table.has_storage_class_setting());
-        assert!(table.with_required_changes());
-
-        table.storage_class_tier = None;
-        table.partition = Some(PartitionInfo {
-            definitions: vec![PartitionDefinition {
-                storage_class_tier: Some(STORAGE_CLASS_TIER_STANDARD.to_owned()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        assert!(!table.with_storage_class_spec());
-        assert!(table.has_storage_class_setting());
-        assert!(table.with_required_changes());
     }
 }

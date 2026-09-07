@@ -22,9 +22,10 @@ use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, IoType,
-    LOCK_CF, PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
-    encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
+    LOCK_CF, PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess,
+    StorageClassTransitionGuard, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta,
+    WRITE_CF, WriteBatch, encode_extra_txn_status_key, encryption_state_from_shard_properties,
+    mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
@@ -2348,11 +2349,21 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
+        mut storage_class_transition_guard: Option<StorageClassTransitionGuard>,
         encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
     ) {
+        if is_storage_class_change_set(&cs) {
+            if let Ok(shard) = ctx.engine.get_shard_with_ver(cs.shard_id, cs.shard_ver) {
+                // A split or snapshot may have replaced the shard while queued.
+                // Acquire the current guard before releasing the queued guard.
+                // If the expected incarnation is not applied yet, keep the old
+                // guard; range changes retain the existing observation boundary.
+                storage_class_transition_guard = Some(shard.track_storage_class_transition());
+            }
+        }
         if cs.has_ingest_files() {
             self.paused_apply_queue
                 .pause(cs.sequence, &format!("{} ingest", self.tag()));
@@ -2371,17 +2382,27 @@ impl Applier {
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
-            let res = engine.prepare_change_set(
-                cs,
-                PrepareOpts {
-                    use_direct_io: !is_leader,
-                    io_type: IoType::Replication,
-                    prepare_type,
-                    reload_snap,
-                    encryption_state,
-                    ..Default::default()
-                },
+            fail_point!(
+                "before_prepare_storage_class_on_follower",
+                !is_leader && cs.get_property_key() == STORAGE_CLASS_KEY,
+                |_| {}
             );
+            let res = engine
+                .prepare_change_set(
+                    cs,
+                    PrepareOpts {
+                        use_direct_io: !is_leader,
+                        io_type: IoType::Replication,
+                        prepare_type,
+                        reload_snap,
+                        encryption_state,
+                        ..Default::default()
+                    },
+                )
+                .map(|mut prepared| {
+                    prepared.storage_class_transition_guard = storage_class_transition_guard;
+                    prepared
+                });
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
     }
@@ -2811,6 +2832,7 @@ impl Applier {
             }
             ApplyMsg::PrepareChangeSet {
                 cs,
+                storage_class_transition_guard,
                 encryption_state,
                 reload_snap,
                 prepare_type,
@@ -2818,6 +2840,7 @@ impl Applier {
                 self.handle_prepare_change_set(
                     ctx,
                     cs,
+                    storage_class_transition_guard,
                     encryption_state,
                     reload_snap,
                     prepare_type,

@@ -237,7 +237,8 @@ Why:
 - Shard pending operations track delayed actions such as delete prefixes,
   truncate_ts, trim_over_bound, manual major compaction, storage class changes,
   and GC of lock or extra CF files.
-- Pending ops are derived from shard properties and updated on apply.
+- Pending ops are derived from shard properties and updated on apply, except
+  the process-local count of unfinished storage-class work used by status.
 - They drive compaction priority selection and background tasks.
 
 Why:
@@ -1032,10 +1033,12 @@ Why:
 - Schema updates arrive as UpdateSchemaMeta ChangeSets.
 - ShardData keeps `schema_version` and `restore_version`
   even if the schema file is temporarily unavailable.
-- Storage-class status counts a shard as ready only after its checked schema
-  version reaches the requested DDL version and its immediate tier matches.
-  Lifecycle rules do not change that immediate-tier readiness condition. Read
-  the checked version before the applied spec to respect its publication order.
+- Storage-class status reads the applied immediate tier and unfinished-work
+  count under the same lock. Queued schema tasks and accepted Raft conversions
+  hold guards until completion or discard. Future lifecycle rules do not block
+  readiness; restart and shard replacement retain observational semantics.
+  Replicas retained during delayed destruction can postpone completion until
+  their dependent regions no longer need them for recovery.
 - `columnar_table_ids` tracks tables that have completed columnar major
   compaction, and influences conversion, vector index, and FTS scheduling.
 

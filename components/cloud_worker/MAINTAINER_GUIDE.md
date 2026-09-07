@@ -1015,10 +1015,6 @@ Steps:
 Key rationale:
 - Schema files are incremental but must remain self-contained.
 - Removing obsolete tables prevents stale metadata use.
-- Schema metadata preserves explicit `STANDARD` so index-only regions also
-  receive its version, including tables with columnar replicas. The schema
-  worker normalizes it when applying the shard specification. New storage-class
-  versions are published even when the schema content is unchanged.
 - CSE preserves TiDB's full-text `index_fields` order because each array
   position is the Tantivy field ID. The `column_id` values do not need to be
   sorted, and multiple fields may reference the same column.

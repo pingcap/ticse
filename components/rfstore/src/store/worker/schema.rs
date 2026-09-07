@@ -9,7 +9,7 @@ use std::{
 };
 
 use kvengine::{
-    STORAGE_CLASS_KEY, SchemaFileMeta, Shard, ShardMeta,
+    STORAGE_CLASS_KEY, SchemaFileMeta, Shard, ShardMeta, StorageClassTransitionGuard,
     metrics::{
         ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED,
         ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT,
@@ -18,7 +18,7 @@ use kvengine::{
     table::{BoundedDataSet, OwnedInnerKey, schema_file::SchemaFile},
 };
 use kvproto::{metapb, metapb::Region};
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClassSpec;
 use tikv_util::{
     Either,
     codec::bytes::encode_bytes,
@@ -37,6 +37,7 @@ pub enum SchemaTask {
     StorageClass {
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
+        transition_guard: StorageClassTransitionGuard,
     },
     StorageClassTransitionApplied {
         region_id: u64,
@@ -52,6 +53,7 @@ impl Display for SchemaTask {
             SchemaTask::StorageClass {
                 ref region,
                 ref schema_meta,
+                ..
             } => {
                 write!(
                     f,
@@ -88,6 +90,7 @@ const STORAGE_CLASS_TRANSITION_STUCK_CHECK_INTERVAL: Duration = Duration::from_s
 struct StorageClassTransitingRegion {
     tag: PeerTag,
     shard: Arc<Shard>,
+    _transition_guard: StorageClassTransitionGuard,
     target_sc_spec: StorageClassSpec,
     schema_version: i64,
     can_transit_to_other_sc: bool,
@@ -98,6 +101,7 @@ struct StorageClassTransitingRegion {
 struct StorageClassPendingRegion {
     region: Region,
     schema_meta: SchemaFileMeta,
+    _transition_guard: StorageClassTransitionGuard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +128,13 @@ impl Runnable for SchemaRunner {
             SchemaTask::StorageClass {
                 region,
                 schema_meta,
-            } => self.handle_storage_class(region, schema_meta),
+                transition_guard,
+            } => {
+                self.handle_storage_class(region, schema_meta);
+                // Retain queued-task ownership until pending or transiting work
+                // has acquired its own guard.
+                drop(transition_guard);
+            }
             SchemaTask::StorageClassTransitionApplied { region_id } => {
                 self.handle_storage_class_transition_applied(region_id)
             }
@@ -191,7 +201,7 @@ impl SchemaRunner {
         // Return true when this run frees a storage-class transition slot,
         // so the caller can immediately move one pending region forward.
         let region_id = region.get_id();
-        self.remove_storage_class_pending_region(region_id);
+        let _pending_region = self.remove_storage_class_pending_region(region_id);
         let tag = self.peer_tag(&region);
         if let Ok(shard) = self
             .kv
@@ -208,9 +218,10 @@ impl SchemaRunner {
                 .storage_class_transiting_regions
                 .contains_key(&region_id)
             {
-                // Do not advance checked_schema_ver while a transition is
-                // tracked. Timeout releases this guard without cancelling the
-                // old proposal; status accepts that late-apply edge.
+                // A timed-out storage-class transition proposal can still be
+                // applied later. Do not let a newer schema task advance
+                // checked_schema_ver until the old proposal is observed or
+                // times out.
                 debug!(
                     "{} handle storage class: skip, storage class transition is unresolved",
                     tag
@@ -223,9 +234,7 @@ impl SchemaRunner {
                 return false;
             }
 
-            // Removing the last storage-class table clears the schema file,
-            // but its metadata still carries the version of the STANDARD DDL.
-            let schema_version = schema_meta.file_ver();
+            let schema_version = schema_file.as_ref().map_or(0, |x| x.get_version());
             let shard_sc_spec = shard.get_storage_class_spec();
             let mut expect_sc_spec: Option<StorageClassSpec> = None;
             if let Some(schema_file) = schema_file {
@@ -235,11 +244,8 @@ impl SchemaRunner {
                     Either::Left(table_id) => {
                         // The table fully covers the region.
                         let schema = schema_file.get_table(table_id).unwrap();
-                        let target = normalize_schema_storage_class_spec(
-                            schema.get_storage_class_spec().clone(),
-                        );
-                        if shard_sc_spec != target {
-                            expect_sc_spec = Some(target);
+                        if &shard_sc_spec != schema.get_storage_class_spec() {
+                            expect_sc_spec = Some(schema.get_storage_class_spec().clone());
                         }
                     }
                     Either::Right(table_inner_keys) => {
@@ -281,7 +287,12 @@ impl SchemaRunner {
                         "max_regions" => max_regions,
                         "inflight_regions" => self.storage_class_transiting_regions.len(),
                     );
-                    self.add_storage_class_pending_region(region_id, region, schema_meta);
+                    self.add_storage_class_pending_region(
+                        region_id,
+                        region,
+                        schema_meta,
+                        shard.track_storage_class_transition(),
+                    );
                     return false;
                 }
                 self.add_storage_class_transiting_region(
@@ -289,6 +300,7 @@ impl SchemaRunner {
                     StorageClassTransitingRegion {
                         tag,
                         shard: shard.clone(),
+                        _transition_guard: shard.track_storage_class_transition(),
                         target_sc_spec: sc_spec.clone(),
                         schema_version,
                         can_transit_to_other_sc,
@@ -418,12 +430,14 @@ impl SchemaRunner {
         region_id: u64,
         region: Region,
         schema_meta: SchemaFileMeta,
+        transition_guard: StorageClassTransitionGuard,
     ) {
         let old = self.storage_class_pending_regions.insert(
             region_id,
             StorageClassPendingRegion {
                 region,
                 schema_meta,
+                _transition_guard: transition_guard,
             },
         );
         if old.is_none() {
@@ -505,7 +519,13 @@ impl SchemaRunner {
             // Once a transition slot is free, run the saved task immediately so
             // progress does not wait for the peer split-check tick to schedule
             // the same region again.
-            self.handle_storage_class_inner(pending_region.region, pending_region.schema_meta);
+            let StorageClassPendingRegion {
+                region,
+                schema_meta,
+                _transition_guard: transition_guard,
+            } = pending_region;
+            self.handle_storage_class_inner(region, schema_meta);
+            drop(transition_guard);
         }
     }
 
@@ -562,16 +582,6 @@ impl SchemaRunner {
     }
 }
 
-fn normalize_schema_storage_class_spec(mut spec: StorageClassSpec) -> StorageClassSpec {
-    // Schema files preserve explicit STANDARD to distinguish it from an
-    // ordinary columnar schema. The applied shard tier remains the normalized
-    // default tier.
-    if spec.default_tier == StorageClass::Standard {
-        spec.default_tier = StorageClass::Unspecified;
-    }
-    spec
-}
-
 pub(crate) fn schema_file_is_matched_with_meta(
     schema_file: Option<&SchemaFile>,
     schema_meta: &SchemaFileMeta,
@@ -585,131 +595,131 @@ pub(crate) fn schema_file_is_matched_with_meta(
 
 pub(crate) fn shard_is_matched_with_meta(shard: &Shard, shard_meta: &ShardMeta) -> bool {
     let schema_meta = &shard_meta.schema;
-    shard.get_checked_schema_ver() >= schema_meta.file_ver()
-        && (schema_meta.is_valid() || !shard_meta.get_storage_class_spec().is_specified())
+    if schema_meta.is_valid() {
+        shard.get_checked_schema_ver() >= schema_meta.file_ver()
+    } else {
+        !shard_meta.get_storage_class_spec().is_specified()
+    }
 }
 
 pub(crate) fn shard_is_matched_with_schema(shard: &Shard, schema_meta: &SchemaFileMeta) -> bool {
-    shard.get_checked_schema_ver() >= schema_meta.file_ver()
-        && (schema_meta.is_valid() || !shard.get_storage_class_spec().is_specified())
+    if schema_meta.is_valid() {
+        shard.get_checked_schema_ver() >= schema_meta.file_ver()
+    } else {
+        !shard.get_storage_class_spec().is_specified()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration as StdDuration;
-
+    use kvengine::test_engine::{KEYSPACE_ID, new_test_engine_api_v2};
     use kvproto::raft_cmdpb::RaftCmdResponse;
-    use schema::schema::StorageClassTransitRule;
+    use schema::schema::StorageClass;
     use tikv_util::worker::dummy_scheduler;
 
     use super::*;
     use crate::raft_router_peer_channel;
 
     #[test]
-    fn test_explicit_standard_schema_marker_normalizes_applied_target() {
-        let normalized = normalize_schema_storage_class_spec(StorageClass::Standard.into());
-        assert_eq!(normalized, StorageClassSpec::default());
-        assert!(normalized.marshal().is_empty());
-
-        let ia_rule = StorageClassTransitRule {
-            tier: StorageClass::Ia,
-            transit_after: StdDuration::from_secs(3600),
-        };
-        let normalized = normalize_schema_storage_class_spec(StorageClassSpec {
-            default_tier: StorageClass::Standard,
-            transit_rules: vec![ia_rule],
-        });
-        assert_eq!(normalized.default_tier, StorageClass::Unspecified);
-        assert_eq!(normalized.transit_rules, vec![ia_rule]);
-    }
-
-    #[test]
-    fn test_storage_class_checked_version_follows_observed_target() {
-        let (engine, _) = kvengine::test_engine::new_test_engine();
+    fn test_storage_class_status_waits_for_schema_work_to_finish() {
+        let (engine, _) = new_test_engine_api_v2();
         let shard = engine.get_shard(1).unwrap();
         let (peer_sender, _peer_receiver) = raft_router_peer_channel(0);
         let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
-        let (scheduler, _receiver) = dummy_scheduler();
+        let (scheduler, mut receiver) = dummy_scheduler();
         let mut runner = SchemaRunner::new(
             1,
             engine.engine.clone(),
             RaftRouter::new(peer_sender, store_sender),
-            scheduler,
+            scheduler.clone(),
         );
         let mut region = Region::default();
         region.set_id(shard.id);
         region.mut_region_epoch().set_version(shard.ver);
-        let mut snapshot = kvenginepb::Snapshot::default();
-        snapshot.mut_schema_meta().set_version(102);
-        let schema_meta = SchemaFileMeta::from_snapshot(&snapshot);
-        assert!(shard.get_schema_file().is_none());
+        let new_task = || SchemaTask::StorageClass {
+            region: region.clone(),
+            schema_meta: SchemaFileMeta::default(),
+            transition_guard: shard.track_storage_class_transition(),
+        };
+        let status = |target| {
+            let status =
+                engine.collect_storage_class_status(KEYSPACE_ID, 42, target, vec![shard.id]);
+            assert_eq!(status.total, 1);
+            status.ready
+        };
+        let next_proposal = || {
+            let StoreMsg::GenerateEngineChangeSet(cs, cb) = store_receiver.try_recv().unwrap()
+            else {
+                panic!("expected a storage-class change set");
+            };
+            (cs, cb)
+        };
 
-        // A tracked IA conversion blocks checking a newer STANDARD target.
-        runner.add_storage_class_transiting_region(
-            shard.id,
-            StorageClassTransitingRegion {
-                tag: runner.peer_tag(&region),
-                shard: shard.clone(),
-                target_sc_spec: StorageClass::Ia.into(),
-                schema_version: 101,
-                can_transit_to_other_sc: false,
-                start_time: Instant::now_coarse(),
-                timeout: Duration::from_secs(600),
-            },
+        // Queued work blocks an otherwise matching tier until the worker runs it.
+        assert_eq!(status(StorageClass::Standard), 1);
+        scheduler.schedule(new_task()).unwrap();
+        assert_eq!(status(StorageClass::Standard), 0);
+        runner.run(
+            receiver
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap(),
         );
-        runner.handle_storage_class(region.clone(), schema_meta.clone());
-        assert_eq!(shard.get_checked_schema_ver(), 0);
-        store_receiver.try_recv().unwrap_err();
+        assert_eq!(status(StorageClass::Standard), 1);
 
-        // Applied state, not the notification alone, completes a transition.
-        runner.handle_storage_class_transition_applied(shard.id);
-        assert_eq!(shard.get_checked_schema_ver(), 0);
+        // Starting a conversion transfers ownership from the task to the region.
         shard.set_property(
-            kvengine::STORAGE_CLASS_KEY,
+            STORAGE_CLASS_KEY,
             &StorageClassSpec::from(StorageClass::Ia).marshal(),
         );
-        runner.handle_storage_class_transition_applied(shard.id);
-        assert_eq!(shard.get_checked_schema_ver(), 101);
-
-        // Return to STANDARD through the existing proposal and apply notification.
-        runner.handle_storage_class(region.clone(), schema_meta.clone());
-        let StoreMsg::GenerateEngineChangeSet(cs, cb) = store_receiver.try_recv().unwrap() else {
-            panic!("expected a storage-class change set");
-        };
-        assert_eq!(cs.get_property_key(), kvengine::STORAGE_CLASS_KEY);
+        runner.run(new_task());
+        let (cs, cb) = next_proposal();
         cb.invoke_with_response(RaftCmdResponse::default());
-        assert_eq!(shard.get_checked_schema_ver(), 101);
-        shard.set_property(cs.get_property_key(), cs.get_property_value());
-        runner.handle_storage_class_transition_applied(shard.id);
-        assert_eq!(shard.get_checked_schema_ver(), 102);
-        assert!(shard_is_matched_with_schema(&shard, &schema_meta));
-
-        // Timeout clears tracking without advancing the checked version.
-        snapshot.mut_schema_meta().set_version(104);
-        let schema_meta = SchemaFileMeta::from_snapshot(&snapshot);
-        runner.add_storage_class_transiting_region(
-            shard.id,
-            StorageClassTransitingRegion {
-                tag: runner.peer_tag(&region),
-                shard: shard.clone(),
-                target_sc_spec: StorageClass::Ia.into(),
-                schema_version: 103,
-                can_transit_to_other_sc: false,
-                start_time: Instant::now_coarse(),
-                timeout: Duration::ZERO,
-            },
-        );
-        runner.check_storage_class_transiting_regions();
-        assert_eq!(shard.get_checked_schema_ver(), 102);
-        assert!(runner.storage_class_transiting_regions.is_empty());
-        assert!(!shard_is_matched_with_schema(&shard, &schema_meta));
-
-        // The matching STANDARD observation can now advance without a command.
-        // A timed-out command may still apply later; this status edge is accepted.
-        runner.handle_storage_class(region, schema_meta.clone());
-        assert_eq!(shard.get_checked_schema_ver(), 104);
-        assert!(shard_is_matched_with_schema(&shard, &schema_meta));
-        assert!(runner.storage_class_transiting_regions.is_empty());
+        assert_eq!(status(StorageClass::Ia), 0);
+        runner.run(new_task());
+        assert_eq!(status(StorageClass::Ia), 0);
         store_receiver.try_recv().unwrap_err();
+
+        // Applying the target releases readiness only after completion is observed.
+        shard.set_property(cs.get_property_key(), cs.get_property_value());
+        assert_eq!(status(StorageClass::Standard), 0);
+        runner.run(SchemaTask::StorageClassTransitionApplied {
+            region_id: shard.id,
+        });
+        assert_eq!(status(StorageClass::Standard), 1);
+
+        // Proposal failures release the region after the worker handles the error.
+        shard.set_property(
+            STORAGE_CLASS_KEY,
+            &StorageClassSpec::from(StorageClass::Ia).marshal(),
+        );
+        runner.run(new_task());
+        let (_, cb) = next_proposal();
+        let mut response = RaftCmdResponse::default();
+        response
+            .mut_header()
+            .mut_error()
+            .set_message("proposal rejected".to_owned());
+        cb.invoke_with_response(response);
+        assert_eq!(status(StorageClass::Ia), 0);
+        runner.run(
+            receiver
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(status(StorageClass::Ia), 1);
+
+        // The existing stuck-transition timeout also releases its ownership.
+        runner.run(new_task());
+        let (_, cb) = next_proposal();
+        cb.invoke_with_response(RaftCmdResponse::default());
+        runner
+            .storage_class_transiting_regions
+            .get_mut(&shard.id)
+            .unwrap()
+            .timeout = Duration::ZERO;
+        runner.on_timeout();
+        assert_eq!(status(StorageClass::Ia), 1);
     }
 }
