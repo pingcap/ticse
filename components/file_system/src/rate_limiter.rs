@@ -328,23 +328,21 @@ impl IoRateLimiter {
         iops_per_sec: u64,
         bytes_per_sec: u64,
         backlogged: bool,
-        stalled: bool,
         observed_at: std::time::Instant,
     ) -> bool {
         self.device_limiter(st_dev).observe_sampled_at(
             iops_per_sec,
             bytes_per_sec,
             backlogged,
-            stalled,
             observed_at,
         )
     }
 
-    /// Temporarily pauses Low reservations after AWS reports that demand
-    /// exceeded the EBS volume's provisioned performance. This independent
-    /// safety signal expires unless refreshed and does not replace local block
-    /// device feedback.
-    pub fn set_device_io_exceeded(&self, st_dev: u64, exceeded: bool, valid_for: Duration) {
+    /// Supplies provider exceed evidence (IOPS, bandwidth) to the existing Low
+    /// rate update. Each indicated dimension is treated as demand at least at
+    /// the provisioned limit until expiry. This does not refresh Linux samples
+    /// or add an independent admission gate.
+    pub fn set_device_io_exceeded(&self, st_dev: u64, exceeded: [bool; 2], valid_for: Duration) {
         if let Some(limiter) = self.device_limiters.read().get(&st_dev).cloned() {
             limiter.set_exceeded(exceeded, valid_for);
         }
@@ -555,7 +553,7 @@ mod tests {
         assert!(!other.is_active());
 
         limiter.set_device_io_budget(8, IoBudget::new(200, 2_000).unwrap());
-        limiter.set_device_io_exceeded(7, true, Duration::from_secs(1));
+        limiter.set_device_io_exceeded(7, [true; 2], Duration::from_secs(1));
         assert!(data.test_exceeded());
         assert!(!other.test_exceeded());
         limiter.clear_device_io_budget(7);

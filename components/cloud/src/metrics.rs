@@ -71,4 +71,16 @@ lazy_static! {
         &["result"]
     )
     .unwrap();
+    pub static ref IO_CAPACITY_ALIYUN_EXCEEDED_SIGNAL_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_io_capacity_aliyun_exceeded_signal_total",
+        "Aliyun CloudLens volume samples with a new IOPS or throughput exceed notification",
+        &["dimension"]
+    )
+    .unwrap();
+    pub static ref IO_CAPACITY_ALIYUN_EXCEEDED_PROBE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_io_capacity_aliyun_exceeded_probe_total",
+        "Attempts to query Aliyun CloudLens exceed notifications for active DATA volumes",
+        &["result"]
+    )
+    .unwrap();
 }

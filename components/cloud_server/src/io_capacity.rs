@@ -32,7 +32,7 @@ use file_system::{IoBudget, IoRateLimiter};
 use futures::{StreamExt, stream::FuturesUnordered};
 use rand::Rng;
 
-mod aws_ebs_metrics;
+mod io_exceeded;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROVIDER_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,7 +106,6 @@ struct BlockIoCounters {
     write_sectors: u64,
     in_flight: u64,
     discard_ios: u64,
-    discard_sectors: u64,
     flush_ios: u64,
 }
 
@@ -116,7 +115,6 @@ struct DeviceIoRate {
     iops_per_sec: u64,
     bytes_per_sec: u64,
     backlogged: bool,
-    stalled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -273,25 +271,21 @@ pub fn spawn(
     record_controller_state(fallback_state);
     let (sampler_state_tx, sampler_state_rx) =
         tokio::sync::watch::channel(DeviceIoSamplerState::default());
-    let (aws_ebs_metrics_state_tx, aws_ebs_metrics_state_rx) =
-        tokio::sync::watch::channel(aws_ebs_metrics::SamplerState::default());
+    let (io_exceeded_state_tx, io_exceeded_state_rx) =
+        tokio::sync::watch::channel(io_exceeded::SamplerState::default());
     spawn_device_io_sampler(
         runtime,
         data_paths.clone(),
         Arc::clone(&io_rate_limiter),
         sampler_state_rx,
     );
-    aws_ebs_metrics::spawn(
-        runtime,
-        Arc::clone(&io_rate_limiter),
-        aws_ebs_metrics_state_rx,
-    );
+    io_exceeded::spawn(runtime, Arc::clone(&io_rate_limiter), io_exceeded_state_rx);
     runtime.spawn(async move {
         let mut budget_controller = DeviceBudgetController::new(
             io_rate_limiter,
             fallback_state,
             sampler_state_tx,
-            aws_ebs_metrics_state_tx,
+            io_exceeded_state_tx,
         );
         let mut provider: Option<(&'static str, Arc<dyn IoCapacityProvider>)> = None;
         loop {
@@ -345,11 +339,11 @@ pub fn spawn(
                             preserve_devices,
                             state,
                         } => {
-                            let aws_ebs_targets = aws_ebs_exceeded_targets(&snapshot, &budgets);
+                            let io_exceeded_targets = io_exceeded_targets(&snapshot, &budgets);
                             let applied =
                                 budget_controller.apply_complete(budgets, &preserve_devices, state);
                             if applied {
-                                budget_controller.replace_aws_ebs_targets(aws_ebs_targets);
+                                budget_controller.replace_io_exceeded_targets(io_exceeded_targets);
                             }
                             if !applied {
                                 warn!("failed to install complete automatic I/O budgets";
@@ -742,7 +736,6 @@ fn submit_device_io_rates(
             rate.iops_per_sec,
             rate.bytes_per_sec,
             rate.backlogged,
-            rate.stalled,
             observed_at,
         ) {
             if let Some(failure_count) = failures.recover(st_dev) {
@@ -828,7 +821,6 @@ fn parse_block_io_counters(input: &str) -> io::Result<BlockIoCounters> {
         write_sectors: values[6],
         in_flight: values[8],
         discard_ios: values.get(11).copied().unwrap_or(0),
-        discard_sectors: values.get(13).copied().unwrap_or(0),
         flush_ios: values.get(15).copied().unwrap_or(0),
     })
 }
@@ -845,23 +837,17 @@ fn derive_device_io_rate(
         .checked_add(current.write_ios.checked_sub(previous.write_ios)?)?
         .checked_add(current.discard_ios.checked_sub(previous.discard_ios)?)?
         .checked_add(current.flush_ios.checked_sub(previous.flush_ios)?)?;
+    // Discard sectors describe a released address range, not transferred data.
     let sectors = current
         .read_sectors
         .checked_sub(previous.read_sectors)?
-        .checked_add(current.write_sectors.checked_sub(previous.write_sectors)?)?
-        .checked_add(
-            current
-                .discard_sectors
-                .checked_sub(previous.discard_sectors)?,
-        )?;
+        .checked_add(current.write_sectors.checked_sub(previous.write_sectors)?)?;
     let bytes = sectors.checked_mul(SECTOR_BYTES)?;
     let backlogged = current.in_flight > 0;
-    let stalled = iops == 0 && bytes == 0 && backlogged;
     Some(DeviceIoRate {
         iops_per_sec: rate_per_second(iops, elapsed)?,
         bytes_per_sec: rate_per_second(bytes, elapsed)?,
         backlogged,
-        stalled,
     })
 }
 
@@ -991,7 +977,7 @@ struct DeviceBudgetController {
     state: IoCapacityControllerState,
     fallback_state: IoCapacityControllerState,
     sampler_state_tx: tokio::sync::watch::Sender<DeviceIoSamplerState>,
-    aws_ebs_metrics_state_tx: tokio::sync::watch::Sender<aws_ebs_metrics::SamplerState>,
+    io_exceeded_state_tx: tokio::sync::watch::Sender<io_exceeded::SamplerState>,
 }
 
 impl DeviceBudgetController {
@@ -999,7 +985,7 @@ impl DeviceBudgetController {
         io_rate_limiter: Arc<IoRateLimiter>,
         fallback_state: IoCapacityControllerState,
         sampler_state_tx: tokio::sync::watch::Sender<DeviceIoSamplerState>,
-        aws_ebs_metrics_state_tx: tokio::sync::watch::Sender<aws_ebs_metrics::SamplerState>,
+        io_exceeded_state_tx: tokio::sync::watch::Sender<io_exceeded::SamplerState>,
     ) -> Self {
         Self {
             io_rate_limiter,
@@ -1008,7 +994,7 @@ impl DeviceBudgetController {
             state: fallback_state,
             fallback_state,
             sampler_state_tx,
-            aws_ebs_metrics_state_tx,
+            io_exceeded_state_tx,
         }
     }
 
@@ -1031,20 +1017,19 @@ impl DeviceBudgetController {
         }
     }
 
-    fn replace_aws_ebs_targets(&self, mut targets: HashMap<String, u64>) {
-        let target_devices = targets.values().copied().collect::<HashSet<_>>();
-        if !targets.is_empty() && target_devices != self.active_devices {
-            warn!("AWS EBS exceeded-metrics mapping does not match active DATA budgets";
+    fn replace_io_exceeded_targets(&self, mut targets: io_exceeded::Targets) {
+        let target_devices = targets.volumes.values().copied().collect::<HashSet<_>>();
+        if !targets.volumes.is_empty() && target_devices != self.active_devices {
+            warn!("cloud disk exceeded-signal mapping does not match active DATA budgets";
                 "target_devices" => ?target_devices,
                 "active_devices" => ?self.active_devices);
-            targets.clear();
+            targets = io_exceeded::Targets::default();
         }
-        let current = self.aws_ebs_metrics_state_tx.borrow().clone();
+        let current = self.io_exceeded_state_tx.borrow().clone();
         if current.as_ref() == &targets {
             return;
         }
-        self.aws_ebs_metrics_state_tx
-            .send_replace(Arc::new(targets));
+        self.io_exceeded_state_tx.send_replace(Arc::new(targets));
     }
 
     fn apply_complete(
@@ -1116,7 +1101,7 @@ impl DeviceBudgetController {
         for st_dev in self.active_devices.drain() {
             self.io_rate_limiter.clear_device_io_budget(st_dev);
         }
-        self.replace_aws_ebs_targets(HashMap::new());
+        self.replace_io_exceeded_targets(io_exceeded::Targets::default());
         self.refresh_sampler_state();
         let failure_count = self.consecutive_unusable_refreshes;
         self.consecutive_unusable_refreshes = 0;
@@ -1127,18 +1112,20 @@ impl DeviceBudgetController {
     }
 }
 
-fn aws_ebs_exceeded_targets(
+fn io_exceeded_targets(
     snapshot: &IoCapacitySnapshot,
     budgets: &[DeviceIoBudget],
-) -> HashMap<String, u64> {
-    if snapshot.provider != "aws" {
-        return HashMap::new();
-    }
+) -> io_exceeded::Targets {
+    let provider = match snapshot.provider.as_str() {
+        "aws" => "aws",
+        "aliyun" => "aliyun",
+        _ => return io_exceeded::Targets::default(),
+    };
     let budgeted_devices = budgets
         .iter()
         .map(|budget| budget.st_dev)
         .collect::<HashSet<_>>();
-    snapshot
+    let volumes = snapshot
         .volumes
         .iter()
         .filter(|volume| {
@@ -1146,7 +1133,8 @@ fn aws_ebs_exceeded_targets(
                 && budgeted_devices.contains(&volume.st_dev)
         })
         .map(|volume| (volume.volume_id.clone(), volume.st_dev))
-        .collect()
+        .collect();
+    io_exceeded::Targets { provider, volumes }
 }
 
 fn classify_device_budget_refresh(
@@ -1319,13 +1307,13 @@ mod tests {
         fallback_state: IoCapacityControllerState,
     ) -> DeviceBudgetController {
         let (sampler_state_tx, _) = tokio::sync::watch::channel(DeviceIoSamplerState::default());
-        let (aws_ebs_metrics_state_tx, _) =
-            tokio::sync::watch::channel(aws_ebs_metrics::SamplerState::default());
+        let (io_exceeded_state_tx, _) =
+            tokio::sync::watch::channel(io_exceeded::SamplerState::default());
         DeviceBudgetController::new(
             limiter,
             fallback_state,
             sampler_state_tx,
-            aws_ebs_metrics_state_tx,
+            io_exceeded_state_tx,
         )
     }
 
@@ -1337,7 +1325,6 @@ mod tests {
             write_sectors: 0,
             in_flight: 0,
             discard_ios: 0,
-            discard_sectors: 0,
             flush_ios: 0,
         }
     }
@@ -1366,7 +1353,6 @@ mod tests {
                 write_sectors: 7,
                 in_flight: 0,
                 discard_ios: 0,
-                discard_sectors: 0,
                 flush_ios: 0,
             }
         );
@@ -1385,12 +1371,31 @@ mod tests {
                 write_sectors: 200,
                 in_flight: 0,
                 discard_ios: 3,
-                discard_sectors: 10,
                 flush_ios: 4,
             }
         );
         parse_block_io_counters("1 2 3").unwrap_err();
         parse_block_io_counters("1 2 invalid 4 5 6 7 8 9 10 11").unwrap_err();
+    }
+
+    #[test]
+    fn discard_ranges_do_not_contribute_to_transfer_bandwidth() {
+        let previous = parse_block_io_counters("10 0 100 0 20 0 200 0 0 0 0 0 0 0 0 0 0").unwrap();
+        // One discard covers 64 GiB in this 200ms window without transferring it.
+        let discard_only =
+            parse_block_io_counters("10 0 100 0 20 0 200 0 0 0 0 1 0 134217728 0 0 0").unwrap();
+        let mixed =
+            parse_block_io_counters("11 0 102 0 21 0 206 0 0 0 0 1 0 134217728 0 0 0").unwrap();
+        for (current, iops_per_sec, bytes_per_sec) in [(discard_only, 5, 0), (mixed, 15, 20_480)] {
+            assert_eq!(
+                derive_device_io_rate(previous, current, Duration::from_millis(200)),
+                Some(DeviceIoRate {
+                    iops_per_sec,
+                    bytes_per_sec,
+                    backlogged: false,
+                })
+            );
+        }
     }
 
     #[test]
@@ -1402,7 +1407,6 @@ mod tests {
             write_sectors: 200,
             in_flight: 0,
             discard_ios: 3,
-            discard_sectors: 10,
             flush_ios: 4,
         };
         let current = BlockIoCounters {
@@ -1412,7 +1416,6 @@ mod tests {
             write_sectors: 250,
             in_flight: 0,
             discard_ios: 5,
-            discard_sectors: 15,
             flush_ios: 5,
         };
 
@@ -1420,9 +1423,8 @@ mod tests {
             derive_device_io_rate(previous, current, Duration::from_millis(500)),
             Some(DeviceIoRate {
                 iops_per_sec: 30,
-                bytes_per_sec: 87_040,
+                bytes_per_sec: 81_920,
                 backlogged: false,
-                stalled: false,
             })
         );
         assert_eq!(
@@ -1438,7 +1440,6 @@ mod tests {
                 iops_per_sec: 0,
                 bytes_per_sec: 0,
                 backlogged: true,
-                stalled: true,
             })
         );
         assert_eq!(
@@ -1512,7 +1513,6 @@ mod tests {
                 iops_per_sec: 10,
                 bytes_per_sec: 100,
                 backlogged: false,
-                stalled: false,
             },
         )]);
         submit_device_io_rates(
@@ -1574,7 +1574,6 @@ mod tests {
             iops_per_sec: 10,
             bytes_per_sec: 100,
             backlogged: false,
-            stalled: false,
         };
         let mut rates = HashMap::from([(7, rate)]);
         let expired_at = now.checked_sub(DEVICE_IO_OBSERVATION_TTL).unwrap();
@@ -1685,7 +1684,7 @@ mod tests {
     }
 
     #[test]
-    fn aws_exceeded_targets_include_only_budgeted_data_volumes() {
+    fn exceeded_targets_include_only_budgeted_data_volumes() {
         let mut snapshot = capacity_snapshot(vec![
             volume(7, Some(1_000), Some(10_000)),
             volume(8, Some(2_000), Some(20_000)),
@@ -1698,12 +1697,18 @@ mod tests {
         let budgets = derive_complete_device_budgets(&snapshot, &devices).unwrap();
 
         assert_eq!(
-            aws_ebs_exceeded_targets(&snapshot, &budgets),
+            io_exceeded_targets(&snapshot, &budgets).volumes,
             HashMap::from([("vol-8".to_owned(), 8)])
         );
 
         snapshot.provider = "aliyun".to_owned();
-        assert!(aws_ebs_exceeded_targets(&snapshot, &budgets).is_empty());
+        assert_eq!(io_exceeded_targets(&snapshot, &budgets).provider, "aliyun");
+        assert_eq!(
+            io_exceeded_targets(&snapshot, &budgets).volumes,
+            HashMap::from([("vol-8".to_owned(), 8)])
+        );
+        snapshot.provider = "other".to_owned();
+        assert!(io_exceeded_targets(&snapshot, &budgets).volumes.is_empty());
     }
 
     #[test]
@@ -2259,13 +2264,13 @@ mod tests {
         let limiter = Arc::new(IoRateLimiter::new_for_test());
         let (sampler_state_tx, mut sampler_state_rx) =
             tokio::sync::watch::channel(DeviceIoSamplerState::default());
-        let (aws_ebs_metrics_state_tx, mut aws_ebs_metrics_state_rx) =
-            tokio::sync::watch::channel(aws_ebs_metrics::SamplerState::default());
+        let (io_exceeded_state_tx, mut io_exceeded_state_rx) =
+            tokio::sync::watch::channel(io_exceeded::SamplerState::default());
         let mut controller = DeviceBudgetController::new(
             limiter,
             IoCapacityControllerState::Manual,
             sampler_state_tx,
-            aws_ebs_metrics_state_tx,
+            io_exceeded_state_tx,
         );
         let budgets = vec![DeviceIoBudget {
             st_dev: 7,
@@ -2287,9 +2292,12 @@ mod tests {
                 generation: 1,
             }
         );
-        controller.replace_aws_ebs_targets(HashMap::from([("vol-7".to_owned(), 7)]));
+        controller.replace_io_exceeded_targets(io_exceeded::Targets {
+            provider: "aws",
+            volumes: HashMap::from([("vol-7".to_owned(), 7)]),
+        });
         assert_eq!(
-            aws_ebs_metrics_state_rx.borrow_and_update().as_ref(),
+            &io_exceeded_state_rx.borrow_and_update().volumes,
             &HashMap::from([("vol-7".to_owned(), 7)])
         );
 
@@ -2297,7 +2305,7 @@ mod tests {
             controller.retain_after_unusable_refresh();
         }
         assert!(!sampler_state_rx.has_changed().unwrap());
-        assert!(!aws_ebs_metrics_state_rx.has_changed().unwrap());
+        assert!(!io_exceeded_state_rx.has_changed().unwrap());
         controller.retain_after_unusable_refresh();
         assert_eq!(
             *sampler_state_rx.borrow_and_update(),
@@ -2306,7 +2314,7 @@ mod tests {
                 generation: 2,
             }
         );
-        assert!(aws_ebs_metrics_state_rx.borrow_and_update().is_empty());
+        assert!(io_exceeded_state_rx.borrow_and_update().volumes.is_empty());
 
         assert!(controller.apply_complete(
             budgets,

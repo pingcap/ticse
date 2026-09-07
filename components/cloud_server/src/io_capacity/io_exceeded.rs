@@ -1,9 +1,18 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
-use cloud::metrics::{IO_CAPACITY_EXCEEDED_PROBE_TOTAL, IO_CAPACITY_EXCEEDED_SIGNAL_TOTAL};
+use aliyun::{AliyunIoCapacityProvider, DiskIoExceededEvent};
+use chrono::Utc;
+use cloud::metrics::{
+    IO_CAPACITY_ALIYUN_EXCEEDED_PROBE_TOTAL, IO_CAPACITY_ALIYUN_EXCEEDED_SIGNAL_TOTAL,
+    IO_CAPACITY_EXCEEDED_PROBE_TOTAL, IO_CAPACITY_EXCEEDED_SIGNAL_TOTAL,
+};
 use file_system::IoRateLimiter;
 use hyper::{
     Uri,
@@ -22,18 +31,45 @@ const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const EXCEEDED_IOPS_METRIC: &str = "aws_ebs_csi_exceeded_iops_seconds_total";
 const EXCEEDED_BANDWIDTH_METRIC: &str = "aws_ebs_csi_exceeded_tp_seconds_total";
 
-pub(super) type SamplerState = Arc<HashMap<String, u64>>;
+// CloudLens is a delayed cloud API, not a node-local cumulative counter.
+const ALIYUN_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
+const ALIYUN_SAMPLE_TIMEOUT: Duration = Duration::from_secs(30);
+const ALIYUN_EVENT_LOOKBACK: chrono::Duration = chrono::Duration::minutes(10);
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct Targets {
+    pub provider: &'static str,
+    pub volumes: HashMap<String, u64>,
+}
+
+pub(super) type SamplerState = Arc<Targets>;
+
+enum Sample {
+    Aws(HashMap<String, ExceededCounters>),
+    Aliyun(HashMap<String, Vec<DiskIoExceededEvent>>),
+}
+
+impl Sample {
+    fn len(&self) -> usize {
+        match self {
+            Self::Aws(counters) => counters.len(),
+            Self::Aliyun(events) => events.len(),
+        }
+    }
+}
 
 type ExceededCounters = [f64; 2];
 
 #[derive(Debug, Default)]
 struct ExceededTracker {
     volumes: HashMap<String, ExceededCounters>,
+    events: HashMap<String, HashSet<DiskIoExceededEvent>>,
 }
 
 impl ExceededTracker {
     fn reset(&mut self) {
         self.volumes.clear();
+        self.events.clear();
     }
 
     fn observe(
@@ -55,13 +91,50 @@ impl ExceededTracker {
             };
             if counters[0] < previous[0] || counters[1] < previous[1] {
                 // Counter reset is unknown; the inserted value is the new
-                // baseline and any active pause expires by TTL.
+                // baseline and any active exceed evidence expires by TTL.
                 continue;
             }
             updates.push((
                 *st_dev,
                 [counters[0] > previous[0], counters[1] > previous[1]],
             ));
+        }
+        updates
+    }
+
+    fn observe_events(
+        &mut self,
+        targets: &HashMap<String, u64>,
+        current: HashMap<String, Vec<DiskIoExceededEvent>>,
+        now_millis: i64,
+    ) -> Vec<(u64, [bool; 2])> {
+        let earliest = now_millis - ALIYUN_EVENT_LOOKBACK.num_milliseconds();
+        let mut updates = Vec::new();
+        for (volume, events) in current {
+            let Some(st_dev) = targets.get(&volume) else {
+                continue;
+            };
+            let events = events.into_iter().filter(|event| {
+                event.started_at_millis >= earliest && event.started_at_millis <= now_millis
+            });
+            let Some(seen) = self.events.get_mut(&volume) else {
+                // Establish history on startup/remapping instead of replaying
+                // old notifications. Failed polls never clear this baseline.
+                self.events.insert(volume, events.collect());
+                continue;
+            };
+            seen.retain(|event| event.started_at_millis >= earliest);
+            let mut exceeded = [false; 2];
+            for event in events {
+                if seen.insert(event) {
+                    exceeded[usize::from(event.dimension == "bandwidth")] = true;
+                }
+            }
+            // An empty or repeated event list is not a fresh clear signal.
+            // Keep the evidence lifetime; never renew it for duplicates.
+            if exceeded.iter().any(|exceeded| *exceeded) {
+                updates.push((*st_dev, exceeded));
+            }
         }
         updates
     }
@@ -79,18 +152,24 @@ pub(super) fn spawn(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut active = SamplerState::default();
         let mut tracker = ExceededTracker::default();
+        let mut aliyun_provider = None;
 
         loop {
             let state = state_rx.borrow_and_update().clone();
             if state != active {
-                for st_dev in active.values() {
-                    io_rate_limiter.set_device_io_exceeded(*st_dev, false, SIGNAL_TTL);
+                for st_dev in active.volumes.values() {
+                    io_rate_limiter.set_device_io_exceeded(*st_dev, [false; 2], SIGNAL_TTL);
                 }
                 active = Arc::clone(&state);
                 tracker.reset();
-                interval.reset_immediately();
+                interval = tokio::time::interval(if state.provider == "aliyun" {
+                    ALIYUN_SAMPLE_INTERVAL
+                } else {
+                    SAMPLE_INTERVAL
+                });
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             }
-            if state.is_empty() {
+            if state.volumes.is_empty() {
                 if state_rx.changed().await.is_err() {
                     return;
                 }
@@ -111,7 +190,28 @@ pub(super) fn spawn(
                 continue;
             }
 
-            let sample = sample_metrics(&client, uri.clone(), &state);
+            let (probe_total, signal_total) = if state.provider == "aliyun" {
+                (
+                    &*IO_CAPACITY_ALIYUN_EXCEEDED_PROBE_TOTAL,
+                    &*IO_CAPACITY_ALIYUN_EXCEEDED_SIGNAL_TOTAL,
+                )
+            } else {
+                (
+                    &*IO_CAPACITY_EXCEEDED_PROBE_TOTAL,
+                    &*IO_CAPACITY_EXCEEDED_SIGNAL_TOTAL,
+                )
+            };
+            let sample = async {
+                if state.provider == "aliyun" {
+                    sample_aliyun_events(&mut aliyun_provider, &state.volumes)
+                        .await
+                        .map(Sample::Aliyun)
+                } else {
+                    sample_metrics(&client, uri.clone(), &state.volumes)
+                        .await
+                        .map(Sample::Aws)
+                }
+            };
             tokio::pin!(sample);
             let result = tokio::select! {
                 biased;
@@ -130,63 +230,95 @@ pub(super) fn spawn(
             let current = match result {
                 Ok(current) => current,
                 Err((result, error)) => {
-                    tracker.reset();
-                    debug!("failed to sample AWS EBS detailed-performance metrics";
+                    tracker.volumes.clear();
+                    debug!("failed to sample cloud disk exceeded signals";
+                        "provider" => state.provider,
                         "result" => result,
                         "error" => error.as_str());
-                    IO_CAPACITY_EXCEEDED_PROBE_TOTAL
-                        .with_label_values(&[result])
-                        .inc();
-                    if !wait_after_failure(&mut state_rx).await {
+                    probe_total.with_label_values(&[result]).inc();
+                    if !wait_after_failure(&mut state_rx, state.provider).await {
                         return;
                     }
                     interval.reset_immediately();
                     continue;
                 }
             };
-            let complete = current.len() == state.len();
-            IO_CAPACITY_EXCEEDED_PROBE_TOTAL
+            let complete = current.len() == state.volumes.len();
+            probe_total
                 .with_label_values(&[if complete { "success" } else { "incomplete" }])
                 .inc();
 
-            if current.is_empty() {
+            if current.len() == 0 {
                 // A successful HTTP response can still mean the NVMe
                 // collector recognized no target volume. Avoid repeatedly
                 // invoking its lsblk/ioctl path at the normal cadence.
                 tracker.reset();
-                if !wait_after_failure(&mut state_rx).await {
+                if !wait_after_failure(&mut state_rx, state.provider).await {
                     return;
                 }
                 interval.reset_immediately();
                 continue;
             }
 
-            for (st_dev, exceeded) in tracker.observe(&state, &current) {
+            let updates = match current {
+                Sample::Aws(counters) => tracker.observe(&state.volumes, &counters),
+                Sample::Aliyun(events) => {
+                    tracker.observe_events(&state.volumes, events, Utc::now().timestamp_millis())
+                }
+            };
+            for (st_dev, exceeded) in updates {
                 if exceeded[0] {
-                    IO_CAPACITY_EXCEEDED_SIGNAL_TOTAL
-                        .with_label_values(&["iops"])
-                        .inc();
+                    signal_total.with_label_values(&["iops"]).inc();
                 }
                 if exceeded[1] {
-                    IO_CAPACITY_EXCEEDED_SIGNAL_TOTAL
-                        .with_label_values(&["bandwidth"])
-                        .inc();
+                    signal_total.with_label_values(&["bandwidth"]).inc();
                 }
-                io_rate_limiter.set_device_io_exceeded(
-                    st_dev,
-                    exceeded.iter().any(|value| *value),
-                    SIGNAL_TTL,
-                );
+                io_rate_limiter.set_device_io_exceeded(st_dev, exceeded, SIGNAL_TTL);
             }
         }
     });
 }
 
-async fn wait_after_failure(state_rx: &mut tokio::sync::watch::Receiver<SamplerState>) -> bool {
+async fn wait_after_failure(
+    state_rx: &mut tokio::sync::watch::Receiver<SamplerState>,
+    provider: &str,
+) -> bool {
+    // A failed cloud API query should not poll faster than a successful one.
+    let retry_interval = if provider == "aliyun" {
+        ALIYUN_SAMPLE_INTERVAL
+    } else {
+        FAILURE_RETRY_INTERVAL
+    };
     tokio::select! {
         changed = state_rx.changed() => changed.is_ok(),
-        _ = tokio::time::sleep(FAILURE_RETRY_INTERVAL) => true,
+        _ = tokio::time::sleep(retry_interval) => true,
     }
+}
+
+async fn sample_aliyun_events(
+    provider: &mut Option<AliyunIoCapacityProvider>,
+    targets: &HashMap<String, u64>,
+) -> Result<HashMap<String, Vec<DiskIoExceededEvent>>, (&'static str, String)> {
+    tokio::time::timeout(ALIYUN_SAMPLE_TIMEOUT, async {
+        if provider.is_none() {
+            *provider = Some(AliyunIoCapacityProvider::new().await?);
+        }
+        let provider = provider.as_ref().unwrap();
+        let now = Utc::now();
+        let mut events = HashMap::new();
+        for volume in targets.keys() {
+            events.insert(
+                volume.clone(),
+                provider
+                    .disk_io_exceeded_events(volume, now - ALIYUN_EVENT_LOOKBACK, now)
+                    .await?,
+            );
+        }
+        cloud::Result::Ok(events)
+    })
+    .await
+    .map_err(|_| ("timeout", format!("exceeded {ALIYUN_SAMPLE_TIMEOUT:?}")))?
+    .map_err(|error| ("error", error.to_string()))
 }
 
 async fn sample_metrics(
@@ -276,6 +408,73 @@ fn parse_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloudlens_baseline_deduplicates_late_events_without_renewing_feedback() {
+        let now = Utc::now().timestamp_millis();
+        let event = |age, dimension| DiskIoExceededEvent {
+            started_at_millis: now - age,
+            dimension,
+        };
+        let targets = HashMap::from([("d-1".to_owned(), 7)]);
+        let sample = |events| HashMap::from([("d-1".to_owned(), events)]);
+        let mut tracker = ExceededTracker::default();
+        let old = event(200_000, "iops");
+        let late = event(300_000, "bandwidth");
+        assert!(
+            tracker
+                .observe_events(&targets, sample(vec![old]), now)
+                .is_empty()
+        );
+        // Late publication can be older than the newest event already seen.
+        assert_eq!(
+            tracker.observe_events(&targets, sample(vec![old, late, late]), now),
+            vec![(7, [false, true])]
+        );
+        assert!(
+            tracker
+                .observe_events(&targets, sample(vec![]), now)
+                .is_empty()
+        );
+        // The error path clears cumulative-counter baselines only.
+        tracker.volumes.clear();
+        assert!(
+            tracker
+                .observe_events(&targets, sample(vec![old, late]), now)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .observe_events(
+                    &targets,
+                    sample(vec![event(600_001, "iops"), event(-1, "iops")]),
+                    now
+                )
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .observe_events(
+                    &targets,
+                    HashMap::from([("d-other".to_owned(), vec![late])]),
+                    now
+                )
+                .is_empty()
+        );
+        let fresh = vec![event(0, "iops"), event(0, "bandwidth")];
+        assert_eq!(
+            tracker.observe_events(&targets, sample(fresh.clone()), now),
+            vec![(7, [true, true])]
+        );
+        tracker.reset();
+        assert!(
+            tracker
+                .observe_events(&targets, sample(fresh), now)
+                .is_empty()
+        );
+        tracker.observe_events(&targets, sample(vec![]), now + 600_001);
+        assert!(tracker.events["d-1"].is_empty());
+    }
 
     fn targets() -> HashMap<String, u64> {
         HashMap::from([("vol-0123".to_owned(), 7)])

@@ -29,7 +29,7 @@ const DEFAULT_METADATA_TOKEN_TTL_SECS: u64 = 21600;
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 mod io_capacity;
-pub use io_capacity::AliyunIoCapacityProvider;
+pub use io_capacity::{AliyunIoCapacityProvider, DiskIoExceededEvent};
 
 #[derive(Default)]
 pub struct ChainProvider {

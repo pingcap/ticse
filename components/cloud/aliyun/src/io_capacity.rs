@@ -22,6 +22,9 @@ const ECS_VERSION: &str = "2014-05-26";
 const DECIMAL_MB: u64 = 1_000_000;
 const MAX_RPC_ERROR_MESSAGE_CHARS: usize = 512;
 
+mod events;
+pub use events::DiskIoExceededEvent;
+
 /// Discovers provisioned ECS disk capacity using the existing Aliyun credential
 /// chain and RPC signer.
 pub struct AliyunIoCapacityProvider {
@@ -53,14 +56,27 @@ impl AliyunIoCapacityProvider {
     async fn rpc<T: for<'de> Deserialize<'de>>(
         &self,
         action: &str,
+        params: Vec<(String, String)>,
+    ) -> Result<T> {
+        self.service_rpc("ecs", ECS_VERSION, action, params).await
+    }
+
+    async fn service_rpc<T: for<'de> Deserialize<'de>>(
+        &self,
+        service: &str,
+        version: &str,
+        action: &str,
         mut params: Vec<(String, String)>,
     ) -> Result<T> {
         let credentials = self.credentials.credentials().await.map_err(other)?;
         params.push(("Action".to_owned(), action.to_owned()));
-        params.push(("Version".to_owned(), ECS_VERSION.to_owned()));
+        params.push(("Version".to_owned(), version.to_owned()));
         params.push(("RegionId".to_owned(), self.region.clone()));
         let query = build_signed_query_owned("GET", params, &credentials);
-        let uri = format!("https://ecs.{}.{}/?{}", self.region, DOMAIN_STRING, query);
+        let uri = format!(
+            "https://{service}.{}.{}/?{}",
+            self.region, DOMAIN_STRING, query
+        );
         let request = hyper::Request::get(uri)
             .body(Body::empty())
             .map_err(other)?;

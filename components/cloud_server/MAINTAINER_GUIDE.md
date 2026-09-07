@@ -474,13 +474,19 @@ Durable invariants.
   select the capacity-derived static Low floor until valid feedback returns.
 - On AWS, node-local EBS detailed-performance counters supplement Linux
   feedback. An increase in a DATA volume's provisioned-IOPS or throughput
-  exceeded counter temporarily pauses Low on that device. The first
-  sample, counter reset, missing series, and scrape failure are unknown rather
-  than evidence of spare capacity, and do not affect provider/LKG state.
+  exceeded counter supplies a temporary per-dimension demand lower bound at
+  provisioned capacity to the ordinary Low rate update. It neither adds a
+  pause gate nor refreshes the Linux observation timestamp. First samples,
+  resets, missing series, and scrape failures leave provider/LKG untouched.
+- Aliyun CloudLens single-volume notifications feed the same exceed input.
+  The first complete query establishes history; overlapping time windows and
+  deduplication admit late notifications once, including recovered ones. Query
+  errors preserve history and provider/LKG. Instance events remain out of scope.
 - Dynamic Low may borrow spare capacity up to 90% of the device capacity and
-  uses 15% of that target as its progress floor. Queue stall may pause it at
-  zero, and unrestricted High means the floor is not a physical service
-  guarantee.
+  uses 15% of that target as its progress floor. In-flight I/O suppresses rate
+  growth; a window with no completions does not independently reduce the rate.
+  When Low becomes active, it starts at the floor if I/O is already in flight.
+  Unrestricted High means the floor is not a physical service guarantee.
 - Local pacing applies to immutable `ReplicaMovement` materialization. Mutable
   TxnChunk writes, ordinary Raft apply, live transaction-file replication, and
   foreground-demand loading remain High. Remote DFS I/O keeps its class for

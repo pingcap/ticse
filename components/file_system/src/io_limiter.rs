@@ -130,7 +130,13 @@ struct DeviceObservation {
     rate: IoRate,
     observed_at: Instant,
     backlogged: bool,
-    stalled: bool,
+}
+
+/// A provider signal supplies a lower bound on demand, not a measured rate.
+#[derive(Clone, Copy, Debug)]
+struct ExceededObservation {
+    dimensions: [bool; 2],
+    expires_at: Instant,
 }
 
 impl DeviceIoLimiterWaitReason {
@@ -259,7 +265,7 @@ struct DeviceIoLimiterState {
     capacity: Option<IoBudget>,
     manual_low_rate: Option<IoRate>,
     observed: Option<DeviceObservation>,
-    exceeded_until: Option<Instant>,
+    exceeded: Option<ExceededObservation>,
     static_low_fallback: bool,
     low_rate: IoRate,
     active_low_sessions: usize,
@@ -275,7 +281,7 @@ impl DeviceIoLimiterState {
             capacity: None,
             manual_low_rate: None,
             observed: None,
-            exceeded_until: None,
+            exceeded: None,
             static_low_fallback: false,
             low_rate: IoRate::default(),
             active_low_sessions: 0,
@@ -310,13 +316,25 @@ impl DeviceIoLimiterState {
         })
     }
 
-    fn exceeded_expires_in(&mut self, now: Instant) -> Option<Duration> {
-        let expires_at = self.exceeded_until?;
-        if now >= expires_at {
-            self.exceeded_until = None;
-            return None;
+    fn feedback_rate(&self, observed: IoRate, capacity: IoBudget, now: Instant) -> IoRate {
+        let Some(exceeded) = self.exceeded.filter(|signal| signal.expires_at > now) else {
+            return observed;
+        };
+        // Reaching a provisioned limit proves demand is at least that limit.
+        // Feed this lower bound through the ordinary per-dimension rate update;
+        // preserve higher Linux rates and the original observation timestamp.
+        IoRate {
+            iops_per_sec: observed.iops_per_sec.max(if exceeded.dimensions[0] {
+                capacity.iops_per_sec.get()
+            } else {
+                0
+            }),
+            bytes_per_sec: observed.bytes_per_sec.max(if exceeded.dimensions[1] {
+                capacity.bytes_per_sec.get()
+            } else {
+                0
+            }),
         }
-        Some(expires_at.saturating_duration_since(now))
     }
 
     fn warm_up(&mut self, now: Instant) {
@@ -326,12 +344,11 @@ impl DeviceIoLimiterState {
         let rate = match self.capacity {
             Some(capacity) if self.static_low_fallback => capacity.low_floor(),
             Some(capacity) => match self.observed {
-                Some(observed) if observed.stalled => IoRate::default(),
                 Some(observed) if observed.backlogged => capacity.low_floor(),
                 Some(observed) => IoRate::warm_up(
                     capacity.feedback_target(),
                     capacity.low_floor(),
-                    observed.rate,
+                    self.feedback_rate(observed.rate, capacity, now),
                 ),
                 None => IoRate::default(),
             },
@@ -381,7 +398,7 @@ impl DeviceIoLimiter {
         state.manual_low_rate = rate;
         if state.capacity.is_none() {
             state.observed = None;
-            state.exceeded_until = None;
+            state.exceeded = None;
             state.static_low_fallback = false;
             state.set_low_rate(rate.unwrap_or_default(), now);
             state.waited_since_observation = [false; 2];
@@ -404,7 +421,6 @@ impl DeviceIoLimiter {
                     floor
                 } else {
                     match state.observed {
-                        Some(observed) if observed.stalled => IoRate::default(),
                         Some(_) => IoRate {
                             iops_per_sec: state
                                 .low_rate
@@ -437,7 +453,7 @@ impl DeviceIoLimiter {
         let manual_low_rate = state.manual_low_rate.unwrap_or_default();
         state.capacity = None;
         state.observed = None;
-        state.exceeded_until = None;
+        state.exceeded = None;
         state.static_low_fallback = false;
         state.set_low_rate(manual_low_rate, now);
         state.waited_since_observation = [false; 2];
@@ -450,16 +466,9 @@ impl DeviceIoLimiter {
     }
 
     #[cfg(test)]
-    pub(crate) fn observe(
-        &self,
-        iops_per_sec: u64,
-        bytes_per_sec: u64,
-        backlogged: bool,
-        stalled: bool,
-    ) {
-        debug_assert!(!stalled || backlogged);
+    pub(crate) fn observe(&self, iops_per_sec: u64, bytes_per_sec: u64, backlogged: bool) {
         let now = Instant::now();
-        let accepted = self.observe_at(iops_per_sec, bytes_per_sec, backlogged, stalled, now, now);
+        let accepted = self.observe_at(iops_per_sec, bytes_per_sec, backlogged, now, now);
         debug_assert!(accepted);
     }
 
@@ -468,15 +477,12 @@ impl DeviceIoLimiter {
         iops_per_sec: u64,
         bytes_per_sec: u64,
         backlogged: bool,
-        stalled: bool,
         observed_at: Instant,
     ) -> bool {
-        debug_assert!(!stalled || backlogged);
         self.observe_at(
             iops_per_sec,
             bytes_per_sec,
             backlogged,
-            stalled,
             observed_at,
             Instant::now(),
         )
@@ -487,7 +493,6 @@ impl DeviceIoLimiter {
         iops_per_sec: u64,
         bytes_per_sec: u64,
         backlogged: bool,
-        stalled: bool,
         observed_at: Instant,
         now: Instant,
     ) -> bool {
@@ -509,13 +514,9 @@ impl DeviceIoLimiter {
             rate: observed,
             observed_at,
             backlogged,
-            stalled,
         });
         if state.active_low_sessions > 0 {
-            if stalled {
-                state.set_low_rate(IoRate::default(), now);
-                state.waited_since_observation = [false; 2];
-            } else if had_observation {
+            if had_observation {
                 if let Some(capacity) = state.capacity {
                     let waited = if backlogged {
                         [false; 2]
@@ -525,7 +526,7 @@ impl DeviceIoLimiter {
                     let rate = state.low_rate.update(
                         capacity.feedback_target(),
                         capacity.low_floor(),
-                        observed,
+                        state.feedback_rate(observed, capacity, now),
                         waited,
                     );
                     state.set_low_rate(rate, now);
@@ -541,19 +542,22 @@ impl DeviceIoLimiter {
         true
     }
 
-    pub(crate) fn set_exceeded(&self, exceeded: bool, valid_for: Duration) {
+    pub(crate) fn set_exceeded(&self, dimensions: [bool; 2], valid_for: Duration) {
         debug_assert!(!valid_for.is_zero());
-        let now = Instant::now();
         let mut state = self.state.lock();
         if state.capacity.is_none() {
             return;
         }
-        let was_exceeded = state.exceeded_expires_in(now).is_some();
-        state.exceeded_until = exceeded.then_some(now + valid_for);
-        drop(state);
-        if was_exceeded != exceeded {
-            self.state_changed.notify_all();
-        }
+        state.exceeded =
+            dimensions
+                .iter()
+                .any(|exceeded| *exceeded)
+                .then_some(ExceededObservation {
+                    dimensions,
+                    expires_at: Instant::now() + valid_for,
+                });
+        // The next local sample consumes this evidence in the ordinary update
+        // path. No independent pause, rate reset, or synthetic fresh sample.
     }
 
     /// Uses a static Low floor after repeated local feedback failures. A later
@@ -638,31 +642,16 @@ impl DeviceIoLimiter {
                 Some(expires_in)
             };
 
-            let exceeded_expires_in = if state.capacity.is_some() {
-                state.exceeded_expires_in(now)
-            } else {
-                None
-            };
-            let iops_rate_paused = iops > 0 && state.low_rate.iops_per_sec == 0;
-            let bytes_rate_paused = bytes > 0 && state.low_rate.bytes_per_sec == 0;
-            let iops_paused = iops_rate_paused || (iops > 0 && exceeded_expires_in.is_some());
-            let bytes_paused = bytes_rate_paused || (bytes > 0 && exceeded_expires_in.is_some());
+            let iops_paused = iops > 0 && state.low_rate.iops_per_sec == 0;
+            let bytes_paused = bytes > 0 && state.low_rate.bytes_per_sec == 0;
             if iops_paused || bytes_paused {
-                // An explicit AWS exceeded signal is a safety pause, not
-                // evidence that Low needs a larger rate after it clears.
-                state.mark_waited(iops_rate_paused, bytes_rate_paused);
+                state.mark_waited(iops_paused, bytes_paused);
                 track_low_wait(
                     &mut wait_guard,
                     DeviceIoLimiterWaitReason::from_dimensions(iops_paused, bytes_paused).unwrap(),
                     now,
                 );
-                let wake_in = match (expires_in, exceeded_expires_in) {
-                    (Some(observation), Some(exceeded)) => Some(observation.min(exceeded)),
-                    (Some(observation), None) => Some(observation),
-                    (None, Some(exceeded)) => Some(exceeded),
-                    (None, None) => None,
-                };
-                if let Some(wake_in) = wake_in {
+                if let Some(wake_in) = expires_in {
                     self.state_changed.wait_for(&mut state, wake_in);
                 } else {
                     self.state_changed.wait(&mut state);
@@ -725,8 +714,8 @@ impl DeviceIoLimiter {
     pub(crate) fn test_exceeded(&self) -> bool {
         self.state
             .lock()
-            .exceeded_expires_in(Instant::now())
-            .is_some()
+            .exceeded
+            .is_some_and(|signal| signal.expires_at > Instant::now())
     }
 
     #[cfg(test)]
@@ -934,7 +923,6 @@ mod tests {
             rate: IoRate::default(),
             observed_at: now,
             backlogged: false,
-            stalled: false,
         });
         state.warm_up(now);
         state.pacer.commit(1, 0, state.low_rate, now);
@@ -948,7 +936,7 @@ mod tests {
     fn first_session_uses_current_observed_headroom() {
         let limiter = Arc::new(DeviceIoLimiter::new());
         limiter.activate(budget(100, 1_000));
-        limiter.observe(70, 700, false, false);
+        limiter.observe(70, 700, false);
         let low = limiter.begin_low().unwrap();
         assert_eq!(limiter.test_low_rate(), (14, 200));
         drop(low);
@@ -959,9 +947,9 @@ mod tests {
         let limiter = Arc::new(DeviceIoLimiter::new());
         let capacity = budget(100, 1_000);
         limiter.activate(capacity);
-        limiter.observe(0, 0, false, false);
+        limiter.observe(0, 0, false);
         let low = limiter.begin_low().unwrap();
-        limiter.observe(90, 900, false, false);
+        limiter.observe(90, 900, false);
         assert_eq!(limiter.test_low_rate(), (14, 900));
 
         limiter.activate(capacity);
@@ -973,66 +961,102 @@ mod tests {
     }
 
     #[test]
-    fn backlog_suppresses_growth_and_stall_pauses_low() {
+    fn backlog_suppresses_growth_without_reducing_rate_on_zero_completions() {
         let limiter = Arc::new(DeviceIoLimiter::new());
         limiter.activate(budget(100, 1_000));
-        limiter.observe(0, 0, false, false);
+        limiter.observe(0, 0, false);
         let low = limiter.begin_low().unwrap();
         assert_eq!(limiter.test_low_rate(), (14, 900));
 
-        limiter.observe(70, 700, true, false);
+        limiter.observe(70, 700, true);
         assert_eq!(limiter.test_low_rate(), (14, 900));
-        limiter.observe(70, 700, true, true);
-        assert_eq!(limiter.test_low_rate(), (0, 0));
-        limiter.observe(70, 700, true, false);
-        assert_eq!(limiter.test_low_rate(), (14, 135));
+        for _ in 0..3 {
+            limiter.state.lock().waited_since_observation = [true; 2];
+            limiter.observe(0, 0, true);
+            assert_eq!(limiter.test_low_rate(), (14, 900));
+        }
+        limiter.activate(budget(200, 2_000));
+        assert_eq!(limiter.test_low_rate(), (27, 900));
+        limiter.activate(budget(100, 1_000));
+        assert_eq!(limiter.test_low_rate(), (27, 900));
+        // Actual overload still contracts the rate while requests are in flight.
+        limiter.observe(100, 1_000, true);
+        assert_eq!(limiter.test_low_rate(), (24, 800));
         drop(low);
     }
 
     #[test]
-    fn exceeded_signal_pauses_low_without_overwriting_feedback() {
-        let limiter = Arc::new(DeviceIoLimiter::new());
-        limiter.activate(budget(100, 1_000));
-        limiter.observe(0, 0, false, false);
-        let low = limiter.begin_low().unwrap();
-        let rate_before = limiter.test_low_rate();
-
-        limiter.set_exceeded(true, Duration::from_secs(1));
-
-        let (tx, rx) = mpsc::channel();
-        let handle = thread::spawn(move || tx.send(low.reserve_low(1, 1)).unwrap());
-        rx.recv_timeout(Duration::from_millis(20)).unwrap_err();
-        limiter.observe(0, 0, false, false);
-        rx.recv_timeout(Duration::from_millis(20)).unwrap_err();
-        assert_eq!(limiter.test_low_rate(), rate_before);
-
-        limiter.set_exceeded(false, Duration::from_secs(1));
-        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
-        handle.join().unwrap();
+    fn exceeded_dimensions_use_the_same_rate_update_as_local_overload() {
+        for dimensions in [[true, false], [false, true], [true, true]] {
+            let cloud = Arc::new(DeviceIoLimiter::new());
+            let local = Arc::new(DeviceIoLimiter::new());
+            let mut sessions = Vec::new();
+            for limiter in [&cloud, &local] {
+                limiter.activate(budget(1_000, 10_000));
+                limiter.observe(0, 0, false);
+                sessions.push(limiter.begin_low().unwrap());
+                // Grow into spare capacity so contraction in either dimension
+                // can be distinguished from merely remaining at the floor.
+                for _ in 0..5 {
+                    limiter.state.lock().waited_since_observation = [true; 2];
+                    limiter.observe(0, 0, false);
+                }
+            }
+            let before = cloud.test_low_rate();
+            cloud.set_exceeded(dimensions, Duration::from_secs(6));
+            for _ in 0..3 {
+                cloud.observe(0, 0, false);
+                local.observe(
+                    if dimensions[0] { 1_000 } else { 0 },
+                    if dimensions[1] { 10_000 } else { 0 },
+                    false,
+                );
+                assert_eq!(cloud.test_low_rate(), local.test_low_rate());
+            }
+            let after = cloud.test_low_rate();
+            assert_eq!(after.0 < before.0, dimensions[0]);
+            assert_eq!(after.1 < before.1, dimensions[1]);
+            assert!(after.0 > 0 && after.1 > 0);
+            // An exceeded signal does not independently block Low admission.
+            assert!(sessions[0].reserve_low(1, 1));
+            assert_eq!(cloud.state.lock().observed.unwrap().rate, IoRate::default());
+        }
     }
 
     #[test]
-    fn repeated_exceeded_signal_extends_wait_without_broadcasting() {
+    fn exceeded_expiry_and_clear_restore_local_feedback_without_resetting_rate() {
         let limiter = Arc::new(DeviceIoLimiter::new());
         limiter.activate(budget(100, 1_000));
-        limiter.observe(0, 0, false, false);
+        limiter.observe(0, 0, false);
+        limiter.set_exceeded([false, true], Duration::from_millis(50));
+        let _low = limiter.begin_low().unwrap();
+        assert_eq!(limiter.test_low_rate(), (14, 135));
+        let expires_at = limiter.state.lock().exceeded.unwrap().expires_at;
+        let now = expires_at + Duration::from_millis(1);
+        limiter.state.lock().waited_since_observation = [true; 2];
+        limiter.observe_at(0, 0, false, now, now);
+        assert_eq!(limiter.test_low_rate(), (21, 900));
+        limiter.set_exceeded([true; 2], Duration::from_secs(6));
+        limiter.set_exceeded([false; 2], Duration::from_secs(6));
+        assert!(!limiter.test_exceeded());
+        assert_eq!(limiter.test_low_rate(), (21, 900));
+    }
+
+    #[test]
+    fn exceeded_does_not_refresh_missing_feedback_or_override_fallback() {
+        let limiter = Arc::new(DeviceIoLimiter::new());
+        limiter.activate(budget(100, 1_000));
+        limiter.set_exceeded([true; 2], Duration::from_secs(6));
         let low = limiter.begin_low().unwrap();
-        let ttl = Duration::from_millis(200);
-        limiter.set_exceeded(true, ttl);
-
-        let (started_tx, started_rx) = mpsc::channel();
-        let (tx, rx) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            tx.send(low.reserve_low(1, 1)).unwrap();
-        });
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
-
-        limiter.set_exceeded(true, ttl);
-        rx.recv_timeout(Duration::from_millis(170)).unwrap_err();
-        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
-        handle.join().unwrap();
+        assert!(!limiter.test_has_observation());
+        assert_eq!(limiter.test_low_rate(), (0, 0));
+        assert!(limiter.fall_back_to_static_low());
+        assert!(low.reserve_low(1, 1));
+        assert_eq!(limiter.test_low_rate(), (14, 135));
+        limiter.observe(0, 0, true);
+        assert_eq!(limiter.test_low_rate(), (14, 135));
+        limiter.deactivate();
+        assert!(!limiter.test_exceeded());
     }
 
     #[test]
@@ -1050,7 +1074,7 @@ mod tests {
         limiter.activate(budget(200, 2_000));
         assert_eq!(limiter.test_low_rate(), (27, 270));
 
-        limiter.observe(0, 0, false, false);
+        limiter.observe(0, 0, false);
         assert_eq!(limiter.test_low_rate(), (27, 1_800));
     }
 
@@ -1133,7 +1157,7 @@ mod tests {
         let now = Instant::now();
         let expired_at = now.checked_sub(DEVICE_IO_OBSERVATION_TTL).unwrap();
 
-        assert!(!limiter.observe_at(0, 0, false, false, expired_at, now));
+        assert!(!limiter.observe_at(0, 0, false, expired_at, now));
 
         let state = limiter.state.lock();
         assert!(state.static_low_fallback);
@@ -1149,7 +1173,7 @@ mod tests {
         let age = Duration::from_millis(400);
         let observed_at = now.checked_sub(age).unwrap();
 
-        assert!(limiter.observe_at(0, 0, false, false, observed_at, now));
+        assert!(limiter.observe_at(0, 0, false, observed_at, now));
 
         let state = limiter.state.lock();
         assert_eq!(state.observed.unwrap().observed_at, observed_at);
@@ -1166,7 +1190,7 @@ mod tests {
         let stale_at = Instant::now()
             .checked_sub(DEVICE_IO_OBSERVATION_TTL + Duration::from_millis(1))
             .unwrap();
-        assert!(limiter.observe_at(0, 0, false, false, stale_at, stale_at));
+        assert!(limiter.observe_at(0, 0, false, stale_at, stale_at));
         let low = limiter.begin_low().unwrap();
         assert!(!limiter.test_has_observation());
 
@@ -1174,7 +1198,7 @@ mod tests {
         let thread_limiter = Arc::clone(&limiter);
         let handle = thread::spawn(move || tx.send(low.reserve_low(1, 1)).unwrap());
         wait_until(|| thread_limiter.test_waited() == [true, true]);
-        limiter.observe(0, 0, false, false);
+        limiter.observe(0, 0, false);
         assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
         handle.join().unwrap();
     }
@@ -1183,7 +1207,7 @@ mod tests {
     fn missing_observation_keeps_low_waiting_and_deactivate_falls_back() {
         let limiter = Arc::new(DeviceIoLimiter::new());
         limiter.activate(budget(100, 1_000));
-        limiter.observe(90, 900, false, false);
+        limiter.observe(90, 900, false);
         let low = limiter.begin_low().unwrap();
         limiter.clear_observation();
 
@@ -1200,7 +1224,7 @@ mod tests {
     #[test]
     fn observation_without_capacity_is_ignored() {
         let limiter = DeviceIoLimiter::new();
-        limiter.observe(10, 100, false, false);
+        limiter.observe(10, 100, false);
 
         assert!(!limiter.test_has_observation());
     }
@@ -1240,7 +1264,7 @@ mod tests {
         let limiter = Arc::new(DeviceIoLimiter::new());
         limiter.set_manual_low_rate(Some((10, 100)));
         limiter.activate(budget(100, 1_000));
-        limiter.observe(90, 900, false, false);
+        limiter.observe(90, 900, false);
         let low = limiter.begin_low().unwrap();
         assert_ne!(limiter.test_low_rate(), (10, 100));
         limiter.clear_observation();
