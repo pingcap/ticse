@@ -25,11 +25,7 @@ pub enum LocalDeviceRole {
     DataAndRaft,
 }
 
-/// How a volume consumes instance-level storage capacity.
-///
-/// Only `CloudBlock` volumes are bounded by the provider's shared block-storage
-/// capacity reported in [`InstanceCapacity`]. Local and unknown devices must
-/// not be combined with that ceiling.
+/// Whether a volume is a provider-managed cloud block device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VolumeStorageKind {
     CloudBlock,
@@ -38,6 +34,7 @@ pub enum VolumeStorageKind {
 }
 
 impl VolumeStorageKind {
+    /// Returns the stable metric label for this storage kind.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CloudBlock => "cloud_block",
@@ -133,16 +130,6 @@ pub struct IoCapacity {
     pub iops: IoDimension,
 }
 
-/// Instance-wide block-storage capacity reported by a cloud provider.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InstanceCapacity {
-    pub instance_id: String,
-    pub instance_type: String,
-    pub baseline: IoCapacity,
-    pub sustained: IoCapacity,
-    pub burst: IoCapacity,
-}
-
 /// Provider-reported state of a volume specification change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CapacityModificationState {
@@ -152,26 +139,68 @@ pub enum CapacityModificationState {
     Failed,
 }
 
+impl CapacityModificationState {
+    /// Returns whether the provider still considers the capacity change active.
+    pub fn in_progress(self) -> bool {
+        matches!(self, Self::Modifying | Self::Optimizing)
+    }
+
+    /// Returns the stable metric label for this lifecycle state.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Modifying => "modifying",
+            Self::Optimizing => "optimizing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Provider-reported details of a volume specification change.
+///
+/// AWS exposes both endpoints of a change, while Aliyun currently exposes
+/// only that an asynchronous disk-spec task is in progress. Keeping those
+/// cases distinct prevents consumers from claiming capacity values the
+/// provider did not report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CapacityModification {
+    WithCapacities {
+        state: CapacityModificationState,
+        original: IoCapacity,
+        target: IoCapacity,
+    },
+    StateOnly {
+        state: CapacityModificationState,
+    },
+}
+
+impl CapacityModification {
+    /// Returns the provider-reported lifecycle state.
+    pub fn state(&self) -> CapacityModificationState {
+        match self {
+            Self::WithCapacities { state, .. } | Self::StateOnly { state } => *state,
+        }
+    }
+}
+
 /// Capacity and device identity facts for one provider volume.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeCapacity {
     pub st_dev: u64,
     pub volume_id: String,
-    pub volume_type: String,
-    /// Whether this volume shares the instance block-storage channel.
+    /// Whether this is a provider-managed cloud block volume.
     pub storage_kind: VolumeStorageKind,
     pub baseline: IoCapacity,
     pub sustained: IoCapacity,
     pub burst: IoCapacity,
-    pub modification: Option<CapacityModificationState>,
+    pub modification: Option<CapacityModification>,
 }
 
-/// One provider observation of the current instance and resolved volumes.
+/// One provider observation of the resolved volumes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IoCapacitySnapshot {
     pub provider: String,
     pub observed_at: SystemTime,
-    pub instance: InstanceCapacity,
     pub volumes: Vec<VolumeCapacity>,
     /// Non-fatal failures while reading optional facts.
     pub issues: Vec<CapacityProbeIssue>,
@@ -197,12 +226,10 @@ impl CapacityProbeIssue {
 impl IoCapacitySnapshot {
     pub fn modification_in_progress(&self) -> bool {
         self.volumes.iter().any(|volume| {
-            volume.modification.is_some_and(|modification| {
-                matches!(
-                    modification,
-                    CapacityModificationState::Modifying | CapacityModificationState::Optimizing
-                )
-            })
+            volume
+                .modification
+                .as_ref()
+                .is_some_and(|modification| modification.state().in_progress())
         })
     }
 }

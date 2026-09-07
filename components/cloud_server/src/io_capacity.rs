@@ -11,12 +11,12 @@ use std::{
 };
 
 use cloud::{
-    IoCapacity, IoCapacityProvider, IoCapacitySnapshot, LocalDevice, LocalDeviceRole,
-    discover_local_device,
+    CapacityModification, IoCapacity, IoCapacityProvider, IoCapacitySnapshot, LocalDevice,
+    LocalDeviceRole, discover_local_device,
     metrics::{
         IO_CAPACITY_BYTES_PER_SECOND, IO_CAPACITY_DEVICE_INFO, IO_CAPACITY_IOPS,
-        IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS, IO_CAPACITY_OBSERVE_ENABLED,
-        IO_CAPACITY_PROBE_TOTAL,
+        IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS, IO_CAPACITY_MODIFICATION_INFO,
+        IO_CAPACITY_OBSERVE_ENABLED, IO_CAPACITY_PROBE_TOTAL,
     },
 };
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -246,6 +246,7 @@ fn clear_current_snapshot() {
     IO_CAPACITY_BYTES_PER_SECOND.reset();
     IO_CAPACITY_IOPS.reset();
     IO_CAPACITY_DEVICE_INFO.reset();
+    IO_CAPACITY_MODIFICATION_INFO.reset();
 }
 
 fn record_probe_issues(snapshot: &IoCapacitySnapshot) {
@@ -263,34 +264,42 @@ fn record_probe_issues(snapshot: &IoCapacitySnapshot) {
 fn record_snapshot(snapshot: &IoCapacitySnapshot, devices: &[LocalDevice]) {
     clear_current_snapshot();
     let provider = snapshot.provider.as_str();
-    record_capacity(
-        provider,
-        "instance",
-        &snapshot.instance.instance_id,
-        "baseline",
-        &snapshot.instance.baseline,
-    );
-    record_capacity(
-        provider,
-        "instance",
-        &snapshot.instance.instance_id,
-        "sustained",
-        &snapshot.instance.sustained,
-    );
-    record_capacity(
-        provider,
-        "instance",
-        &snapshot.instance.instance_id,
-        "burst",
-        &snapshot.instance.burst,
-    );
     for volume in &snapshot.volumes {
         for (tier, capacity) in [
             ("baseline", &volume.baseline),
             ("sustained", &volume.sustained),
             ("burst", &volume.burst),
         ] {
-            record_capacity(provider, "volume", &volume.volume_id, tier, capacity);
+            record_capacity(provider, &volume.volume_id, tier, capacity);
+        }
+        match volume.modification.as_ref() {
+            Some(CapacityModification::WithCapacities {
+                state,
+                original,
+                target,
+            }) => {
+                IO_CAPACITY_MODIFICATION_INFO
+                    .with_label_values(&[
+                        provider,
+                        &volume.volume_id,
+                        state.as_str(),
+                        "with_capacities",
+                    ])
+                    .set(1);
+                record_capacity(
+                    provider,
+                    &volume.volume_id,
+                    "modification_original",
+                    original,
+                );
+                record_capacity(provider, &volume.volume_id, "modification_target", target);
+            }
+            Some(CapacityModification::StateOnly { state }) => {
+                IO_CAPACITY_MODIFICATION_INFO
+                    .with_label_values(&[provider, &volume.volume_id, state.as_str(), "state_only"])
+                    .set(1);
+            }
+            None => {}
         }
         if let Some(device) = devices.iter().find(|device| device.st_dev == volume.st_dev) {
             IO_CAPACITY_DEVICE_INFO
@@ -314,7 +323,7 @@ fn record_snapshot(snapshot: &IoCapacitySnapshot, devices: &[LocalDevice]) {
         .set(timestamp);
 }
 
-fn record_capacity(provider: &str, scope: &str, resource: &str, tier: &str, capacity: &IoCapacity) {
+fn record_capacity(provider: &str, resource: &str, tier: &str, capacity: &IoCapacity) {
     for (direction, value) in [
         ("aggregate", capacity.bytes_per_sec.aggregate),
         ("read", capacity.bytes_per_sec.read),
@@ -322,7 +331,7 @@ fn record_capacity(provider: &str, scope: &str, resource: &str, tier: &str, capa
     ] {
         if let Some(value) = value {
             IO_CAPACITY_BYTES_PER_SECOND
-                .with_label_values(&[provider, scope, resource, tier, direction])
+                .with_label_values(&[provider, resource, tier, direction])
                 .set(value as i64);
         }
     }
@@ -333,7 +342,7 @@ fn record_capacity(provider: &str, scope: &str, resource: &str, tier: &str, capa
     ] {
         if let Some(value) = value {
             IO_CAPACITY_IOPS
-                .with_label_values(&[provider, scope, resource, tier, direction])
+                .with_label_values(&[provider, resource, tier, direction])
                 .set(value as i64);
         }
     }
@@ -341,8 +350,9 @@ fn record_capacity(provider: &str, scope: &str, resource: &str, tier: &str, capa
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::SystemTime};
 
+    use cloud::{CapacityModificationState, IoDimension, VolumeCapacity, VolumeStorageKind};
     use tempfile::TempDir;
 
     use super::*;
@@ -356,6 +366,98 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), PROVIDER_REGISTRY.len());
+    }
+
+    #[test]
+    fn records_provider_reported_modification_facts() {
+        let capacity = |iops, bytes_per_sec| IoCapacity {
+            bytes_per_sec: IoDimension {
+                aggregate: Some(bytes_per_sec),
+                ..Default::default()
+            },
+            iops: IoDimension {
+                aggregate: Some(iops),
+                ..Default::default()
+            },
+        };
+        let snapshot = IoCapacitySnapshot {
+            provider: "test-provider".to_owned(),
+            observed_at: SystemTime::now(),
+            volumes: vec![
+                VolumeCapacity {
+                    st_dev: 1,
+                    volume_id: "volume-with-capacities".to_owned(),
+                    storage_kind: VolumeStorageKind::CloudBlock,
+                    baseline: IoCapacity::default(),
+                    sustained: capacity(8_000, 500_000_000),
+                    burst: IoCapacity::default(),
+                    modification: Some(CapacityModification::WithCapacities {
+                        state: CapacityModificationState::Modifying,
+                        original: capacity(8_000, 500_000_000),
+                        target: capacity(4_000, 250_000_000),
+                    }),
+                },
+                VolumeCapacity {
+                    st_dev: 2,
+                    volume_id: "volume-state-only".to_owned(),
+                    storage_kind: VolumeStorageKind::CloudBlock,
+                    baseline: IoCapacity::default(),
+                    sustained: capacity(4_000, 300_000_000),
+                    burst: IoCapacity::default(),
+                    modification: Some(CapacityModification::StateOnly {
+                        state: CapacityModificationState::Modifying,
+                    }),
+                },
+            ],
+            issues: Vec::new(),
+        };
+
+        record_snapshot(&snapshot, &[]);
+
+        assert_eq!(
+            IO_CAPACITY_MODIFICATION_INFO
+                .with_label_values(&[
+                    "test-provider",
+                    "volume-with-capacities",
+                    "modifying",
+                    "with_capacities",
+                ])
+                .get(),
+            1
+        );
+        assert_eq!(
+            IO_CAPACITY_IOPS
+                .with_label_values(&[
+                    "test-provider",
+                    "volume-with-capacities",
+                    "modification_original",
+                    "aggregate",
+                ])
+                .get(),
+            8_000
+        );
+        assert_eq!(
+            IO_CAPACITY_IOPS
+                .with_label_values(&[
+                    "test-provider",
+                    "volume-with-capacities",
+                    "modification_target",
+                    "aggregate",
+                ])
+                .get(),
+            4_000
+        );
+        assert_eq!(
+            IO_CAPACITY_MODIFICATION_INFO
+                .with_label_values(&[
+                    "test-provider",
+                    "volume-state-only",
+                    "modifying",
+                    "state_only",
+                ])
+                .get(),
+            1
+        );
     }
 
     #[test]

@@ -1254,6 +1254,27 @@ Design note.
 Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
 
+### Cloud volume capacity observation
+
+The restart-only `storage.io-capacity` observer maps configured DATA and Raft
+paths to physical devices through `st_dev`, queries the provider for volume
+capacity and specification-change facts, and publishes the result through logs
+and metrics. It has no reference to `IoRateLimiter` and does not make admission,
+pacing, or rate-setting decisions.
+
+AWS currently uses instance metadata only to identify the environment and
+region, then calls `DescribeVolumes` and `DescribeVolumesModifications`. Aliyun
+currently calls `ecs:DescribeDisks` and `ecs:DescribeTasks`; its task API proves
+only whether a disk-spec change is processing, so it must not be used to infer
+the original or target capacity. Incomplete AWS modification responses make the
+observation round fail because the snapshot could otherwise claim complete
+transition facts.
+
+Instance-level capacity and cross-volume coordination are deferred. A future
+Aliyun implementation may require `ecs:DescribeInstanceAttribute` and
+`ecs:DescribeInstanceTypes`. CloudLens event observation would separately
+require `ebs:DescribeEvents`; this observer does not call that API today.
+
 Key metric groups.
 - Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients
   when service and lower storage layers construct them.

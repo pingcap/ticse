@@ -10,38 +10,29 @@ use async_trait::async_trait;
 use aws_config::{
     BehaviorVersion, Region, imds::client::Client as ImdsClient, provider_config::ProviderConfig,
 };
-use aws_sdk_ec2::{
-    Client,
-    config::HttpClient,
-    types::{Filter, InstanceBandwidthWeighting},
-};
+use aws_sdk_ec2::{Client, config::HttpClient, types::Filter};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use cloud::{
-    CapacityModificationState, CapacityProbeIssue, Error, InstanceCapacity, IoCapacity,
-    IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity,
-    VolumeStorageKind,
+    CapacityModification, CapacityModificationState, Error, IoCapacity, IoCapacityProvider,
+    IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity, VolumeStorageKind,
 };
 use serde::Deserialize;
 
 use crate::util::{new_credentials_provider, new_http_client};
 
 const MIB: u64 = 1024 * 1024;
-const MB: u64 = 1_000_000;
 const NO_VOLUME_MODIFICATION: &str = "InvalidVolumeModification.NotFound";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityDocument {
-    instance_id: String,
     region: String,
 }
 
-/// Discovers EBS and instance EBS capacity using the node role used by the
-/// existing AWS runtime. The provider reports cloud API facts without deriving
-/// a local policy.
+/// Discovers provisioned EBS volume capacity using the node role used by the
+/// existing AWS runtime.
 pub struct AwsIoCapacityProvider {
     client: Client,
-    instance_id: String,
 }
 
 impl AwsIoCapacityProvider {
@@ -61,7 +52,6 @@ impl AwsIoCapacityProvider {
             .await;
         Ok(Self {
             client: Client::new(&sdk_config),
-            instance_id: identity.instance_id,
         })
     }
 
@@ -83,10 +73,7 @@ impl AwsIoCapacityProvider {
     async fn volume_modifications(
         &self,
         volume_ids: &[String],
-    ) -> (
-        HashMap<String, CapacityModificationState>,
-        Vec<CapacityProbeIssue>,
-    ) {
+    ) -> Result<HashMap<String, CapacityModification>> {
         let requested: HashSet<_> = volume_ids.iter().map(String::as_str).collect();
         let filter = Filter::builder()
             .name("volume-id")
@@ -99,38 +86,38 @@ impl AwsIoCapacityProvider {
             .send()
             .await;
         let mut modifications = HashMap::new();
-        let mut issues = Vec::new();
         match result {
             Ok(output) => {
                 if output.next_token().is_some() {
-                    issues.push(CapacityProbeIssue::new(
-                        "modification",
+                    return Err(message(
                         "DescribeVolumesModifications unexpectedly returned a pagination token",
                     ));
-                    return (HashMap::new(), issues);
                 }
                 for modification in output.volumes_modifications() {
                     let Some(id) = modification.volume_id() else {
-                        issues.push(CapacityProbeIssue::new(
-                            "modification",
+                        return Err(message(
                             "DescribeVolumesModifications returned an entry without a volume ID",
                         ));
-                        return (HashMap::new(), issues);
                     };
                     if !requested.contains(id) {
-                        issues.push(CapacityProbeIssue::new(
-                            "modification",
-                            format!("DescribeVolumesModifications returned unexpected volume {id}"),
-                        ));
-                        return (HashMap::new(), issues);
+                        return Err(message(format!(
+                            "DescribeVolumesModifications returned unexpected volume {id}"
+                        )));
                     }
-                    modifications.insert(id.to_owned(), capacity_modification(modification));
+                    if modifications
+                        .insert(id.to_owned(), capacity_modification(modification)?)
+                        .is_some()
+                    {
+                        return Err(message(format!(
+                            "DescribeVolumesModifications returned duplicate volume {id}"
+                        )));
+                    }
                 }
             }
             Err(error) if is_no_volume_modification(&error) => {}
-            Err(error) => issues.push(modification_probe_issue(&error)),
+            Err(error) => return Err(modification_probe_error(&error)),
         }
-        (modifications, issues)
+        Ok(modifications)
     }
 }
 
@@ -142,78 +129,9 @@ fn new_imds_client(http_client: impl HttpClient + 'static) -> ImdsClient {
 #[async_trait]
 impl IoCapacityProvider for AwsIoCapacityProvider {
     async fn detect(&self, devices: &[LocalDevice]) -> Result<IoCapacitySnapshot> {
-        let instance_output = self
-            .client
-            .describe_instances()
-            .instance_ids(&self.instance_id)
-            .send()
-            .await
-            .map_err(other)?;
-        let instance = instance_output
-            .reservations()
-            .iter()
-            .flat_map(|reservation| reservation.instances())
-            .next()
-            .ok_or_else(|| message("DescribeInstances returned no current instance"))?;
-        let instance_type = instance
-            .instance_type()
-            .ok_or_else(|| message("current instance type is unavailable"))?;
-        let weighting = instance
-            .network_performance_options()
-            .and_then(|options| options.bandwidth_weighting());
-
-        let instance_type_output = self
-            .client
-            .describe_instance_types()
-            .instance_types(instance_type.clone())
-            .send()
-            .await
-            .map_err(other)?;
-        let type_info = instance_type_output
-            .instance_types()
-            .first()
-            .ok_or_else(|| message("DescribeInstanceTypes returned no matching type"))?;
-        let ebs = type_info
-            .ebs_info()
-            .and_then(|info| info.ebs_optimized_info())
-            .ok_or_else(|| message("instance EBS optimized capacity is unavailable"))?;
-        let allow_default_baseline = matches!(
-            weighting,
-            None | Some(InstanceBandwidthWeighting::Default)
-                | Some(InstanceBandwidthWeighting::Ebs1)
-        );
-        let baseline = IoCapacity {
-            bytes_per_sec: IoDimension {
-                aggregate: allow_default_baseline
-                    .then(|| ebs.baseline_throughput_in_m_bps())
-                    .flatten()
-                    .and_then(decimal_mb_per_sec),
-                ..Default::default()
-            },
-            iops: IoDimension {
-                aggregate: allow_default_baseline
-                    .then(|| ebs.baseline_iops())
-                    .flatten()
-                    .and_then(non_negative_i32),
-                ..Default::default()
-            },
-        };
-        let burst = IoCapacity {
-            bytes_per_sec: IoDimension {
-                aggregate: ebs
-                    .maximum_throughput_in_m_bps()
-                    .and_then(decimal_mb_per_sec),
-                ..Default::default()
-            },
-            iops: IoDimension {
-                aggregate: ebs.maximum_iops().and_then(non_negative_i32),
-                ..Default::default()
-            },
-        };
-
         let volume_ids: Vec<_> = devices.iter().filter_map(Self::volume_id).collect();
-        let (volume_output, modifications, issues) = if volume_ids.is_empty() {
-            (None, HashMap::new(), Vec::new())
+        let (volume_output, modifications) = if volume_ids.is_empty() {
+            (None, HashMap::new())
         } else {
             let volumes = self
                 .client
@@ -222,8 +140,8 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
                 .send()
                 .await
                 .map_err(other)?;
-            let (modifications, issues) = self.volume_modifications(&volume_ids).await;
-            (Some(volumes), modifications, issues)
+            let modifications = self.volume_modifications(&volume_ids).await?;
+            (Some(volumes), modifications)
         };
         let volumes_by_id: HashMap<_, _> = volume_output
             .iter()
@@ -239,14 +157,10 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
                 continue;
             };
             let sustained = volume_capacity(volume.iops(), volume.throughput());
-            let modification = modifications.get(&volume_id).copied();
+            let modification = modifications.get(&volume_id).cloned();
             volumes.push(VolumeCapacity {
                 st_dev: device.st_dev,
                 volume_id,
-                volume_type: volume
-                    .volume_type()
-                    .map(|value| value.as_str().to_owned())
-                    .unwrap_or_default(),
                 storage_kind: VolumeStorageKind::CloudBlock,
                 baseline: IoCapacity::default(),
                 sustained,
@@ -257,15 +171,8 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
         Ok(IoCapacitySnapshot {
             provider: "aws".to_owned(),
             observed_at: SystemTime::now(),
-            instance: InstanceCapacity {
-                instance_id: self.instance_id.clone(),
-                instance_type: instance_type.as_str().to_owned(),
-                baseline: baseline.clone(),
-                sustained: baseline,
-                burst,
-            },
             volumes,
-            issues,
+            issues: Vec::new(),
         })
     }
 }
@@ -287,36 +194,42 @@ fn volume_capacity(iops: Option<i32>, throughput_mib: Option<i32>) -> IoCapacity
 
 fn capacity_modification(
     value: &aws_sdk_ec2::types::VolumeModification,
-) -> CapacityModificationState {
-    match value.modification_state().map(|state| state.as_str()) {
+) -> Result<CapacityModification> {
+    let state = match value.modification_state().map(|state| state.as_str()) {
         Some("modifying") => CapacityModificationState::Modifying,
         Some("optimizing") => CapacityModificationState::Optimizing,
         Some("completed") => CapacityModificationState::Completed,
-        _ => CapacityModificationState::Failed,
-    }
+        Some("failed") => CapacityModificationState::Failed,
+        Some(state) => {
+            return Err(message(format!(
+                "DescribeVolumesModifications returned unknown state {state}"
+            )));
+        }
+        None => {
+            return Err(message(
+                "DescribeVolumesModifications returned an entry without a state",
+            ));
+        }
+    };
+    Ok(CapacityModification::WithCapacities {
+        state,
+        original: volume_capacity(value.original_iops(), value.original_throughput()),
+        target: volume_capacity(value.target_iops(), value.target_throughput()),
+    })
 }
 
 fn is_no_volume_modification(error: &impl ProvideErrorMetadata) -> bool {
     error.code() == Some(NO_VOLUME_MODIFICATION)
 }
 
-fn modification_probe_issue(
-    error: &(impl ProvideErrorMetadata + std::fmt::Display),
-) -> CapacityProbeIssue {
+fn modification_probe_error(error: &(impl ProvideErrorMetadata + std::fmt::Display)) -> Error {
     let details = match (error.code(), error.message()) {
         (Some(code), Some(message)) => format!("code={code}, message={message}"),
         (Some(code), None) => format!("code={code}"),
         (None, Some(message)) => format!("message={message}"),
         (None, None) => error.to_string(),
     };
-    CapacityProbeIssue::new(
-        "modification",
-        format!("DescribeVolumesModifications failed: {details}"),
-    )
-}
-
-fn decimal_mb_per_sec(value: f64) -> Option<u64> {
-    (value.is_finite() && value >= 0.0).then_some((value * MB as f64) as u64)
+    message(format!("DescribeVolumesModifications failed: {details}"))
 }
 
 fn non_negative_i32(value: i32) -> Option<u64> {
@@ -354,7 +267,6 @@ mod tests {
         (
             AwsIoCapacityProvider {
                 client: Client::from_conf(config),
-                instance_id: "i-test".to_owned(),
             },
             http_client,
         )
@@ -416,7 +328,6 @@ mod tests {
             .unwrap();
         let identity: IdentityDocument = serde_json::from_str(document.as_ref()).unwrap();
 
-        assert_eq!(identity.instance_id, "i-0123456789abcdef0");
         assert_eq!(identity.region, "us-west-2");
         http_client.assert_requests_match(&[]);
     }
@@ -437,12 +348,23 @@ mod tests {
     }
 
     #[test]
-    fn reports_modification_state() {
+    fn reports_modification_state_and_capacity_endpoints() {
         let value = aws_sdk_ec2::types::VolumeModification::builder()
             .modification_state(aws_sdk_ec2::types::VolumeModificationState::Modifying)
+            .original_iops(20_000)
+            .target_iops(6_000)
+            .original_throughput(300)
+            .target_throughput(625)
             .build();
-        let modification = capacity_modification(&value);
-        assert_eq!(modification, CapacityModificationState::Modifying);
+        let modification = capacity_modification(&value).unwrap();
+        assert_eq!(
+            modification,
+            CapacityModification::WithCapacities {
+                state: CapacityModificationState::Modifying,
+                original: volume_capacity(Some(20_000), Some(300)),
+                target: volume_capacity(Some(6_000), Some(625)),
+            }
+        );
     }
 
     #[tokio::test]
@@ -453,20 +375,31 @@ mod tests {
                 <item>
                     <volumeId>vol-raft</volumeId>
                     <modificationState>optimizing</modificationState>
+                    <originalIops>4000</originalIops>
+                    <targetIops>8000</targetIops>
+                    <originalThroughput>300</originalThroughput>
+                    <targetThroughput>500</targetThroughput>
                 </item>
             </volumeModificationSet>
         </DescribeVolumesModificationsResponse>"#;
         let (provider, http_client) = test_provider(vec![modification_replay(response)]);
 
-        let (modifications, issues) = provider
+        let modifications = provider
             .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             modifications,
-            HashMap::from([("vol-raft".to_owned(), CapacityModificationState::Optimizing)])
+            HashMap::from([(
+                "vol-raft".to_owned(),
+                CapacityModification::WithCapacities {
+                    state: CapacityModificationState::Optimizing,
+                    original: volume_capacity(Some(4_000), Some(300)),
+                    target: volume_capacity(Some(8_000), Some(500)),
+                },
+            )])
         );
-        assert!(issues.is_empty());
         http_client.assert_requests_match(&[]);
     }
 
@@ -478,12 +411,12 @@ mod tests {
         </DescribeVolumesModificationsResponse>"#;
         let (provider, http_client) = test_provider(vec![modification_replay(response)]);
 
-        let (modifications, issues) = provider
+        let modifications = provider
             .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
-            .await;
+            .await
+            .unwrap();
 
         assert!(modifications.is_empty());
-        assert!(issues.is_empty());
         http_client.assert_requests_match(&[]);
     }
 
@@ -501,13 +434,12 @@ mod tests {
         </DescribeVolumesModificationsResponse>"#;
         let (provider, http_client) = test_provider(vec![modification_replay(response)]);
 
-        let (modifications, issues) = provider
+        let error = provider
             .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
-            .await;
+            .await
+            .unwrap_err();
 
-        assert!(modifications.is_empty());
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].error.contains("pagination token"));
+        assert!(error.to_string().contains("pagination token"));
         http_client.assert_requests_match(&[]);
     }
 
@@ -524,18 +456,43 @@ mod tests {
         </DescribeVolumesModificationsResponse>"#;
         let (provider, http_client) = test_provider(vec![modification_replay(response)]);
 
-        let (modifications, issues) = provider
+        let error = provider
             .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
-            .await;
+            .await
+            .unwrap_err();
 
-        assert!(modifications.is_empty());
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].error.contains("unexpected volume vol-other"));
+        assert!(error.to_string().contains("unexpected volume vol-other"));
+        http_client.assert_requests_match(&[]);
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_modification_records() {
+        let response = r#"<DescribeVolumesModificationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+            <requestId>request-id</requestId>
+            <volumeModificationSet>
+                <item>
+                    <volumeId>vol-data</volumeId>
+                    <modificationState>modifying</modificationState>
+                </item>
+                <item>
+                    <volumeId>vol-data</volumeId>
+                    <modificationState>optimizing</modificationState>
+                </item>
+            </volumeModificationSet>
+        </DescribeVolumesModificationsResponse>"#;
+        let (provider, http_client) = test_provider(vec![modification_replay(response)]);
+
+        let error = provider
+            .volume_modifications(&["vol-data".to_owned(), "vol-raft".to_owned()])
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("duplicate volume vol-data"));
         http_client.assert_requests_match(&[]);
     }
 
     #[test]
-    fn missing_modification_is_not_an_issue() {
+    fn missing_modification_is_not_an_error() {
         let error = aws_sdk_ec2::operation::describe_volumes_modifications::DescribeVolumesModificationsError::generic(
             aws_smithy_types::error::ErrorMetadata::builder()
                 .code(NO_VOLUME_MODIFICATION)
@@ -547,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn modification_issue_keeps_service_metadata() {
+    fn modification_error_keeps_service_metadata() {
         let error = aws_sdk_ec2::operation::describe_volumes_modifications::DescribeVolumesModificationsError::generic(
             aws_smithy_types::error::ErrorMetadata::builder()
                 .code("UnauthorizedOperation")
@@ -555,12 +512,33 @@ mod tests {
                 .build(),
         );
 
-        let issue = modification_probe_issue(&error);
+        let error = modification_probe_error(&error);
 
-        assert_eq!(issue.stage, "modification");
-        assert_eq!(
-            issue.error,
+        assert!(error.to_string().contains(
             "DescribeVolumesModifications failed: code=UnauthorizedOperation, message=not authorized"
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_or_unknown_modification_state() {
+        let missing = aws_sdk_ec2::types::VolumeModification::builder().build();
+        assert!(
+            capacity_modification(&missing)
+                .unwrap_err()
+                .to_string()
+                .contains("without a state")
+        );
+
+        let unknown = aws_sdk_ec2::types::VolumeModification::builder()
+            .modification_state(aws_sdk_ec2::types::VolumeModificationState::from(
+                "future-state",
+            ))
+            .build();
+        assert!(
+            capacity_modification(&unknown)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown state future-state")
         );
     }
 

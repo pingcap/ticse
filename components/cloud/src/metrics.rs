@@ -19,14 +19,14 @@ lazy_static! {
     .unwrap();
     pub static ref IO_CAPACITY_BYTES_PER_SECOND: IntGaugeVec = register_int_gauge_vec!(
         "tikv_io_capacity_bytes_per_second",
-        "Cloud-reported I/O bandwidth capacity",
-        &["provider", "scope", "resource", "tier", "direction"]
+        "Cloud-reported volume I/O bandwidth capacity",
+        &["provider", "resource", "tier", "direction"]
     )
     .unwrap();
     pub static ref IO_CAPACITY_IOPS: IntGaugeVec = register_int_gauge_vec!(
         "tikv_io_capacity_iops",
-        "Cloud-reported IOPS capacity",
-        &["provider", "scope", "resource", "tier", "direction"]
+        "Cloud-reported volume IOPS capacity",
+        &["provider", "resource", "tier", "direction"]
     )
     .unwrap();
     pub static ref IO_CAPACITY_PROBE_TOTAL: IntCounterVec = register_int_counter_vec!(
@@ -51,6 +51,12 @@ lazy_static! {
         "tikv_io_capacity_device_info",
         "Resolved local device to cloud resource mapping",
         &["provider", "resource", "device", "role", "storage_kind"]
+    )
+    .unwrap();
+    pub static ref IO_CAPACITY_MODIFICATION_INFO: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_io_capacity_modification_info",
+        "Cloud-reported volume specification modification state and available detail",
+        &["provider", "resource", "state", "detail"]
     )
     .unwrap();
 }

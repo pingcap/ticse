@@ -19,7 +19,7 @@ pub mod metrics;
 
 pub mod io_capacity;
 pub use io_capacity::{
-    CapacityModificationState, CapacityProbeIssue, InstanceCapacity, IoCapacity,
+    CapacityModification, CapacityModificationState, CapacityProbeIssue, IoCapacity,
     IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, LocalDeviceRole,
     VolumeCapacity, VolumeStorageKind, discover_local_device,
 };

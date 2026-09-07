@@ -456,8 +456,9 @@
 # hard-pending-compaction-bytes-limit = "1024GB"
 
 [storage.io-capacity]
-## Periodically publish cloud-reported disk and instance I/O capacity.
-## This setting requires a restart.
+## Periodically publish provider-reported capacity and local-device mappings for
+## the volumes backing configured DATA and Raft paths. The observer does not
+## update I/O rate limits. This setting requires a restart.
 # enabled = true
 
 [storage.io-rate-limit]
