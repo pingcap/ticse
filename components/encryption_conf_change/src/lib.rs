@@ -1676,7 +1676,10 @@ pub async fn sync_region_encryption_meta(
             .map_err(|e| EncryptionSyncError::failed(format!("failed to parse response: {}", e)));
     }
 
-    if is_retryable_sync_status(status) {
+    if matches!(
+        status,
+        StatusCode::CONFLICT | StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+    ) {
         return Err(EncryptionSyncError::retryable(format!(
             "encryption/sync-latest failed ({}): {}",
             status,
@@ -1689,16 +1692,6 @@ pub async fn sync_region_encryption_meta(
         status,
         String::from_utf8_lossy(&body)
     )))
-}
-
-fn is_retryable_sync_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::CONFLICT
-            | StatusCode::NOT_FOUND
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::SERVICE_UNAVAILABLE
-    )
 }
 
 pub struct KeyspaceRegionScanner {
@@ -1873,21 +1866,6 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
-    }
-
-    #[test]
-    fn test_sync_latest_retryable_http_statuses() {
-        for status in [
-            StatusCode::CONFLICT,
-            StatusCode::NOT_FOUND,
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            assert!(is_retryable_sync_status(status), "status={}", status);
-        }
-        assert!(!is_retryable_sync_status(StatusCode::BAD_REQUEST));
-        assert!(!is_retryable_sync_status(StatusCode::PRECONDITION_FAILED));
-        assert!(!is_retryable_sync_status(StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     #[test]

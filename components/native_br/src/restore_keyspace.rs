@@ -2660,14 +2660,12 @@ impl BackupCluster {
         cluster.store_configs = store_configs;
         cluster.tolerated_err = cluster_tolerated_err;
         cluster.load_shards()?;
-        if !archiving {
-            cluster.prepare_source_encryption_meta()?;
-        }
         cluster.collect_txn_chunks_in_wal()?;
 
         if archiving {
             return Ok(cluster);
         }
+        cluster.prepare_source_encryption_meta()?;
         cluster.check_all_shard_files()?;
 
         for store_id in cluster.get_all_stores_id() {
@@ -7106,24 +7104,6 @@ mod tests {
         meta
     }
 
-    fn insert_backup_shard_encryption_meta(
-        cluster: &mut BackupCluster,
-        region_id: u64,
-        encryption_meta: Option<&pb::EncryptionMeta>,
-    ) {
-        let mut shard = BackupShard {
-            region_id,
-            ..Default::default()
-        };
-        if let Some(encryption_meta) = encryption_meta {
-            shard.meta.set_property(
-                ENCRYPTION_META_KEY,
-                &encryption_meta.write_to_bytes().unwrap(),
-            );
-        }
-        cluster.shards.insert(region_id, shard);
-    }
-
     #[test]
     fn test_restore_selects_latest_compatible_encryption_meta() {
         let (_dir, mut cluster) = new_full_range_test_cluster("restore-encryption-meta");
@@ -7136,9 +7116,21 @@ mod tests {
             .mut_data_keys()
             .insert(7, old_meta.get_data_keys()[&7].clone());
 
-        insert_backup_shard_encryption_meta(&mut cluster, 1, None);
-        insert_backup_shard_encryption_meta(&mut cluster, 2, Some(&old_meta));
-        insert_backup_shard_encryption_meta(&mut cluster, 3, Some(&latest_meta));
+        for (region_id, encryption_meta) in
+            [(1, None), (2, Some(&old_meta)), (3, Some(&latest_meta))]
+        {
+            let mut shard = BackupShard {
+                region_id,
+                ..Default::default()
+            };
+            if let Some(encryption_meta) = encryption_meta {
+                shard.meta.set_property(
+                    ENCRYPTION_META_KEY,
+                    &encryption_meta.write_to_bytes().unwrap(),
+                );
+            }
+            cluster.shards.insert(region_id, shard);
+        }
 
         cluster.prepare_source_encryption_meta().unwrap();
 
