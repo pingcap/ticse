@@ -695,6 +695,8 @@ impl BlockCacheConfig {
     }
 
     /// Validates a block cache capacity before startup or an online update.
+    /// Percentage capacities must be finite and in the range `[0, 100]`;
+    /// absolute capacities retain their legacy handling in KVEngine.
     pub fn validate_capacity(capacity: AbsoluteOrPercentSize) -> Result<(), Box<dyn Error>> {
         if let AbsoluteOrPercentSize::Percent(percent) = capacity {
             if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
@@ -889,7 +891,7 @@ mod tests {
 
     #[test]
     fn test_validate_block_cache_capacity() {
-        for capacity in ["0%", "100%", "8GiB"] {
+        for capacity in ["0%", "100%", "0B", "8GiB"] {
             let mut cfg = Config::default();
             cfg.block_cache.capacity = Some(capacity.parse().unwrap());
             cfg.validate().unwrap();

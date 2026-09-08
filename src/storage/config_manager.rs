@@ -252,7 +252,37 @@ mod tests {
         );
 
         if let Some(kvengine) = storage.get_engine().get_kvengine() {
-            assert_eq!(kvengine.block_cache_capacity(), Some(1024 * 1024));
+            let minimum_capacity = Some(1024 * 1024);
+            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
+
+            // Preserve the legacy absolute-zero behavior: KVEngine raises it to
+            // the minimum capacity instead of disabling the cache.
+            cfg_controller
+                .update_config("storage.block-cache.capacity", "0B")
+                .unwrap();
+            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
+
+            // A zero percentage has the same minimum-capacity behavior as an
+            // absolute zero; disabling the cache is a separate startup option.
+            cfg_controller
+                .update_config("storage.block-cache.capacity", "0%")
+                .unwrap();
+            assert_eq!(
+                cfg_controller.get_current().storage.block_cache.capacity,
+                Some(AbsoluteOrPercentSize::Percent(0.0))
+            );
+            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
+
+            // Tiny nonzero percentages follow the same documented minimum.
+            cfg_controller
+                .update_config("storage.block-cache.capacity", "1e-20%")
+                .unwrap();
+            assert_eq!(
+                cfg_controller.get_current().storage.block_cache.capacity,
+                Some(AbsoluteOrPercentSize::Percent(1e-20))
+            );
+            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
+
             cfg_controller
                 .update_config("storage.block-cache.capacity", "2MB")
                 .unwrap();

@@ -408,24 +408,23 @@
 # background-error-recovery-window = "1h"
 
 [storage.block-cache]
-## Whether to create a shared block cache for all RocksDB column families.
-##
-## Block cache is used by RocksDB to cache uncompressed blocks. Big block cache can speed up read.
-## It is recommended to turn on shared block cache. Since only the total cache size need to be
-## set, it is easier to config. In most cases it should be able to auto-balance cache usage
-## between column families with standard LRU algorithm.
-##
-## The rest of config in the storage.block-cache session is effective only when shared block cache
-## is on.
+## CSE uses one KVEngine block cache for data blocks, filters, and indexes.
+## `shared` is retained for compatibility with legacy RocksDB configurations; KVEngine always
+## uses one cache regardless of this value. When memory-usage-limit is omitted, setting this to
+## false only preserves the legacy per-column-family calculation for that limit. It does not
+## split or disable the KVEngine block cache.
 # shared = true
 
-## Size of the shared block cache. It accepts either an absolute size such as "8GiB" or a
+## Capacity of the KVEngine block cache. It accepts either an absolute size such as "8GiB" or a
 ## percentage of the process-visible memory quota such as "20%". Percentage capacities are
 ## resolved when the configuration is applied; an existing cache is not automatically resized
 ## after a later cgroup quota change. Normally this setting should be tuned according to the
 ## workload. To deploy multiple TiKV nodes without per-process memory quotas on a single physical
 ## machine, configure an absolute size to avoid overcommitting memory.
-## Percentage values must be finite and between 0% and 100%, inclusive.
+## Percentage values must be finite and between 0% and 100%, inclusive. KVEngine enforces a
+## minimum capacity of 512 blocks (32MiB with the default 64KiB block size); lower resolved
+## capacities, including 0% and the legacy absolute value 0B, are raised to that minimum. Set
+## kvengine.block-cache-type to "none" at startup to disable the cache.
 ##
 ## The default is 35% of the process-visible memory quota. The default memory-usage-limit
 ## separately reserves 25% for the OS and page cache.
