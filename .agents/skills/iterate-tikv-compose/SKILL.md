@@ -32,7 +32,7 @@ If `docker compose` is backed by rootless Podman, expect possible cgroups-v1 war
 Build debug `tikv-server` and `tikv-worker`, then place both into a local image based on `release-nextgen-202603`:
 
 ```bash
-export TIKV_COMPOSE_IMAGE="tikv:${COMPOSE_PROJECT_NAME:?}-debug"
+export TIKV_COMPOSE_IMAGE="${TIKV_COMPOSE_IMAGE:-tikv:${COMPOSE_PROJECT_NAME:?}-debug}"
 make build-compose-tikv-image
 ```
 
@@ -56,16 +56,18 @@ Prefer the reliable path when the user needs correctness over speed, when Podman
 
 ```bash
 cd scripts/docker-compose
+: "${TIKV_COMPOSE_IMAGE:=tikv:${COMPOSE_PROJECT_NAME:?}-debug}"
 docker compose down
 TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose up -d
 ```
 
-`docker compose down` preserves named volumes; `docker compose down -v` removes them.
+`docker compose down` preserves named volumes. Use `docker compose down -v` only when the user explicitly wants a clean PD/TiKV/MinIO state.
 
 For a faster TiKV-only refresh on an already healthy cluster, avoid dependency recreation:
 
 ```bash
 cd scripts/docker-compose
+: "${TIKV_COMPOSE_IMAGE:=tikv:${COMPOSE_PROJECT_NAME:?}-debug}"
 docker compose stop tidb-normal tidb-system tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
 docker compose rm -f tidb-normal tidb-system tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
 TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose up -d --no-deps tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
@@ -80,6 +82,7 @@ Always pass `TIKV_COMPOSE_IMAGE` on compose commands that create or recreate TiK
 
 ```bash
 cd scripts/docker-compose
+: "${TIKV_COMPOSE_IMAGE:=tikv:${COMPOSE_PROJECT_NAME:?}-debug}"
 target=$(docker image inspect "$TIKV_COMPOSE_IMAGE" --format '{{.Id}}')
 echo "target ${target}"
 for service in tikv-1 tikv-2 tikv-3 tikv-worker copr-worker; do
@@ -146,7 +149,7 @@ docker compose exec tidb-system sh -lc 'tail -n 200 /var/log/tidb/tidb.log'
 docker compose exec tidb-normal sh -lc 'tail -n 200 /var/log/auditlog/tidb.log'
 ```
 
-For startup hangs, collect in this order: PD health and keyspaces, TiKV store registration, worker `/metrics`, TiDB status endpoint, then MySQL smoke SQL. Preserve the first failing log line before resetting state.
+For startup hangs, collect in this order: PD health and keyspaces, TiKV store registration, worker `/metrics`, TiDB status endpoint, then MySQL smoke SQL. Preserve the first failing log line and avoid masking it with a full clean restart unless the user asks for reset.
 
 ## Validation Discipline
 
@@ -168,4 +171,5 @@ Skip `make clippy` only when no Rust, Cargo, or workspace files were changed. Tr
 ## Invariants
 
 - Keep `COMPOSE_PROJECT_NAME` and `TIKV_COMPOSE_IMAGE` set consistently across build, recreate, and verification commands.
+- Do not use `docker compose down -v` as a debugging shortcut unless volume loss is intended.
 - Do not discard user changes while debugging a failed build or compose run.
