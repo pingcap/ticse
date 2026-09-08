@@ -68,6 +68,20 @@ impl CfTable {
         self.core.implementation
     }
 
+    /// Permanently marks every column family in this generation immutable.
+    pub(crate) fn seal(&self) {
+        for table in &self.core.tbls {
+            table.seal();
+        }
+    }
+
+    /// Exposes the production sealing transition to benchmarks.
+    #[cfg(feature = "testexport")]
+    #[doc(hidden)]
+    pub fn seal_for_test(&self) {
+        self.seal();
+    }
+
     pub fn new_split(&self) -> Self {
         let tbls = self.core.tbls.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
@@ -249,6 +263,8 @@ impl CfTableCore {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use rstest::rstest;
 
     use super::*;
@@ -299,6 +315,47 @@ mod tests {
 
         // Test empty properties
         assert!(table.get_properties().is_none());
+    }
+
+    #[test]
+    fn test_crossbeam_seal_is_idempotent_and_covers_all_cfs() {
+        let table = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        table.seal();
+        table.seal();
+
+        for cf in 0..NUM_CFS {
+            let mut wb = WriteBatch::new();
+            wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| table
+                    .get_cf(cf)
+                    .put_batch(&mut wb, None, cf)))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_arena_seal_preserves_iterator_and_write_behavior() {
+        let table = CfTable::with_implementation(MemTableImplementation::Arena);
+        let mut wb = WriteBatch::new();
+        wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value-1");
+        table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        table.seal();
+
+        let mut regular = table.get_cf(WRITE_CF).new_iterator(false);
+        let mut flush = table.get_cf(WRITE_CF).new_flush_iterator();
+        regular.rewind();
+        flush.rewind();
+        assert_eq!(regular.key(), flush.key());
+        assert_eq!(regular.value().get_value(), flush.value().get_value());
+
+        let mut wb = WriteBatch::new();
+        wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 2, b"value-2");
+        table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        let mut iterator = table.get_cf(WRITE_CF).new_flush_iterator();
+        iterator.rewind();
+        assert_eq!(iterator.value().get_value(), b"value-2");
     }
 
     /// Test version management

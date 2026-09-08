@@ -16,6 +16,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionState;
 use dashmap::{DashMap, mapref::entry::Entry};
 use fail::fail_point;
+use file_system::{IoType, WithIoType};
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{
@@ -31,6 +32,7 @@ use crate::{
     Error, Result, dfs,
     dfs::{Dfs, FileType},
     error::IoContext,
+    metrics::observe_materialization_remote_read,
     table,
     table::{
         TxnCtx, TxnFile, TxnFileId,
@@ -223,6 +225,7 @@ impl TxnChunkManagerCore {
         &self,
         txn_chunk_id: u64,
         encryption_state: EncryptionState,
+        io_type: IoType,
     ) -> Result<TxnChunk> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
         let mut guard = block_on(entry.chunk_data.write());
@@ -242,7 +245,14 @@ impl TxnChunkManagerCore {
 
         let runtime = self.dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-        let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
+        let start_time = Instant::now_coarse();
+        let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts));
+        observe_materialization_remote_read(
+            io_type,
+            file_data.as_ref().ok().map(Bytes::len),
+            start_time.saturating_elapsed(),
+        );
+        let file_data = file_data?;
 
         let txn_chunk = if self.get_local_path(txn_chunk_id).is_some() {
             let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
@@ -251,6 +261,7 @@ impl TxnChunkManagerCore {
                 file_data.chunk(),
                 "txn_chunk_mgr.prepare.write_tmp",
                 "txn_chunk.prepare.rename",
+                io_type,
             )?;
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_state)?
         } else {
@@ -265,6 +276,7 @@ impl TxnChunkManagerCore {
         &self,
         mut txn_chunks_id: Vec<u64>,
         encryption_state: EncryptionState,
+        io_type: IoType,
     ) -> Result<()> {
         // Sort to avoid deadlocks.
         txn_chunks_id.sort();
@@ -295,7 +307,13 @@ impl TxnChunkManagerCore {
             let tx = tx.clone();
             runtime.spawn(async move {
                 let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+                let start_time = Instant::now_coarse();
                 let file_data = dfs.read_file(chunk_id, opts).await;
+                observe_materialization_remote_read(
+                    io_type,
+                    file_data.as_ref().ok().map(Bytes::len),
+                    start_time.saturating_elapsed(),
+                );
                 if let Err(err) = tx.send((chunk_id, file_data, guard)) {
                     // Error should happen only when prepare_txn_chunks exit with error.
                     warn!("prepare_txn_chunks: send error: {:?}", err; "chunk_id" => chunk_id);
@@ -304,12 +322,12 @@ impl TxnChunkManagerCore {
             msg_count += 1;
 
             if msg_count >= READ_DFS_CONCURRENCY {
-                self.recv_txn_chunk_file_data(&rx, encryption_state.clone())?;
+                self.recv_txn_chunk_file_data(&rx, encryption_state.clone(), io_type)?;
                 msg_count -= 1;
             }
         }
         for _ in 0..msg_count {
-            self.recv_txn_chunk_file_data(&rx, encryption_state.clone())?;
+            self.recv_txn_chunk_file_data(&rx, encryption_state.clone(), io_type)?;
         }
         Ok(())
     }
@@ -322,6 +340,7 @@ impl TxnChunkManagerCore {
             OwnedRwLockWriteGuard<Option<TxnChunkEntryData>>,
         )>,
         encryption_state: EncryptionState,
+        io_type: IoType,
     ) -> Result<()> {
         let (chunk_id, file_data, mut guard) = rx.recv().unwrap();
         let file_data = file_data.map_err(|err| -> Error {
@@ -335,6 +354,7 @@ impl TxnChunkManagerCore {
                     file_data.chunk(),
                     "txn_chunk_mgr.recv_chunk.write_tmp",
                     "txn_chunk_mgr.recv_chunk.rename",
+                    io_type,
                 )?;
             }
             self.load_txn_chunk(chunk_id, local_file_path, encryption_state)?
@@ -368,6 +388,7 @@ impl TxnChunkManagerCore {
                 file_data.chunk(),
                 "write_local_chunk",
                 "rename_local_chunk",
+                IoType::Other,
             )?;
         }
         Ok(())
@@ -509,7 +530,9 @@ impl TxnChunkManagerCore {
         file_data: &[u8],
         write_ctx: &'static str,
         rename_ctx: &'static str,
+        io_type: IoType,
     ) -> Result<()> {
+        let _io_type_guard = WithIoType::new(io_type);
         let local_path = self.get_local_path(chunk_id).unwrap();
         let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
         fs::write(&txn_file_tmp_path, file_data).table_ctx(chunk_id, write_ctx)?;
@@ -529,16 +552,20 @@ impl TxnChunkManagerCore {
         txn_file_ref: &kvenginepb::TxnFileRef,
         is_prepared: bool,
         encryption_state: EncryptionState,
+        io_type: IoType,
     ) -> Result<TxnFile> {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
             let txn_chunk = if !is_prepared {
-                self.prepare(chunk_id, encryption_state.clone())?
+                self.prepare(chunk_id, encryption_state.clone(), io_type)?
             } else {
                 // The chunk may be removed by `unsafe_remove` in some use cases even if it is
                 // prepared. If the chunk is not prepared, give a chance to prepare it.
                 self.get(chunk_id)
-                    .or_else(|| self.prepare(chunk_id, encryption_state.clone()).ok())
+                    .or_else(|| {
+                        self.prepare(chunk_id, encryption_state.clone(), io_type)
+                            .ok()
+                    })
                     .ok_or_else(|| -> Error {
                         box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
                     })?
@@ -556,13 +583,14 @@ impl TxnChunkManagerCore {
         shard_ver: u64,
         txn_file_refs: &[kvenginepb::TxnFileRef],
         encryption_state: EncryptionState,
+        io_type: IoType,
     ) -> Result<Vec<TxnFile>> {
         let txn_chunks_id = txn_file_refs
             .iter()
             .flat_map(|txn_file_ref| txn_file_ref.chunk_ids.iter())
             .copied()
             .collect::<Vec<_>>();
-        self.prepare_txn_chunks(txn_chunks_id, encryption_state.clone())?;
+        self.prepare_txn_chunks(txn_chunks_id, encryption_state.clone(), io_type)?;
         txn_file_refs
             .iter()
             .map(|txn_file_ref| {
@@ -572,6 +600,7 @@ impl TxnChunkManagerCore {
                     txn_file_ref,
                     true,
                     encryption_state.clone(),
+                    io_type,
                 )
             })
             .collect()
@@ -659,6 +688,7 @@ mod tests {
     use super::*;
     use crate::{
         dfs::InMemFs,
+        metrics::ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES,
         table::{
             InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
             sstable::BlockCacheType,
@@ -670,6 +700,16 @@ mod tests {
     #[case::in_mem(None)]
     fn test_txn_chunk_manager(#[case] tmp_dir: Option<TempDir>) {
         ::test_util::init_log_for_test();
+        // The two rstest cases may run concurrently, so use distinct metric
+        // labels while exercising both synchronous and batched DFS loading.
+        let io_type = if tmp_dir.is_some() {
+            IoType::Replication
+        } else {
+            IoType::Import
+        };
+        let remote_bytes = ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[io_type.as_str()])
+            .get();
         let local_paths = tmp_dir
             .as_ref()
             .map(|dir| vec![dir.path().to_path_buf()])
@@ -686,8 +726,10 @@ mod tests {
         );
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+        let mut expected_remote_bytes = 0;
         for chunk_id in 1u64..=6 {
             let buf = make_txn_chunk(chunk_id);
+            expected_remote_bytes += buf.len() as u64;
             runtime
                 .block_on(dfs.create(chunk_id, buf.into(), opts))
                 .unwrap();
@@ -695,14 +737,20 @@ mod tests {
 
         for chunk_id in 1u64..=3 {
             txn_chunk_manager
-                .prepare(chunk_id, EncryptionState::Disabled)
+                .prepare(chunk_id, EncryptionState::Disabled, io_type)
                 .unwrap();
             assert!(txn_chunk_manager.get(chunk_id).is_some());
         }
         txn_chunk_manager
-            .prepare_txn_chunks(vec![4, 5, 6], EncryptionState::Disabled)
+            .prepare_txn_chunks(vec![4, 5, 6], EncryptionState::Disabled, io_type)
             .unwrap();
         assert!(txn_chunk_manager.all_chunks_exists(&[4, 5, 6]));
+        assert_eq!(
+            ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+                .with_label_values(&[io_type.as_str()])
+                .get(),
+            remote_bytes + expected_remote_bytes
+        );
 
         txn_chunk_manager.unsafe_remove(1);
         assert!(txn_chunk_manager.get(1).is_none());

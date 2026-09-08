@@ -87,13 +87,17 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
+const SPLIT_CHECK_PENDING_CAPACITY: usize = 1;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
+    fail_fast_check_worker: tikv_util::worker::Worker,
+    fail_fast_monitor: Option<FailFastMonitor>,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -248,12 +252,27 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let split_check_worker = Builder::new("split-check")
+            .thread_count(1)
+            .pending_capacity(SPLIT_CHECK_PENDING_CAPACITY)
+            .create();
+        let split_check_scheduler = SplitCheckScheduler::start(
+            &split_check_worker,
+            "split-check",
+            engines.kv.clone(),
+            self.router.clone(),
+        );
+
+        let last_raft_append_success_at_millis = Arc::new(AtomicU64::new(0));
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
             read_worker,
+            split_check_worker,
             disk_check_dispatch_worker,
+            fail_fast_check_worker: Builder::new("fail_fast_check").thread_count(1).create(),
+            fail_fast_monitor: None,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -270,6 +289,7 @@ impl RaftBatchSystem {
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
+            split_check_scheduler,
             read_scheduler,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
@@ -278,6 +298,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            last_raft_append_success_at_millis,
             busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
@@ -340,7 +361,6 @@ impl RaftBatchSystem {
             health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));
-        self.workers = Some(workers);
 
         #[derive(Clone)]
         struct ApplyPoolCtx {
@@ -396,6 +416,50 @@ impl RaftBatchSystem {
             .build_future_pool();
         self.apply_pool = Some(apply_pool);
 
+        // Build one symmetric target list for the fail-fast monitor while
+        // keeping the producer-side differences explicit:
+        // - all sync WAL dirs share the aggregate `rfengine.persist` progress veto
+        // - raft data is probed only when it lives on a different mount
+        // - kv contributes one target per independent local dir
+        let mut fail_fast_targets = ctx
+            .engines
+            .raft
+            .sync_wal_dirs()
+            .into_iter()
+            .map(|dir| {
+                FailFastTarget::raft_wal(
+                    dir.to_path_buf(),
+                    ctx.last_raft_append_success_at_millis.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+            fail_fast_targets.push(FailFastTarget::raft_data(
+                rfdb_dir.unwrap().to_path_buf(),
+                ctx.engines.raft.async_wal_sync_success_at_millis(),
+            ));
+        }
+        fail_fast_targets.extend(
+            engines
+                .kv
+                .local_disk_sync_progress_targets()
+                .into_iter()
+                .filter(|(dir, _)| {
+                    path_in_diff_mount_point(rfdb_dir.unwrap(), dir)
+                        && path_in_diff_mount_point(rf_wal_dir.unwrap(), dir)
+                })
+                .map(|(dir, last_sync_success_at_millis)| {
+                    FailFastTarget::kv(dir, last_sync_success_at_millis)
+                }),
+        );
+        let fail_fast_monitor = FailFastMonitor::new(
+            cfg.clone(),
+            fail_fast_targets,
+            workers.fail_fast_check_worker.clone(),
+        )?;
+        workers.fail_fast_monitor = Some(fail_fast_monitor);
+        self.workers = Some(workers);
+
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
             self.router.clone(),
@@ -404,6 +468,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
             ctx.cfg.value().waterfall_metrics,
+            ctx.last_raft_append_success_at_millis.clone(),
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -470,12 +535,17 @@ impl RaftBatchSystem {
         }
         self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
+        workers.split_check_worker.stop();
         // Wait all workers finish.
         workers.gc_worker.stop();
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
         workers.disk_check_dispatch_worker.stop();
+        if let Some(monitor) = workers.fail_fast_monitor.as_ref() {
+            monitor.stop();
+        }
+        workers.fail_fast_check_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -673,11 +743,10 @@ impl RaftBatchSystem {
             .kv
             .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+            // Online config only publishes desired IA cache settings. This
+            // periodic stats task is the sole runtime reconciler of live caps.
             if let Err(err) = mgr.refresh_disk_cache_capacity() {
-                warn!(
-                    "refresh IA disk cache capacity failed; keep the previous limit";
-                    "err" => ?err,
-                );
+                warn!("refresh IA disk cache capacity failed"; "err" => ?err);
             }
             mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
@@ -1135,6 +1204,7 @@ pub(crate) struct GlobalContext {
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
+    pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
@@ -1146,6 +1216,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) last_raft_append_success_at_millis: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
 }
 

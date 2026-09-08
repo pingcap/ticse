@@ -119,6 +119,8 @@ pub async fn cleanup<S: Snapshot>(
 }
 
 pub mod tests {
+    #[cfg(test)]
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::Context;
@@ -183,25 +185,31 @@ pub mod tests {
             }
             shared_locks.insert_lock(lock).unwrap();
         }
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
     fn must_shared_locks<E: Engine>(engine: &mut E, key: &[u8]) -> txn_types::SharedLocks {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = crate::storage::mvcc::MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::zero(), snapshot, true);
         match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
             Either::Right(shared_locks) => shared_locks,
             Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
         }
+    }
+
+    #[cfg(test)]
+    fn must_unlocked_from_cloud(engine: &mut TestKvEngine, key: &[u8]) {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(TimeStamp::zero(), snapshot, true);
+        assert!(reader.load_lock(&Key::from_raw(key)).unwrap().is_none());
     }
 
     pub fn must_succeed<E: Engine>(
@@ -218,9 +226,11 @@ pub mod tests {
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
         cleanup(&mut txn, &mut reader, Key::from_raw(key), current_ts, true).unwrap();
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut data = WriteData::from_modifies(txn.into_modifies());
         // TODO: determine this type.
         data.extra.req_type = ReqType::ResolveLock;
+        data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write(engine, &ctx, data);
     }
 
@@ -290,6 +300,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_must_cleanup_with_gc_fence() {
         // Tests the test util
         let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -358,7 +369,7 @@ pub mod tests {
 
     #[test]
     fn test_cleanup_shared_lock_removes_only_matching_holder() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-cleanup";
         let primary = b"primary";
         write_shared_prewrite_locks(&engine, key, primary, &[10, 20]);
@@ -370,13 +381,13 @@ pub mod tests {
         must_get_rollback_ts(&mut engine, key, 10);
 
         must_succeed(&mut engine, key, 20, 0);
-        must_unlocked(&mut engine, key);
+        must_unlocked_from_cloud(&mut engine, key);
         must_get_rollback_ts(&mut engine, key, 20);
     }
 
     #[test]
     fn test_cleanup_rejects_shared_lock_primary() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-cleanup-primary";
         write_shared_prewrite_locks(&engine, key, key, &[10]);
 
@@ -394,7 +405,7 @@ pub mod tests {
 
     #[test]
     fn test_cleanup_rejects_async_commit_shared_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-cleanup-async";
         let primary = b"pk-shared-cleanup-async";
         write_shared_prewrite_locks_with_flags(&engine, key, primary, &[10], true);

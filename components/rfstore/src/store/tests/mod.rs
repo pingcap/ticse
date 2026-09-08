@@ -189,6 +189,12 @@ fn new_test_raft_ctx(
     );
 
     let background_worker = tikv_util::worker::Worker::new("test-background-worker");
+    let split_check_scheduler = SplitCheckScheduler::start(
+        &background_worker,
+        "test-split-check",
+        engines.kv.clone(),
+        router.clone(),
+    );
 
     // Create schedulers for inspecting latency jitters of disk I/O operations.
     // Since under testing env, the mount path for kvengine and rfengine should
@@ -221,6 +227,7 @@ fn new_test_raft_ctx(
         pd_scheduler,
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
+        split_check_scheduler,
         read_scheduler,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
@@ -229,6 +236,7 @@ fn new_test_raft_ctx(
         destroying: HashSet::default(),
         engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
         engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+        last_raft_append_success_at_millis: Arc::new(AtomicU64::new(0)),
         busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),

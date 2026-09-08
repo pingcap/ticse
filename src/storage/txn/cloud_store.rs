@@ -398,9 +398,7 @@ impl<S: Snapshot> CloudStore<S> {
             if let Some(val) = cache.get(snap, &raw_key, start_ts, has_lock) {
                 let hit_item = if cache.is_double_check() {
                     let origin_item = snap.get(WRITE_CF, &raw_key, start_ts).await;
-                    if origin_item.version != val.version
-                        || origin_item.get_value() != val.value.chunk()
-                    {
+                    if !cached_value_is_logically_equivalent(&origin_item, &val) {
                         error!(
                             "value cache mismatch: read missing or invalid";
                             "key" => log_wrappers::Value::key(&raw_key),
@@ -636,6 +634,16 @@ fn range_error(
         lower_bound: Some(snap_start.into_encoded()),
         upper_bound: Some(snap_end.into_encoded()),
     }))
+}
+
+fn cached_value_is_logically_equivalent(
+    origin_item: &Item<'_>,
+    cached_value: &ValueCacheValue,
+) -> bool {
+    // Version zero means the authoritative read found no physical item. An empty
+    // cached tombstone has the same logical value, so only its bytes must match.
+    (origin_item.version == 0 || origin_item.version == cached_value.version)
+        && origin_item.get_value() == cached_value.value.chunk()
 }
 
 // DeltaScanner scans a key range and yields all MVCC versions of each key
@@ -1332,6 +1340,80 @@ mod tests {
 
         stats.processed_size = 40;
         assert_eq!(nextgen_scanned_bytes(&stats), 40);
+    }
+
+    #[test]
+    fn test_cached_value_logical_equivalence() {
+        struct Case {
+            name: &'static str,
+            origin: Option<(u64, &'static [u8])>,
+            cached_version: u64,
+            cached_value: &'static [u8],
+            equivalent: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "missing origin matches empty cached value",
+                origin: None,
+                cached_version: 2,
+                cached_value: b"",
+                equivalent: true,
+            },
+            Case {
+                name: "missing origin differs from nonempty cached value",
+                origin: None,
+                cached_version: 2,
+                cached_value: b"value",
+                equivalent: false,
+            },
+            Case {
+                name: "matching version and value",
+                origin: Some((2, b"value")),
+                cached_version: 2,
+                cached_value: b"value",
+                equivalent: true,
+            },
+            Case {
+                name: "different nonzero version",
+                origin: Some((2, b"value")),
+                cached_version: 3,
+                cached_value: b"value",
+                equivalent: false,
+            },
+            Case {
+                name: "different value",
+                origin: Some((2, b"value")),
+                cached_version: 2,
+                cached_value: b"other",
+                equivalent: false,
+            },
+        ];
+
+        for case in cases {
+            let origin_item = match case.origin {
+                Some((version, value)) => Item::from_cached_value(&ValueCacheValue::new(
+                    Bytes::from_static(value),
+                    1,
+                    version,
+                    Default::default(),
+                )),
+                None => Item::default(),
+            };
+            let cached_value = ValueCacheValue::new(
+                Bytes::from_static(case.cached_value),
+                1,
+                case.cached_version,
+                Default::default(),
+            );
+
+            assert_eq!(
+                cached_value_is_logically_equivalent(&origin_item, &cached_value),
+                case.equivalent,
+                "{}",
+                case.name
+            );
+        }
     }
 
     fn lock_bytes_with_type(primary: &[u8], start_ts: u64, lock_type: LockType) -> Vec<u8> {

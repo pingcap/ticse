@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -464,6 +464,19 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
     )
     .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_materialization_remote_logical_read_bytes_total",
+        "Total logical DFS payload bytes returned while materializing files by I/O type",
+        &["io_type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_READ_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_materialization_remote_read_duration_seconds",
+        "DFS read duration while materializing files by I/O type and transport result",
+        &["io_type", "result"],
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
     pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_ia_remote_read_segment_duration_seconds",
         "Histogram of IA remote segment read duration",
@@ -644,6 +657,27 @@ lazy_static! {
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
 }
 
+/// Records one high-level DFS read used to materialize a file locally.
+///
+/// `bytes` is the logical payload returned by DFS, not physical object-store
+/// traffic. A successful transport read is recorded as success even if later
+/// file validation fails.
+pub(crate) fn observe_materialization_remote_read(
+    io_type: file_system::IoType,
+    bytes: Option<usize>,
+    elapsed: Duration,
+) {
+    let result = if bytes.is_some() { "success" } else { "error" };
+    ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+        .with_label_values(&[io_type.as_str(), result])
+        .observe(elapsed.as_secs_f64());
+    if let Some(bytes) = bytes {
+        ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[io_type.as_str()])
+            .inc_by(bytes as u64);
+    }
+}
+
 // Keep compaction metrics in their own `lazy_static!` block to keep the
 // TT-muncher recursion depth within the default limit.
 lazy_static! {
@@ -816,6 +850,12 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_half_split_tables",
+        "Number of overlapping non-empty loaded WRITE SSTables examined for a half split",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
 }
