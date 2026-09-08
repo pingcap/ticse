@@ -45,8 +45,6 @@ pub enum KmsError {
     WrongMasterKey(Box<dyn error::Error + Sync + Send>),
     #[error("Empty key {0}")]
     EmptyKey(String),
-    #[error("Invalid KMS request {0}")]
-    InvalidRequest(Box<dyn error::Error + Sync + Send>),
     #[error("Kms error {0}")]
     Other(Box<dyn error::Error + Sync + Send>),
 }
@@ -65,7 +63,6 @@ impl ErrorCodeExt for KmsError {
         match self {
             KmsError::WrongMasterKey(_) => error_code::cloud::WRONG_MASTER_KEY,
             KmsError::EmptyKey(_) => error_code::cloud::INVALID_INPUT,
-            KmsError::InvalidRequest(_) => error_code::cloud::INVALID_INPUT,
             KmsError::Other(_) => error_code::cloud::UNKNOWN,
         }
     }
@@ -108,7 +105,6 @@ impl RetryError for KmsError {
         match self {
             KmsError::WrongMasterKey(_) => false,
             KmsError::EmptyKey(_) => false,
-            KmsError::InvalidRequest(_) => false,
             KmsError::Other(_) => true,
         }
     }

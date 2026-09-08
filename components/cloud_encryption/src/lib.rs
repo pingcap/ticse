@@ -251,7 +251,6 @@ impl EncryptionKeyError {
                 cloud::Error::ApiNotFound(_) => "kms_not_found",
                 cloud::Error::KmsError(KmsError::WrongMasterKey(_)) => "wrong_master_key",
                 cloud::Error::KmsError(KmsError::EmptyKey(_)) => "empty_master_key",
-                cloud::Error::KmsError(KmsError::InvalidRequest(_)) => "kms_invalid_request",
                 cloud::Error::KmsError(KmsError::Other(_)) => "kms_error",
                 cloud::Error::Other(_) | cloud::Error::Io(_) | cloud::Error::Proto(_) => "cloud",
             },
@@ -951,7 +950,8 @@ impl MasterKeyConfig {
                         &self.endpoint,
                         &self.encryption_context,
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
                     Ok(MasterKey::new_with_kms_vendor(
                         &master_key_plain_text,
                         KmsVendor::Aliyun,
@@ -2440,12 +2440,6 @@ mod tests {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
         )));
         assert!(timeout_error.is_retryable());
-
-        let invalid_request = EncryptionKeyError::Cloud(cloud::Error::KmsError(
-            KmsError::InvalidRequest(Box::new(std::io::Error::other("invalid request"))),
-        ));
-        assert!(invalid_request.is_retryable());
-        assert_eq!(invalid_request.reason_label(), "kms_invalid_request");
     }
 
     lazy_static! {
