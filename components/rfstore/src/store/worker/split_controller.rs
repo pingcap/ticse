@@ -372,8 +372,12 @@ fn should_replace_hottest_range(
     current_cpu_time: CpuTime,
     current_is_point: bool,
 ) -> bool {
-    candidate_cpu_time > current_cpu_time
-        || candidate_cpu_time == current_cpu_time && current_is_point && !candidate_is_point
+    // Region CPU still counts point gets. Fallback ranges must be splitable
+    // spans; a hotter point must not hide a cooler scan in the same Region.
+    if candidate_is_point {
+        return false;
+    }
+    current_is_point || candidate_cpu_time > current_cpu_time
 }
 
 impl AutoSplitController {
@@ -544,6 +548,9 @@ impl AutoSplitController {
                     .entry(*region_id)
                     .or_insert_with(|| CpuTime(0));
                 let candidate_is_point = is_point_span(raw_key_span.0, raw_key_span.1);
+                if candidate_is_point {
+                    return;
+                }
                 let current_is_point = region_cpu_map
                     .get(region_id)
                     .and_then(|(_, key_range)| key_range.as_ref())
@@ -1413,7 +1420,7 @@ mod tests {
         let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let no_candidate_before = LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.get();
+        let empty_hottest_before = LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.get();
         let ready_before = LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.get();
 
         for attempt in 0..hub.cfg.detect_times {
@@ -1447,8 +1454,8 @@ mod tests {
 
         assert!(hub.recorders.is_empty());
         assert_eq!(
-            LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.get(),
-            no_candidate_before + 1
+            LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.get(),
+            empty_hottest_before + 1
         );
         assert_eq!(
             LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.get(),
@@ -2088,11 +2095,17 @@ mod tests {
         assert!(!should_replace_hottest_range(
             tied_cpu, non_point, tied_cpu, non_point
         ));
-        assert!(should_replace_hottest_range(
+        assert!(!should_replace_hottest_range(
             CpuTime(101),
             point,
             tied_cpu,
             non_point,
+        ));
+        assert!(should_replace_hottest_range(
+            CpuTime(500),
+            non_point,
+            CpuTime(600),
+            point,
         ));
     }
 
@@ -2108,6 +2121,21 @@ mod tests {
         let region_cpu_map = controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
 
         assert_eq!(region_cpu_map[&RegionId(1)].1, Some(scan_range));
+    }
+
+    #[test]
+    fn test_collect_cpu_stats_hotter_point_does_not_hide_scan() {
+        let point_range = build_key_range(b"p", b"p", false);
+        let scan_range = build_key_range(b"a", b"z", false);
+        let cpu_stats = gen_cpu_stats(1, vec![point_range, scan_range.clone()], vec![600, 500]);
+        let (mut ctx, _, cpu_stats_receiver) =
+            new_auto_split_controller_ctx(vec![], vec![cpu_stats]);
+        let mut controller = AutoSplitController::default();
+
+        let region_cpu_map = controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+
+        assert_eq!(region_cpu_map[&RegionId(1)].1, Some(scan_range));
+        assert!(region_cpu_map[&RegionId(1)].0.0 > 0.0);
     }
 
     #[test]

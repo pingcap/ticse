@@ -1140,8 +1140,9 @@ Flow stats reporting.
 - CPU-range fallback candidates are routed through the current peer FSM after
   the PD Region refresh. Exact non-empty point ranges remain in CPU accounting,
   but the controller excludes them from split fallback and continues with the
-  next hottest non-point range. When point and non-point ranges in one Region
-  have equal CPU, the non-point range wins the tie. The raw tuple cannot
+  next hottest non-point range. Region CPU still sums every request; the
+  fallback span is chosen only among non-point ranges so a hotter point get
+  cannot hide a cooler scan in the same Region. The raw tuple cannot
   distinguish an API v1 empty-key point from a fully unbounded scan;
   `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
   this fallback guarantee. The peer rejects other point ranges again, then
