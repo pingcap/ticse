@@ -25,9 +25,8 @@ pub fn write_receiver(
     let content_length = req.get_content_length();
     let storage = create_storage_no_client(storage_backend).context("create storage")?;
     let file_path = file_name_for_write(storage.name(), object_name);
-    let reader = runtime
-        .enter(|| block_on(open_file_as_async_read(file_path)))
-        .context("open file")?;
+    let _guard = runtime.enter();
+    let reader = block_on(open_file_as_async_read(file_path)).context("open file")?;
     storage
         .write(object_name, reader, content_length)
         .context("storage write")
@@ -41,14 +40,13 @@ pub fn restore_receiver(
     let storage_backend = req.get_storage_backend();
     let file_name = std::path::PathBuf::from(req.get_restore_name());
     let expected_length = req.get_content_length();
-    runtime.enter(|| {
-        block_on(restore_inner(
-            storage_backend,
-            object_name,
-            file_name,
-            expected_length,
-        ))
-    })
+    let _guard = runtime.enter();
+    block_on(restore_inner(
+        storage_backend,
+        object_name,
+        file_name,
+        expected_length,
+    ))
 }
 
 pub async fn restore_inner(
