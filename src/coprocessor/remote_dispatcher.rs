@@ -786,7 +786,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.keyspace_id, 0)
+        .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
         return 0;
@@ -809,7 +809,7 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.keyspace_id, 0)
+        .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
         return 0;
@@ -907,7 +907,7 @@ impl RemoteThenLocalFallbackDagHandler {
             local,
             Some(admission.cpu_token_handle.clone()),
             cpu_metrics_ctx.resource_debug,
-            cpu_metrics_ctx.keyspace_id,
+            cpu_metrics_ctx.get_keyspace_id(),
             cpu_metrics_ctx.region_id,
         );
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
@@ -915,7 +915,7 @@ impl RemoteThenLocalFallbackDagHandler {
             None,
             runtime_check_handle,
             cpu_metrics_ctx.resource_debug,
-            cpu_metrics_ctx.keyspace_id,
+            cpu_metrics_ctx.get_keyspace_id(),
             cpu_metrics_ctx.region_id,
         )
         .await?;
