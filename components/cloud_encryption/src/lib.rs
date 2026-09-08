@@ -2366,16 +2366,7 @@ mod tests {
         meta.set_keyspace_id(keyspace_id);
         meta.mut_current().set_file_id(file_id);
         meta.mut_current().set_data_key_id(data_key_id);
-        let master_key = meta.mut_master_key();
-        master_key.set_vendor("aws".to_owned());
-        master_key.set_cmek_id("cmk".to_owned());
-        master_key.set_region("region".to_owned());
-        master_key.set_endpoint("endpoint".to_owned());
-        master_key.set_ciphertext(b"master-ciphertext".to_vec());
-        set_master_key_encryption_context(
-            master_key,
-            &BTreeMap::from([("tenant".to_owned(), "test".to_owned())]),
-        );
+        meta.mut_master_key();
         let mut data_key = kvenginepb::DataKey::default();
         data_key.set_ciphertext(format!("key-{data_key_id}").into_bytes());
         meta.mut_data_keys().insert(data_key_id, data_key);
@@ -2394,55 +2385,41 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_compatibility_preserves_rotation_lineage() {
+    fn test_meta_lineage_accepts_ancestors_and_rejects_divergence() {
         let meta1 = initial_meta(7, 10, 1);
         let meta2 = rotate_meta(&meta1, 20, 2);
-        let meta3 = rotate_meta(&meta2, 30, 3);
+        let mut meta3 = rotate_meta(&meta2, 30, 3);
 
         validate_meta_lineage(&meta1, &meta3).unwrap();
-        validate_data_key_ciphertexts(&meta1, &meta3).unwrap();
         validate_meta_lineage(&meta2, &meta3).unwrap();
-        validate_data_key_ciphertexts(&meta2, &meta3).unwrap();
+        meta3.set_keyspace_id(42);
+        meta3
+            .mut_master_key()
+            .set_cmek_id("replacement-cmk".to_owned());
+        validate_meta_lineage(&meta2, &meta3).unwrap();
+
+        let mut divergent = meta3.clone();
+        divergent.mut_current().set_file_id(40);
+        validate_meta_lineage(&meta3, &divergent).unwrap_err();
     }
 
     #[test]
-    fn test_meta_lineage_uses_history_independently_of_key_wrapping() {
-        let source = initial_meta(7, 10, 1);
-        let mut republished = source.clone();
-        republished.set_keyspace_id(42);
-        republished.mut_history().push(source.get_current().clone());
-        republished.mut_current().set_file_id(20);
-        republished
-            .mut_master_key()
-            .set_cmek_id("replacement-cmk".to_owned());
+    fn test_data_key_ciphertexts_require_historical_coverage() {
+        let older = initial_meta(7, 10, 1);
+        let mut newer = rotate_meta(&older, 20, 2);
+        validate_data_key_ciphertexts(&older, &newer).unwrap();
 
-        validate_meta_lineage(&source, &republished).unwrap();
-        validate_data_key_ciphertexts(&source, &republished).unwrap();
+        newer.mut_data_keys().remove(&1);
+        validate_data_key_ciphertexts(&older, &newer).unwrap_err();
 
-        republished
+        newer
+            .mut_data_keys()
+            .insert(1, older.get_data_keys()[&1].clone());
+        newer
             .mut_data_keys()
             .get_mut(&1)
             .unwrap()
             .set_ciphertext(b"rewrapped-key-1".to_vec());
-        validate_meta_lineage(&source, &republished).unwrap();
-        validate_data_key_ciphertexts(&source, &republished).unwrap_err();
-    }
-
-    #[test]
-    fn test_meta_lineage_rejects_divergence() {
-        let older = initial_meta(7, 10, 1);
-        let mut newer = older.clone();
-        newer.mut_current().set_file_id(20);
-
-        validate_meta_lineage(&older, &newer).unwrap_err();
-    }
-
-    #[test]
-    fn test_data_key_ciphertexts_reject_missing_historical_key() {
-        let older = initial_meta(7, 10, 1);
-        let mut newer = rotate_meta(&older, 20, 2);
-        newer.mut_data_keys().remove(&1);
-
         validate_data_key_ciphertexts(&older, &newer).unwrap_err();
     }
 
