@@ -8236,9 +8236,7 @@ mod tests {
     //   * proto: https://github.com/pingcap/kvproto/blob/master/proto/kvrpcpb.proto,
     //     enum APIVersion.
     #[test]
-    fn test_check_api_version() {
-        use error_code::storage::*;
-
+    fn test_reject_api_v3_storage_request() {
         for storage_version in [
             ApiVersion::V1,
             ApiVersion::V1ttl,
@@ -8255,6 +8253,11 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_check_api_version() {
+        use error_code::storage::*;
 
         const TIDB_KEY_CASE: &[u8] = b"t_a";
         const TXN_KEY_CASE: &[u8] = b"x\0a";
