@@ -558,13 +558,13 @@ pub fn archive_cluster_backup(
                     return Err(Error::PdError(e));
                 }
                 Ok(keyspace_meta) => {
-                    if keyspace_meta.id > 0 {
+                    if keyspace_meta.get_id() > 0 {
                         info!(
                             "get keyspace id by name";
                             "keyspace_name" => keyspace_name,
-                            "keyspace_id" => keyspace_meta.id,
+                            "keyspace_id" => keyspace_meta.get_id(),
                         );
-                        skip_keyspace_ids.insert(keyspace_meta.id);
+                        skip_keyspace_ids.insert(keyspace_meta.get_id());
                     }
                 }
             }
