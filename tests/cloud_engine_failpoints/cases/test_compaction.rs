@@ -6,12 +6,9 @@ use std::{thread, time::Duration};
 use futures::executor::block_on;
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, must_wait};
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    defer,
-};
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use super::{i_to_key, i_to_keyspace_key, i_to_val};
+use super::{FailpointGuard, i_to_key, i_to_keyspace_key, i_to_val};
 use crate::cases::alloc_node_id;
 
 #[test]
@@ -87,6 +84,9 @@ fn test_resume_failed_compaction() {
 // is set, then drops once it is removed.
 #[test]
 fn test_resume_failed_file_gc_compaction() {
+    // Keep normal disk space independent of the host, including after recovery.
+    let _disk_space =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -159,6 +159,9 @@ fn test_resume_failed_file_gc_compaction() {
 // file-GC off permanently.
 #[test]
 fn test_file_gc_skipped_on_critical_low_space() {
+    // Keep normal disk space independent of the host, including after recovery.
+    let _disk_space =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -186,9 +189,7 @@ fn test_file_gc_skipped_on_critical_low_space() {
     assert!(tombs_before > 0);
 
     // Force the disk to read as critically low so the tick bails at the gate.
-    let low_space_fp = "engine_is_critical_low_space";
-    fail::cfg(low_space_fp, "return").unwrap();
-    defer!(fail::remove(low_space_fp));
+    fail::cfg("mock_disk_space_stats", "return(1000000000,10000000)").unwrap();
     let skip_count = || {
         kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
             .with_label_values(&["critical_low_space"])
@@ -216,7 +217,7 @@ fn test_file_gc_skipped_on_critical_low_space() {
     );
 
     // Once space recovers, the tick resumes and reclaims the tombstones.
-    fail::remove(low_space_fp);
+    fail::cfg("mock_disk_space_stats", "return(1000000000,500000000)").unwrap();
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
         60,
