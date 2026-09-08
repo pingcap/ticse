@@ -20,10 +20,12 @@ git status --short
 test -f scripts/docker-compose/docker-compose.yml
 test -f scripts/docker-compose/README.md
 docker compose version || docker --version
-export COMPOSE_PROJECT_NAME="tikv-$(id -u)-$(git rev-parse --show-toplevel | sha256sum | cut -c1-12)"
+compose_ref=$(git symbolic-ref --quiet --short HEAD || git rev-parse --short HEAD)
+compose_ref=$(printf '%s' "$compose_ref" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g' | cut -c1-80)
+export COMPOSE_PROJECT_NAME="tikv-$(id -u)-${compose_ref}"
 ```
 
-Keep this user-and-checkout-specific project name set for all compose commands. The stack publishes no host ports; run clients inside its network.
+Keep this project name set for all compose commands. It stays stable as commits advance on the same branch. The stack publishes no host ports; run clients inside its network.
 
 If `docker compose` is backed by rootless Podman, expect possible cgroups-v1 warnings and stricter container-name conflicts during partial recreates. Treat resource-limit warnings as runtime-enforcement warnings, not compose syntax failures.
 

@@ -5,12 +5,14 @@ This directory starts a local non-TLS TiDB NextGen cluster with one PD, three Ti
 ## Start
 
 ```bash
-export COMPOSE_PROJECT_NAME="tikv-$(id -u)-$(git rev-parse --show-toplevel | sha256sum | cut -c1-12)"
+compose_ref=$(git symbolic-ref --quiet --short HEAD || git rev-parse --short HEAD)
+compose_ref=$(printf '%s' "$compose_ref" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g' | cut -c1-80)
+export COMPOSE_PROJECT_NAME="tikv-$(id -u)-${compose_ref}"
 cd scripts/docker-compose
 docker compose up -d
 ```
 
-Keep `COMPOSE_PROJECT_NAME` set for all commands below. It isolates containers, networks, and volumes by Unix user and checkout. No ports are published to the host.
+Keep `COMPOSE_PROJECT_NAME` set for all commands below. It groups containers, networks, and volumes by Unix user and branch, so commits on that branch reuse the cluster. No ports are published to the host.
 
 ## Resource Limits
 
