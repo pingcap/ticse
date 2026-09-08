@@ -26,16 +26,17 @@ pub fn write_sender(
         // But as a positive it gets the backup data out of the DB the fastest
         // Currently this waits for the file to be completely written before sending to
         // storage
-        let _guard = runtime.enter();
-        block_on(async {
-            let msg = |action: &str| format!("{} file {:?}", action, &file_path);
-            let f = tokio::fs::File::create(file_path.clone())
-                .await
-                .context(msg("create"))?;
-            let mut writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(Box::pin(f.compat()));
-            futures_util::io::copy(reader, &mut writer)
-                .await
-                .context(msg("copy"))
+        runtime.enter(|| {
+            block_on(async {
+                let msg = |action: &str| format!("{} file {:?}", action, &file_path);
+                let f = tokio::fs::File::create(file_path.clone())
+                    .await
+                    .context(msg("create"))?;
+                let mut writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(Box::pin(f.compat()));
+                futures_util::io::copy(reader, &mut writer)
+                    .await
+                    .context(msg("copy"))
+            })
         })?;
         let mut req = proto::ExternalStorageWriteRequest::default();
         req.set_object_name(name.to_string());
