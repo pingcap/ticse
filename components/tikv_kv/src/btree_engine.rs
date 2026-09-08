@@ -385,6 +385,7 @@ impl BTreeEngineSnapshot {
         let (engine, apply_tx) = match self.inner_engine.api_version {
             ApiVersion::V1 | ApiVersion::V1ttl => new_test_engine(),
             ApiVersion::V2 => new_test_engine_api_v2(),
+            ApiVersion::V3 => panic!("API V3 is not supported by the test engine"),
         };
         let mut batch = WriteBatch::default();
         batch.reset(1);
