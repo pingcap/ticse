@@ -1159,16 +1159,20 @@ Flow stats reporting.
   store-wide single-flight scheduler drops new attempts while one is pending or
   running. The result returns through the current peer FSM for leader, epoch,
   Region-bound, and split-precondition validation. A recorded range that no
-  longer overlaps the current Region, incomplete SST metadata, and index errors
-  produce no candidate. Analyze and checksum requests carry no ranges in their
-  resource-metering tags, and the load-split CPU collector ignores records
+  longer overlaps the current Region, or incomplete SST metadata, produces no
+  in-span SST key; index-load errors are counted on
+  `kv_engine_half_split_index_error` and the check still continues (later SST
+  or last-resort bucket). `tikv_load_base_split_event{type=fallback_index_error}`
+  is unused for this path. Analyze and checksum requests carry no ranges in
+  their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
-  (default 0.4). It does not use CSE keyspace read CPU quota (`max_read_cpu_ratio`).
-  A store whose reads are quota-capped can stay below that line, so CPU fallback
-  may never trigger while QPS/byte split still can. Whether quota-limited load
-  should split is a product choice, not a threshold tweak.
+  (default 0.4). It does not use the effective global read CPU budget
+  (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
+  that line, so CPU fallback may never trigger while QPS/byte split still can.
+  Whether quota-limited load should split is a product choice, not a threshold
+  tweak.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

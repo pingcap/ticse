@@ -170,6 +170,9 @@ impl Runnable for Runner {
                         }
                     },
                     Err(err) => {
+                        // Index-load failures inside `approx_split` are counted by
+                        // `kv_engine_half_split_index_error` and no longer return
+                        // Err, so last-resort bucket fallback can still run.
                         warn!(
                             "failed to load SST index for half split";
                             "region_id" => region_id,

@@ -4959,6 +4959,8 @@ mod tests {
         assert_eq!(decision, BucketSplitDecision::SplitKey(encode_bytes(b"f")));
     }
 
+    // When `approx_split` returns Ok(None) (no in-span SST/block, including
+    // after index-load errors), split_check uses this last-resort bucket key.
     #[test]
     fn test_decide_bucket_split_falls_back_for_narrow_range() {
         let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());

@@ -2388,6 +2388,7 @@ fn test_approx_split_checks_smaller_sst_when_largest_has_no_in_span_block() {
     }
 }
 
+// Ok(None) is what lets split_check take the last-resort Region bucket key.
 #[test]
 fn test_approx_split_returns_none_when_no_in_span_block() {
     ::test_util::init_log_for_test();

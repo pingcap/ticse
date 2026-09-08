@@ -826,7 +826,7 @@ lazy_static! {
     .unwrap();
     pub static ref HALF_SPLIT_INDEX_ERROR: IntCounter = register_int_counter!(
         "kv_engine_half_split_index_error",
-        "WRITE SST current-index loads that failed during a half split. The check continues with other overlapping tables and may still return no key.",
+        "Half-split checks that failed to load at least one WRITE SST current index. Replaces tikv_load_base_split_event{type=fallback_index_error} for this path. The check continues with other overlapping tables and may still return a key or Ok(None) for bucket fallback.",
     )
     .unwrap();
 }

@@ -1207,16 +1207,7 @@ impl Shard {
         for table in &tables {
             match Self::in_span_block_key(table, range) {
                 Ok(Some(inner)) => {
-                    if index_errors > 0 {
-                        HALF_SPLIT_INDEX_ERROR.inc_by(index_errors);
-                        warn!(
-                            "failed to load SST index for half split";
-                            "shard_id" => self.id,
-                            "error_count" => index_errors,
-                            "last_table_id" => last_index_err.as_ref().map(|(id, _)| *id),
-                            "last_err" => ?last_index_err.as_ref().map(|(_, e)| e),
-                        );
-                    }
+                    Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
                     let outer_key = self.to_outer_key(inner.as_ref());
                     return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
                 }
@@ -1229,17 +1220,26 @@ impl Shard {
                 }
             }
         }
-        if index_errors > 0 {
-            HALF_SPLIT_INDEX_ERROR.inc_by(index_errors);
-            warn!(
-                "failed to load SST index for half split";
-                "shard_id" => self.id,
-                "error_count" => index_errors,
-                "last_table_id" => last_index_err.as_ref().map(|(id, _)| *id),
-                "last_err" => ?last_index_err.as_ref().map(|(_, e)| e),
-            );
-        }
+        Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
         Ok(None)
+    }
+
+    fn report_half_split_index_errors(
+        shard_id: u64,
+        index_errors: u64,
+        last_index_err: &Option<(u64, crate::Error)>,
+    ) {
+        if index_errors == 0 {
+            return;
+        }
+        HALF_SPLIT_INDEX_ERROR.inc();
+        warn!(
+            "failed to load SST index for half split";
+            "shard_id" => shard_id,
+            "error_count" => index_errors,
+            "last_table_id" => last_index_err.as_ref().map(|(id, _)| *id),
+            "last_err" => ?last_index_err.as_ref().map(|(_, e)| e),
+        );
     }
 
     /// Picks a block start strictly inside `range`. `seek_block` can return a
