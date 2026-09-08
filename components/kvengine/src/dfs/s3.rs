@@ -591,7 +591,8 @@ impl S3FsCore {
         self.provider == CloudProvider::Volcengine
     }
 
-    fn is_on_gcs(&self) -> bool {
+    /// Returns whether this filesystem uses the GCS XML API.
+    pub fn is_on_gcs(&self) -> bool {
         self.provider == CloudProvider::Gcs
     }
 
@@ -1320,6 +1321,89 @@ impl S3FsCore {
                 }
             }
             return Err(err.into());
+        }
+    }
+
+    /// Deletes an expired GCS deletion marker only if its generation and
+    /// metadata are unchanged. Returns false for live, recent, missing, or
+    /// changed objects. The caller must establish that the object is unused
+    /// and supply the cutoff for its retention policy. Unconditional
+    /// permanent removal stays forbidden.
+    pub async fn remove_expired_gcs_object(
+        &self,
+        key: &str,
+        expires_before: chrono::DateTime<chrono::Utc>,
+    ) -> crate::dfs::Result<bool> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if !self.is_on_gcs() {
+            return Err(Error::Other(
+                "conditional GCS removal requires a GCS endpoint".into(),
+            ));
+        }
+        let headers = match self.head_object(key.to_owned(), key.to_owned()).await {
+            Ok(headers) => headers,
+            Err(Error::NoSuchKey(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if !headers
+            .get(GCS_DELETED_METADATA_HEADER)
+            .or_else(|| headers.get(S3_DELETED_METADATA_HEADER))
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        {
+            return Ok(false);
+        }
+        let modified = headers
+            .get("Last-Modified")
+            .ok_or_else(|| Error::Other("GCS GC response has no Last-Modified".into()))?;
+        let modified = chrono::DateTime::parse_from_rfc2822(modified)
+            .map_err(|err| Error::Other(format!("invalid GCS GC Last-Modified: {err}")))?;
+        if modified >= expires_before {
+            return Ok(false);
+        }
+        let mut req = self.new_request("DELETE", key);
+        // Both conditions are needed: metageneration can repeat after a rewrite.
+        // A retain between HEAD and DELETE must invalidate this request.
+        for (header, condition) in [
+            ("x-goog-generation", "x-goog-if-generation-match"),
+            ("x-goog-metageneration", "x-goog-if-metageneration-match"),
+        ] {
+            let version = headers
+                .get(header)
+                .ok_or_else(|| Error::Other(format!("GCS GC response has no {header}")))?;
+            if version
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .is_none()
+            {
+                return Err(Error::Other(format!("invalid GCS GC {header}")));
+            }
+            req.add_header(condition, version);
+        }
+        let start = Instant::now_coarse();
+        match self.dispatch(req, RusotoError::<()>::Unknown).await {
+            Ok(_) => {
+                let file_type = MetricsFileType::from(get_file_type_from_key(key));
+                KVENGINE_DFS_REQUEST_COUNTER.delete.get(file_type).inc();
+                KVENGINE_DFS_LATENCY
+                    .delete
+                    .get(file_type)
+                    .observe(start.saturating_elapsed().as_secs_f64());
+                Ok(true)
+            }
+            Err(RusotoError::Unknown(resp))
+                if resp.status == StatusCode::NOT_FOUND
+                    || resp.status == StatusCode::PRECONDITION_FAILED =>
+            {
+                Ok(false)
+            }
+            // Leave failures for the next GC sweep; never refresh the version
+            // conditions and retry an object that may have been retained.
+            Err(err) => Err(Error::S3(format!(
+                "conditional GCS removal of {key}: {err:?}"
+            ))),
         }
     }
 
@@ -3648,6 +3732,99 @@ mod tests {
                 .block_on(core.is_removed("prefix/key"))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn test_gcs_gc_deletes_only_expired_unchanged_markers() {
+        let cutoff = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for (deleted, modified, delete_status, expected) in [
+            ("true", "Wed, 01 Jan 2025 00:00:00 GMT", Some(204), true),
+            ("true", "Wed, 01 Jan 2025 00:00:00 GMT", Some(412), false),
+            ("true", "Wed, 01 Jan 2025 00:00:00 GMT", Some(404), false),
+            ("false", "Wed, 01 Jan 2025 00:00:00 GMT", None, false),
+            ("true", "Fri, 02 Jan 2026 00:00:00 GMT", None, false),
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let head_requests = requests.clone();
+            let head = MockRequestDispatcher::with_status(200)
+                .with_header("x-goog-meta-deleted", deleted)
+                .with_header("Last-Modified", modified)
+                .with_header("x-goog-generation", "123")
+                .with_header("x-goog-metageneration", "4")
+                .with_request_checker(move |req| {
+                    assert_eq!(req.method, "HEAD");
+                    head_requests.fetch_add(1, Ordering::SeqCst);
+                });
+            let mut responses = vec![head];
+            if let Some(status) = delete_status {
+                let delete_requests = requests.clone();
+                responses.push(
+                    MockRequestDispatcher::with_status(status).with_request_checker(move |req| {
+                        assert_eq!(req.method, "DELETE");
+                        assert_eq!(req.headers()["x-goog-if-generation-match"][0], b"123");
+                        assert_eq!(req.headers()["x-goog-if-metageneration-match"][0], b"4");
+                        delete_requests.fetch_add(1, Ordering::SeqCst);
+                    }),
+                );
+            }
+            let core = S3FsCore::new_with_s3_client(
+                rusoto_core::Client::new_with(
+                    MockCredentialsProvider,
+                    rusoto_mock::MultipleMockRequestDispatcher::new(responses),
+                ),
+                "https://storage.googleapis.com".into(),
+                "auto".into(),
+                "bucket".into(),
+                "prefix".into(),
+                ConnOptions::default(),
+                false,
+            );
+            let result = core
+                .runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.remove_expired_gcs_object("prefix/key", cutoff))
+                .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                if delete_status.is_some() { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn test_gcs_gc_fails_closed_without_generation_and_in_read_only_mode() {
+        let core = S3FsCore::new_with_s3_client(
+            rusoto_core::Client::new_with(
+                MockCredentialsProvider,
+                MockRequestDispatcher::with_status(200)
+                    .with_header("x-goog-meta-deleted", "true")
+                    .with_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT"),
+            ),
+            "https://storage.googleapis.com".into(),
+            "auto".into(),
+            "bucket".into(),
+            "prefix".into(),
+            ConnOptions::default(),
+            false,
+        );
+        let runtime = core.runtime.as_ref().unwrap();
+        let err = runtime
+            .block_on(core.remove_expired_gcs_object("key", chrono::Utc::now()))
+            .unwrap_err();
+        assert!(matches!(err, Error::Other(message) if message.contains("x-goog-generation")));
+        let mut core = core;
+        core.read_only = true;
+        assert!(matches!(
+            core.runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.remove_expired_gcs_object("key", chrono::Utc::now())),
+            Err(Error::ReadOnly)
+        ));
     }
 
     #[test]

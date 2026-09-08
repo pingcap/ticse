@@ -287,6 +287,25 @@ impl GcsS3CredentialsProvider {
             ));
         }
 
+        initialize_hmac_credentials(
+            || self.impersonated_access_token(),
+            |token| async move {
+                let (parts, body) = self
+                    .send(build_create_hmac_key_request(
+                        &token,
+                        &self.project_id,
+                        &self.service_account_email,
+                    )?)
+                    .await?;
+                let credentials = parse_hmac_key_response(parts.status, &body)?;
+                tokio::time::sleep(HMAC_PROPAGATION_DELAY).await;
+                Ok(credentials)
+            },
+        )
+        .await
+    }
+
+    async fn impersonated_access_token(&self) -> Result<String, CredentialsError> {
         let source_token = self.source_access_token().await?;
         let (parts, body) = self
             .send(build_impersonation_request(
@@ -304,17 +323,34 @@ impl GcsS3CredentialsProvider {
         let token: ImpersonationResponse = serde_json::from_slice(&body)
             .map_err(|e| CredentialsError::new(format!("parse impersonation response: {e}")))?;
 
-        let (parts, body) = self
-            .send(build_create_hmac_key_request(
-                &token.access_token,
-                &self.project_id,
-                &self.service_account_email,
-            )?)
-            .await?;
-        let credentials = parse_hmac_key_response(parts.status, &body)?;
-        tokio::time::sleep(HMAC_PROPAGATION_DELAY).await;
-        Ok(credentials)
+        Ok(token.access_token)
     }
+}
+
+// Keep token preparation separate from the non-idempotent HMAC create call.
+async fn initialize_hmac_credentials<P, PF, C, CF>(
+    mut prepare: P,
+    create: C,
+) -> Result<AwsCredentials, CredentialsError>
+where
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = Result<String, CredentialsError>>,
+    C: FnOnce(String) -> CF,
+    CF: std::future::Future<Output = Result<AwsCredentials, CredentialsError>>,
+{
+    let mut delay = Duration::from_secs(1);
+    let token = loop {
+        match prepare().await {
+            Ok(token) => break token,
+            Err(err) => {
+                warn!("retry GCS credential preparation"; "err" => %err,
+                    "retry_after_secs" => delay.as_secs());
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        }
+    };
+    create(token).await
 }
 
 #[async_trait]
@@ -325,7 +361,7 @@ impl ProvideAwsCredentials for GcsS3CredentialsProvider {
             let provider = self.clone();
             let guard = CredentialTaskGuard::new(provider.state.clone());
             tokio::spawn(async move {
-                // Never retry automatically: a timed-out create call may have created a key
+                // Never repeat HMAC creation: a timed-out call may have created a key
                 // whose secret cannot be retrieved again.
                 let result = provider
                     .create_credentials()
@@ -1007,6 +1043,48 @@ mod tests {
             &Config::default(bucket).url().unwrap().to_string(),
             "http://endpoint.com/bucket/backup%2002/prefix/"
         );
+    }
+
+    #[tokio::test]
+    async fn test_gcs_s3_retries_preparation_before_creating_one_key() {
+        let prepares = std::sync::atomic::AtomicUsize::new(0);
+        let creates = std::sync::atomic::AtomicUsize::new(0);
+        let credentials = initialize_hmac_credentials(
+            || {
+                let attempt = prepares.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(if attempt < 2 {
+                    Err(CredentialsError::new("temporary token service failure"))
+                } else {
+                    Ok("impersonated-token".to_owned())
+                })
+            },
+            |token| {
+                assert_eq!(token, "impersonated-token");
+                creates.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(AwsCredentials::new("id", "secret", None, None)))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(credentials.aws_access_key_id(), "id");
+        assert_eq!(prepares.load(Ordering::SeqCst), 3);
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_gcs_s3_never_retries_ambiguous_key_creation() {
+        let creates = std::sync::atomic::AtomicUsize::new(0);
+        let err = initialize_hmac_credentials(
+            || std::future::ready(Ok("token".to_owned())),
+            |_| {
+                creates.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(CredentialsError::new("create response lost")))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "create response lost");
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
     }
 
     #[test]
