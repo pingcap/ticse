@@ -1145,7 +1145,9 @@ Flow stats reporting.
   cannot hide a cooler scan in the same Region. The chosen scan span must
   itself meet the Region CPU-busy ratio against Unified Read Pool usage, so a
   10ms scan cannot consume the fallback slot when 990ms of point CPU made the
-  Region look busy. The raw tuple cannot
+  Region look busy. Each detect round replaces or clears the stored scan span
+  and its CPU together, so a vanished scan cannot be dispatched from a stale
+  recorder. The raw tuple cannot
   distinguish an API v1 empty-key point from a fully unbounded scan;
   `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
   this fallback guarantee. The peer rejects other point ranges again, then

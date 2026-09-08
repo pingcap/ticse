@@ -301,9 +301,13 @@ impl Recorder {
         self.cpu_usage = cpu_usage;
     }
 
-    fn update_hottest_key_range(&mut self, key_range: KeyRange, cpu_usage: CpuUsage) {
-        self.hottest_key_range = Some(key_range);
-        self.hottest_key_range_cpu_usage = cpu_usage;
+    fn update_hottest_key_range(&mut self, key_range: Option<KeyRange>, cpu_usage: CpuUsage) {
+        self.hottest_key_range = key_range;
+        self.hottest_key_range_cpu_usage = if self.hottest_key_range.is_some() {
+            cpu_usage
+        } else {
+            CpuUsage(0.0)
+        };
     }
 
     fn is_ready(&self) -> bool {
@@ -734,9 +738,7 @@ impl AutoSplitController {
                 .entry(region_id)
                 .or_insert_with(|| Recorder::new(detect_times));
             recorder.update_cpu_usage(cpu_usage);
-            if let Some(hottest_key_range) = hottest_key_range {
-                recorder.update_hottest_key_range(hottest_key_range, hottest_span_cpu);
-            }
+            recorder.update_hottest_key_range(hottest_key_range, hottest_span_cpu);
 
             let key_ranges = sample(
                 self.cfg.sample_num,
@@ -805,7 +807,7 @@ impl AutoSplitController {
                             LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
                             None
                         }
-                        Some(key_range)
+                        Some(_)
                             if !self.is_region_busy(
                                 unified_read_pool_thread_usage,
                                 recorder.hottest_key_range_cpu_usage,
@@ -2231,6 +2233,58 @@ mod tests {
         assert_eq!(
             LOAD_BASE_SPLIT_EVENT.cpu_fallback_region_not_busy.get(),
             not_busy_before + 1
+        );
+    }
+
+    #[test]
+    fn test_cpu_fallback_clears_stale_scan_when_only_points_remain() {
+        let point_range = build_key_range(b"p", b"p", false);
+        let scan_range = build_key_range(b"a", b"z", false);
+        let mixed_read = vec![gen_read_stats(
+            1,
+            vec![point_range.clone(), scan_range.clone()],
+        )];
+        let mixed_cpu = vec![gen_cpu_stats(
+            1,
+            vec![point_range.clone(), scan_range],
+            vec![600, 500],
+        )];
+        let point_read = vec![gen_read_stats(1, vec![point_range.clone()])];
+        let point_cpu = vec![gen_cpu_stats(1, vec![point_range], vec![990])];
+
+        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
+        hub.cfg.enable_load_based_split = true;
+        hub.cfg.qps_threshold = usize::MAX;
+        hub.cfg.byte_threshold = usize::MAX;
+        hub.cfg.sample_threshold = 0;
+
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let empty_hottest_before = LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.get();
+        let mut last = Vec::new();
+        for attempt in 0..hub.cfg.detect_times {
+            let (read_stats, cpu_stats) = if attempt + 1 < hub.cfg.detect_times {
+                (mixed_read.clone(), mixed_cpu.clone())
+            } else {
+                (point_read.clone(), point_cpu.clone())
+            };
+            let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
+                new_auto_split_controller_ctx(read_stats, cpu_stats);
+            let (_, split_infos) = hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_stats_receiver,
+                &cpu_stats_receiver,
+                &SplitValidator::new(),
+                ThreadUsage(0.0),
+                ThreadUsage(1.0),
+            );
+            last = split_infos;
+        }
+        assert!(last.is_empty());
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.get(),
+            empty_hottest_before + 1
         );
     }
 
