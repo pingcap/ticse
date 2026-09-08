@@ -1328,14 +1328,20 @@ impl ServerCluster {
             let schema_file_id = pd_client.alloc_id().unwrap();
 
             let fs = self.get_dfs().unwrap();
-            let _enter = fs.get_runtime().enter();
-            fs.create(
-                schema_file_id,
-                schema_data.clone(),
-                dfs::Options::default().with_type(FileType::Schema),
-            )
-            .await
-            .unwrap();
+            let runtime = fs.get_runtime().handle().clone();
+            let create_data = schema_data.clone();
+            runtime
+                .spawn(async move {
+                    fs.create(
+                        schema_file_id,
+                        create_data,
+                        dfs::Options::default().with_type(FileType::Schema),
+                    )
+                    .await
+                })
+                .await
+                .unwrap()
+                .unwrap();
             let schema_file =
                 SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
             let stores = pd_client.get_all_stores(true).unwrap();

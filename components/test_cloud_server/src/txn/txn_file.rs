@@ -110,8 +110,13 @@ impl TxnFileHelper {
 
         let path = format!("txn_chunk?keyspace_id={keyspace_id}");
         let data = buf.freeze();
-        let _enter = self.runtime.enter(); // For hyper.
-        let resp = self.cli.request(path, Method::POST, Some(data)).await?;
+        // Spawn on the hyper runtime: the request needs its I/O driver, and
+        // holding an enter guard across the await is unsafe (issue #5797).
+        let cli = self.cli.clone();
+        let resp = self
+            .runtime
+            .spawn(async move { cli.request(path, Method::POST, Some(data)).await })
+            .await??;
         let resp: CreateTxnChunkResp = serde_json::from_slice(&resp)?;
         Ok(resp.chunk_id)
     }
