@@ -117,6 +117,24 @@ impl SkipList {
         }
     }
 
+    /// Creates a forward iterator optimized for flushing a sealed memtable.
+    ///
+    /// Arena already borrows from immutable arena storage, while Crossbeam uses
+    /// its dedicated refcount-free version-chain iterator.
+    pub fn new_flush_iterator(&self) -> Box<dyn crate::table::Iterator + '_> {
+        match &self.inner {
+            SkipListInner::Arena(list) => Box::new(list.new_iterator(false)),
+            SkipListInner::Crossbeam(list) => Box::new(list.new_flush_iterator()),
+        }
+    }
+
+    /// Permanently marks the backing map immutable. Arena needs no transition.
+    pub(crate) fn seal(&self) {
+        if let SkipListInner::Crossbeam(list) = &self.inner {
+            list.seal();
+        }
+    }
+
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         match &self.inner {
             SkipListInner::Arena(list) => list.has_over_bound_data(start, end),
