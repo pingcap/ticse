@@ -38,7 +38,7 @@ use crate::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
             SegmentHandle, TableMetaInfo,
         },
-        util::{LocalStore, new_local_store},
+        util::{IaCapacity, LocalStore, new_local_store},
     },
     metrics::{
         ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
@@ -61,6 +61,7 @@ const CACHE_CAPACITY_RATIO_SCALE: u128 = 1_000_000_000_000_000;
 pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
+const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10;
 
 /// Return the dynamic small-queue capacity floor for the given segment size.
 #[inline]
@@ -220,12 +221,8 @@ pub struct QueueOptions {
 
 #[derive(Default, Clone, Debug)]
 pub struct IaManagerOptions {
-    pub small_queue: QueueOptions,
-    pub main_queue: QueueOptions,
-    /// Original disk limit for disk-backed capacity configurations.
-    pub configured_disk_cap: Option<AbsoluteOrPercentSize>,
-    /// Physical disk total used to resolve a percentage limit at startup.
-    pub initial_disk_total_capacity: Option<u64>,
+    /// Original capacity configuration, resolved when the manager is created.
+    pub capacity: IaCapacity,
     pub segment_size: i64,
 
     /// The minimum interval to update "freq" counter in queue.
@@ -269,39 +266,37 @@ pub struct IaManagerOptions {
     pub transition_wait_timeout: Duration,
 }
 
-impl IaManagerOptions {
-    pub fn total_capacity(&self) -> i64 {
-        self.small_queue.cap + self.main_queue.cap
-    }
-
-    #[inline]
-    pub fn small_queue_min_cap(&self) -> i64 {
-        if self.dynamic_capacity {
-            small_queue_capacity_floor(self.segment_size).min(self.small_queue.cap)
-        } else {
-            self.small_queue.cap
-        }
-    }
-
-    #[inline]
-    pub fn main_queue_min_cap(&self) -> i64 {
-        if self.dynamic_capacity {
-            (self.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT).min(self.main_queue.cap)
-        } else {
-            self.main_queue.cap
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CacheCapacityConfig {
     small_queue_max_cap: i64,
-    main_queue_max_cap: i64,
-    // Keep the raw limit, accepted sample, and resolved cap in one snapshot.
-    configured_disk_cap: Option<AbsoluteOrPercentSize>,
+    // Resolve the original limit from this snapshot's sample when applying caps.
+    disk_cap: AbsoluteOrPercentSize,
     last_disk_total_capacity: Option<u64>,
     cache_cap_to_total_data_size_ratio: f64,
     shrink_step: ReadableSize,
+}
+
+impl CacheCapacityConfig {
+    fn main_queue_max_cap(&self) -> Result<i64> {
+        let bytes = match self.disk_cap {
+            AbsoluteOrPercentSize::Abs(size) => size.0,
+            AbsoluteOrPercentSize::Percent(_) => {
+                let total = self.last_disk_total_capacity.ok_or_else(|| {
+                    Error::IaMgr("IA disk capacity has not been refreshed yet".to_owned())
+                })?;
+                self.disk_cap.absolute(total)
+            }
+        };
+        i64::try_from(bytes)
+            .map_err(|_| Error::IaMgr(format!("ia.disk-cap exceeds i64::MAX: {bytes}")))
+    }
+
+    fn validate_disk_cap_update(&self) -> Result<()> {
+        if self.main_queue_max_cap()? <= 0 {
+            return Err(Error::IaMgr("ia.disk-cap must be positive".to_owned()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -318,6 +313,60 @@ impl ops::Deref for IaManager {
 }
 
 impl IaManager {
+    // Resolve startup capacities before queue and manifest initialization.
+    // Absolute limits do not need a startup disk lookup.
+    fn initial_capacity(opts: &IaManagerOptions) -> Result<(CacheCapacityConfig, Vec<PathBuf>)> {
+        let (small_queue_max_cap, disk_cap, paths) = match &opts.capacity {
+            IaCapacity::Manual {
+                small_queue,
+                main_queue,
+            } => {
+                assert!(
+                    small_queue.paths.is_empty(),
+                    "small queue must be in memory"
+                );
+                (
+                    small_queue.cap,
+                    (main_queue.cap as u64).into(),
+                    main_queue.paths.clone(),
+                )
+            }
+            IaCapacity::MemoryCap(cap) => {
+                let total = cap.as_memory_size() as i64;
+                let small = total / MAIN_QUEUE_CAPACITY_FACTOR;
+                (small, ((total - small) as u64).into(), vec![])
+            }
+            IaCapacity::MemoryAndDiskCap(mem_cap, paths, disk_cap) => {
+                for path in paths {
+                    if !path.exists() {
+                        std::fs::create_dir_all(path).map_err(|err| {
+                            Error::Io(format!("create dir {path:?} failed: {err:?}"))
+                        })?;
+                    }
+                }
+                (mem_cap.as_memory_size() as i64, *disk_cap, paths.clone())
+            }
+        };
+        let last_disk_total_capacity = match disk_cap {
+            AbsoluteOrPercentSize::Abs(_) => None,
+            AbsoluteOrPercentSize::Percent(_) => Some(
+                disk::get_disks_stats(&paths)
+                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?
+                    .0,
+            ),
+        };
+        Ok((
+            CacheCapacityConfig {
+                small_queue_max_cap,
+                disk_cap,
+                last_disk_total_capacity,
+                cache_cap_to_total_data_size_ratio: opts.cache_cap_to_total_data_size_ratio,
+                shrink_step: opts.cache_capacity_shrink_step,
+            },
+            paths,
+        ))
+    }
+
     pub fn new(
         opts: IaManagerOptions,
         fs: Arc<dyn dfs::Dfs>,
@@ -326,10 +375,9 @@ impl IaManager {
     ) -> Result<Self> {
         validate_cache_capacity_ratio(opts.cache_cap_to_total_data_size_ratio)?;
         validate_cache_capacity_shrink_step(opts.cache_capacity_shrink_step)?;
-        assert!(
-            opts.small_queue.paths.is_empty(),
-            "small queue must be in memory"
-        );
+        let (cache_capacity_config, main_store_paths) = Self::initial_capacity(&opts)?;
+        let small_queue_max_cap = cache_capacity_config.small_queue_max_cap;
+        let main_queue_max_cap = cache_capacity_config.main_queue_max_cap()?;
 
         info!("create IA manager"; "opts" => ?opts);
         let io_limiter = IaIoRateLimiter::new(
@@ -342,19 +390,24 @@ impl IaManager {
             opts.transition_max_regions,
             opts.transition_wait_timeout,
         );
-        let main_store = new_local_store(
-            opts.main_queue.paths.clone(),
-            opts.fd_cache_capacity,
-            io_limiter.clone(),
-        );
+        let main_store =
+            new_local_store(main_store_paths, opts.fd_cache_capacity, io_limiter.clone());
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
             main_store: main_store.clone(),
         };
 
-        let small_queue_cap = Arc::new(AtomicI64::new(opts.small_queue_min_cap()));
-        let main_queue_cap = Arc::new(AtomicI64::new(opts.main_queue_min_cap()));
+        let (small_queue_cap, main_queue_cap) = if opts.dynamic_capacity {
+            (
+                small_queue_capacity_floor(opts.segment_size).min(small_queue_max_cap),
+                (opts.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT).min(main_queue_max_cap),
+            )
+        } else {
+            (small_queue_max_cap, main_queue_max_cap)
+        };
+        let small_queue_cap = Arc::new(AtomicI64::new(small_queue_cap));
+        let main_queue_cap = Arc::new(AtomicI64::new(main_queue_cap));
         let fifo = S3FifoHandle::new(
             small_queue_cap.clone(),
             main_queue_cap.clone(),
@@ -365,20 +418,13 @@ impl IaManager {
         );
 
         let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
-        let local_segment_memory_cap = IaManagerCore::calc_local_segment_memory_cap(&opts)?;
+        let local_segment_memory_cap =
+            IaManagerCore::calc_local_segment_memory_cap_for_small_queue(
+                &opts,
+                small_queue_max_cap,
+            )?;
         let local_segment_memory_limiter =
             Arc::new(Semaphore::new(local_segment_memory_cap as usize));
-        let small_queue_max_cap = opts.small_queue.cap;
-        let main_queue_max_cap = opts.main_queue.cap;
-        let cache_capacity_config = CacheCapacityConfig {
-            small_queue_max_cap,
-            main_queue_max_cap,
-            configured_disk_cap: opts.configured_disk_cap,
-            last_disk_total_capacity: opts.initial_disk_total_capacity,
-            cache_cap_to_total_data_size_ratio: opts.cache_cap_to_total_data_size_ratio,
-            shrink_step: opts.cache_capacity_shrink_step,
-        };
-
         let core = Arc::new(IaManagerCore {
             opts,
             fs,
@@ -502,7 +548,7 @@ impl IaManagerCore {
         if let Some(path) = self.main_store.main_paths().first() {
             match Manifest::read_from_path(path) {
                 Ok(Some(manifest)) => {
-                    self.init_from_manifest(&manifest);
+                    self.init_from_manifest(&manifest)?;
                 }
                 Ok(None) => {}
                 Err(err) => warn!("open manifest failed: {:?}", err),
@@ -522,11 +568,12 @@ impl IaManagerCore {
         Ok(())
     }
 
-    fn init_from_manifest(&self, manifest: &Manifest) {
+    fn init_from_manifest(&self, manifest: &Manifest) -> Result<()> {
         info!("init from manifest: {:?}", manifest);
         if self.opts.dynamic_capacity {
-            self.adjust_queue_cap(manifest.main_queue_cap);
+            self.adjust_queue_cap(manifest.main_queue_cap)?;
         }
+        Ok(())
     }
 
     // TODO: take snapshot for queue & restore from it.
@@ -715,10 +762,6 @@ impl IaManagerCore {
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION
             .observe(wait_start.saturating_elapsed().as_secs_f64());
         Ok(permit)
-    }
-
-    fn calc_local_segment_memory_cap(opts: &IaManagerOptions) -> Result<i64> {
-        Self::calc_local_segment_memory_cap_for_small_queue(opts, opts.small_queue.cap)
     }
 
     fn calc_local_segment_memory_cap_for_small_queue(
@@ -1046,17 +1089,8 @@ impl IaManagerCore {
 
         let (old_config, new_config) = self.update_cache_capacity_snapshot(|config| {
             if let Some(cap) = disk_cap {
-                let resolved = match cap {
-                    AbsoluteOrPercentSize::Abs(size) => size.0,
-                    AbsoluteOrPercentSize::Percent(_) => {
-                        let total = config.last_disk_total_capacity.ok_or_else(|| {
-                            Error::IaMgr("IA disk capacity has not been refreshed yet".to_owned())
-                        })?;
-                        cap.absolute(total)
-                    }
-                };
-                config.main_queue_max_cap = Self::cache_cap_to_i64("ia.disk-cap", resolved)?;
-                config.configured_disk_cap = Some(cap);
+                config.disk_cap = cap;
+                config.validate_disk_cap_update()?;
             }
             config.small_queue_max_cap = small_queue_max_cap.unwrap_or(config.small_queue_max_cap);
             config.cache_cap_to_total_data_size_ratio = cache_cap_to_total_data_size_ratio
@@ -1075,12 +1109,7 @@ impl IaManagerCore {
     /// Refresh the physical capacity of the IA segment paths. Percentage limits
     /// use this sample; live queue caps change on the next data-size report.
     pub fn refresh_disk_cache_capacity(&self) -> Result<()> {
-        if self
-            .cache_capacity_config
-            .load()
-            .configured_disk_cap
-            .is_none()
-        {
+        if !matches!(self.opts.capacity, IaCapacity::MemoryAndDiskCap(..)) {
             return Ok(());
         }
         let (total, _) = disk::get_disks_stats(self.main_store_paths())
@@ -1090,11 +1119,10 @@ impl IaManagerCore {
 
     fn refresh_disk_cache_capacity_with_total_size(&self, total: u64) -> Result<()> {
         self.update_cache_capacity_snapshot(|config| {
-            if let Some(cap @ AbsoluteOrPercentSize::Percent(_)) = config.configured_disk_cap {
-                config.main_queue_max_cap =
-                    Self::cache_cap_to_i64("ia.disk-cap", cap.absolute(total))?;
-            }
             config.last_disk_total_capacity = Some(total);
+            if matches!(config.disk_cap, AbsoluteOrPercentSize::Percent(_)) {
+                config.validate_disk_cap_update()?;
+            }
             Ok(())
         })?;
         Ok(())
@@ -1149,16 +1177,17 @@ impl IaManagerCore {
     ) -> Result<()> {
         // Grow admission before exposing a larger live small-queue cap. The
         // admission high-water mark is intentionally not reduced on shrink.
+        let main_queue_max_cap = config.main_queue_max_cap()?;
         self.grow_local_segment_memory_cap(config.small_queue_max_cap)?;
         let (target_small_cap, target_main_cap) = self.calc_queue_caps(
             desired_main_queue_cap,
             config.small_queue_max_cap,
-            config.main_queue_max_cap,
+            main_queue_max_cap,
         );
         let current_small_cap = self.small_queue_cap.load(Ordering::Relaxed);
         let current_main_cap = self.main_queue_cap.load(Ordering::Relaxed);
         let main_shrink_step = Self::shrink_step_as_i64(config.shrink_step);
-        let small_shrink_step = self.small_queue_shrink_step(config);
+        let small_shrink_step = self.small_queue_shrink_step(config, main_queue_max_cap);
         let next_small_cap =
             Self::next_queue_cap(current_small_cap, target_small_cap, small_shrink_step);
         let next_main_cap =
@@ -1172,14 +1201,18 @@ impl IaManagerCore {
         i64::try_from(step.0).unwrap_or(i64::MAX)
     }
 
-    fn small_queue_shrink_step(&self, config: &CacheCapacityConfig) -> i64 {
+    fn small_queue_shrink_step(
+        &self,
+        config: &CacheCapacityConfig,
+        main_queue_max_cap: i64,
+    ) -> i64 {
         let main_shrink_step = Self::shrink_step_as_i64(config.shrink_step);
-        if config.small_queue_max_cap <= 0 || config.main_queue_max_cap <= 0 {
+        if config.small_queue_max_cap <= 0 || main_queue_max_cap <= 0 {
             return main_shrink_step;
         }
 
         let numerator = u128::from(config.shrink_step.0) * config.small_queue_max_cap as u128;
-        let denominator = config.main_queue_max_cap as u128;
+        let denominator = main_queue_max_cap as u128;
         let proportional_step = numerator.saturating_add(denominator - 1) / denominator;
         let proportional_step = proportional_step.min(i64::MAX as u128) as i64;
         proportional_step.max(self.opts.segment_size)
@@ -1194,22 +1227,23 @@ impl IaManagerCore {
         }
     }
 
-    fn adjust_queue_cap(&self, desired_main_queue_cap: i64) {
+    fn adjust_queue_cap(&self, desired_main_queue_cap: i64) -> Result<()> {
         let config = self.cache_capacity_config.load();
-        self.adjust_queue_cap_with_config(desired_main_queue_cap, &config);
+        self.adjust_queue_cap_with_config(desired_main_queue_cap, &config)
     }
 
     fn adjust_queue_cap_with_config(
         &self,
         desired_main_queue_cap: i64,
         config: &CacheCapacityConfig,
-    ) {
+    ) -> Result<()> {
         let (small_cap, main_cap) = self.calc_queue_caps(
             desired_main_queue_cap,
             config.small_queue_max_cap,
-            config.main_queue_max_cap,
+            config.main_queue_max_cap()?,
         );
         self.set_queue_caps(small_cap, main_cap);
+        Ok(())
     }
 
     fn set_queue_caps(&self, small_cap: i64, main_cap: i64) {
@@ -1893,7 +1927,7 @@ pub mod tests {
             200
         );
 
-        mgr.core.adjust_queue_cap(1000);
+        mgr.core.adjust_queue_cap(1000).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
         assert_eq!(mgr.core.local_segment_memory_cap(), 200);
         assert_eq!(
@@ -1901,7 +1935,7 @@ pub mod tests {
             200
         );
 
-        mgr.core.adjust_queue_cap(256);
+        mgr.core.adjust_queue_cap(256).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
         assert_eq!(mgr.core.local_segment_memory_cap(), 200);
         assert_eq!(
@@ -2131,7 +2165,7 @@ pub mod tests {
         assert!(format!("{err:?}").contains("admission capacity is out of range"));
         let config = mgr.core.cache_capacity_config.load();
         assert_eq!(config.small_queue_max_cap, 100);
-        assert_eq!(config.main_queue_max_cap, 1000);
+        assert_eq!(config.main_queue_max_cap().unwrap(), 1000);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
         assert_eq!(mgr.core.local_segment_memory_cap(), 200);
@@ -2173,7 +2207,7 @@ pub mod tests {
             .build()
             .unwrap();
         let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
-        mgr.core.adjust_queue_cap(1000);
+        mgr.core.adjust_queue_cap(1000).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 128);
         mgr.core.apply_queue_cap_limits_for_test(64, 1000).unwrap();
 
@@ -2550,20 +2584,56 @@ pub mod tests {
     }
 
     #[test]
-    fn test_percentage_disk_capacity_builder_retains_initial_sample() {
+    fn test_manager_resolves_raw_percentage_capacity_and_creates_paths() {
         let disk_cap = AbsoluteOrPercentSize::Percent(50.0);
-        let (_dir, mgr) = new_disk_capacity_test_manager(disk_cap, true);
+        let dir = tempfile::tempdir().unwrap();
+        let segment_path = dir.path().join("missing/segments");
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                100_u64.into(),
+                vec![segment_path.clone()],
+                disk_cap,
+            ))
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .build()
+            .unwrap();
+        let IaCapacity::MemoryAndDiskCap(mem_cap, paths, raw_disk_cap) = &options.capacity else {
+            panic!("disk capacity changed during build");
+        };
+        assert_eq!(*mem_cap, 100_u64.into());
+        assert_eq!(*raw_disk_cap, disk_cap);
+        assert_eq!(paths, &vec![segment_path.clone()]);
+        assert!(!segment_path.exists());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        assert!(segment_path.is_dir());
         let (total, _) = disk::get_disks_stats(mgr.main_store_paths()).unwrap();
         let config = mgr.cache_capacity_config.load();
-        assert_eq!(config.configured_disk_cap, Some(disk_cap));
+        assert_eq!(config.disk_cap, disk_cap);
         assert_eq!(config.last_disk_total_capacity, Some(total));
-        assert_eq!(config.main_queue_max_cap, disk_cap.absolute(total) as i64);
+        assert_eq!(
+            config.main_queue_max_cap().unwrap(),
+            disk_cap.absolute(total) as i64
+        );
+        // Keep live queues at the dynamic floor instead of allocating a queue
+        // sized for half of the host disk with these one-byte test segments.
+        assert_eq!(mgr.cache_queue_capacities(), (64, 256));
 
-        // The builder's sample is already usable by an online percentage update.
+        // The startup sample is already usable by an online percentage update.
         mgr.update_cache_capacity(100_u64.into(), AbsoluteOrPercentSize::Percent(25.0))
             .unwrap();
         assert_eq!(
-            mgr.cache_capacity_config.load().main_queue_max_cap,
+            mgr.cache_capacity_config
+                .load()
+                .main_queue_max_cap()
+                .unwrap(),
             AbsoluteOrPercentSize::Percent(25.0).absolute(total) as i64
         );
     }
@@ -2581,14 +2651,26 @@ pub mod tests {
 
             mgr.refresh_disk_cache_capacity_with_total_size(4000)
                 .unwrap();
-            assert_eq!(mgr.cache_capacity_config.load().main_queue_max_cap, 2000);
+            assert_eq!(
+                mgr.cache_capacity_config
+                    .load()
+                    .main_queue_max_cap()
+                    .unwrap(),
+                2000
+            );
             assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
             mgr.notify_total_data_size(100 * GIB);
             assert_eq!(mgr.cache_queue_capacities(), (100, 2000));
 
             mgr.refresh_disk_cache_capacity_with_total_size(2000)
                 .unwrap();
-            assert_eq!(mgr.cache_capacity_config.load().main_queue_max_cap, 1000);
+            assert_eq!(
+                mgr.cache_capacity_config
+                    .load()
+                    .main_queue_max_cap()
+                    .unwrap(),
+                1000
+            );
             assert_eq!(mgr.cache_queue_capacities(), (100, 2000));
             for expected_main_cap in [1600, 1200, 1000] {
                 mgr.notify_total_data_size(100 * GIB);
@@ -2609,9 +2691,9 @@ pub mod tests {
         mgr.refresh_disk_cache_capacity_with_total_size(4000)
             .unwrap();
         let config = mgr.cache_capacity_config.load();
-        assert_eq!(config.configured_disk_cap, Some(1000_u64.into()));
+        assert_eq!(config.disk_cap, 1000_u64.into());
         assert_eq!(config.last_disk_total_capacity, Some(4000));
-        assert_eq!(config.main_queue_max_cap, 1000);
+        assert_eq!(config.main_queue_max_cap().unwrap(), 1000);
         mgr.notify_total_data_size(100 * GIB);
         assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
     }
@@ -2637,7 +2719,7 @@ pub mod tests {
             .unwrap();
         let before = **mgr.cache_capacity_config.load();
         assert_eq!(
-            before.main_queue_max_cap,
+            before.main_queue_max_cap().unwrap(),
             AbsoluteOrPercentSize::Percent(50.0).absolute(total) as i64
         );
         mgr.refresh_disk_cache_capacity().unwrap_err();
@@ -2696,20 +2778,58 @@ pub mod tests {
     }
 
     #[test]
+    fn test_disk_manager_preserves_zero_memory_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                0_u64.into(),
+                vec![dir.path().join("segments")],
+                1000_u64.into(),
+            ))
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .build()
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (0, 1000));
+        mgr.refresh_disk_cache_capacity_with_total_size(4000)
+            .unwrap();
+        mgr.update_cache_capacity_config(
+            None,
+            Some(AbsoluteOrPercentSize::Percent(50.0)),
+            None,
+            None,
+        )
+        .unwrap();
+        mgr.notify_total_data_size(100 * GIB);
+        assert_eq!(mgr.cache_queue_capacities(), (0, 2000));
+    }
+
+    #[test]
     fn test_manual_and_memory_only_managers_skip_disk_refresh() {
         let dir = tempfile::tempdir().unwrap();
-        for capacity in [
-            IaCapacity::Manual {
-                small_queue: QueueOptions {
-                    paths: vec![],
-                    cap: 100,
+        for (capacity, expected_caps) in [
+            (
+                IaCapacity::Manual {
+                    small_queue: QueueOptions {
+                        paths: vec![],
+                        cap: 100,
+                    },
+                    main_queue: QueueOptions {
+                        paths: vec![dir.path().to_path_buf()],
+                        cap: 1000,
+                    },
                 },
-                main_queue: QueueOptions {
-                    paths: vec![dir.path().to_path_buf()],
-                    cap: 1000,
-                },
-            },
-            IaCapacity::MemoryCap(1000_u64.into()),
+                (100, 1000),
+            ),
+            (IaCapacity::MemoryCap(1000_u64.into()), (100, 900)),
+            (IaCapacity::MemoryCap(0_u64.into()), (0, 0)),
         ] {
             let options = IaManagerOptionsBuilder::default()
                 .capacity(capacity)
@@ -2725,11 +2845,12 @@ pub mod tests {
                 .unwrap();
             let mgr =
                 IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+            assert_eq!(mgr.cache_queue_capacities(), expected_caps);
             if dir.path().exists() {
                 std::fs::remove_dir_all(dir.path()).unwrap();
             }
             let before = **mgr.cache_capacity_config.load();
-            assert_eq!(before.configured_disk_cap, None);
+            assert_eq!(before.last_disk_total_capacity, None);
             mgr.refresh_disk_cache_capacity().unwrap();
             assert_eq!(**mgr.cache_capacity_config.load(), before);
         }
@@ -2777,12 +2898,6 @@ pub mod tests {
                                 .refresh_disk_cache_capacity_with_total_size(2000 + round)
                                 .unwrap(),
                         }
-                        let snapshot = mgr.cache_capacity_config.load();
-                        let cap = snapshot.configured_disk_cap.unwrap();
-                        assert_eq!(
-                            snapshot.main_queue_max_cap,
-                            cap.absolute(snapshot.last_disk_total_capacity.unwrap()) as i64
-                        );
                     }
                 })
             })
@@ -2794,12 +2909,9 @@ pub mod tests {
         assert_eq!(config.small_queue_max_cap, 200);
         assert_eq!(config.cache_cap_to_total_data_size_ratio, 0.5);
         assert_eq!(config.shrink_step, ReadableSize(500));
-        assert_eq!(
-            config.configured_disk_cap,
-            Some(AbsoluteOrPercentSize::Percent(100.0))
-        );
+        assert_eq!(config.disk_cap, AbsoluteOrPercentSize::Percent(100.0));
         assert_eq!(config.last_disk_total_capacity, Some(2100));
-        assert_eq!(config.main_queue_max_cap, 2100);
+        assert_eq!(config.main_queue_max_cap().unwrap(), 2100);
         assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
     }
 
@@ -3238,7 +3350,7 @@ pub mod tests {
 
         let config = mgr.core.cache_capacity_config.load();
         assert_eq!(config.small_queue_max_cap, 63);
-        assert_eq!(config.main_queue_max_cap, 1000);
+        assert_eq!(config.main_queue_max_cap().unwrap(), 1000);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 63);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 256);
     }
