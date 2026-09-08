@@ -20,7 +20,10 @@ git status --short
 test -f scripts/docker-compose/docker-compose.yml
 test -f scripts/docker-compose/README.md
 docker compose version || docker --version
+export COMPOSE_PROJECT_NAME="tikv-$(id -u)-$(git rev-parse --show-toplevel | sha256sum | cut -c1-12)"
 ```
+
+Keep this user-and-checkout-specific project name set for all compose commands. The stack publishes no host ports; run clients inside its network.
 
 If `docker compose` is backed by rootless Podman, expect possible cgroups-v1 warnings and stricter container-name conflicts during partial recreates. Treat resource-limit warnings as runtime-enforcement warnings, not compose syntax failures.
 
@@ -29,14 +32,14 @@ If `docker compose` is backed by rootless Podman, expect possible cgroups-v1 war
 Build debug `tikv-server` and `tikv-worker`, then place both into a local image based on `release-nextgen-202603`:
 
 ```bash
-export TIKV_COMPOSE_IMAGE="${TIKV_COMPOSE_IMAGE:-tikv:compose-debug}"
+export TIKV_COMPOSE_IMAGE="tikv:${COMPOSE_PROJECT_NAME:?}-debug"
 make build-compose-tikv-image
 ```
 
 Use a custom tag when comparing multiple builds:
 
 ```bash
-export TIKV_COMPOSE_IMAGE=tikv:compose-debug-$(git rev-parse --short HEAD)
+export TIKV_COMPOSE_IMAGE="tikv:${COMPOSE_PROJECT_NAME:?}-debug-$(git rev-parse --short HEAD)"
 make build-compose-tikv-image
 ```
 
@@ -53,18 +56,16 @@ Prefer the reliable path when the user needs correctness over speed, when Podman
 
 ```bash
 cd scripts/docker-compose
-: "${TIKV_COMPOSE_IMAGE:=tikv:compose-debug}"
 docker compose down
 TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose up -d
 ```
 
-`docker compose down` preserves named volumes. Use `docker compose down -v` only when the user explicitly wants a clean PD/TiKV/MinIO state.
+`docker compose down` preserves named volumes; `docker compose down -v` removes them.
 
 For a faster TiKV-only refresh on an already healthy cluster, avoid dependency recreation:
 
 ```bash
 cd scripts/docker-compose
-: "${TIKV_COMPOSE_IMAGE:=tikv:compose-debug}"
 docker compose stop tidb-normal tidb-system tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
 docker compose rm -f tidb-normal tidb-system tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
 TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose up -d --no-deps tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
@@ -79,7 +80,6 @@ Always pass `TIKV_COMPOSE_IMAGE` on compose commands that create or recreate TiK
 
 ```bash
 cd scripts/docker-compose
-: "${TIKV_COMPOSE_IMAGE:=tikv:compose-debug}"
 target=$(docker image inspect "$TIKV_COMPOSE_IMAGE" --format '{{.Id}}')
 echo "target ${target}"
 for service in tikv-1 tikv-2 tikv-3 tikv-worker copr-worker; do
@@ -103,18 +103,22 @@ docker compose exec pd /pd-ctl -u http://pd:2379 keyspace list
 docker compose exec minio sh -lc 'ls -1 /data | sort'
 ```
 
-Check both TiDB frontends from the host:
+Check both TiDB frontends with a temporary MySQL client on the project network:
 
 ```bash
-mysql -h 127.0.0.1 -P 4000 -u root -e 'SELECT VERSION(); SHOW DATABASES;'
-mysql -h 127.0.0.1 -P 4001 -u root -e 'SELECT VERSION(); SHOW DATABASES;'
+for service in tidb-system tidb-normal; do
+  docker run --rm --network "${COMPOSE_PROJECT_NAME:?}_default" --entrypoint mysql mysql:8.0 \
+    -h "$service" -P 4000 -u root -e 'SELECT VERSION(); SHOW DATABASES;'
+done
 ```
 
-Run a write smoke test on both ports when validating storage behavior:
+Run a write smoke test on both keyspaces when validating storage behavior:
 
 ```bash
-mysql -h 127.0.0.1 -P 4000 -u root -e "CREATE DATABASE IF NOT EXISTS compose_smoke_test; USE compose_smoke_test; CREATE TABLE IF NOT EXISTS t (id BIGINT PRIMARY KEY, v VARCHAR(64)); INSERT INTO t VALUES (1, 'ok') ON DUPLICATE KEY UPDATE v = VALUES(v); SELECT * FROM t;"
-mysql -h 127.0.0.1 -P 4001 -u root -e "CREATE DATABASE IF NOT EXISTS compose_smoke_test; USE compose_smoke_test; CREATE TABLE IF NOT EXISTS t (id BIGINT PRIMARY KEY, v VARCHAR(64)); INSERT INTO t VALUES (1, 'ok') ON DUPLICATE KEY UPDATE v = VALUES(v); SELECT * FROM t;"
+for service in tidb-system tidb-normal; do
+  docker run --rm --network "${COMPOSE_PROJECT_NAME:?}_default" --entrypoint mysql mysql:8.0 \
+    -h "$service" -P 4000 -u root -e "CREATE DATABASE IF NOT EXISTS compose_smoke_test; USE compose_smoke_test; CREATE TABLE IF NOT EXISTS t (id BIGINT PRIMARY KEY, v VARCHAR(64)); INSERT INTO t VALUES (1, 'ok') ON DUPLICATE KEY UPDATE v = VALUES(v); SELECT * FROM t;"
+done
 ```
 
 ## Debug Logs
@@ -142,7 +146,7 @@ docker compose exec tidb-system sh -lc 'tail -n 200 /var/log/tidb/tidb.log'
 docker compose exec tidb-normal sh -lc 'tail -n 200 /var/log/auditlog/tidb.log'
 ```
 
-For startup hangs, collect in this order: PD health and keyspaces, TiKV store registration, worker `/metrics`, TiDB status endpoint, then MySQL smoke SQL. Preserve the first failing log line and avoid masking it with a full clean restart unless the user asks for reset.
+For startup hangs, collect in this order: PD health and keyspaces, TiKV store registration, worker `/metrics`, TiDB status endpoint, then MySQL smoke SQL. Preserve the first failing log line before resetting state.
 
 ## Validation Discipline
 
@@ -163,6 +167,5 @@ Skip `make clippy` only when no Rust, Cargo, or workspace files were changed. Tr
 
 ## Invariants
 
-- Keep `TIKV_COMPOSE_IMAGE` set consistently across build, recreate, and verification commands.
-- Do not use `docker compose down -v` as a debugging shortcut unless volume loss is intended.
+- Keep `COMPOSE_PROJECT_NAME` and `TIKV_COMPOSE_IMAGE` set consistently across build, recreate, and verification commands.
 - Do not discard user changes while debugging a failed build or compose run.
