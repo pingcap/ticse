@@ -1486,8 +1486,13 @@ Why:
   impersonate the service account, create one GCS HMAC key, and cache its
   credential for the process lifetime. AWS and OSS credential selection is
   unchanged when these fields are empty.
-- GCS logical deletion uses custom object metadata instead of object tags.
-  Unconditional permanent deletion remains disabled for GCS.
+- GCS token preparation retries with capped backoff; HMAC creation is attempted
+  once because a lost response can hide a successfully created persistent key.
+- GCS logical deletion uses metadata. `cse-ctl dfs-gc` requires an explicit
+  retention lifetime and rechecks the marker/age before deleting with both
+  generation and metageneration preconditions, so a concurrent retain cancels
+  deletion. Unconditional permanent deletion remains disabled. See
+  [GCS operation](../../doc/features/gcs-s3.md) for deployment requirements.
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
