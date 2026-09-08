@@ -640,6 +640,50 @@ fn test_constructing_uninserted_shard_does_not_change_live_encryption() {
 }
 
 #[test]
+fn test_engine_commit_merge_preserves_empty_end_both_directions() {
+    ::test_util::init_log_for_test();
+    let cases: [(&[u8], &[u8], &[u8], &[u8]); 2] = [(b"", b"k", b"k", b""), (b"k", b"", b"", b"k")];
+    for (target_start, target_end, source_start, source_end) in cases {
+        let (engine, _) = new_test_engine();
+        let live = engine.get_shard(1).unwrap();
+        let seq = live.get_write_sequence() + 1;
+        let target = Arc::new(engine.new_shard_version_with_range(
+            &live,
+            seq,
+            ShardRange::new(target_start, target_end),
+        ));
+        engine.insert_shard(target.clone());
+
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(2);
+        cs.set_shard_ver(1);
+        cs.set_sequence(seq + 1);
+        let mut snap = pb::Snapshot::new();
+        snap.set_outer_start(source_start.to_vec());
+        snap.set_outer_end(source_end.to_vec());
+        let mut props = pb::Properties::new();
+        props.set_shard_id(2);
+        snap.set_properties(props);
+        cs.set_snapshot(snap);
+
+        engine
+            .commit_merge(1, target.ver, &ChangeSet::new(cs), seq + 1)
+            .unwrap();
+        let merged = engine.get_shard(1).unwrap();
+        assert!(
+            merged.outer_end.is_empty(),
+            "target {:?}-{:?} source {:?}-{:?}",
+            target_start,
+            target_end,
+            source_start,
+            source_end
+        );
+        assert_eq!(merged.get_data().outer_end.as_ref(), b"");
+        assert!(merged.range.outer_start.is_empty());
+    }
+}
+
+#[test]
 fn test_remove_keyspace_shards_ignores_stale_registry_membership() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine_api_v2();
@@ -2023,6 +2067,36 @@ fn new_approx_split_test_shard(engine: &TestEngine) -> (Shard, ShardRange) {
     (shard, range)
 }
 
+fn sst_with_indexed_keys(
+    engine: &TestEngine,
+    id: u64,
+    keys: &[usize],
+    value_pad: usize,
+) -> SsTable {
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        engine.opts.table_builder_options.block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    let pad = vec![b'v'; value_pad];
+    for (version, i) in keys.iter().enumerate() {
+        let key = engine.key_builder.i_to_inner_key(*i);
+        let value = table::Value::new_with_meta_version(0, version as u64 + 1, 0, &pad);
+        builder.add(key.as_ref(), &value, None).unwrap();
+    }
+    let mut data = Vec::new();
+    builder.finish(0, &mut data).unwrap();
+    SsTable::new(
+        Arc::new(InMemFile::new(id, Bytes::from(data))),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap()
+}
+
 fn new_table_with_inner_keys(engine: &TestEngine, id: u64, keys: &[&[u8]]) -> SsTable {
     let mut builder = table::sstable::builder::Builder::new(
         id,
@@ -2269,6 +2343,72 @@ fn test_approx_split_does_not_return_range_start() {
             assert_ne!(key.to_raw().unwrap(), start);
         }
     }
+}
+
+#[test]
+fn test_approx_split_checks_smaller_sst_when_largest_has_no_in_span_block() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let large = sst_with_indexed_keys(&engine, 51, &[20, 400], 4096);
+    let small = sst_with_indexed_keys(&engine, 52, &[50, 150, 180], 512);
+    assert!(large.kv_size > small.kv_size);
+
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(large, 1);
+    write_cf.add_table(small, 2);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    match shard
+        .approx_split(&outer_key(100), &outer_key(200))
+        .unwrap()
+        .unwrap()
+    {
+        ApproxSplitKey::Block(key) => {
+            let encoded = key.into_encoded();
+            assert!(
+                encoded == txn_types::Key::from_raw(&outer_key(150)).into_encoded()
+                    || encoded == txn_types::Key::from_raw(&outer_key(180)).into_encoded(),
+                "expected an in-span key from the smaller SST, got {:?}",
+                encoded
+            );
+        }
+        ApproxSplitKey::Sst(_) => panic!("SST starts are outside the hot span"),
+    }
+}
+
+#[test]
+fn test_approx_split_returns_none_when_no_in_span_block() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let table = sst_with_indexed_keys(&engine, 53, &[20, 400], 512);
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(table, 1);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    assert!(
+        shard
+            .approx_split(&outer_key(100), &outer_key(200))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

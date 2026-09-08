@@ -1110,12 +1110,14 @@ impl Shard {
     ///
     /// SST start keys are preferred because splitting there avoids sharing that
     /// SST between both child shards. If no SST starts strictly inside the
-    /// effective range, this reads the current index of the largest overlapping
-    /// loaded WRITE SST and returns its middle block start key. A related
-    /// unloaded WRITE SST makes the result incomplete, so this returns no key.
-    /// A range whose cached keyspace ID disagrees with its outer start, or that
-    /// spans more than one keyspace, also returns no key because an inner key
-    /// cannot be converted back to an unambiguous outer key.
+    /// effective range, this reads current indexes of overlapping loaded WRITE
+    /// SSTs in descending `kv_size` order and returns the first in-span block
+    /// start. Bound keys are skipped so a candidate on the exclusive start is
+    /// not treated as success. A related unloaded WRITE SST makes the result
+    /// incomplete, so this returns no key. A range whose cached keyspace ID
+    /// disagrees with its outer start, or that spans more than one keyspace,
+    /// also returns no key because an inner key cannot be converted back to an
+    /// unambiguous outer key.
     pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
         // `keyspace_id` is cached when the range is created, but range bounds
         // can be replaced by merge/recovery code. Re-derive the ID before
@@ -1196,29 +1198,47 @@ impl Shard {
             }
         }
 
-        let Some(mut representative) = tables.first() else {
-            return Ok(None);
-        };
-        for table in tables.iter().skip(1) {
-            if table.kv_size > representative.kv_size
-                || table.kv_size == representative.kv_size && table.id() < representative.id()
-            {
-                representative = table;
+        tables.sort_unstable_by(|a, b| b.kv_size.cmp(&a.kv_size).then_with(|| a.id().cmp(&b.id())));
+        for table in &tables {
+            if let Some(inner) = Self::in_span_block_key(table, range)? {
+                let outer_key = self.to_outer_key(inner.as_ref());
+                return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
             }
         }
+        Ok(None)
+    }
 
-        let index = representative.try_load_index(false)?;
-        let first = index.seek_block(range.lower_bound);
+    /// Picks a block start strictly inside `range`. `seek_block` can return a
+    /// bound key when the seek key equals the index common prefix; those keys
+    /// are skipped instead of changing global seek semantics.
+    fn in_span_block_key(table: &SsTable, range: DataBound<'_>) -> Result<Option<OwnedInnerKey>> {
+        let index = table.try_load_index(false)?;
+        let mut first = index.seek_block(range.lower_bound);
         let last = index.seek_block_bigger_or_equal(range.upper_bound);
-        if first >= last {
+        while first < last {
+            let key = index.clone_block_key(first);
+            if range.exclusive_overlap_key(key.as_ref()) {
+                break;
+            }
+            first += 1;
+        }
+        let mut end = last;
+        while end > first {
+            let key = index.clone_block_key(end - 1);
+            if range.exclusive_overlap_key(key.as_ref()) {
+                break;
+            }
+            end -= 1;
+        }
+        if first >= end {
             return Ok(None);
         }
-        let block_key = index.clone_block_key(first + (last - first) / 2);
-        if !range.exclusive_overlap_key(block_key.as_ref()) {
-            return Ok(None);
+        let mid = index.clone_block_key(first + (end - first) / 2);
+        if range.exclusive_overlap_key(mid.as_ref()) {
+            Ok(Some(mid))
+        } else {
+            Ok(None)
         }
-        let outer_key = self.to_outer_key(block_key.as_ref());
-        Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))))
     }
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
@@ -4968,6 +4988,12 @@ impl BoundedDataSet for ShardRange {
     }
 }
 
+fn adjacent_end_start(end: &[u8], start: &[u8]) -> bool {
+    // Empty end is +inf and empty start is -inf. They are not a shared
+    // exclusive boundary, so `[k, +inf)` is not left-adjacent to `[-inf, k)`.
+    !end.is_empty() && !start.is_empty() && end == start
+}
+
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8]) -> Self {
         Self::from_bytes(
@@ -4996,7 +5022,7 @@ impl ShardRange {
         b_start: Bytes,
         b_end: Bytes,
     ) -> Self {
-        if a_end.as_ref() == b_start.as_ref() {
+        if adjacent_end_start(a_end.as_ref(), b_start.as_ref()) {
             Self::from_bytes(a_start, b_end)
         } else {
             Self::from_bytes(b_start, a_end)
@@ -5087,6 +5113,16 @@ mod tests {
             boundary.clone(),
         );
         assert_eq!(merged.outer_start, left_start);
+        assert!(merged.outer_end.is_empty());
+
+        let empty_start = Bytes::new();
+        let merged = ShardRange::from_merged_adjacent(
+            boundary.clone(),
+            empty_end.clone(),
+            empty_start.clone(),
+            boundary.clone(),
+        );
+        assert!(merged.outer_start.is_empty());
         assert!(merged.outer_end.is_empty());
     }
 
