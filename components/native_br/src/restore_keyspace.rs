@@ -23,7 +23,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
-    ToEncryptionState, master_key_encryption_context, select_latest_compatible_meta,
+    ToEncryptionState, master_key_encryption_context, validate_data_key_ciphertexts,
+    validate_meta_lineage,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -5263,20 +5264,43 @@ impl BackupCluster {
     }
 
     fn prepare_source_encryption_meta(&mut self) -> Result<()> {
-        let metas = self
+        let mut candidate: Option<pb::EncryptionMeta> = None;
+        for bytes in self
             .shards
             .values()
             .filter_map(|shard| shard.meta.get_property(ENCRYPTION_META_KEY))
-            .map(|bytes| Self::parse_source_encryption_meta(&bytes))
-            .collect::<Result<Vec<_>>>()?;
+        {
+            let meta = Self::parse_source_encryption_meta(&bytes)?;
+            let is_newer = match candidate.as_ref() {
+                Some(candidate) => {
+                    meta.get_current().get_file_id() > candidate.get_current().get_file_id()
+                }
+                None => true,
+            };
+            if is_newer {
+                candidate = Some(meta);
+            }
+        }
 
-        let selected = select_latest_compatible_meta(&metas).map_err(|err| {
-            Error::Incompatible(format!(
-                "keyspace {} has incompatible source encryption metas: {}",
-                self.keyspace_id, err
-            ))
-        })?;
-        self.source_encryption_meta = selected
+        if let Some(candidate) = candidate.as_ref() {
+            for bytes in self
+                .shards
+                .values()
+                .filter_map(|shard| shard.meta.get_property(ENCRYPTION_META_KEY))
+            {
+                let meta = Self::parse_source_encryption_meta(&bytes)?;
+                validate_meta_lineage(&meta, candidate)
+                    .and_then(|_| validate_data_key_ciphertexts(&meta, candidate))
+                    .map_err(|err| {
+                        Error::Incompatible(format!(
+                            "keyspace {} has incompatible source encryption metas: {}",
+                            self.keyspace_id, err
+                        ))
+                    })?;
+            }
+        }
+
+        self.source_encryption_meta = candidate
             .map(|meta| {
                 meta.write_to_bytes().map_err(|err| {
                     Error::Incompatible(format!(

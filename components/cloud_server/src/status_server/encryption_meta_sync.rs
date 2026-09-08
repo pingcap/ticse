@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cloud_encryption::{
-    EncryptionKeyError, current_data_key_from_encryption_meta_bytes, validate_data_key_ciphertexts,
+    EncryptionKeyError, probe_current_data_key_from_encryption_meta, validate_data_key_ciphertexts,
     validate_meta_lineage,
 };
 use hyper::{self, Body, Request, Response, StatusCode, header};
@@ -114,8 +114,7 @@ impl StatusServer {
                 Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
             };
 
-        if let Err(err) = Self::resolve_current_data_key(&ctx, &request, &new_meta_bytes, &new_meta)
-        {
+        if let Err(err) = Self::resolve_current_data_key(&ctx, &request, &new_meta) {
             return Ok(make_response(err.status_code(), err.to_string()));
         }
 
@@ -222,13 +221,12 @@ impl StatusServer {
     fn resolve_current_data_key(
         ctx: &StatusContext,
         request: &EncryptionMetaSyncLatestRequest,
-        meta_bytes: &[u8],
         meta: &kvenginepb::EncryptionMeta,
     ) -> Result<(), SyncLatestError> {
-        current_data_key_from_encryption_meta_bytes(
+        probe_current_data_key_from_encryption_meta(
             ctx.kvengine.get_encryption_key_manager(),
-            meta_bytes,
-            Some(request.keyspace_id),
+            meta,
+            request.keyspace_id,
         )
         .map(|_| ())
         .map_err(|err| Self::key_resolution_error(ctx.kvengine.get_engine_id(), request, meta, err))

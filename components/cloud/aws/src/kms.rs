@@ -8,7 +8,6 @@ use aws_config::BehaviorVersion;
 use aws_credential_types::provider::{ProvideCredentials, error::CredentialsError};
 use aws_sdk_kms::{
     Client,
-    error::ProvideErrorMetadata,
     operation::{decrypt::DecryptError, generate_data_key::GenerateDataKeyError},
     primitives::Blob,
     types::DataKeySpec,
@@ -150,18 +149,11 @@ fn classify_generate_data_key_error(err: SdkError<GenerateDataKeyError>) -> Erro
 fn classify_decrypt_error(err: SdkError<DecryptError>) -> Error {
     if let SdkError::ServiceError(service_err) = &err {
         match &service_err.err() {
-            service_error if service_error.code() == Some("AccessDeniedException") => {
-                Error::ApiAuthentication(verbose(err))
-            }
-            DecryptError::IncorrectKeyException(_)
-            | DecryptError::InvalidCiphertextException(_)
-            | DecryptError::NotFoundException(_) => {
+            DecryptError::IncorrectKeyException(_) | DecryptError::NotFoundException(_) => {
                 Error::KmsError(KmsError::WrongMasterKey(verbose(err)))
             }
             DecryptError::DependencyTimeoutException(_) => Error::ApiTimeout(verbose(err)),
-            DecryptError::KeyUnavailableException(_) | DecryptError::KmsInternalException(_) => {
-                Error::ApiInternal(verbose(err))
-            }
+            DecryptError::KmsInternalException(_) => Error::ApiInternal(verbose(err)),
             _ => Error::KmsError(KmsError::Other(verbose(err))),
         }
     } else {

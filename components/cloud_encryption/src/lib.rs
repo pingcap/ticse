@@ -1090,22 +1090,6 @@ pub fn validate_data_key_ciphertexts(older: &EncryptionMeta, newer: &EncryptionM
     Ok(())
 }
 
-/// Selects the latest meta after validating lineage and ciphertext-preserving
-/// data-key coverage for every observed meta.
-pub fn select_latest_compatible_meta(metas: &[EncryptionMeta]) -> Result<Option<&EncryptionMeta>> {
-    let Some(candidate) = metas
-        .iter()
-        .max_by_key(|meta| meta.get_current().get_file_id())
-    else {
-        return Ok(None);
-    };
-    for meta in metas {
-        validate_meta_lineage(meta, candidate)?;
-        validate_data_key_ciphertexts(meta, candidate)?;
-    }
-    Ok(Some(candidate))
-}
-
 fn observe_master_key_failure(
     operation: &'static str,
     cmek_id: &str,
@@ -1304,6 +1288,47 @@ pub fn current_data_key_from_encryption_meta_bytes(
     let result = entry.get_data_key_from_meta(&incoming, data_key_id);
     EncryptionKey::observe_key_result(&result);
     result.map(|key| key.with_key_manager(m))
+}
+
+/// Resolves the current data key without installing the candidate metadata.
+///
+/// An existing keyspace cache is reused only when its master-key configuration
+/// matches the candidate. This probe never changes the preferred metadata or
+/// clears keys used by the installed encryption state.
+pub fn probe_current_data_key_from_encryption_meta(
+    m: Arc<EncryptionKeyManager>,
+    encryption_meta: &EncryptionMeta,
+    target_keyspace_id: u32,
+) -> Result<()> {
+    validate_encryption_meta(encryption_meta)?;
+
+    let existing_entry = m
+        .keyspace_to_encryption_entry
+        .get(&target_keyspace_id)
+        .map(|entry| entry.clone());
+    let entry = match existing_entry {
+        Some(entry)
+            if KeyspaceEncryptionEntry::build_master_key_config(&entry.encryption_meta())
+                == KeyspaceEncryptionEntry::build_master_key_config(encryption_meta) =>
+        {
+            entry
+        }
+        _ => Arc::new(KeyspaceEncryptionEntry::new(
+            target_keyspace_id,
+            encryption_meta,
+            m.runtime.clone(),
+        )),
+    };
+    let cached_meta = entry.encryption_meta();
+    let candidate = if cached_meta.as_ref() == encryption_meta {
+        cached_meta
+    } else {
+        Arc::new(encryption_meta.clone())
+    };
+    let result =
+        entry.get_data_key_from_meta(&candidate, encryption_meta.get_current().get_data_key_id());
+    EncryptionKey::observe_key_result(&result);
+    result.map(drop)
 }
 
 /// Registers serialized `EncryptionMeta` and returns state for its current data
@@ -2374,14 +2399,15 @@ mod tests {
     }
 
     #[test]
-    fn test_select_latest_compatible_meta_preserves_rotation_lineage() {
+    fn test_meta_compatibility_preserves_rotation_lineage() {
         let meta1 = initial_meta(7, 10, 1);
         let meta2 = rotate_meta(&meta1, 20, 2);
         let meta3 = rotate_meta(&meta2, 30, 3);
 
-        let metas = [meta2, meta1, meta3.clone()];
-        let selected = select_latest_compatible_meta(&metas).unwrap().unwrap();
-        assert_eq!(selected, &meta3);
+        validate_meta_lineage(&meta1, &meta3).unwrap();
+        validate_data_key_ciphertexts(&meta1, &meta3).unwrap();
+        validate_meta_lineage(&meta2, &meta3).unwrap();
+        validate_data_key_ciphertexts(&meta2, &meta3).unwrap();
     }
 
     #[test]
@@ -2395,12 +2421,8 @@ mod tests {
             .mut_master_key()
             .set_cmek_id("replacement-cmk".to_owned());
 
-        assert_eq!(
-            select_latest_compatible_meta(&[source.clone(), republished.clone()])
-                .unwrap()
-                .unwrap(),
-            &republished
-        );
+        validate_meta_lineage(&source, &republished).unwrap();
+        validate_data_key_ciphertexts(&source, &republished).unwrap();
 
         republished
             .mut_data_keys()
@@ -2412,21 +2434,21 @@ mod tests {
     }
 
     #[test]
-    fn test_select_latest_compatible_meta_rejects_divergent_lineage() {
+    fn test_meta_lineage_rejects_divergence() {
         let older = initial_meta(7, 10, 1);
         let mut newer = older.clone();
         newer.mut_current().set_file_id(20);
 
-        select_latest_compatible_meta(&[older, newer]).unwrap_err();
+        validate_meta_lineage(&older, &newer).unwrap_err();
     }
 
     #[test]
-    fn test_select_latest_compatible_meta_rejects_missing_historical_key() {
+    fn test_data_key_ciphertexts_reject_missing_historical_key() {
         let older = initial_meta(7, 10, 1);
         let mut newer = rotate_meta(&older, 20, 2);
         newer.mut_data_keys().remove(&1);
 
-        select_latest_compatible_meta(&[older, newer]).unwrap_err();
+        validate_data_key_ciphertexts(&older, &newer).unwrap_err();
     }
 
     #[test]
@@ -2440,6 +2462,54 @@ mod tests {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
         )));
         assert!(timeout_error.is_retryable());
+    }
+
+    #[test]
+    fn test_probe_current_data_key_does_not_install_failed_candidate() {
+        let keyspace_id = 77;
+        let (mut installed_meta, installed_key) = build_test_encryption_meta(keyspace_id);
+        installed_meta.mut_current().set_file_id(10);
+        let manager = Arc::new(EncryptionKeyManager::new_for_test());
+        current_data_key_from_encryption_meta_bytes(
+            manager.clone(),
+            &installed_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .unwrap();
+
+        let mut candidate = installed_meta.clone();
+        candidate
+            .mut_history()
+            .push(installed_meta.get_current().clone());
+        candidate.mut_current().set_file_id(20);
+        let candidate_key = add_test_data_key(&mut candidate);
+        candidate
+            .mut_current()
+            .set_data_key_id(candidate_key.get_key_id().unwrap());
+        candidate
+            .mut_master_key()
+            .set_vendor("unsupported".to_owned());
+
+        let err =
+            probe_current_data_key_from_encryption_meta(manager.clone(), &candidate, keyspace_id)
+                .unwrap_err();
+        assert!(matches!(err, EncryptionKeyError::UnsupportedVendor(_)));
+        assert_eq!(
+            manager
+                .encryption_meta_by_keyspace(keyspace_id)
+                .unwrap()
+                .as_ref(),
+            &installed_meta
+        );
+        assert_eq!(
+            manager
+                .current_key_by_keyspace(keyspace_id)
+                .unwrap()
+                .unwrap()
+                .core
+                .plain_text,
+            installed_key.core.plain_text
+        );
     }
 
     lazy_static! {
