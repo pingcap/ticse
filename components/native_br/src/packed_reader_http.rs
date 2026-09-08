@@ -461,7 +461,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let socket_path = temp_dir.path().join("packed.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
-        let server = tokio::spawn(serve_listener(listener, test_server(false)));
+        let fixture = test_server(false);
+        let server = tokio::spawn(serve_listener(listener, fixture.clone()));
 
         let stream = UnixStream::connect(&socket_path).await.unwrap();
         let (mut sender, connection) = hyper::client::conn::Builder::new()
@@ -523,11 +524,17 @@ mod tests {
         connection.await.unwrap().unwrap();
         server.abort();
         let _ = server.await;
+
+        // InMemFs owns a runtime that must be dropped outside async context.
+        tokio::task::spawn_blocking(move || drop(fixture))
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_scan_returns_meaningful_trailers() {
-        let response = handle_request(test_server(true), scan_request())
+        let fixture = test_server(true);
+        let response = handle_request(fixture.clone(), scan_request())
             .await
             .unwrap();
         let (data, trailers) = read_scan_response(response).await;
@@ -544,5 +551,10 @@ mod tests {
             .1
             .into_owned();
         assert!(error.contains("no object key for file 99"), "{error}");
+
+        // InMemFs owns a runtime that must be dropped outside async context.
+        tokio::task::spawn_blocking(move || drop(fixture))
+            .await
+            .unwrap();
     }
 }

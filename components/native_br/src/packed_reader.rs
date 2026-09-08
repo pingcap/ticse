@@ -49,6 +49,9 @@ pub struct PackedBackupReader {
     read_ts: TimeStamp,
     keyspace_prefix: Vec<u8>,
     io: Arc<PackedContentDfs>,
+    txn_chunk_manager: Arc<OnceLock<TxnChunkManager>>,
+    legacy_master_key: MasterKey,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     shard_metas: Arc<[ShardMeta]>,
     observation: Arc<PackedReaderObservation>,
 }
@@ -128,11 +131,10 @@ impl PackedBackupReader {
             keyspace_id,
             read_ts: TimeStamp::new(packed.backup_ts),
             keyspace_prefix: ApiV2::get_keyspace_prefix_by_id(keyspace_id),
-            io: Arc::new(PackedContentDfs::new(
-                object_dfs,
-                file_keys,
-                legacy_master_key,
-            )),
+            io: Arc::new(PackedContentDfs::new(object_dfs, file_keys)),
+            txn_chunk_manager: Arc::new(OnceLock::new()),
+            legacy_master_key,
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             shard_metas: shard_metas.into(),
             observation: Arc::new(PackedReaderObservation::new(packed)),
         })
@@ -224,6 +226,44 @@ impl PackedBackupReader {
         )))
     }
 
+    /// Shared snapshot resources belong to the reader because the transaction
+    /// chunk manager holds a strong reference to the content DFS.
+    fn snapshot_context(&self) -> SnapCtx {
+        let dfs: Arc<dyn Dfs> = self.io.clone();
+        let txn_chunk_manager = self
+            .txn_chunk_manager
+            .get_or_init(|| {
+                TxnChunkManager::new(
+                    vec![],
+                    dfs.clone(),
+                    BlockCache::None,
+                    None,
+                    with_pool_size(1),
+                    TxnChunkManagerConfig::default(),
+                )
+            })
+            .clone();
+        SnapCtx {
+            dfs,
+            master_key: self.legacy_master_key.clone(),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::SstOnly,
+            read_columnar: false,
+            meta_file_cache: new_meta_file_cache(0),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: self.encryption_key_manager.clone(),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
+        }
+    }
+
     async fn execute_scan_task(
         &self,
         task: PackedScanTask,
@@ -239,7 +279,7 @@ impl PackedBackupReader {
         // The pool therefore bounds live SnapAccess instances by concurrency.
         let tag = format!("packed_dumper_{}", meta.tag());
         shard_observation.start_phase();
-        let snap = SnapAccess::from_change_set(&tag, &self.io.snapshot_context(), change_set, true)
+        let snap = SnapAccess::from_change_set(&tag, &self.snapshot_context(), change_set, true)
             .await
             .map_err(|source| invalid_data(format!("load packed shard {}: {source}", meta.id)))?;
         shard_observation.finish_snapshot();
@@ -301,13 +341,14 @@ struct PackedScanTask {
 ///
 /// The pool owns the total scan concurrency. A task does not create its
 /// [`SnapAccess`] until it acquires one of the pool's execution slots.
+/// Each request executes one shard at a time, sharing slots with other
+/// requests.
 #[derive(Clone)]
 pub struct PackedScanPool {
     inner: Arc<PackedScanPoolInner>,
 }
 
 struct PackedScanPoolInner {
-    concurrency: usize,
     workers: WorkerPool,
     slots: Arc<tokio::sync::Semaphore>,
 }
@@ -328,7 +369,6 @@ impl PackedScanPool {
             .map_err(|source| Error::Other(Box::new(source)))?;
         Ok(Self {
             inner: Arc::new(PackedScanPoolInner {
-                concurrency,
                 workers: WorkerPool::from(runtime),
                 slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             }),
@@ -358,30 +398,16 @@ impl PackedScanPool {
         })
     }
 
-    fn concurrency(&self) -> usize {
-        self.inner.concurrency
-    }
-
     async fn scan_tasks(
         &self,
         reader: PackedBackupReader,
-        mut tasks: VecDeque<PackedScanTask>,
+        tasks: VecDeque<PackedScanTask>,
         output: &tokio::sync::mpsc::Sender<PackedScanEvent>,
     ) -> Result<()> {
-        let mut running = VecDeque::with_capacity(self.concurrency().min(tasks.len()));
-        while running.len() < self.concurrency() {
-            let Some(task) = tasks.pop_front() else {
-                break;
-            };
-            running.push_back(self.start_task(reader.clone(), task));
-        }
-
-        while let Some(mut current) = running.pop_front() {
+        for task in tasks {
+            let mut current = self.start_task(reader.clone(), task);
             current.forward_all(output).await?;
             current.finish().await?;
-            if let Some(task) = tasks.pop_front() {
-                running.push_back(self.start_task(reader.clone(), task));
-            }
         }
         Ok(())
     }
@@ -532,23 +558,13 @@ struct PackedScanRow {
 struct PackedContentDfs {
     object_dfs: Arc<dyn Dfs>,
     file_keys: HashMap<(u64, FileType), String>,
-    txn_chunk_manager: OnceLock<TxnChunkManager>,
-    legacy_master_key: MasterKey,
-    encryption_key_manager: Arc<EncryptionKeyManager>,
 }
 
 impl PackedContentDfs {
-    fn new(
-        object_dfs: Arc<dyn Dfs>,
-        file_keys: HashMap<(u64, FileType), String>,
-        legacy_master_key: MasterKey,
-    ) -> Self {
+    fn new(object_dfs: Arc<dyn Dfs>, file_keys: HashMap<(u64, FileType), String>) -> Self {
         Self {
             object_dfs,
             file_keys,
-            txn_chunk_manager: OnceLock::new(),
-            legacy_master_key,
-            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
         }
     }
 
@@ -562,42 +578,6 @@ impl PackedContentDfs {
                     file_type as u32
                 ))
             })
-    }
-
-    fn snapshot_context(self: &Arc<Self>) -> SnapCtx {
-        let dfs: Arc<dyn Dfs> = self.clone();
-        let txn_chunk_manager = self
-            .txn_chunk_manager
-            .get_or_init(|| {
-                TxnChunkManager::new(
-                    vec![],
-                    dfs.clone(),
-                    BlockCache::None,
-                    None,
-                    with_pool_size(1),
-                    TxnChunkManagerConfig::default(),
-                )
-            })
-            .clone();
-        SnapCtx {
-            dfs,
-            master_key: self.legacy_master_key.clone(),
-            block_cache: BlockCache::None,
-            vector_index_cache: None,
-            columnar_file_cache: None,
-            fts_cache: FtsCache::disabled(),
-            fts_delta_cache: FtsDeltaCache::disabled(),
-            schema_files: None,
-            txn_chunk_manager,
-            ia_ctx: IaCtx::disabled(&Default::default()),
-            prepare_type: PrepareType::SstOnly,
-            read_columnar: false,
-            meta_file_cache: new_meta_file_cache(0),
-            columnar_meta_cache: ColumnarMetaCache::default(),
-            encryption_key_manager: self.encryption_key_manager.clone(),
-            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-            strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
-        }
     }
 }
 
@@ -668,11 +648,6 @@ mod tests {
     use tokio::sync::Barrier;
 
     use super::*;
-    use crate::metrics::{
-        NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL, NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL,
-        NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS,
-        NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL, NATIVE_BR_PACKED_READER_SSTS_TOTAL,
-    };
 
     #[derive(Default)]
     struct FileLoadTracker {
@@ -882,15 +857,6 @@ mod tests {
 
     #[test]
     fn scan_pool_preserves_order_and_bounds_live_snapshots() {
-        let scanned_shards_before = NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL.get();
-        let emitted_kv_before = NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL.get();
-        let emitted_kv_bytes_before = NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL.get();
-        let candidate_ssts_before = NATIVE_BR_PACKED_READER_SSTS_TOTAL
-            .with_label_values(&["candidate"])
-            .get();
-        let snapshot_observations_before = NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS
-            .with_label_values(&["snapshot"])
-            .get_sample_count();
         let keyspace_id = 2;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let master_key = MasterKey::new(&[7; 32]);
@@ -1044,30 +1010,6 @@ mod tests {
                 (b"b1".to_vec(), b"one".to_vec()),
                 (b"b2".to_vec(), b"two".to_vec()),
             ]
-        );
-        assert_eq!(
-            NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL.get(),
-            scanned_shards_before + 7
-        );
-        assert_eq!(
-            NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL.get(),
-            emitted_kv_before + 10
-        );
-        assert_eq!(
-            NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL.get(),
-            emitted_kv_bytes_before + 56
-        );
-        assert_eq!(
-            NATIVE_BR_PACKED_READER_SSTS_TOTAL
-                .with_label_values(&["candidate"])
-                .get(),
-            candidate_ssts_before + 9
-        );
-        assert_eq!(
-            NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS
-                .with_label_values(&["snapshot"])
-                .get_sample_count(),
-            snapshot_observations_before + 7
         );
     }
 

@@ -157,7 +157,10 @@ parse TiDB schema, table IDs, or row values.
 The caller supplies the process-wide legacy master key when constructing the
 reader. Shards carrying the legacy exported-key property use that key, while
 CMEK shards continue to resolve their KMS and data-key metadata through
-`EncryptionKeyManager`.
+`EncryptionKeyManager`. The reader owns the shared snapshot resources, including
+the transaction chunk manager required by `SnapCtx`. `PackedContentDfs` only
+maps and reads content objects; it must not own the manager, which holds a DFS
+reference and would create a strong reference cycle.
 
 The scan must preserve three invariants. Packed shards must cover the entire
 requested range without a gap. Reads use `WRITE_CF` and the manifest timestamp
@@ -167,10 +170,11 @@ shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
 missing bounds are retained conservatively. Finally, each shard snapshot stays
 inside one scan task. A dedicated bounded worker pool creates `SnapAccess`
 only after the task acquires a pool execution slot, never while ranges are
-being planned. The pool is reusable across scans and owns the aggregate
-concurrency limit. Each request coordinator consumes bounded task result
-channels in key order and starts a replacement only after the oldest task
-finishes. Waiting tasks do not own snapshots. The concurrency setting therefore
+being planned. The shared semaphore limits concurrent shards across requests.
+Each request starts only its current shard, drains its bounded result channel,
+and waits for it to finish before starting the next. Later shards cannot hold
+slots while the coordinator waits for earlier shards. Waiting tasks do not own
+snapshots. The concurrency setting therefore
 caps live shard snapshots across all requests; lowering it trades scan
 throughput for lower packed-file memory usage. Dropping a scan handle closes its
 output and aborts its coordinator. Task-owned RAII guards then abort shard
