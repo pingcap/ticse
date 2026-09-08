@@ -431,6 +431,9 @@ impl AutoSplitController {
 
     fn is_unified_read_pool_busy(&self, unified_read_pool_thread_usage: ThreadUsage) -> bool {
         fail::fail_point!("mock_unified_read_pool_is_busy", |_| { true });
+        // Threshold is thread_count * ratio, not CSE keyspace read CPU quota
+        // (`max_read_cpu_ratio`). A quota-limited store can stay below this
+        // line so CPU fallback never fires; QPS/byte split is independent.
         if self.max_unified_read_pool_thread_count == 0 {
             return false;
         }

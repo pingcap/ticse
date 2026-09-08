@@ -37,7 +37,10 @@ use crate::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
     limiter::RegionLimiter,
-    metrics::{ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_TABLES_HISTOGRAM},
+    metrics::{
+        ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_INDEX_ERROR,
+        HALF_SPLIT_TABLES_HISTOGRAM,
+    },
     prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
@@ -1199,25 +1202,42 @@ impl Shard {
         }
 
         tables.sort_unstable_by(|a, b| b.kv_size.cmp(&a.kv_size).then_with(|| a.id().cmp(&b.id())));
+        let mut index_errors = 0u64;
+        let mut last_index_err = None;
         for table in &tables {
             match Self::in_span_block_key(table, range) {
                 Ok(Some(inner)) => {
+                    if index_errors > 0 {
+                        HALF_SPLIT_INDEX_ERROR.inc_by(index_errors);
+                        warn!(
+                            "failed to load SST index for half split";
+                            "shard_id" => self.id,
+                            "error_count" => index_errors,
+                            "last_table_id" => last_index_err.as_ref().map(|(id, _)| *id),
+                            "last_err" => ?last_index_err.as_ref().map(|(_, e)| e),
+                        );
+                    }
                     let outer_key = self.to_outer_key(inner.as_ref());
                     return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    // Keep looking at other overlapping SSTs. Propagating `?` here
-                    // would skip both a later in-span block and the last-resort
-                    // bucket fallback.
-                    warn!(
-                        "failed to load SST index for half split";
-                        "shard_id" => self.id,
-                        "table_id" => table.id(),
-                        "err" => ?err,
-                    );
+                    // Keep looking at other overlapping SSTs so a later table or
+                    // the last-resort bucket fallback can still run.
+                    index_errors += 1;
+                    last_index_err = Some((table.id(), err));
                 }
             }
+        }
+        if index_errors > 0 {
+            HALF_SPLIT_INDEX_ERROR.inc_by(index_errors);
+            warn!(
+                "failed to load SST index for half split";
+                "shard_id" => self.id,
+                "error_count" => index_errors,
+                "last_table_id" => last_index_err.as_ref().map(|(id, _)| *id),
+                "last_err" => ?last_index_err.as_ref().map(|(_, e)| e),
+            );
         }
         Ok(None)
     }

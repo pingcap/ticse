@@ -1164,6 +1164,11 @@ Flow stats reporting.
   resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
+- Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
+  (default 0.4). It does not use CSE keyspace read CPU quota (`max_read_cpu_ratio`).
+  A store whose reads are quota-capped can stay below that line, so CPU fallback
+  may never trigger while QPS/byte split still can. Whether quota-limited load
+  should split is a product choice, not a threshold tweak.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

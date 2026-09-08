@@ -824,4 +824,9 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref HALF_SPLIT_INDEX_ERROR: IntCounter = register_int_counter!(
+        "kv_engine_half_split_index_error",
+        "WRITE SST current-index loads that failed during a half split. The check continues with other overlapping tables and may still return no key.",
+    )
+    .unwrap();
 }
