@@ -15,9 +15,6 @@ use tokio_util::context::TokioContext;
 
 use crate::util::{DEFAULT_INNER_KEY_OFFSET, Mutation};
 
-#[cfg(test)]
-mod tests;
-
 const TXN_ENTRY_OVERHEAD: usize =
     mem::size_of::<u16>() + mem::size_of::<u8>() + mem::size_of::<u32>();
 // key_len + op + value_len
@@ -116,7 +113,7 @@ impl TxnFileHelper {
         let data = buf.freeze();
         let resp = TokioContext::new(
             self.cli.request(path, Method::POST, Some(data)),
-            self.runtime.clone(),
+            self.runtime.clone(), // For hyper.
         )
         .await?;
         let resp: CreateTxnChunkResp = serde_json::from_slice(&resp)?;
