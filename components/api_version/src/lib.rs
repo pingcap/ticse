@@ -127,6 +127,19 @@ mod tests {
     use crate::api_v2::*;
 
     #[test]
+    fn test_dispatch_api_version() {
+        for version in [ApiVersion::V1, ApiVersion::V1ttl, ApiVersion::V2] {
+            assert_eq!(dispatch_api_version!(version, API::TAG), version);
+        }
+        let result: std::result::Result<ApiVersion, &str> = dispatch_api_version!(
+            ApiVersion::V3,
+            Ok(API::TAG),
+            Err("API V3 is not supported")
+        );
+        assert_eq!(result, Err("API V3 is not supported"));
+    }
+
+    #[test]
     fn test_parse() {
         assert_eq!(ApiV1::parse_key_mode(&b"t_a"[..]), KeyMode::Unknown);
         assert_eq!(ApiV1Ttl::parse_key_mode(&b"ot"[..]), KeyMode::Raw);
