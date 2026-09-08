@@ -50,7 +50,12 @@ const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-fn set_test_encryption_state(engine: &Engine, shard: &Shard, keyspace_id: u32, data_key_id: u32) {
+fn assign_test_encryption_state(
+    engine: &Engine,
+    shard: &Shard,
+    keyspace_id: u32,
+    data_key_id: u32,
+) {
     let key_id = format!("test-keyspace-{keyspace_id}");
     let mut master_key_bytes = key_id.as_bytes().to_vec();
     master_key_bytes.resize(32, 11);
@@ -78,10 +83,14 @@ fn set_test_encryption_state(engine: &Engine, shard: &Shard, keyspace_id: u32, d
         &encryption_meta.write_to_bytes().unwrap(),
         Some(keyspace_id),
     );
-    shard.set_encryption_state(encryption_state.clone());
+    shard.set_encryption_state(encryption_state);
+}
+
+fn set_test_encryption_state(engine: &Engine, shard: &Shard, keyspace_id: u32, data_key_id: u32) {
+    assign_test_encryption_state(engine, shard, keyspace_id, data_key_id);
     engine
         .get_encryption_key_manager()
-        .register_current_encryption_state_for_shard(shard.id, &encryption_state)
+        .register_current_encryption_state_for_shard(shard.id, &shard.get_encryption_state())
         .unwrap();
 }
 
@@ -590,6 +599,47 @@ fn test_split_syncs_registry_for_failed_insert_and_original_id_child() {
 }
 
 #[test]
+fn test_constructing_uninserted_shard_does_not_change_live_encryption() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let live = engine.get_shard(1).unwrap();
+    set_test_encryption_state(&engine, &live, 1, 31);
+    assert_eq!(
+        engine
+            .get_encryption_key_manager()
+            .current_key_by_shard(1)
+            .unwrap()
+            .keyspace_id,
+        Some(1)
+    );
+
+    let mut props = pb::Properties::new();
+    props.set_shard_id(1);
+    let _candidate = Shard::new(
+        engine.get_engine_id(),
+        &props,
+        live.ver + 1,
+        ShardRange::new(
+            &ApiV2::get_txn_keyspace_prefix(100),
+            &ApiV2::get_txn_keyspace_prefix(101),
+        ),
+        KEYSPACE_PREFIX_LEN,
+        engine.core.opts.clone(),
+        &engine.get_master_key(),
+        engine.get_encryption_key_manager(),
+    );
+
+    assert_eq!(
+        engine
+            .get_encryption_key_manager()
+            .current_key_by_shard(1)
+            .unwrap()
+            .keyspace_id,
+        Some(1)
+    );
+}
+
+#[test]
 fn test_remove_keyspace_shards_ignores_stale_registry_membership() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine_api_v2();
@@ -625,8 +675,8 @@ fn test_concurrent_shard_replacements_keep_registry_membership_consistent() {
     let replacement_a = make_replacement(100, 2);
     let replacement_b = make_replacement(200, 3);
     set_test_encryption_state(&engine, &old_shard, 1, 11);
-    set_test_encryption_state(&engine, &replacement_a, 100, 12);
-    set_test_encryption_state(&engine, &replacement_b, 200, 13);
+    assign_test_encryption_state(&engine, &replacement_a, 100, 12);
+    assign_test_encryption_state(&engine, &replacement_b, 200, 13);
 
     // Keep both operations queued behind the lifecycle lock, then release them
     // together. Whichever replacement wins, its canonical and secondary state
@@ -699,7 +749,7 @@ fn test_concurrent_remove_and_replacement_keep_live_shard_registered() {
         replacement_range,
     ));
     set_test_encryption_state(&engine, &old_shard, 1, 21);
-    set_test_encryption_state(&engine, &replacement, 100, 22);
+    assign_test_encryption_state(&engine, &replacement, 100, 22);
 
     // Queue keyspace removal and replacement behind the same lifecycle lock.
     // The replacement must survive regardless of which queued operation runs
@@ -2189,6 +2239,36 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn test_approx_split_does_not_return_range_start() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(
+        new_table(&engine, 41, 100, 400, 141, false, &mut saved_vals),
+        1,
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    let start = outer_key(100);
+    match shard.approx_split(&start, &outer_key(120)).unwrap() {
+        None => {}
+        Some(ApproxSplitKey::Sst(key) | ApproxSplitKey::Block(key)) => {
+            assert_ne!(key.to_raw().unwrap(), start);
+        }
+    }
 }
 
 #[test]

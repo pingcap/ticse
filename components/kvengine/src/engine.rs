@@ -973,9 +973,9 @@ impl EngineCore {
             }
         }
 
-        // Shard construction registers encryption state before the shard is accepted by
-        // the canonical map. Re-registering the live shard also restores the
-        // previous state after a rejected ingest or split insertion.
+        // Publish encryption only after the canonical shard is accepted.
+        // Construction must not register; a rejected candidate would otherwise
+        // overwrite or clear the live shard's mapping.
         let _ = self
             .encryption_key_manager
             .register_current_encryption_state_for_shard(shard.id, &shard.get_encryption_state());

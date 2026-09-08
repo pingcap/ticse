@@ -1146,21 +1146,23 @@ Flow stats reporting.
   `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
   this fallback guarantee. The peer rejects other point ranges again, then
   revalidates leadership and epoch, converts the recorded raw outer-key range
-  to Region encoding, intersects it with the current Region, and first uses a
-  current bucket boundary strictly inside that range. A non-point range without
-  an internal bucket boundary uses the middle boundary from the current Region.
-  If the current Region has no usable internal bucket boundary, a background
-  split-check worker checks current WRITE SST start keys across the whole
-  Region and, only when needed, one SST's current block index. The worker
-  resolves the current active Shard by Region ID and version before this work,
-  and its store-wide single-flight scheduler drops new attempts while one is
-  pending or running. The result returns through the current peer FSM for
-  leader, epoch, Region-bound, and split-precondition validation. A recorded
-  range that no longer overlaps the current Region, incomplete SST metadata,
-  and index errors produce no candidate. Analyze and checksum requests carry no
-  ranges in their resource-metering tags, and the load-split CPU collector
-  ignores records without ranges. Dispatch failures before current-Peer split
-  validation are counted separately from final Raft split failures.
+  to Region encoding, and intersects it with the current Region. Split keys are
+  chosen in this order: a current bucket boundary strictly inside the hot span;
+  otherwise `approx_split` on that span (WRITE SST start, then one SST block
+  index), rejecting keys that are not strictly inside the span; otherwise, as
+  last-resort liveness, the middle internal bucket of the current Region. The
+  last step is used only when SST metadata has no in-span candidate and valid
+  buckets exist. It may sit outside the hot span so a still-hot Region can keep
+  shrinking. Missing, stale, or unordered buckets skip that last step. The
+  worker resolves the current active Shard by Region ID and version, and its
+  store-wide single-flight scheduler drops new attempts while one is pending or
+  running. The result returns through the current peer FSM for leader, epoch,
+  Region-bound, and split-precondition validation. A recorded range that no
+  longer overlaps the current Region, incomplete SST metadata, and index errors
+  produce no candidate. Analyze and checksum requests carry no ranges in their
+  resource-metering tags, and the load-split CPU collector ignores records
+  without ranges. Dispatch failures before current-Peer split validation are
+  counted separately from final Raft split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

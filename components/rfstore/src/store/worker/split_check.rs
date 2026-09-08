@@ -143,19 +143,23 @@ impl Runnable for Runner {
                     return;
                 };
                 let split_key = match shard.approx_split(&start_key, &end_key) {
-                    Ok(Some(ApproxSplitKey::Sst(key))) => {
+                    Ok(Some(ApproxSplitKey::Sst(key)))
+                        if outer_key_strictly_inside(&key, &start_key, &end_key) =>
+                    {
                         LOAD_BASE_SPLIT_EVENT.fallback_sst.inc();
                         key
                     }
-                    Ok(Some(ApproxSplitKey::Block(key))) => {
+                    Ok(Some(ApproxSplitKey::Block(key)))
+                        if outer_key_strictly_inside(&key, &start_key, &end_key) =>
+                    {
                         LOAD_BASE_SPLIT_EVENT.fallback_block.inc();
                         key
                     }
-                    Ok(None) => match fallback_key {
+                    Ok(Some(_)) | Ok(None) => match fallback_key {
                         Some(key) => {
                             // Last-resort Region-wide bucket split so a still-hot
                             // Region can keep shrinking when the hot span has no
-                            // SST/block start.
+                            // usable in-span SST/block start.
                             LOAD_BASE_SPLIT_EVENT.fallback_bucket.inc();
                             Key::from_encoded(key)
                         }
@@ -199,6 +203,13 @@ impl Runner {
     }
 }
 
+fn outer_key_strictly_inside(key: &Key, start: &[u8], end: &[u8]) -> bool {
+    let Ok(raw) = key.to_raw() else {
+        return false;
+    };
+    (start.is_empty() || raw.as_slice() > start) && (end.is_empty() || raw.as_slice() < end)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -221,6 +232,17 @@ mod tests {
             end_key: Vec::new(),
             fallback_key: None,
         }
+    }
+
+    #[test]
+    fn test_outer_key_strictly_inside() {
+        let key = Key::from_raw(b"m");
+        assert!(outer_key_strictly_inside(&key, b"a", b"z"));
+        assert!(!outer_key_strictly_inside(&key, b"m", b"z"));
+        assert!(!outer_key_strictly_inside(&key, b"a", b"m"));
+        assert!(outer_key_strictly_inside(&key, b"", b"z"));
+        assert!(outer_key_strictly_inside(&key, b"a", b""));
+        assert!(!outer_key_strictly_inside(&Key::from_raw(b"a"), b"a", b""));
     }
 
     #[test]

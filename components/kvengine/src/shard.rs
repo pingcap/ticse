@@ -334,8 +334,6 @@ impl Shard {
             master_key,
             Some(range.keyspace_id),
         );
-        let _ = encryption_key_manager
-            .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -1192,8 +1190,10 @@ impl Shard {
         sst_start_keys.dedup_by(|a, b| a.as_ref() == b.as_ref());
         if !sst_start_keys.is_empty() {
             let split_key = sst_start_keys[sst_start_keys.len() / 2].as_ref();
-            let outer_key = self.to_outer_key(split_key);
-            return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
+            if range.exclusive_overlap_key(split_key) {
+                let outer_key = self.to_outer_key(split_key);
+                return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
+            }
         }
 
         let Some(mut representative) = tables.first() else {
@@ -1214,6 +1214,9 @@ impl Shard {
             return Ok(None);
         }
         let block_key = index.clone_block_key(first + (last - first) / 2);
+        if !range.exclusive_overlap_key(block_key.as_ref()) {
+            return Ok(None);
+        }
         let outer_key = self.to_outer_key(block_key.as_ref());
         Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))))
     }

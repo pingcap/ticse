@@ -207,8 +207,9 @@ Why:
 - Owns shard registry and keyspace -> shard mapping.
 - Serializes shard lifecycle changes with `shard_lifecycle_lock`. A lifecycle
   operation updates the canonical shard map, keyspace membership, and
-  encryption registry while holding this lock. KV reads and writes do not take
-  the lock.
+  encryption registry while holding this lock. `Shard::new` only builds local
+  `EncryptionState`; registration happens when the shard is accepted into the
+  canonical map. KV reads and writes do not take the lock.
 - Runs background workers: flush, compaction, free-mem.
 
 ### 5.2 Shard Structure
