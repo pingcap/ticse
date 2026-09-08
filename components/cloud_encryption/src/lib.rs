@@ -1319,14 +1319,9 @@ pub fn probe_current_data_key_from_encryption_meta(
             m.runtime.clone(),
         )),
     };
-    let cached_meta = entry.encryption_meta();
-    let candidate = if cached_meta.as_ref() == encryption_meta {
-        cached_meta
-    } else {
-        Arc::new(encryption_meta.clone())
-    };
-    let result =
-        entry.get_data_key_from_meta(&candidate, encryption_meta.get_current().get_data_key_id());
+    let candidate = Arc::new(encryption_meta.clone());
+    let result = entry
+        .resolve_data_key_from_meta(&candidate, encryption_meta.get_current().get_data_key_id());
     EncryptionKey::observe_key_result(&result);
     result.map(drop)
 }
