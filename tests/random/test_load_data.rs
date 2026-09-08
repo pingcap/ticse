@@ -118,7 +118,7 @@ fn do_load_data(
     // problem.
     // Also note that in production environment the retry of ingest will fail (and
     // will never succeed) due to the conflict.
-    // See `ShardMeta::check_overlap_for_load_data`.
+    // See `ShardMeta::check_overlap_for_ingest`.
     let extra_guard = lock.extra_lock();
 
     if keyspace_manager

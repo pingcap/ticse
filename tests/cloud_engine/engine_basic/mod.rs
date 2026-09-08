@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod test_blob_store;
+mod test_commit_ts;
 mod test_engine_seek_region;
 mod test_engine_snapshot;
 mod test_remote_coprocessor;
@@ -658,6 +659,8 @@ fn test_cloud_store_reverse_scan() {
             lower_bound,
             upper_bound,
             false,
+            false,
+            false,
         )
         .unwrap();
         let mut indices = vec![2, 3, 4];
@@ -700,6 +703,8 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             None,
             Some(Key::from_raw(&i_to_key(2))),
             false,
+            false,
+            false,
         )
         .unwrap();
         let mut keys = Vec::new();
@@ -728,6 +733,8 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             u64::MAX,
             None,
             None,
+            false,
+            false,
             false,
         )
         .unwrap();
@@ -970,6 +977,8 @@ fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner
         None,
         None,
         false,
+        false,
+        false,
     )
     .unwrap()
 }
@@ -1001,6 +1010,7 @@ fn reset_range(scanner: &mut CloudStoreScanner, desc: bool, lower: usize, upper:
     scanner
         .reset_range(
             desc,
+            false,
             Some(Key::from_raw(&i_to_key(lower))),
             Some(Key::from_raw(&i_to_key(upper))),
         )

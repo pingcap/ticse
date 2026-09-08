@@ -4,6 +4,7 @@
 use api_version::KvFormat;
 use collections::HashMap;
 use kvproto::kvrpcpb::*;
+use raftstore::store::is_load_based_split_enabled;
 use tikv::{
     server::{
         metrics::{GrpcTypeKind, REQUEST_BATCH_SIZE_HISTOGRAM_VEC},
@@ -27,17 +28,41 @@ pub const MAX_BATCH_GET_REQUEST_COUNT: usize = 10;
 pub const MIN_BATCH_GET_REQUEST_COUNT: usize = 4;
 pub const MAX_QUEUE_SIZE_PER_WORKER: usize = 16;
 
-struct PendingGetBatch {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GetBatchKey {
     keyspace_id: u32,
+    region_id: Option<u64>,
+}
+
+impl GetBatchKey {
+    fn new(req: &GetRequest, partition_by_region: bool) -> Self {
+        let ctx = req.get_context();
+        Self {
+            keyspace_id: ctx.get_keyspace_id(),
+            region_id: partition_by_region.then(|| ctx.get_region_id()),
+        }
+    }
+
+    fn matches(self, req: &GetRequest) -> bool {
+        let ctx = req.get_context();
+        ctx.get_keyspace_id() == self.keyspace_id
+            && self
+                .region_id
+                .is_none_or(|region_id| ctx.get_region_id() == region_id)
+    }
+}
+
+struct PendingGetBatch {
+    key: GetBatchKey,
     gets: Vec<GetRequest>,
     ids: Vec<u64>,
     trackers: Vec<TrackerToken>,
 }
 
 impl PendingGetBatch {
-    fn new(keyspace_id: u32, capacity: usize) -> Self {
+    fn new(key: GetBatchKey, capacity: usize) -> Self {
         Self {
-            keyspace_id,
+            key,
             gets: Vec::with_capacity(capacity),
             ids: Vec::with_capacity(capacity),
             trackers: Vec::with_capacity(capacity),
@@ -45,7 +70,7 @@ impl PendingGetBatch {
     }
 
     fn push(&mut self, req: GetRequest, id: u64, tracker: TrackerToken) {
-        debug_assert_eq!(req.get_context().get_keyspace_id(), self.keyspace_id);
+        debug_assert!(self.key.matches(&req));
         self.gets.push(req);
         self.ids.push(id);
         self.trackers.push(tracker);
@@ -57,20 +82,22 @@ impl PendingGetBatch {
 }
 
 pub struct ReqBatcher {
-    get_batches: HashMap<u32, PendingGetBatch>,
+    get_batches: HashMap<GetBatchKey, PendingGetBatch>,
     ready_get_batches: Vec<PendingGetBatch>,
     begin_instant: Instant,
     batch_size: usize,
+    partition_by_region: bool,
 }
 
 impl ReqBatcher {
-    pub fn new(batch_size: usize) -> ReqBatcher {
+    pub fn new(batch_size: usize, partition_by_region: bool) -> ReqBatcher {
         let begin_instant = Instant::now_coarse();
         ReqBatcher {
             get_batches: HashMap::default(),
             ready_get_batches: vec![],
             begin_instant,
             batch_size: std::cmp::min(batch_size, MAX_BATCH_GET_REQUEST_COUNT),
+            partition_by_region,
         }
     }
 
@@ -84,16 +111,16 @@ impl ReqBatcher {
             RequestType::KvBatchGetCommand,
             req.get_version(),
         )));
-        let keyspace_id = req.get_context().get_keyspace_id();
+        let key = GetBatchKey::new(&req, self.partition_by_region);
         let batch_size = self.batch_size;
         let batch = self
             .get_batches
-            .entry(keyspace_id)
-            .or_insert_with(|| PendingGetBatch::new(keyspace_id, batch_size));
+            .entry(key)
+            .or_insert_with(|| PendingGetBatch::new(key, batch_size));
         batch.push(req, id, tracker);
         if batch.len() >= self.batch_size {
             self.ready_get_batches
-                .push(self.get_batches.remove(&keyspace_id).unwrap());
+                .push(self.get_batches.remove(&key).unwrap());
         }
     }
 
@@ -129,15 +156,12 @@ fn dispatch_get_batch<E: Engine, L: LockManager, F: KvFormat>(
     begin_instant: Instant,
 ) {
     debug_assert!(
-        batch
-            .gets
-            .iter()
-            .all(|req| req.get_context().get_keyspace_id() == batch.keyspace_id),
-        "a scheduled Get batch must belong to one keyspace"
+        batch.gets.iter().all(|req| batch.key.matches(req)),
+        "a scheduled Get batch must match its batching key"
     );
     future_batch_get_command(
         storage,
-        batch.keyspace_id,
+        batch.key.keyspace_id,
         batch.ids,
         batch.gets,
         batch.trackers,
@@ -159,8 +183,10 @@ impl BatcherBuilder {
         }
     }
     pub fn build(&self, queue_per_worker: usize, req_batch_size: usize) -> Option<ReqBatcher> {
+        let partition_by_region = is_load_based_split_enabled();
         fail::fail_point!("force_batch_get_command", |_| {
-            self.enable_batch.then(|| ReqBatcher::new(req_batch_size))
+            self.enable_batch
+                .then(|| ReqBatcher::new(req_batch_size, partition_by_region))
         });
         if !self.enable_batch {
             return None;
@@ -168,12 +194,15 @@ impl BatcherBuilder {
         if req_batch_size > self.pool_size * MIN_BATCH_GET_REQUEST_COUNT
             && queue_per_worker >= MIN_BATCH_GET_REQUEST_COUNT
         {
-            return Some(ReqBatcher::new(req_batch_size / self.pool_size));
+            return Some(ReqBatcher::new(
+                req_batch_size / self.pool_size,
+                partition_by_region,
+            ));
         }
         if req_batch_size >= MIN_BATCH_GET_REQUEST_COUNT
             && queue_per_worker >= MAX_QUEUE_SIZE_PER_WORKER
         {
-            return Some(ReqBatcher::new(req_batch_size));
+            return Some(ReqBatcher::new(req_batch_size, partition_by_region));
         }
         None
     }
@@ -317,9 +346,10 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
 mod tests {
     use super::*;
 
-    fn new_get_request(keyspace_id: u32) -> GetRequest {
+    fn new_get_request(keyspace_id: u32, region_id: u64) -> GetRequest {
         let mut req = GetRequest::default();
         req.mut_context().set_keyspace_id(keyspace_id);
+        req.mut_context().set_region_id(region_id);
         req.mut_context().set_priority(CommandPri::Normal);
         req
     }
@@ -340,15 +370,16 @@ mod tests {
     fn test_req_batcher_partitions_gets_by_keyspace() {
         const KEYSPACE_A: u32 = 11;
         const KEYSPACE_B: u32 = 22;
-        let mut batcher = ReqBatcher::new(2);
+        let mut batcher = ReqBatcher::new(2, false);
 
-        batcher.add_get_request(new_get_request(KEYSPACE_A), 1);
-        batcher.add_get_request(new_get_request(KEYSPACE_B), 2);
-        batcher.add_get_request(new_get_request(KEYSPACE_A), 3);
+        batcher.add_get_request(new_get_request(KEYSPACE_A, 1), 1);
+        batcher.add_get_request(new_get_request(KEYSPACE_B, 1), 2);
+        batcher.add_get_request(new_get_request(KEYSPACE_A, 2), 3);
 
         assert_eq!(batcher.ready_get_batches.len(), 1);
         let ready_batch = &batcher.ready_get_batches[0];
-        assert_eq!(ready_batch.keyspace_id, KEYSPACE_A);
+        assert_eq!(ready_batch.key.keyspace_id, KEYSPACE_A);
+        assert_eq!(ready_batch.key.region_id, None);
         assert_eq!(ready_batch.ids, vec![1, 3]);
         assert!(
             ready_batch
@@ -357,8 +388,16 @@ mod tests {
                 .all(|req| req.get_context().get_keyspace_id() == KEYSPACE_A)
         );
 
-        assert!(!batcher.get_batches.contains_key(&KEYSPACE_A));
-        let pending_batch = batcher.get_batches.get(&KEYSPACE_B).unwrap();
+        let keyspace_a = GetBatchKey {
+            keyspace_id: KEYSPACE_A,
+            region_id: None,
+        };
+        let keyspace_b = GetBatchKey {
+            keyspace_id: KEYSPACE_B,
+            region_id: None,
+        };
+        assert!(!batcher.get_batches.contains_key(&keyspace_a));
+        let pending_batch = batcher.get_batches.get(&keyspace_b).unwrap();
         assert_eq!(pending_batch.ids, vec![2]);
         assert!(
             pending_batch
@@ -366,6 +405,37 @@ mod tests {
                 .iter()
                 .all(|req| req.get_context().get_keyspace_id() == KEYSPACE_B)
         );
+
+        remove_trackers(&batcher);
+    }
+
+    #[test]
+    fn test_req_batcher_partitions_gets_by_region_for_load_split() {
+        const KEYSPACE_ID: u32 = 11;
+        const REGION_A: u64 = 101;
+        const REGION_B: u64 = 202;
+        let mut batcher = ReqBatcher::new(2, true);
+
+        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_A), 1);
+        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_B), 2);
+        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_A), 3);
+
+        assert_eq!(batcher.ready_get_batches.len(), 1);
+        let ready_batch = &batcher.ready_get_batches[0];
+        assert_eq!(ready_batch.key.keyspace_id, KEYSPACE_ID);
+        assert_eq!(ready_batch.key.region_id, Some(REGION_A));
+        assert_eq!(ready_batch.ids, vec![1, 3]);
+
+        let region_a = GetBatchKey {
+            keyspace_id: KEYSPACE_ID,
+            region_id: Some(REGION_A),
+        };
+        let region_b = GetBatchKey {
+            keyspace_id: KEYSPACE_ID,
+            region_id: Some(REGION_B),
+        };
+        assert!(!batcher.get_batches.contains_key(&region_a));
+        assert_eq!(batcher.get_batches.get(&region_b).unwrap().ids, vec![2]);
 
         remove_trackers(&batcher);
     }

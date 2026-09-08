@@ -532,24 +532,6 @@ impl RaftPeers {
         region_state.merge_from_bytes(&region_state_val).unwrap();
         Some(region_state)
     }
-
-    pub fn clone_keyspace(&self, keyspace_id: u32) -> RaftPeers {
-        // This clone_keyspace is invoked by the native br rfengine cache. Since
-        // rfengine compaction is disabled and rlog files do not change, multiple cloned
-        // keyspace rfengines can safely share the same rlog file files.
-        let new_peers = RaftPeers::new(self.dir.clone(), self.peer_rlog_files.clone());
-        let new_peers_guard = new_peers.peers.pin();
-        let peers = self.peers.pin();
-        for (&peer_id, peer_data) in peers.iter() {
-            let peer_data = peer_data.read().unwrap();
-            if peer_data.keyspace_id != keyspace_id {
-                continue;
-            }
-            new_peers_guard.insert(peer_id, RwLock::new(peer_data.clone()));
-        }
-        drop(new_peers_guard);
-        new_peers
-    }
 }
 
 /// Finds the largest index eligible for offloading, given a target

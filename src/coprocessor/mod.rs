@@ -37,6 +37,7 @@ pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
 mod runtime_budget;
+mod scan_limiter;
 mod statistics;
 mod tracker;
 
@@ -45,10 +46,13 @@ use std::{ops::Deref, sync::Arc};
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
+    RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult, RemoteCopScanStats,
     make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
+    remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
+use protobuf::Message;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use resource_control::CpuTokenHandle;
@@ -56,6 +60,7 @@ use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
 use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
+use tipb::ResourceGroupTag;
 use txn_types::TsSet;
 
 pub use self::{
@@ -70,6 +75,21 @@ pub const REQ_TYPE_CHECKSUM: i64 = 105;
 pub const REQ_TYPE_DB9_DAG: i64 = 10001;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
+
+/// Decodes the SQL digest embedded in a request's resource group tag.
+///
+/// Returns an empty string when the tag is absent or malformed.
+pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
+    if resource_group_tag.is_empty() {
+        return String::new();
+    }
+
+    let mut tag = ResourceGroupTag::new();
+    if tag.merge_from_bytes(resource_group_tag).is_err() {
+        return String::new();
+    }
+    hex::encode(tag.get_sql_digest())
+}
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
