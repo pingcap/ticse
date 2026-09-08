@@ -70,9 +70,10 @@ where
     }
 
     let mut rng = rand::thread_rng();
-    key_ranges.partial_shuffle(&mut rng, sample_num);
-    key_ranges.truncate(sample_num);
-    key_ranges
+    // rand 0.8 places the sampled prefix in the returned first slice (the
+    // tail of the buffer), not the head.
+    let (sampled, _) = key_ranges.partial_shuffle(&mut rng, sample_num);
+    sampled.to_vec()
 }
 
 pub struct Sample {
@@ -1503,6 +1504,34 @@ mod tests {
             &cpu_stats_receiver,
             &mut ThreadInfoStatistics::default(),
             &SplitValidator::new(),
+        );
+    }
+
+    #[test]
+    fn test_sample_can_select_middle_ranges() {
+        let key_ranges: Vec<Vec<KeyRange>> = (0..200u16)
+            .map(|i| {
+                let key = i.to_be_bytes().to_vec();
+                vec![build_key_range(&key, &key, false)]
+            })
+            .collect();
+        let mut seen_middle = false;
+        for _ in 0..40 {
+            let sampled = sample(20, key_ranges.clone(), |x| x);
+            assert_eq!(sampled.len(), 20);
+            let unique: HashSet<_> = sampled.iter().map(|r| r.start_key.clone()).collect();
+            assert_eq!(unique.len(), 20);
+            seen_middle |= sampled.iter().any(|r| {
+                let v = u16::from_be_bytes([r.start_key[0], r.start_key[1]]);
+                (20..180).contains(&v)
+            });
+            if seen_middle {
+                break;
+            }
+        }
+        assert!(
+            seen_middle,
+            "partial_shuffle samples belong in the tail; keeping the head excludes indexes 20..180"
         );
     }
 
