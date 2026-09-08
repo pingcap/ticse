@@ -60,6 +60,21 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
+fn cache_legacy_gc_safe_point(cache: &DashMap<u32, u64>, point: &pdpb::GcSafePointV2) {
+    // This cache is keyed by legacy keyspace IDs. A V3 identity must never fall
+    // through the legacy getter and overwrite keyspace zero's safe point.
+    if point.has_keyspace_identity() {
+        warn!("ignoring API V3 GC safe point in legacy keyspace cache");
+        return;
+    }
+    let keyspace_id = point.get_keyspace_id();
+    cache.insert(keyspace_id, point.gc_safe_point);
+    debug!(
+        "load keyspace gc safe point v2, update cache keyspace id:{}, gc safe point:{}",
+        keyspace_id, point.gc_safe_point
+    );
+}
+
 fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
     match err {
         grpcio::Error::RpcFailure(status)
@@ -537,12 +552,7 @@ impl RpcClient {
         match sync_resp {
             Ok(mut resp) => {
                 for gc_safe_point in resp.take_gc_safe_points().iter() {
-                    self.ks_safepoint_v2
-                        .insert(gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point);
-                    debug!(
-                        "load keyspace gc safe point v2, update cache keyspace id:{}, gc safe point:{}",
-                        gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point
-                    );
+                    cache_legacy_gc_safe_point(&self.ks_safepoint_v2, gc_safe_point);
                 }
                 self.ks_gc_sp_revision
                     .store(resp.get_revision(), Ordering::SeqCst);
@@ -1911,6 +1921,31 @@ mod tests {
     use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
 
     use super::*;
+
+    #[test]
+    fn test_gc_safe_point_legacy_and_v3_identity() {
+        use protobuf::Message;
+
+        let cache = DashMap::default();
+        let mut point = pdpb::GcSafePointV2::default();
+        // Older proto3 writers omit the zero keyspace ID; field 2 is the safe point.
+        point.merge_from_bytes(&[0x10, 100]).unwrap();
+        cache_legacy_gc_safe_point(&cache, &point);
+        assert_eq!(*cache.get(&0).unwrap(), 100);
+
+        point.set_keyspace_id(7);
+        cache_legacy_gc_safe_point(&cache, &point);
+        assert_eq!(*cache.get(&7).unwrap(), 100);
+
+        let mut identity = kvproto::apipb::KeyspaceIdentity::default();
+        identity.set_namespace_id(1);
+        identity.set_keyspace_id(0);
+        point.set_keyspace_identity(identity);
+        point.set_gc_safe_point(200);
+        cache_legacy_gc_safe_point(&cache, &point);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(*cache.get(&0).unwrap(), 100);
+    }
 
     #[test]
     fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
