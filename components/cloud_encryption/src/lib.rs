@@ -64,6 +64,25 @@ pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
 
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
 
+/// Extracts the logical data-key ID from a V2 file encryption header.
+///
+/// Returns `None` for unencrypted, legacy, or unknown header formats.
+pub fn data_key_id_from_encryption_header(encryption_header: u32) -> Option<u32> {
+    ((encryption_header >> 24) as u8 == ENCRYPTION_DATA_FORMAT)
+        .then_some(encryption_header & MAX_DATA_KEY_ID)
+}
+
+/// Builds a complete V2 encryption header for a logical data-key ID.
+pub fn encryption_header_from_data_key_id(data_key_id: u32) -> Result<u32> {
+    if data_key_id > MAX_DATA_KEY_ID {
+        return Err(EncryptionKeyError::InvalidEncryptionState(format!(
+            "data key id {} exceeds the 24-bit encryption header space",
+            data_key_id
+        )));
+    }
+    Ok(((ENCRYPTION_DATA_FORMAT as u32) << 24) | data_key_id)
+}
+
 #[derive(Debug, Error)]
 pub enum EncryptionKeyError {
     #[error("Invalid empty master key")]
@@ -382,6 +401,15 @@ impl EncryptionState {
         }
     }
 
+    /// Returns the generation marker used by immutable-file producers.
+    pub fn output_encryption_ver(&self) -> Option<u32> {
+        match self {
+            Self::Disabled => Some(0),
+            Self::Invalid { .. } => None,
+            _ => self.encryption_header(),
+        }
+    }
+
     /// Resolves this state into an immediately usable encryption key.
     pub fn resolve_ready_key(&self) -> Result<Option<EncryptionKey>> {
         let result = match self {
@@ -397,7 +425,10 @@ impl EncryptionState {
                     self.encryption_header().unwrap(),
                     Some(encryption_meta),
                 )
-                .map(|key| key.with_key_manager(key_manager.clone())),
+                .map(|key| {
+                    key.with_key_manager(key_manager.clone())
+                        .with_encryption_meta(encryption_meta.clone())
+                }),
             Self::Invalid { err, .. } => {
                 Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
             }
@@ -435,7 +466,10 @@ impl EncryptionState {
             } => {
                 let result = key_manager
                     .get_data_key_by_header(*keyspace_id, encryption_header, Some(encryption_meta))
-                    .map(|key| key.with_key_manager(key_manager.clone()));
+                    .map(|key| {
+                        key.with_key_manager(key_manager.clone())
+                            .with_encryption_meta(encryption_meta.clone())
+                    });
                 EncryptionKey::observe_key_result(&result);
                 result
             }
@@ -500,6 +534,7 @@ impl EncryptionKey {
                 cipher_text,
                 plain_text,
                 key_manager: None,
+                encryption_meta: None,
             }),
         }
     }
@@ -513,6 +548,7 @@ impl EncryptionKey {
                 cipher_text: vec![],
                 plain_text: vec![],
                 key_manager: None,
+                encryption_meta: None,
             }),
         }
     }
@@ -526,6 +562,12 @@ impl EncryptionKey {
     pub fn with_key_manager(&self, m: Arc<EncryptionKeyManager>) -> Self {
         EncryptionKey {
             core: Arc::new(self.core.with_key_manager(m)),
+        }
+    }
+
+    fn with_encryption_meta(&self, encryption_meta: Arc<EncryptionMeta>) -> Self {
+        EncryptionKey {
+            core: Arc::new(self.core.with_encryption_meta(encryption_meta)),
         }
     }
 
@@ -560,8 +602,18 @@ impl EncryptionKey {
                 )
             })?;
             key_manager
-                .get_data_key_by_header(keyspace_id, encryption_header, None)
-                .map(|key| key.with_key_manager(key_manager))
+                .get_data_key_by_header(
+                    keyspace_id,
+                    encryption_header,
+                    self.encryption_meta.as_ref(),
+                )
+                .map(|key| {
+                    let key = key.with_key_manager(key_manager);
+                    match &self.encryption_meta {
+                        Some(encryption_meta) => key.with_encryption_meta(encryption_meta.clone()),
+                        None => key,
+                    }
+                })
         })();
         Self::observe_key_result(&result);
         result
@@ -600,6 +652,10 @@ pub struct EncryptionKeyCore {
     pub cipher_text: Vec<u8>,
     pub plain_text: Vec<u8>,
     pub key_manager: Option<Arc<EncryptionKeyManager>>,
+    // Historical-key lookup must use the Region-local metadata. During
+    // collision repair, one logical ID can have different bindings in two
+    // Regions of the same keyspace.
+    encryption_meta: Option<Arc<EncryptionMeta>>,
 }
 
 impl EncryptionKeyCore {
@@ -712,6 +768,7 @@ impl EncryptionKeyCore {
             cipher_text: self.cipher_text.clone(),
             plain_text: self.plain_text.clone(),
             key_manager: self.key_manager.clone(),
+            encryption_meta: self.encryption_meta.clone(),
         }
     }
 
@@ -723,6 +780,19 @@ impl EncryptionKeyCore {
             cipher_text: self.cipher_text.clone(),
             plain_text: self.plain_text.clone(),
             key_manager: Some(key_manager),
+            encryption_meta: self.encryption_meta.clone(),
+        }
+    }
+
+    fn with_encryption_meta(&self, encryption_meta: Arc<EncryptionMeta>) -> Self {
+        Self {
+            key_type: self.key_type,
+            data_key_id: self.data_key_id,
+            keyspace_id: self.keyspace_id,
+            cipher_text: self.cipher_text.clone(),
+            plain_text: self.plain_text.clone(),
+            key_manager: self.key_manager.clone(),
+            encryption_meta: Some(encryption_meta),
         }
     }
 
@@ -746,6 +816,7 @@ impl EncryptionKeyCore {
             cipher_text: self.cipher_text.clone(),
             plain_text: self.plain_text.clone(),
             key_manager: self.key_manager.clone(),
+            encryption_meta: self.encryption_meta.clone(),
         })
     }
 
@@ -1224,7 +1295,7 @@ pub fn current_data_key_from_encryption_meta_bytes(
         m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id)?;
     let result = entry.get_data_key_from_meta(&incoming, data_key_id);
     EncryptionKey::observe_key_result(&result);
-    result.map(|key| key.with_key_manager(m))
+    result.map(|key| key.with_key_manager(m).with_encryption_meta(incoming))
 }
 
 /// Registers serialized `EncryptionMeta` and returns state for its current data
@@ -2289,6 +2360,14 @@ mod tests {
     }
 
     #[test]
+    fn test_data_key_id_from_encryption_header() {
+        assert_eq!(data_key_id_from_encryption_header(0), None);
+        assert_eq!(data_key_id_from_encryption_header(0x0100_0042), Some(0x42));
+        assert_eq!(data_key_id_from_encryption_header(0x0200_0042), None);
+        assert_eq!(EncryptionState::Disabled.output_encryption_ver(), Some(0));
+    }
+
+    #[test]
     fn test_master_key_encryption_context_round_trip() {
         let mut master_key = kvenginepb::MasterKey::default();
         let encryption_context = BTreeMap::from([
@@ -2772,6 +2851,55 @@ mod tests {
             mgr.current_key_by_shard(5),
             Err(EncryptionKeyError::InvalidEncryptionState(_))
         ));
+    }
+
+    #[test]
+    fn test_ready_key_uses_region_metadata_for_conflicting_historical_id() {
+        let keyspace_id = 100;
+        let (mut cached_meta, cached_historical_key) = build_test_encryption_meta(keyspace_id);
+        let historical_id = cached_historical_key.get_key_id().unwrap();
+        let current_key = add_test_data_key(&mut cached_meta);
+        cached_meta
+            .mut_current()
+            .set_data_key_id(current_key.get_key_id().unwrap());
+        cached_meta.mut_current().set_file_id(100);
+
+        let mut region_meta = cached_meta.clone();
+        region_meta.mut_current().set_file_id(50);
+        let region_historical_key = add_test_data_key(&mut region_meta);
+        let region_historical = region_meta
+            .mut_data_keys()
+            .remove(&region_historical_key.get_key_id().unwrap())
+            .unwrap();
+        region_meta
+            .mut_data_keys()
+            .insert(historical_id, region_historical);
+
+        let manager = Arc::new(EncryptionKeyManager::new_for_test());
+        current_data_key_from_encryption_meta_bytes(
+            manager.clone(),
+            &cached_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .unwrap();
+        let region_current = current_data_key_from_encryption_meta_bytes(
+            manager,
+            &region_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .unwrap();
+
+        let resolved = region_current
+            .switch_if_header_mismatch(encryption_header_from_data_key_id(historical_id).unwrap())
+            .unwrap();
+        assert_eq!(
+            resolved.core.plain_text,
+            region_historical_key.core.plain_text
+        );
+        assert_ne!(
+            resolved.core.plain_text,
+            cached_historical_key.core.plain_text
+        );
     }
 
     #[test]

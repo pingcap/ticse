@@ -50,6 +50,9 @@ message ChangeSet {
   Snapshot snapshot_diff = 27;
   ClearColumnar clear_columnar_with_restore_version = 28;
   FtsUpdate fts_update = 29;
+  // Encryption header selected when immutable-file output generation started.
+  // The leader rejects output from an obsolete encryption generation.
+  uint32 output_encryption_ver = 30;
 }
 
 // A set of small changesets of the same peer.
@@ -236,6 +239,10 @@ message TxnFileRef {
   bytes inner_lower_bound = 7;
   // Upper bound (exclusive) without keyspace prefix.
   bytes inner_upper_bound = 8;
+
+  // Set only when this request introduces new live chunk references.
+  uint32 output_encryption_ver = 9;
+  bool adds_chunks = 10;
 }
 
 message Schema {

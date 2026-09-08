@@ -694,8 +694,15 @@ impl FlushWorker {
         self.pool.spawn(tikv_util::init_task_local(async move {
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
+            if let Ok(shard) = engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                task.encryption_state = shard.get_encryption_state();
+            }
+            let output_encryption_ver = task
+                .encryption_state
+                .encryption_header()
+                .unwrap_or_default();
             tikv_util::set_current_region(id_ver.id);
-            let res = match task.resolve_encryption_key() {
+            let mut res = match task.resolve_encryption_key() {
                 Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
                 Ok(()) => engine.flush_initial(task).await,
                 Err(err @ Error::EncryptionKeyUnavailable(_)) => {
@@ -706,6 +713,26 @@ impl FlushWorker {
                 }
                 Err(err) => Err(err),
             };
+            if let Ok(change_set) = &mut res {
+                change_set.set_output_encryption_ver(output_encryption_ver);
+            }
+            if res.is_ok() {
+                if let Ok(shard) = engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if !shard.is_encryption_output_current(output_encryption_ver) {
+                        let current_encryption_ver = shard.current_output_encryption_ver();
+                        warn!(
+                            "{} discard flush output from an obsolete encryption generation",
+                            id_ver;
+                            "output_encryption_ver" => output_encryption_ver,
+                            "current_encryption_ver" => ?current_encryption_ver,
+                        );
+                        res = Err(Error::StaleEncryptionOutput {
+                            output_encryption_ver,
+                            current_encryption_ver,
+                        });
+                    }
+                }
+            }
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
                 id_ver,
                 snap_version,

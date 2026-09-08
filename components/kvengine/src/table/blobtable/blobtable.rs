@@ -314,6 +314,12 @@ impl BlobTable {
             .unwrap_or_else(|| panic!("file is not set"))
             .size()
     }
+
+    /// Returns the encryption header stored in this blob file.
+    pub fn encryption_ver(&self) -> u32 {
+        self.encryption_ver
+    }
+
     pub fn smallest_biggest_key(&self) -> (InnerKey<'_>, InnerKey<'_>) {
         (self.smallest_key(), self.biggest_key())
     }

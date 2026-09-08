@@ -150,6 +150,19 @@ Rules of thumb:
   - that signal comes from loaded shard properties or, if startup sees only
     plain shards, from a real-vendor global master key that seeds legacy mode
 
+### 3.5 Data-Key Rewrite Safety
+
+- The applied `ShardData` file references are the authority for data-key usage;
+  unloaded objects make the check fail closed until preparation finishes.
+- File-producing ChangeSets carry the encryption generation captured by their
+  builder. The leader rejects them while an encryption-meta update is in flight
+  or when that generation is no longer current, then existing workers retry.
+- Region rewrite is stateless: the control plane repeatedly inspects usage and
+  requests existing row/blob or columnar major compaction. Live txn chunks block
+  completion, and new txn-file prewrites must use the current generation.
+- A data key may be removed from live metadata only after this inventory reaches
+  zero; its ID remains in history so it cannot be reused.
+
 ## 4. Key Encoding, Ranges, And Versioning
 
 ### 4.1 Outer Key vs Inner Key

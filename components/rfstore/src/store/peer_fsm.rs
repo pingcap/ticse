@@ -3107,6 +3107,19 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(resp);
             return;
         }
+        // Legacy SST conversion builds encrypted files outside the peer FSM,
+        // so apply the same rotation fence used by background ChangeSets. A
+        // zero marker is retained for compatibility with external unencrypted
+        // ingest files, which do not reference a CMEK data key.
+        if self.should_reject_encryption_output(&cs, true) {
+            let mut response = RaftCmdResponse::default();
+            response.mut_header().mut_error().set_message(format!(
+                "region {} ingest output uses an obsolete encryption generation",
+                cs.get_shard_id()
+            ));
+            callback.invoke_with_response(response);
+            return;
+        }
 
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let ingest_files = cs.mut_ingest_files();
@@ -3275,7 +3288,51 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
         info!("generate meta change event {:?}", &cs; "region" => tag);
+        if self.should_reject_encryption_output(&cs, false) {
+            warn!(
+                "{} reject immutable-file output from an obsolete encryption generation",
+                tag;
+                "output_encryption_ver" => cs.get_output_encryption_ver(),
+            );
+            let engine = &self.ctx.global.engines.kv;
+            engine.meta_committed(&cs, true);
+            let mut response = RaftCmdResponse::default();
+            response.mut_header().mut_error().set_message(format!(
+                "region {} immutable-file output uses an obsolete encryption generation",
+                cs.get_shard_id()
+            ));
+            cb.invoke_with_response(response);
+            return;
+        }
         self.propose_change_set(cs, cb);
+    }
+
+    fn should_reject_encryption_output(
+        &mut self,
+        change_set: &kvenginepb::ChangeSet,
+        allow_unmarked_output: bool,
+    ) -> bool {
+        if !kvengine::change_set_has_immutable_file_output(change_set)
+            || (allow_unmarked_output && change_set.get_output_encryption_ver() == 0)
+        {
+            return false;
+        }
+        if !self.peer.has_applied_to_current_term()
+            || self
+                .peer
+                .pending_encryption_meta_change
+                .is_some_and(|index| self.peer.get_store().applied_index() < index)
+        {
+            return true;
+        }
+        self.ctx
+            .global
+            .engines
+            .kv
+            .get_shard_with_ver(change_set.get_shard_id(), change_set.get_shard_ver())
+            .map_or(true, |shard| {
+                !shard.is_encryption_output_current(change_set.get_output_encryption_ver())
+            })
     }
 
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {

@@ -4070,6 +4070,45 @@ impl Peer {
         !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
     }
 
+    fn check_txn_file_output_generation(&mut self, req: &RaftCmdRequest) -> Result<()> {
+        if !req.has_custom_request() {
+            return Ok(());
+        }
+        let custom_log = CustomRaftLog::new_from_data(req.get_custom_request().get_data());
+        if custom_log.get_type() != CustomRaftLogType::TxnFileRef {
+            return Ok(());
+        }
+        let txn_file_ref = custom_log.get_txn_file_ref()?;
+        if !txn_file_ref.get_adds_chunks() {
+            return Ok(());
+        }
+        if !self.has_applied_to_current_term() {
+            return Err(box_err!(
+                "{} has not applied to the current term; retry txn-file prewrite",
+                self.tag()
+            ));
+        }
+        if self
+            .pending_encryption_meta_change
+            .is_some_and(|index| self.get_store().applied_index() < index)
+        {
+            return Err(box_err!(
+                "{} encryption meta change is pending; retry txn-file prewrite",
+                self.tag()
+            ));
+        }
+        let current_encryption_ver = self.encryption_state.output_encryption_ver();
+        if current_encryption_ver != Some(txn_file_ref.get_output_encryption_ver()) {
+            return Err(box_err!(
+                "{} txn-file prewrite uses encryption generation {:#010x}; current generation is {:?}",
+                self.tag(),
+                txn_file_ref.get_output_encryption_ver(),
+                current_encryption_ver
+            ));
+        }
+        Ok(())
+    }
+
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {
         // Try to renew leader lease on every consistent read/write request.
         if ctx.current_time.is_none() {
@@ -4702,6 +4741,7 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         mut req: RaftCmdRequest,
     ) -> Result<Either<u64, u64>> {
+        self.check_txn_file_output_generation(&req)?;
         if Self::is_encryption_meta_change_request(&req) {
             if !self.has_applied_to_current_term() {
                 return Err(box_err!(

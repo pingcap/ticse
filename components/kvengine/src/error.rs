@@ -56,6 +56,13 @@ pub enum Error {
     RemoteRead(String),
     #[error("encryption key unavailable {0}")]
     EncryptionKeyUnavailable(String),
+    #[error(
+        "immutable-file output uses encryption generation {output_encryption_ver:#010x}; current generation is {current_encryption_ver:?}"
+    )]
+    StaleEncryptionOutput {
+        output_encryption_ver: u32,
+        current_encryption_ver: Option<u32>,
+    },
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
     #[error("Other error {0}")]

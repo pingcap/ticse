@@ -1347,11 +1347,12 @@ impl Engine {
             );
             return None;
         }
+        let output_encryption_ver = shard.current_output_encryption_ver().unwrap_or_default();
         store_bool(&shard.compacting, true);
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
-        match shard.get_compaction_priority() {
+        let mut result = match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { file_candidate, .. }) => {
                 let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -1506,7 +1507,26 @@ impl Engine {
                 store_bool(&shard.compacting, false);
                 None
             }
+        };
+        if let Some(Ok(change_set)) = result.as_mut() {
+            change_set.set_output_encryption_ver(output_encryption_ver);
         }
+        if result.as_ref().is_some_and(Result::is_ok)
+            && !shard.is_encryption_output_current(output_encryption_ver)
+        {
+            let current_encryption_ver = shard.current_output_encryption_ver();
+            warn!(
+                "{} discard compaction output from an obsolete encryption generation",
+                tag;
+                "output_encryption_ver" => output_encryption_ver,
+                "current_encryption_ver" => ?current_encryption_ver,
+            );
+            return Some(Err(Error::StaleEncryptionOutput {
+                output_encryption_ver,
+                current_encryption_ver,
+            }));
+        }
+        result
     }
 
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {

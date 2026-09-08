@@ -974,6 +974,12 @@ Encryption flow.
   key should be handled by an explicit unsafe recovery flow rather than hidden
   peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
+- Immutable-file ChangeSets carry their builder's encryption generation. A
+  leader rejects file output while an encryption-meta proposal is in flight or
+  after that generation becomes stale, so Raft order forms the rotation fence.
+- Txn-file prewrites use the same fence: newly introduced chunk references must
+  match the current generation, while cleanup of existing historical chunks is
+  still allowed.
 
 Snapshot and encryption.
 - Snapshot change sets may carry encrypted properties.

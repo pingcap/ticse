@@ -254,7 +254,7 @@ impl TxnFileCommand {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let start_ts = Self::command_start_ts(&cmd);
         let txn_file_snapshot = if Self::is_prewrite_cmd(&cmd) {
-            let txn_file_ref = Self::try_build_prewrite_txn_file_ref(&cmd, snap)?;
+            let mut txn_file_ref = Self::try_build_prewrite_txn_file_ref(&cmd, snap)?;
             let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
             let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
             for &chunk_id in &txn_file_ref.chunk_ids {
@@ -265,6 +265,17 @@ impl TxnFileCommand {
             }
             let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
             let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
+            let output_encryption_ver = snap
+                .get_encryption_key()
+                .map(|key| key.encryption_header())
+                .unwrap_or_default();
+            if !txn_file.all_chunks_use_encryption_ver(output_encryption_ver) {
+                return Err(box_err!(
+                    "txn chunks use an obsolete encryption generation; rebuild them with the Region's current data key"
+                ));
+            }
+            txn_file_ref.set_output_encryption_ver(output_encryption_ver);
+            txn_file_ref.set_adds_chunks(true);
             Some(TxnFileSnapshot {
                 txn_file_ref,
                 txn_file,

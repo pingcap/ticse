@@ -1060,6 +1060,7 @@ impl EngineCore {
         let max_table_size = self.opts.table_builder_options.max_table_size;
         let zstd_compression_lvl = self.opts.table_builder_options.compression_lvl;
         let checksum_type = self.comp_client.checksum_type;
+        let output_encryption_ver = shard.current_output_encryption_ver().unwrap_or_default();
         let mut builder = table::sstable::Builder::new(
             0,
             block_size,
@@ -1155,6 +1156,13 @@ impl EngineCore {
         }
         if !errs.is_empty() {
             return Err(errs.pop().unwrap().into());
+        }
+        cs.set_output_encryption_ver(output_encryption_ver);
+        if !shard.is_encryption_output_current(output_encryption_ver) {
+            return Err(Error::StaleEncryptionOutput {
+                output_encryption_ver,
+                current_encryption_ver: shard.current_output_encryption_ver(),
+            });
         }
         Ok(cs)
     }

@@ -18,7 +18,7 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
-    encryption_state_from_meta_bytes,
+    data_key_id_from_encryption_header, encryption_state_from_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -267,6 +267,70 @@ pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR: &[u8] = &[2];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileEncryptionUsage {
+    /// Number of live files using the inspected data key.
+    pub file_count: u64,
+    /// Total physical bytes referenced by those files.
+    pub referenced_bytes: u64,
+}
+
+impl FileEncryptionUsage {
+    fn add_file(&mut self, size: u64) {
+        self.file_count += 1;
+        self.referenced_bytes += size;
+    }
+}
+
+/// Data-key references in one coherent, applied `ShardData` snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataKeyUsage {
+    /// Data-key ID currently selected for new Region output.
+    pub current_data_key_id: Option<u32>,
+    pub sst: FileEncryptionUsage,
+    pub blob: FileEncryptionUsage,
+    pub columnar: FileEncryptionUsage,
+    pub txn_chunk: FileEncryptionUsage,
+    /// Files still being prepared and therefore not present as loaded objects.
+    /// A zero-reference decision must fail closed while this is non-zero.
+    pub uninspected_files: u64,
+}
+
+impl DataKeyUsage {
+    pub fn referenced_file_count(&self) -> u64 {
+        self.sst.file_count
+            + self.blob.file_count
+            + self.columnar.file_count
+            + self.txn_chunk.file_count
+    }
+
+    pub fn referenced_bytes(&self) -> u64 {
+        self.sst.referenced_bytes
+            + self.blob.referenced_bytes
+            + self.columnar.referenced_bytes
+            + self.txn_chunk.referenced_bytes
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.referenced_file_count() == 0 && self.uninspected_files == 0
+    }
+}
+
+/// Returns whether this ChangeSet publishes newly generated immutable files.
+pub fn change_set_has_immutable_file_output(change_set: &pb::ChangeSet) -> bool {
+    change_set.has_flush()
+        || change_set.has_initial_flush()
+        || change_set.has_compaction()
+        || change_set.has_ingest_files()
+        || change_set.has_destroy_range()
+        || change_set.has_truncate_ts()
+        || change_set.has_trim_over_bound()
+        || change_set.has_major_compaction()
+        || change_set.has_columnar_compaction()
+        || change_set.has_update_vector_index()
+        || change_set.has_fts_update()
+}
 
 pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 
@@ -1138,6 +1202,87 @@ impl Shard {
 
     pub fn del_property(&self, key: &str) {
         self.properties.remove(key);
+    }
+
+    /// Returns the encryption header selected for new immutable-file output.
+    pub fn current_output_encryption_ver(&self) -> Option<u32> {
+        self.get_encryption_state().output_encryption_ver()
+    }
+
+    /// Checks that output was generated with this Region's current data key.
+    pub fn is_encryption_output_current(&self, output_encryption_ver: u32) -> bool {
+        self.current_output_encryption_ver() == Some(output_encryption_ver)
+    }
+
+    /// Inspects data-key references from one coherent applied `ShardData`.
+    ///
+    /// Loaded objects expose their cached file properties, so this does not
+    /// read user data or scan DFS. Unloaded files fail closed until preparation
+    /// installs their loaded objects in a newer `ShardData` snapshot.
+    pub fn inspect_data_key_usage(&self, data_key_id: u32) -> DataKeyUsage {
+        let data = self.get_data();
+        let mut usage = DataKeyUsage {
+            current_data_key_id: self.get_encryption_state().data_key_id(),
+            uninspected_files: data.unloaded_tbls.len() as u64,
+            ..Default::default()
+        };
+        let uses_key = |encryption_ver| {
+            data_key_id_from_encryption_header(encryption_ver) == Some(data_key_id)
+        };
+
+        // An L0 file physically contains all CF tables, so count it once.
+        for table in &data.l0_tbls {
+            if (0..NUM_CFS).any(|cf| {
+                table
+                    .get_cf(cf)
+                    .as_ref()
+                    .is_some_and(|sst| uses_key(sst.encryption_ver()))
+            }) {
+                usage.sst.add_file(table.size());
+            }
+        }
+        data.for_each_level(|_, level| {
+            for table in level.tables.iter() {
+                if uses_key(table.encryption_ver()) {
+                    usage.sst.add_file(table.size());
+                }
+            }
+            false
+        });
+        for table in data.blob_tbl_map.values() {
+            if uses_key(table.encryption_ver()) {
+                usage.blob.add_file(table.size());
+            }
+        }
+        data.for_each_columnar_level(|level| {
+            for file in &level.files {
+                if uses_key(file.get_encryption_ver()) {
+                    usage.columnar.add_file(file.size());
+                }
+            }
+            false
+        });
+
+        let mut seen_txn_chunks = HashSet::new();
+        let mut inspect_txn_file = |txn_file: &TxnFile| {
+            for chunk in txn_file.chunks() {
+                if seen_txn_chunks.insert(chunk.id()) && uses_key(chunk.encryption_ver()) {
+                    usage.txn_chunk.add_file(chunk.size() as u64);
+                }
+            }
+        };
+        for txn_file in &data.lock_txn_files {
+            inspect_txn_file(txn_file);
+        }
+        for mem_table in &data.mem_tbls {
+            for txn_file in mem_table.get_cf(WRITE_CF).get_txn_files() {
+                inspect_txn_file(&txn_file);
+            }
+        }
+
+        // Schema, vector-index, and FTS files do not persist encrypted user
+        // data. Their builders use the key only to read row/columnar inputs.
+        usage
     }
 
     pub(crate) fn load_mem_table_snap_version(&self) -> SnapVersion {
