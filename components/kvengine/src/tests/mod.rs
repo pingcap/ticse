@@ -522,8 +522,11 @@ fn test_ingest_syncs_keyspace_registry_after_version_check() {
     };
 
     // An older snapshot must not register its incoming keyspace after it is
-    // rejected.
-    engine.ingest(make_change_set(100, 0, 0), false).unwrap();
+    // rejected, and must not refresh/compact the discarded candidate.
+    let live_ver = engine.get_shard(1).unwrap().ver;
+    engine.ingest(make_change_set(100, 0, 0), true).unwrap();
+    assert_eq!(engine.get_shard(1).unwrap().ver, live_ver);
+    assert_eq!(engine.is_shard_compacting(1), Some(false));
     assert!(engine.get_keyspace_shards(1).unwrap().contains(&1));
     assert!(
         !engine

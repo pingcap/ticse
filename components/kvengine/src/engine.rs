@@ -716,7 +716,7 @@ impl EngineCore {
         // Decide and update the canonical shard entry atomically. The update closure
         // must stay side-effect free because papaya may invoke it more than
         // once while retrying a CAS.
-        let old_mem_tbls = {
+        let (old_mem_tbls, accepted) = {
             let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
             let result = {
                 let shards = self.shards.pin();
@@ -734,11 +734,12 @@ impl EngineCore {
                     }
                     None => Operation::Insert(shard.clone()),
                 }) {
-                    Compute::Inserted(..) => (shard.clone(), Vec::new(), None),
+                    Compute::Inserted(..) => (shard.clone(), Vec::new(), None, true),
                     Compute::Updated { old: (_, old), .. } => (
                         shard.clone(),
                         old.get_data().mem_tbls.clone(),
                         Some(old.keyspace_id),
+                        true,
                     ),
                     Compute::Aborted(old) => {
                         info!(
@@ -749,19 +750,24 @@ impl EngineCore {
                             "old_write_seq" => old.get_write_sequence(),
                             "old_meta_seq" => old.get_meta_sequence(),
                         );
-                        (old, Vec::new(), Some(shard.keyspace_id))
+                        (old, Vec::new(), Some(shard.keyspace_id), false)
                     }
                     Compute::Removed(..) => unreachable!("ingest never removes a shard"),
                 }
             };
             self.update_keyspace_shard_registry_locked(&result.0, result.2);
-            result.1
+            (result.1, result.3)
         };
 
         for mem_tbl in old_mem_tbls {
             self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
         }
-        self.refresh_shard_states(&shard);
+        // A rejected candidate is not in the canonical map. Refreshing it can
+        // still enqueue Compact(id, ver) and hit the live shard when versions
+        // match (duplicate ingest).
+        if accepted {
+            self.refresh_shard_states(&shard);
+        }
         Ok(())
     }
 
