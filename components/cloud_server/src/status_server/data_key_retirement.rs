@@ -3,19 +3,10 @@
 use std::{collections::HashMap, str::FromStr};
 
 use hyper::{Body, Method, Request, Response, StatusCode, header};
-use kvengine::{
-    DataKeyUsage, ENCRYPTION_META_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard,
-};
-use kvproto::metapb;
+use kvengine::{DataKeyUsage, ENCRYPTION_META_KEY, Shard};
 use protobuf::Message;
-use rfstore::{
-    RaftRouter, RaftStoreRouter,
-    store::{Callback, StoreMsg},
-};
 use serde_json::json;
 use slog_global::info;
-use tikv_util::future::paired_future_callback;
 
 use super::{ShardLeaderCheck, StatusContext, StatusServer, make_response};
 
@@ -25,7 +16,6 @@ struct DataKeyRewriteRequest {
     region_id: u64,
     data_key_id: u32,
     expected_region_version: u64,
-    expected_region_conf_ver: u64,
 }
 
 impl StatusServer {
@@ -185,15 +175,6 @@ impl StatusServer {
                 usage,
             );
         }
-        if shard.is_compacting() || shard.has_pending_manual_major_compaction() {
-            return Self::data_key_usage_response(
-                StatusCode::ACCEPTED,
-                &shard,
-                data_key_id,
-                data_key_present,
-                usage,
-            );
-        }
         if usage.is_complete() {
             return Self::data_key_usage_response(
                 StatusCode::OK,
@@ -240,11 +221,8 @@ impl StatusServer {
             );
         }
 
-        let major_compaction = if usage.sst.file_count > 0 || usage.blob.file_count > 0 {
-            MANUAL_MAJOR_COMPACTION_ENABLE
-        } else if usage.columnar.file_count > 0 {
-            MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR
-        } else {
+        if usage.sst.file_count == 0 && usage.blob.file_count == 0 && usage.columnar.file_count == 0
+        {
             return Self::data_key_usage_response(
                 StatusCode::CONFLICT,
                 &shard,
@@ -252,27 +230,19 @@ impl StatusServer {
                 true,
                 usage,
             );
-        };
+        }
 
         info!(
             "advance region data-key rewrite";
             "region_id" => shard.id,
             "keyspace_id" => request.keyspace_id,
             "data_key_id" => data_key_id,
-            "columnar" => major_compaction == MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR,
+            "sst_files" => usage.sst.file_count,
+            "blob_files" => usage.blob.file_count,
+            "columnar_files" => usage.columnar.file_count,
         );
-        if let Err(response) = Self::propose_data_key_rewrite_property(
-            ctx.router,
-            shard.id,
-            shard.ver,
-            request.expected_region_version,
-            request.expected_region_conf_ver,
-            major_compaction,
-        )
-        .await
-        {
-            return response;
-        }
+        ctx.kvengine
+            .request_data_key_rewrite(shard.id_ver(), data_key_id);
 
         let usage = shard.inspect_data_key_usage(data_key_id);
         Self::data_key_usage_response(StatusCode::ACCEPTED, &shard, data_key_id, true, usage)
@@ -310,52 +280,6 @@ impl StatusServer {
             )
         })?;
         Ok(meta)
-    }
-
-    async fn propose_data_key_rewrite_property(
-        router: RaftRouter,
-        region_id: u64,
-        region_ver: u64,
-        expected_region_version: u64,
-        expected_region_conf_ver: u64,
-        value: &[u8],
-    ) -> Result<(), Response<Body>> {
-        let mut change_set = kvengine::new_change_set(region_id, region_ver);
-        change_set.set_property_key(MANUAL_MAJOR_COMPACTION.to_string());
-        change_set.set_property_value(value.to_vec());
-        let (callback, future) = paired_future_callback();
-        router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
-            region_id,
-            cs: change_set,
-            expected_region_epoch: Some({
-                let mut epoch = metapb::RegionEpoch::default();
-                epoch.set_version(expected_region_version);
-                epoch.set_conf_ver(expected_region_conf_ver);
-                epoch
-            }),
-            callback: Callback::write(Box::new(move |response| callback(response))),
-        });
-        let response = future.await.map_err(|err| {
-            make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("raft propose channel error: {err:?}"),
-            )
-        })?;
-        if response.response.get_header().has_error() {
-            let error = response.response.get_header().get_error();
-            let status = if error.has_not_leader() || error.has_epoch_not_match() {
-                StatusCode::CONFLICT
-            } else if error.has_region_not_found() {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            return Err(make_response(
-                status,
-                format!("raft propose error: {}", error.get_message()),
-            ));
-        }
-        Ok(())
     }
 
     fn data_key_usage_response(
@@ -413,20 +337,17 @@ fn data_key_rewrite_state(
     if usage.uninspected_files > 0 {
         return ("blocked", "wait_for_file_preparation");
     }
-    if background_output_pending {
-        return ("draining", "wait_for_background_output");
-    }
     if usage.is_complete() {
         return ("complete", "none");
+    }
+    if background_output_pending {
+        return ("draining", "wait_for_background_output");
     }
     if !data_key_present {
         return ("blocked", "restore_data_key_metadata");
     }
-    if usage.sst.file_count > 0 || usage.blob.file_count > 0 {
-        return ("draining", "row_major_compaction");
-    }
-    if usage.columnar.file_count > 0 {
-        return ("draining", "columnar_major_compaction");
+    if usage.sst.file_count > 0 || usage.blob.file_count > 0 || usage.columnar.file_count > 0 {
+        return ("draining", "data_key_file_rewrite");
     }
     ("blocked", "wait_for_transactions")
 }
@@ -449,7 +370,7 @@ mod tests {
         usage.sst.file_count = 1;
         assert_eq!(
             data_key_rewrite_state(7, true, false, &usage),
-            ("draining", "row_major_compaction")
+            ("draining", "data_key_file_rewrite")
         );
 
         usage.sst.file_count = 0;
@@ -460,9 +381,16 @@ mod tests {
         );
 
         usage.txn_chunk.file_count = 0;
+        usage.sst.file_count = 1;
         assert_eq!(
             data_key_rewrite_state(7, true, true, &usage),
             ("draining", "wait_for_background_output")
+        );
+
+        usage.sst.file_count = 0;
+        assert_eq!(
+            data_key_rewrite_state(7, true, true, &usage),
+            ("complete", "none")
         );
     }
 }

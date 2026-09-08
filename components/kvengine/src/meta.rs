@@ -576,6 +576,10 @@ impl ShardMeta {
             self.apply_major_compaction(cs);
             return;
         }
+        if cs.has_data_key_rewrite() {
+            self.apply_data_key_rewrite(cs.get_data_key_rewrite());
+            return;
+        }
         if cs.has_update_schema_meta() {
             self.schema.update_from_schema_meta(cs);
             return;
@@ -744,6 +748,18 @@ impl ShardMeta {
         if cs.has_major_compaction() {
             let comp = cs.mut_major_compaction();
             if self.is_duplicated_major_compaction(comp) {
+                return true;
+            }
+        }
+        if cs.has_data_key_rewrite() {
+            let rewrite = cs.get_data_key_rewrite();
+            if self.is_duplicated_table_change(rewrite.get_table_change())
+                || rewrite
+                    .get_old_blob_tables()
+                    .iter()
+                    .any(|id| !self.has_file_at_level(*id, 0, FileType::Blob))
+            {
+                info!("{} skip duplicated data-key rewrite {:?}", self.tag(), cs);
                 return true;
             }
         }
@@ -985,6 +1001,14 @@ impl ShardMeta {
                 .collect();
 
             check_overlap(sstable_change.get_table_creates(), &files_to_delete)
+        } else if cs.has_data_key_rewrite() {
+            let table_change = cs.get_data_key_rewrite().get_table_change();
+            let files_to_delete = table_change
+                .get_table_deletes()
+                .iter()
+                .map(|delete| delete.get_id())
+                .collect();
+            check_overlap(table_change.get_table_creates(), &files_to_delete)
         } else if cs.has_compaction() {
             let compaction = cs.get_compaction();
 
@@ -1086,6 +1110,17 @@ impl ShardMeta {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
         self.del_property(MANUAL_MAJOR_COMPACTION);
+    }
+
+    fn apply_data_key_rewrite(&mut self, rewrite: &pb::DataKeyRewrite) {
+        self.apply_table_change(rewrite.get_table_change());
+        self.apply_table_change_to_unconverted_l0s(rewrite.get_table_change());
+        for id in rewrite.get_old_blob_tables() {
+            self.delete_file(*id, 0, FileType::Blob);
+        }
+        for create in rewrite.get_new_blob_tables() {
+            self.add_file(create.get_id(), FileMeta::from_blob_table(create));
+        }
     }
 
     fn is_duplicated_table_change(&self, tc: &pb::TableChange) -> bool {

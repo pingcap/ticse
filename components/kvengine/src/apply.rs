@@ -526,6 +526,7 @@ impl EngineCore {
             || cs.has_truncate_ts()
             || cs.has_trim_over_bound()
             || cs.has_major_compaction()
+            || cs.has_data_key_rewrite()
             || cs.has_columnar_compaction()
             || cs.has_update_vector_index()
             || cs.has_fts_update()
@@ -545,6 +546,9 @@ impl EngineCore {
             } else if cs.has_major_compaction() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.major_compaction.inc();
                 self.apply_major_compaction(&shard, cs);
+            } else if cs.has_data_key_rewrite() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.data_key_rewrite.inc();
+                self.apply_data_key_rewrite(&shard, cs);
             } else if cs.has_columnar_compaction() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.columnar_compaction.inc();
                 self.apply_columnar_compaction(&shard, cs);
@@ -858,6 +862,36 @@ impl EngineCore {
         shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
     }
 
+    fn apply_data_key_rewrite(&self, shard: &Shard, cs: &ChangeSet) {
+        let rewrite = cs.get_data_key_rewrite();
+        let data = shard.get_data();
+        let mut del_files = HashMap::new();
+        let mut deleted_blob_files = Vec::new();
+        let mut builder = ShardDataBuilder::new(data.clone());
+        self.get_tables_from_table_change(
+            &mut builder,
+            &data,
+            cs,
+            rewrite.get_table_change(),
+            &mut del_files,
+        );
+
+        let mut blob_tables = data.blob_tbl_map.as_ref().clone();
+        for id in rewrite.get_old_blob_tables() {
+            if blob_tables.remove(id).is_some() {
+                deleted_blob_files.push(*id);
+            }
+        }
+        for create in rewrite.get_new_blob_tables() {
+            let id = create.get_id();
+            blob_tables.insert(id, cs.blob_tables[&id].clone());
+        }
+        builder.set_blob_tbls(blob_tables);
+        shard.set_data(builder.build());
+        self.remove_dfs_files(shard, del_files);
+        self.delay_local_blob_file_removal(shard, deleted_blob_files);
+    }
+
     fn get_tables_from_table_change(
         &self,
         buidler: &mut ShardDataBuilder,
@@ -1088,15 +1122,25 @@ impl EngineCore {
         }
         let shard_use_ia = shard.get_storage_class_spec().can_be_ia();
         for (id, _cover) in del_files {
-            self.set_local_file_mtime(id, shard_use_ia);
+            self.set_local_file_mtime(id, FileType::Sst, shard_use_ia);
+        }
+    }
+
+    fn delay_local_blob_file_removal(&self, shard: &Shard, file_ids: Vec<u64>) {
+        if !shard.is_active() {
+            return;
+        }
+        let shard_use_ia = shard.get_storage_class_spec().can_be_ia();
+        for id in file_ids {
+            self.set_local_file_mtime(id, FileType::Blob, shard_use_ia);
         }
     }
 
     // On remove local file, we need to retain the file for a while as SnapAccess
     // hold the file may reopen it, update the mtime so local file gc worker
     // will delay the remove.
-    fn set_local_file_mtime(&self, file_id: u64, shard_use_ia: bool) {
-        let path = self.local_sst_file_path(file_id);
+    fn set_local_file_mtime(&self, file_id: u64, file_type: FileType, shard_use_ia: bool) {
+        let path = self.local_file_path(file_id, file_type);
         if !path.exists() && shard_use_ia {
             // Ia file may not exists.
             return;

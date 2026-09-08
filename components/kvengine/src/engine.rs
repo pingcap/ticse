@@ -1366,6 +1366,7 @@ impl EngineCore {
                 || cs.has_truncate_ts()
                 || cs.has_trim_over_bound()
                 || cs.has_major_compaction()
+                || cs.has_data_key_rewrite()
                 || cs.has_columnar_compaction()
                 || cs.has_update_vector_index()
                 || cs.has_fts_update())
@@ -1424,6 +1425,15 @@ impl EngineCore {
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
+    }
+
+    /// Requests a low-priority rewrite of immutable files that still use the
+    /// given historical data key.
+    pub fn request_data_key_rewrite(&self, id_ver: IdVer, data_key_id: u32) {
+        self.send_compact_msg(CompactMsg::RewriteDataKey {
+            id_ver,
+            data_key_id,
+        });
     }
 
     #[inline]

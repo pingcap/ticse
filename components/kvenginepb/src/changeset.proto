@@ -53,6 +53,9 @@ message ChangeSet {
   // Encryption header selected when immutable-file output generation started.
   // The leader rejects output from an obsolete encryption generation.
   uint32 output_encryption_ver = 30;
+  // Targeted file replacement used to migrate live files to the current
+  // Region data key while preserving their LSM placement.
+  DataKeyRewrite data_key_rewrite = 31;
 }
 
 // A set of small changesets of the same peer.
@@ -74,6 +77,12 @@ message MajorCompaction {
   repeated uint64 oldBlobTables = 3;
   bool conflicted = 4;
   bool update_inner_key_offset = 5;
+}
+
+message DataKeyRewrite {
+  TableChange table_change = 1;
+  repeated uint64 old_blob_tables = 2;
+  repeated BlobCreate new_blob_tables = 3;
 }
 
 message SchemaMeta {

@@ -970,6 +970,7 @@ impl UnpackRun {
         zz_compatible_check!(!changeset.has_trim_over_bound());
         zz_compatible_check!(!changeset.has_restore_shard());
         zz_compatible_check!(!changeset.has_major_compaction());
+        zz_compatible_check!(!changeset.has_data_key_rewrite());
         zz_compatible_check!(!changeset.has_update_schema_meta());
         zz_compatible_check!(!changeset.has_columnar_compaction());
         zz_compatible_check!(!changeset.has_update_vector_index());

@@ -432,6 +432,7 @@ impl ChangeSetType {
             ChangeSetType::DestroyRange
         } else if cs.has_compaction()
             || cs.has_major_compaction()
+            || cs.has_data_key_rewrite()
             || cs.has_columnar_compaction()
             || cs.has_update_vector_index()
             || cs.has_fts_update()

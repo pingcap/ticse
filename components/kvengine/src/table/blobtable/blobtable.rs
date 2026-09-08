@@ -332,6 +332,11 @@ impl BlobTable {
         self.footer.compression_type
     }
 
+    /// Returns the checksum algorithm encoded in this Blob file.
+    pub fn checksum_type(&self) -> ChecksumType {
+        ChecksumType::from(self.footer.checksum_type)
+    }
+
     pub fn min_blob_size(&self) -> u32 {
         self.footer.min_blob_size
     }

@@ -1130,7 +1130,7 @@ Storage engine operations.
 - rfengine backup and WAL progress tracking.
 - Restore shard (ChangeSet based).
 - Stateless Region data-key rewrite driven by live `ShardData` usage and the
-  existing row/columnar major-compaction controls.
+  kvengine's bounded, low-priority targeted file-rewrite queue.
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
 - Source-keyspace `RestoreShard` fence leases.

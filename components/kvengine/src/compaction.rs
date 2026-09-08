@@ -20,7 +20,8 @@ use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, MasterKey, ToEncryptionState,
-    current_data_key_from_encryption_meta_bytes,
+    current_data_key_from_encryption_meta_bytes, data_key_id_from_encryption_header,
+    encryption_header_from_data_key_id,
 };
 use fail::fail_point;
 use file_system::IoType;
@@ -105,9 +106,66 @@ use crate::{
 };
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
+const DATA_KEY_REWRITE_MIN_REQUEST_VERSION: u32 = 4;
+const DATA_KEY_REWRITE_MAX_FILES: usize = 8;
+const DATA_KEY_REWRITE_MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+// Retirement is maintenance work. Leave the remaining compaction slots for
+// latency-sensitive LSM maintenance even when many Regions are draining.
+const MAX_CONCURRENT_DATA_KEY_REWRITES: usize = 1;
 
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
+
+fn data_key_rewrite_batch_has_capacity(
+    file_count: usize,
+    selected_bytes: u64,
+    file_size: u64,
+) -> bool {
+    file_count < DATA_KEY_REWRITE_MAX_FILES
+        && (file_count == 0
+            || selected_bytes.saturating_add(file_size) <= DATA_KEY_REWRITE_MAX_INPUT_BYTES)
+}
+
+fn iterator_references_blob(
+    iter: &mut dyn Iterator,
+    blob_id: u64,
+    start: InnerKey<'_>,
+    end: InnerKey<'_>,
+) -> bool {
+    iter.seek(start);
+    while iter.valid() && iter.key() < end {
+        let value = iter.value();
+        if value.is_blob_ref() && value.get_blob_ref().fid == blob_id {
+            return true;
+        }
+        iter.next_all_version();
+    }
+    false
+}
+
+fn sst_references_blob(
+    table: &SsTable,
+    blob_id: u64,
+    start: InnerKey<'_>,
+    end: InnerKey<'_>,
+) -> bool {
+    let mut iter = table.new_iterator(false, false);
+    iterator_references_blob(iter.as_mut(), blob_id, start, end)
+}
+
+fn l0_references_blob(
+    table: &sstable::L0Table,
+    blob_id: u64,
+    start: InnerKey<'_>,
+    end: InnerKey<'_>,
+) -> bool {
+    (0..NUM_CFS).any(|cf| {
+        table.get_cf(cf).as_ref().is_some_and(|sst| {
+            let mut iter = sst.new_iterator(false, false);
+            iterator_references_blob(iter.as_mut(), blob_id, start, end)
+        })
+    })
+}
 
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
@@ -585,7 +643,7 @@ impl CompactionClient {
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
 /// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
 /// new feature to remote compactor.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
+pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
@@ -830,13 +888,18 @@ pub enum InPlaceCompaction {
     TruncateTs(u64),
     TrimOverBound,
     DestroyRange(Vec<u8>),
+    RewriteDataKey(u32),
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct InPlaceCompactionCtx {
     file_ids: Vec<(u64, u32, i32)>,
+    #[serde(default)]
+    blob_file_ids: Vec<u64>,
     col_file_ids: Vec<(u64, u32)>,
     block_size: usize,
+    #[serde(default)]
+    blob_build_opts: BlobTableBuildOptions,
     columnar_build_opts: ColumnarTableBuildOptions,
     schema_file_id: Option<u64>,
     columnar_table_ids: Vec<i64>,
@@ -1529,6 +1592,40 @@ impl Engine {
         result
     }
 
+    pub(crate) async fn rewrite_data_key(
+        &self,
+        shard: Arc<Shard>,
+        data_key_id: u32,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        if !shard.ready_to_compact() {
+            info!("{} is not ready for a data-key rewrite", tag);
+            return None;
+        }
+        let output_encryption_ver = shard.current_output_encryption_ver().unwrap_or_default();
+        store_bool(&shard.compacting, true);
+        let mut result = self.trigger_data_key_rewrite(&shard, data_key_id).await;
+        if let Some(Ok(change_set)) = result.as_mut() {
+            change_set.set_output_encryption_ver(output_encryption_ver);
+        }
+        if result.as_ref().is_some_and(Result::is_ok)
+            && !shard.is_encryption_output_current(output_encryption_ver)
+        {
+            let current_encryption_ver = shard.current_output_encryption_ver();
+            warn!(
+                "{} discard data-key rewrite output from an obsolete encryption generation",
+                tag;
+                "output_encryption_ver" => output_encryption_ver,
+                "current_encryption_ver" => ?current_encryption_ver,
+            );
+            return Some(Err(Error::StaleEncryptionOutput {
+                output_encryption_ver,
+                current_encryption_ver,
+            }));
+        }
+        result
+    }
+
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
         let exported_encryption_key = shard
             .properties
@@ -1722,8 +1819,10 @@ impl Engine {
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
             let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
+                blob_file_ids: Vec::new(),
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
+                blob_build_opts: self.opts.blob_table_build_options,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
@@ -1822,8 +1921,10 @@ impl Engine {
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
+                blob_file_ids: Vec::new(),
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
+                blob_build_opts: self.opts.blob_table_build_options,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
@@ -1947,8 +2048,10 @@ impl Engine {
                 .await?;
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
+                blob_file_ids: Vec::new(),
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
+                blob_build_opts: self.opts.blob_table_build_options,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
@@ -2043,8 +2146,10 @@ impl Engine {
             columnar_table_ids.sort();
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: over_bounds,
+                blob_file_ids: Vec::new(),
                 col_file_ids: col_over_bounds,
                 block_size: self.opts.table_builder_options.block_size,
+                blob_build_opts: self.opts.blob_table_build_options,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: Some(meta.schema.file_id()),
                 columnar_table_ids,
@@ -2941,6 +3046,243 @@ impl Engine {
         // execution. This allows ingest to complete before compaction starts,
         // creating a race condition for testing.
         fail_point!("major_compaction_after_input_determined");
+        Some(self.comp_client.compact(req).await)
+    }
+
+    async fn trigger_data_key_rewrite(
+        &self,
+        shard: &Shard,
+        data_key_id: u32,
+    ) -> Option<Result<pb::ChangeSet>> {
+        if self.opts.compaction_request_version < DATA_KEY_REWRITE_MIN_REQUEST_VERSION {
+            return Some(Err(CompactionNotRetryable(format!(
+                "data-key rewrite requires compaction_request_version >= {}",
+                DATA_KEY_REWRITE_MIN_REQUEST_VERSION
+            ))));
+        }
+        let current_key = match shard.try_get_encryption_key() {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                return Some(Err(CompactionNotRetryable(
+                    "data-key rewrite requires encryption".to_owned(),
+                )));
+            }
+            Err(err) => return Some(Err(CompactionNotRetryable(err.to_string()))),
+        };
+        if data_key_id_from_encryption_header(current_key.encryption_header()) == Some(data_key_id)
+        {
+            return Some(Err(CompactionNotRetryable(format!(
+                "data key {} is still current",
+                data_key_id
+            ))));
+        }
+        let historical_header = match encryption_header_from_data_key_id(data_key_id) {
+            Ok(header) => header,
+            Err(err) => return Some(Err(CompactionNotRetryable(err.to_string()))),
+        };
+        if let Err(err) = current_key.switch_if_header_mismatch(historical_header) {
+            return Some(Err(CompactionNotRetryable(format!(
+                "data key {} is unavailable: {}",
+                data_key_id, err
+            ))));
+        }
+
+        let data = shard.get_data();
+        if !data.unloaded_tbls.is_empty() {
+            info!(
+                "{} wait for file preparation before data-key rewrite",
+                shard.tag();
+                "unloaded_files" => data.unloaded_tbls.len(),
+            );
+            return None;
+        }
+        let uses_key = |encryption_ver| {
+            data_key_id_from_encryption_header(encryption_ver) == Some(data_key_id)
+        };
+        let mut target_blob_ids = data
+            .blob_tbl_map
+            .values()
+            .filter(|table| uses_key(table.encryption_ver()))
+            .map(BlobTable::id)
+            .collect::<Vec<_>>();
+        target_blob_ids.sort_unstable();
+
+        let mut row_files = Vec::new();
+        let mut columnar_files = Vec::new();
+        let mut input_size = 0;
+        let mut blob_file_ids = Vec::new();
+        let mut old_blob_to_delete = None;
+        if let Some(blob_id) = target_blob_ids.first().copied() {
+            // Keep the old Blob live while bounded batches move referring SSTs to new
+            // current-key Blob files. Once no Region-local reference remains, a final
+            // metadata-only batch removes the old Blob.
+            input_size += data.blob_tbl_map[&blob_id].size();
+            let mut selection_full = false;
+            for table in &data.l0_tbls {
+                if l0_references_blob(table, blob_id, data.inner_start(), data.inner_end()) {
+                    if !data_key_rewrite_batch_has_capacity(
+                        row_files.len(),
+                        input_size,
+                        table.size(),
+                    ) {
+                        selection_full = true;
+                        break;
+                    }
+                    row_files.push((table.id(), 0, -1));
+                    input_size += table.size();
+                    if row_files.len() == DATA_KEY_REWRITE_MAX_FILES
+                        || input_size >= DATA_KEY_REWRITE_MAX_INPUT_BYTES
+                    {
+                        selection_full = true;
+                        break;
+                    }
+                }
+            }
+            if !selection_full {
+                data.for_each_level(|cf, level| {
+                    for table in level.tables.iter() {
+                        if sst_references_blob(table, blob_id, data.inner_start(), data.inner_end())
+                        {
+                            if !data_key_rewrite_batch_has_capacity(
+                                row_files.len(),
+                                input_size,
+                                table.size(),
+                            ) {
+                                return true;
+                            }
+                            row_files.push((table.id(), level.level as u32, cf as i32));
+                            input_size += table.size();
+                            if row_files.len() == DATA_KEY_REWRITE_MAX_FILES
+                                || input_size >= DATA_KEY_REWRITE_MAX_INPUT_BYTES
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+            }
+            if row_files.is_empty() {
+                old_blob_to_delete = Some(blob_id);
+            } else {
+                blob_file_ids.push(blob_id);
+            }
+        } else {
+            let mut row_candidates = Vec::new();
+            for table in &data.l0_tbls {
+                if (0..NUM_CFS).any(|cf| {
+                    table
+                        .get_cf(cf)
+                        .as_ref()
+                        .is_some_and(|sst| uses_key(sst.encryption_ver()))
+                }) {
+                    row_candidates.push((table.id(), 0, -1, table.size()));
+                }
+            }
+            data.for_each_level(|cf, level| {
+                for table in level.tables.iter() {
+                    if uses_key(table.encryption_ver()) {
+                        row_candidates.push((
+                            table.id(),
+                            level.level as u32,
+                            cf as i32,
+                            table.size(),
+                        ));
+                    }
+                }
+                false
+            });
+            row_candidates.sort_unstable_by_key(|candidate| candidate.0);
+            for (id, level, cf, size) in row_candidates {
+                if !data_key_rewrite_batch_has_capacity(row_files.len(), input_size, size) {
+                    break;
+                }
+                row_files.push((id, level, cf));
+                input_size += size;
+            }
+
+            if row_files.len() < DATA_KEY_REWRITE_MAX_FILES {
+                let mut candidates = Vec::new();
+                data.for_each_columnar_level(|level| {
+                    for file in &level.files {
+                        if uses_key(file.get_encryption_ver()) {
+                            candidates.push((file.id(), level.level as u32, file.size()));
+                        }
+                    }
+                    false
+                });
+                candidates.sort_unstable_by_key(|candidate| candidate.0);
+                for (id, level, size) in candidates {
+                    if !data_key_rewrite_batch_has_capacity(
+                        row_files.len() + columnar_files.len(),
+                        input_size,
+                        size,
+                    ) {
+                        break;
+                    }
+                    columnar_files.push((id, level));
+                    input_size += size;
+                }
+            }
+        }
+
+        if row_files.is_empty()
+            && blob_file_ids.is_empty()
+            && old_blob_to_delete.is_none()
+            && columnar_files.is_empty()
+        {
+            return None;
+        }
+        ENGINE_COMPACTION_TRIGGER_COUNTER
+            .with_label_values(&[COMPACTION_TYPE_DATA_KEY_REWRITE])
+            .inc();
+        if let Some(blob_id) = old_blob_to_delete {
+            debug_assert!(
+                row_files.is_empty() && blob_file_ids.is_empty() && columnar_files.is_empty()
+            );
+            let mut rewrite = pb::DataKeyRewrite::new();
+            rewrite.set_old_blob_tables(vec![blob_id]);
+            let mut change_set = pb::ChangeSet::new();
+            change_set.set_shard_id(shard.id);
+            change_set.set_shard_ver(shard.ver);
+            change_set.set_data_key_rewrite(rewrite);
+            return Some(Ok(change_set));
+        }
+        let mut req = self.new_compact_request_with_shard(shard);
+        let row_file_count = row_files.len();
+        let blob_file_count = blob_file_ids.len();
+        let columnar_file_count = columnar_files.len();
+        let input_file_count = row_file_count + blob_file_count + columnar_file_count;
+        try_set_alloc_ids_for_request!(
+            &mut req,
+            self.id_allocator,
+            input_file_count,
+            input_file_count
+        );
+        req.input_size = input_size;
+        req.compaction_tp = CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx {
+            file_ids: row_files,
+            blob_file_ids,
+            col_file_ids: columnar_files,
+            block_size: self.opts.table_builder_options.block_size,
+            blob_build_opts: self.opts.blob_table_build_options,
+            columnar_build_opts: self.opts.columnar_build_options,
+            schema_file_id: data.schema_file.as_ref().map(|file| file.get_file_id()),
+            columnar_table_ids: data.get_columnar_table_ids_in_schema(),
+            fts_tasks: Vec::new(),
+            fts_packed_build_opts: PackedFileBuilderOptions::default(),
+            fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
+            spec: InPlaceCompaction::RewriteDataKey(data_key_id),
+        });
+        info!(
+            "{} start data-key file rewrite",
+            shard.tag();
+            "data_key_id" => data_key_id,
+            "row_files" => row_file_count,
+            "blob_files" => blob_file_count,
+            "columnar_files" => columnar_file_count,
+            "input_size" => input_size,
+        );
         Some(self.comp_client.compact(req).await)
     }
 
@@ -4821,6 +5163,28 @@ async fn inplace_compact(
                 .await?;
                 append_fts_update(cs, update);
             }
+            InPlaceCompaction::RewriteDataKey(data_key_id) => {
+                let rewrite = rewrite_data_key_files(
+                    ctx,
+                    inplace.block_size,
+                    &inplace.file_ids,
+                    &inplace.blob_file_ids,
+                    &inplace.col_file_ids,
+                    id_allocator,
+                    &inplace.blob_build_opts,
+                    &inplace.columnar_build_opts,
+                    inplace.schema_file_id,
+                    &inplace.columnar_table_ids,
+                    &mut columnar_stats,
+                )
+                .await?;
+                info!(
+                    "finished data-key file rewrite";
+                    "region_id" => ctx.req.shard_id,
+                    "data_key_id" => *data_key_id,
+                );
+                cs.set_data_key_rewrite(rewrite);
+            }
             InPlaceCompaction::Unknown => unreachable!(),
         }
         Ok(())
@@ -4835,6 +5199,7 @@ async fn inplace_compact(
                     InPlaceCompaction::DestroyRange(_) => COMPACTION_TYPE_DESTROY_RANGE,
                     InPlaceCompaction::TruncateTs(_) => COMPACTION_TYPE_TRUNCATE_TS,
                     InPlaceCompaction::TrimOverBound => COMPACTION_TYPE_TRIM_OVER_BOUND,
+                    InPlaceCompaction::RewriteDataKey(_) => COMPACTION_TYPE_DATA_KEY_REWRITE,
                     InPlaceCompaction::Unknown => unreachable!(),
                 }
             }
@@ -4932,6 +5297,9 @@ pub fn build_inplace_spec_from_ctx(
                 .map(|p| OwnedInnerKey::new(Bytes::from(p)).to_vec())
                 .collect();
             Ok(InplaceSpec::DestroyRange { prefixes })
+        }
+        InPlaceCompaction::RewriteDataKey(_) => {
+            Err(box_err!("data-key rewrite does not use an FTS filter spec"))
         }
         InPlaceCompaction::Unknown => Err(box_err!("unknown inplace compaction spec")),
     }
@@ -5233,6 +5601,425 @@ async fn compact_destroy_range(
     destroy.set_table_deletes(deletes.into());
     destroy.set_table_creates(creates.into());
     Ok(destroy)
+}
+
+fn rewrite_blob_ref(
+    key: InnerKey<'_>,
+    value: &table::Value,
+    source_blob_tables: &HashMap<u64, BlobTable>,
+    blob_builders: &mut HashMap<u64, BlobTableBuilder>,
+    rewritten_refs: &mut HashMap<(u64, u32, u32, u32, Vec<u8>), table::blobtable::BlobRef>,
+    blob_buf: &mut Vec<u8>,
+    decryption_buf: &mut Vec<u8>,
+    encryption_key: Option<EncryptionKey>,
+) -> Result<Option<table::blobtable::BlobRef>> {
+    if !value.is_blob_ref() {
+        return Ok(None);
+    }
+    let old_ref = value.get_blob_ref();
+    let Some(blob_builder) = blob_builders.get_mut(&old_ref.fid) else {
+        return Ok(None);
+    };
+    let ref_key = (
+        old_ref.fid,
+        old_ref.offset,
+        old_ref.len,
+        old_ref.original_len,
+        key.deref().to_vec(),
+    );
+    if let Some(new_ref) = rewritten_refs.get(&ref_key) {
+        return Ok(Some(*new_ref));
+    }
+    let source_blob = source_blob_tables
+        .get(&old_ref.fid)
+        .ok_or_else(|| Error::Other(box_err!("blob table {} is missing", old_ref.fid)))?;
+    let compressed_blob = source_blob.get_from_preloaded(
+        &old_ref,
+        false,
+        blob_buf,
+        decryption_buf,
+        encryption_key,
+    )?;
+    let new_ref = blob_builder.add_blob(key, compressed_blob, Some(old_ref.original_len))?;
+    rewritten_refs.insert(ref_key, new_ref);
+    Ok(Some(new_ref))
+}
+
+async fn rewrite_row_and_blob_files(
+    ctx: &CompactionCtx,
+    block_size: usize,
+    files: &[(u64, u32, i32)],
+    blob_file_ids: &[u64],
+    id_allocator: &mut LocalIdAllocator,
+    blob_build_opts: &BlobTableBuildOptions,
+    stats: &mut CompactionFileStats,
+) -> Result<(pb::TableChange, Vec<pb::BlobCreate>)> {
+    let req = &ctx.req;
+    let dfs = &ctx.dfs;
+    let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
+    let source_blob_tables = load_blob_tables(dfs.clone(), blob_file_ids, opts).await?;
+    let mut blob_builders = HashMap::with_capacity(source_blob_tables.len());
+    for (&old_id, source_blob) in &source_blob_tables {
+        let new_id = id_allocator.alloc_id().await?;
+        blob_builders.insert(
+            old_id,
+            BlobTableBuilder::new_with_checksum_type(
+                new_id,
+                source_blob.compression_tp(),
+                ctx.compression_lvl,
+                source_blob.min_blob_size(),
+                blob_build_opts.block_size,
+                ctx.encryption_key.clone(),
+                source_blob.checksum_type(),
+            ),
+        );
+    }
+
+    let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+        dfs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        ctx.for_restore,
+    )
+    .await?
+    .into_iter()
+    .map(|file| (file.id(), file))
+    .collect();
+
+    let mut table_change = pb::TableChange::new();
+    let mut deletes = Vec::with_capacity(files.len());
+    let mut creates = Vec::with_capacity(files.len());
+    let mut persist_tasks = Vec::with_capacity(files.len() + blob_file_ids.len());
+    let mut rewritten_refs = HashMap::new();
+    let mut blob_buf = Vec::new();
+    let mut decryption_buf = Vec::new();
+    for &(id, level, cf) in files {
+        let new_id = id_allocator.alloc_id().await?;
+        let file = table_files
+            .remove(&id)
+            .ok_or_else(|| Error::Other(box_err!("SST {} is missing", id)))?;
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete.set_cf(cf);
+        deletes.push(delete);
+
+        let mut output_rows = 0;
+        let output = if level == 0 {
+            let table = sstable::L0Table::new(
+                file,
+                BlockCache::None,
+                false,
+                ctx.encryption_key.to_encryption_state(),
+            )?
+            .ok_or_else(|| Error::Other(box_err!("SST {} is not an L0 table", id)))?;
+            stats.input_kv_from_sst += table.kv_size();
+            stats.input_rows_from_sst += table.entries() as u64;
+            let mut builder = L0Builder::new(
+                new_id,
+                block_size,
+                table.snap_version(),
+                ctx.checksum_type,
+                ctx.encryption_key.clone(),
+            );
+            for cf in 0..NUM_CFS {
+                let Some(cf_table) = table.get_cf(cf) else {
+                    continue;
+                };
+                let mut iter = cf_table.new_iterator(false, false);
+                iter.seek(req.inner_start());
+                while iter.valid() && iter.key() < req.inner_end() {
+                    let key = iter.key();
+                    let value = iter.value();
+                    let blob_ref = rewrite_blob_ref(
+                        key,
+                        &value,
+                        &source_blob_tables,
+                        &mut blob_builders,
+                        &mut rewritten_refs,
+                        &mut blob_buf,
+                        &mut decryption_buf,
+                        ctx.encryption_key.clone(),
+                    )?;
+                    builder.add(cf, key, &value, blob_ref)?;
+                    output_rows += 1;
+                    iter.next_all_version();
+                }
+            }
+            if builder.is_empty() {
+                None
+            } else {
+                let (mut create, data) = builder.finish()?;
+                Some((data, create.take_smallest(), create.take_biggest(), 0))
+            }
+        } else {
+            let table = sstable::SsTable::new(
+                file,
+                BlockCache::None,
+                ctx.encryption_key.to_encryption_state(),
+            )?;
+            stats.input_kv_from_sst += table.kv_size;
+            stats.input_rows_from_sst += table.entries as u64;
+            let mut builder = sstable::Builder::new(
+                new_id,
+                block_size,
+                table.compression_type(),
+                ctx.compression_lvl,
+                ctx.checksum_type,
+                ctx.encryption_key.clone(),
+            );
+            if cf as usize == LOCK_CF {
+                builder.set_is_lock_cf();
+            }
+            let mut iter = table.new_iterator(false, false);
+            iter.seek(req.inner_start());
+            while iter.valid() && iter.key() < req.inner_end() {
+                let key = iter.key();
+                let value = iter.value();
+                let blob_ref = rewrite_blob_ref(
+                    key,
+                    &value,
+                    &source_blob_tables,
+                    &mut blob_builders,
+                    &mut rewritten_refs,
+                    &mut blob_buf,
+                    &mut decryption_buf,
+                    ctx.encryption_key.clone(),
+                )?;
+                builder.add(key, &value, blob_ref)?;
+                output_rows += 1;
+                iter.next_all_version();
+            }
+            if builder.is_empty() {
+                None
+            } else {
+                let mut data = Vec::with_capacity(builder.estimated_size());
+                let result = builder.finish(0, &mut data)?;
+                Some((
+                    data.into(),
+                    result.smallest,
+                    result.biggest,
+                    result.meta_offset,
+                ))
+            }
+        };
+        let Some((data, smallest, biggest, meta_offset)) = output else {
+            continue;
+        };
+        stats.output_compressed_from_sst += data.len() as u64;
+        stats.output_rows_from_sst += output_rows;
+        let dfs_clone = dfs.clone();
+        persist_tasks.push(dfs.get_runtime().spawn(async move {
+            dfs_clone
+                .create(new_id, data, opts)
+                .await
+                .map_err(Error::DfsError)
+        }));
+        creates.push(new_table_create_pb(
+            new_id,
+            level,
+            cf,
+            smallest,
+            biggest,
+            meta_offset,
+        ));
+        table_change.mut_file_ids_map().push(id);
+        table_change.mut_file_ids_map().push(new_id);
+    }
+
+    let mut blob_creates = Vec::with_capacity(blob_builders.len());
+    for (_, mut builder) in blob_builders {
+        if builder.is_empty() {
+            continue;
+        }
+        let new_id = builder.get_fid();
+        let (smallest, biggest) = builder.smallest_biggest_key();
+        let smallest = smallest.to_vec();
+        let biggest = biggest.to_vec();
+        let data = builder.finish();
+        let meta_offset = builder.meta_offset() as u32;
+        let dfs_clone = dfs.clone();
+        persist_tasks.push(dfs.get_runtime().spawn(async move {
+            dfs_clone
+                .create(new_id, data, opts.with_type(FileType::Blob))
+                .await
+                .map_err(Error::DfsError)
+        }));
+        blob_creates.push(new_blob_create_pb(new_id, smallest, biggest, meta_offset));
+    }
+
+    try_join_all(persist_tasks)
+        .await
+        .map_err(|err| -> Error { box_err!("rewrite data-key files: {:?}", err) })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    table_change.set_table_deletes(deletes.into());
+    table_change.set_table_creates(creates.into());
+    Ok((table_change, blob_creates))
+}
+
+async fn rewrite_columnar_files(
+    ctx: &CompactionCtx,
+    files: &[(u64, u32)],
+    id_allocator: &mut LocalIdAllocator,
+    columnar_build_opts: &ColumnarTableBuildOptions,
+    schema_file_id: Option<u64>,
+    columnar_table_ids: &[i64],
+    stats: &mut CompactionFileStats,
+) -> Result<pb::TableChange> {
+    if files.is_empty() {
+        return Ok(pb::TableChange::new());
+    }
+    let Some(schema_file_id) = schema_file_id.filter(|id| *id != 0) else {
+        return Ok(clear_all_columnar_files(files));
+    };
+    let req = &ctx.req;
+    let dfs = &ctx.dfs;
+    let opts = dfs::Options::default()
+        .with_shard(req.shard_id, req.shard_ver)
+        .with_type(FileType::Columnar);
+    let mut columnar_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        &files.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        dfs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        ctx.for_restore,
+    )
+    .await?
+    .into_iter()
+    .map(|file| (file.id(), file))
+    .collect();
+    let schema_file = {
+        let file = load_table_files(
+            &[schema_file_id],
+            dfs.clone(),
+            dfs::Options::default().with_type(FileType::Schema),
+            ctx.local_dirs.as_ref(),
+            false,
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| Error::Other(box_err!("schema file {} is missing", schema_file_id)))?;
+        SchemaFile::open(file)?
+    };
+
+    let mut deletes = Vec::with_capacity(files.len());
+    let mut creates = Vec::new();
+    let (tx, mut rx) = mpsc::channel(req.file_ids.len().max(1));
+    let mut task_count = 0;
+    let mut table_ids = columnar_table_ids.to_vec();
+    table_ids.sort_unstable();
+    for &(id, level) in files {
+        let file = columnar_files
+            .remove(&id)
+            .ok_or_else(|| Error::Other(box_err!("columnar file {} is missing", id)))?;
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
+        stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
+        let mut delete = pb::ColumnarDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        deletes.push(delete);
+
+        let mut file_builder = ColumnarFileBuilder::new(
+            id_allocator.alloc_id().await?,
+            columnar_file.get_snap_version(),
+            ctx.encryption_key.clone(),
+        );
+        for &table_id in &table_ids {
+            if !columnar_file.has_table(table_id) {
+                continue;
+            }
+            let schema = schema_file.get_table(table_id).ok_or_else(|| {
+                Error::Other(box_err!("schema for table {} is missing", table_id))
+            })?;
+            let reader = ColumnarTableReader::new(
+                &columnar_file,
+                schema.clone(),
+                None,
+                ctx.encryption_key.clone(),
+            )?;
+            let mut compact_reader = ColumnarCompactReader::new(Box::new(reader), level, schema, 0);
+            compact_reader.set_unbounded_handle_range().await?;
+            compact_table_for_columnar(
+                ctx,
+                &mut compact_reader,
+                &mut file_builder,
+                schema,
+                level,
+                &mut task_count,
+                tx.clone(),
+                columnar_build_opts,
+                id_allocator,
+                stats,
+                CompactionBytesSource::Columnar,
+            )
+            .await?;
+        }
+        if file_builder.num_tables() > 0 {
+            task_count += 1;
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                dfs.clone(),
+                opts,
+                stats,
+                CompactionBytesSource::Columnar,
+            );
+        }
+    }
+    for _ in 0..task_count {
+        creates.push(
+            rx.recv().await.ok_or_else(|| {
+                Error::Other(box_err!("columnar data-key rewrite worker stopped"))
+            })??,
+        );
+    }
+    let mut table_change = pb::TableChange::new();
+    table_change.set_columnar_deletes(deletes.into());
+    table_change.set_columnar_creates(creates.into());
+    Ok(table_change)
+}
+
+async fn rewrite_data_key_files(
+    ctx: &CompactionCtx,
+    block_size: usize,
+    files: &[(u64, u32, i32)],
+    blob_file_ids: &[u64],
+    columnar_files: &[(u64, u32)],
+    id_allocator: &mut LocalIdAllocator,
+    blob_build_opts: &BlobTableBuildOptions,
+    columnar_build_opts: &ColumnarTableBuildOptions,
+    schema_file_id: Option<u64>,
+    columnar_table_ids: &[i64],
+    stats: &mut CompactionFileStats,
+) -> Result<pb::DataKeyRewrite> {
+    let (row_change, blob_creates) = rewrite_row_and_blob_files(
+        ctx,
+        block_size,
+        files,
+        blob_file_ids,
+        id_allocator,
+        blob_build_opts,
+        stats,
+    )
+    .await?;
+    let columnar_change = rewrite_columnar_files(
+        ctx,
+        columnar_files,
+        id_allocator,
+        columnar_build_opts,
+        schema_file_id,
+        columnar_table_ids,
+        stats,
+    )
+    .await?;
+    let mut rewrite = pb::DataKeyRewrite::new();
+    rewrite.set_table_change(merge_table_change(row_change, columnar_change));
+    rewrite.set_new_blob_tables(blob_creates.into());
+    Ok(rewrite)
 }
 
 fn clear_all_columnar_files(files: &[(u64, u32)]) -> pb::TableChange {
@@ -6097,6 +6884,7 @@ const COMPACTION_TYPE_COLUMNAR_CLEAR: &str = "columnar_clear";
 const COMPACTION_TYPE_DESTROY_RANGE: &str = "destroy_range";
 const COMPACTION_TYPE_TRUNCATE_TS: &str = "truncate_ts";
 const COMPACTION_TYPE_TRIM_OVER_BOUND: &str = "trim_over_bound";
+const COMPACTION_TYPE_DATA_KEY_REWRITE: &str = "data_key_rewrite";
 
 fn l0_compaction_metrics_type(file_candidate: Option<u64>) -> &'static str {
     if file_candidate.is_some() {
@@ -8543,6 +9331,10 @@ pub(crate) enum CompactMsg {
     /// The shard is ready to be compacted / destroyed range / truncated ts.
     Compact(IdVer),
 
+    /// Rewrite immutable files that still use a historical data key. These
+    /// requests are ephemeral and run behind ordinary compaction work.
+    RewriteDataKey { id_ver: IdVer, data_key_id: u32 },
+
     /// Compaction finished.
     Finish {
         task_id: u64,
@@ -8580,6 +9372,7 @@ pub(crate) enum CompactMsg {
 struct RunningCompaction {
     task_id: u64,
     obsolete: bool,
+    data_key_id: Option<u32>,
 }
 
 pub(crate) struct CompactRunner {
@@ -8602,6 +9395,9 @@ pub(crate) struct CompactRunner {
     /// `pending` contains shards that want to do compaction but the job queue
     /// is full now.
     pending: HashSet<IdVer>,
+    /// Historical data keys requested for each shard. A set deduplicates
+    /// repeated controller polling while retaining requests for distinct keys.
+    pending_data_key_rewrites: HashMap<IdVer, HashSet<u32>>,
     /// `paused_seq` is used to indicate that compaction should be paused until
     /// `Shard::meta_seq >= paused_seq`.
     paused_seq: HashMap<IdVer, u64>,
@@ -8631,6 +9427,7 @@ impl CompactRunner {
             running: Default::default(),
             notified: Default::default(),
             pending: Default::default(),
+            pending_data_key_rewrites: Default::default(),
             paused_seq: Default::default(),
             blocked: Default::default(),
             thread_pool,
@@ -8641,6 +9438,11 @@ impl CompactRunner {
         while let Ok(msg) = self.rx.recv() {
             match msg {
                 CompactMsg::Compact(id_ver) => self.compact(id_ver),
+
+                CompactMsg::RewriteDataKey {
+                    id_ver,
+                    data_key_id,
+                } => self.request_data_key_rewrite(id_ver, data_key_id),
 
                 CompactMsg::Finish {
                     task_id,
@@ -8694,6 +9496,7 @@ impl CompactRunner {
             Ok(shard) => shard,
             Err(_) => {
                 self.pending.remove(&id_ver);
+                self.pending_data_key_rewrites.remove(&id_ver);
                 return;
             }
         };
@@ -8710,6 +9513,20 @@ impl CompactRunner {
             return;
         }
 
+        let regular_compaction_pending = shard.get_compaction_priority().is_some();
+        if !regular_compaction_pending
+            && self.pending_data_key_rewrites.contains_key(&id_ver)
+            && self.is_data_key_rewrite_full()
+        {
+            self.pending.insert(id_ver);
+            return;
+        }
+        let data_key_id = if regular_compaction_pending {
+            None
+        } else {
+            self.take_pending_data_key_rewrite(id_ver)
+        };
+
         self.task_id += 1;
         let task_id = self.task_id;
         self.running.insert(
@@ -8717,6 +9534,7 @@ impl CompactRunner {
             RunningCompaction {
                 task_id,
                 obsolete: false,
+                data_key_id,
             },
         );
         self.pending.remove(&id_ver); // Remove from pending if it's there.
@@ -8724,7 +9542,10 @@ impl CompactRunner {
         self.thread_pool
             .spawn(tikv_util::init_task_local(async move {
                 tikv_util::set_current_region(id_ver.id);
-                let result = Box::new(engine.compact(shard).await);
+                let result = Box::new(match data_key_id {
+                    Some(data_key_id) => engine.rewrite_data_key(shard, data_key_id).await,
+                    None => engine.compact(shard).await,
+                });
                 engine.send_compact_msg(CompactMsg::Finish {
                     task_id,
                     id_ver,
@@ -8740,8 +9561,8 @@ impl CompactRunner {
         result: Option<Result<pb::ChangeSet>>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
-        let obsolete = match self.running.get(&id_ver) {
-            Some(running) if running.task_id == task_id => running.obsolete,
+        let (obsolete, data_key_id) = match self.running.get(&id_ver) {
+            Some(running) if running.task_id == task_id => (running.obsolete, running.data_key_id),
             _ => {
                 info!(
                     "shard {} discard old term compaction result {:?}",
@@ -8765,6 +9586,10 @@ impl CompactRunner {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
+                // Continue the same retirement after this batch is applied. The next
+                // pass re-reads authoritative ShardData and stops when no immutable
+                // file still references the historical key.
+                self.retry_data_key_rewrite(id_ver, data_key_id);
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
@@ -8795,6 +9620,7 @@ impl CompactRunner {
                         self.engine.refresh_shard_states(&shard);
                     }
                 }
+                self.retry_data_key_rewrite(id_ver, data_key_id);
                 self.schedule_pending_compaction();
                 true
             }
@@ -8803,6 +9629,7 @@ impl CompactRunner {
                     .with_label_values(&["failure"])
                     .inc();
                 error!("shard {} compaction failed {}, retrying", tag, e);
+                self.retry_data_key_rewrite(id_ver, data_key_id);
                 self.compact(id_ver);
                 false
             }
@@ -8816,6 +9643,7 @@ impl CompactRunner {
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     self.engine.refresh_shard_states(&shard);
                 }
+                self.schedule_data_key_rewrite_if_pending(id_ver);
                 self.schedule_pending_compaction();
                 true
             }
@@ -8825,6 +9653,8 @@ impl CompactRunner {
             if let Some(shard) = shard {
                 store_bool(&shard.compacting, false);
             }
+            self.schedule_data_key_rewrite_if_pending(id_ver);
+            self.schedule_pending_compaction();
         }
     }
 
@@ -8838,6 +9668,8 @@ impl CompactRunner {
         // finished and not yet applied, it can result in duplicated compaction
         // but no exceeding compaction jobs.
         self.notified.remove(&id_ver);
+        self.schedule_data_key_rewrite_if_pending(id_ver);
+        self.schedule_pending_compaction();
     }
 
     fn clear(&mut self, id_ver: IdVer) {
@@ -8846,7 +9678,48 @@ impl CompactRunner {
         }
         self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
+        self.pending_data_key_rewrites.remove(&id_ver);
         self.schedule_pending_compaction()
+    }
+
+    fn request_data_key_rewrite(&mut self, id_ver: IdVer, data_key_id: u32) {
+        self.pending_data_key_rewrites
+            .entry(id_ver)
+            .or_default()
+            .insert(data_key_id);
+        self.pending.insert(id_ver);
+        self.compact(id_ver);
+    }
+
+    fn take_pending_data_key_rewrite(&mut self, id_ver: IdVer) -> Option<u32> {
+        let data_key_id = self
+            .pending_data_key_rewrites
+            .get(&id_ver)
+            .and_then(|ids| ids.iter().min().copied());
+        if let Some(data_key_id) = data_key_id {
+            let ids = self.pending_data_key_rewrites.get_mut(&id_ver).unwrap();
+            ids.remove(&data_key_id);
+            if ids.is_empty() {
+                self.pending_data_key_rewrites.remove(&id_ver);
+            }
+        }
+        data_key_id
+    }
+
+    fn retry_data_key_rewrite(&mut self, id_ver: IdVer, data_key_id: Option<u32>) {
+        if let Some(data_key_id) = data_key_id {
+            self.pending_data_key_rewrites
+                .entry(id_ver)
+                .or_default()
+                .insert(data_key_id);
+            self.pending.insert(id_ver);
+        }
+    }
+
+    fn schedule_data_key_rewrite_if_pending(&mut self, id_ver: IdVer) {
+        if self.pending_data_key_rewrites.contains_key(&id_ver) {
+            self.pending.insert(id_ver);
+        }
     }
 
     fn schedule_pending_compaction(&mut self) {
@@ -8863,21 +9736,40 @@ impl CompactRunner {
         let engine = self.engine.clone();
         self.pending
             .retain(|id_ver| engine.get_shard_with_ver(id_ver.id, id_ver.ver).is_ok());
+        let data_key_rewrite_full = self.is_data_key_rewrite_full();
 
         // Find the shard with highest compaction priority.
         self.pending
             .iter()
-            .max_by_key(|&&id_ver| {
-                self.engine
+            .filter_map(|&id_ver| {
+                let priority = self
+                    .engine
                     .get_shard_with_ver(id_ver.id, id_ver.ver)
                     .ok()
-                    .and_then(|shard| shard.get_compaction_priority())
+                    .and_then(|shard| shard.get_compaction_priority());
+                if data_key_rewrite_full
+                    && priority.is_none()
+                    && self.pending_data_key_rewrites.contains_key(&id_ver)
+                {
+                    None
+                } else {
+                    Some((id_ver, priority))
+                }
             })
-            .copied()
+            .max_by(|(_, left), (_, right)| left.cmp(right))
+            .map(|(id_ver, _)| id_ver)
     }
 
     fn is_full(&self) -> bool {
         self.running.len() >= self.engine.opts.num_compactors
+    }
+
+    fn is_data_key_rewrite_full(&self) -> bool {
+        self.running
+            .values()
+            .filter(|running| running.data_key_id.is_some())
+            .count()
+            >= MAX_CONCURRENT_DATA_KEY_REWRITES
     }
 
     fn is_compacting(&self, id_ver: IdVer) -> bool {
@@ -9005,6 +9897,25 @@ mod tests {
             l0_compaction_metrics_type(Some(42)),
             COMPACTION_TYPE_L0_FILE_GC
         );
+    }
+
+    #[test]
+    fn test_data_key_rewrite_batch_limits() {
+        assert!(data_key_rewrite_batch_has_capacity(
+            0,
+            0,
+            DATA_KEY_REWRITE_MAX_INPUT_BYTES + 1,
+        ));
+        assert!(!data_key_rewrite_batch_has_capacity(
+            1,
+            DATA_KEY_REWRITE_MAX_INPUT_BYTES,
+            1,
+        ));
+        assert!(!data_key_rewrite_batch_has_capacity(
+            DATA_KEY_REWRITE_MAX_FILES,
+            0,
+            1,
+        ));
     }
 
     #[test]
@@ -9156,6 +10067,7 @@ mod tests {
             RunningCompaction {
                 task_id: 1,
                 obsolete: false,
+                data_key_id: None,
             },
         );
         assert!(runner.is_full());
@@ -9168,6 +10080,37 @@ mod tests {
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+    }
+
+    #[test]
+    fn test_data_key_rewrite_uses_single_compaction_slot() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+
+        assert!(!runner.is_data_key_rewrite_full());
+        runner.running.insert(
+            IdVer::new(42, 7),
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+                data_key_id: Some(11),
+            },
+        );
+        assert!(runner.is_data_key_rewrite_full());
+
+        runner.running.insert(
+            IdVer::new(43, 7),
+            RunningCompaction {
+                task_id: 2,
+                obsolete: false,
+                data_key_id: None,
+            },
+        );
+        assert!(runner.is_data_key_rewrite_full());
+
+        runner.running.remove(&IdVer::new(42, 7));
+        assert!(!runner.is_data_key_rewrite_full());
     }
 
     #[test]
@@ -9340,9 +10283,13 @@ mod tests {
         assert!(inplace_obj.contains_key("fts_tasks"));
         assert!(inplace_obj.contains_key("fts_packed_build_opts"));
         assert!(inplace_obj.contains_key("fts_dedicated_build_opts"));
+        assert!(inplace_obj.contains_key("blob_file_ids"));
+        assert!(inplace_obj.contains_key("blob_build_opts"));
         inplace_obj.remove("fts_tasks");
         inplace_obj.remove("fts_packed_build_opts");
         inplace_obj.remove("fts_dedicated_build_opts");
+        inplace_obj.remove("blob_file_ids");
+        inplace_obj.remove("blob_build_opts");
 
         let json = serde_json::to_string(&json_value).unwrap();
         let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
@@ -9357,6 +10304,8 @@ mod tests {
                     ctx.fts_dedicated_build_opts,
                     DedicatedFileBuilderOptions::default()
                 );
+                assert!(ctx.blob_file_ids.is_empty());
+                assert_eq!(ctx.blob_build_opts, BlobTableBuildOptions::default());
             }
             other => panic!("unexpected compaction type: {:?}", other),
         }

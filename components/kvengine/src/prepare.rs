@@ -301,6 +301,18 @@ impl EngineCore {
                 ids.insert(blob.get_id(), FileMeta::from_blob_table(blob));
             }
         }
+        if cs.has_data_key_rewrite() {
+            let rewrite = cs.get_data_key_rewrite();
+            for table in rewrite.get_table_change().get_table_creates() {
+                ids.insert(table.get_id(), FileMeta::from_table(table));
+            }
+            for columnar in rewrite.get_table_change().get_columnar_creates() {
+                ids.insert(columnar.get_id(), FileMeta::from_columnar_table(columnar));
+            }
+            for blob in rewrite.get_new_blob_tables() {
+                ids.insert(blob.get_id(), FileMeta::from_blob_table(blob));
+            }
+        }
         if cs.has_update_schema_meta() {
             schema_meta = Some(cs.get_update_schema_meta());
         }

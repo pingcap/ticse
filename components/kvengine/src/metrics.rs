@@ -146,6 +146,7 @@ make_auto_flush_static_metric! {
         clear_columnar,
         columnar_compaction,
         compaction,
+        data_key_rewrite,
         destroy_range,
         flush,
         ingest_files,

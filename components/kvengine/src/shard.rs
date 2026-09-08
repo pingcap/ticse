@@ -327,6 +327,7 @@ pub fn change_set_has_immutable_file_output(change_set: &pb::ChangeSet) -> bool 
         || change_set.has_truncate_ts()
         || change_set.has_trim_over_bound()
         || change_set.has_major_compaction()
+        || change_set.has_data_key_rewrite()
         || change_set.has_columnar_compaction()
         || change_set.has_update_vector_index()
         || change_set.has_fts_update()

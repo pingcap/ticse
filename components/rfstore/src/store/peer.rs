@@ -2837,7 +2837,7 @@ impl PreprocessRef<'_> {
                     };
                 }
             }
-        } else if cs.has_compaction() || cs.has_major_compaction() {
+        } else if cs.has_compaction() || cs.has_major_compaction() || cs.has_data_key_rewrite() {
             // Check if compaction output overlaps with existing files
             // Handles both non-major (L0/L1Plus) and major compaction
             if let Some((existed_file_id, output_file_id)) =

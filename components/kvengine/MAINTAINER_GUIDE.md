@@ -157,8 +157,14 @@ Rules of thumb:
 - File-producing ChangeSets carry the encryption generation captured by their
   builder. The leader rejects them while an encryption-meta update is in flight
   or when that generation is no longer current, then existing workers retry.
-- Region rewrite is stateless: the control plane repeatedly inspects usage and
-  requests existing row/blob or columnar major compaction. Live txn chunks block
+- Region rewrite is stateless: the control plane inspects usage and queues an
+  ephemeral, low-priority file rewrite. Each ordinary batch replaces only SST
+  or columnar files that use the retired key, preserving level and range. Blob
+  references move in bounded SST batches while the old Blob remains live; a
+  final ChangeSet removes it after its Region-local reference count reaches
+  zero. A batch targets at most eight files and normally caps input at 128 MiB
+  (one oversized unit is allowed); only one data-key rewrite runs per engine,
+  leaving ordinary compaction work ahead of it. Live txn chunks block
   completion, and new txn-file prewrites must use the current generation.
 - A data key may be removed from live metadata only after this inventory reaches
   zero; its ID remains in history so it cannot be reused.

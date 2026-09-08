@@ -1,5 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{collections::HashSet, time::Duration};
+
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use encryption_conf_change::{
@@ -8,16 +10,24 @@ use encryption_conf_change::{
 };
 use http::{Request, StatusCode};
 use hyper::{Body, Client, client::HttpConnector};
-use kvengine::dfs::{Dfs, FileType, Options};
+use kvengine::{
+    KvEnginePerKeyspaceConfig,
+    dfs::{Dfs, FileType, Options},
+};
 use kvenginepb::EncryptionMeta;
 use pd_client::PdClient;
 use protobuf::Message;
-use test_cloud_server::{ServerClusterBuilder, alloc_node_id_vec, oss::prepare_dfs, try_wait};
+use test_cloud_server::{
+    ServerClusterBuilder, alloc_node_id_vec, oss::prepare_dfs, try_wait,
+    util::request_major_compact_on_store,
+};
 use tikv::config::TikvConfig;
 use tikv_util::info;
 use tokio::runtime::Runtime;
 
-use crate::{create_keyspace_meta, new_security_config};
+use crate::{
+    create_keyspace_meta, i_to_key_with_keyspace, i_to_val_with_size, new_security_config,
+};
 
 fn get_region_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> kvproto::metapb::Region {
     let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
@@ -482,6 +492,244 @@ fn test_sync_latest_encryption_meta_api() {
 
     // Cleanup
     drop(s3_fs);
+    drop(cluster);
+    oss.graceful_shutdown();
+}
+
+/// Verifies that retiring one data key rewrites only files that depend on it,
+/// including Blob references, and leaves files already using the current key
+/// untouched.
+#[test]
+fn test_data_key_retirement_rewrites_target_files_only() {
+    test_util::init_log_for_test();
+
+    let keyspace_id = 1u32;
+    let (_base_dir, mut oss, dfs_config) = prepare_dfs("test_data_key_retirement");
+    let nodes = alloc_node_id_vec(1);
+    let dfs_config_clone = dfs_config.clone();
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config_clone.clone();
+        conf.security = new_security_config();
+        conf.kvengine.blob_table_build_options.min_blob_size = 1_000;
+        conf.kvengine.per_keyspace_configs = vec![KvEnginePerKeyspaceConfig {
+            keyspace: keyspace_id,
+            split_size_factor: 1.0,
+            enable_blob: true,
+        }];
+    })
+    .pd_server_cnt(1)
+    .build();
+    let node_id = nodes[0];
+    let status_addr = cluster.status_addr(node_id);
+    let pd_client = cluster.get_pd_client();
+    pd_client
+        .set_keyspace_encryption(
+            keyspace_id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3);
+    let region_id = get_region_id_for_keyspace(pd_client.as_ref(), keyspace_id);
+    assert!(try_wait(
+        || cluster
+            .get_kvengine(node_id)
+            .get_shard(region_id)
+            .is_some_and(|shard| shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some()),
+        30,
+    ));
+    let http_client: Client<HttpConnector> = Client::new();
+    let runtime = Runtime::new().unwrap();
+    let old_data_key_id = {
+        let shard = cluster.get_kvengine(node_id).get_shard(region_id).unwrap();
+        let mut meta = EncryptionMeta::new();
+        meta.merge_from_bytes(&shard.get_property(kvengine::ENCRYPTION_META_KEY).unwrap())
+            .unwrap();
+        meta.get_current().get_data_key_id()
+    };
+
+    // Persist Blob-backed data with the historical key.
+    client.put_kv(
+        0..8,
+        i_to_key_with_keyspace(keyspace_id),
+        i_to_val_with_size(3_000),
+    );
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    let store = pd_client.get_all_stores(true).unwrap().remove(0);
+    runtime.block_on(request_major_compact_on_store(
+        &store,
+        &format!("major_compact=true&keyspace_id={keyspace_id}&region_id={region_id}"),
+        false,
+    ));
+    assert!(try_wait(
+        || {
+            let shard = cluster.get_kvengine(node_id).get_shard(region_id).unwrap();
+            let usage = shard.inspect_data_key_usage(old_data_key_id);
+            usage.sst.file_count > 0 && usage.blob.file_count > 0 && !shard.is_compacting()
+        },
+        30,
+    ));
+    let old_files = {
+        let shard = cluster.get_kvengine(node_id).get_shard(region_id).unwrap();
+        shard
+            .get_all_sst_files()
+            .into_iter()
+            .chain(shard.get_all_blob_files())
+            .collect::<HashSet<_>>()
+    };
+
+    // Rotate the Region to a new current key through the production APIs.
+    let gen_url = format!("http://{}/encryption/gen-meta", status_addr);
+    let gen_resp = runtime.block_on(async {
+        http_client
+            .request(
+                Request::post(&gen_url)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "keyspace_id": keyspace_id,
+                            "region_id": region_id,
+                            "mode": "rotate_data_key"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    let gen_body = runtime
+        .block_on(hyper::body::to_bytes(gen_resp.into_body()))
+        .unwrap();
+    let generated: serde_json::Value = serde_json::from_slice(&gen_body).unwrap();
+    let next_file_id = generated["file_id"].as_u64().unwrap();
+    let next_data_key_id = generated["data_key_id"].as_u64().unwrap() as u32;
+    assert_ne!(next_data_key_id, old_data_key_id);
+
+    let region = get_region_for_keyspace(pd_client.as_ref(), keyspace_id);
+    let current_file_id = {
+        let shard = cluster.get_kvengine(node_id).get_shard(region_id).unwrap();
+        let mut meta = EncryptionMeta::new();
+        meta.merge_from_bytes(&shard.get_property(kvengine::ENCRYPTION_META_KEY).unwrap())
+            .unwrap();
+        meta.get_current().get_file_id()
+    };
+    let sync_url = format!("http://{}/encryption/sync-latest", status_addr);
+    let sync_resp = runtime.block_on(async {
+        http_client
+            .request(
+                Request::post(&sync_url)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "keyspace_id": keyspace_id,
+                            "region_id": region_id,
+                            "current_file_id": current_file_id,
+                            "next_file_id": next_file_id,
+                            "expected_region_version": region.get_region_epoch().get_version(),
+                            "expected_region_conf_ver": region.get_region_epoch().get_conf_ver()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+
+    // Add another Blob-backed file under the new key. Retirement must preserve it.
+    client.put_kv(
+        8..16,
+        i_to_key_with_keyspace(keyspace_id),
+        i_to_val_with_size(3_000),
+    );
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    assert!(try_wait(
+        || cluster
+            .get_kvengine(node_id)
+            .get_shard(region_id)
+            .is_some_and(|shard| {
+                shard
+                    .inspect_data_key_usage(next_data_key_id)
+                    .referenced_file_count()
+                    > 0
+                    && !shard.is_compacting()
+            }),
+        30,
+    ));
+    let current_key_files = {
+        let shard = cluster.get_kvengine(node_id).get_shard(region_id).unwrap();
+        shard
+            .get_all_sst_files()
+            .into_iter()
+            .chain(shard.get_all_blob_files())
+            .filter(|id| !old_files.contains(id))
+            .collect::<HashSet<_>>()
+    };
+    assert!(!current_key_files.is_empty());
+
+    let retire_url = format!("http://{}/encryption/data-key-retirement", status_addr);
+    let retire_resp = runtime.block_on(async {
+        http_client
+            .request(
+                Request::post(&retire_url)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "keyspace_id": keyspace_id,
+                            "region_id": region_id,
+                            "data_key_id": old_data_key_id,
+                            "expected_region_version": region.get_region_epoch().get_version(),
+                            "expected_region_conf_ver": region.get_region_epoch().get_conf_ver()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    assert_eq!(retire_resp.status(), StatusCode::ACCEPTED);
+
+    assert!(try_wait(
+        || cluster
+            .get_kvengine(node_id)
+            .get_shard(region_id)
+            .is_some_and(|shard| shard.inspect_data_key_usage(old_data_key_id).is_complete()),
+        60,
+    ));
+    let shard = cluster.get_kvengine(node_id).get_shard(region_id).unwrap();
+    let live_files = shard
+        .get_all_sst_files()
+        .into_iter()
+        .chain(shard.get_all_blob_files())
+        .collect::<HashSet<_>>();
+    assert!(current_key_files.is_subset(&live_files));
+    assert!(old_files.is_disjoint(&live_files));
+    assert!(
+        shard
+            .inspect_data_key_usage(next_data_key_id)
+            .referenced_file_count()
+            > 0
+    );
+
+    for index in [0, 7, 8, 15] {
+        let key = i_to_key_with_keyspace(keyspace_id)(index);
+        let (value, _) = client.must_get_key(&key, tikv_util::time::Instant::now());
+        assert_eq!(value, i_to_val_with_size(3_000)(index));
+    }
+
     drop(cluster);
     oss.graceful_shutdown();
 }
