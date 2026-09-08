@@ -149,23 +149,6 @@ Rules of thumb:
     new keyspaces; existing shard reads still follow shard properties
   - that signal comes from loaded shard properties or, if startup sees only
     plain shards, from a real-vendor global master key that seeds legacy mode
-- Data-key retirement is a Raft-persisted region fence:
-  - `_retiring_data_key_id` stores a versioned ID set (and reads the legacy
-    single-ID encoding); retiring keys remain readable but cannot be used by
-    new immutable-file output
-  - start installs a leader-local fence before proposing the durable property;
-    file-producing ChangeSets carry their generation encryption header, which
-    raftstore revalidates at proposal time to close the worker/proposal race
-  - loaded files use cached encryption properties; unloaded SST/blob/columnar
-    files are inspected with bounded-concurrency footer/property range reads
-  - split and recovery inherit the fence; metadata merge unions valid sets,
-    while the online Region merge path blocks incompatible active drains
-  - Region drain completion never prunes `EncryptionMeta`; `sync-latest` may
-    remove a key only after the local fence and complete zero-reference proof,
-    must retain its ID in history, and cannot reintroduce a fenced ID, leaving
-    keyspace-wide and backup authorization to the control plane
-  - resolved Region keys retain their Region-local metadata lineage so a
-    historical ID collision cannot fall back to another Region's binding
 
 ## 4. Key Encoding, Ranges, And Versioning
 

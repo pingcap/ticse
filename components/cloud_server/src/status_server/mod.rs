@@ -1,7 +1,6 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-mod data_key_retirement;
 mod encryption_meta;
 mod encryption_meta_sync;
 use std::{
@@ -4570,9 +4569,6 @@ impl StatusServer {
                             },
                             (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
                                 Self::sync_latest_encryption_meta(req, ctx).await
-                            },
-                            (Method::GET | Method::POST, "/encryption/data-key-retirement") => {
-                                Self::handle_data_key_retirement(req, ctx).await
                             },
                             _ => {
                                 is_unknown_path = true;

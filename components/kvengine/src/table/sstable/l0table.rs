@@ -19,7 +19,6 @@ use crate::{
 };
 
 const L0_FOOTER_SIZE: usize = std::mem::size_of::<L0Footer>();
-const L0_CF_OFFSETS_SIZE: usize = NUM_CFS * std::mem::size_of::<u32>();
 
 #[derive(Default, Clone)]
 pub struct L0Footer {
@@ -111,55 +110,6 @@ impl L0Table {
 
     pub const fn footer_size() -> usize {
         L0_FOOTER_SIZE
-    }
-
-    pub(crate) const fn metadata_footer_size() -> usize {
-        L0_CF_OFFSETS_SIZE + L0_FOOTER_SIZE
-    }
-
-    /// Parses only the fixed L0 trailer and returns the embedded SST ranges.
-    /// A split L0 is represented by one SST spanning the whole file.
-    pub(crate) fn sst_ranges_from_metadata_footer(
-        file_size: u64,
-        metadata_footer: &[u8],
-    ) -> Result<Vec<(u64, u64)>> {
-        if metadata_footer.len() != Self::metadata_footer_size()
-            || file_size < Self::metadata_footer_size() as u64
-        {
-            return Err(Error::InvalidFileSize);
-        }
-        let footer_offset = metadata_footer.len() - L0_FOOTER_SIZE;
-        let mut footer = L0Footer::default();
-        footer.unmarshal(&metadata_footer[footer_offset..]);
-        if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
-            return Ok(vec![(0, file_size)]);
-        }
-        if footer.magic != MAGIC_NUMBER || footer.num_cfs != NUM_CFS as u32 {
-            return Err(Error::InvalidMagicNumber);
-        }
-
-        let sst_end = file_size - Self::metadata_footer_size() as u64;
-        let mut offsets = [0u64; NUM_CFS];
-        let mut previous = 0;
-        for (index, offset) in offsets.iter_mut().enumerate() {
-            *offset = LittleEndian::read_u32(&metadata_footer[index * 4..]) as u64;
-            if (index == 0 && *offset != 0)
-                || *offset > sst_end
-                || (index > 0 && *offset < previous)
-            {
-                return Err(Error::InvalidFileSize);
-            }
-            previous = *offset;
-        }
-
-        Ok(offsets
-            .iter()
-            .enumerate()
-            .filter_map(|(index, start)| {
-                let end = offsets.get(index + 1).copied().unwrap_or(sst_end);
-                (*start < end).then_some((*start, end))
-            })
-            .collect())
     }
 }
 
@@ -546,30 +496,6 @@ mod tests {
         let value = Value::new_with_version(b"test_value2", 1);
         builder2.add(0, key, &value, None).unwrap();
         assert!(!builder2.is_empty()); // Ensure the builder is not empty after adding an entry
-    }
-
-    #[test]
-    fn test_parse_l0_sst_ranges_from_metadata_footer() {
-        let mut builder = L0Builder::new(1, 1024, 1.into(), ChecksumType::Crc32c, None);
-        builder
-            .add(
-                WRITE_CF,
-                InnerKey::from_inner_buf(b"test_key"),
-                &Value::new_with_version(b"test_value", 1),
-                None,
-            )
-            .unwrap();
-        let (_, data) = builder.finish().unwrap();
-        let metadata = &data[data.len() - L0Table::metadata_footer_size()..];
-        let ranges = L0Table::sst_ranges_from_metadata_footer(data.len() as u64, metadata)
-            .expect("valid L0 metadata footer");
-
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(ranges[0].0, 0);
-        assert_eq!(
-            ranges[0].1,
-            (data.len() - L0Table::metadata_footer_size()) as u64
-        );
     }
 
     #[test]

@@ -362,9 +362,7 @@ impl Engine {
                 (Some(_), Some(_)) => true,
                 (Some(_), None) | (None, Some(_)) => true,
             };
-            let retirement_mismatch = source_shard.get_property(RETIRING_DATA_KEY_ID)
-                != target_shard.get_property(RETIRING_DATA_KEY_ID);
-            encryption_key_mismatch || encryption_meta_mismatch || retirement_mismatch
+            encryption_key_mismatch || encryption_meta_mismatch
         } else {
             false
         };
@@ -471,7 +469,6 @@ impl Engine {
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
-            old_shard.del_property(RETIRING_DATA_KEY_ID);
             // Cross-keyspace commit-merge keeps the merge *target* shard id but removes its
             // encryption properties, so deregister the current encryption key for the merge
             // target shard to avoid leaving a stale `shard_id -> key` mapping in memory.

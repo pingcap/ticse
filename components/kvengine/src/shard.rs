@@ -3,8 +3,7 @@
 
 use std::{
     cmp,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    convert::TryInto,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     iter::Iterator,
     ops::Deref,
@@ -19,11 +18,9 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
-    data_key_id_from_encryption_header, encryption_header_from_data_key_id,
     encryption_state_from_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
-use protobuf::Message;
 use quick_cache::sync::Cache;
 use rand::Rng;
 use schema::schema::StorageClassSpec;
@@ -180,11 +177,6 @@ pub struct Shard {
 
     pub(crate) encryption_state: RwLock<EncryptionState>,
 
-    // Covers the interval between accepting a retirement request and applying
-    // its Raft-persisted property. The leader-side proposal gate consults this
-    // map so an already-built output cannot slip behind the fence proposal.
-    pending_data_key_retirements: Mutex<HashMap<u32, usize>>,
-
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
     pub(crate) outdated_schema_ver: AtomicI64,
@@ -215,26 +207,6 @@ pub struct Shard {
     pub(crate) max_used_gc_safe_point: RwLock<TimeStamp>,
 }
 
-/// RAII guard for the leader-local half of a data-key retirement fence.
-pub struct PendingDataKeyRetirementFence {
-    shard: Arc<Shard>,
-    data_key_id: u32,
-}
-
-impl Drop for PendingDataKeyRetirementFence {
-    fn drop(&mut self) {
-        let mut pending = self.shard.pending_data_key_retirements.lock().unwrap();
-        let Some(count) = pending.get_mut(&self.data_key_id) else {
-            return;
-        };
-        if *count == 1 {
-            pending.remove(&self.data_key_id);
-        } else {
-            *count -= 1;
-        }
-    }
-}
-
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
 // * `is_property_need_initial_flush`
@@ -249,11 +221,6 @@ pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
 pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const TXN_FILE_REF: &str = "_txn_file_ref";
-/// Raft-persisted logical data-key IDs whose new file outputs are fenced.
-///
-/// The property name is kept for on-disk compatibility with the original
-/// single-ID encoding.
-pub const RETIRING_DATA_KEY_ID: &str = "_retiring_data_key_id";
 
 // Following properties are maintained by ShardMeta, and should be skipped
 // during flush.
@@ -268,11 +235,7 @@ pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub fn is_property_need_initial_flush(key: &str) -> bool {
     matches!(
         key,
-        INGEST_ID_KEY
-            | TRIM_OVER_BOUND
-            | MANUAL_MAJOR_COMPACTION
-            | TXN_FILE_REF
-            | RETIRING_DATA_KEY_ID
+        INGEST_ID_KEY | TRIM_OVER_BOUND | MANUAL_MAJOR_COMPACTION | TXN_FILE_REF
     )
 }
 
@@ -291,13 +254,12 @@ pub fn is_property_need_flush(key: &str) -> bool {
 // - MANUAL_MAJOR_COMPACTION: safe to ignore.
 #[inline]
 pub fn is_property_must_persist(key: &str) -> bool {
-    matches!(key, TXN_FILE_REF | RETIRING_DATA_KEY_ID)
+    matches!(key, TXN_FILE_REF)
 }
 
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
-const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] =
-    &[DEL_PREFIXES_KEY, TXN_FILE_REF, RETIRING_DATA_KEY_ID];
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
 
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
@@ -305,175 +267,6 @@ pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR: &[u8] = &[2];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
-
-const RETIRING_DATA_KEY_IDS_MAGIC: &[u8; 4] = b"DKR1";
-const MAX_RETIRING_DATA_KEY_IDS: usize = 65_536;
-
-/// Encodes the sorted, unique set of logical data-key IDs for the retirement
-/// shard property.
-pub fn encode_retiring_data_key_ids(data_key_ids: &[u32]) -> Vec<u8> {
-    let data_key_ids: BTreeSet<_> = data_key_ids.iter().copied().collect();
-    if data_key_ids.len() > MAX_RETIRING_DATA_KEY_IDS {
-        return b"invalid-retirement-property".to_vec();
-    }
-    let mut encoded = Vec::with_capacity(8 + data_key_ids.len() * size_of::<u32>());
-    encoded.extend_from_slice(RETIRING_DATA_KEY_IDS_MAGIC);
-    encoded.extend_from_slice(&(data_key_ids.len() as u32).to_le_bytes());
-    for data_key_id in data_key_ids {
-        encoded.extend_from_slice(&data_key_id.to_le_bytes());
-    }
-    encoded
-}
-
-/// Decodes retirement IDs. The old four-byte single-ID representation remains
-/// readable so an online upgrade preserves an active fence.
-pub fn decode_retiring_data_key_ids(value: &[u8]) -> Option<Vec<u32>> {
-    if value.len() == size_of::<u32>() {
-        let bytes: [u8; 4] = value.try_into().ok()?;
-        return Some(vec![u32::from_le_bytes(bytes)]);
-    }
-    let count = value
-        .get(4..8)
-        .filter(|_| value.get(..4) == Some(RETIRING_DATA_KEY_IDS_MAGIC.as_slice()))
-        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)?;
-    if count > MAX_RETIRING_DATA_KEY_IDS || value.len() != 8 + count * size_of::<u32>() {
-        return None;
-    }
-    let mut data_key_ids = Vec::with_capacity(count);
-    for chunk in value[8..].chunks_exact(size_of::<u32>()) {
-        let data_key_id = u32::from_le_bytes(chunk.try_into().unwrap());
-        if data_key_ids
-            .last()
-            .is_some_and(|previous| *previous >= data_key_id)
-        {
-            return None;
-        }
-        data_key_ids.push(data_key_id);
-    }
-    Some(data_key_ids)
-}
-
-/// Unions retirement-property values. Malformed input produces a malformed
-/// sentinel so all file publication fails closed until an operator repairs the
-/// property.
-pub fn merge_retiring_data_key_ids(current: Option<&[u8]>, incoming: &[u8]) -> Vec<u8> {
-    let current = match current {
-        Some(current) => decode_retiring_data_key_ids(current),
-        None => Some(Vec::new()),
-    };
-    match (current, decode_retiring_data_key_ids(incoming)) {
-        (Some(current), Some(incoming)) => {
-            let ids: BTreeSet<_> = current.into_iter().chain(incoming).collect();
-            encode_retiring_data_key_ids(&ids.into_iter().collect::<Vec<_>>())
-        }
-        _ => b"invalid-retirement-property".to_vec(),
-    }
-}
-
-#[cfg(test)]
-fn is_data_key_output_disallowed(
-    retiring_data_key_ids: &[u32],
-    current_data_key_id: Option<u32>,
-    output_data_key_id: Option<u32>,
-) -> bool {
-    current_data_key_id != output_data_key_id
-        || output_data_key_id.is_some_and(|id| retiring_data_key_ids.binary_search(&id).is_ok())
-}
-
-pub(crate) fn output_encryption_ver(data_key_id: Option<u32>) -> u32 {
-    data_key_id
-        .and_then(|data_key_id| encryption_header_from_data_key_id(data_key_id).ok())
-        .unwrap_or_default()
-}
-
-/// Returns whether a ChangeSet can publish newly generated immutable files.
-pub fn change_set_has_immutable_file_output(change_set: &pb::ChangeSet) -> bool {
-    change_set.has_flush()
-        || change_set.has_initial_flush()
-        || change_set.has_compaction()
-        || change_set.has_ingest_files()
-        || change_set.has_destroy_range()
-        || change_set.has_truncate_ts()
-        || change_set.has_trim_over_bound()
-        || change_set.has_major_compaction()
-        || change_set.has_columnar_compaction()
-        || change_set.has_update_vector_index()
-        || change_set.has_fts_update()
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FileEncryptionUsage {
-    /// Number of live files using the inspected data key.
-    pub file_count: u64,
-    /// Total physical bytes referenced by those files.
-    pub referenced_bytes: u64,
-}
-
-impl FileEncryptionUsage {
-    pub(crate) fn add_file(&mut self, size: u64) {
-        self.file_count += 1;
-        self.referenced_bytes += size;
-    }
-}
-
-/// One immutable file whose encryption metadata could not be inspected.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DataKeyInspectionError {
-    pub file_id: u64,
-    pub file_type: FileType,
-    pub message: String,
-}
-
-/// Live immutable-file references associated with one logical data-key ID.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DataKeyUsage {
-    /// Data-key ID currently selected for new region output.
-    pub current_data_key_id: Option<u32>,
-    /// Whether the inspected key is the region's active retirement target.
-    pub retiring: bool,
-    /// Whether the persisted retirement property could be decoded.
-    pub retirement_property_valid: bool,
-    /// Row SST usage.
-    pub sst: FileEncryptionUsage,
-    /// Blob-file usage.
-    pub blob: FileEncryptionUsage,
-    /// Columnar-file usage.
-    pub columnar: FileEncryptionUsage,
-    /// Transaction-chunk usage.
-    pub txn_chunk: FileEncryptionUsage,
-    /// Files whose encryption header is not available in the loaded object.
-    /// Retirement must not be finalized while this is non-zero.
-    pub uninspected_files: u64,
-    /// Bounded diagnostic details for files that could not be inspected.
-    pub inspection_errors: Vec<DataKeyInspectionError>,
-}
-
-impl DataKeyUsage {
-    /// Returns the number of loaded live files using the inspected key.
-    pub fn referenced_file_count(&self) -> u64 {
-        self.sst.file_count
-            + self.blob.file_count
-            + self.columnar.file_count
-            + self.txn_chunk.file_count
-    }
-
-    /// Returns the physical bytes referenced through the inspected key.
-    pub fn referenced_bytes(&self) -> u64 {
-        self.sst.referenced_bytes
-            + self.blob.referenced_bytes
-            + self.columnar.referenced_bytes
-            + self.txn_chunk.referenced_bytes
-    }
-
-    /// Returns whether the loaded live inventory proves zero key references.
-    pub fn is_complete(&self) -> bool {
-        self.retirement_property_valid
-            && self.current_data_key_id.is_some()
-            && self.referenced_file_count() == 0
-            && self.uninspected_files == 0
-            && self.inspection_errors.is_empty()
-    }
-}
 
 pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 
@@ -583,7 +376,6 @@ impl Shard {
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_state: RwLock::new(encryption_state),
-            pending_data_key_retirements: Mutex::new(HashMap::new()),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -1330,9 +1122,6 @@ impl Shard {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.manual_major_compaction = MajorCompactionType::from(val);
             }
-            RETIRING_DATA_KEY_ID if val.is_empty() => {
-                self.properties.remove(RETIRING_DATA_KEY_ID);
-            }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.storage_class_spec = StorageClassSpec::unmarshal(Some(val));
@@ -1349,156 +1138,6 @@ impl Shard {
 
     pub fn del_property(&self, key: &str) {
         self.properties.remove(key);
-    }
-
-    /// Returns the Region's active retirement targets, if the property is
-    /// valid.
-    pub fn retiring_data_key_ids(&self) -> Option<Vec<u32>> {
-        self.get_property(RETIRING_DATA_KEY_ID)
-            .map(|value| decode_retiring_data_key_ids(&value))
-            .unwrap_or_else(|| Some(Vec::new()))
-    }
-
-    /// Returns whether this region is retiring `data_key_id`.
-    pub fn is_data_key_retiring(&self, data_key_id: u32) -> bool {
-        self.retiring_data_key_ids()
-            .is_some_and(|ids| ids.binary_search(&data_key_id).is_ok())
-    }
-
-    /// Returns whether a data key is covered by an applied or pending output
-    /// fence. A malformed persistent property fails closed for every key.
-    pub fn is_data_key_output_fenced(&self, data_key_id: u32) -> bool {
-        if self
-            .pending_data_key_retirements
-            .lock()
-            .unwrap()
-            .contains_key(&data_key_id)
-        {
-            return true;
-        }
-        self.get_property(RETIRING_DATA_KEY_ID)
-            .is_some_and(|value| {
-                decode_retiring_data_key_ids(&value)
-                    .is_none_or(|ids| ids.binary_search(&data_key_id).is_ok())
-            })
-    }
-
-    /// Installs a temporary leader-local output fence until the corresponding
-    /// persistent retirement property proposal finishes.
-    pub fn begin_data_key_retirement_fence(
-        self: &Arc<Self>,
-        data_key_id: u32,
-    ) -> PendingDataKeyRetirementFence {
-        let mut pending = self.pending_data_key_retirements.lock().unwrap();
-        *pending.entry(data_key_id).or_default() += 1;
-        PendingDataKeyRetirementFence {
-            shard: self.clone(),
-            data_key_id,
-        }
-    }
-
-    pub(crate) fn is_data_key_output_disallowed(&self, output_data_key_id: Option<u32>) -> bool {
-        let current_data_key_id = self.get_encryption_state().data_key_id();
-        if output_data_key_id.is_some_and(|id| self.is_data_key_output_fenced(id)) {
-            return true;
-        }
-        current_data_key_id != output_data_key_id
-    }
-
-    /// Checks an immutable-file generation header against both the applied and
-    /// pending retirement fences.
-    pub fn is_encryption_output_disallowed(&self, output_encryption_ver: u32) -> bool {
-        self.is_data_key_output_disallowed(data_key_id_from_encryption_header(
-            output_encryption_ver,
-        ))
-    }
-
-    /// Inspects loaded live files without reading their data blocks.
-    ///
-    /// File classes whose encryption header is unavailable are counted as
-    /// uninspected so callers cannot use an incomplete inventory to finalize
-    /// retirement.
-    pub fn inspect_data_key_usage(&self, data_key_id: u32) -> DataKeyUsage {
-        let data = self.get_data();
-        self.inspect_data_key_usage_from_data(&data, data_key_id)
-    }
-
-    pub(crate) fn inspect_data_key_usage_from_data(
-        &self,
-        data: &ShardData,
-        data_key_id: u32,
-    ) -> DataKeyUsage {
-        let retirement_property = self.get_property(RETIRING_DATA_KEY_ID);
-        let mut usage = DataKeyUsage {
-            current_data_key_id: self.get_encryption_state().data_key_id(),
-            retiring: retirement_property
-                .as_ref()
-                .and_then(|value| decode_retiring_data_key_ids(value))
-                .is_some_and(|ids| ids.binary_search(&data_key_id).is_ok()),
-            retirement_property_valid: retirement_property
-                .as_ref()
-                .is_none_or(|value| decode_retiring_data_key_ids(value).is_some()),
-            ..Default::default()
-        };
-        let uses_key = |encryption_header| {
-            data_key_id_from_encryption_header(encryption_header) == Some(data_key_id)
-        };
-
-        for table in &data.l0_tbls {
-            if (0..NUM_CFS).any(|cf| {
-                table
-                    .get_cf(cf)
-                    .as_ref()
-                    .is_some_and(|sst| uses_key(sst.encryption_ver()))
-            }) {
-                usage.sst.add_file(table.size());
-            }
-        }
-        data.for_each_level(|_, level| {
-            for table in level.tables.iter() {
-                if uses_key(table.encryption_ver()) {
-                    usage.sst.add_file(table.size());
-                }
-            }
-            false
-        });
-        for table in data.blob_tbl_map.values() {
-            if uses_key(table.encryption_ver()) {
-                usage.blob.add_file(table.size());
-            }
-        }
-        data.for_each_columnar_level(|level| {
-            for file in &level.files {
-                if uses_key(file.get_encryption_ver()) {
-                    usage.columnar.add_file(file.size());
-                }
-            }
-            false
-        });
-
-        let mut seen_txn_chunks = HashSet::new();
-        let mut inspect_txn_file = |txn_file: &TxnFile| {
-            for chunk in txn_file.chunks() {
-                if seen_txn_chunks.insert(chunk.id()) && uses_key(chunk.encryption_ver()) {
-                    usage.txn_chunk.add_file(chunk.size() as u64);
-                }
-            }
-        };
-        for txn_file in &data.lock_txn_files {
-            inspect_txn_file(txn_file);
-        }
-        for mem_table in &data.mem_tbls {
-            for txn_file in mem_table.get_cf(WRITE_CF).get_txn_files() {
-                inspect_txn_file(&txn_file);
-            }
-        }
-
-        // Current schema, vector-index, and FTS file formats do not carry an
-        // encryption header; their builders only use the encryption key to
-        // read encrypted row/columnar inputs. They therefore do not reference
-        // a data key themselves.
-        usage.uninspected_files = data.unloaded_tbls.len() as u64;
-        usage
     }
 
     pub(crate) fn load_mem_table_snap_version(&self) -> SnapVersion {
@@ -1729,54 +1368,6 @@ impl Shard {
         if let Some(l0_to_columnar) = self.check_l0_to_columnar_priority(&data) {
             *self.compaction_priority.write().unwrap() = Some(l0_to_columnar);
             return;
-        }
-
-        if let Some(data_key_ids) = self.retiring_data_key_ids() {
-            // Completed IDs remain as output-fence tombstones. Once final
-            // metadata removes an ID, there is no decryptable input left to
-            // compact and repeatedly walking every file for it is wasteful.
-            // Malformed or absent metadata keeps the conservative scan.
-            let encryption_meta = self.get_property(ENCRYPTION_META_KEY).map(|bytes| {
-                let mut meta = pb::EncryptionMeta::default();
-                meta.merge_from_bytes(&bytes).map(|_| meta)
-            });
-            let usages: Vec<_> = data_key_ids
-                .iter()
-                .filter(|data_key_id| match &encryption_meta {
-                    Some(Ok(meta)) => meta.get_data_keys().contains_key(data_key_id),
-                    _ => true,
-                })
-                .map(|data_key_id| self.inspect_data_key_usage_from_data(&data, *data_key_id))
-                .collect();
-            if usages
-                .iter()
-                .any(|usage| usage.sst.file_count > 0 || usage.blob.file_count > 0)
-            {
-                *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major {
-                    score: 2.0,
-                    is_manual: false,
-                });
-                return;
-            }
-            if usages.iter().any(|usage| usage.columnar.file_count > 0)
-                && Self::ready_to_manual_major_compaction(
-                    MajorCompactionType::EnableColumnar,
-                    &data,
-                )
-            {
-                if let Some(priority) = self.get_fts_incremental_update_priority(&data) {
-                    *self.compaction_priority.write().unwrap() = Some(priority);
-                    return;
-                }
-                *self.compaction_priority.write().unwrap() =
-                    Some(CompactionPriority::ColumnarMajor {
-                        table_ids_to_add: vec![],
-                        table_ids_to_clear: vec![],
-                        is_manual: true,
-                        schema_version: data.schema_file.as_ref().unwrap().get_version(),
-                    });
-                return;
-            }
         }
 
         let pending_ops = self.pending_ops.read().unwrap();
@@ -5673,88 +5264,14 @@ mod tests {
             &'static str, // property_key
             bool,         // need_initial_flush
             bool,         // need_flush
-            bool,         // must_persist
-        )> = vec![
-            (TERM_KEY, false, true, false),
-            (TXN_FILE_REF, true, true, true),
-            (RETIRING_DATA_KEY_ID, true, true, true),
-        ];
+        )> = vec![(TERM_KEY, false, true), (TXN_FILE_REF, true, true)];
 
-        for (property_key, need_initial_flush, need_flush, must_persist) in cases {
+        for (property_key, need_initial_flush, need_flush) in cases {
             assert_eq!(
                 is_property_need_initial_flush(property_key),
                 need_initial_flush
             );
             assert_eq!(is_property_need_flush(property_key), need_flush);
-            assert_eq!(is_property_must_persist(property_key), must_persist);
         }
-    }
-
-    #[test]
-    fn test_retiring_data_key_encoding_and_output_fence() {
-        let data_key_ids = [7, 0x00ab_cdef];
-        let encoded = encode_retiring_data_key_ids(&data_key_ids);
-        assert_eq!(
-            decode_retiring_data_key_ids(&encoded),
-            Some(data_key_ids.to_vec())
-        );
-        assert_eq!(
-            decode_retiring_data_key_ids(&data_key_ids[0].to_le_bytes()),
-            Some(vec![data_key_ids[0]])
-        );
-        assert_eq!(decode_retiring_data_key_ids(&encoded[..7]), None);
-
-        assert!(is_data_key_output_disallowed(
-            &data_key_ids,
-            Some(data_key_ids[1]),
-            Some(data_key_ids[1])
-        ));
-        assert!(!is_data_key_output_disallowed(
-            &data_key_ids,
-            Some(8),
-            Some(8)
-        ));
-        assert!(is_data_key_output_disallowed(&[], Some(7), Some(8)));
-        assert!(is_data_key_output_disallowed(&data_key_ids, None, Some(7)));
-        assert!(!is_data_key_output_disallowed(&[], None, None));
-    }
-
-    #[test]
-    fn test_pending_data_key_retirement_fence_is_reference_counted() {
-        let (engine, _) = crate::test_engine::new_test_engine();
-        let shard = engine.get_shard(1).unwrap();
-
-        let first = shard.begin_data_key_retirement_fence(7);
-        assert_eq!(
-            shard.pending_data_key_retirements.lock().unwrap().get(&7),
-            Some(&1)
-        );
-        {
-            let _second = shard.begin_data_key_retirement_fence(7);
-            assert_eq!(
-                shard.pending_data_key_retirements.lock().unwrap().get(&7),
-                Some(&2)
-            );
-        }
-        assert_eq!(
-            shard.pending_data_key_retirements.lock().unwrap().get(&7),
-            Some(&1)
-        );
-        drop(first);
-        assert!(
-            !shard
-                .pending_data_key_retirements
-                .lock()
-                .unwrap()
-                .contains_key(&7)
-        );
-    }
-
-    #[test]
-    fn test_change_set_immutable_file_output_classification() {
-        let mut change_set = pb::ChangeSet::default();
-        assert!(!change_set_has_immutable_file_output(&change_set));
-        change_set.set_flush(pb::Flush::default());
-        assert!(change_set_has_immutable_file_output(&change_set));
     }
 }

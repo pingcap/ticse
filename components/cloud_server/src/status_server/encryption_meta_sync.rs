@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use cloud_encryption::master_key_encryption_context;
 use hyper::{self, Body, Request, Response, StatusCode, header};
@@ -22,7 +22,6 @@ use super::{
 enum SyncLatestError {
     NotFound(String),
     BadRequest(String),
-    Conflict(String),
     PreconditionFailed(String),
     Internal(String),
 }
@@ -32,7 +31,6 @@ impl SyncLatestError {
         match self {
             SyncLatestError::NotFound(_) => StatusCode::NOT_FOUND,
             SyncLatestError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            SyncLatestError::Conflict(_) => StatusCode::CONFLICT,
             SyncLatestError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             SyncLatestError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -44,7 +42,6 @@ impl std::fmt::Display for SyncLatestError {
         match self {
             SyncLatestError::NotFound(msg)
             | SyncLatestError::BadRequest(msg)
-            | SyncLatestError::Conflict(msg)
             | SyncLatestError::PreconditionFailed(msg)
             | SyncLatestError::Internal(msg) => write!(f, "{}", msg),
         }
@@ -69,12 +66,11 @@ impl DataKeysValidationError {
     }
 }
 
-/// Validates that retained data keys preserve their ciphertext and that only
-/// explicitly authorized data keys are removed.
+/// Validates that all data keys from `old_meta` exist in `new_meta`, and their
+/// ciphertext matches.
 fn validate_data_keys_subset(
     old_meta: &kvenginepb::EncryptionMeta,
     new_meta: &kvenginepb::EncryptionMeta,
-    allowed_removals: &HashSet<u32>,
 ) -> Result<(), DataKeysValidationError> {
     let mut err = DataKeysValidationError {
         missing: Vec::new(),
@@ -83,7 +79,6 @@ fn validate_data_keys_subset(
 
     for (&key_id, old_key) in old_meta.get_data_keys().iter() {
         match new_meta.get_data_keys().get(&key_id) {
-            None if allowed_removals.contains(&key_id) => {}
             None => err.missing.push(key_id),
             Some(new_key) => {
                 if old_key.get_ciphertext() != new_key.get_ciphertext() {
@@ -100,48 +95,6 @@ fn validate_data_keys_subset(
         err.ciphertext_mismatch.sort_unstable();
         Err(err)
     }
-}
-
-fn validate_retirement_fence(
-    existing_meta: Option<&kvenginepb::EncryptionMeta>,
-    new_meta: &kvenginepb::EncryptionMeta,
-    retiring_data_key_ids: &[u32],
-) -> Result<(), SyncLatestError> {
-    let new_current_data_key_id = new_meta.get_current().get_data_key_id();
-    if retiring_data_key_ids
-        .binary_search(&new_current_data_key_id)
-        .is_ok()
-    {
-        return Err(SyncLatestError::PreconditionFailed(format!(
-            "new encryption meta selects retiring data key {} as current",
-            new_current_data_key_id
-        )));
-    }
-
-    for data_key_id in retiring_data_key_ids {
-        let existed =
-            existing_meta.is_some_and(|meta| meta.get_data_keys().contains_key(data_key_id));
-        let remains = new_meta.get_data_keys().contains_key(data_key_id);
-        if !existed && remains {
-            return Err(SyncLatestError::PreconditionFailed(format!(
-                "new encryption meta reintroduces retired data key {}",
-                data_key_id
-            )));
-        }
-        if existed
-            && !remains
-            && !new_meta
-                .get_history()
-                .iter()
-                .any(|epoch| epoch.get_data_key_id() == *data_key_id)
-        {
-            return Err(SyncLatestError::PreconditionFailed(format!(
-                "new encryption meta removes data key {} without retaining its ID in history",
-                data_key_id
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn validate_master_key_match(
@@ -239,42 +192,11 @@ impl StatusServer {
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
 
-        let removed_data_key_ids = existing_meta
-            .as_ref()
-            .map(|existing_meta| {
-                existing_meta
-                    .get_data_keys()
-                    .keys()
-                    .filter(|key_id| !new_meta.get_data_keys().contains_key(key_id))
-                    .copied()
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-        let new_current_data_key_id = match Self::validate_new_meta(
-            &request,
-            existing_meta.as_ref(),
-            &new_meta,
-            &removed_data_key_ids,
-        ) {
-            Ok(id) => id,
-            Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
-        };
-        let Some(retiring_data_key_ids) = shard.retiring_data_key_ids() else {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "region has an invalid data-key retirement property",
-            ));
-        };
-        if let Err(err) =
-            validate_retirement_fence(existing_meta.as_ref(), &new_meta, &retiring_data_key_ids)
-        {
-            return Ok(make_response(err.status_code(), err.to_string()));
-        }
-        if let Err(err) =
-            Self::validate_data_key_removals(&ctx.kvengine, &shard, &removed_data_key_ids).await
-        {
-            return Ok(make_response(err.status_code(), err.to_string()));
-        }
+        let new_current_data_key_id =
+            match Self::validate_new_meta(&request, existing_meta.as_ref(), &new_meta) {
+                Ok(id) => id,
+                Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
+            };
 
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(ENCRYPTION_META_KEY.to_string());
@@ -489,7 +411,6 @@ impl StatusServer {
         request: &EncryptionMetaSyncLatestRequest,
         existing_meta: Option<&kvenginepb::EncryptionMeta>,
         new_meta: &kvenginepb::EncryptionMeta,
-        allowed_removals: &HashSet<u32>,
     ) -> Result<u32, SyncLatestError> {
         if new_meta.get_keyspace_id() != request.keyspace_id {
             return Err(SyncLatestError::BadRequest(format!(
@@ -535,7 +456,7 @@ impl StatusServer {
 
             // Validate that all existing data keys exist in new meta, and their ciphertext
             // matches.
-            if let Err(err) = validate_data_keys_subset(existing_meta, new_meta, allowed_removals) {
+            if let Err(err) = validate_data_keys_subset(existing_meta, new_meta) {
                 return Err(SyncLatestError::BadRequest(format!(
                     "new encryption meta has incompatible data keys: missing={:?}, ciphertext_mismatch={:?}",
                     err.missing, err.ciphertext_mismatch
@@ -546,41 +467,6 @@ impl StatusServer {
         }
 
         Ok(new_current_data_key_id)
-    }
-
-    async fn validate_data_key_removals(
-        engine: &kvengine::Engine,
-        shard: &Shard,
-        removed_data_key_ids: &HashSet<u32>,
-    ) -> Result<(), SyncLatestError> {
-        for data_key_id in removed_data_key_ids {
-            if !shard.is_data_key_retiring(*data_key_id) {
-                return Err(SyncLatestError::PreconditionFailed(format!(
-                    "data key {} cannot be removed because region {} has no active retirement fence",
-                    data_key_id, shard.id
-                )));
-            }
-            let usage = engine
-                .inspect_data_key_usage(shard.id, *data_key_id)
-                .await
-                .map_err(|err| {
-                    SyncLatestError::Conflict(format!(
-                        "failed to inspect data key {} in region {}: {}",
-                        data_key_id, shard.id, err
-                    ))
-                })?;
-            if usage.current_data_key_id == Some(*data_key_id) || !usage.is_complete() {
-                return Err(SyncLatestError::PreconditionFailed(format!(
-                    "data key {} still has live references in region {}: files={}, bytes={}, uninspected_files={}",
-                    data_key_id,
-                    shard.id,
-                    usage.referenced_file_count(),
-                    usage.referenced_bytes(),
-                    usage.uninspected_files,
-                )));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -648,53 +534,5 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
         assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
-    }
-
-    #[test]
-    fn test_validate_data_keys_subset_allows_only_authorized_removals() {
-        let mut existing = build_meta(7, 8, 1);
-        existing.mut_data_keys().insert(1, Default::default());
-        existing.mut_data_keys().insert(2, Default::default());
-        let mut new = existing.clone();
-        new.mut_data_keys().remove(&2);
-
-        let err = validate_data_keys_subset(&existing, &new, &HashSet::new()).unwrap_err();
-        assert_eq!(err.missing, vec![2]);
-        validate_data_keys_subset(&existing, &new, &HashSet::from([2])).unwrap();
-    }
-
-    #[test]
-    fn test_validate_retirement_fence_rejects_current_and_reintroduced_ids() {
-        let mut existing = build_meta(7, 8, 1);
-        existing.mut_data_keys().insert(1, Default::default());
-        existing.mut_data_keys().insert(2, Default::default());
-
-        let mut current_is_retiring = existing.clone();
-        current_is_retiring.mut_current().set_data_key_id(2);
-        assert!(matches!(
-            validate_retirement_fence(Some(&existing), &current_is_retiring, &[2]),
-            Err(SyncLatestError::PreconditionFailed(_))
-        ));
-
-        let mut pruned_without_history = existing.clone();
-        pruned_without_history.mut_data_keys().remove(&2);
-        assert!(matches!(
-            validate_retirement_fence(Some(&existing), &pruned_without_history, &[2]),
-            Err(SyncLatestError::PreconditionFailed(_))
-        ));
-
-        let mut pruned = pruned_without_history;
-        let mut retired_epoch = EncryptionEpoch::default();
-        retired_epoch.set_data_key_id(2);
-        pruned.mut_history().push(retired_epoch);
-        let mut reintroduced = pruned.clone();
-        reintroduced.mut_data_keys().insert(2, Default::default());
-        assert!(matches!(
-            validate_retirement_fence(Some(&pruned), &reintroduced, &[2]),
-            Err(SyncLatestError::PreconditionFailed(_))
-        ));
-
-        validate_retirement_fence(Some(&existing), &existing, &[2]).unwrap();
-        validate_retirement_fence(Some(&existing), &pruned, &[2]).unwrap();
     }
 }

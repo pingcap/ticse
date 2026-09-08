@@ -137,12 +137,7 @@ pub async fn derive_rotate_data_key(
         let mut attempts = 0;
         loop {
             let data_key_id = cloud_encryption::generate_data_key_id();
-            let data_key_id_was_used = meta.get_data_keys().contains_key(&data_key_id)
-                || meta
-                    .get_history()
-                    .iter()
-                    .any(|epoch| epoch.get_data_key_id() == data_key_id);
-            if !data_key_id_was_used {
+            if !meta.get_data_keys().contains_key(&data_key_id) {
                 let key = master_key
                     .generate_encryption_key_v2()
                     .with_key_id(data_key_id)

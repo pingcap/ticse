@@ -3275,29 +3275,6 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
         info!("generate meta change event {:?}", &cs; "region" => tag);
-        let engine = &self.ctx.global.engines.kv;
-        if kvengine::change_set_has_immutable_file_output(&cs)
-            && engine.get_shard(cs.get_shard_id()).is_some_and(|shard| {
-                shard.is_encryption_output_disallowed(cs.get_output_encryption_ver())
-            })
-        {
-            kvengine::metrics::ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED
-                .with_label_values(&["proposal"])
-                .inc();
-            warn!(
-                "{} reject immutable-file output generated before data-key fence",
-                tag;
-                "output_encryption_ver" => cs.get_output_encryption_ver(),
-            );
-            engine.meta_committed(&cs, true);
-            let mut response = RaftCmdResponse::default();
-            response.mut_header().mut_error().set_message(format!(
-                "region {} immutable-file output uses a stale or retiring data key",
-                cs.get_shard_id()
-            ));
-            cb.invoke_with_response(response);
-            return;
-        }
         self.propose_change_set(cs, cb);
     }
 

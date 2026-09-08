@@ -67,7 +67,6 @@ use crate::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
-        ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED,
     },
     shard::DeletePrefixes,
     table::{
@@ -1348,12 +1347,11 @@ impl Engine {
             );
             return None;
         }
-        let output_data_key_id = shard.get_encryption_state().data_key_id();
         store_bool(&shard.compacting, true);
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
-        let mut result = match shard.get_compaction_priority() {
+        match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { file_candidate, .. }) => {
                 let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -1508,29 +1506,7 @@ impl Engine {
                 store_bool(&shard.compacting, false);
                 None
             }
-        };
-        if let Some(Ok(change_set)) = result.as_mut() {
-            change_set.set_output_encryption_ver(output_encryption_ver(output_data_key_id));
         }
-        if shard.is_data_key_output_disallowed(output_data_key_id)
-            && result.as_ref().is_some_and(Result::is_ok)
-        {
-            ENGINE_DATA_KEY_RETIREMENT_OUTPUT_REJECTED
-                .with_label_values(&["compaction"])
-                .inc();
-            let current_data_key_id = shard.get_encryption_state().data_key_id();
-            warn!(
-                "{} discard compaction output using a stale or retiring data key",
-                tag;
-                "output_data_key_id" => ?output_data_key_id,
-                "current_data_key_id" => ?current_data_key_id,
-            );
-            return Some(Err(Error::DisallowedDataKeyOutput {
-                output_data_key_id,
-                current_data_key_id,
-            }));
-        }
-        result
     }
 
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {

@@ -314,11 +314,6 @@ impl BlobTable {
             .unwrap_or_else(|| panic!("file is not set"))
             .size()
     }
-
-    /// Returns the encryption header stored in this blob file.
-    pub fn encryption_ver(&self) -> u32 {
-        self.encryption_ver
-    }
     pub fn smallest_biggest_key(&self) -> (InnerKey<'_>, InnerKey<'_>) {
         (self.smallest_key(), self.biggest_key())
     }
@@ -337,33 +332,6 @@ impl BlobTable {
 
     pub const fn footer_size() -> usize {
         BLOB_TABLE_FOOTER_SIZE
-    }
-
-    /// Parses the encryption header from a blob properties block fetched
-    /// independently from the data blocks.
-    pub(crate) fn encryption_ver_from_properties(
-        file_size: usize,
-        footer: &BlobFooter,
-        mut properties: &[u8],
-    ) -> Result<u32> {
-        if !footer.is_match()
-            || footer.index_offset > footer.properties_offset
-            || footer.properties_offset as usize > file_size.saturating_sub(BLOB_TABLE_FOOTER_SIZE)
-            || properties.len() != footer.properties_len(file_size)
-        {
-            return Err(Error::InvalidFileSize);
-        }
-        while !properties.is_empty() {
-            let (key, value, remaining) = try_parse_prop_data(properties)?;
-            if key == PROP_KEY_ENCRYPTION_VER {
-                if value.len() != std::mem::size_of::<u32>() {
-                    return Err(Error::InvalidFileSize);
-                }
-                return Ok(LittleEndian::read_u32(value));
-            }
-            properties = remaining;
-        }
-        Ok(0)
     }
 
     pub fn meta_offset(&self) -> u32 {
@@ -437,24 +405,6 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
     let val = &prop_data[..val_len];
     let remained = &prop_data[val_len..];
     (key, val, remained)
-}
-
-fn try_parse_prop_data(mut properties: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
-    let key_len = properties
-        .get(..2)
-        .map(LittleEndian::read_u16)
-        .ok_or(Error::InvalidFileSize)? as usize;
-    properties = properties.get(2..).ok_or(Error::InvalidFileSize)?;
-    let key = properties.get(..key_len).ok_or(Error::InvalidFileSize)?;
-    properties = properties.get(key_len..).ok_or(Error::InvalidFileSize)?;
-    let value_len = properties
-        .get(..4)
-        .map(LittleEndian::read_u32)
-        .ok_or(Error::InvalidFileSize)? as usize;
-    properties = properties.get(4..).ok_or(Error::InvalidFileSize)?;
-    let value = properties.get(..value_len).ok_or(Error::InvalidFileSize)?;
-    let remaining = properties.get(value_len..).ok_or(Error::InvalidFileSize)?;
-    Ok((key, value, remaining))
 }
 
 pub struct BlobPrefetcher {
@@ -552,7 +502,6 @@ impl BlobPrefetcher {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use bytes::BufMut;
     use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
     use rand::{Rng, distributions::Alphanumeric, rngs::ThreadRng};
     use rstest::rstest;
@@ -569,32 +518,6 @@ mod tests {
     };
 
     const BLOB_BLOCK_SIZE: u32 = 32 * 1024;
-
-    #[test]
-    fn test_parse_encryption_header_from_blob_properties() {
-        let encryption_header = 0x0100_002a;
-        let mut properties = Vec::new();
-        properties.put_u16_le(PROP_KEY_ENCRYPTION_VER.len() as u16);
-        properties.extend_from_slice(PROP_KEY_ENCRYPTION_VER);
-        properties.put_u32_le(std::mem::size_of::<u32>() as u32);
-        properties.put_u32_le(encryption_header);
-        let footer = BlobFooter {
-            properties_offset: 0,
-            magic: BLOB_MAGIC_NUMBER,
-            blob_format_version: BLOB_FORMAT_V1,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            BlobTable::encryption_ver_from_properties(
-                properties.len() + BlobTable::footer_size(),
-                &footer,
-                &properties,
-            )
-            .unwrap(),
-            encryption_header
-        );
-    }
 
     fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
         let len = rng.gen_range(1..max_len);
