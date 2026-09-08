@@ -1033,8 +1033,9 @@ mod tests {
             create.headers()[http::header::AUTHORIZATION],
             "Bearer impersonated-token"
         );
-        // Without this the request is answered with 411 Length Required and never reaches the
-        // API, which surfaces as a credentials error rather than a malformed request.
+        // Without this the request is answered with 411 Length Required and never
+        // reaches the API, which surfaces as a credentials error rather than a
+        // malformed request.
         assert_eq!(create.headers()[http::header::CONTENT_LENGTH], "0");
 
         let credentials = parse_hmac_key_response(
