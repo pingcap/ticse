@@ -1206,7 +1206,7 @@ pub fn duration_to_micros(duration: Duration) -> u64 {
 mod tests {
     use std::sync::Mutex;
 
-    use kvproto::metapb::Peer;
+    use kvproto::{kvrpcpb::Context_oneof_keyspace, metapb::Peer};
     use protobuf::SingularPtrField;
 
     use super::*;
@@ -1231,7 +1231,7 @@ mod tests {
     fn new_test_req_ctx(region_id: u64) -> Context {
         Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "ks42".to_owned(),
             region_id,
             region_epoch: SingularPtrField::some(region_epoch(2, 3)),
@@ -1312,7 +1312,7 @@ mod tests {
     fn test_batch_context_keeps_required_fields_and_normalizes_background_fields() {
         let ctx = Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(4, 5)),
@@ -1394,7 +1394,7 @@ mod tests {
 
         let incoming = Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
@@ -1419,7 +1419,7 @@ mod tests {
 
         let incomparable = Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(4, 3)),
@@ -1431,7 +1431,7 @@ mod tests {
 
         let older = Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 3)),
@@ -1469,7 +1469,7 @@ mod tests {
     fn test_into_command_builds_resolve_lock_read_phase() {
         let ctx = Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
@@ -1616,7 +1616,7 @@ mod tests {
         // context.
         let newer_epoch_ctx = Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
@@ -1643,7 +1643,7 @@ mod tests {
         // context.
         let older_epoch_ctx = Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
+            keyspace: Some(Context_oneof_keyspace::keyspace_id(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(2, 2)),
