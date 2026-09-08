@@ -70,7 +70,10 @@ macro_rules! match_template_api_version {
 }
 
 /// Dispatch an expression with type `kvproto::kvrpcpb::ApiVersion` to
-/// corresponding concrete type of `KvFormat`
+/// corresponding concrete type of `KvFormat`.
+/// The two-argument form requires a validated storage API version. For a
+/// version supplied by a request, pass a third expression that rejects
+/// unsupported V3.
 ///
 /// For example, the following code
 ///
@@ -90,6 +93,13 @@ macro_rules! match_template_api_version {
 #[macro_export]
 macro_rules! dispatch_api_version {
     ($api_version:expr, $e:expr) => {
+        $crate::dispatch_api_version!(
+            $api_version,
+            $e,
+            unreachable!("API V3 is not a supported storage configuration")
+        )
+    };
+    ($api_version:expr, $e:expr, $unsupported:expr) => {
         $crate::match_template! {
             API = [
                 V1 => $crate::ApiV1,
@@ -98,6 +108,7 @@ macro_rules! dispatch_api_version {
             ],
             match $api_version {
                 kvproto::kvrpcpb::ApiVersion::API => $e,
+                kvproto::kvrpcpb::ApiVersion::V3 => $unsupported,
             }
         }
     };
@@ -131,11 +142,8 @@ mod tests {
         for version in [ApiVersion::V1, ApiVersion::V1ttl, ApiVersion::V2] {
             assert_eq!(dispatch_api_version!(version, API::TAG), version);
         }
-        let result: std::result::Result<ApiVersion, &str> = dispatch_api_version!(
-            ApiVersion::V3,
-            Ok(API::TAG),
-            Err("API V3 is not supported")
-        );
+        let result: std::result::Result<ApiVersion, &str> =
+            dispatch_api_version!(ApiVersion::V3, Ok(API::TAG), Err("API V3 is not supported"));
         assert_eq!(result, Err("API V3 is not supported"));
     }
 

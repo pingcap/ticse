@@ -924,14 +924,16 @@ impl<E: Engine> Endpoint<E> {
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
-        dispatch_api_version!(api_version, {
+        dispatch_api_version!(
+            api_version,
             self.parse_request_and_check_memory_locks_impl::<API>(
                 req,
                 peer,
                 is_streaming,
                 max_resp_size,
-            )
-        })
+            ),
+            Err(Error::Other("API V3 is not supported".to_owned()))
+        )
     }
 
     /// Parse the raw `Request` to create `RequestHandlerBuilder` and
@@ -2476,7 +2478,8 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
     let api_version = req.get_context().get_api_version();
-    dispatch_api_version!(api_version, {
+    dispatch_api_version!(
+        api_version,
         parse_request_and_handle_remote_cop_impl::<S, API>(
             req,
             peer,
@@ -2484,8 +2487,9 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             max_resp_size,
             snap,
         )
-        .await
-    })
+        .await,
+        Err(Error::Other("API V3 is not supported".to_owned()))
+    )
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
@@ -3770,6 +3774,30 @@ mod tests {
             self.nth += 1;
             result
         }
+    }
+
+    #[test]
+    fn test_reject_api_v3_request() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let copr = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+        let mut req = coppb::Request::default();
+        req.mut_context().set_api_version(ApiVersion::V3);
+        let err = copr
+            .parse_request_and_check_memory_locks(req, None, false, usize::MAX as u64)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("API V3 is not supported"));
     }
 
     #[test]

@@ -5055,6 +5055,21 @@ mod tests {
     }
 
     #[test]
+    fn test_reject_api_v3_config() {
+        let mut config = TikvConfig::default();
+        config.storage.set_api_version(ApiVersion::V3);
+        assert_eq!(config.storage.api_version, 3);
+        assert!(
+            config
+                .storage
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("storage.api_version can only be set to 1 or 2")
+        );
+    }
+
+    #[test]
     fn test_validate_tikv_config() {
         let mut cfg = TikvConfig::default();
         cfg.validate().unwrap();

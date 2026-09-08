@@ -546,6 +546,11 @@ impl Config {
                 self.api_version = 2;
                 self.enable_ttl = true;
             }
+            ApiVersion::V3 => {
+                // Preserve the version so validate() rejects this configuration.
+                self.api_version = 3;
+                self.enable_ttl = false;
+            }
         }
     }
 

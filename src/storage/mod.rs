@@ -410,6 +410,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 ApiV2::get_u32_keyspace_id_by_key(&entry.key) == requested_keyspace
             })),
             ApiVersion::V1 | ApiVersion::V1ttl => None,
+            ApiVersion::V3 => unreachable!("API V3 was rejected by check_api_version"),
         };
         self.sched
             .dump_wait_for_entries(filter, Box::new(|res| cb(Ok(res))));
@@ -8237,6 +8238,23 @@ mod tests {
     #[test]
     fn test_check_api_version() {
         use error_code::storage::*;
+
+        for storage_version in [
+            ApiVersion::V1,
+            ApiVersion::V1ttl,
+            ApiVersion::V2,
+            ApiVersion::V3,
+        ] {
+            assert!(
+                StorageApiV1::<BTreeEngine, MockLockManager>::check_api_version(
+                    storage_version,
+                    ApiVersion::V3,
+                    CommandKind::get_lock_wait_info,
+                    Vec::<&[u8]>::new(),
+                )
+                .is_err()
+            );
+        }
 
         const TIDB_KEY_CASE: &[u8] = b"t_a";
         const TXN_KEY_CASE: &[u8] = b"x\0a";
