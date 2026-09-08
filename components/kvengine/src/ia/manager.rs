@@ -1057,31 +1057,11 @@ impl IaManagerCore {
         let small_queue_max_cap = mem_cap
             .map(|cap| Self::cache_cap_to_i64("ia.mem-cap", cap.as_memory_size()))
             .transpose()?;
-        self.publish_cache_capacity_config(
-            small_queue_max_cap,
-            disk_cap,
-            cache_cap_to_total_data_size_ratio,
-            shrink_step,
-        )
-    }
-
-    fn publish_cache_capacity_config(
-        &self,
-        small_queue_max_cap: Option<i64>,
-        disk_cap: Option<AbsoluteOrPercentSize>,
-        cache_cap_to_total_data_size_ratio: Option<f64>,
-        shrink_step: Option<ReadableSize>,
-    ) -> Result<()> {
         if let Some(ratio) = cache_cap_to_total_data_size_ratio {
             validate_cache_capacity_ratio(ratio)?;
         }
         if let Some(step) = shrink_step {
             validate_cache_capacity_shrink_step(step)?;
-        }
-        if small_queue_max_cap.is_some_and(|cap| cap <= 0) {
-            return Err(Error::IaMgr(format!(
-                "IA memory capacity must be positive: {small_queue_max_cap:?}"
-            )));
         }
         if let Some(cap) = small_queue_max_cap {
             Self::calc_local_segment_memory_cap_for_small_queue(&self.opts, cap)?;
@@ -1229,14 +1209,6 @@ impl IaManagerCore {
 
     fn adjust_queue_cap(&self, desired_main_queue_cap: i64) -> Result<()> {
         let config = self.cache_capacity_config.load();
-        self.adjust_queue_cap_with_config(desired_main_queue_cap, &config)
-    }
-
-    fn adjust_queue_cap_with_config(
-        &self,
-        desired_main_queue_cap: i64,
-        config: &CacheCapacityConfig,
-    ) -> Result<()> {
         let (small_cap, main_cap) = self.calc_queue_caps(
             desired_main_queue_cap,
             config.small_queue_max_cap,
@@ -1296,8 +1268,8 @@ impl IaManagerCore {
         small_queue_max_cap: i64,
         main_queue_max_cap: i64,
     ) -> Result<()> {
-        self.publish_cache_capacity_config(
-            Some(small_queue_max_cap),
+        self.update_cache_capacity_config(
+            Some((small_queue_max_cap as u64).into()),
             Some((main_queue_max_cap as u64).into()),
             None,
             None,
@@ -2155,8 +2127,8 @@ pub mod tests {
 
         let err = mgr
             .core
-            .publish_cache_capacity_config(
-                Some(Semaphore::MAX_PERMITS as i64),
+            .update_cache_capacity_config(
+                Some((Semaphore::MAX_PERMITS as u64).into()),
                 Some(2000_u64.into()),
                 None,
                 None,
