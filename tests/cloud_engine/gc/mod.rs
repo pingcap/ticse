@@ -9,6 +9,7 @@ use kvengine::{
     table::{get_local_dir, sstable::new_filename},
 };
 use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
+use pd_client::PdClient;
 use rand::Rng;
 use rfstore::store::rlog::*;
 use test_cloud_server::{ServerCluster, must_wait};
