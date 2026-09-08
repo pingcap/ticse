@@ -4629,10 +4629,9 @@ impl StatusServer {
     pub fn start(&mut self, status_addr: String) -> Result<()> {
         let addr = SocketAddr::from_str(&status_addr)?;
 
-        let mut incoming = {
-            let _enter = self.thread_pool.enter();
-            AddrIncoming::bind(&addr)
-        }?;
+        let mut incoming = self
+            .thread_pool
+            .block_on(async { AddrIncoming::bind(&addr) })?;
 
         incoming.set_keepalive(Some(SERVER_TCP_KEEPALIVE));
         incoming.set_nodelay(true);

@@ -38,13 +38,6 @@ impl WorkerPool {
             Self::Handle(handle) => handle.spawn(future),
         }
     }
-
-    pub fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
-        match self {
-            Self::Pool(pool) => pool.as_ref().unwrap().enter(),
-            Self::Handle(handle) => handle.enter(),
-        }
-    }
 }
 
 impl From<tokio::runtime::Handle> for WorkerPool {

@@ -11,8 +11,12 @@ use kvengine::table::search;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use security::{RestfulClient, SecurityManager};
+use tokio_util::context::TokioContext;
 
 use crate::util::{DEFAULT_INNER_KEY_OFFSET, Mutation};
+
+#[cfg(test)]
+mod tests;
 
 const TXN_ENTRY_OVERHEAD: usize =
     mem::size_of::<u16>() + mem::size_of::<u8>() + mem::size_of::<u32>();
@@ -110,13 +114,11 @@ impl TxnFileHelper {
 
         let path = format!("txn_chunk?keyspace_id={keyspace_id}");
         let data = buf.freeze();
-        // Spawn on the hyper runtime: the request needs its I/O driver, and
-        // holding an enter guard across the await is unsafe (issue #5797).
-        let cli = self.cli.clone();
-        let resp = self
-            .runtime
-            .spawn(async move { cli.request(path, Method::POST, Some(data)).await })
-            .await??;
+        let resp = TokioContext::new(
+            self.cli.request(path, Method::POST, Some(data)),
+            self.runtime.clone(),
+        )
+        .await?;
         let resp: CreateTxnChunkResp = serde_json::from_slice(&resp)?;
         Ok(resp.chunk_id)
     }

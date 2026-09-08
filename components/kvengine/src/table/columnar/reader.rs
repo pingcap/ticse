@@ -872,7 +872,6 @@ impl ColumnarFilterReader for ColumnarMvccReader {
             return Ok(Some(1.0));
         }
 
-        let _enter = ia_mgr.enter_runtime();
         let mut tasks = vec![];
         let deadline = Deadline::from_now(timeout);
         let prefetch_segments = idents.len();
@@ -882,9 +881,8 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                 mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None, true)
                     .await
             };
-            tasks.push(tokio::spawn(task));
+            tasks.push(ia_mgr.spawn(task));
         }
-        drop(_enter);
 
         match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
             Ok(res) => {
