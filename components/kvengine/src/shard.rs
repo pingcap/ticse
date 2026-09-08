@@ -1200,9 +1200,23 @@ impl Shard {
 
         tables.sort_unstable_by(|a, b| b.kv_size.cmp(&a.kv_size).then_with(|| a.id().cmp(&b.id())));
         for table in &tables {
-            if let Some(inner) = Self::in_span_block_key(table, range)? {
-                let outer_key = self.to_outer_key(inner.as_ref());
-                return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
+            match Self::in_span_block_key(table, range) {
+                Ok(Some(inner)) => {
+                    let outer_key = self.to_outer_key(inner.as_ref());
+                    return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    // Keep looking at other overlapping SSTs. Propagating `?` here
+                    // would skip both a later in-span block and the last-resort
+                    // bucket fallback.
+                    warn!(
+                        "failed to load SST index for half split";
+                        "shard_id" => self.id,
+                        "table_id" => table.id(),
+                        "err" => ?err,
+                    );
+                }
             }
         }
         Ok(None)
