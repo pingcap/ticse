@@ -1086,18 +1086,12 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Refresh the physical capacity of the IA segment paths. Percentage limits
-    /// use this sample; live queue caps change on the next data-size report.
-    pub fn refresh_disk_cache_capacity(&self) -> Result<()> {
+    /// Accept a physical disk total sampled from the IA segment paths, without
+    /// filesystem I/O. Live queue caps change on the next data-size report.
+    pub fn refresh_disk_cache_capacity(&self, total: u64) -> Result<()> {
         if !matches!(self.opts.capacity, IaCapacity::MemoryAndDiskCap(..)) {
             return Ok(());
         }
-        let (total, _) = disk::get_disks_stats(self.main_store_paths())
-            .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?;
-        self.refresh_disk_cache_capacity_with_total_size(total)
-    }
-
-    fn refresh_disk_cache_capacity_with_total_size(&self, total: u64) -> Result<()> {
         self.update_cache_capacity_snapshot(|config| {
             config.last_disk_total_capacity = Some(total);
             if matches!(config.disk_cap, AbsoluteOrPercentSize::Percent(_)) {
@@ -2614,15 +2608,13 @@ pub mod tests {
     fn test_percentage_disk_refresh_waits_for_reports_and_shrinks_in_steps() {
         for dynamic_capacity in [false, true] {
             let (_dir, mgr) = new_disk_capacity_test_manager(1000_u64.into(), dynamic_capacity);
-            mgr.refresh_disk_cache_capacity_with_total_size(2000)
-                .unwrap();
+            mgr.refresh_disk_cache_capacity(2000).unwrap();
             mgr.update_cache_capacity(100_u64.into(), AbsoluteOrPercentSize::Percent(50.0))
                 .unwrap();
             mgr.notify_total_data_size(100 * GIB);
             assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
 
-            mgr.refresh_disk_cache_capacity_with_total_size(4000)
-                .unwrap();
+            mgr.refresh_disk_cache_capacity(4000).unwrap();
             assert_eq!(
                 mgr.cache_capacity_config
                     .load()
@@ -2634,8 +2626,7 @@ pub mod tests {
             mgr.notify_total_data_size(100 * GIB);
             assert_eq!(mgr.cache_queue_capacities(), (100, 2000));
 
-            mgr.refresh_disk_cache_capacity_with_total_size(2000)
-                .unwrap();
+            mgr.refresh_disk_cache_capacity(2000).unwrap();
             assert_eq!(
                 mgr.cache_capacity_config
                     .load()
@@ -2654,14 +2645,12 @@ pub mod tests {
     #[test]
     fn test_equal_absolute_disk_update_stays_fixed_after_refresh() {
         let (_dir, mgr) = new_disk_capacity_test_manager(1000_u64.into(), false);
-        mgr.refresh_disk_cache_capacity_with_total_size(2000)
-            .unwrap();
+        mgr.refresh_disk_cache_capacity(2000).unwrap();
         mgr.update_cache_capacity(100_u64.into(), AbsoluteOrPercentSize::Percent(50.0))
             .unwrap();
         mgr.update_cache_capacity(100_u64.into(), 1000_u64.into())
             .unwrap();
-        mgr.refresh_disk_cache_capacity_with_total_size(4000)
-            .unwrap();
+        mgr.refresh_disk_cache_capacity(4000).unwrap();
         let config = mgr.cache_capacity_config.load();
         assert_eq!(config.disk_cap, 1000_u64.into());
         assert_eq!(config.last_disk_total_capacity, Some(4000));
@@ -2671,7 +2660,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_online_disk_percentage_requires_sample_and_uses_it_without_io() {
+    fn test_disk_refresh_and_online_percentage_use_supplied_sample_without_io() {
         let (dir, mgr) = new_disk_capacity_test_manager(1000_u64.into(), false);
         let before = **mgr.cache_capacity_config.load();
         let err = mgr
@@ -2680,13 +2669,9 @@ pub mod tests {
         assert!(err.to_string().contains("has not been refreshed yet"));
         assert_eq!(**mgr.cache_capacity_config.load(), before);
 
-        mgr.refresh_disk_cache_capacity().unwrap();
-        let total = mgr
-            .cache_capacity_config
-            .load()
-            .last_disk_total_capacity
-            .unwrap();
         std::fs::remove_dir_all(dir.path()).unwrap();
+        let total = 2000;
+        mgr.refresh_disk_cache_capacity(total).unwrap();
         mgr.update_cache_capacity(200_u64.into(), AbsoluteOrPercentSize::Percent(50.0))
             .unwrap();
         let before = **mgr.cache_capacity_config.load();
@@ -2694,8 +2679,12 @@ pub mod tests {
             before.main_queue_max_cap().unwrap(),
             AbsoluteOrPercentSize::Percent(50.0).absolute(total) as i64
         );
-        mgr.refresh_disk_cache_capacity().unwrap_err();
-        assert_eq!(**mgr.cache_capacity_config.load(), before);
+        // A new sample is accepted even when the sampled paths are unavailable
+        // to the manager; it must not read them again.
+        mgr.refresh_disk_cache_capacity(4000).unwrap();
+        let before = **mgr.cache_capacity_config.load();
+        assert_eq!(before.last_disk_total_capacity, Some(4000));
+        assert_eq!(before.main_queue_max_cap().unwrap(), 2000);
         assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
 
         // Memory-only updates preserve disk state even when its paths are gone.
@@ -2713,14 +2702,12 @@ pub mod tests {
     #[test]
     fn test_invalid_disk_samples_and_online_updates_preserve_complete_snapshot() {
         let (_dir, mgr) = new_disk_capacity_test_manager(1000_u64.into(), false);
-        mgr.refresh_disk_cache_capacity_with_total_size(2000)
-            .unwrap();
+        mgr.refresh_disk_cache_capacity(2000).unwrap();
         mgr.update_cache_capacity(100_u64.into(), AbsoluteOrPercentSize::Percent(50.0))
             .unwrap();
         let before = **mgr.cache_capacity_config.load();
         for total in [0, u64::MAX] {
-            mgr.refresh_disk_cache_capacity_with_total_size(total)
-                .unwrap_err();
+            mgr.refresh_disk_cache_capacity(total).unwrap_err();
             assert_eq!(**mgr.cache_capacity_config.load(), before);
         }
         for disk_cap in [
@@ -2770,8 +2757,7 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), (0, 1000));
-        mgr.refresh_disk_cache_capacity_with_total_size(4000)
-            .unwrap();
+        mgr.refresh_disk_cache_capacity(4000).unwrap();
         mgr.update_cache_capacity_config(
             None,
             Some(AbsoluteOrPercentSize::Percent(50.0)),
@@ -2823,7 +2809,7 @@ pub mod tests {
             }
             let before = **mgr.cache_capacity_config.load();
             assert_eq!(before.last_disk_total_capacity, None);
-            mgr.refresh_disk_cache_capacity().unwrap();
+            mgr.refresh_disk_cache_capacity(4000).unwrap();
             assert_eq!(**mgr.cache_capacity_config.load(), before);
         }
     }
@@ -2831,8 +2817,7 @@ pub mod tests {
     #[test]
     fn test_concurrent_disk_refresh_and_online_updates_preserve_all_fields() {
         let (_dir, mgr) = new_disk_capacity_test_manager(1000_u64.into(), false);
-        mgr.refresh_disk_cache_capacity_with_total_size(2000)
-            .unwrap();
+        mgr.refresh_disk_cache_capacity(2000).unwrap();
         let barrier = Arc::new(std::sync::Barrier::new(4));
         let threads: Vec<_> = (0..4)
             .map(|writer| {
@@ -2866,9 +2851,7 @@ pub mod tests {
                                     None,
                                 )
                                 .unwrap(),
-                            _ => mgr
-                                .refresh_disk_cache_capacity_with_total_size(2000 + round)
-                                .unwrap(),
+                            _ => mgr.refresh_disk_cache_capacity(2000 + round).unwrap(),
                         }
                     }
                 })

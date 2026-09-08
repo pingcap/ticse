@@ -745,8 +745,15 @@ impl RaftBatchSystem {
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
             // Online config only publishes desired IA cache settings. This
             // periodic stats task is the sole runtime reconciler of live caps.
-            if let Err(err) = mgr.refresh_disk_cache_capacity() {
-                warn!("refresh IA disk cache capacity failed"; "err" => ?err);
+            // IA subdirectories can be mounted separately from KV data paths.
+            // Sample their physical total, without the store capacity limit.
+            match disk::get_disks_stats(mgr.main_store_paths()) {
+                Ok((total, _)) => {
+                    if let Err(err) = mgr.refresh_disk_cache_capacity(total) {
+                        warn!("refresh IA disk cache capacity failed"; "err" => ?err);
+                    }
+                }
+                Err(err) => warn!("sample IA disk capacity failed"; "err" => ?err),
             }
             mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }

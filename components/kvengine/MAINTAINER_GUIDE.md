@@ -1405,11 +1405,12 @@ Why:
   creating the IA directories. The runtime snapshot retains only the raw disk
   limit and last accepted physical capacity of the IA segment paths. Each cap
   calculation resolves the limit from that snapshot, without a stored byte
-  limit to keep in sync. The existing rfstore storage-stats task refreshes the
-  sample before reporting IA data size. Online percentage
-  updates use the cached total without filesystem I/O and fail if no sample
-  exists. Refresh and config publication retry against the latest snapshot,
-  so failed validation publishes nothing and a completed sample cannot restore
+  limit to keep in sync. The existing rfstore storage-stats task samples the
+  IA paths and passes their physical total to the manager before reporting IA
+  data size. Online percentage updates use the cached total without filesystem
+  I/O and fail if no sample exists. Refresh and config publication retry against
+  the latest snapshot. Failed validation publishes nothing, and a completed
+  sample cannot restore
   a replaced percentage setting. Absolute limits stay fixed; refresh still
   caches their disk total for a later percentage update. Manual and memory-only
   initialization does not opt into sampling.
