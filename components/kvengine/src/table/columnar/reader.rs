@@ -884,6 +884,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
             };
             tasks.push(tokio::spawn(task));
         }
+        drop(_enter);
 
         match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
             Ok(res) => {

@@ -7908,10 +7908,13 @@ async fn build_vector_index_file(
 ) -> Result<VectorIndexFile> {
     let buf = vec_builder.build()?;
     let file_id = id_allocator.alloc_id().await?;
-    let fs = &ctx.dfs;
-    let _enter = fs.get_runtime().enter();
-    fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
-        .await?;
+    let fs = ctx.dfs.clone();
+    let opts = opts.with_type(FileType::VectorIndex);
+    let runtime = fs.get_runtime().handle().clone();
+    runtime
+        .spawn(async move { fs.create(file_id, buf.into(), opts).await })
+        .await
+        .map_err(|err| Error::Other(Box::new(err)))??;
     let vec_idx_file = new_vector_index_file_pb(
         file_id,
         update_vec_idx.snap_version,
