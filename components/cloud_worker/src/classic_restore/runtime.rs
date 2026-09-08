@@ -203,7 +203,7 @@ impl ClassicRestoreImporterSet {
         match api_version {
             ApiVersion::V1 => Ok(self.v1.clone()),
             ApiVersion::V2 => Ok(self.v2.clone()),
-            ApiVersion::V1ttl => Err(PrepareExecutionError::Unsupported {
+            ApiVersion::V1ttl | ApiVersion::V3 => Err(PrepareExecutionError::Unsupported {
                 feature: "classic restore importer API version",
             }),
         }
@@ -800,6 +800,7 @@ mod tests {
         assert!(Arc::ptr_eq(&v2, &importers.v2));
         assert!(!Arc::ptr_eq(&v1, &v2));
         importers.select(ApiVersion::V1ttl).err().unwrap();
+        importers.select(ApiVersion::V3).err().unwrap();
     }
 
     #[test]
