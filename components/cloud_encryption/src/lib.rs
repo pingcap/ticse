@@ -24,8 +24,7 @@ use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
 use tikv_util::{
-    AsyncSafeRuntime, backoff::ExponentialBackoff, defer, metrics::CRITICAL_ERROR,
-    stream::RetryError, time::Instant,
+    AsyncSafeRuntime, backoff::ExponentialBackoff, defer, metrics::CRITICAL_ERROR, time::Instant,
 };
 use tokio::sync::watch;
 use zeroize::Zeroize;
@@ -223,12 +222,13 @@ impl KeyspaceEncryptionConfig {
 }
 
 impl EncryptionKeyError {
+    /// Returns whether master-key resolution should be retried. All cloud/KMS
+    /// failures remain retryable so a keyspace can recover without restarting.
     pub fn is_retryable(&self) -> bool {
-        match self {
-            EncryptionKeyError::Cloud(err) => err.is_retryable(),
-            EncryptionKeyError::MasterKeyUnavailable(_) => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
+        )
     }
 
     /// Returns a stable, non-sensitive reason suitable for logs and responses.
@@ -1040,8 +1040,7 @@ pub fn set_master_key_encryption_context(
 }
 
 /// Validates that `newer` descends from `older` according to encryption epoch
-/// history. Republishing the same current data key with a newer file ID is also
-/// allowed for restore and master-key rewrap operations.
+/// file IDs recorded in history.
 pub fn validate_meta_lineage(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
     validate_encryption_meta(older)?;
     validate_encryption_meta(newer)?;
@@ -1053,17 +1052,13 @@ pub fn validate_meta_lineage(older: &EncryptionMeta, newer: &EncryptionMeta) -> 
             "encryption meta file ID regressed from {older_file_id} to {newer_file_id}"
         )));
     }
-    if older_file_id == newer_file_id && older != newer {
-        return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-            "encryption metas with file ID {older_file_id} have different content"
-        )));
+    if older_file_id == newer_file_id {
+        return Ok(());
     }
-    if older_file_id == newer_file_id
-        || older.get_current().get_data_key_id() == newer.get_current().get_data_key_id()
-        || newer
-            .get_history()
-            .iter()
-            .any(|epoch| epoch == older.get_current())
+    if newer
+        .get_history()
+        .iter()
+        .any(|epoch| epoch.get_file_id() == older_file_id)
     {
         return Ok(());
     }
@@ -2390,10 +2385,11 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_lineage_allows_republish_and_master_key_rewrap() {
+    fn test_meta_lineage_uses_history_independently_of_key_wrapping() {
         let source = initial_meta(7, 10, 1);
         let mut republished = source.clone();
         republished.set_keyspace_id(42);
+        republished.mut_history().push(source.get_current().clone());
         republished.mut_current().set_file_id(20);
         republished
             .mut_master_key()
@@ -2416,22 +2412,10 @@ mod tests {
     }
 
     #[test]
-    fn test_select_latest_compatible_meta_rejects_same_file_id_with_different_content() {
-        let meta1 = initial_meta(7, 10, 1);
-        let mut meta2 = meta1.clone();
-        meta2
-            .mut_data_keys()
-            .get_mut(&1)
-            .unwrap()
-            .set_ciphertext(b"different".to_vec());
-
-        select_latest_compatible_meta(&[meta1, meta2]).unwrap_err();
-    }
-
-    #[test]
     fn test_select_latest_compatible_meta_rejects_divergent_lineage() {
         let older = initial_meta(7, 10, 1);
-        let newer = initial_meta(7, 20, 2);
+        let mut newer = older.clone();
+        newer.mut_current().set_file_id(20);
 
         select_latest_compatible_meta(&[older, newer]).unwrap_err();
     }
@@ -2446,11 +2430,11 @@ mod tests {
     }
 
     #[test]
-    fn test_encryption_key_error_uses_cloud_retry_classification() {
+    fn test_cloud_errors_are_retryable() {
         let auth_error = EncryptionKeyError::Cloud(cloud::Error::ApiAuthentication(Box::new(
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
         )));
-        assert!(!auth_error.is_retryable());
+        assert!(auth_error.is_retryable());
 
         let timeout_error = EncryptionKeyError::Cloud(cloud::Error::ApiTimeout(Box::new(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
@@ -2460,7 +2444,7 @@ mod tests {
         let invalid_request = EncryptionKeyError::Cloud(cloud::Error::KmsError(
             KmsError::InvalidRequest(Box::new(std::io::Error::other("invalid request"))),
         ));
-        assert!(!invalid_request.is_retryable());
+        assert!(invalid_request.is_retryable());
         assert_eq!(invalid_request.reason_label(), "kms_invalid_request");
     }
 
@@ -3455,7 +3439,7 @@ mod tests {
         ));
     }
 
-    fn install_retrying_master_key_cache(
+    fn start_retrying_master_key_cache(
         keyspace_id: u32,
         data_key_id: u32,
     ) -> (
@@ -3489,28 +3473,24 @@ mod tests {
         let meta_bytes = meta.write_to_bytes().unwrap();
 
         let mgr = Arc::new(EncryptionKeyManager::new_for_test());
-        encryption_state_from_meta_bytes(mgr.clone(), &meta_bytes, None);
-        mgr.keyspace_to_encryption_entry
-            .get(&keyspace_id)
-            .unwrap()
-            .master_key_cache
-            .insert(
-                cache_key.clone(),
-                Arc::new(Mutex::new(MasterKeyCacheState {
-                    master_key: None,
-                    last_err: Some("retryable test failure".to_owned()),
-                    retry_state: MasterKeyRetryState::Retrying,
-                })),
-            );
+        let err = encryption_state_from_meta_bytes(mgr.clone(), &meta_bytes, None)
+            .resolve_ready_key()
+            .expect_err("ready key resolution should fail when KMS is unavailable");
+        assert!(err.is_retryable());
+        assert!(
+            mgr.keyspace_to_encryption_entry
+                .get(&keyspace_id)
+                .unwrap()
+                .master_key_cache
+                .get(&cache_key)
+                .is_some()
+        );
 
         (mgr, cache_key, data_key, meta)
     }
 
     #[test]
-    fn test_encryption_key_manager_caches_permanent_kms_failure() {
-        let _guard = METRICS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+    fn test_encryption_key_manager_returns_pending_state_on_kms_failure() {
         let mut source_config = MasterKeyConfig::default();
         source_config.vendor = "test".to_owned();
         let (source_master_key, source_master_key_ciphertext) = new_test_runtime()
@@ -3548,7 +3528,7 @@ mod tests {
         let err = key_state
             .resolve_ready_key()
             .expect_err("ready key resolution should fail when KMS is unavailable");
-        assert!(!err.is_retryable());
+        assert!(err.is_retryable());
 
         let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
         let master_key_cache = entry
@@ -3560,13 +3540,13 @@ mod tests {
             let cached = master_key_cache.lock().unwrap();
             assert!(cached.master_key.is_none());
             assert!(cached.last_err.is_some());
-            assert_eq!(cached.retry_state, MasterKeyRetryState::PermanentlyFailed);
+            assert_eq!(cached.retry_state, MasterKeyRetryState::Retrying);
         }
 
         let err = key_state
             .resolve_ready_key()
-            .expect_err("foreground path should not retry a permanent failure");
-        assert!(err.to_string().contains("permanently failed"));
+            .expect_err("foreground path should not retry while background retry is running");
+        assert!(err.is_retryable());
     }
 
     #[test]
@@ -3578,7 +3558,7 @@ mod tests {
         let data_key_id = 8;
         let shard_id = 11;
         let (mgr, retry_cache_key, data_key, mut new_meta) =
-            install_retrying_master_key_cache(keyspace_id, data_key_id);
+            start_retrying_master_key_cache(keyspace_id, data_key_id);
         mgr.register_current_key_for_shard(shard_id, data_key.with_keyspace_id(keyspace_id))
             .expect("failed to register active shard");
 
@@ -3606,7 +3586,7 @@ mod tests {
         let data_key_id = 9;
         let shard_id = 12;
         let (mgr, retry_cache_key, data_key, _) =
-            install_retrying_master_key_cache(keyspace_id, data_key_id);
+            start_retrying_master_key_cache(keyspace_id, data_key_id);
 
         mgr.register_current_key_for_shard(shard_id, data_key.with_keyspace_id(keyspace_id))
             .expect("failed to register active shard");

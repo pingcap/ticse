@@ -718,7 +718,7 @@ async fn patch_target_keyspace_encryption_config(
 }
 
 /// Republishes source encryption metadata under a newer file ID without
-/// changing its key lineage or key material.
+/// changing its key material.
 fn regenerate_encryption_meta(
     source_meta: &pb::EncryptionMeta,
     new_file_id: u64,
@@ -732,10 +732,12 @@ fn regenerate_encryption_meta(
             current.get_file_id()
         )));
     }
+    let previous_current = current.clone();
 
-    // This republishes the same encryption epoch; it is not a key rotation.
-    // Keep the source keyspace ID and all key material unchanged so retries can
-    // safely publish another, newer copy without introducing a new data key.
+    // Keep the source keyspace ID and all key material unchanged. Record the
+    // previous publication explicitly so lineage remains based on file IDs,
+    // even though this is not a data-key rotation.
+    meta.mut_history().push(previous_current);
     meta.mut_current().set_file_id(new_file_id);
     Ok(meta)
 }
@@ -7151,14 +7153,25 @@ mod tests {
     }
 
     #[test]
-    fn test_regenerate_encryption_meta_only_advances_file_id() {
+    fn test_regenerate_encryption_meta_advances_file_id_and_history() {
         let source = new_test_encryption_meta(1, 100, 7);
         let encryption_meta = regenerate_encryption_meta(&source, 200).unwrap();
 
         assert_eq!(encryption_meta.get_keyspace_id(), source.get_keyspace_id());
         assert_eq!(encryption_meta.get_master_key(), source.get_master_key());
         assert_eq!(encryption_meta.get_data_keys(), source.get_data_keys());
-        assert_eq!(encryption_meta.get_history(), source.get_history());
+        assert_eq!(
+            &encryption_meta.get_history()[..source.get_history().len()],
+            source.get_history()
+        );
+        assert_eq!(
+            encryption_meta.get_history().len(),
+            source.get_history().len() + 1
+        );
+        assert_eq!(
+            encryption_meta.get_history().last().unwrap(),
+            source.get_current()
+        );
         assert_eq!(encryption_meta.get_current().get_file_id(), 200);
         assert_eq!(
             encryption_meta.get_current().get_data_key_id(),

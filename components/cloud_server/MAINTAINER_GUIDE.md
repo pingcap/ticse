@@ -1131,8 +1131,10 @@ Storage engine operations.
   DFS worker must already be enabled and healthy.
 - `/encryption/sync-latest` structurally validates and resolves the candidate
   current data key on the handling Region leader before proposing the metadata
-  through Raft. Retryable KMS failures return HTTP 503 without proposing a
-  change; an already-synced request remains an idempotent no-op.
+  through Raft. Cloud/KMS request failures return HTTP 503 without proposing a
+  change and receive bounded rollout retries. They also remain in master-key
+  cache backoff so a keyspace can recover without a process restart. An
+  already-synced request remains an idempotent no-op.
 - `/rfengine/track_wal_progress` reports async WAL progress.
 - `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
   `healthy`. Runtime enable and disable use `POST /config` with the
