@@ -633,6 +633,7 @@ async fn run_client(
     completion_sender: mpsc::Sender<()>,
 ) {
     let tracker_token = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::default()));
+    let mut completed_task = false;
     while let Ok(task) = task_receiver.recv().await {
         let keyspace_id = task.keyspace_index as u32;
         spawn_read_pool_task(
@@ -644,6 +645,7 @@ async fn run_client(
             tracker_token,
         )
         .await;
+        completed_task = true;
         completion_sender
             .send(())
             .expect("benchmark completion receiver should stay open");
@@ -651,7 +653,11 @@ async fn run_client(
     let tracker = GLOBAL_TRACKERS
         .remove(tracker_token)
         .expect("benchmark tracker should remain registered until its client finishes");
-    assert_eq!(tracker.metrics.read_pool.poll_count > 0, config.fairness);
+    // Short runs, including benchmarks run as tests, can leave clients idle.
+    assert_eq!(
+        tracker.metrics.read_pool.poll_count > 0,
+        config.fairness && completed_task
+    );
 }
 
 fn spawn_read_pool_task<F>(
