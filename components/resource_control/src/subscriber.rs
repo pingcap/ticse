@@ -254,17 +254,6 @@ impl ReadSubscriberData {
 
                 let read_pool_cpu_ratio = cpu_time / self.max_cpu_time;
 
-                // Warn if CPU ratio exceeds 1.0 (CPU time exceeded max expected)
-                if read_pool_cpu_ratio > 1.0 {
-                    tikv_util::warn!(
-                        "Global CPU ratio exceeded 1.0";
-                        "cpu_time" => cpu_time,
-                        "max_cpu_time" => self.max_cpu_time,
-                        "ratio" => read_pool_cpu_ratio,
-                        "resource_type" => ?usages.resource_type,
-                    );
-                }
-
                 // Save the global CPU ratio for later use in Keyspace events
                 self.global_cpu_ratio = read_pool_cpu_ratio;
                 self.cpu_severity =
