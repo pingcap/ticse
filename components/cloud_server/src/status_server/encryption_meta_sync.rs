@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use cloud_encryption::{
     EncryptionKeyError, probe_current_data_key_from_encryption_meta, validate_data_key_ciphertexts,
-    validate_meta_lineage,
 };
 use hyper::{self, Body, Request, Response, StatusCode, header};
 use kvengine::{ENCRYPTION_META_KEY, Shard, dfs};
@@ -411,14 +410,9 @@ impl StatusServer {
                 )));
             }
 
-            validate_meta_lineage(existing_meta, new_meta).map_err(|err| {
-                SyncLatestError::BadRequest(format!(
-                    "new encryption meta has incompatible lineage: {err}"
-                ))
-            })?;
             validate_data_key_ciphertexts(existing_meta, new_meta).map_err(|err| {
                 SyncLatestError::BadRequest(format!(
-                    "new encryption meta has incompatible data keys: {err}"
+                    "new encryption meta is incompatible with existing meta: {err}"
                 ))
             })?;
         }

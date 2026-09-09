@@ -382,13 +382,14 @@ For metadata-based CMEK, restore outside the same-cluster in-place path
 republishes the source encryption meta under a new file ID allocated by the
 target PD before sending snapshots.
 The key material is unchanged; restore appends the previous current epoch to
-history and advances the current meta file ID. This keeps lineage explicit and
-the restored file ID newer than metadata previously allocated by the target PD,
+history and advances the current meta file ID. The restored file ID is newer
+than metadata previously allocated by the target PD,
 which preserves TiFlash's monotonic file-ID expectation when an empty target
 was initialized with CMEK before restore.
 Restore selects the compatible maximum from every reconstructed source shard
-before target mutation. Lineage requires older current file IDs to appear in
-the newer meta's history; data-key ciphertext coverage is checked separately.
+before target mutation. Compatibility requires exact master-key equality and
+ciphertext-identical coverage of every older data key; history is retained as
+metadata but is not used to validate ancestry.
 Shard sort order is never an encryption authority.
 Target lifecycle and encryption-mode compatibility remain control-plane
 responsibilities. After snapshots are retained, the existing restore flow

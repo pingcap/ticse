@@ -24,7 +24,6 @@ use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
     ToEncryptionState, master_key_encryption_context, validate_data_key_ciphertexts,
-    validate_meta_lineage,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -735,9 +734,8 @@ fn regenerate_encryption_meta(
     }
     let previous_current = current.clone();
 
-    // Keep the source keyspace ID and all key material unchanged. Record the
-    // previous publication explicitly so lineage remains based on file IDs,
-    // even though this is not a data-key rotation.
+    // Keep the source keyspace ID and all key material unchanged while
+    // recording the previous publication in history.
     meta.mut_history().push(previous_current);
     meta.mut_current().set_file_id(new_file_id);
     Ok(meta)
@@ -2315,9 +2313,7 @@ pub struct BackupCluster {
     // Derived metadata retention decided from source file IDs before truncate_ts
     // rewrites create new files.
     derived_metadata_retention: Option<HashMap<u64, DerivedMetadataRetention>>,
-    // Latest compatible source encryption meta selected from all restored shards.
-    source_encryption_meta: Option<Vec<u8>>,
-    // Source meta republished with a target-PD file ID for remote restores.
+    // Final encryption meta to install on target shards.
     restore_encryption_meta: Option<Vec<u8>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
@@ -2408,12 +2404,10 @@ impl BackupCluster {
         self.shards_need_reset_columnar.clear();
         self.restored_schema = None;
         self.derived_metadata_retention = None;
-        self.source_encryption_meta = None;
         self.restore_encryption_meta = None;
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
         self.load_shards()?;
-        self.prepare_source_encryption_meta()?;
         self.collect_txn_chunks_in_wal()?;
 
         self.check_all_shard_files()?;
@@ -2515,7 +2509,6 @@ impl BackupCluster {
             shards_need_reset_columnar: Default::default(),
             restored_schema: None,
             derived_metadata_retention: None,
-            source_encryption_meta: None,
             restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
@@ -2665,7 +2658,6 @@ impl BackupCluster {
         if archiving {
             return Ok(cluster);
         }
-        cluster.prepare_source_encryption_meta()?;
         cluster.check_all_shard_files()?;
 
         for store_id in cluster.get_all_stores_id() {
@@ -2719,7 +2711,6 @@ impl BackupCluster {
             shards_need_reset_columnar: Default::default(),
             restored_schema: None,
             derived_metadata_retention: None,
-            source_encryption_meta: None,
             restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
@@ -2802,7 +2793,6 @@ impl BackupCluster {
         )?;
         cluster.initialize_snapshot_shards(packed_backup.get_shards())?;
         cluster.verify_snapshot_shards()?;
-        cluster.prepare_source_encryption_meta()?;
         let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
         let table_filter = cluster.packed_restore_table_filter();
         cluster.setup_kv_engine_with(
@@ -2854,7 +2844,6 @@ impl BackupCluster {
         cluster
             .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
         cluster.verify_snapshot_shards()?;
-        cluster.prepare_source_encryption_meta()?;
 
         let mut shard_store_map = HashMap::with_capacity(snapshots.len());
         let mut static_region_metas = HashMap::with_capacity(snapshots.len());
@@ -5256,12 +5245,10 @@ impl BackupCluster {
     }
 
     fn get_restore_encryption_meta(&self) -> Option<&[u8]> {
-        self.restore_encryption_meta
-            .as_deref()
-            .or(self.source_encryption_meta.as_deref())
+        self.restore_encryption_meta.as_deref()
     }
 
-    fn prepare_source_encryption_meta(&mut self) -> Result<()> {
+    fn select_source_encryption_meta(&self) -> Result<Option<pb::EncryptionMeta>> {
         let mut candidate: Option<pb::EncryptionMeta> = None;
         for bytes in self
             .shards
@@ -5287,28 +5274,16 @@ impl BackupCluster {
                 .filter_map(|shard| shard.meta.get_property(ENCRYPTION_META_KEY))
             {
                 let meta = Self::parse_source_encryption_meta(&bytes)?;
-                validate_meta_lineage(&meta, candidate)
-                    .and_then(|_| validate_data_key_ciphertexts(&meta, candidate))
-                    .map_err(|err| {
-                        Error::Incompatible(format!(
-                            "keyspace {} has incompatible source encryption metas: {}",
-                            self.keyspace_id, err
-                        ))
-                    })?;
+                validate_data_key_ciphertexts(&meta, candidate).map_err(|err| {
+                    Error::Incompatible(format!(
+                        "keyspace {} has incompatible source encryption metas: {}",
+                        self.keyspace_id, err
+                    ))
+                })?;
             }
         }
 
-        self.source_encryption_meta = candidate
-            .map(|meta| {
-                meta.write_to_bytes().map_err(|err| {
-                    Error::Incompatible(format!(
-                        "failed to encode keyspace {} source encryption meta: {}",
-                        self.keyspace_id, err
-                    ))
-                })
-            })
-            .transpose()?;
-        Ok(())
+        Ok(candidate)
     }
 
     fn parse_source_encryption_meta(bytes: &[u8]) -> Result<pb::EncryptionMeta> {
@@ -5324,29 +5299,23 @@ impl BackupCluster {
             return Ok(());
         }
 
-        let target_cluster_id = self.pd_client.get_cluster_id()?;
-        if self.source_cluster_id == target_cluster_id && self.is_inplace_restore() {
-            return Ok(());
-        }
-
-        let source_meta = self
-            .get_restore_encryption_meta()
-            .map(protobuf::parse_from_bytes)
-            .transpose()
-            .map_err(|err| {
-                Error::Other(box_err!(
-                    "failed to parse exported ENCRYPTION_META_KEY: {}",
-                    err
-                ))
-            })?;
-        let Some(source_meta) = source_meta else {
+        let Some(source_meta) = self.select_source_encryption_meta()? else {
             return Ok(());
         };
-        self.restore_encryption_meta = Some(self.generate_restore_encryption_meta(
-            runtime,
-            &source_meta,
-            target_cluster_id,
-        )?);
+
+        let target_cluster_id = self.pd_client.get_cluster_id()?;
+        let restore_meta =
+            if self.source_cluster_id == target_cluster_id && self.is_inplace_restore() {
+                source_meta.write_to_bytes().map_err(|err| {
+                    Error::Incompatible(format!(
+                        "failed to encode keyspace {} source encryption meta: {}",
+                        self.keyspace_id, err
+                    ))
+                })?
+            } else {
+                self.generate_restore_encryption_meta(runtime, &source_meta, target_cluster_id)?
+            };
+        self.restore_encryption_meta = Some(restore_meta);
         Ok(())
     }
 
@@ -7132,14 +7101,41 @@ mod tests {
             cluster.shards.insert(region_id, shard);
         }
 
-        cluster.prepare_source_encryption_meta().unwrap();
-
-        let selected = BackupCluster::parse_source_encryption_meta(
-            cluster.get_restore_encryption_meta().unwrap(),
-        )
-        .unwrap();
+        let selected = cluster.select_source_encryption_meta().unwrap().unwrap();
         assert_eq!(selected, latest_meta);
         assert_eq!(selected.get_data_keys().len(), 2);
+    }
+
+    #[test]
+    fn test_restore_rejects_incompatible_encryption_metas() {
+        let (_dir, mut cluster) = new_full_range_test_cluster("incompatible-encryption-meta");
+        let old_meta = new_test_encryption_meta(1, 100, 7);
+        let mut latest_meta = new_test_encryption_meta(2, 200, 8);
+        latest_meta
+            .mut_data_keys()
+            .insert(7, old_meta.get_data_keys()[&7].clone());
+        latest_meta
+            .mut_master_key()
+            .set_cmek_id("different-cmek".to_owned());
+
+        for (region_id, encryption_meta) in [(1, old_meta), (2, latest_meta)] {
+            let mut shard = BackupShard {
+                region_id,
+                ..Default::default()
+            };
+            shard.meta.set_property(
+                ENCRYPTION_META_KEY,
+                &encryption_meta.write_to_bytes().unwrap(),
+            );
+            cluster.shards.insert(region_id, shard);
+        }
+
+        let runtime = Runtime::new().unwrap();
+        let err = cluster
+            .prepare_restore_encryption_meta(&runtime)
+            .unwrap_err();
+        assert!(err.to_string().contains("master keys differ"), "{err:?}");
+        assert!(cluster.restore_encryption_meta.is_none());
     }
 
     #[test]

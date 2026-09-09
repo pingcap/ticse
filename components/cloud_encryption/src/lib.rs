@@ -1039,39 +1039,19 @@ pub fn set_master_key_encryption_context(
     );
 }
 
-/// Validates that `newer` descends from `older` according to encryption epoch
-/// file IDs recorded in history.
-pub fn validate_meta_lineage(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
+/// Validates the exact master-key equality and ciphertext-preserving data-key
+/// coverage required by the current rotation and restore format. A future
+/// rewrap must prove key equivalence another way.
+pub fn validate_data_key_ciphertexts(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
     validate_encryption_meta(older)?;
     validate_encryption_meta(newer)?;
 
-    let older_file_id = older.get_current().get_file_id();
-    let newer_file_id = newer.get_current().get_file_id();
-    if older_file_id > newer_file_id {
-        return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-            "encryption meta file ID regressed from {older_file_id} to {newer_file_id}"
-        )));
-    }
-    if older_file_id == newer_file_id {
-        return Ok(());
-    }
-    if newer
-        .get_history()
-        .iter()
-        .any(|epoch| epoch.get_file_id() == older_file_id)
-    {
-        return Ok(());
+    if older.get_master_key() != newer.get_master_key() {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(
+            "master keys differ".to_owned(),
+        ));
     }
 
-    Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-        "encryption meta with file ID {older_file_id} is not in the lineage of file ID {newer_file_id}"
-    )))
-}
-
-/// Validates the ciphertext-preserving data-key coverage required by the
-/// current rotation and restore format. This is intentionally separate from
-/// lineage so a future rewrap can prove key equivalence another way.
-pub fn validate_data_key_ciphertexts(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
     for (&data_key_id, older_key) in older.get_data_keys() {
         match newer.get_data_keys().get(&data_key_id) {
             None => {
@@ -2385,29 +2365,18 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_lineage_accepts_ancestors_and_rejects_divergence() {
-        let meta1 = initial_meta(7, 10, 1);
-        let meta2 = rotate_meta(&meta1, 20, 2);
-        let mut meta3 = rotate_meta(&meta2, 30, 3);
-
-        validate_meta_lineage(&meta1, &meta3).unwrap();
-        validate_meta_lineage(&meta2, &meta3).unwrap();
-        meta3.set_keyspace_id(42);
-        meta3
-            .mut_master_key()
-            .set_cmek_id("replacement-cmk".to_owned());
-        validate_meta_lineage(&meta2, &meta3).unwrap();
-
-        let mut divergent = meta3.clone();
-        divergent.mut_current().set_file_id(40);
-        validate_meta_lineage(&meta3, &divergent).unwrap_err();
-    }
-
-    #[test]
-    fn test_data_key_ciphertexts_require_historical_coverage() {
+    fn test_data_key_ciphertexts_require_same_master_and_previous_key_coverage() {
         let older = initial_meta(7, 10, 1);
         let mut newer = rotate_meta(&older, 20, 2);
         validate_data_key_ciphertexts(&older, &newer).unwrap();
+        newer.mut_history().clear();
+        validate_data_key_ciphertexts(&older, &newer).unwrap();
+
+        let mut different_master = newer.clone();
+        different_master
+            .mut_master_key()
+            .set_cmek_id("replacement-cmk".to_owned());
+        validate_data_key_ciphertexts(&older, &different_master).unwrap_err();
 
         newer.mut_data_keys().remove(&1);
         validate_data_key_ciphertexts(&older, &newer).unwrap_err();
