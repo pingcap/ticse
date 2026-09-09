@@ -711,6 +711,11 @@ If initialization fails:
 
 - The health flag remains unhealthy.
 - A snapshot is requested to attempt recovery.
+- Runtime enable may already have queued a catch-up `Sync` from the async
+  writer. If that position is behind the position the unhealthy worker
+  adopted during startup, the worker ignores it because snapshot recovery
+  supersedes it. Current and future `Sync` messages are still processed
+  normally while unhealthy.
 
 ### Chunking and memory limits
 
@@ -1137,7 +1142,11 @@ If you modify rlog encoding, you must:
 ### DFS worker task flow
 
 - `ObjectStorageTask::Sync` is assumed to be monotonic in (epoch, offset).
-- If you send out-of-order sync tasks, DFS worker may mark unhealthy.
+- Healthy workers reject an early Sync position; it signals an unexpected
+  state such as in-place restore.
+- Unhealthy workers tolerate only strictly older positions. This is the
+  runtime-enable/recovery exception described in DFS worker initialization.
+- Other out-of-order sync tasks may still mark the DFS worker unhealthy.
 
 ## Appendix A: Data format cheat sheets
 

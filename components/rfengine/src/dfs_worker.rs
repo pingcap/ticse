@@ -870,6 +870,22 @@ impl ObjectStorageWorker {
         let store_id = self.get_engine_id();
 
         if (epoch_id, file_off) < (self.epoch_id, self.sync_off) {
+            if !self.healthy.is_healthy() {
+                // Runtime enable may have queued a catch-up Sync from the
+                // async writer before the worker adopted a newer position and
+                // failed init. Snapshot recovery supersedes this stale
+                // position, so ignore it; current and future Sync messages
+                // still take the normal path below.
+                info!(
+                    "{}: ignore stale sync while dfs worker unhealthy",
+                    store_id;
+                    "epoch_id" => epoch_id,
+                    "file_off" => file_off,
+                    "worker_epoch_id" => self.epoch_id,
+                    "worker_sync_off" => self.sync_off,
+                );
+                return Ok(());
+            }
             // Happens when in-place restore TiKV store.
             // It's not safe to overwrite the existed remote WAL chunks. Return error and
             // set unhealthy, then wait for next snapshot to become healthy.
@@ -1669,6 +1685,137 @@ mod tests {
             Arc::new(DfsMeter::default()),
         );
         (worker, compact_rx, dfs)
+    }
+
+    // Build a worker for `handle_sync` tests. `dir` must be a unique temporary
+    // directory owned by the caller so WAL slot files do not leak between
+    // tests. The worker starts unhealthy (`Healthy::default()`) at `epoch_id`
+    // with `epoch_rotate_len = 4`, and the shared service worker epoch is
+    // `service_worker_epoch`.
+    fn new_sync_test_worker(
+        dir: PathBuf,
+        epoch_id: u32,
+        service_worker_epoch: u32,
+    ) -> ObjectStorageWorker {
+        let (_, task_rx) = tikv_util::mpsc::unbounded();
+        let (compact_tx, _) = tikv_util::mpsc::unbounded();
+        ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                dir,
+                1024 * 1024,
+                0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+                1,
+                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                1 << 20,
+                None,
+            ),
+            Arc::new(SnapshotUploadTestDfs::new()),
+            true,
+            epoch_id,
+            4,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            task_rx,
+            compact_tx,
+            Arc::new(AtomicU32::new(service_worker_epoch)),
+            Arc::new(DfsMeter::default()),
+        )
+    }
+
+    #[test]
+    fn test_handle_sync_processes_current_sync_when_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        fs::write(wal_file_name(dir.path(), 10, 4), data).unwrap();
+        let mut worker = new_sync_test_worker(dir.path().to_path_buf(), 10, 11);
+        assert!(!worker.healthy.is_healthy());
+
+        // A Sync for the worker's current epoch advances the sync offset even
+        // while the worker is unhealthy.
+        worker.handle_sync(10, 8).unwrap();
+
+        assert_eq!(worker.epoch_id, 10);
+        assert_eq!(worker.sync_off, 8);
+        assert_eq!(worker.buf, data);
+    }
+
+    #[test]
+    fn test_handle_sync_processes_future_sync_when_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let epoch_10_data = [1u8; 8];
+        let epoch_11_data = [2u8; 8];
+        fs::write(wal_file_name(dir.path(), 10, 4), epoch_10_data).unwrap();
+        fs::write(wal_file_name(dir.path(), 11, 4), epoch_11_data).unwrap();
+        let mut worker = new_sync_test_worker(dir.path().to_path_buf(), 10, 11);
+        assert!(!worker.healthy.is_healthy());
+
+        // A Sync for a future epoch rebuilds and uploads the skipped epoch,
+        // then advances to the new epoch, even while the worker is unhealthy.
+        worker.handle_sync(11, 8).unwrap();
+
+        assert_eq!(worker.epoch_id, 11);
+        assert_eq!(worker.sync_off, 8);
+        assert_eq!(worker.buf, epoch_11_data);
+        assert_eq!(worker.background_uploads.len(), 1);
+        assert_eq!(worker.background_uploads[0].chunk.epoch, 10);
+    }
+
+    #[test]
+    fn test_handle_sync_ignores_stale_sync_when_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = new_sync_test_worker(dir.path().to_path_buf(), 10, 11);
+        worker.set_buf(vec![0; 8]);
+        assert!(!worker.healthy.is_healthy());
+
+        let (epoch_id, start_off, sync_off) = (worker.epoch_id, worker.start_off, worker.sync_off);
+        let buf = worker.buf.clone();
+        let skip_sync_before_epoch = worker.skip_sync_before_epoch;
+
+        // A catch-up Sync queued by runtime enable can fall behind the
+        // position the worker adopted before init failed. The unhealthy
+        // worker ignores it because snapshot recovery supersedes it.
+        worker.handle_sync(10, 4).unwrap();
+
+        assert_eq!(worker.epoch_id, epoch_id);
+        assert_eq!(worker.start_off, start_off);
+        assert_eq!(worker.sync_off, sync_off);
+        assert_eq!(worker.buf, buf);
+        assert_eq!(worker.skip_sync_before_epoch, skip_sync_before_epoch);
+        assert!(!worker.healthy.is_healthy());
+        assert!(matches!(worker.snapshot_state, SnapshotState::Idle));
+        assert!(worker.background_uploads.is_empty());
+        assert!(worker.upload_results.is_empty());
+    }
+
+    // A stale Sync received while healthy still signals an unexpected state
+    // such as in-place restore, so it keeps the existing assertion and error.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "assertion failed: false")]
+    fn test_handle_sync_rejects_stale_sync_when_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = new_sync_test_worker(dir.path().to_path_buf(), 10, 11);
+        worker.set_buf(vec![0; 8]);
+        worker.healthy.set_healthy();
+
+        let _ = worker.handle_sync(10, 4);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn test_handle_sync_rejects_stale_sync_when_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = new_sync_test_worker(dir.path().to_path_buf(), 10, 11);
+        worker.set_buf(vec![0; 8]);
+        worker.healthy.set_healthy();
+
+        match worker.handle_sync(10, 4) {
+            Err(Error::Other(msg)) => assert!(msg.contains("handle_sync for early data")),
+            res => panic!("expected early data error, got {:?}", res),
+        }
     }
 
     fn new_test_prepared_snapshot() -> PreparedSnapshot {
