@@ -145,6 +145,22 @@ pub struct MemoryReservation {
 }
 
 impl MemoryReservation {
+    /// Transfers part of this reservation to an independent owner without
+    /// changing either ledger counter.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` exceeds this reservation.
+    pub fn split(&mut self, bytes: usize) -> Self {
+        assert!(bytes <= self.bytes);
+        self.bytes -= bytes;
+        Self {
+            budget: self.budget.clone(),
+            keyspace: self.keyspace,
+            bytes,
+        }
+    }
+
     /// Reserves additional bytes before allocation. Failure preserves the
     /// existing reservation and all ledger counters.
     pub fn try_grow(&mut self, additional: usize) -> Result<(), MemoryBudgetExceeded> {
@@ -249,6 +265,29 @@ mod tests {
     use std::{sync::Barrier, thread};
 
     use super::*;
+
+    #[test]
+    fn test_split_preserves_charge_until_both_owners_release() {
+        let budget = MemoryBudget::new(100, 80, 40);
+        let mut original = budget.try_reserve(Some(0), 70).unwrap();
+        let mut child = original.split(30);
+        assert_eq!(original.bytes(), 40);
+        assert_eq!(child.bytes(), 30);
+        assert_eq!(budget.in_use(), 70);
+        assert_eq!(budget.keyspace_in_use(0), 70);
+        drop(original.split(0));
+        assert_eq!(budget.in_use(), 70);
+        child.try_reassign_keyspace(1).unwrap();
+        assert_eq!(budget.keyspace_in_use(0), 40);
+        assert_eq!(budget.keyspace_in_use(1), 30);
+        drop(original);
+        assert_eq!(budget.in_use(), 30);
+        let last = child.split(30);
+        drop(child);
+        assert_eq!(budget.in_use(), 30);
+        drop(last);
+        assert_eq!(budget.in_use(), 0);
+    }
 
     #[test]
     fn test_concurrent_reservations_obey_both_limits_and_refund() {
