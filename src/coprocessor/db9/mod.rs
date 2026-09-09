@@ -56,7 +56,7 @@ pub(in crate::coprocessor::db9) use tests::{
 use self::functions::*;
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result, dag::TikvStorage,
+        Error, HandlerOutput, ReqContext, RequestHandler, Result, dag::TikvStorage,
         metrics::COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED,
     },
     storage::{Snapshot, Statistics, Store, config::ReadRescheduleOptions, txn::CloudStore},
@@ -5275,12 +5275,12 @@ impl<S: Snapshot, A> RequestHandler for Db9DagHandler<S, A>
 where
     A: RegionStorageAccessor<Storage = CloudStore<S>> + Send + Sync,
 {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let begin = Instant::now();
         let result = self.handle_request_inner().await;
         self.exec_stats.process_nanos = begin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-        result
+        result.map(HandlerOutput::ready_traced)
     }
 
     async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
