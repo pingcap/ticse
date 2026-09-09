@@ -22,8 +22,9 @@ use tikv_util::config::ReadableDuration;
 use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
-    CloudTestSuiteBuilder, TestSuite, configure_for_lease_read_cfg, get_ready_region,
-    get_stable_region_and_leader, new_event_feed, new_event_feed_v2, subscribe_until_initialized,
+    CloudTestSuiteBuilder, TestSuite, configure_for_causal_ts, configure_for_lease_read_cfg,
+    get_ready_region, get_stable_region_and_leader, new_event_feed, new_event_feed_v2,
+    subscribe_until_initialized,
 };
 
 fn assert_same_peer_identity(actual: &kvproto::metapb::Peer, expected: &kvproto::metapb::Peer) {
@@ -1956,6 +1957,7 @@ fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
     m1.key = k1.clone();
     m1.value = vec![b'x'; 16];
     suite.must_kv_prewrite(region_id, vec![m1], k1.clone(), start_ts.into());
+    suite.flush_causal_timestamp_for_region(region_id);
 
     // Wait until resolved_ts is blocked by the prewrite lock.
     loop {
@@ -2483,6 +2485,7 @@ fn test_cdc_partial_subscription() {
         .num_nodes(1)
         .cfg_fun(|_id, cfg| {
             configure_for_lease_read_cfg(cfg, Some(100), Some(10));
+            configure_for_causal_ts(cfg, "42h", 1);
         })
         .after_cluster_bootstrapped(|cluster| {
             cluster.get_pd_client().disable_default_operator();
@@ -2534,6 +2537,7 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
         .num_nodes(1)
         .cfg_fun(|_id, cfg| {
             configure_for_lease_read_cfg(cfg, Some(100), Some(10));
+            configure_for_causal_ts(cfg, "42h", 1);
         })
         .presplit_magic_keyspace()
         .after_cluster_bootstrapped(|cluster| {
@@ -2581,6 +2585,7 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
     }
 
     suite.must_kv_rollback(rid, vec![k.clone()], start_tso);
+    suite.flush_causal_timestamp_for_region(rid);
 
     // We can't receive the prewrite because it's with a txn_source,
     // but we can receive the rollback.
@@ -2612,6 +2617,7 @@ fn test_cdc_pessimistic_lock_unlock() {
         .num_nodes(1)
         .cfg_fun(|_id, cfg| {
             configure_for_lease_read_cfg(cfg, Some(100), Some(10));
+            configure_for_causal_ts(cfg, "42h", 1);
         })
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
