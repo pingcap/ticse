@@ -33,6 +33,8 @@ fn main() {
     tikv_util::metrics::monitor_process()
         .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
     tikv_util::metrics::warn_if_kernel_metrics_disabled();
+    tikv_util::metrics::monitor_threads("tikv_worker")
+        .unwrap_or_else(|e| panic!("failed to start thread monitor: {}", e));
     tikv_util::set_panic_hook(false, "/tmp");
     CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
     let matches = App::new("tikv-worker")

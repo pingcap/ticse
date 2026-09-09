@@ -6,6 +6,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
 use cloud_encryption::encryption_state_from_meta_bytes;
+use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -179,6 +180,11 @@ impl Engine {
         if force {
             mem_table.set_force_switch();
         }
+
+        // This is the single transition from writable to immutable. Crossbeam
+        // flush iterators rely on the permanent seal to borrow version nodes;
+        // Arena treats it as a no-op.
+        mem_table.seal();
 
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
@@ -391,7 +397,14 @@ impl Engine {
 
         let txn_file = wb.take_prepared_txn_file().unwrap_or_else(|| {
             self.txn_chunk_mgr
-                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_state)
+                .load_txn_file_from_ref(
+                    shard.id,
+                    shard.ver,
+                    &txn_file_ref,
+                    true,
+                    encryption_state,
+                    IoType::ForegroundWrite,
+                )
                 .unwrap()
         });
 
@@ -490,7 +503,7 @@ impl Engine {
         );
 
         if !shard.get_initial_flushed() {
-            self.load_unloaded_tables(shard.id, shard.ver, false)?;
+            self.load_unloaded_tables(shard.id, shard.ver, false, IoType::Import)?;
         }
         self.switch_mem_table(shard, snap_ver, false, write_seq);
         self.set_shard_active(shard.id, true);

@@ -21,7 +21,10 @@ use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
-use tikv_util::Either;
+use tikv_util::{
+    Either,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -69,8 +72,10 @@ pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
         "threshold" => threshold,
     );
     let mut err = errorpb::Error::default();
-    err.mut_server_is_busy()
-        .set_reason(TXN_FILE_LOCK_LIMIT_REACHED_REASON.to_owned());
+    err.set_server_is_busy(new_server_is_busy(
+        ServerIsBusyType::TxnFile,
+        TXN_FILE_LOCK_LIMIT_REACHED_REASON,
+    ));
     Some(kv::ErrorInner::Request(err).into())
 }
 
@@ -1866,7 +1871,7 @@ mod tests {
     use bytes::Bytes;
     use collections::HashMap;
     use kvengine::{
-        EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
+        EncryptionState, GLOBAL_SHARD_END_KEY, IoType, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
@@ -1940,7 +1945,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
         chunk_id
     }

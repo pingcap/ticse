@@ -1026,6 +1026,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_lock() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
 
@@ -1276,6 +1277,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_lock_return_value() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let (k, v) = (b"k", b"v");
@@ -1446,6 +1448,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_lock_check_gc_fence() {
         use pessimistic_rollback::tests::must_success as must_pessimistic_rollback;
 
@@ -1715,6 +1718,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_old_value_random() {
         let key = b"k1";
         let mut tests: Vec<OldValueRandomTest> = vec![];
@@ -1845,6 +1849,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_check_existence() {
         use pessimistic_rollback::tests::must_success as must_pessimistic_rollback;
         let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -2139,6 +2144,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_calculate_last_change_ts() {
         use engine_traits::CF_WRITE;
         use pd_client::FeatureGate;

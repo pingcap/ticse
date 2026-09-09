@@ -125,9 +125,18 @@ async fn test_large_value_survives_memtable_flush() {
     let initial_mem_table_count = engine.get_shard_stat(1).mem_table_count;
     let key = b"large-value";
     let value = vec![b'x'; OLD_ARENA_LIMIT + 1];
+    let versioned_key = b"versioned-value";
+    let deleted_key = b"deleted-value";
 
     let mut batch = WriteBatch::new(1);
     batch.put(WRITE_CF, key, &value, 0, &[], 1);
+    batch.put(WRITE_CF, versioned_key, b"version-1", 0, &[], 1);
+    batch.put(WRITE_CF, deleted_key, b"before-delete", 0, &[], 1);
+    write_data(batch, &applier_tx);
+
+    let mut batch = WriteBatch::new(1);
+    batch.put(WRITE_CF, versioned_key, b"version-2", 0, &[], 2);
+    batch.put(WRITE_CF, deleted_key, &[], BIT_DELETE, &[], 2);
     write_data(batch, &applier_tx);
 
     let shard = engine.get_shard(1).unwrap();
@@ -154,6 +163,14 @@ async fn test_large_value_survives_memtable_flush() {
     let snap = shard.new_snap_access();
     let item = snap.get(WRITE_CF, key, u64::MAX).await;
     assert_eq!(item.get_value(), value);
+    let item = snap.get(WRITE_CF, versioned_key, 1).await;
+    assert_eq!(item.get_value(), b"version-1");
+    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).await;
+    assert_eq!(item.get_value(), b"version-2");
+    let item = snap.get(WRITE_CF, deleted_key, 1).await;
+    assert_eq!(item.get_value(), b"before-delete");
+    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).await;
+    assert!(item.is_deleted());
 }
 
 #[test]
@@ -1185,7 +1202,7 @@ fn test_lock_cf_repeatable_read() {
         wb.set_property(TXN_FILE_REF, &txn_file_refs);
         engine
             .txn_chunk_mgr
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
         write_data(wb, &applier_tx)
     } + base_ver;

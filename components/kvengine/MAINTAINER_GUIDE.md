@@ -363,13 +363,21 @@ Memtable storage invariants:
 - Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
   above 16 MiB are accepted only when the Crossbeam backend is enabled.
 - In the Crossbeam backend, versions for one key form an immutable newest-first
-  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
-  allocations stay stable.
+  chain. Its atomic pointer owns the published head's `Arc`; each replacement
+  owns the preceding head before publication. This keeps reads lock-free without
+  `ArcSwap`'s deferred-reference cleanup on the serialized writer. `store_head`
+  must remain protected by the per-skiplist write mutex, and readers must acquire
+  an owning `Arc` through `load_head`.
 - Crossbeam writes to one skiplist are serialized; reads and iterators remain
   concurrent. Point reads and iterators own the value nodes backing their raw
   `Value` views, so a removed chain can be reclaimed after its active readers
   release it. Uniquely owned version tails are detached iteratively during
   destruction to avoid recursive drops for hot keys with deep version chains.
+- Leaving the writable slot permanently seals every CF in a memtable
+  generation under the existing Crossbeam writer locks. Production flush uses
+  a dedicated forward iterator that borrows map entries and immutable version
+  nodes without per-key or per-version `Arc` operations. The normal concurrent
+  iterator remains owning, and writing a sealed Crossbeam memtable is a bug.
 - The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
   Its wrapper owns the same skiplist and explicitly drops the entry first. Its
   `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
@@ -715,6 +723,11 @@ Why:
 - When prepared, the ChangeSet contains actual table objects.
 - PrepareType can limit loading to row or columnar files.
 - Table filters can skip files during restore or partial recovery.
+- `PrepareOpts::io_type` defaults to `Other` and is passed explicitly through
+  asynchronous table, schema, and transaction-chunk loading. It labels
+  remote-read metrics and synchronous local OS I/O; rate-limiter scheduling
+  remains unchanged.
+- Thread-local I/O guards stay within the synchronous I/O scope.
 
 Why:
 
@@ -1116,16 +1129,16 @@ Why:
     tracked layout; an untracked index is not executable.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
   - New tracked indexes choose their field layout when tracked metadata is first
-    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
-    keeps the legacy single-field `"body"` layout for rolling-upgrade
-    compatibility. `false` records
-    `FtsFieldLayoutIndexFieldOrdinalString` with complete
-    `FullTextIndexFieldDef` entries in `FullTextIndexDef.index_fields` order.
-    This switch is online configurable because it only affects future
-    tracked-index metadata.
+    built from `FullTextIndexDef.initial_field_layout`. Schema conversion marks
+    TiDB's legacy `parser_type`-only definitions as
+    `FtsFieldLayoutLegacyBody`, while definitions with canonical
+    `index_fields` use `FtsFieldLayoutIndexFieldOrdinalString`, including a
+    single column with one parser. Both forms keep normalized
+    `FullTextIndexFieldDef` entries. Old schema files without an initial layout
+    safely default to legacy.
   - After tracked metadata is written, that recorded layout becomes the source
-    of truth for both read and write paths. Changing the config later only
-    affects future tracked indexes.
+    of truth for both read and write paths; the schema's initial layout no
+    longer affects that index.
   - Legacy tracked metadata may contain only the physical `"body"` layout and
     omit index-field definitions. Match-expression reads hydrate that missing
     logical field definition from the current table schema before resolving
@@ -1374,10 +1387,31 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- IA cache cap updates refresh the small/main queue max caps. Static live caps
-  change immediately. Dynamic cap reductions immediately clamp the current
-  live caps and schedule a queue trim; increases take effect on the next
-  total-data-size notification.
+- `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
+  periodic IA data-size reports derive the main target from data size and
+  `cache-cap-to-total-data-size-ratio`, then scale the small target
+  proportionally. When disabled, reports ignore data size and ratio and use the
+  configured memory and disk capacities as the queue targets. Cloud worker does
+  not run the reporting task and therefore keeps its fixed startup caps.
+- Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
+  `cache-capacity-shrink-step` updates publish one immutable desired
+  configuration snapshot. They do not immediately change live queue caps,
+  grow memory admission, schedule a trim, or persist the IA manifest. The
+  periodic data-size reporter loads one complete snapshot and is the sole
+  runtime writer that performs those effects. Multiple updates before a report
+  coalesce into the latest snapshot without a capacity-state mutex.
+- Capacity growth reaches the latest target in one report. Capacity shrink
+  moves the main live cap toward the latest target by at most
+  `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
+  queue uses the same step scaled by the configured small/main maximum-cap
+  ratio, with a one-segment minimum so it always makes progress. Repeated
+  reports converge to the latest target and each intermediate live-cap change
+  bounds the work submitted by the existing full trim.
+- The ratio-derived main queue target is rounded down to a `1 GiB` boundary
+  before the existing segment-count floor and disk-cap ceiling are applied.
+  Startup and online updates both reject non-finite or negative ratios. Online
+  ratio updates are retained but remain inert while `dynamic-capacity` is
+  disabled.
 - Online memory-cap updates must be at least `64 * segment-size`, matching the
   dynamic small-queue floor. Startup keeps the existing behavior, and a
   disk-only update does not revalidate an unchanged memory cap.
@@ -1385,16 +1419,16 @@ Why:
   disabled IA manager.
 - A new remote segment larger than the live small queue is rejected before
   its remote read starts. A read that already passed this check is allowed to
-  finish across an online shrink; S3-FIFO then trims it against the new live
-  cap. Existing and restart-restored main-store segments remain readable and
-  are governed by normal main-queue trimming.
+  finish across an applied online shrink; S3-FIFO then trims it against the new
+  live cap. Existing and restart-restored main-store segments remain readable
+  and are governed by normal main-queue trimming.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
   loading and trigger eviction even when the small queue is full. Admission
-  grows with online memory-cap increases but remains at its high-water mark
-  after decreases; active S3-FIFO trimming enforces the lower live cache cap
-  without revoking in-use permits.
+  grows when the periodic reporter applies a memory-cap increase but remains
+  at its high-water mark after decreases; active S3-FIFO trimming enforces the
+  lower live cache cap without revoking in-use permits.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1458,11 +1492,24 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
+- rfstore fail-fast tracks local-disk forward progress per registered local dir,
+  not as one global kvengine signal.
+- Only local temp-file publish completions are allowed to feed that signal
+  today, including `LocalFs::create` and temp-file publish flows used by
+  prepare and IA helpers after `rename`.
+- Publish progress from subdirectories is attributed to the longest registered
+  local-dir ancestor, so IA paths under `<local_dir>/ia/...` still refresh the
+  correct local-dir signal without masking sibling local dirs.
+- The signal intentionally represents "same-dir kvengine local temp-file
+  publish is still making forward progress", not "foreground WriteBatch apply
+  succeeded".
 
 Why:
 
 - Distribution across dirs reduces single-disk contention;
 - File locking avoids destructive concurrent usage.
+- Per-dir progress avoids letting writes on one mounted disk mask a hang on a
+  different kvengine-mounted disk.
 
 ### 24.3 File Caches
 
