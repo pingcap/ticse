@@ -8,8 +8,10 @@ extern crate slog_global;
 
 mod gcs;
 mod kms;
+mod oauth;
 pub use gcs::{Config, GcsS3CredentialsProvider, GcsStorage};
 pub use kms::{GcpKmsError, decrypt_master_key};
+pub use oauth::{DefaultAccessTokenProvider, ProvideGcpAccessToken};
 
 pub mod utils {
     use std::future::Future;

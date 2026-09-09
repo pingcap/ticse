@@ -19,6 +19,14 @@ pub struct Config {
 
     pub s3_secret_key: String,
 
+    /// How to authenticate to GCS: "hmac" mints an HMAC key and keeps using
+    /// SigV4, "oauth" sends the caller's own Google access token as a bearer
+    /// token and signs nothing.
+    ///
+    /// Empty means "hmac", so existing deployments are unaffected. Prefer
+    /// "oauth": GCS allows ten HMAC keys per service account and every process,
+    /// replica and restart mints another one without removing it.
+    pub gcs_auth_mode: String,
     pub gcs_project_id: String,
 
     pub gcs_service_account_email: String,
@@ -56,6 +64,7 @@ impl Default for Config {
             s3_endpoint: "".to_string(),
             s3_key_id: "".to_string(),
             s3_secret_key: "".to_string(),
+            gcs_auth_mode: "".to_string(),
             gcs_project_id: "".to_string(),
             gcs_service_account_email: "".to_string(),
             s3_bucket: "".to_string(),
@@ -97,6 +106,7 @@ impl Config {
         Self::env_or_default("DFS_PREFIX", &mut self.prefix);
         Self::env_or_default("DFS_S3_KEY_ID", &mut self.s3_key_id);
         Self::env_or_default("DFS_S3_SECRET_KEY", &mut self.s3_secret_key);
+        Self::env_or_default("DFS_GCS_AUTH_MODE", &mut self.gcs_auth_mode);
         Self::env_or_default("DFS_GCS_PROJECT_ID", &mut self.gcs_project_id);
         Self::env_or_default(
             "DFS_GCS_SERVICE_ACCOUNT_EMAIL",
