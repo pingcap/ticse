@@ -12,6 +12,7 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
+use causal_ts::CausalTsProviderImpl;
 use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
@@ -1455,6 +1456,13 @@ impl ServerCluster {
         if let Err(e) = fs::remove_file(&path) {
             warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
         }
+    }
+
+    pub fn get_causal_ts_provider(&self, store_id: u64) -> Option<&Arc<CausalTsProviderImpl>> {
+        self.servers
+            .values()
+            .find(|s| s.get_store_id() == store_id)
+            .and_then(|s| s.get_causal_ts_provider())
     }
 }
 

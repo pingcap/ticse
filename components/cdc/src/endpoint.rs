@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
 use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
@@ -462,6 +463,8 @@ pub struct Endpoint<T, S> {
 
     old_value_cache: OldValueCache,
 
+    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+
     // Metrics and logging.
     current_ts: TimeStamp,
     min_resolved_ts: TimeStamp,
@@ -485,6 +488,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         env: Arc<Environment>,
         security_mgr: Arc<SecurityManager>,
         sink_memory_quota: Arc<MemoryQuota>,
+        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
         local_file_gc_lifetime: Duration,
     ) -> Endpoint<T, S> {
         let workers = Builder::new_multi_thread()
@@ -563,6 +567,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             sink_memory_quota,
 
             old_value_cache,
+            causal_ts_provider,
+
             current_ts: TimeStamp::zero(),
             min_resolved_ts: TimeStamp::max(),
             min_ts_region_id: 0,
@@ -1049,6 +1055,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let regions: Vec<u64> = self.capture_regions.keys().copied().collect();
         let cm: ConcurrencyManager = self.concurrency_manager.clone();
         let hibernate_regions_compatible = self.config.hibernate_regions_compatible;
+        let causal_ts_provider = self.causal_ts_provider.clone();
         // We use channel to deliver leader_resolver in async block.
         let (leader_resolver_tx, leader_resolver_rx) = bounded(1);
         let advance_ts_interval = self.resolved_ts_config.advance_ts_interval.0;
@@ -1056,7 +1063,15 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = pd_client.get_tso().await.unwrap_or_default();
+            let min_ts_pd = match causal_ts_provider {
+                // TiKV API v2 is enabled when causal_ts_provider is Some.
+                // In this scenario, get TSO from causal_ts_provider to make sure that
+                // RawKV write requests will get larger TSO after this point.
+                // RawKV CDC's resolved_ts is guaranteed by ConcurrencyManager::global_min_lock_ts,
+                // which lock flying keys's ts in raw put and delete interfaces in `Storage`.
+                Some(provider) => provider.async_get_ts().await.unwrap_or_default(),
+                None => pd_client.get_tso().await.unwrap_or_default(),
+            };
             let mut min_ts = min_ts_pd;
 
             // Sync with concurrency manager so that it can work correctly when
@@ -1412,19 +1427,14 @@ pub mod tests {
         engine: Option<RocksEngine>,
         api_version: ApiVersion,
     ) -> TestEndpointSuite {
-        mock_endpoint_with_pd_client(
-            cfg,
-            engine,
-            api_version,
-            Arc::new(TestPdClient::new(0, true)),
-        )
+        mock_endpoint_with_ts_provider(cfg, engine, api_version, None)
     }
 
-    fn mock_endpoint_with_pd_client(
+    fn mock_endpoint_with_ts_provider(
         cfg: &CdcConfig,
         _engine: Option<RocksEngine>,
         api_version: ApiVersion,
-        pd_client: Arc<TestPdClient>,
+        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
         let (raft_tx, raft_rx) = tikv_util::mpsc::unbounded();
@@ -1434,6 +1444,7 @@ pub mod tests {
         let mut store_meta = StoreMeta::new(0);
         store_meta.store_id = Some(1);
 
+        let pd_client = Arc::new(TestPdClient::new(0, true));
         let env = Arc::new(Environment::new(1));
         let region_read_progress = store_meta.region_read_progress.clone();
         let security_mgr = Arc::new(SecurityManager::default());
@@ -1463,6 +1474,7 @@ pub mod tests {
             env,
             security_mgr,
             memory_quota,
+            causal_ts_provider,
             rfstore::store::Config::default().local_file_gc_timeout.0,
         );
 
@@ -1913,16 +1925,17 @@ pub mod tests {
     }
 
     #[test]
-    fn test_min_ts_uses_pd_tso() {
+    fn test_raw_causal_min_ts() {
         let sleep_interval = Duration::from_secs(1);
         let cfg = CdcConfig {
             min_ts_interval: ReadableDuration(sleep_interval),
             ..Default::default()
         };
-        let pd_client = Arc::new(TestPdClient::new(0, true));
-        pd_client.set_tso(TimeStamp::compose(1 << 45, 0));
-        let start_ts = block_on(pd_client.get_tso()).unwrap();
-        let mut suite = mock_endpoint_with_pd_client(&cfg, None, ApiVersion::V2, pd_client.clone());
+        let ts_provider: Arc<CausalTsProviderImpl> =
+            Arc::new(causal_ts::tests::TestProvider::default().into());
+        let start_ts = block_on(ts_provider.async_get_ts()).unwrap();
+        let mut suite =
+            mock_endpoint_with_ts_provider(&cfg, None, ApiVersion::V2, Some(ts_provider.clone()));
         let leader_resolver = suite.leader_resolver.take().unwrap();
         suite.run(Task::RegisterMinTsEvent {
             leader_resolver,
@@ -1933,7 +1946,7 @@ pub mod tests {
             .recv_timeout(Duration::from_millis(1500))
             .unwrap()
             .unwrap();
-        let end_ts = block_on(pd_client.get_tso()).unwrap();
+        let end_ts = block_on(ts_provider.async_get_ts()).unwrap();
         assert!(end_ts.into_inner() > start_ts.next().into_inner()); // may trigger more than once.
     }
 
