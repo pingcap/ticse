@@ -62,6 +62,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tokio_util::context::TokioContext;
 
 use crate::{
     alloc_node_id_vec,
@@ -1218,14 +1219,14 @@ impl ServerCluster {
             ),
         };
 
-        let _enter = self.get_dfs().unwrap().get_runtime().enter();
+        let runtime = self.get_dfs().unwrap().get_runtime().handle().clone();
 
         let pd_client = self.get_pure_pd_client();
         let stores = pd_client.get_all_stores(true).unwrap();
         let mut handles = vec![];
         for store in stores {
             let security_mgr = self.security_mgr.clone();
-            handles.push(tokio::spawn(Self::request_major_compaction_on_store(
+            handles.push(runtime.spawn(Self::request_major_compaction_on_store(
                 security_mgr,
                 store,
                 query.clone(),
@@ -1328,22 +1329,28 @@ impl ServerCluster {
             let schema_file_id = pd_client.alloc_id().unwrap();
 
             let fs = self.get_dfs().unwrap();
-            let _enter = fs.get_runtime().enter();
-            fs.create(
-                schema_file_id,
-                schema_data.clone(),
-                dfs::Options::default().with_type(FileType::Schema),
+            let runtime = fs.get_runtime().handle().clone();
+            TokioContext::new(
+                fs.create(
+                    schema_file_id,
+                    schema_data.clone(),
+                    dfs::Options::default().with_type(FileType::Schema),
+                ),
+                runtime.clone(),
             )
             .await
             .unwrap();
             let schema_file =
                 SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
             let stores = pd_client.get_all_stores(true).unwrap();
-            broadcast_schema_file_request_and_check(
-                &stores,
-                keyspace_id,
-                &schema_file,
-                Duration::from_secs(30),
+            TokioContext::new(
+                broadcast_schema_file_request_and_check(
+                    &stores,
+                    keyspace_id,
+                    &schema_file,
+                    Duration::from_secs(30),
+                ),
+                runtime,
             )
             .await;
         }

@@ -31,7 +31,7 @@ macro_rules! box_join_err {
     ($expr:expr) => {{
         match $expr {
             Ok(r) => Ok(r),
-            Err(e) if e.is_panic() => panic!("task panic: {}", e),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => Err($crate::box_err!(e)),
         }
     }};

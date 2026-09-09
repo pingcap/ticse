@@ -45,8 +45,6 @@ fn test_point_get(#[case] enable_ia: bool) {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
-    let _enter = dag_test.enter_runtime();
-
     let muts = write_rows(&mut dag_test, 1000, 4000);
 
     if enable_ia {

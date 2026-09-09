@@ -11,6 +11,7 @@ use kvengine::table::search;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use security::{RestfulClient, SecurityManager};
+use tokio_util::context::TokioContext;
 
 use crate::util::{DEFAULT_INNER_KEY_OFFSET, Mutation};
 
@@ -110,8 +111,11 @@ impl TxnFileHelper {
 
         let path = format!("txn_chunk?keyspace_id={keyspace_id}");
         let data = buf.freeze();
-        let _enter = self.runtime.enter(); // For hyper.
-        let resp = self.cli.request(path, Method::POST, Some(data)).await?;
+        let resp = TokioContext::new(
+            self.cli.request(path, Method::POST, Some(data)),
+            self.runtime.clone(), // For hyper.
+        )
+        .await?;
         let resp: CreateTxnChunkResp = serde_json::from_slice(&resp)?;
         Ok(resp.chunk_id)
     }

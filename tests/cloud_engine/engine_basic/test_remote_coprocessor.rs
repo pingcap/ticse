@@ -280,8 +280,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
-    let _enter = dag_test.enter_runtime();
-
     let mut rows = write_rows(&mut dag_test, 1, 7, false);
     rows.append(&mut write_rows(&mut dag_test, 11, 17, use_txn_file));
     rows.append(&mut write_rows(&mut dag_test, 21, 27, false));
@@ -2584,10 +2582,6 @@ impl<'a> DagTest<'a> {
             mem_limiter,
             max_handle_duration: Duration::from_secs(1),
         }
-    }
-
-    pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
-        self.ctx.rt.enter()
     }
 
     pub fn get_ts(&self) -> txn_types::TimeStamp {

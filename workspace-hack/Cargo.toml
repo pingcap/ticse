@@ -81,7 +81,7 @@ tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unpref
 time = { version = "0.3", features = ["local-offset", "macros", "serde-well-known"] }
 tokio = { version = "1", features = ["full", "stats"] }
 tokio-stream = { version = "0.1", features = ["fs"] }
-tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
+tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt", "time"] }
 tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "timeout", "util"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
@@ -164,7 +164,7 @@ tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unpref
 time = { version = "0.3", features = ["local-offset", "macros", "serde-well-known"] }
 tokio = { version = "1", features = ["full", "stats"] }
 tokio-stream = { version = "0.1", features = ["fs"] }
-tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
+tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt", "time"] }
 tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "timeout", "util"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }

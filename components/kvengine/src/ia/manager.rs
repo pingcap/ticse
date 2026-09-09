@@ -2,6 +2,7 @@
 
 use std::{
     convert::TryFrom,
+    future::Future,
     io::{Read, Write},
     ops,
     ops::Deref,
@@ -22,7 +23,10 @@ use tikv_util::{
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
 use tracker::with_tls_tracker;
 
 use crate::{
@@ -373,8 +377,13 @@ pub struct IaManagerCore {
 }
 
 impl IaManagerCore {
-    pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
-        self.runtime.enter()
+    /// Spawns a task on the runtime that owns IA work.
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.runtime.spawn(future)
     }
 
     pub(crate) fn runtime_handle(&self) -> WorkerPoolHandle {

@@ -48,7 +48,7 @@ use tidb_query_datatype::{
     },
 };
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, retry::sleep_async,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try_join, retry::sleep_async,
     sys::thread::ThreadBuildWrapper, time::Instant,
 };
 use tokio::sync::mpsc;
@@ -7908,10 +7908,14 @@ async fn build_vector_index_file(
 ) -> Result<VectorIndexFile> {
     let buf = vec_builder.build()?;
     let file_id = id_allocator.alloc_id().await?;
-    let fs = &ctx.dfs;
-    let _enter = fs.get_runtime().enter();
-    fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
-        .await?;
+    let fs = ctx.dfs.clone();
+    let opts = opts.with_type(FileType::VectorIndex);
+    let runtime = fs.get_runtime().handle().clone();
+    box_try_join!(
+        runtime
+            .spawn(async move { fs.create(file_id, buf.into(), opts).await })
+            .await
+    )?;
     let vec_idx_file = new_vector_index_file_pb(
         file_id,
         update_vec_idx.snap_version,
