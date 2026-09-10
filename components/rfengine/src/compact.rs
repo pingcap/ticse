@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use file_system::IoRateLimiter;
+use file_system::{IoRateLimiter, IoType};
 use rfenginepb::{PeerMeta, RaftLogFile};
 use tikv_util::{
     sys::SysQuota,
@@ -246,6 +246,7 @@ fn write_raft_log_file(
             &mut file,
             &buf,
             rate_limiter,
+            IoType::Compaction,
             WRITE_RLOG_BATCH_SIZE,
         )?;
         let remained_size = buf.len() - synced_size;
@@ -306,11 +307,8 @@ pub(crate) fn write_raft_log_files(
             break;
         }
         if count == 0 {
-            // If even one entry would exceeds `rlog_file_size`,
-            // allow at least one raft log. In practice this case
-            // should not occur, since a raft entry is capped by
-            // `raft_entry_max_size` (default 8MB) and the
-            // configured `rlog_file_size` should be >= 16MB.
+            // A legal Raft entry may exceed the target `rlog_file_size`.
+            // Write it alone in an oversized rlog file.
             count = 1;
         }
         res.push(write_raft_log_file(
@@ -341,7 +339,7 @@ mod tests {
     fn test_compact_epoch_with_empty_batches() {
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(1);
 
         let result = pool
@@ -365,7 +363,7 @@ mod tests {
         init_logger();
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);
@@ -398,7 +396,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing_dir = dir.path().join("missing");
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);

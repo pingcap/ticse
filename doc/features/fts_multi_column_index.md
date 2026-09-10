@@ -170,17 +170,26 @@ deterministic multi-field naming scheme.
 
 ### Query validation
 
-`wrap_fts_pb` should validate that:
+`Query::validate_info` validates the request-level invariants before any shard
+reader is created. `Query::new_with_index_layout`, the only `Query`
+constructor, also calls it so construction cannot bypass these checks:
 
+- the query type is supported,
 - the query has an `index_id`,
-- the query columns are non-empty,
-- the tracked index meta exists for indexed reads,
-- the query column IDs match the tracked index meta column IDs in order,
-- the tracked index meta is compatible with the latest schema definition.
+- a legacy `query_text` request has exactly one string-like column with a
+  column ID.
 
-If tracked metadata and logical schema disagree, the system should not silently
-continue on indexed files. It should treat the tracked files as stale and force
-rebuild or fallback behavior, depending on the code path.
+Match-expression requests identify source fields through
+`match_expr.fields[].col_id` and may leave the legacy `FtsQueryInfo.columns`
+field empty. Those field references are validated against the tracked physical
+index metadata when the complete query is constructed.
+
+After selecting a shard, `SnapAccessCore::new_fts_reader` requires its tracked
+index layout and calls `Query::new_with_index_layout` to bind the request to the
+persisted physical fields. A missing or incompatible tracked layout is an error
+for both indexed and brute-force execution. There is no unresolved `Query`
+state: construction produces the executable Tantivy query, physical schema,
+tokenizers, and source-column bindings together.
 
 ### Indexed query construction
 
@@ -490,7 +499,7 @@ names, starting with `NoScore` support.
 2. Populate all mapped fields in one Tantivy document per row.
 3. Update indexed query construction to OR terms across mapped fields.
 4. Update fallback readers to read and match across all indexed columns.
-5. Validate that query columns match tracked metadata.
+5. Validate that query field references match tracked metadata.
 
 #### Files
 

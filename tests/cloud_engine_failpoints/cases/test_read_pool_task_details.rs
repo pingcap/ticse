@@ -445,7 +445,13 @@ fn test_read_pool_task_details_match_their_requests() {
         config.server.enable_request_batch = true;
     });
     let mut client = cluster.new_client();
+    // Consume the startup window in which the peer can reject its first read
+    // with `StaleCommand` because it has not applied to the current term yet.
     let read_ts = client.get_ts();
+    let readiness_key = test_key(b"read-pool-task-details/readiness");
+    client
+        .get_key_version(&readiness_key, read_ts.into_inner())
+        .unwrap();
 
     // Verify every non-batch RPC whose response already carries ExecDetailsV2.
     let get_spawn_id = 1001;
@@ -637,6 +643,12 @@ fn test_read_pool_task_details_match_their_requests() {
     cluster.wait_keys_split(ranges[0].get_start(), ranges[1].get_start());
     client.split(ranges[2].get_start());
     cluster.wait_keys_split(ranges[1].get_start(), ranges[2].get_start());
+    // Fence the post-split stale-command window before sending raw child tasks.
+    for range in &ranges {
+        client
+            .get_key_version(range.get_start(), read_ts.into_inner())
+            .unwrap();
+    }
 
     // Analyze has its own coprocessor handler but is scheduled by the same read
     // pool as DAG requests.

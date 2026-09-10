@@ -21,6 +21,7 @@ use schema::schema::StorageClass;
 use crate::{
     FileMeta, IoContext, dfs,
     dfs::{Dfs, FileType},
+    disk_sync_progress::record_local_dir_sync_success,
     ia::{
         manager::{IaManager, ReadAt},
         types::{
@@ -145,9 +146,14 @@ impl IaFile {
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.meta_offset() as u64;
+        let table_size = table_meta_off
+            .checked_add(meta_size)
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or(Error::InvalidFileSize)?;
+        footer.validate_offsets(table_size)?;
         let mut f = Self {
             id,
-            size: table_meta_off + meta_size,
+            size: table_size as u64,
             ftype: FileType::Sst,
             table_meta_off,
             segment_offsets: vec![],
@@ -567,6 +573,9 @@ impl IaFile {
         f.write_all(data).table_ctx(file_id, "write_tmp")?;
         f.sync_data().table_ctx(file_id, "sync_tmp")?;
         fs::rename(&tmp_path, local_path).table_ctx(file_id, "rename")?;
+        if let Some(local_dir) = local_path.parent() {
+            record_local_dir_sync_success(local_dir);
+        }
         Ok(())
     }
 

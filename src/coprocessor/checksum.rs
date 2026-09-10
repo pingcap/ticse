@@ -13,7 +13,6 @@ use tidb_query_common::storage::{
     Range,
     scanner::{RangesScanner, RangesScannerOptions},
 };
-use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::time::Instant;
 use tipb::{ChecksumAlgorithm, ChecksumRequest, ChecksumResponse};
 
@@ -60,7 +59,7 @@ impl<S: Snapshot> ChecksumContext<S> {
                     );
                     kv_ranges.push(kv_range)
                 }
-                let (key, req_body) = encode_remote_request_body(
+                let (key, req_body, _) = encode_remote_request_body(
                     &remote_req.cop_req,
                     kv_ranges.as_slice(),
                     start_ts,
@@ -75,6 +74,7 @@ impl<S: Snapshot> ChecksumContext<S> {
             start_ts,
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
+            false,
         )
         .with_read_reschedule_options(read_reschedule_options);
         info!("checksum ranges"; "ranges" => ?ranges);
@@ -86,7 +86,8 @@ impl<S: Snapshot> ChecksumContext<S> {
                 .collect(),
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: read_reschedule_options.range_scan_reschedule_check_keys,
+            load_commit_ts: false,
+            reschedule: read_reschedule_options.range_scan(),
         });
         Ok(Self {
             req,
@@ -138,7 +139,7 @@ impl<S: Snapshot> ChecksumContext<S> {
 
 #[async_trait]
 impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
         let active = self
             .remote_ctx
@@ -172,13 +173,13 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
                 if is_remote {
                     self.remote_exec_details = resp.exec_details_v2.take();
                 }
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(Error::Other(e)) => {
                 error!("checksum other failed, {} error {}", tag, e,);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
                 error!("checksum failed, {} error {:?}", tag, e,);

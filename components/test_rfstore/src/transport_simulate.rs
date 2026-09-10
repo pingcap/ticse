@@ -247,6 +247,10 @@ impl<C: RaftStoreRouter> RaftStoreRouter for SimulateTransport<C> {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         self.ch.significant_send(region_id, msg)
     }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        self.ch.broadcast_unreachable(store_id)
+    }
 }
 
 pub fn spawn_recv_filter(recv: RaftRouterReceiver, filters: SharedFilters) -> RaftRouterReceiver {

@@ -37,6 +37,7 @@ pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
 mod runtime_budget;
+mod scan_limiter;
 mod statistics;
 mod tracker;
 
@@ -45,10 +46,13 @@ use std::{ops::Deref, sync::Arc};
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
+    RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult, RemoteCopScanStats,
     make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
+    remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
+use protobuf::Message;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use resource_control::CpuTokenHandle;
@@ -56,6 +60,7 @@ use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
 use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
+use tipb::ResourceGroupTag;
 use txn_types::TsSet;
 
 pub use self::{
@@ -71,13 +76,73 @@ pub const REQ_TYPE_DB9_DAG: i64 = 10001;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 
+/// Decodes the SQL digest embedded in a request's resource group tag.
+///
+/// Returns an empty string when the tag is absent or malformed.
+pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
+    if resource_group_tag.is_empty() {
+        return String::new();
+    }
+
+    let mut tag = ResourceGroupTag::new();
+    if tag.merge_from_bytes(resource_group_tag).is_err() {
+        return String::new();
+    }
+    hex::encode(tag.get_sql_digest())
+}
+
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
+
+/// A coprocessor response with its response-data memory trace.
+pub(crate) type TracedResponse = MemoryTraceGuard<coppb::Response>;
+
+/// The output of handling a unary request. It always owns the response and
+/// records separately whether its data is ready or still mergeable.
+pub struct HandlerOutput {
+    response: TracedResponse,
+    state: HandlerOutputState,
+}
+
+/// Whether the response data is ready or still mergeable and unserialized.
+enum HandlerOutputState {
+    Ready,
+}
+
+impl HandlerOutput {
+    /// A finished response whose data is not charged to any memory trace.
+    pub(crate) fn ready(response: coppb::Response) -> Self {
+        Self {
+            response: response.into(),
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished response whose data capacity is charged to `trace` until
+    /// the output is dropped.
+    pub(crate) fn ready_with_trace(response: coppb::Response, trace: &Arc<MemoryTrace>) -> Self {
+        let data_capacity = response.data.capacity();
+        Self {
+            response: trace.trace_guard(response, data_capacity),
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished response that already carries its memory-trace guard; the
+    /// guard is passed through unchanged.
+    pub(crate) fn ready_traced(response: TracedResponse) -> Self {
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+}
 
 /// An interface for all kind of Coprocessor request handlers.
 #[async_trait]
 pub trait RequestHandler: Send {
-    /// Processes current request and produces a response.
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+    /// Processes current request and produces either a ready response or a
+    /// result kept unserialized for merging.
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         panic!("unary request is not supported for this handler");
     }
 

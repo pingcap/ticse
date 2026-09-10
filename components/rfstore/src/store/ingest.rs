@@ -3,13 +3,13 @@
 
 use std::{mem::ManuallyDrop, pin::Pin, sync::Arc};
 
-use engine_rocks::{RocksSstIterator, RocksSstReader};
-use engine_traits::{CF_DEFAULT, CF_WRITE, IterOptions};
+use engine_traits::{CF_DEFAULT, CF_WRITE};
 use kvengine::{
     ShardMeta, UserMeta,
     table::{InnerKey, Value, table},
 };
 use kvproto::{import_sstpb::SstMeta, raft_cmdpb::RaftCmdRequest};
+use legacy_sst::{Reader as LegacySstReader, TableIterator as LegacySstIterator};
 use sst_importer::SstImporter;
 use tikv_util::{box_err, codec, error, info};
 use txn_types::{Key, WriteRef, WriteType};
@@ -152,7 +152,7 @@ impl RocksEntriesIterator {
         Ok(())
     }
 
-    fn must_write_iter(&self) -> &RocksSstIterator<'_> {
+    fn must_write_iter(&self) -> &LegacySstIterator<'_> {
         &self
             .write
             .state
@@ -162,7 +162,7 @@ impl RocksEntriesIterator {
     }
 }
 
-fn entry(write_iter: &RocksSstIterator<'_>, default_value: Option<&[u8]>) -> crate::Result<Entry> {
+fn entry(write_iter: &LegacySstIterator<'_>, default_value: Option<&[u8]>) -> crate::Result<Entry> {
     let (key, commit_ts) = parse_rocksdb_key(write_iter.key())?;
     let write_ref = WriteRef::parse(write_iter.value())?;
     let start_ts = write_ref.start_ts.into_inner();
@@ -187,10 +187,10 @@ struct RocksMultiFileIterator {
 // An iterator that yields kv pairs from multiple rocksdb files.
 struct RocksMultiFileIterState {
     idx: usize,
-    _reader: Pin<Box<RocksSstReader>>,
+    _reader: Pin<Box<LegacySstReader>>,
     // references `reader`.
     // shouldn't outlives `self`.
-    iter: ManuallyDrop<RocksSstIterator<'static>>,
+    iter: ManuallyDrop<LegacySstIterator<'static>>,
 }
 
 impl Drop for RocksMultiFileIterState {
@@ -289,8 +289,7 @@ impl RocksMultiFileIterator {
         // SAFETY: `reader` lives as long as `iter` lives.
         // and there isn't public API that allows the caller to extend `iter`'s
         // lifetime.
-        let mut iter =
-            unsafe { (*(&*reader as *const RocksSstReader)).iter(IterOptions::default()) }?;
+        let mut iter = unsafe { (*(&*reader as *const LegacySstReader)).iter() };
         iter.seek_to_first()?;
         self.state = Some(RocksMultiFileIterState {
             idx,

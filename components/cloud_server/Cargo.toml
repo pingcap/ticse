@@ -20,7 +20,7 @@ testexport = [
   "rfstore/testexport"
 ]
 
-nortcheck = ["engine_rocks/nortcheck"]
+nortcheck = []
 
 [dependencies]
 api_version = { workspace = true }
@@ -29,7 +29,6 @@ backtrace = { workspace = true }
 backup = { workspace = true }
 builtin_dfs = { workspace = true }
 bytes = { workspace = true }
-causal_ts = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
 clap = "2.32"
@@ -40,7 +39,6 @@ crossbeam = { workspace = true }
 encryption = { workspace = true }
 encryption_conf_change = { workspace = true }
 encryption_export = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
@@ -71,6 +69,7 @@ nom = { version = "7.1.0", default-features = false, features = ["std"] }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
+overload_protector = { workspace = true }
 papaya = { workspace = true }
 paste = { workspace = true }
 pd_client = { workspace = true }
@@ -91,6 +90,7 @@ rev_lines = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+schema = { workspace = true }
 seahash = { workspace = true }
 security = { workspace = true }
 serde = { workspace = true }
