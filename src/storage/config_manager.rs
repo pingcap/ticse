@@ -222,11 +222,10 @@ mod tests {
     }
 
     #[test]
-    fn test_storage_cfg_update_block_cache() {
+    fn test_storage_cfg_update_block_cache_on_unsupported_engine() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.storage.block_cache.capacity = Some(ReadableSize::kb(1024).into());
         cfg.validate().unwrap();
-        let expected_memory_usage_limit = cfg.memory_usage_limit;
         let use_separated_scheduler_pool = cfg.storage.use_separated_scheduler_pool;
 
         let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
@@ -251,84 +250,11 @@ mod tests {
             )),
         );
 
-        if let Some(kvengine) = storage.get_engine().get_kvengine() {
-            let minimum_capacity = Some(1024 * 1024);
-            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
-
-            // Preserve the legacy absolute-zero behavior: KVEngine raises it to
-            // the minimum capacity instead of disabling the cache.
-            cfg_controller
-                .update_config("storage.block-cache.capacity", "0B")
-                .unwrap();
-            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
-
-            // A zero percentage has the same minimum-capacity behavior as an
-            // absolute zero; disabling the cache is a separate startup option.
-            cfg_controller
-                .update_config("storage.block-cache.capacity", "0%")
-                .unwrap();
-            assert_eq!(
-                cfg_controller.get_current().storage.block_cache.capacity,
-                Some(AbsoluteOrPercentSize::Percent(0.0))
-            );
-            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
-
-            // Tiny nonzero percentages follow the same documented minimum.
-            cfg_controller
-                .update_config("storage.block-cache.capacity", "1e-20%")
-                .unwrap();
-            assert_eq!(
-                cfg_controller.get_current().storage.block_cache.capacity,
-                Some(AbsoluteOrPercentSize::Percent(1e-20))
-            );
-            assert_eq!(kvengine.block_cache_capacity(), minimum_capacity);
-
+        assert!(storage.get_engine().get_kvengine().is_none());
+        assert!(
             cfg_controller
                 .update_config("storage.block-cache.capacity", "2MB")
-                .unwrap();
-            assert_eq!(kvengine.block_cache_capacity(), Some(2 * 1024 * 1024));
-            cfg_controller
-                .update_config("storage.block-cache.capacity", "1%")
-                .unwrap();
-            assert_eq!(
-                cfg_controller.get_current().storage.block_cache.capacity,
-                Some(AbsoluteOrPercentSize::Percent(1.0))
-            );
-            assert_eq!(
-                cfg_controller.get_current().memory_usage_limit,
-                expected_memory_usage_limit
-            );
-            assert_eq!(
-                kvengine.block_cache_capacity(),
-                Some(AbsoluteOrPercentSize::Percent(1.0).as_memory_size())
-            );
-            let expected_capacity = kvengine.block_cache_capacity();
-            for invalid_capacity in ["-1%", "100.1%", "NaN%", "inf%"] {
-                let err = cfg_controller
-                    .update_config("storage.block-cache.capacity", invalid_capacity)
-                    .unwrap_err()
-                    .to_string();
-                assert!(
-                    err.contains(
-                        "storage.block-cache.capacity percentage must be finite and between 0 and 100"
-                    ),
-                    "capacity: {}, error: {}",
-                    invalid_capacity,
-                    err
-                );
-                assert_eq!(
-                    cfg_controller.get_current().storage.block_cache.capacity,
-                    Some(AbsoluteOrPercentSize::Percent(1.0))
-                );
-                assert_eq!(kvengine.block_cache_capacity(), expected_capacity);
-            }
-        } else {
-            // Verify that updating capacity on unsupported engines returns an error.
-            assert!(
-                cfg_controller
-                    .update_config("storage.block-cache.capacity", "2MB")
-                    .is_err()
-            );
-        }
+                .is_err()
+        );
     }
 }

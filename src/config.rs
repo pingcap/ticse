@@ -3045,6 +3045,19 @@ impl TikvConfig {
             limit = total;
         }
 
+        if let Some(config::AbsoluteOrPercentSize::Percent(percent)) =
+            self.storage.block_cache.capacity
+        {
+            let capacity = self.storage.block_cache.capacity_in_bytes();
+            if capacity > limit.0 {
+                return Err(format!(
+                    "storage.block-cache.capacity {percent}% resolves to {capacity} bytes, which exceeds memory-usage-limit {} bytes",
+                    limit.0
+                )
+                .into());
+            }
+        }
+
         let default = Self::suggested_memory_usage_limit();
         if limit.0 > default.0 {
             warn!(
@@ -5456,6 +5469,24 @@ mod tests {
                 (capacity.0 as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64
             ))
         );
+
+        let total_memory = SysQuota::memory_limit_in_bytes();
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(total_memory * 3 / 4));
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(90.0));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("exceeds memory-usage-limit"), "{}", err);
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(total_memory * 95 / 100));
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(90.0));
+        cfg.validate().unwrap();
+
+        // Explicit absolute capacities retain their legacy validation behavior.
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(total_memory * 3 / 4));
+        cfg.storage.block_cache.capacity = Some(ReadableSize(total_memory * 9 / 10).into());
+        cfg.validate().unwrap();
     }
 
     #[test]

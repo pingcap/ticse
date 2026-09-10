@@ -421,10 +421,12 @@
 ## after a later cgroup quota change. Normally this setting should be tuned according to the
 ## workload. To deploy multiple TiKV nodes without per-process memory quotas on a single physical
 ## machine, configure an absolute size to avoid overcommitting memory.
-## Percentage values must be finite and between 0% and 100%, inclusive. KVEngine enforces a
-## minimum capacity of 512 blocks (32MiB with the default 64KiB block size); lower resolved
-## capacities, including 0% and the legacy absolute value 0B, are raised to that minimum. Set
-## kvengine.block-cache-type to "none" at startup to disable the cache.
+## Percentage values must be finite, between 0% and 100% inclusive, and no larger than the
+## effective memory-usage-limit. KVEngine enforces a minimum capacity of 512 blocks (32MiB with
+## the default 64KiB block size); lower resolved capacities, including 0% and the legacy absolute
+## value 0B, are raised to that minimum. Set kvengine.block-cache-type to "none" at startup to
+## disable the cache. Absolute capacities retain their legacy validation behavior; operators are
+## responsible for keeping explicit fixed capacities within the process memory budget.
 ##
 ## The default is 35% of the process-visible memory quota. The default memory-usage-limit
 ## separately reserves 25% for the OS and page cache.
