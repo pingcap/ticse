@@ -18,6 +18,7 @@ use cloud_encryption::{EncryptionKey, EncryptionState};
 use kvenginepb::TableCreate;
 use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
+use tracker::with_tls_tracker;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
@@ -644,11 +645,19 @@ impl SsTableCore {
         fill_cache: bool,
     ) -> Result<Bytes> {
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        self.cache.try_get_with_ext(
+        let mut io_elapsed = None;
+        let res = self.cache.try_get_with_ext(
             cache_key,
-            || self.read_block_from_file(addr, length, buf, decryption_buf),
+            || {
+                let timer = tikv_util::time::Instant::now();
+                let block = self.read_block_from_file(addr, length, buf, decryption_buf);
+                io_elapsed = Some(timer.saturating_elapsed());
+                block
+            },
             fill_cache,
-        )
+        );
+        Self::record_block_access(io_elapsed, length);
+        res
     }
 
     async fn load_block_by_addr_len_async(
@@ -660,13 +669,59 @@ impl SsTableCore {
         fill_cache: bool,
     ) -> Result<Bytes> {
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        self.cache
+        let mut io_elapsed = None;
+        let res = self
+            .cache
             .try_get_with_ext_async(
                 cache_key,
-                self.read_block_from_file_async(addr, length, buf, decryption_buf),
+                async {
+                    let timer = tikv_util::time::Instant::now();
+                    let block = self
+                        .read_block_from_file_async(addr, length, buf, decryption_buf)
+                        .await;
+                    io_elapsed = Some(timer.saturating_elapsed());
+                    block
+                },
                 fill_cache,
             )
-            .await
+            .await;
+        Self::record_block_access(io_elapsed, length);
+        res
+    }
+
+    /// Records one data block access into the request-scoped tracker.
+    ///
+    /// `io_elapsed` is `Some` when the block had to be read from the file, and
+    /// `None` when the block cache served it. A request that waits on another
+    /// request's in-flight fill also counts as a hit, because its own read
+    /// never runs.
+    ///
+    /// Current and old-version data blocks both funnel through
+    /// `load_block_by_addr_len`, while index and filter blocks keep their own
+    /// cache entries, so these counters stay specific to data blocks.
+    ///
+    /// The counters reuse the `rocksdb_block_*` tracker fields. The cloud
+    /// engine leaves them unwritten, and they already travel to TiDB inside
+    /// `ScanDetailV2` and get printed in the coprocessor slow log, so filling
+    /// them needs no change to kvproto or TiDB.
+    fn record_block_access(io_elapsed: Option<std::time::Duration>, length: usize) {
+        with_tls_tracker(|tracker| match io_elapsed {
+            Some(elapsed) => {
+                let nanos = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+                tracker.metrics.block_read_count =
+                    tracker.metrics.block_read_count.saturating_add(1);
+                tracker.metrics.block_read_nanos =
+                    tracker.metrics.block_read_nanos.saturating_add(nanos);
+                tracker.metrics.block_read_byte = tracker
+                    .metrics
+                    .block_read_byte
+                    .saturating_add(length as u64);
+            }
+            None => {
+                tracker.metrics.block_cache_hit_count =
+                    tracker.metrics.block_cache_hit_count.saturating_add(1);
+            }
+        });
     }
 
     #[maybe_async::both]
