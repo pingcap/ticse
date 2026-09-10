@@ -16,6 +16,7 @@ use derive_more::Deref;
 use hmac::{Hmac, Mac, NewMac};
 use kvenginepb::EncryptionMeta;
 use openssl::{
+    rand::rand_bytes,
     symm,
     symm::{Cipher, Crypter, Mode},
 };
@@ -61,6 +62,15 @@ const KEY_WRAP_ZERO_IV: [u8; 16] = [0; 16];
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
+
+/// Next-gen data key wrapped with authenticated encryption.
+///
+/// The nonce, ciphertext, and authentication tag are stored in the exported key
+/// while the encrypted data continues to use data format 1.
+pub const KEY_TYPE_AES_256_GCM: u8 = 4;
+const KEY_NONCE_SIZE_GCM: usize = 12;
+const KEY_TAG_SIZE_GCM: usize = 16;
+const KEY_EXPORTED_SIZE_GCM: usize = 1 + KEY_NONCE_SIZE_GCM + 32 + KEY_TAG_SIZE_GCM;
 
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
 
@@ -488,7 +498,7 @@ impl EncryptionKey {
             KEY_TYPE_AES_256_CTR_LEGACY => {
                 EncryptionKeyCore::transform_legacy_encryption_key(&plain_text)
             }
-            KEY_TYPE_AES_256_CTR => plain_text,
+            KEY_TYPE_AES_256_CTR | KEY_TYPE_AES_256_GCM => plain_text,
             _ => unimplemented!(),
         };
 
@@ -665,6 +675,12 @@ impl EncryptionKeyCore {
                 data.extend_from_slice(&self.cipher_text);
                 data
             }
+            KEY_TYPE_AES_256_GCM => {
+                let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE_GCM);
+                data.push(KEY_TYPE_AES_256_GCM);
+                data.extend_from_slice(&self.cipher_text);
+                data
+            }
             KEY_TYPE_UNENCRYPTED => vec![KEY_TYPE_UNENCRYPTED],
             _ => unreachable!(),
         }
@@ -690,7 +706,7 @@ impl EncryptionKeyCore {
     pub fn get_key_id(&self) -> Result<u32> {
         match self.key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => Ok(0),
-            KEY_TYPE_AES_256_CTR => self.data_key_id.ok_or_else(|| {
+            KEY_TYPE_AES_256_CTR | KEY_TYPE_AES_256_GCM => self.data_key_id.ok_or_else(|| {
                 EncryptionKeyError::InvalidEncryptionState(
                     "data key id is not attached to the encryption key".into(),
                 )
@@ -727,7 +743,7 @@ impl EncryptionKeyCore {
     }
 
     pub fn with_key_id(&self, key_id: u32) -> Result<Self> {
-        if self.key_type != KEY_TYPE_AES_256_CTR {
+        if !matches!(self.key_type, KEY_TYPE_AES_256_CTR | KEY_TYPE_AES_256_GCM) {
             return Err(EncryptionKeyError::InvalidEncryptionState(format!(
                 "encryption key type {} cannot carry a logical data key id",
                 self.key_type
@@ -758,7 +774,7 @@ impl EncryptionKeyCore {
     pub fn encryption_header(&self) -> u32 {
         match self.key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => ENCRYPTION_DATA_FORMAT_LEGACY as u32,
-            KEY_TYPE_AES_256_CTR => {
+            KEY_TYPE_AES_256_CTR | KEY_TYPE_AES_256_GCM => {
                 let data_key_id = self.data_key_id.expect(
                     "v2 encryption key missing data_key_id when encoding encryption header",
                 );
@@ -1117,8 +1133,40 @@ impl MasterKeyCore {
         self.generate_encryption_key_of_type(64, KEY_TYPE_AES_256_CTR_LEGACY)
     }
 
+    /// Generates a v2 data key wrapped with AES-256-CTR.
+    ///
+    /// This remains the metadata write default for rollback compatibility with
+    /// binaries that cannot unwrap GCM keys.
     pub fn generate_encryption_key_v2(&self) -> EncryptionKey {
         self.generate_encryption_key_of_type(32, KEY_TYPE_AES_256_CTR)
+    }
+
+    /// Generates a 32-byte data key wrapped with AES-256-GCM.
+    ///
+    /// AES-256-CTR remains the v2 write default until all binaries that may
+    /// read the persisted key have GCM unwrap support.
+    pub fn generate_encryption_key_gcm(&self) -> EncryptionKey {
+        assert!(self.is_valid());
+        let mut plain_text = vec![0u8; 32];
+        rand_bytes(&mut plain_text).unwrap();
+        let mut nonce = [0u8; KEY_NONCE_SIZE_GCM];
+        rand_bytes(&mut nonce).unwrap();
+        let mut tag = [0u8; KEY_TAG_SIZE_GCM];
+        let cipher_text = symm::encrypt_aead(
+            Cipher::aes_256_gcm(),
+            &self.master_key,
+            Some(&nonce),
+            &[],
+            &plain_text,
+            &mut tag,
+        )
+        .unwrap();
+
+        let mut wrapped_key = Vec::with_capacity(KEY_EXPORTED_SIZE_GCM - 1);
+        wrapped_key.extend_from_slice(&nonce);
+        wrapped_key.extend_from_slice(&cipher_text);
+        wrapped_key.extend_from_slice(&tag);
+        EncryptionKey::new(wrapped_key, plain_text, KEY_TYPE_AES_256_GCM)
     }
 
     fn generate_encryption_key_of_type(
@@ -1127,9 +1175,8 @@ impl MasterKeyCore {
         key_type: u8,
     ) -> EncryptionKey {
         assert!(self.is_valid());
-        let mut rng = rand::thread_rng();
         let mut plain_text = vec![0u8; plain_text_len];
-        rng.fill_bytes(&mut plain_text[..]);
+        rand_bytes(&mut plain_text).unwrap();
         let cipher_text = symm::encrypt(
             Cipher::aes_256_ctr(),
             &self.master_key,
@@ -1152,6 +1199,7 @@ impl MasterKeyCore {
         let expected_len = match key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => KEY_EXPORTED_SIZE_LEGACY,
             KEY_TYPE_AES_256_CTR => KEY_EXPORTED_SIZE,
+            KEY_TYPE_AES_256_GCM => KEY_EXPORTED_SIZE_GCM,
             KEY_TYPE_UNENCRYPTED => 1,
             _ => {
                 return Err(EncryptionKeyError::InvalidExportedKey(format!(
@@ -1181,13 +1229,37 @@ impl MasterKeyCore {
             }
         }
         let cipher_text = exported.to_vec();
-        let plain_text = symm::decrypt(
-            Cipher::aes_256_ctr(),
-            &self.master_key,
-            Some(&KEY_WRAP_ZERO_IV),
-            &cipher_text,
-        )
-        .map_err(|e| EncryptionKeyError::InvalidExportedKey(format!("decryption failed: {}", e)))?;
+        let plain_text = match key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY | KEY_TYPE_AES_256_CTR => symm::decrypt(
+                Cipher::aes_256_ctr(),
+                &self.master_key,
+                Some(&KEY_WRAP_ZERO_IV),
+                &cipher_text,
+            )
+            .map_err(|e| {
+                EncryptionKeyError::InvalidExportedKey(format!("decryption failed: {}", e))
+            })?,
+            KEY_TYPE_AES_256_GCM => {
+                let nonce = &cipher_text[..KEY_NONCE_SIZE_GCM];
+                let tag = &cipher_text[cipher_text.len() - KEY_TAG_SIZE_GCM..];
+                let encrypted_key =
+                    &cipher_text[KEY_NONCE_SIZE_GCM..cipher_text.len() - KEY_TAG_SIZE_GCM];
+                symm::decrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    &self.master_key,
+                    Some(nonce),
+                    &[],
+                    encrypted_key,
+                    tag,
+                )
+                .map_err(|_| {
+                    EncryptionKeyError::InvalidExportedKey(
+                        "GCM data key authentication failed".into(),
+                    )
+                })?
+            }
+            _ => unreachable!(),
+        };
         Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
@@ -1996,7 +2068,7 @@ impl KeyspaceEncryptionEntry {
         let key = master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .and_then(|key| {
-                if key.get_type() != KEY_TYPE_AES_256_CTR {
+                if !matches!(key.get_type(), KEY_TYPE_AES_256_CTR | KEY_TYPE_AES_256_GCM) {
                     return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
                         "unexpected data key type {} in keyspace {}",
                         key.get_type(),
@@ -2309,6 +2381,7 @@ mod tests {
         for encryption_key in [
             master_key.generate_encryption_key(),
             master_key.generate_encryption_key_v2(),
+            master_key.generate_encryption_key_gcm(),
         ] {
             let mut encrypted = vec![];
             encryption_key.encrypt(b"hello", 123, 12, &mut encrypted);
@@ -2499,6 +2572,67 @@ mod tests {
         let v2_key = master_key.generate_encryption_key_v2();
         assert_eq!(v2_key.get_type(), KEY_TYPE_AES_256_CTR);
         assert_eq!(v2_key.export().len(), KEY_EXPORTED_SIZE);
+
+        let gcm_key = master_key.generate_encryption_key_gcm();
+        assert_eq!(gcm_key.get_type(), KEY_TYPE_AES_256_GCM);
+        assert_eq!(gcm_key.export().len(), KEY_EXPORTED_SIZE_GCM);
+    }
+
+    #[test]
+    fn test_gcm_wrapped_key_authenticates_master_key_and_contents() {
+        let master_key = MasterKey::new(&[1; 32]);
+        let wrong_master_key = MasterKey::new(&[2; 32]);
+        let key = master_key.generate_encryption_key_gcm();
+        let exported = key.export();
+
+        let decrypted = master_key.decrypt_encryption_key(&exported).unwrap();
+        assert_eq!(decrypted.get_type(), KEY_TYPE_AES_256_GCM);
+        assert_eq!(decrypted.plain_text, key.plain_text);
+
+        let assert_authentication_failure = |master_key: &MasterKey, exported: &[u8]| {
+            let err = master_key
+                .decrypt_encryption_key(exported)
+                .expect_err("invalid GCM wrapped key should fail authentication");
+            assert!(!err.is_retryable());
+            assert!(matches!(
+                &err,
+                EncryptionKeyError::InvalidExportedKey(message)
+                    if message == "GCM data key authentication failed"
+            ));
+        };
+        assert_authentication_failure(&wrong_master_key, &exported);
+
+        for corrupted_index in [1, 1 + KEY_NONCE_SIZE_GCM, KEY_EXPORTED_SIZE_GCM - 1] {
+            let mut corrupted = exported.clone();
+            corrupted[corrupted_index] ^= 1;
+            assert_authentication_failure(&master_key, &corrupted);
+        }
+    }
+
+    #[test]
+    fn test_gcm_wrapped_key_rejects_wrong_length_and_discriminator() {
+        let master_key = MasterKey::new(&[1; 32]);
+        let exported = master_key.generate_encryption_key_gcm().export();
+
+        let mut invalid_keys = vec![
+            vec![KEY_TYPE_AES_256_GCM],
+            exported[..exported.len() - 1].to_vec(),
+            [exported.as_slice(), &[0]].concat(),
+        ];
+        let mut wrong_discriminator = exported;
+        wrong_discriminator[0] = KEY_TYPE_AES_256_CTR;
+        invalid_keys.push(wrong_discriminator);
+
+        for invalid_key in invalid_keys {
+            let err = master_key
+                .decrypt_encryption_key(&invalid_key)
+                .expect_err("invalid GCM wrapped key length should be rejected");
+            assert!(matches!(
+                err,
+                EncryptionKeyError::InvalidExportedKey(message)
+                    if message.starts_with("invalid key length")
+            ));
+        }
     }
 
     #[test]
@@ -2621,7 +2755,7 @@ mod tests {
             .with_key_id(1)
             .unwrap();
         let data_key2 = master_key
-            .generate_encryption_key_v2()
+            .generate_encryption_key_gcm()
             .with_key_id(2)
             .unwrap();
         let keyspace_id = 100;
@@ -2634,6 +2768,13 @@ mod tests {
         mk.ciphertext = master_key_ciphertext.to_vec();
         m.set_master_key(mk);
 
+        // Keep a CTR-wrapped historical key and a GCM-wrapped current key in the
+        // same persisted metadata.
+        let mut historical_epoch = kvenginepb::EncryptionEpoch::default();
+        historical_epoch.set_file_id(1);
+        historical_epoch.set_data_key_id(data_key1.get_key_id().unwrap());
+        m.mut_history().push(historical_epoch);
+        m.mut_current().set_file_id(2);
         m.mut_current().data_key_id = data_key2.get_key_id().unwrap();
         for k in [&data_key1, &data_key2] {
             let mut dk = kvenginepb::DataKey::new();
@@ -2651,6 +2792,8 @@ mod tests {
         let meta = mgr.encryption_meta_by_keyspace(keyspace_id).unwrap();
         assert_eq!(meta.get_keyspace_id(), keyspace_id);
         assert_eq!(meta.get_master_key().get_vendor(), config.vendor);
+        assert_eq!(k.get_type(), KEY_TYPE_AES_256_GCM);
+        assert_eq!(k.encryption_header(), 0x01000002);
         assert_eq!(k.core.plain_text, data_key2.core.plain_text);
 
         // Test fetching data key by keyspace.
@@ -2674,16 +2817,13 @@ mod tests {
 
         // Test switching keys by encryption header.
         for dk in [&data_key1, &data_key2] {
-            assert_eq!(
-                k.switch_if_header_mismatch(dk.encryption_header())
-                    .unwrap()
-                    .core
-                    .plain_text,
-                dk.core.plain_text
-            )
+            let switched_key = k.switch_if_header_mismatch(dk.encryption_header()).unwrap();
+            assert_eq!(switched_key.get_type(), dk.get_type());
+            assert_eq!(switched_key.core.plain_text, dk.core.plain_text);
         }
         let mut rotated_meta = m.clone();
-        rotated_meta.mut_current().set_file_id(1);
+        rotated_meta.mut_history().push(m.get_current().clone());
+        rotated_meta.mut_current().set_file_id(3);
         let data_key3 = master_key
             .generate_encryption_key_v2()
             .with_key_id(3)
@@ -3712,7 +3852,7 @@ mod tests {
             .with_key_id(data_key1_id)
             .unwrap();
         let data_key2 = master_key
-            .generate_encryption_key_v2()
+            .generate_encryption_key_gcm()
             .with_key_id(data_key2_id)
             .unwrap();
 
