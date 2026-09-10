@@ -283,14 +283,7 @@ pub(crate) fn prepare_tidb_cluster(
         ..Default::default()
     };
 
-    let mut rng = rand::thread_rng();
-    let pd_mode = if switches.enable_keyspace_group {
-        // TSO keyspace group APIs require PD API-service (microservice) mode,
-        // so the 10% Normal-mode coverage is skipped while the ability is on.
-        PdServerMode::MicroServices {
-            tso_count: PD_TSO_SVC_COUNT as u16,
-        }
-    } else if rng.gen_ratio(1, 10) {
+    let pd_mode = if !switches.enable_pd_microservices {
         PdServerMode::Normal
     } else {
         PdServerMode::MicroServices {
@@ -359,6 +352,10 @@ pub(crate) fn prepare_cluster(
     let (keyspace_ids, keyspace_names) =
         get_pre_alloc_keyspaces(initial_keyspace_count, &pd_control);
     if switches.enable_keyspace_group {
+        assert!(
+            switches.enable_pd_microservices,
+            "keyspace group requires PD microservices"
+        );
         // Assign user keyspaces to a dedicated TSO keyspace group before any
         // component (TiDB/CDC) allocates TSO for them.
         setup_tso_keyspace_group(&pd_control, &cluster.get_pd_client_ext(), &keyspace_names);
@@ -1245,6 +1242,7 @@ pub(crate) struct Switches {
     pub enable_columnar_multi_column_fulltext_workload: bool,
     pub enable_blob: bool,
     pub enable_tikv_cdc: bool,
+    pub enable_pd_microservices: bool,
     pub enable_keyspace_group: bool,
 
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
@@ -1293,7 +1291,9 @@ impl Switches {
             env_switch_opt(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY, 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
-        let enable_keyspace_group = env_switch("ENABLE_KEYSPACE_GROUP");
+
+        let enable_pd_microservices = rng.gen_ratio(9, 10);
+        let enable_keyspace_group = enable_pd_microservices && env_switch("ENABLE_KEYSPACE_GROUP");
 
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
@@ -1333,6 +1333,7 @@ impl Switches {
             enable_columnar_multi_column_fulltext_workload,
             enable_blob,
             enable_tikv_cdc,
+            enable_pd_microservices,
             enable_keyspace_group,
             rep_log_level,
             rep_resolve_locks_fp_ratio,

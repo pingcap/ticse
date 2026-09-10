@@ -1,8 +1,14 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::time::{Duration, Instant};
+
 use kvproto::{cdcpb::*, kvrpcpb::*};
 
 use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initialized};
+
+/// Absolute bound for each event wait below, so a product regression fails
+/// with the last observed state instead of hanging the test.
+const EVENT_WAIT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Cover issue #6276.
 #[test]
@@ -42,11 +48,17 @@ fn test_cdc_commit_ts_gt_resolved_ts_with_keyspace_group_skew() {
     // Wait for the first resolved-ts event, emitted while no prewrite lock
     // exists (`min_ts_interval` is 100ms, so this arrives quickly). This is
     // the resolved-ts the commit below falls behind.
+    let wait_start = Instant::now();
     let mut max_resolved_ts = loop {
         let event = receive_event(true);
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
             break resolved_ts.ts;
         }
+        assert!(
+            wait_start.elapsed() <= EVENT_WAIT_DEADLINE,
+            "timed out waiting for the first resolved-ts event; last event = {:?}",
+            event
+        );
     };
 
     // Ordinary 2PC with timestamps from the user keyspace's group, which lags
@@ -84,6 +96,7 @@ fn test_cdc_commit_ts_gt_resolved_ts_with_keyspace_group_skew() {
 
     // The invariant downstream TiCDC relies on: a committed entry's commit_ts
     // exceeds every resolved-ts already emitted on the same feed.
+    let wait_start = Instant::now();
     loop {
         let event = receive_event(true);
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
@@ -113,5 +126,12 @@ fn test_cdc_commit_ts_gt_resolved_ts_with_keyspace_group_skew() {
                 return;
             }
         }
+        assert!(
+            wait_start.elapsed() <= EVENT_WAIT_DEADLINE,
+            "timed out waiting for the commit event of key {:?}; last event = {:?}, max_resolved_ts = {}",
+            key,
+            event,
+            max_resolved_ts
+        );
     }
 }

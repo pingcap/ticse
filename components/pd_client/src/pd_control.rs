@@ -83,7 +83,9 @@ const PD_STORES_PATH: &str = "pd/api/v1/stores";
 const PD_STORE_PATH: &str = "pd/api/v1/store";
 const PD_REGION_RULE_PATH: &str = "pd/api/v1/config/region-label/rule";
 const PD_REGION_RULE_ID_PATH: &str = "pd/api/v1/config/region-label/rules/ids";
+#[cfg(feature = "testexport")]
 const PD_TSO_KEYSPACE_GROUPS_PATH: &str = "pd/api/v2/tso/keyspace-groups";
+#[cfg(feature = "testexport")]
 const PD_ADMIN_RESET_TS_PATH: &str = "pd/api/v1/admin/reset-ts";
 
 const EVICT_LEADER_SCHEDULER: &str = "evict-leader-scheduler";
@@ -526,12 +528,6 @@ impl PdControl {
         Ok(())
     }
 
-    /// Gets a TSO keyspace group by ID.
-    pub async fn get_keyspace_group(&self, group_id: u32) -> Result<KeyspaceGroupParams> {
-        let path = format!("{PD_TSO_KEYSPACE_GROUPS_PATH}/{group_id}");
-        self.client.get(path).await.map_err(Into::into)
-    }
-
     /// Updates a keyspace's config through PD's JSON-merge-patch style API and
     /// returns the updated meta.
     ///
@@ -711,22 +707,26 @@ pub struct KeyspaceGroupMemberParams {
     pub priority: i64,
 }
 
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default, rename_all = "kebab-case")]
 struct CreateKeyspaceGroupsParams {
     keyspace_groups: Vec<KeyspaceGroupParams>,
 }
 
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Serialize)]
 struct AllocKeyspaceGroupNodesParams {
     replica: u32,
 }
 
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Serialize)]
 struct UpdateKeyspaceConfigParams {
     config: HashMap<String, String>,
 }
 
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct ResetTsoParams {
