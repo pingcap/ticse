@@ -38,11 +38,11 @@ fn test_kv_scan_key_only_omits_values() {
             for key_only in [false, true] {
                 request.set_key_only(key_only);
                 let response = rpc.kv_scan(&request).unwrap();
-                assert!(!response.has_region_error(), "{response:?}");
-                assert!(!response.has_error(), "{response:?}");
+                assert!(!response.has_region_error(), "{:?}", response);
+                assert!(!response.has_error(), "{:?}", response);
                 assert_eq!(response.get_pairs().len(), expected.len());
                 for (pair, key) in response.get_pairs().iter().zip(&expected) {
-                    assert!(!pair.has_error(), "{pair:?}");
+                    assert!(!pair.has_error(), "{:?}", pair);
                     assert_eq!(pair.get_key(), key);
                     assert_eq!(
                         pair.get_value(),
