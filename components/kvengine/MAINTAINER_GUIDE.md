@@ -1454,6 +1454,10 @@ Why:
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
 - Stores a local "meta file" for quick access to table metadata.
+- Local IA GC classifies file ids as live, not-live, or protected. Not-live
+  table meta files observe the local file GC timeout passed by the caller.
+  Live table meta files can also be removed after `meta-lifetime` because
+  `prepare_table_meta` can recreate missing local meta from DFS.
 
 Why:
 

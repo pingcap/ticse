@@ -46,11 +46,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaGcConfig {
-    /// The lifetime of not-live local table meta files.
-    ///
-    /// This is set by rfstore from `local_file_gc_timeout`. The config name is
-    /// kept as `meta-lifetime` to preserve the existing cloud-worker config
-    /// surface while live table meta files stay protected by GC state.
+    /// How long live local table meta files can stay without access before GC
+    /// removes them. A later read can recreate the local meta from DFS.
     pub meta_lifetime: ReadableDuration,
     pub segment_interval: ReadableDuration,
     pub tmp_lifetime: ReadableDuration,
@@ -59,7 +56,7 @@ pub struct IaGcConfig {
 impl Default for IaGcConfig {
     fn default() -> Self {
         Self {
-            meta_lifetime: ReadableDuration::minutes(30),
+            meta_lifetime: ReadableDuration::hours(24),
             segment_interval: ReadableDuration::days(1),
             tmp_lifetime: ReadableDuration::minutes(1),
         }
@@ -101,6 +98,7 @@ macro_rules! try_exists {
 
 pub struct IaGcRunner {
     config: IaGcConfig,
+    local_file_gc_timeout: ReadableDuration,
     ia_mgr: IaManager,
 
     meta_paths: Arc<Vec<PathBuf>>,
@@ -110,11 +108,17 @@ pub struct IaGcRunner {
 }
 
 impl IaGcRunner {
-    pub fn new(config: IaGcConfig, ia_mgr: IaManager, meta_paths: Arc<Vec<PathBuf>>) -> Self {
-        info!("create IaGcRunner"; "config" => ?config);
+    pub fn new(
+        config: IaGcConfig,
+        local_file_gc_timeout: ReadableDuration,
+        ia_mgr: IaManager,
+        meta_paths: Arc<Vec<PathBuf>>,
+    ) -> Self {
+        info!("create IaGcRunner"; "config" => ?config, "local_file_gc_timeout" => ?local_file_gc_timeout);
         let segment_paths = ia_mgr.main_store_paths().to_vec();
         Self {
             config,
+            local_file_gc_timeout,
             ia_mgr,
             meta_paths,
             segment_paths,
@@ -126,8 +130,8 @@ impl IaGcRunner {
         self.config = config;
     }
 
-    pub fn set_meta_lifetime(&mut self, lifetime: ReadableDuration) {
-        self.config.meta_lifetime = lifetime;
+    pub fn set_local_file_gc_timeout(&mut self, timeout: ReadableDuration) {
+        self.local_file_gc_timeout = timeout;
     }
 
     pub fn run(&mut self, state_of: impl Fn(u64) -> IaFileGcState) {
@@ -177,11 +181,9 @@ impl IaGcRunner {
             return Ok(false);
         };
         let lifetime = match state_of(file_id) {
-            // Live table meta is still part of the active read path. Keep it
-            // out of GC until that path can recreate a missing local meta file
-            // transparently.
-            IaFileGcState::Live | IaFileGcState::Protected => return Ok(false),
-            IaFileGcState::NotLive => self.config.meta_lifetime.0,
+            IaFileGcState::Live => self.config.meta_lifetime.0,
+            IaFileGcState::Protected => return Ok(false),
+            IaFileGcState::NotLive => self.local_file_gc_timeout.0,
         };
         let metadata = try_exists!(entry.metadata()).ctx("gc.metadata")?;
         let modified_dur = metadata
