@@ -27,6 +27,7 @@ pub struct CloudStore<S: Snapshot> {
     value_cache: Option<kvengine::ValueCache>,
     start_ts: u64,
     bypass_locks: TsSet,
+    access_locks: TsSet,
     fill_cache: bool,
     stats: Statistics,
     incremental_get_met_newer_ts_data: NewerTsCheckState,
@@ -48,6 +49,12 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id()
         );
+
+        if !matches!(self.access_locks, TsSet::Empty) {
+            if let Some(value) = self.get_committed_lock_value(user_key, statistics)? {
+                return Ok(value);
+            }
+        }
 
         // No need check newer ts data for normal get.
         let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
@@ -283,6 +290,7 @@ impl<S: Snapshot> CloudStore<S> {
             value_cache: snapshot.get_value_cache().cloned(),
             start_ts,
             bypass_locks,
+            access_locks: TsSet::default(),
             fill_cache,
             stats: Statistics::default(),
             incremental_get_met_newer_ts_data: if check_has_newer_ts_data {
@@ -293,6 +301,15 @@ impl<S: Snapshot> CloudStore<S> {
             check_has_newer_ts_data,
             read_reschedule_options: ReadRescheduleOptions::default(),
         }
+    }
+
+    /// Allows point reads to return values from locks of transactions the
+    /// client has confirmed committed and visible at this read timestamp.
+    /// This does not resolve the locks or populate the committed-value
+    /// cache.
+    pub fn with_access_locks(mut self, access_locks: TsSet) -> Self {
+        self.access_locks = access_locks;
+        self
     }
 
     /// Applies a request-stable snapshot of the online read reschedule
@@ -328,6 +345,66 @@ impl<S: Snapshot> CloudStore<S> {
                 }
             }).collect::<Vec<_>>()
         );
+    }
+
+    // The outer Option distinguishes an accessible lock from the ordinary MVCC
+    // path; the inner Option represents Put versus Delete. Only retry requests
+    // carrying committed transactions need this additional lock lookup.
+    fn get_committed_lock_value(
+        &self,
+        user_key: &Key,
+        statistics: &mut Statistics,
+    ) -> mvcc::Result<Option<Option<Value>>> {
+        tikv_util::set_current_region(self.snapshot.get_id());
+        let raw_key = user_key.to_raw()?;
+        // Split snapshots can retain backing entries outside their key range.
+        // Leave out-of-range handling to the ordinary read path.
+        if self.snapshot.get_start_key() > raw_key.as_slice()
+            || self.snapshot.get_end_key() <= raw_key.as_slice()
+        {
+            return Ok(None);
+        }
+        let item = self.snapshot.get(
+            LOCK_CF,
+            &raw_key,
+            self.snapshot.get_mem_table_snap_version().into_inner(),
+        );
+        statistics.lock.get += 1;
+        statistics.lock.flow_stats.read_keys += 1;
+        statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
+        if item.value_len() == 0 {
+            return Ok(None);
+        }
+        let lock_or_shared_locks = txn_types::parse_lock(item.get_value())?;
+        if let Err(err) = txn_types::check_ts_conflict(
+            Cow::Borrowed(&lock_or_shared_locks),
+            user_key,
+            TimeStamp::new(self.start_ts),
+            &self.bypass_locks,
+            IsolationLevel::Si,
+        ) {
+            let lock = lock_or_shared_locks
+                .left()
+                .expect("conflicting single lock");
+            if !self.access_locks.contains(lock.ts) {
+                return Err(err.into());
+            }
+            statistics.lock.processed_keys += 1;
+            // CSE stores the full prewrite value in the lock, including values
+            // larger than the classic TiKV short-value limit.
+            let value = match lock.lock_type {
+                LockType::Put => Some(lock.short_value.ok_or_else(|| {
+                    mvcc::ErrorInner::Other(box_err!("committed Put lock is missing its value"))
+                })?),
+                LockType::Delete => None,
+                _ => unreachable!("only Put and Delete locks conflict with SI reads"),
+            };
+            let size = user_key.len() + value.as_ref().map_or(0, Vec::len);
+            statistics.processed_size += size;
+            statistics.total_size += size;
+            return Ok(Some(value));
+        }
+        Ok(None)
     }
 
     #[maybe_async::both]
@@ -1546,6 +1623,121 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_point_reads_access_committed_locks_without_resolving() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let raw_key = engine.key_builder().i_to_outer_key(10);
+        let key = Key::from_raw(&raw_key);
+        write_value(&applier_tx, &raw_key, b"old", 10, 20);
+
+        // Cover both inline-sized and large CSE lock values, plus deletion.
+        for value in [
+            Some(b"new".to_vec()),
+            Some(vec![b'x'; 4096]),
+            Some(Vec::new()),
+            None,
+        ] {
+            let lock = Lock::new(
+                if value.is_some() {
+                    LockType::Put
+                } else {
+                    LockType::Delete
+                },
+                raw_key.clone(),
+                30.into(),
+                3000,
+                value.clone(),
+                TimeStamp::zero(),
+                1,
+                35.into(),
+            );
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(LOCK_CF, &raw_key, &lock.to_bytes(), 0, &[], 0);
+            write_data(wb, &applier_tx);
+
+            let mut stats = Statistics::default();
+            cloud_store(&engine, 40).get(&key, &mut stats).unwrap_err();
+            let wrong = cloud_store(&engine, 40).with_access_locks(TsSet::from_u64s(vec![29]));
+            wrong.get(&key, &mut stats).unwrap_err();
+
+            let store = cloud_store(&engine, 40).with_access_locks(TsSet::from_u64s(vec![30]));
+            assert_eq!(store.get(&key, &mut stats).unwrap(), value);
+            assert_eq!(block_on(store.get_async(&key, &mut stats)).unwrap(), value);
+            let mut batch_stats = Vec::new();
+            let mut batch =
+                block_on(store.batch_get(std::slice::from_ref(&key), &mut batch_stats)).unwrap();
+            assert_eq!(batch.remove(0).unwrap(), value);
+
+            // Read-through does not clean the lock, and old snapshots still read
+            // the previous committed version despite receiving the hint.
+            cloud_store(&engine, 40).get(&key, &mut stats).unwrap_err();
+            let old = cloud_store(&engine, 25).with_access_locks(TsSet::from_u64s(vec![30]));
+            assert_eq!(old.get(&key, &mut stats).unwrap(), Some(b"old".to_vec()));
+            let before_min_commit =
+                cloud_store(&engine, 32).with_access_locks(TsSet::from_u64s(vec![30]));
+            assert_eq!(
+                before_min_commit.get(&key, &mut stats).unwrap(),
+                Some(b"old".to_vec())
+            );
+            let latest_primary =
+                cloud_store(&engine, u64::MAX).with_access_locks(TsSet::from_u64s(vec![30]));
+            assert_eq!(
+                latest_primary.get(&key, &mut stats).unwrap(),
+                Some(b"old".to_vec())
+            );
+            let mut bypass = cloud_store(&engine, 40).with_access_locks(TsSet::from_u64s(vec![30]));
+            bypass.bypass_locks = TsSet::from_u64s(vec![30]);
+            assert_eq!(bypass.get(&key, &mut stats).unwrap(), Some(b"old".to_vec()));
+        }
+    }
+
+    #[test]
+    fn test_point_reads_do_not_access_committed_locks_outside_split_range() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let locks = [5, 15].map(|index| {
+            let key = kb.i_to_outer_key(index);
+            let lock = Lock::new(
+                LockType::Put,
+                key,
+                30.into(),
+                3000,
+                Some(b"new".to_vec()),
+                TimeStamp::zero(),
+                1,
+                35.into(),
+            );
+            (index, lock.to_bytes())
+        });
+        install_lock_cf_test_table(&engine, 1001, &locks);
+        let mut splitter =
+            kvengine::test_engine::Splitter::new(vec![], kvengine::IdVer::new(1, 1), 2, applier_tx);
+        splitter.split(kb.i_to_outer_key(10), vec![2, 1]);
+
+        // Each child retains the shared SST, including the other child's lock.
+        for (shard_id, outside_index) in [(2, 15), (1, 5)] {
+            let snap = engine.get_shard(shard_id).unwrap().new_snap_access();
+            let raw_key = kb.i_to_outer_key(outside_index);
+            assert!(snap.get(LOCK_CF, &raw_key, u64::MAX).value_len() > 0);
+            let store = CloudStore::new(
+                RegionSnapshot::from_snapshot(snap, None, None),
+                40,
+                TsSet::Empty,
+                false,
+                false,
+            )
+            .with_access_locks(TsSet::from_u64s(vec![30]));
+            let key = Key::from_raw(&raw_key);
+            let mut stats = Statistics::default();
+            assert_eq!(
+                store.get_committed_lock_value(&key, &mut stats).unwrap(),
+                None
+            );
+            store.get(&key, &mut stats).unwrap_err();
+        }
     }
 
     #[test]
