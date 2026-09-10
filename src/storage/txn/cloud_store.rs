@@ -1619,7 +1619,10 @@ mod tests {
                         );
                         // Omitting response values must not hide physical read accounting.
                         assert!(
-                            TxnScanner::take_statistics(&mut scanner).write.flow_stats.read_bytes
+                            TxnScanner::take_statistics(&mut scanner)
+                                .write
+                                .flow_stats
+                                .read_bytes
                                 >= 2 * value.len()
                         );
                     }
