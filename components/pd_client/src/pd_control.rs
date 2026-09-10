@@ -427,6 +427,69 @@ impl PdControl {
             .await?;
         Ok(resp)
     }
+}
+
+#[cfg(feature = "testexport")]
+impl PdControl {
+    fn is_http_client_error_retryable(err: &HttpClientError) -> bool {
+        matches!(
+            err,
+            HttpClientError::Timeout(_) | HttpClientError::Hyper(_) | HttpClientError::HyperUtil(_)
+        )
+    }
+
+    pub async fn merge_regions_by_key(
+        &self,
+        encoded_source_key: &[u8],
+        encoded_target_key: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        use log_wrappers::Value as LogValue;
+        use tikv_util::warn;
+
+        let is_error_retryable = |err: &Error| match err {
+            Error::Http(e) => Self::is_http_client_error_retryable(e),
+            Error::PdError { .. } => {
+                // Retry all PD errors for now. Some of them may not be retryable.
+                true
+            }
+            _ => false,
+        };
+
+        let start = Instant::now_coarse();
+        while start.saturating_elapsed() < timeout {
+            let Some(source_region) = self.get_region(encoded_source_key).await? else {
+                warn!("source region not found"; "key" => LogValue::key(encoded_source_key));
+                sleep_async(Duration::from_millis(200)).await;
+                continue;
+            };
+            let Some(target_region) = self.get_region(encoded_target_key).await? else {
+                warn!("target region not found"; "key" => LogValue::key(encoded_target_key));
+                sleep_async(Duration::from_millis(200)).await;
+                continue;
+            };
+
+            if source_region.id == target_region.id {
+                return Ok(());
+            }
+
+            if let Err(err) = self.merge_regions(source_region.id, target_region.id).await {
+                if is_error_retryable(&err) {
+                    warn!("merge_regions_by_key: retry for error: {:?}", err);
+                    sleep_async(Duration::from_millis(200)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            sleep_async(Duration::from_millis(500)).await;
+        }
+        let msg = format!(
+            "merge regions timeout: {} -> {}",
+            LogValue::key(encoded_source_key),
+            LogValue::key(encoded_target_key)
+        );
+        Err(Error::Timeout(msg))
+    }
 
     /// Creates TSO keyspace groups. Empty `members` are accepted; PD rejects
     /// duplicate group IDs.
@@ -509,69 +572,6 @@ impl PdControl {
             .request(PD_ADMIN_RESET_TS_PATH, Method::POST, Some(body))
             .await?;
         Ok(())
-    }
-}
-
-#[cfg(feature = "testexport")]
-impl PdControl {
-    fn is_http_client_error_retryable(err: &HttpClientError) -> bool {
-        matches!(
-            err,
-            HttpClientError::Timeout(_) | HttpClientError::Hyper(_) | HttpClientError::HyperUtil(_)
-        )
-    }
-
-    pub async fn merge_regions_by_key(
-        &self,
-        encoded_source_key: &[u8],
-        encoded_target_key: &[u8],
-        timeout: Duration,
-    ) -> Result<()> {
-        use log_wrappers::Value as LogValue;
-        use tikv_util::warn;
-
-        let is_error_retryable = |err: &Error| match err {
-            Error::Http(e) => Self::is_http_client_error_retryable(e),
-            Error::PdError { .. } => {
-                // Retry all PD errors for now. Some of them may not be retryable.
-                true
-            }
-            _ => false,
-        };
-
-        let start = Instant::now_coarse();
-        while start.saturating_elapsed() < timeout {
-            let Some(source_region) = self.get_region(encoded_source_key).await? else {
-                warn!("source region not found"; "key" => LogValue::key(encoded_source_key));
-                sleep_async(Duration::from_millis(200)).await;
-                continue;
-            };
-            let Some(target_region) = self.get_region(encoded_target_key).await? else {
-                warn!("target region not found"; "key" => LogValue::key(encoded_target_key));
-                sleep_async(Duration::from_millis(200)).await;
-                continue;
-            };
-
-            if source_region.id == target_region.id {
-                return Ok(());
-            }
-
-            if let Err(err) = self.merge_regions(source_region.id, target_region.id).await {
-                if is_error_retryable(&err) {
-                    warn!("merge_regions_by_key: retry for error: {:?}", err);
-                    sleep_async(Duration::from_millis(200)).await;
-                    continue;
-                }
-                return Err(err);
-            }
-            sleep_async(Duration::from_millis(500)).await;
-        }
-        let msg = format!(
-            "merge regions timeout: {} -> {}",
-            LogValue::key(encoded_source_key),
-            LogValue::key(encoded_target_key)
-        );
-        Err(Error::Timeout(msg))
     }
 }
 

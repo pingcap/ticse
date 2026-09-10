@@ -1293,9 +1293,7 @@ impl Switches {
             env_switch_opt(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY, 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
-        // Default on; `env_switch` would default to 1 when the variable is
-        // unset and invert the semantics.
-        let enable_keyspace_group = !env_switch_opt("NO_KEYSPACE_GROUP", 0);
+        let enable_keyspace_group = env_switch("ENABLE_KEYSPACE_GROUP");
 
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =

@@ -121,13 +121,13 @@ ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=1
 ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_SETTING="${ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD:--1}"
 ENABLE_BLOB=0
 ENABLE_CMEK=1
+ENABLE_KEYSPACE_GROUP=1
 
 TIDB_NEXT_GEN=0
 REP_LOG_LEVEL="info"
 REP_LAZY_LOAD_SHARDS_RATIO=0.5
 REP_CDC_NEWARCH=0
 CDC_KEYSPACE_COUNT=2
-NO_KEYSPACE_GROUP=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -240,6 +240,9 @@ while [ $# -gt 0 ]; do
     --disable-cmek)
         ENABLE_CMEK=0
         ;;
+    --disable-keyspace-group)
+        ENABLE_KEYSPACE_GROUP=0
+        ;;
     --tidb-next-gen)
         TIDB_NEXT_GEN=1
         ;;
@@ -257,9 +260,6 @@ while [ $# -gt 0 ]; do
     --cdc-keyspace-count)
         CDC_KEYSPACE_COUNT="$2"
         shift
-        ;;
-    --no-keyspace-group)
-        NO_KEYSPACE_GROUP=1
         ;;
     --serverless)
         FOR_SERVERLESS="$2"
@@ -315,12 +315,12 @@ export ENABLE_COLUMNAR_VECTOR_WORKLOAD
 export ENABLE_COLUMNAR_FULLTEXT_WORKLOAD
 export ENABLE_BLOB
 export ENABLE_CMEK
+export ENABLE_KEYSPACE_GROUP
 export TIDB_NEXT_GEN
 export REP_LOG_LEVEL
 export REP_LAZY_LOAD_SHARDS_RATIO
 export REP_CDC_NEWARCH
 export CDC_KEYSPACE_COUNT
-export NO_KEYSPACE_GROUP
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
