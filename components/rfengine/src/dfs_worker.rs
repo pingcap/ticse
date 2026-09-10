@@ -486,7 +486,7 @@ impl ObjectStorageWorker {
 
     pub(crate) fn run(&mut self) {
         if self.enabled {
-            self.start();
+            self.start(self.service_worker_epoch.load(Ordering::SeqCst));
         } else {
             self.healthy.set_unhealthy();
         }
@@ -511,13 +511,16 @@ impl ObjectStorageWorker {
                 return;
             }
             match task {
-                ObjectStorageTask::SetEnabled { enabled, callback } => {
-                    self.handle_set_enabled(enabled, callback);
+                ObjectStorageTask::SetEnabled(transition) => {
+                    self.handle_set_enabled(transition);
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if !self.enabled {
                         continue;
                     }
+                    // TODO: A runtime-enable catch-up can outlive local WAL retention,
+                    // leaving the worker exited and unhealthy until process restart.
+                    // Automatic recovery is intentionally deferred.
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
                         error!("dfs worker handle_sync failed, exit"; "err" => ?err);
                         self.set_unhealthy(epoch_id);
@@ -599,34 +602,39 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn handle_set_enabled(
-        &mut self,
-        enabled: bool,
-        callback: tokio::sync::oneshot::Sender<Result<()>>,
-    ) {
-        if self.enabled == enabled {
-            let _ = callback.send(Ok(()));
-            return;
-        }
-        self.enabled = enabled;
-        if enabled {
-            // Enabling only changes ownership. Let the caller poll health
-            // while this worker runs its ordinary initialization below.
-            let _ = callback.send(Ok(()));
-            self.start();
-        } else {
-            self.stop();
-            let _ = callback.send(Ok(()));
+    fn handle_set_enabled(&mut self, transition: ObjectStorageTransition) {
+        match transition {
+            ObjectStorageTransition::Enable { epoch_id, callback } => {
+                if self.enabled {
+                    let _ = callback.send(Ok(()));
+                    return;
+                }
+                self.enabled = true;
+                // Enabling only changes ownership. Let the caller poll health
+                // while this worker runs its ordinary initialization below.
+                let _ = callback.send(Ok(()));
+                self.start(epoch_id);
+            }
+            ObjectStorageTransition::Disable { callback } => {
+                if !self.enabled {
+                    let _ = callback.send(Ok(()));
+                    return;
+                }
+                self.enabled = false;
+                self.stop();
+                let _ = callback.send(Ok(()));
+            }
         }
     }
 
-    fn start(&mut self) {
+    /// Starts one worker generation from the epoch selected by its caller.
+    fn start(&mut self, epoch_id: u32) {
         // The normal lifecycle starts only after construction or `stop`, so this state
         // is already clean. Reset it defensively to keep each enable generation
         // independent: stale upload results or snapshot state must not affect
         // initialization or recover the newly enabled worker to healthy.
         self.reset_lifecycle_state();
-        self.reset(self.service_worker_epoch.load(Ordering::SeqCst));
+        self.reset(epoch_id);
 
         match self.init() {
             Ok(()) => {
@@ -1344,10 +1352,7 @@ impl ChunkHeader {
 
 #[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
-    SetEnabled {
-        enabled: bool,
-        callback: tokio::sync::oneshot::Sender<Result<()>>,
-    },
+    SetEnabled(ObjectStorageTransition),
     Sync {
         epoch_id: u32,
         file_off: u64,
@@ -1363,6 +1368,18 @@ pub(crate) enum ObjectStorageTask {
     },
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
     Close,
+}
+
+/// Runtime DFS worker ownership transition.
+#[derive(Debug)]
+pub(crate) enum ObjectStorageTransition {
+    Enable {
+        epoch_id: u32,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    Disable {
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
 }
 
 pub(crate) struct PreparedSnapshot {
@@ -1468,6 +1485,7 @@ mod tests {
 
     use async_trait::async_trait;
     use bytes::Bytes;
+    use engine_traits::ListObjectContent;
     use kvengine::dfs::{DFSConfig, MultipartUploadPart, Options, new_dfs_from_config};
     use rand::prelude::*;
 
@@ -1578,6 +1596,15 @@ mod tests {
                 });
             }
             Ok(())
+        }
+
+        fn list_objects(
+            &self,
+            _start_after: &str,
+            _prefix: Option<&str>,
+            _max_keys: Option<u32>,
+        ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
+            Ok((vec![], None))
         }
 
         async fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
@@ -1766,9 +1793,14 @@ mod tests {
 
                 // Finish disabling A, then start B with a new snapshot request.
                 let (disable_callback, _disable_result) = tokio::sync::oneshot::channel();
-                worker.handle_set_enabled(false, disable_callback);
+                worker.handle_set_enabled(ObjectStorageTransition::Disable {
+                    callback: disable_callback,
+                });
                 let (enable_callback, _enable_result) = tokio::sync::oneshot::channel();
-                worker.handle_set_enabled(true, enable_callback);
+                worker.handle_set_enabled(ObjectStorageTransition::Enable {
+                    epoch_id: EPOCH_SNAPSHOT_LEN,
+                    callback: enable_callback,
+                });
                 let current_request_token = take_snapshot_request(&compact_rx);
                 assert!(matches!(
                     &worker.snapshot_state,
@@ -1823,6 +1855,54 @@ mod tests {
                 assert!(dfs.calls().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn test_runtime_enable_uses_captured_writer_epoch_after_init_failure() {
+        // Given a disabled worker whose captured WAL position trails shared progress.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wal_data = vec![7; 1024];
+        fs::write(wal_file_name(tmp_dir.path(), 75, 4), &wal_data).unwrap();
+        let (_, task_rx) = tikv_util::mpsc::unbounded();
+        let (compact_tx, _compact_rx) = tikv_util::mpsc::unbounded();
+        let mut worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                tmp_dir.path().to_path_buf(),
+                1024 * 1024,
+                0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+                1,
+                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                1 << 20,
+                None,
+            ),
+            Arc::new(SnapshotUploadTestDfs::new()),
+            false,
+            75,
+            4,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            task_rx,
+            compact_tx,
+            Arc::new(AtomicU32::new(76)),
+            Arc::new(DfsMeter::default()),
+        );
+
+        // When runtime enable initializes and fails because remote chunks lag.
+        let (callback, _result) = tokio::sync::oneshot::channel();
+        worker.handle_set_enabled(ObjectStorageTransition::Enable {
+            epoch_id: 75,
+            callback,
+        });
+
+        // Then catch-up retains and reads from the captured epoch-75 position.
+        assert!(!worker.healthy.is_healthy());
+        assert_eq!(worker.epoch_id, 75);
+        worker.handle_sync(75, 1024).unwrap();
+        assert_eq!(worker.sync_off, 1024);
+        assert_eq!(worker.buf, wal_data);
     }
 
     #[test]
