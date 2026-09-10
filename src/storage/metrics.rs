@@ -557,6 +557,16 @@ impl From<ServerGcKeysDetail> for GcKeysDetail {
 }
 
 make_static_metric! {
+    pub struct CommittedLockReadCounter: IntCounter {
+        "result" => {
+            put,
+            delete,
+            fallback,
+            unmatched_lock,
+            error,
+        },
+    }
+
     pub struct LockUpgradeConflictCounter: IntCounter {
         "reason" => {
             duplicate_in_flight,
@@ -589,6 +599,15 @@ make_static_metric! {
 }
 
 lazy_static! {
+    /// One outcome per point key reaching CloudStore with committed-lock hints.
+    /// Fallback records delegation to ordinary MVCC, not its final read result.
+    pub static ref COMMITTED_LOCK_READ_COUNTER: CommittedLockReadCounter = register_static_int_counter_vec!(
+        CommittedLockReadCounter,
+        "tikv_storage_committed_lock_read_total",
+        "CloudStore point-key reads with committed-lock hints by lock-access outcome, not RPC count. Fallback delegates to ordinary MVCC.",
+        &["result"]
+    )
+    .unwrap();
     pub static ref KV_COMMAND_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_storage_command_total",
         "Total number of commands received.",

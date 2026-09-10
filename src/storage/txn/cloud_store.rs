@@ -16,6 +16,7 @@ use txn_types::{
 use crate::storage::{
     REQUEST_EXCEED_BOUND,
     config::ReadRescheduleOptions,
+    metrics::COMMITTED_LOCK_READ_COUNTER,
     mvcc,
     mvcc::NewerTsCheckState,
     txn::{Error, ErrorInner, Result, TxnEntry, TxnEntryStore},
@@ -51,7 +52,18 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         );
 
         if !matches!(self.access_locks, TsSet::Empty) {
-            if let Some(value) = self.get_committed_lock_value(user_key, statistics)? {
+            let lock_value = self.get_committed_lock_value(user_key, statistics);
+            let counter = match &lock_value {
+                Ok(Some(Some(_))) => &COMMITTED_LOCK_READ_COUNTER.put,
+                Ok(Some(None)) => &COMMITTED_LOCK_READ_COUNTER.delete,
+                Ok(None) => &COMMITTED_LOCK_READ_COUNTER.fallback,
+                Err(err) if matches!(err.0.as_ref(), mvcc::ErrorInner::KeyIsLocked(_)) => {
+                    &COMMITTED_LOCK_READ_COUNTER.unmatched_lock
+                }
+                Err(_) => &COMMITTED_LOCK_READ_COUNTER.error,
+            };
+            counter.inc();
+            if let Some(value) = lock_value? {
                 return Ok(value);
             }
         }
@@ -1692,6 +1704,34 @@ mod tests {
             bypass.bypass_locks = TsSet::from_u64s(vec![30]);
             assert_eq!(bypass.get(&key, &mut stats).unwrap(), Some(b"old".to_vec()));
         }
+    }
+
+    #[test]
+    fn test_point_reads_count_invalid_committed_put_lock() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let raw_key = engine.key_builder().i_to_outer_key(10);
+        let lock = Lock::new(
+            LockType::Put,
+            raw_key.clone(),
+            30.into(),
+            3000,
+            None,
+            TimeStamp::zero(),
+            1,
+            35.into(),
+        );
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &raw_key, &lock.to_bytes(), 0, &[], 0);
+        write_data(wb, &applier_tx);
+
+        let store = cloud_store(&engine, 40).with_access_locks(TsSet::from_u64s(vec![30]));
+        let before = COMMITTED_LOCK_READ_COUNTER.error.get();
+        store
+            .get(&Key::from_raw(&raw_key), &mut Statistics::default())
+            .unwrap_err();
+        // Other unit tests may run concurrently; this read must increment it.
+        assert!(COMMITTED_LOCK_READ_COUNTER.error.get() > before);
     }
 
     #[test]

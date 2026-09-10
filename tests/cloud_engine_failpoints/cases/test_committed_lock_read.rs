@@ -11,6 +11,21 @@ use txn_types::LockType;
 
 use super::{FailpointGuard, alloc_node_id_vec, i_to_key};
 
+// Read the exported counters, including lazy registration on the first hint.
+// The failpoint test runner serializes tests, so exact deltas are
+// deterministic.
+fn committed_lock_read_counts() -> [u64; 5] {
+    let metrics = tikv_util::metrics::dump(false);
+    ["put", "delete", "fallback", "unmatched_lock", "error"].map(|result| {
+        let prefix = format!("tikv_storage_committed_lock_read_total{{result=\"{result}\"}} ");
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map(|value| value.parse().unwrap())
+            .unwrap_or(0)
+    })
+}
+
 #[test]
 fn test_get_and_batch_get_read_committed_secondary_without_resolving() {
     let _failpoint_guard = FailpointGuard::new().cfg("force_batch_get_command", "return");
@@ -64,9 +79,20 @@ fn test_get_and_batch_get_read_committed_secondary_without_resolving() {
         get.set_context(ctx.clone());
         get.set_key(key.clone());
         get.set_version(read_ts.into_inner());
+        let mut expected_counts = committed_lock_read_counts();
         let response = rpc.kv_get(&get).unwrap();
         assert!(!response.has_region_error(), "{:?}", response);
         assert!(response.get_error().has_locked(), "{:?}", response);
+        assert_eq!(committed_lock_read_counts(), expected_counts);
+
+        // A hint for another transaction still returns this lock and is counted.
+        ctx.set_committed_locks(vec![start_ts.into_inner() - 1]);
+        get.set_context(ctx.clone());
+        let response = rpc.kv_get(&get).unwrap();
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(response.get_error().has_locked(), "{:?}", response);
+        expected_counts[3] += 1;
+        assert_eq!(committed_lock_read_counts(), expected_counts);
 
         ctx.set_committed_locks(vec![start_ts.into_inner()]);
         get.set_context(ctx.clone());
@@ -109,6 +135,10 @@ fn test_get_and_batch_get_read_committed_secondary_without_resolving() {
             assert!(response.get_pairs().is_empty(), "{:?}", response);
         }
 
+        // All three RPC paths count one point-key access, including Delete.
+        expected_counts[usize::from(value.is_none())] += 3;
+        assert_eq!(committed_lock_read_counts(), expected_counts);
+
         // Reads leave the lock intact; the ordinary commit path still cleans it.
         client.must_locked_with_properties(
             &key,
@@ -135,6 +165,8 @@ fn test_get_and_batch_get_read_committed_secondary_without_resolving() {
         assert!(!response.has_error(), "{:?}", response);
         assert_eq!(response.get_not_found(), value.is_none());
         assert_eq!(response.get_value(), value.as_deref().unwrap_or_default());
+        expected_counts[2] += 1;
+        assert_eq!(committed_lock_read_counts(), expected_counts);
     }
     cluster.stop();
 }
