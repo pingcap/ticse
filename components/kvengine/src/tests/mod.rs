@@ -2415,6 +2415,77 @@ fn test_approx_split_returns_none_when_no_in_span_block() {
     );
 }
 
+fn approx_split_two_write_ssts(large_keys: &[usize], small_keys: &[usize]) -> (TestEngine, Shard) {
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let large = sst_with_indexed_keys(&engine, 51, large_keys, 4096);
+    let small = sst_with_indexed_keys(&engine, 52, small_keys, 512);
+    assert!(large.kv_size > small.kv_size);
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(large, 1);
+    write_cf.add_table(small, 2);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+    (engine, shard)
+}
+
+#[test]
+fn test_approx_split_finds_smaller_sst_within_index_budget() {
+    ::test_util::init_log_for_test();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let key = shard
+        .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 2, u64::MAX)
+        .unwrap()
+        .expect("smaller SST should still be tried within budget");
+    match key {
+        ApproxSplitKey::Block(_) => {}
+        ApproxSplitKey::Sst(_) => panic!("SST starts are outside the hot span"),
+    }
+}
+
+#[test]
+fn test_approx_split_does_not_read_index_beyond_file_budget() {
+    ::test_util::init_log_for_test();
+    let _guard = crate::shard::HalfSplitIndexTestGuard::track();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    assert!(
+        shard
+            .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        crate::shard::HalfSplitIndexTestGuard::loaded_tables(),
+        vec![51]
+    );
+}
+
+#[test]
+fn test_approx_split_failed_index_load_consumes_budget() {
+    ::test_util::init_log_for_test();
+    let _guard = crate::shard::HalfSplitIndexTestGuard::fail_table(51);
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    assert!(
+        shard
+            .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        crate::shard::HalfSplitIndexTestGuard::loaded_tables(),
+        vec![51]
+    );
+}
+
 #[test]
 fn test_approx_split_uses_loaded_l0() {
     ::test_util::init_log_for_test();

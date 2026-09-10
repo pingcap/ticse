@@ -638,9 +638,12 @@ Approximate range half-split selection uses only current WRITE SST metadata.
 It first chooses the middle distinct SST start key strictly inside the requested
 range. If none exists, it reads current indexes of overlapping loaded WRITE SSTs
 in descending `kv_size` order and returns the first in-span block start. Bound
-keys are skipped. A failed index load is counted once per check
-(`kv_engine_half_split_index_error`), logged once, and does not abort the
-search or last-resort bucket fallback. The path revalidates the cached keyspace
+keys are skipped. Index loads are capped at 8 files and 512KiB of current-index
+bytes (footer size, counted before the load; failed loads still consume the
+budget). Exhausting the budget is counted separately from index-load errors and
+returns no in-span key so last-resort bucket fallback can still run. A failed
+index load is counted once per check (`kv_engine_half_split_index_error`),
+logged once, and does not abort the search or last-resort bucket fallback. The path revalidates the cached keyspace
 ID against both outer range bounds before converting an inner candidate back to
 an outer key; ranges spanning multiple keyspaces are skipped because inner keys
 do not retain their source keyspace. Related unloaded WRITE/L0 SSTs make the

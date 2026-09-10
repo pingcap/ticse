@@ -1,6 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 use std::{
     cmp,
     collections::{BTreeMap, HashMap, HashSet},
@@ -38,8 +40,8 @@ use crate::{
     },
     limiter::RegionLimiter,
     metrics::{
-        ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_INDEX_ERROR,
-        HALF_SPLIT_TABLES_HISTOGRAM,
+        ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_INDEX_BUDGET_EXHAUSTED,
+        HALF_SPLIT_INDEX_ERROR, HALF_SPLIT_TABLES_HISTOGRAM,
     },
     prepare::FilePrepareType,
     table::{
@@ -284,6 +286,53 @@ pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
+
+// WRITE CF has 3 levels (at most one overlapping SST each) plus overlapping
+// L0. Eight files covers that common case without letting an L0 pile monopolize
+// the store-wide split-check slot.
+const HALF_SPLIT_MAX_INDEX_FILES: usize = 8;
+// Current-version index only (`footer.index_len`). A 16MiB SST / 64KiB block
+// is ~256 keys; tens of KiB is typical, so 512KiB covers several files or one
+// oversized index.
+const HALF_SPLIT_MAX_INDEX_BYTES: usize = 512 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static HALF_SPLIT_FAIL_INDEX_TABLE: Cell<Option<u64>> = const { Cell::new(None) };
+    static HALF_SPLIT_LOADED_INDEX_TABLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) struct HalfSplitIndexTestGuard {
+    prev_fail: Option<u64>,
+}
+
+#[cfg(test)]
+impl HalfSplitIndexTestGuard {
+    pub(crate) fn track() -> Self {
+        let prev_fail = HALF_SPLIT_FAIL_INDEX_TABLE.with(Cell::get);
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().clear());
+        Self { prev_fail }
+    }
+
+    pub(crate) fn fail_table(table_id: u64) -> Self {
+        let prev_fail = HALF_SPLIT_FAIL_INDEX_TABLE.with(|c| c.replace(Some(table_id)));
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().clear());
+        Self { prev_fail }
+    }
+
+    pub(crate) fn loaded_tables() -> Vec<u64> {
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HalfSplitIndexTestGuard {
+    fn drop(&mut self) {
+        HALF_SPLIT_FAIL_INDEX_TABLE.with(|c| c.set(self.prev_fail));
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().clear());
+    }
+}
 
 fn is_same_pending_encryption_state(
     current: &EncryptionState,
@@ -1122,6 +1171,34 @@ impl Shard {
     /// also returns no key because an inner key cannot be converted back to an
     /// unambiguous outer key.
     pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
+        // Allow several overlapping L0s in addition to stable levels. The byte
+        // cap also prevents a single large index from consuming unbounded work.
+        self.approx_split_with_index_budget(
+            start_key,
+            end_key,
+            HALF_SPLIT_MAX_INDEX_FILES,
+            HALF_SPLIT_MAX_INDEX_BYTES as u64,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approx_split_with_index_budget_for_test(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        max_index_files: usize,
+        max_index_bytes: u64,
+    ) -> Result<Option<ApproxSplitKey>> {
+        self.approx_split_with_index_budget(start_key, end_key, max_index_files, max_index_bytes)
+    }
+
+    fn approx_split_with_index_budget(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        max_index_files: usize,
+        max_index_bytes: u64,
+    ) -> Result<Option<ApproxSplitKey>> {
         // `keyspace_id` is cached when the range is created, but range bounds
         // can be replaced by merge/recovery code. Re-derive the ID before
         // using `to_outer_key`, and reject ranges whose exclusive end belongs
@@ -1204,7 +1281,17 @@ impl Shard {
         tables.sort_unstable_by(|a, b| b.kv_size.cmp(&a.kv_size).then_with(|| a.id().cmp(&b.id())));
         let mut index_errors = 0u64;
         let mut last_index_err = None;
-        for table in &tables {
+        // Permit multiple overlapping L0s as well as the stable levels, while
+        // bounding work in the store's single split-check slot. Count cached
+        // indexes and failed loads too, so cache state cannot bypass the cap.
+        let mut remaining_index_bytes = max_index_bytes;
+        for (attempt, table) in tables.iter().enumerate() {
+            let index_bytes = table.current_index_size();
+            if attempt >= max_index_files || index_bytes > remaining_index_bytes {
+                HALF_SPLIT_INDEX_BUDGET_EXHAUSTED.inc();
+                break;
+            }
+            remaining_index_bytes -= index_bytes;
             match Self::in_span_block_key(table, range) {
                 Ok(Some(inner)) => {
                     Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
@@ -1246,6 +1333,16 @@ impl Shard {
     /// bound key when the seek key equals the index common prefix; those keys
     /// are skipped instead of changing global seek semantics.
     fn in_span_block_key(table: &SsTable, range: DataBound<'_>) -> Result<Option<OwnedInnerKey>> {
+        #[cfg(test)]
+        {
+            HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().push(table.id()));
+            if HALF_SPLIT_FAIL_INDEX_TABLE.with(Cell::get) == Some(table.id()) {
+                return Err(box_err!(
+                    "injected half-split index error for table {}",
+                    table.id()
+                ));
+            }
+        }
         let index = table.try_load_index(false)?;
         let mut first = index.seek_block(range.lower_bound);
         let last = index.seek_block_bigger_or_equal(range.upper_bound);
@@ -5124,6 +5221,86 @@ mod tests {
     use protobuf::Message;
 
     use super::*;
+    use crate::table::{
+        file::InMemFile,
+        sstable::{BlockCache, SsTable},
+    };
+
+    #[test]
+    fn test_approx_split_index_budget_counts_failed_loads_and_bytes() {
+        let (engine, _) = crate::test_engine::new_test_engine_opt(false, 256, "");
+        let shard = engine.get_shard(1).unwrap();
+        let make_table = |id, corrupt: bool| {
+            let mut builder = table::sstable::builder::Builder::new(
+                id,
+                256,
+                engine.opts.table_builder_options.compression_tps[0],
+                engine.opts.table_builder_options.compression_lvl,
+                table::ChecksumType::Crc32,
+                None,
+            );
+            let payload = vec![b'v'; 512];
+            for key in [b"a", b"m", b"z"] {
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(key),
+                        &table::Value::new_with_meta_version(0, 1, 0, &payload),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut bytes = Vec::new();
+            builder.finish(0, &mut bytes).unwrap();
+            let clean = SsTable::new(
+                Arc::new(InMemFile::new(id, Bytes::from(bytes.clone()))),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            if !corrupt {
+                return clean;
+            }
+            bytes[clean.meta_offset() as usize] ^= 1;
+            SsTable::new(
+                Arc::new(InMemFile::new(id, Bytes::from(bytes))),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap()
+        };
+        let broken = make_table(101, true);
+        let good = make_table(102, false);
+        assert!(broken.try_load_index(false).is_err());
+        let bytes = broken.current_index_size() + good.current_index_size();
+        let mut cf = ShardCfBuilder::new(WRITE_CF);
+        cf.add_table(broken, 1);
+        cf.add_table(good, 2);
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+        shard.set_data_opt(data.build(), false);
+
+        // The first failed index consumes a file slot. A later usable index
+        // must not bypass either the file cap or the cumulative byte cap.
+        assert!(
+            shard
+                .approx_split_with_index_budget(b"b", b"y", 1, bytes)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            shard
+                .approx_split_with_index_budget(b"b", b"y", 2, bytes - 1)
+                .unwrap()
+                .is_none()
+        );
+        let Some(ApproxSplitKey::Block(key)) = shard
+            .approx_split_with_index_budget(b"b", b"y", 2, bytes)
+            .unwrap()
+        else {
+            panic!("the second index should be usable within both budgets");
+        };
+        assert_eq!(key.to_raw().unwrap(), b"m");
+    }
 
     #[test]
     fn test_from_merged_adjacent_preserves_empty_end() {

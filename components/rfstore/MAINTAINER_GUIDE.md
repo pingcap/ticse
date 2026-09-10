@@ -1155,7 +1155,8 @@ Flow stats reporting.
   to Region encoding, and intersects it with the current Region. Split keys are
   chosen in this order: a current bucket boundary strictly inside the hot span;
   otherwise `approx_split` on that span (WRITE SST start, then overlapping
-  loaded WRITE SST block indexes in descending `kv_size` order), rejecting keys
+  loaded WRITE SST block indexes in descending `kv_size` order, capped at 8
+  files and 512KiB of current-index bytes), rejecting keys
   that are not strictly inside the span; otherwise, as
   last-resort liveness, the middle internal bucket of the current Region. The
   last step is used only when SST metadata has no in-span candidate and valid
