@@ -1719,39 +1719,85 @@ impl EncryptionKeyManager {
         }
     }
 
-    fn start_cmek_health_check_task(&self, mut shutdown_rx: watch::Receiver<bool>) {
+    fn start_cmek_health_check_task(&self, shutdown_rx: watch::Receiver<bool>) {
         let runtime = self.runtime.clone();
         let active_keyspace_counts = self.keyspace_active_shard_counts.clone();
         let keyspace_to_encryption_entry = self.keyspace_to_encryption_entry.clone();
-        runtime.spawn(async move {
-            let mut ticker = tokio::time::interval(CMEK_HEALTH_CHECK_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut metrics_ticker = tokio::time::interval(CMEK_HEALTH_METRICS_INTERVAL);
-            metrics_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            loop {
-                tokio::select! {
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = metrics_ticker.tick() => {
-                        Self::refresh_cmek_health_metrics(
-                            active_keyspace_counts.as_ref(),
-                            keyspace_to_encryption_entry.as_ref(),
-                        );
-                    }
-                    _ = ticker.tick() => {
-                        Self::run_cmek_health_check_once(
-                            active_keyspace_counts.as_ref(),
-                            keyspace_to_encryption_entry.as_ref(),
-                        )
-                        .await;
+        // Run metrics refresh and KMS health checks as sibling tasks on the
+        // encryption runtime so a slow decrypt pass cannot starve the gauge.
+        let metrics_shutdown = shutdown_rx.clone();
+        let metrics_counts = active_keyspace_counts.clone();
+        let metrics_entries = keyspace_to_encryption_entry.clone();
+        runtime.spawn(async move {
+            Self::run_cmek_health_metrics_loop(
+                metrics_shutdown,
+                metrics_counts,
+                metrics_entries,
+                CMEK_HEALTH_METRICS_INTERVAL,
+            )
+            .await;
+        });
+        runtime.spawn(async move {
+            Self::run_cmek_health_check_loop(
+                shutdown_rx,
+                active_keyspace_counts,
+                keyspace_to_encryption_entry,
+                CMEK_HEALTH_CHECK_INTERVAL,
+            )
+            .await;
+        });
+    }
+
+    async fn run_cmek_health_metrics_loop(
+        mut shutdown_rx: watch::Receiver<bool>,
+        active_keyspace_counts: Arc<DashMap<u32, usize>>,
+        keyspace_to_encryption_entry: Arc<DashMap<u32, Arc<KeyspaceEncryptionEntry>>>,
+        interval: Duration,
+    ) {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
                     }
                 }
+                _ = ticker.tick() => {
+                    Self::refresh_cmek_health_metrics(
+                        active_keyspace_counts.as_ref(),
+                        keyspace_to_encryption_entry.as_ref(),
+                    );
+                }
             }
-        });
+        }
+    }
+
+    async fn run_cmek_health_check_loop(
+        mut shutdown_rx: watch::Receiver<bool>,
+        active_keyspace_counts: Arc<DashMap<u32, usize>>,
+        keyspace_to_encryption_entry: Arc<DashMap<u32, Arc<KeyspaceEncryptionEntry>>>,
+        interval: Duration,
+    ) {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    Self::run_cmek_health_check_once(
+                        active_keyspace_counts.as_ref(),
+                        keyspace_to_encryption_entry.as_ref(),
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     fn refresh_cmek_health_metrics(
@@ -3628,6 +3674,64 @@ mod tests {
             &mgr.keyspace_to_encryption_entry,
         );
         assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 0);
+    }
+
+    #[test]
+    fn test_health_metrics_refresh_while_health_check_is_blocked() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reset_cmek_health_check_metric();
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+        let (meta, _) = build_test_encryption_meta(44);
+        let key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .unwrap();
+        mgr.register_current_key_for_shard(1, key).unwrap();
+        *mgr.keyspace_to_encryption_entry
+            .get(&44)
+            .unwrap()
+            .health_check_status
+            .lock()
+            .unwrap() = KeyspaceCmekHealthStatus::Failed;
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 0);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let counts = mgr.keyspace_active_shard_counts.clone();
+        let entries = mgr.keyspace_to_encryption_entry.clone();
+        let metrics = mgr.get_runtime().spawn(async move {
+            EncryptionKeyManager::run_cmek_health_metrics_loop(
+                shutdown_rx,
+                counts,
+                entries,
+                Duration::from_millis(10),
+            )
+            .await;
+        });
+        let blocked_health = mgr.get_runtime().spawn(std::future::pending::<()>());
+
+        new_test_runtime().block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get() == 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "metrics loop should refresh while a health-check future is still pending"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(!blocked_health.is_finished());
+        let _ = shutdown_tx.send(true);
+        new_test_runtime().block_on(async {
+            metrics.await.unwrap();
+        });
+        blocked_health.abort();
     }
 
     #[test]
