@@ -479,13 +479,8 @@ impl PdControl {
         config: HashMap<String, String>,
     ) -> Result<KeyspaceMeta> {
         let path = format!("{PD_KEYSPACE_PATH}/{keyspace_name}/config");
-        let body = Bytes::from(serde_json::to_vec(&UpdateKeyspaceConfigParams {
-            config,
-        })?);
-        let resp = self
-            .client
-            .request(path, Method::PATCH, Some(body))
-            .await?;
+        let body = Bytes::from(serde_json::to_vec(&UpdateKeyspaceConfigParams { config })?);
+        let resp = self.client.request(path, Method::PATCH, Some(body)).await?;
         Ok(serde_json::from_slice(&resp)?)
     }
 
@@ -1026,10 +1021,7 @@ mod tests {
     #[test]
     fn test_update_keyspace_config_payload() {
         let params = UpdateKeyspaceConfigParams {
-            config: HashMap::from([(
-                "tso_keyspace_group_id".to_string(),
-                "1".to_string(),
-            )]),
+            config: HashMap::from([("tso_keyspace_group_id".to_string(), "1".to_string())]),
         };
         assert_eq!(
             serde_json::to_value(params).unwrap(),

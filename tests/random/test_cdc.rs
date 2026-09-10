@@ -218,7 +218,10 @@ fn test_random_cdc() {
     // the skew injection, and a fixed (min-based) CDC could never reach a
     // group-0 verify_ts, so verify on the cross-group min TSO.
     let verify_ts = if switches.enable_keyspace_group {
-        runtime.block_on(pd_client.get_min_tso()).unwrap().into_inner()
+        runtime
+            .block_on(pd_client.get_min_tso())
+            .unwrap()
+            .into_inner()
     } else {
         client.get_ts().into_inner()
     };

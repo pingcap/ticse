@@ -533,10 +533,9 @@ pub(crate) fn setup_tso_keyspace_group(
         keyspaces: vec![],
     }]))
     .unwrap();
-    block_on(pd_control.alloc_keyspace_group_nodes(
-        USER_TSO_KEYSPACE_GROUP_ID,
-        PD_TSO_SVC_COUNT as u32,
-    ))
+    block_on(
+        pd_control.alloc_keyspace_group_nodes(USER_TSO_KEYSPACE_GROUP_ID, PD_TSO_SVC_COUNT as u32),
+    )
     .unwrap();
     for name in keyspace_names {
         block_on(pd_control.update_keyspace_config(
