@@ -218,7 +218,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     async fn scanner(
         &mut self,
         desc: bool,
-        _key_only: bool,
+        key_only: bool,
         check_has_newer_ts_data: bool,
         load_commit_ts: bool,
         lower_bound: Option<Key>,
@@ -234,15 +234,18 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "upper_bound" => ?upper_bound
         );
 
-        self.scanner_inner(
-            desc,
-            lower_bound,
-            upper_bound,
-            false,
-            check_has_newer_ts_data,
-            load_commit_ts,
-        )
-        .await
+        let mut scanner = self
+            .scanner_inner(
+                desc,
+                lower_bound,
+                upper_bound,
+                false,
+                check_has_newer_ts_data,
+                load_commit_ts,
+            )
+            .await?;
+        scanner.key_only = key_only;
+        Ok(scanner)
     }
 
     fn get_kvengine_snap(&self) -> Option<kvengine::SnapAccess> {
@@ -985,6 +988,7 @@ pub struct CloudStoreScanner {
     lower_bound: Bytes,
     upper_bound: Bytes,
     output_delete: bool,
+    key_only: bool,
     met_newer_ts_data: NewerTsCheckState,
     load_commit_ts: bool,
     fair_cpu_checkpoint_entries: usize,
@@ -1021,6 +1025,7 @@ impl CloudStoreScanner {
             lower_bound,
             upper_bound,
             output_delete,
+            key_only: false,
             met_newer_ts_data: if check_has_newer_ts_data {
                 NewerTsCheckState::NotMetYet
             } else {
@@ -1133,7 +1138,13 @@ impl CloudStoreScanner {
                 // Tick processed_key because it's visible to user.
                 self.stats.write.processed_keys += 1;
                 self.stats.processed_size += key_len + val.len();
-                return Ok(Some((key, user_meta, val.to_vec())));
+                // Preserve visibility and read statistics before omitting the value.
+                let value = if self.key_only {
+                    Vec::new()
+                } else {
+                    val.to_vec()
+                };
+                return Ok(Some((key, user_meta, value)));
             }
             self.stats.write.next_tombstone += 1;
             self.iter.next().await;
@@ -1546,6 +1557,113 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_key_only_scan_preserves_visible_keys_and_metadata() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let value = vec![b'v'; 128 * 1024];
+        for i in 10..13 {
+            write_value(&applier_tx, &kb.i_to_outer_key(i), &value, 100, 200);
+        }
+        switch_mem_table(&applier_tx);
+        write_delete(&applier_tx, &kb.i_to_outer_key(11), 300, 400);
+
+        for async_scan in [false, true] {
+            for reverse in [false, true] {
+                for key_only in [false, true] {
+                    for read_ts in [200, 400] {
+                        let mut store = cloud_store(&engine, read_ts);
+                        let lower = Some(Key::from_raw(&kb.i_to_outer_key(10)));
+                        let upper = Some(Key::from_raw(&kb.i_to_outer_key(13)));
+                        let mut scanner = if async_scan {
+                            block_on(
+                                store.scanner_async(reverse, key_only, true, true, lower, upper),
+                            )
+                        } else {
+                            store.scanner(reverse, key_only, true, true, lower, upper)
+                        }
+                        .unwrap();
+                        let mut expected = if read_ts == 200 {
+                            vec![10, 11, 12]
+                        } else {
+                            vec![10, 12]
+                        };
+                        if reverse {
+                            expected.reverse();
+                        }
+                        for i in expected {
+                            let (key, entry) = if async_scan {
+                                block_on(scanner.next_entry_async())
+                            } else {
+                                TxnScanner::next_entry(&mut scanner)
+                            }
+                            .unwrap()
+                            .unwrap();
+                            assert_eq!(key.to_raw().unwrap(), kb.i_to_outer_key(i));
+                            assert_eq!(
+                                entry.value.as_slice(),
+                                if key_only { &[] } else { value.as_slice() }
+                            );
+                            assert_eq!(entry.commit_ts, Some(TimeStamp::new(200)));
+                        }
+                        assert!(
+                            if async_scan {
+                                block_on(scanner.next_async())
+                            } else {
+                                scanner.next()
+                            }
+                            .unwrap()
+                            .is_none()
+                        );
+                        // Omitting response values must not hide physical read accounting.
+                        assert!(
+                            TxnScanner::take_statistics(&mut scanner).write.flow_stats.read_bytes
+                                >= 2 * value.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_key_only_scan_preserves_lock_errors() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let key = engine.key_builder().i_to_outer_key(10);
+        write_value(&applier_tx, &key, b"value", 100, 200);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(
+            LOCK_CF,
+            &key,
+            &lock_bytes_with_type(&key, 300, LockType::Put),
+            0,
+            &[],
+            0,
+        );
+        write_data(wb, &applier_tx);
+        for async_scan in [false, true] {
+            for reverse in [false, true] {
+                let mut store = cloud_store(&engine, 400);
+                let mut scanner = if async_scan {
+                    block_on(store.scanner_async(reverse, true, false, false, None, None))
+                } else {
+                    store.scanner(reverse, true, false, false, None, None)
+                }
+                .unwrap();
+                let result = if async_scan {
+                    block_on(scanner.next_async())
+                } else {
+                    scanner.next()
+                };
+                assert!(matches!(
+                    result.unwrap_err(),
+                    Error(box ErrorInner::Mvcc(mvcc::Error(box mvcc::ErrorInner::KeyIsLocked(_))))
+                ));
+            }
+        }
     }
 
     #[test]
