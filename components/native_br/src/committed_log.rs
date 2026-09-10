@@ -41,9 +41,11 @@ use crate::{
 };
 
 mod replay;
+mod source;
 mod stats;
 
-use replay::{SegmentReplayPlan, load_listed_segments, recovery_concurrency};
+use replay::{SegmentReplayPlan, recovery_concurrency};
+use source::read_entries;
 pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
 
 pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
@@ -542,12 +544,13 @@ pub fn restore_keyspace_from_committed_log(
 
     cluster.add_shards_need_flush(&shards_need_flush);
     let replay = replay_plan.start(cluster.get_kvengine(), recovery_concurrency())?;
-    let dfs = context.dfs.clone();
     let replayed_change_sets = replay.run(
         context.dfs.get_runtime(),
-        move |dispatcher| async move {
-            load_listed_segments(dfs.as_ref(), &backup_meta, &dispatcher).await
-        },
+        read_entries(
+            context.dfs.clone(),
+            backup_meta,
+            context.config.committed_log_prefetch,
+        ),
         |finished, total| {
             reporter.report_step_progress(
                 RestoreStep::ReplayCommittedLog,

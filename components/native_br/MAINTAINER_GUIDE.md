@@ -419,17 +419,31 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   are duplicate delivery and are skipped, the exact next index is consumed,
   and a greater selected index fails as a hole. Completion also verifies that
   every Region reached its exported index.
-- A dedicated loader reads and decodes files in archive order, moving entries
-  into fixed replay groups with one context per group. Sorted Region IDs are
-  assigned round-robin to at most `RECOVERY_CONCURRENCY` groups (at least one).
+- Replay consumes a `Stream` of entry batches, without segment IDs, DFS access,
+  or prefetch configuration. The source in `src/committed_log/source.rs` selects
+  files from the manifest's segment range, validates and decodes them in archive
+  order on the polling thread. Construction does no I/O, so baseline-only
+  restores can drop the stream without starting downloads. Record index bounds
+  remain the replayer's responsibility; baselines come only from the manifest.
+  A dedicated loader moves batches into fixed replay groups with one context
+  per group. Sorted Region IDs are assigned round-robin to at most
+  `RECOVERY_CONCURRENCY` groups (at least one).
   Each group's Tokio FIFO holds one pending data-file batch; this bounds queued
   batches, not bytes or KVEngine memory. Files need no global replay barrier.
   Each replay invocation owns an isolated Tokio blocking pool with one slot per
   replay group plus one for the loader; the coordinator occupies no pool slot.
   DFS listing/reads and queue sends use the existing DFS runtime. Errors close a
-  Tokio watch channel to cancel loading and wake replay receives. All tasks are
-  joined before replay returns, including on failure. Replay planning, segment
-  loading, and pool orchestration live in `src/committed_log/replay.rs`.
+  Tokio watch channel to cancel loading and wake replay receives. The loader
+  publishes source errors before dropping its dispatcher and closing inputs.
+  Loader and replay tasks are joined before replay returns, including on failure.
+  Prefetch independently queues compressed files on the DFS runtime in archive
+  order. `RestoreConfig::committed_log_prefetch` bounds the completed queue and
+  each metadata/data download window; at most another window of data downloads
+  can be in flight or waiting to enter the queue. These are file-count, not byte
+  limits. Dropping the stream cancels its producer and pending reads via a
+  futures `RemoteHandle`. Ordered `try_buffered` streams and a bounded channel
+  implement prefetch within the source; replay planning and pool orchestration
+  remain in `src/committed_log/replay.rs`.
 - Manifest construction validates only that the selected Region states form one
   exact, gap-free tree covering the keyspace. It must not read segments or add
   per-Region content preflight checks unless a concrete end-to-end failure can

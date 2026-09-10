@@ -2,22 +2,15 @@
 
 use std::collections::HashMap;
 
-use api_version::ApiV2;
-use engine_traits::GetObjectOptions;
-use kvengine::{
-    ShardMeta,
-    dfs::{Dfs, FileType},
-};
+use futures::{Stream, TryStreamExt};
+use kvengine::ShardMeta;
 use kvproto::metapb;
 use rfenginepb::{
     CommittedLogBackupMeta, RaftEntryRecord, RaftLogBaseline, RegionExport, RegionExportState,
 };
 use rfstore::store::{
-    CommittedLogReplayTarget, CommittedLogReplayer,
-    peer_storage::decode_snap_data,
-    worker::raft_log_export::{
-        RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, decode_segment_data_file, restore_entry,
-    },
+    CommittedLogReplayTarget, CommittedLogReplayer, peer_storage::decode_snap_data,
+    worker::raft_log_export::restore_entry,
 };
 use tokio::{
     runtime::Runtime,
@@ -27,11 +20,9 @@ use tokio::{
 
 use super::{
     COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error, region_export_matches_region,
-    segment_id_from_object_key,
 };
 use crate::{
     error::{Error, Result},
-    metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
     restore_keyspace::CommittedLogBaselineShard,
 };
 
@@ -135,7 +126,7 @@ impl SegmentReplayPlan {
         concurrency: usize,
     ) -> Result<SegmentReplay> {
         let engine_id = engine.get_engine_id();
-        let mut regions = HashMap::with_capacity(self.regions.len());
+        let mut region_workers = HashMap::with_capacity(self.regions.len());
         let worker_count = concurrency.max(1).min(self.regions.len());
         let mut targets = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut ordered_regions = self.regions.into_iter().collect::<Vec<_>>();
@@ -157,20 +148,16 @@ impl SegmentReplayPlan {
             );
             let worker = offset % worker_count;
             targets[worker].push(target);
-            regions.insert(
-                region_id,
-                SegmentReplayRegion {
-                    start: region.target.base_segment_id,
-                    end: region.target.end_segment_id,
-                    worker,
-                },
-            );
+            region_workers.insert(region_id, worker);
         }
         let replayers = targets
             .into_iter()
             .map(|targets| CommittedLogReplayer::new(engine.clone(), targets))
             .collect::<kvengine::Result<Vec<_>>>()?;
-        Ok(SegmentReplay { regions, replayers })
+        Ok(SegmentReplay {
+            region_workers,
+            replayers,
+        })
     }
 }
 
@@ -185,16 +172,9 @@ pub(super) fn recovery_concurrency() -> usize {
         .max(1)
 }
 
-/// Routes a Region's selected segment range to one replay group.
-struct SegmentReplayRegion {
-    start: u64,
-    end: u64,
-    worker: usize,
-}
-
 /// Replays fixed Region groups in a pool owned by this restore invocation.
 pub(super) struct SegmentReplay {
-    regions: HashMap<u64, SegmentReplayRegion>,
+    region_workers: HashMap<u64, usize>,
     replayers: Vec<CommittedLogReplayer>,
 }
 
@@ -204,26 +184,23 @@ enum ReplayEvent {
 }
 
 /// Owns routing and bounded queues, so dropping the loader closes every replay
-/// input. Each message owns one worker's entries from one decoded data file.
-pub(super) struct SegmentDispatcher {
-    regions: HashMap<u64, SegmentReplayRegion>,
+/// input. Each message owns one worker's entries from one input batch.
+struct ReplayDispatcher {
+    region_workers: HashMap<u64, usize>,
     senders: Vec<mpsc::Sender<Vec<RaftEntryRecord>>>,
 }
 
-impl SegmentDispatcher {
-    /// Moves a decoded file's selected entries into the bounded replay queues.
-    async fn dispatch(&self, segment_id: u64, entries: Vec<RaftEntryRecord>) -> Result<()> {
+impl ReplayDispatcher {
+    /// Moves selected entries into their Regions' bounded replay queues.
+    async fn dispatch(&self, entries: Vec<RaftEntryRecord>) -> Result<()> {
         let mut batches = (0..self.senders.len())
             .map(|_| Vec::new())
             .collect::<Vec<_>>();
         for record in entries {
-            let Some(region) = self.regions.get(&record.region_id) else {
+            let Some(&worker) = self.region_workers.get(&record.region_id) else {
                 continue;
             };
-            if segment_id < region.start || segment_id > region.end {
-                continue;
-            }
-            batches[region.worker].push(record);
+            batches[worker].push(record);
         }
         for (sender, batch) in self.senders.iter().zip(batches) {
             if batch.is_empty() {
@@ -269,18 +246,15 @@ fn replay_worker(
 }
 
 impl SegmentReplay {
-    /// Starts the loader and replay groups, then waits for all of them to
-    /// finish. Workers use an isolated pool; DFS I/O stays on the supplied
-    /// runtime.
-    pub(super) fn run<F>(
+    /// Consumes selected entry batches and joins all workers. The stream is
+    /// polled on the isolated loader thread with the supplied I/O runtime;
+    /// baseline-only restores drop it without polling.
+    pub(super) fn run(
         self,
         io_runtime: &Runtime,
-        load: impl FnOnce(SegmentDispatcher) -> F + Send + 'static,
+        batches: impl Stream<Item = Result<Vec<RaftEntryRecord>>> + Send + 'static,
         mut report_progress: impl FnMut(u64, u64),
-    ) -> Result<Vec<kvenginepb::ChangeSet>>
-    where
-        F: std::future::Future<Output = Result<()>>,
-    {
+    ) -> Result<Vec<kvenginepb::ChangeSet>> {
         let (completed, total) = self.region_progress();
         report_progress(completed, total);
         if completed == total {
@@ -289,11 +263,11 @@ impl SegmentReplay {
 
         let mut workers = ReplayWorkerPool::new(self.replayers.len())?;
         let (events, results) = mpsc::unbounded_channel();
-        let dispatcher = SegmentDispatcher {
-            regions: self.regions,
+        let dispatcher = ReplayDispatcher {
+            region_workers: self.region_workers,
             senders: workers.spawn_replayers(self.replayers, &events),
         };
-        workers.spawn_loader(io_runtime, dispatcher, load, events);
+        workers.spawn_loader(io_runtime, dispatcher, batches, events);
 
         // Also drive I/O and timers when the supplied runtime is current-thread.
         io_runtime.block_on(workers.wait(results, completed, total, report_progress))
@@ -379,33 +353,36 @@ impl ReplayWorkerPool {
         senders
     }
 
-    fn spawn_loader<F>(
+    fn spawn_loader(
         &mut self,
         io_runtime: &Runtime,
-        dispatcher: SegmentDispatcher,
-        load: impl FnOnce(SegmentDispatcher) -> F + Send + 'static,
+        dispatcher: ReplayDispatcher,
+        batches: impl Stream<Item = Result<Vec<RaftEntryRecord>>> + Send + 'static,
         events: mpsc::UnboundedSender<ReplayEvent>,
-    ) where
-        F: std::future::Future<Output = Result<()>>,
-    {
+    ) {
         let io_runtime = io_runtime.handle().clone();
         let mut cancelled = self.cancelled.clone();
         self.tasks.spawn_blocking_on(
             move || {
-                // Keep inputs open until the loader result is published, so
-                // missing-tail errors cannot mask a read/decode failure.
-                let inputs = dispatcher.senders.clone();
                 let result = tikv_util::init_task_local_sync(|| {
                     io_runtime.block_on(async {
                         tokio::select! {
                             biased;
                             _ = cancelled.changed() => Err(committed_log_error("committed-log replay cancelled")),
-                            result = load(dispatcher) => result,
+                            result = async {
+                                futures::pin_mut!(batches);
+                                while let Some(entries) = batches.try_next().await? {
+                                    dispatcher.dispatch(entries).await?;
+                                }
+                                Ok(())
+                            } => result,
                         }
                     })
                 });
+                // Publish the source error before closing replay inputs, so a
+                // missing-tail error cannot mask a read/decode failure.
                 let _ = events.send(ReplayEvent::Finished(result.map(|()| Vec::new())));
-                drop(inputs);
+                drop(dispatcher);
             },
             self.runtime.handle(),
         );
@@ -469,108 +446,12 @@ impl ReplayWorkerPool {
     }
 }
 
-/// Reads and validates selected segments in archive order, dispatching each
-/// decoded data file to the replay groups with bounded-queue backpressure.
-pub(super) async fn load_listed_segments(
-    dfs: &dyn Dfs,
-    meta: &CommittedLogBackupMeta,
-    dispatcher: &SegmentDispatcher,
-) -> Result<()> {
-    let cluster_id = meta.cluster_id;
-    let minimum_segment_id = meta
-        .regions
-        .iter()
-        .map(|region| region.get_state().base_segment_id)
-        .filter(|segment_id| *segment_id != 0)
-        .min()
-        .unwrap_or_default();
-    let maximum_segment_id = meta
-        .regions
-        .iter()
-        .map(|region| region.get_state().end_segment_id)
-        .max()
-        .unwrap();
-    let keyspace_id =
-        ApiV2::get_u32_keyspace_id_by_key(&meta.regions[0].start_key).unwrap_or_default();
-    let mut start_after = format!(
-        "{:016x}.{}",
-        minimum_segment_id - 1,
-        FileType::RaftLogSegment.suffix()
-    );
-    loop {
-        let (mut objects, _, next_start_after) = dfs
-            .list(&start_after, Some(RAFT_ENTRY_SEGMENT_OBJECT_PREFIX), None)
-            .await
-            .map_err(|err| committed_log_error(format!("failed to list segments: {err}")))?;
-        objects.sort_by(|left, right| left.key.cmp(&right.key));
-        for object in objects {
-            let segment_id = segment_id_from_object_key(&object.key)?;
-            if segment_id < minimum_segment_id {
-                continue;
-            }
-            if segment_id > maximum_segment_id {
-                return Ok(());
-            }
-            let data = dfs
-                .get_object(
-                    object.key.clone(),
-                    object.key.clone(),
-                    GetObjectOptions::default(),
-                )
-                .await?;
-            NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
-            let mut segment = decode_segment(&data)
-                .map_err(|err| committed_log_error(format!("invalid segment: {err}")))?;
-            if segment.cluster_id != cluster_id {
-                return Err(committed_log_error(format!(
-                    "segment {} belongs to cluster {}, expected {}",
-                    segment_id, segment.cluster_id, cluster_id
-                )));
-            }
-            segment.segment_id = segment_id;
-            for data_file in segment
-                .segment_data
-                .iter()
-                .filter(|data| data.keyspace_id == keyspace_id)
-                .flat_map(|data| &data.data_files)
-            {
-                let key = dfs.file_key(data_file.id, FileType::RaftLogSegmentData);
-                let data = dfs
-                    .get_object(key.clone(), key, GetObjectOptions::default())
-                    .await?;
-                NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
-                let data_segment = decode_segment_data_file(&data, data_file.compression_type)
-                    .map_err(|err| {
-                        committed_log_error(format!(
-                            "invalid segment data file {}: {err}",
-                            data_file.id
-                        ))
-                    })?;
-                if data_segment.cluster_id != cluster_id {
-                    return Err(committed_log_error(format!(
-                        "invalid segment data file {} contents",
-                        data_file.id
-                    )));
-                }
-                dispatcher
-                    .dispatch(segment_id, data_segment.entries.into_vec())
-                    .await?;
-            }
-            if segment_id == maximum_segment_id {
-                return Ok(());
-            }
-        }
-        let Some(next) = next_start_after else {
-            return Ok(());
-        };
-        start_after = next;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use api_version::ApiV2;
+    use futures::stream;
     use kvengine::ShardRange;
     use kvproto::metapb::RegionEpoch;
     use protobuf::Message;
@@ -676,8 +557,6 @@ mod tests {
             let mut meta = ShardMeta::new(engine.get_engine_id(), &cs);
             meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
             let mut target = RegionExportState::default();
-            target.base_segment_id = 1;
-            target.end_segment_id = 100;
             target.exported_index = *count;
             regions.insert(
                 id,
@@ -721,36 +600,24 @@ mod tests {
             let (engine, replay) = parallel_replay_fixture(&[3, 2, 0], concurrency);
             assert_eq!(replay.replayers.len(), concurrency.clamp(1, 3));
             let mut progress = Vec::new();
-            let loaded_engine = engine.engine.clone();
             let changes = replay
                 .run(
                     engine.fs.get_runtime(),
-                    move |dispatcher| async move {
-                        let records = vec![
+                    stream::iter([
+                        Ok(vec![
                             write_record(10, 1),
                             write_record(11, 1),
                             write_record(10, 2),
-                        ];
-                        dispatcher.dispatch(0, records.clone()).await?;
-                        assert_eq!(loaded_engine.get_shard(10).unwrap().get_write_sequence(), 0);
-                        dispatcher.dispatch(1, records).await?;
-                        dispatcher
-                            .dispatch(
-                                2,
-                                vec![
-                                    write_record(10, 2),
-                                    write_record(11, 2),
-                                    write_record(10, 3),
-                                    write_record(99, 100),
-                                ],
-                            )
-                            .await?;
-                        // Out-of-range and already complete records must be ignored.
-                        dispatcher
-                            .dispatch(101, vec![write_record(10, 100)])
-                            .await?;
-                        dispatcher.dispatch(2, vec![write_record(11, 2)]).await
-                    },
+                        ]),
+                        Ok(vec![
+                            write_record(10, 2),
+                            write_record(11, 2),
+                            write_record(10, 3),
+                            write_record(99, 100),
+                        ]),
+                        // Already complete and duplicate records must be ignored.
+                        Ok(vec![write_record(10, 100), write_record(11, 2)]),
+                    ]),
                     |done, total| progress.push((done, total)),
                 )
                 .unwrap();
@@ -785,13 +652,12 @@ mod tests {
         let error = replay
             .run(
                 engine.fs.get_runtime(),
-                move |dispatcher| async move {
-                    dispatcher.dispatch(1, vec![write_record(10, 2)]).await?;
+                async_stream::try_stream! {
+                    yield vec![write_record(10, 2)];
                     // Force the loader to encounter the failed worker or cancellation.
                     for _ in 0..100 {
-                        dispatcher.dispatch(1, vec![write_record(10, 1)]).await?;
+                        yield vec![write_record(10, 1)];
                     }
-                    Ok(())
                 },
                 |_, _| {},
             )
@@ -801,11 +667,7 @@ mod tests {
         let error = replay
             .run(
                 engine.fs.get_runtime(),
-                move |dispatcher| async move {
-                    dispatcher
-                        .dispatch(1, vec![write_record(10, 1), write_record(11, 1)])
-                        .await
-                },
+                stream::iter([Ok(vec![write_record(10, 1), write_record(11, 1)])]),
                 |_, _| {},
             )
             .unwrap_err();
@@ -813,15 +675,15 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_replay_preserves_loader_error() {
+    fn test_parallel_replay_preserves_source_error() {
         let (engine, replay) = parallel_replay_fixture(&[2, 2], 2);
         let error = replay
             .run(
                 engine.fs.get_runtime(),
-                move |dispatcher| async move {
-                    dispatcher.dispatch(1, vec![write_record(10, 1)]).await?;
-                    Err(committed_log_error("test segment decode error"))
-                },
+                stream::iter([
+                    Ok(vec![write_record(10, 1)]),
+                    Err(committed_log_error("test segment decode error")),
+                ]),
                 |_, _| {},
             )
             .unwrap_err();
@@ -837,17 +699,17 @@ mod tests {
         replay
             .run(
                 engine.fs.get_runtime(),
-                move |dispatcher| async move {
+                async_stream::try_stream! {
                     assert_ne!(std::thread::current().id(), caller);
                     assert_eq!(std::thread::current().name(), Some("committed-log-worker"));
-                    dispatcher.dispatch(1, vec![write_record(10, 1)]).await?;
+                    yield vec![write_record(10, 1)];
                     // Replay and progress reporting must run while loading is paused.
                     tokio::time::timeout(Duration::from_secs(5), wait_applied.recv())
                         .await
                         .unwrap()
                         .unwrap();
                     assert_eq!(loaded_engine.get_shard(10).unwrap().get_write_sequence(), 1);
-                    dispatcher.dispatch(2, vec![write_record(11, 1)]).await
+                    yield vec![write_record(11, 1)];
                 },
                 |done, _| {
                     if done == 1 {
@@ -867,7 +729,7 @@ mod tests {
             replay
                 .run(
                     engine.fs.get_runtime(),
-                    |_| async { panic!("no log data needed") },
+                    stream::poll_fn(|_| panic!("no log data needed")),
                     |done, total| progress.push((done, total))
                 )
                 .unwrap()
@@ -877,29 +739,22 @@ mod tests {
     }
 
     #[test]
-    fn test_segment_dispatch_backpressure_and_closed_receiver() {
+    fn test_replay_dispatch_backpressure_and_closed_receiver() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
             let (sender, mut receiver) = mpsc::channel(1);
-            let dispatcher = SegmentDispatcher {
-                regions: HashMap::from([(
-                    10,
-                    SegmentReplayRegion {
-                        start: 1,
-                        end: 2,
-                        worker: 0,
-                    },
-                )]),
+            let dispatcher = ReplayDispatcher {
+                region_workers: HashMap::from([(10, 0)]),
                 senders: vec![sender],
             };
             dispatcher
-                .dispatch(1, vec![write_record(10, 1)])
+                .dispatch(vec![write_record(10, 1)])
                 .await
                 .unwrap();
-            let sending = dispatcher.dispatch(2, vec![write_record(10, 2)]);
+            let sending = dispatcher.dispatch(vec![write_record(10, 2)]);
             tokio::pin!(sending);
             // A full queue suspends sending without blocking the runtime thread.
             tokio::time::timeout(Duration::from_millis(50), &mut sending)
@@ -907,7 +762,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(receiver.recv().await.unwrap()[0].index, 1);
             sending.await.unwrap();
-            let sending = dispatcher.dispatch(2, vec![write_record(10, 3)]);
+            let sending = dispatcher.dispatch(vec![write_record(10, 3)]);
             tokio::pin!(sending);
             tokio::time::timeout(Duration::from_millis(50), &mut sending)
                 .await
@@ -929,14 +784,13 @@ mod tests {
         let error = replay
             .run(
                 engine.fs.get_runtime(),
-                move |dispatcher| async move {
-                    dispatcher.dispatch(1, vec![write_record(10, 2)]).await?;
+                async_stream::try_stream! {
+                    yield vec![write_record(10, 2)];
                     // An apply failure must cancel even a loader that is awaiting I/O,
                     // not only one that happens to send to the failed worker again.
                     tokio::time::timeout(Duration::from_secs(5), std::future::pending::<()>())
                         .await
                         .expect("loader was not cancelled");
-                    Ok(())
                 },
                 |_, _| {},
             )
@@ -963,7 +817,7 @@ mod tests {
         let mut changes = replay
             .run(
                 engine.fs.get_runtime(),
-                move |dispatcher| async move { dispatcher.dispatch(1, records.into()).await },
+                stream::iter([Ok(records.into())]),
                 |_, _| {},
             )
             .unwrap();

@@ -454,6 +454,7 @@ pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minut
 pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY: usize = 16;
 pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR: usize = 8;
+pub const DEFAULT_COMMITTED_LOG_PREFETCH: usize = 4;
 pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_SPLIT_REGIONS: ReadableDuration = ReadableDuration::secs(30);
 pub const DEFAULT_TIMEOUT_PD_CONTROL: ReadableDuration = ReadableDuration::secs(10);
@@ -477,6 +478,11 @@ pub struct RestoreConfig {
     pub timeout_restore_snapshot: ReadableDuration,
     /// The concurrency number of restoring snapshots.
     pub restore_snapshot_concurrency: usize,
+    /// Completed committed-log data files to buffer ahead of replay. Also
+    /// bounds each metadata/data download window. Zero is treated as one;
+    /// limits count files, not bytes. Buffered data remains compressed
+    /// until consumed.
+    pub committed_log_prefetch: usize,
     /// The maximum number of retries for the process from split regions to
     /// restore snapshots.
     pub max_retry: usize,
@@ -530,6 +536,7 @@ impl Default for RestoreConfig {
             timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
             timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
             restore_snapshot_concurrency: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY,
+            committed_log_prefetch: DEFAULT_COMMITTED_LOG_PREFETCH,
             timeout_fetch_wal: DEFAULT_TIMEOUT_FETCH_WAL,
             timeout_split_regions: DEFAULT_TIMEOUT_SPLIT_REGIONS,
             timeout_pd_control: DEFAULT_TIMEOUT_PD_CONTROL,
