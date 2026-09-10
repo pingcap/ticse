@@ -1159,6 +1159,7 @@ pub(crate) struct Switches {
     pub enable_columnar_multi_column_fulltext_workload: bool,
     pub enable_blob: bool,
     pub enable_tikv_cdc: bool,
+    pub enable_keyspace_group: bool,
 
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
@@ -1206,6 +1207,9 @@ impl Switches {
             env_switch_opt(ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD_ENV_KEY, 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
+        // Default on; `env_switch` would default to 1 when the variable is
+        // unset and invert the semantics.
+        let enable_keyspace_group = !env_switch_opt("NO_KEYSPACE_GROUP", 0);
 
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
@@ -1245,6 +1249,7 @@ impl Switches {
             enable_columnar_multi_column_fulltext_workload,
             enable_blob,
             enable_tikv_cdc,
+            enable_keyspace_group,
             rep_log_level,
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,
