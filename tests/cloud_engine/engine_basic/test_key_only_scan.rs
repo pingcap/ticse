@@ -4,8 +4,11 @@ use kvproto::kvrpcpb::ScanRequest;
 use protobuf::Message;
 use test_cloud_server::ServerCluster;
 
-use super::i_to_key;
 use crate::alloc_node_id;
+
+fn i_to_key(i: usize) -> Vec<u8> {
+    format!("tkey_{:05}", i).into_bytes()
+}
 
 #[test]
 fn test_kv_scan_key_only_omits_values() {
