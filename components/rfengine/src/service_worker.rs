@@ -29,7 +29,10 @@ use crate::{
     BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
     MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
-    dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
+    dfs_worker::{
+        Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageTransition,
+        ObjectStorageWorker,
+    },
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     write_batch::PeerBatch,
@@ -496,31 +499,43 @@ impl ServiceWorker {
             let _ = callback.send(Err(Error::Backup("dfs worker is not set".to_string())));
             return;
         };
-        if enabled && self.async_wal_writer.is_none() {
-            let _ = callback.send(Err(Error::Backup(
-                "async wal writer is not set".to_string(),
-            )));
-            return;
-        }
+        let (transition, writer_position) = if enabled {
+            let Some(writer) = self.async_wal_writer.as_ref() else {
+                let _ = callback.send(Err(Error::Backup(
+                    "async wal writer is not set".to_string(),
+                )));
+                return;
+            };
+            let writer_position = (writer.epoch_id, writer.file_off);
+            (
+                ObjectStorageTransition::Enable {
+                    epoch_id: writer_position.0,
+                    callback,
+                },
+                Some(writer_position),
+            )
+        } else {
+            (ObjectStorageTransition::Disable { callback }, None)
+        };
 
         self.lightweight.store(enabled, Ordering::SeqCst);
-        let task = ObjectStorageTask::SetEnabled { enabled, callback };
-        if let Err(SendError(ObjectStorageTask::SetEnabled { callback, .. })) =
+        let task = ObjectStorageTask::SetEnabled(transition);
+        if let Err(SendError(ObjectStorageTask::SetEnabled(transition))) =
             dfs_worker_handle.task_sender.send(task)
         {
             self.lightweight.store(!enabled, Ordering::SeqCst);
+            let callback = match transition {
+                ObjectStorageTransition::Enable { callback, .. }
+                | ObjectStorageTransition::Disable { callback } => callback,
+            };
             let _ = callback.send(Err(Error::Backup("dfs worker is closed".to_string())));
             return;
         }
 
         // Enable is only a state transition. Reuse the normal Sync message to
         // catch the worker up even when no new write arrives afterwards.
-        if enabled {
-            let writer = self.async_wal_writer.as_ref().unwrap();
-            dfs_worker_handle.try_send(ObjectStorageTask::Sync {
-                epoch_id: writer.epoch_id,
-                file_off: writer.file_off,
-            });
+        if let Some((epoch_id, file_off)) = writer_position {
+            dfs_worker_handle.try_send(ObjectStorageTask::Sync { epoch_id, file_off });
         }
     }
 
