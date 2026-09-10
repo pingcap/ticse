@@ -50,6 +50,9 @@ const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
+// Refresh cached health counts without issuing KMS requests or coupling a
+// keyspace-wide scan to each shard lifecycle operation.
+const CMEK_HEALTH_METRICS_INTERVAL: Duration = Duration::from_secs(60);
 const MASTER_KEY_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(5);
 const MASTER_KEY_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MASTER_KEY_DECRYPT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1619,12 +1622,13 @@ impl EncryptionKeyManager {
     }
 
     fn update_encryption_stats(&self) {
+        // Cheap count gauges only. CMEK health-failure is O(active keyspaces)
+        // and is published by the periodic health/metrics tasks, not on every
+        // shard register under the lifecycle lock.
         ENCRYPTION_REGION_COUNT_GAUGE.set(self.shard_to_current_key.len() as i64);
         ENCRYPTION_KEYSPACE_ACTIVE_COUNT_GAUGE.set(self.keyspace_active_shard_counts.len() as i64);
         ENCRYPTION_KEYSPACE_REGISTERED_COUNT_GAUGE
             .set(self.keyspace_to_encryption_entry.len() as i64);
-        ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE
-            .set(self.count_cmek_health_check_failures() as i64);
     }
 
     /// Returns a reference to the internal runtime used for KMS operations.
@@ -1722,6 +1726,8 @@ impl EncryptionKeyManager {
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(CMEK_HEALTH_CHECK_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut metrics_ticker = tokio::time::interval(CMEK_HEALTH_METRICS_INTERVAL);
+            metrics_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
@@ -1729,6 +1735,12 @@ impl EncryptionKeyManager {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
+                    }
+                    _ = metrics_ticker.tick() => {
+                        Self::refresh_cmek_health_metrics(
+                            active_keyspace_counts.as_ref(),
+                            keyspace_to_encryption_entry.as_ref(),
+                        );
                     }
                     _ = ticker.tick() => {
                         Self::run_cmek_health_check_once(
@@ -1742,12 +1754,16 @@ impl EncryptionKeyManager {
         });
     }
 
-    fn count_cmek_health_check_failures(&self) -> usize {
-        self.keyspace_active_shard_counts
+    fn refresh_cmek_health_metrics(
+        active_keyspace_counts: &DashMap<u32, usize>,
+        keyspace_to_encryption_entry: &DashMap<u32, Arc<KeyspaceEncryptionEntry>>,
+    ) {
+        let failed = active_keyspace_counts
             .iter()
-            .filter_map(|entry| self.keyspace_to_encryption_entry.get(entry.key()))
+            .filter_map(|entry| keyspace_to_encryption_entry.get(entry.key()))
             .filter(|entry| entry.health_check_status() == KeyspaceCmekHealthStatus::Failed)
-            .count()
+            .count();
+        ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.set(failed as i64);
     }
 
     async fn run_cmek_health_check_once(
@@ -3571,6 +3587,47 @@ mod tests {
         assert!(mgr.register_current_key_ref_for_shard_inner(7, moved));
         assert!(!mgr.keyspace_active_shard_counts.contains_key(&42));
         assert_eq!(*mgr.keyspace_active_shard_counts.get(&43).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_shard_registration_defers_health_metrics_and_removal_converges() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reset_cmek_health_check_metric();
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+        let (meta, _) = build_test_encryption_meta(42);
+        let key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .unwrap();
+        *mgr.keyspace_to_encryption_entry
+            .get(&42)
+            .unwrap()
+            .health_check_status
+            .lock()
+            .unwrap() = KeyspaceCmekHealthStatus::Failed;
+
+        // First registration of many shards must not scan the cached health
+        // states. The periodic metrics path publishes the failure separately.
+        for shard_id in 1..=32 {
+            mgr.register_current_key_for_shard(shard_id, key.clone())
+                .unwrap();
+        }
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 0);
+        EncryptionKeyManager::refresh_cmek_health_metrics(
+            &mgr.keyspace_active_shard_counts,
+            &mgr.keyspace_to_encryption_entry,
+        );
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 1);
+        mgr.deregister_current_keys_for_shards(&(1..=32).collect::<Vec<_>>());
+        EncryptionKeyManager::refresh_cmek_health_metrics(
+            &mgr.keyspace_active_shard_counts,
+            &mgr.keyspace_to_encryption_entry,
+        );
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 0);
     }
 
     #[test]
