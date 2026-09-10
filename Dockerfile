@@ -106,7 +106,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
   make release \
   && cp /tikv/target/release/tikv-server /tikv-server \
   && cp /tikv/target/release/cse-ctl /cse-ctl \
-  && cp /tikv/target/release/tikv-worker /tikv-worker
+  && cp /tikv/target/release/tikv-worker /tikv-worker \
+  && cp /tikv/target/release/dfsgc-worker /dfsgc-worker
 
 # Export to a clean image
 FROM amazonlinux:2023.5.20241001.1
@@ -118,6 +119,7 @@ ENV MALLOC_CONF="prof:true,prof_active:false"
 COPY --from=builder /tikv-server /tikv-server
 COPY --from=builder /cse-ctl /cse-ctl
 COPY --from=builder /tikv-worker /tikv-worker
+COPY --from=builder /dfsgc-worker /dfsgc-worker
 
 EXPOSE 20160 20180
 

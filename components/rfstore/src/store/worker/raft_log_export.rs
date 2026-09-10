@@ -236,15 +236,15 @@ fn to_dependencies(dependencies: BTreeSet<(u32, u64)>) -> Vec<FileDependency> {
 }
 
 #[derive(Default)]
-struct EntryExportMetadata {
-    dependencies: Vec<FileDependency>,
+pub(super) struct EntryExportMetadata {
+    pub(super) dependencies: Vec<FileDependency>,
 }
 
 // Ingest is encoded as an engine-meta ChangeSet. Replaying its ingest_files
 // opens the referenced SST/blob objects, while replaying a txn-file command
 // opens its chunks. Flush and compaction also use engine-meta ChangeSets, but
 // their files are physical outputs rather than entry dependencies.
-fn entry_export_metadata(
+pub(super) fn entry_export_metadata(
     tag: PeerTag,
     entry: &Entry,
     encryption_state: &mut cloud_encryption::EncryptionState,
