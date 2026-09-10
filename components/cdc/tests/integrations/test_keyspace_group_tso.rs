@@ -4,15 +4,8 @@ use kvproto::{cdcpb::*, kvrpcpb::*};
 
 use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initialized};
 
-/// Reproduces issue #6276: in pd-cse API-service mode, the CDC endpoint's
-/// resolved-ts candidate is a keyspace-agnostic TSO served by keyspace group
-/// 0, while user transactions allocate TSO from their own keyspace group.
-/// Keyspace groups are independent TSO domains, so when group 0 runs ahead, a
-/// committed entry can carry a `commit_ts` behind an already-emitted
-/// resolved-ts, which panics downstream TiCDC with "The CommitTs must be
-/// greater than the resolvedTs".
+/// Cover issue #6276.
 #[test]
-#[ignore = "fails until endpoint.rs resolved-ts candidate switches to get_min_tso; see issue #6276"]
 fn test_cdc_commit_ts_gt_resolved_ts_with_keyspace_group_skew() {
     // The skew's physical difference is ~4s of TSO time and total allocations
     // are far below SKEW, so the user group can never catch up mid-test.

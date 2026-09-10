@@ -1266,7 +1266,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = pd_client.get_tso().await.unwrap_or_default();
+            let min_ts_pd = pd_client.get_min_tso().await.unwrap_or_default();
             let mut min_ts = min_ts_pd;
 
             // Sync with concurrency manager so that it can work correctly when
