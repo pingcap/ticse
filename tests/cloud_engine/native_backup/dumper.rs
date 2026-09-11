@@ -8,7 +8,7 @@ use hyper::{Body, Request, StatusCode, body::HttpBody};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
     backup::{self, BackupType},
-    packed_reader::{PackedBackupReader, PackedScanPool},
+    packed_reader::PackedBackupReader,
     packed_reader_http::PackedReaderHttpServer,
     packing::{PackContext, PackEnv, offline_pd::OfflinePd},
 };
@@ -97,7 +97,7 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
 
     // Serve the packed backup through the same native_br HTTP server as cse-ctl.
     let reader = PackedBackupReader::new(&packed, content_dfs, MasterKey::new(&[])).unwrap();
-    let server = PackedReaderHttpServer::new(reader, PackedScanPool::new(2).unwrap());
+    let server = PackedReaderHttpServer::new(reader, 2).unwrap();
     let socket_dir = TempDir::new().unwrap();
     let socket_path = socket_dir.path().join("packed.sock");
     runtime.block_on(run_scan(server, socket_path.clone()));

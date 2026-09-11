@@ -168,17 +168,12 @@ through `SnapAccess`, so file lookup, decompression, checksums, and MVCC
 visibility stay in kvengine. Snapshot construction receives the current
 shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
 missing bounds are retained conservatively. Finally, each shard snapshot stays
-inside one scan task. A dedicated bounded worker pool creates `SnapAccess`
-only after the task acquires a pool execution slot, never while ranges are
-being planned. The shared semaphore limits concurrent shards across requests.
-Each request starts only its current shard, drains its bounded result channel,
-and waits for it to finish before starting the next. Later shards cannot hold
-slots while the coordinator waits for earlier shards. Waiting tasks do not own
-snapshots. The concurrency setting therefore
-caps live shard snapshots across all requests; lowering it trades scan
-throughput for lower packed-file memory usage. Dropping a scan handle closes its
-output and aborts its coordinator. Task-owned RAII guards then abort shard
-workers as their handles are dropped; cancellation never waits for cleanup.
+inside one lazy shard stream. Polling creates the current snapshot and yields
+batches on demand; the next shard starts only after the current stream finishes.
+Dropping the stream releases its snapshot directly, with no coordinator or
+background shard task. HTTP scan consumers run on a dedicated Tokio runtime.
+Its worker-thread count limits parallel execution across requests, not the
+number of snapshots retained by tasks waiting on I/O or HTTP backpressure.
 
 `cse-ctl dumper` loads one fixed metadata path, manifest, legacy master key, and
 reader before starting native_br's `PackedReaderHttpServer`. The metadata path

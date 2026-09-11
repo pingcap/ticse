@@ -1,5 +1,8 @@
 // Copyright 2023 PingCAP, Inc.
 
+// The packed scan streams expand through async-stream 0.2 recursive macros.
+#![recursion_limit = "400"]
+
 #[macro_use]
 extern crate serde_derive;
 

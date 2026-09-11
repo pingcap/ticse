@@ -9,15 +9,17 @@ use std::{
     sync::Arc,
 };
 
+use futures::TryStreamExt;
 use hyper::{
     Body, Method, Request, Response, StatusCode,
     header::{CONTENT_TYPE, HeaderValue, TRAILER},
     server::conn::Http,
     service::service_fn,
 };
+use tikv_util::worker_pool::WorkerPool;
 use tokio::net::UnixListener;
 
-use crate::packed_reader::{PackedBackupReader, PackedScan, PackedScanPool};
+use crate::packed_reader::{PackedBackupReader, PackedScan};
 
 type HttpResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -52,13 +54,28 @@ struct PackedSampleRange {
 /// An HTTP/2 server that scans one packed backup over a Unix socket.
 pub struct PackedReaderHttpServer {
     reader: PackedBackupReader,
-    scan_pool: PackedScanPool,
+    scan_workers: WorkerPool,
 }
 
 impl PackedReaderHttpServer {
-    /// Creates a server backed by an initialized packed reader and scan pool.
-    pub fn new(reader: PackedBackupReader, scan_pool: PackedScanPool) -> Self {
-        Self { reader, scan_pool }
+    /// Create a server with a dedicated runtime for polling scan streams.
+    /// `scan_concurrency` limits worker threads, not live shard snapshots.
+    pub fn new(reader: PackedBackupReader, scan_concurrency: usize) -> io::Result<Self> {
+        if scan_concurrency == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packed scan concurrency must be greater than zero",
+            ));
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(scan_concurrency)
+            .thread_name("packed-scan")
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            reader,
+            scan_workers: WorkerPool::from(runtime),
+        })
     }
 
     /// Binds `socket_path` and serves requests until the returned future stops.
@@ -155,11 +172,9 @@ async fn handle_scan(
     let body = hyper::body::to_bytes(request.into_body()).await?;
     let request: PackedScanRequest = serde_json::from_slice(&body)?;
     let (start_key, end_key) = decode_range(&request.start_key_hex, &request.end_key_hex)?;
-    let scan = server
-        .scan_pool
-        .scan_range(&server.reader, &start_key, &end_key)?;
+    let scan = server.reader.scan_range(&start_key, &end_key)?;
     let (sender, body) = Body::channel();
-    tokio::spawn(stream_scan(scan, sender));
+    server.scan_workers.spawn(stream_scan(scan, sender));
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -196,7 +211,7 @@ async fn handle_sample(
 
 async fn stream_scan(mut scan: PackedScan, mut sender: hyper::body::Sender) {
     loop {
-        match scan.next_batch().await {
+        match scan.try_next().await {
             Ok(Some(batch)) => {
                 if sender.send_data(batch.into_bytes()).await.is_err() {
                     return;
@@ -332,10 +347,16 @@ mod tests {
         let reader =
             PackedBackupReader::new(&packed, Arc::new(InMemFs::new()), MasterKey::new(&[]))
                 .unwrap();
-        Arc::new(PackedReaderHttpServer::new(
-            reader,
-            PackedScanPool::new(2).unwrap(),
-        ))
+        Arc::new(PackedReaderHttpServer::new(reader, 2).unwrap())
+    }
+
+    #[test]
+    fn test_scan_runtime_rejects_zero_worker_threads() {
+        let server = test_server(false);
+        let error = PackedReaderHttpServer::new(server.reader.clone(), 0)
+            .err()
+            .expect("zero scan concurrency must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     fn scan_request() -> Request<Body> {

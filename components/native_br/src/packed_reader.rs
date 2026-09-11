@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use engine_traits::GetObjectOptions;
+use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use kvengine::{
     ShardMeta, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
@@ -31,16 +32,14 @@ use kvengine::{
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvenginepb::PackedBackup;
-use tikv_util::worker_pool::WorkerPool;
 use txn_types::TimeStamp;
 
 use crate::error::{Error, Result};
 
-/// Default maximum number of packed shards scanned concurrently.
+/// Default number of worker threads used to execute packed scans.
 pub const DEFAULT_PACKED_SCAN_CONCURRENCY: usize = 4;
 
 const PACKED_SCAN_BATCH_TARGET_BYTES: usize = 256 * 1024;
-const PACKED_SCAN_OUTPUT_CHANNEL_CAPACITY: usize = 1;
 
 /// A read-only view of the snapshot described by one packed backup manifest.
 #[derive(Clone)]
@@ -264,70 +263,80 @@ impl PackedBackupReader {
         }
     }
 
-    async fn execute_scan_task(
-        &self,
-        task: PackedScanTask,
-        output: tokio::sync::mpsc::Sender<PackedScanBatch>,
-    ) -> Result<()> {
-        let meta = &self.shard_metas[task.shard_index];
-        let mut shard_observation = self.observation.start_shard(meta);
-
-        let change_set = meta.to_change_set_with_sst_range_hint(&task.start, &task.end);
-        shard_observation.record_retained_ssts(&change_set);
-
-        // Snapshot creation belongs to task execution rather than planning.
-        // The pool therefore bounds live SnapAccess instances by concurrency.
-        let tag = format!("packed_dumper_{}", meta.tag());
-        shard_observation.start_phase();
-        let snap = SnapAccess::from_change_set(&tag, &self.snapshot_context(), change_set, true)
-            .await
-            .map_err(|source| invalid_data(format!("load packed shard {}: {source}", meta.id)))?;
-        shard_observation.finish_snapshot();
-
-        let mut iter = snap
-            .new_iterator_async(
-                WRITE_CF,
-                false,
-                false,
-                Some(self.read_ts.into_inner()),
-                false,
-            )
-            .await;
-        let mut batch = PackedScanBatch::default();
-        let mut key_buffer = Vec::new();
-        shard_observation.start_phase();
-        iter.seek_async(&task.start).await;
-        while iter.valid() && iter.key() < task.end.as_ref() {
-            key_buffer.clear();
-            key_buffer.extend_from_slice(iter.key());
-            let value = iter.val();
-            if !value.is_empty() {
-                let inner_key = key_buffer
-                    .as_slice()
-                    .strip_prefix(self.keyspace_prefix.as_slice())
-                    .ok_or_else(|| {
-                        invalid_data(format!(
-                            "packed row key {:x?} is outside keyspace {}",
-                            key_buffer, self.keyspace_id
-                        ))
-                    })?;
-                shard_observation.record_kv(inner_key.len(), value.len());
-                batch.push(inner_key, value)?;
-                if batch.memory_bytes() >= PACKED_SCAN_BATCH_TARGET_BYTES {
-                    output
-                        .send(mem::take(&mut batch))
-                        .await
-                        .map_err(|_| Error::Dropped)?;
+    /// Create a lazy ordered scan of `[start_inner, end_inner)`.
+    /// Batches omit the keyspace prefix. Scanning runs on the runtime polling
+    /// the stream and stops when the stream is dropped.
+    pub fn scan_range(&self, start_inner: &[u8], end_inner: &[u8]) -> Result<PackedScan> {
+        let tasks = self.plan_scan_tasks(start_inner, end_inner)?;
+        let reader = self.clone();
+        Ok(async_stream::try_stream! {
+            for task in tasks {
+                let mut batches = reader.clone().scan_task(task).boxed();
+                while let Some(batch) = batches.try_next().await? {
+                    yield batch;
                 }
             }
-            iter.next_async().await;
         }
-        if !batch.is_empty() {
-            output.send(batch).await.map_err(|_| Error::Dropped)?;
+        .boxed())
+    }
+
+    fn scan_task(self, task: PackedScanTask) -> impl Stream<Item = Result<PackedScanBatch>> + Send {
+        async_stream::try_stream! {
+            let meta = &self.shard_metas[task.shard_index];
+            let mut shard_observation = self.observation.start_shard(meta);
+
+            let change_set = meta.to_change_set_with_sst_range_hint(&task.start, &task.end);
+            shard_observation.record_retained_ssts(&change_set);
+
+            // Snapshot creation is deferred until the stream is polled.
+            let tag = format!("packed_dumper_{}", meta.tag());
+            shard_observation.start_phase();
+            let snap = SnapAccess::from_change_set(&tag, &self.snapshot_context(), change_set, true)
+                .await
+                .map_err(|source| invalid_data(format!("load packed shard {}: {source}", meta.id)))?;
+            shard_observation.finish_snapshot();
+
+            let mut iter = snap
+                .new_iterator_async(
+                    WRITE_CF,
+                    false,
+                    false,
+                    Some(self.read_ts.into_inner()),
+                    false,
+                )
+                .await;
+            let mut batch = PackedScanBatch::default();
+            let mut key_buffer = Vec::new();
+            shard_observation.start_phase();
+            iter.seek_async(&task.start).await;
+            while iter.valid() && iter.key() < task.end.as_ref() {
+                key_buffer.clear();
+                key_buffer.extend_from_slice(iter.key());
+                let value = iter.val();
+                if !value.is_empty() {
+                    let inner_key = key_buffer
+                        .as_slice()
+                        .strip_prefix(self.keyspace_prefix.as_slice())
+                        .ok_or_else(|| {
+                            invalid_data(format!(
+                                "packed row key {:x?} is outside keyspace {}",
+                                key_buffer, self.keyspace_id
+                            ))
+                        })?;
+                    shard_observation.record_kv(inner_key.len(), value.len());
+                    batch.push(inner_key, value)?;
+                    if batch.memory_bytes() >= PACKED_SCAN_BATCH_TARGET_BYTES {
+                        yield mem::take(&mut batch);
+                    }
+                }
+                iter.next_async().await;
+            }
+            if !batch.is_empty() {
+                yield batch;
+            }
+            shard_observation.finish_iterate();
+            shard_observation.record();
         }
-        shard_observation.finish_iterate();
-        shard_observation.record();
-        Ok(())
     }
 }
 
@@ -337,178 +346,9 @@ struct PackedScanTask {
     end: Bytes,
 }
 
-/// A reusable execution pool shared by all scans of one packed-reader service.
-///
-/// The pool owns the total scan concurrency. A task does not create its
-/// [`SnapAccess`] until it acquires one of the pool's execution slots.
-/// Each request executes one shard at a time, sharing slots with other
-/// requests.
-#[derive(Clone)]
-pub struct PackedScanPool {
-    inner: Arc<PackedScanPoolInner>,
-}
-
-struct PackedScanPoolInner {
-    workers: WorkerPool,
-    slots: Arc<tokio::sync::Semaphore>,
-}
-
-impl PackedScanPool {
-    /// Create a scan pool with the given total concurrency.
-    pub fn new(concurrency: usize) -> Result<Self> {
-        if concurrency == 0 {
-            return Err(invalid_data(
-                "packed scan concurrency must be greater than zero",
-            ));
-        }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(concurrency)
-            .thread_name("packed-scan")
-            .enable_all()
-            .build()
-            .map_err(|source| Error::Other(Box::new(source)))?;
-        Ok(Self {
-            inner: Arc::new(PackedScanPoolInner {
-                workers: WorkerPool::from(runtime),
-                slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
-            }),
-        })
-    }
-
-    /// Start an ordered scan of `[start_inner, end_inner)`. Keys in returned
-    /// batches omit the API V2 keyspace prefix.
-    pub fn scan_range(
-        &self,
-        reader: &PackedBackupReader,
-        start_inner: &[u8],
-        end_inner: &[u8],
-    ) -> Result<PackedScan> {
-        let tasks = reader.plan_scan_tasks(start_inner, end_inner)?;
-        let (output, receiver) = tokio::sync::mpsc::channel(PACKED_SCAN_OUTPUT_CHANNEL_CAPACITY);
-        let pool = self.clone();
-        let reader = reader.clone();
-        let coordinator = self.inner.workers.spawn(async move {
-            let result = pool.scan_tasks(reader, tasks, &output).await;
-            let _ = output.send(PackedScanEvent::Finished(result)).await;
-        });
-        Ok(PackedScan {
-            receiver,
-            coordinator: Some(coordinator),
-            finished: false,
-        })
-    }
-
-    async fn scan_tasks(
-        &self,
-        reader: PackedBackupReader,
-        tasks: VecDeque<PackedScanTask>,
-        output: &tokio::sync::mpsc::Sender<PackedScanEvent>,
-    ) -> Result<()> {
-        for task in tasks {
-            let mut current = self.start_task(reader.clone(), task);
-            current.forward_all(output).await?;
-            current.finish().await?;
-        }
-        Ok(())
-    }
-
-    fn start_task(
-        &self,
-        reader: PackedBackupReader,
-        task: PackedScanTask,
-    ) -> RunningPackedScanTask {
-        let (output, receiver) = tokio::sync::mpsc::channel(PACKED_SCAN_OUTPUT_CHANNEL_CAPACITY);
-        let slots = self.inner.slots.clone();
-        let worker = self.inner.workers.spawn(async move {
-            let _slot = slots.acquire_owned().await.map_err(|_| Error::Dropped)?;
-            reader.execute_scan_task(task, output).await
-        });
-        RunningPackedScanTask {
-            receiver,
-            worker: Some(worker),
-        }
-    }
-}
-
-enum PackedScanEvent {
-    Batch(PackedScanBatch),
-    Finished(Result<()>),
-}
-
-/// An ordered stream of packed raw-KV batches.
-///
-/// Dropping the stream aborts its coordinator without waiting for cleanup.
-pub struct PackedScan {
-    receiver: tokio::sync::mpsc::Receiver<PackedScanEvent>,
-    coordinator: Option<tokio::task::JoinHandle<()>>,
-    finished: bool,
-}
-
-impl PackedScan {
-    /// Return the next raw-KV batch, or `None` after a successful scan.
-    pub async fn next_batch(&mut self) -> Result<Option<PackedScanBatch>> {
-        if self.finished {
-            return Ok(None);
-        }
-        match self.receiver.recv().await {
-            Some(PackedScanEvent::Batch(batch)) => Ok(Some(batch)),
-            Some(PackedScanEvent::Finished(result)) => {
-                self.finished = true;
-                self.coordinator.take();
-                result.map(|_| None)
-            }
-            None => {
-                self.finished = true;
-                self.coordinator.take();
-                Err(Error::Dropped)
-            }
-        }
-    }
-}
-
-impl Drop for PackedScan {
-    fn drop(&mut self) {
-        self.receiver.close();
-        if let Some(coordinator) = self.coordinator.take() {
-            coordinator.abort();
-        }
-    }
-}
-
-struct RunningPackedScanTask {
-    receiver: tokio::sync::mpsc::Receiver<PackedScanBatch>,
-    worker: Option<tokio::task::JoinHandle<Result<()>>>,
-}
-
-impl RunningPackedScanTask {
-    async fn forward_all(
-        &mut self,
-        output: &tokio::sync::mpsc::Sender<PackedScanEvent>,
-    ) -> Result<()> {
-        while let Some(batch) = self.receiver.recv().await {
-            output
-                .send(PackedScanEvent::Batch(batch))
-                .await
-                .map_err(|_| Error::Dropped)?;
-        }
-        Ok(())
-    }
-
-    async fn finish(mut self) -> Result<()> {
-        let worker = self.worker.take().expect("packed scan worker is missing");
-        worker
-            .await
-            .map_err(|source| Error::Other(Box::new(source)))?
-    }
-}
-
-impl Drop for RunningPackedScanTask {
-    fn drop(&mut self) {
-        if let Some(worker) = &self.worker {
-            worker.abort();
-        }
-    }
-}
+/// An ordered, pull-driven stream of packed raw-KV batches.
+/// Dropping the stream releases its current shard snapshot.
+pub type PackedScan = BoxStream<'static, Result<PackedScanBatch>>;
 
 /// A contiguous batch of visible raw key-value pairs in the HTTP wire format.
 /// Each row is encoded as `(u32_le key_len, u32_le value_len, key, value)`.
@@ -782,7 +622,6 @@ mod tests {
     }
 
     async fn collect_scan<F>(
-        pool: &PackedScanPool,
         reader: &PackedBackupReader,
         start: &[u8],
         end: &[u8],
@@ -791,8 +630,8 @@ mod tests {
     where
         F: FnMut(&[u8], &[u8]) -> io::Result<()>,
     {
-        let mut scan = pool.scan_range(reader, start, end)?;
-        while let Some(batch) = scan.next_batch().await? {
+        let mut scan = reader.scan_range(start, end)?;
+        while let Some(batch) = scan.try_next().await? {
             let mut data = batch.into_bytes();
             while !data.is_empty() {
                 let key_len = data.get_u32_le() as usize;
@@ -865,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_pool_preserves_order_and_bounds_live_snapshots() {
+    fn test_scan_stream_preserves_order_and_releases_snapshots() {
         let keyspace_id = 2;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let master_key = MasterKey::new(&[7; 32]);
@@ -917,18 +756,17 @@ mod tests {
                 b"d".to_vec()..b"d5".to_vec(),
             ]
         );
-        let pool = PackedScanPool::new(2).unwrap();
         let mut first_rows = Vec::new();
         let mut second_rows = Vec::new();
         object_dfs
             .get_runtime()
             .block_on(async {
                 tokio::try_join!(
-                    collect_scan(&pool, &reader, b"a", b"e", |key, value| {
+                    collect_scan(&reader, b"a", b"e", |key, value| {
                         first_rows.push((key.to_vec(), value.to_vec()));
                         Ok(())
                     }),
-                    collect_scan(&pool, &reader, b"a", b"e", |key, value| {
+                    collect_scan(&reader, b"a", b"e", |key, value| {
                         second_rows.push((key.to_vec(), value.to_vec()));
                         Ok(())
                     }),
@@ -947,6 +785,29 @@ mod tests {
         assert_eq!(tracker.reads.load(Ordering::SeqCst), 6);
         assert_eq!(tracker.max_live.load(Ordering::SeqCst), 2);
         assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
+
+        // Creating streams does not start reads. A single thread can retain
+        // several paused snapshots, and dropping each stream releases its own.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut scans: Vec<_> = (0..3)
+            .map(|_| reader.scan_range(b"a", b"e").unwrap())
+            .collect();
+        assert_eq!(tracker.reads.load(Ordering::SeqCst), 6);
+        runtime.block_on(async {
+            for scan in &mut scans {
+                assert!(scan.try_next().await.unwrap().is_some());
+            }
+            // Yielding to the runtime must not prefetch the next shard.
+            tokio::task::yield_now().await;
+        });
+        assert_eq!(tracker.reads.load(Ordering::SeqCst), 9);
+        assert_eq!(tracker.live.load(Ordering::SeqCst), 3);
+        drop(scans);
+        assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
+
         let (mut shard, target_ref, target_key, target_data) = packed_shard(
             3,
             201,
@@ -1004,7 +865,7 @@ mod tests {
         let mut rows = Vec::new();
         object_dfs
             .get_runtime()
-            .block_on(collect_scan(&pool, &reader, b"b", b"c", |key, value| {
+            .block_on(collect_scan(&reader, b"b", b"c", |key, value| {
                 rows.push((key.to_vec(), value.to_vec()));
                 Ok(())
             }))
@@ -1058,7 +919,6 @@ mod tests {
             MasterKey::new(&[]),
         )
         .unwrap();
-        let pool = PackedScanPool::new(DEFAULT_PACKED_SCAN_CONCURRENCY).unwrap();
         for (start, end) in [
             (&[][..], &[1][..]),
             (&[1][..], &[][..]),
@@ -1067,7 +927,7 @@ mod tests {
         ] {
             let err = dfs
                 .get_runtime()
-                .block_on(collect_scan(&pool, &reader, start, end, |_, _| Ok(())))
+                .block_on(collect_scan(&reader, start, end, |_, _| Ok(())))
                 .unwrap_err();
             assert!(
                 err.to_string().contains("range keys") || err.to_string().contains("less than")
@@ -1075,20 +935,11 @@ mod tests {
         }
         let err = dfs
             .get_runtime()
-            .block_on(collect_scan(&pool, &reader, b"b", b"c", |_, _| Ok(())))
+            .block_on(collect_scan(&reader, b"b", b"c", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
         let err = reader.sample_range(b"b", b"c").unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
-
-        let err = match PackedScanPool::new(0) {
-            Ok(_) => panic!("zero scan concurrency was accepted"),
-            Err(error) => error,
-        };
-        assert!(
-            err.to_string()
-                .contains("concurrency must be greater than zero")
-        );
 
         let mut packed = manifest_covering_range(b"a", b"b");
         packed.shards[0].mut_snapshot().l0_creates.push(L0Create {
@@ -1099,7 +950,7 @@ mod tests {
         let reader = PackedBackupReader::new(&packed, dfs.clone(), MasterKey::new(&[])).unwrap();
         let err = dfs
             .get_runtime()
-            .block_on(collect_scan(&pool, &reader, b"a", b"b", |_, _| Ok(())))
+            .block_on(collect_scan(&reader, b"a", b"b", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("no object key for file 99"));
     }

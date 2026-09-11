@@ -12,7 +12,7 @@ use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
 use native_br::{
-    packed_reader::{DEFAULT_PACKED_SCAN_CONCURRENCY, PackedBackupReader, PackedScanPool},
+    packed_reader::{DEFAULT_PACKED_SCAN_CONCURRENCY, PackedBackupReader},
     packed_reader_http::PackedReaderHttpServer,
 };
 use protobuf::Message;
@@ -37,8 +37,8 @@ pub struct DumperArgs {
     #[clap(long)]
     pub legacy_encryption: bool,
 
-    /// Maximum number of packed shards scanned concurrently. Each active
-    /// shard owns one snapshot, so lower this value to reduce peak memory.
+    /// Number of worker threads in the dedicated scan runtime.
+    /// This limits parallel execution, not the number of live snapshots.
     #[clap(long, default_value_t = DEFAULT_PACKED_SCAN_CONCURRENCY)]
     pub scan_concurrency: usize,
 }
@@ -85,8 +85,7 @@ fn initialize_server(args: &DumperArgs) -> Result<PackedReaderHttpServer> {
     let packed = load_manifest(dfs.as_ref(), metadata_key)?;
     let legacy_master_key = load_legacy_master_key(dfs.as_ref(), args.legacy_encryption)?;
     let reader = PackedBackupReader::new(&packed, dfs, legacy_master_key)?;
-    let scan_pool = PackedScanPool::new(args.scan_concurrency)?;
-    Ok(PackedReaderHttpServer::new(reader, scan_pool))
+    Ok(PackedReaderHttpServer::new(reader, args.scan_concurrency)?)
 }
 
 fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
