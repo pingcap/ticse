@@ -312,7 +312,7 @@ impl PackedBackupReader {
                         ))
                     })?;
                 shard_observation.record_kv(inner_key.len(), value.len());
-                batch.push(inner_key, value);
+                batch.push(inner_key, value)?;
                 if batch.memory_bytes() >= PACKED_SCAN_BATCH_TARGET_BYTES {
                     output
                         .send(mem::take(&mut batch))
@@ -510,49 +510,38 @@ impl Drop for RunningPackedScanTask {
     }
 }
 
-/// A contiguous batch of visible raw key-value pairs.
+/// A contiguous batch of visible raw key-value pairs in the HTTP wire format.
+/// Each row is encoded as `(u32_le key_len, u32_le value_len, key, value)`.
 #[derive(Default)]
 pub struct PackedScanBatch {
     data: Vec<u8>,
-    rows: Vec<PackedScanRow>,
 }
 
 impl PackedScanBatch {
-    fn push(&mut self, key: &[u8], value: &[u8]) {
-        let key_start = self.data.len();
+    fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let key_len =
+            u32::try_from(key.len()).map_err(|_| invalid_data("packed row key exceeds 4 GiB"))?;
+        let value_len = u32::try_from(value.len())
+            .map_err(|_| invalid_data("packed row value exceeds 4 GiB"))?;
+        self.data.extend_from_slice(&key_len.to_le_bytes());
+        self.data.extend_from_slice(&value_len.to_le_bytes());
         self.data.extend_from_slice(key);
-        let key_end = self.data.len();
         self.data.extend_from_slice(value);
-        let value_end = self.data.len();
-        self.rows.push(PackedScanRow {
-            key: key_start..key_end,
-            value: key_end..value_end,
-        });
+        Ok(())
     }
 
     fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.data.is_empty()
     }
 
     fn memory_bytes(&self) -> usize {
-        self.data.len() + self.rows.len() * mem::size_of::<PackedScanRow>()
+        self.data.len()
     }
 
-    /// Visit every key-value pair in scan order.
-    pub fn for_each<F>(&self, mut emit: F) -> io::Result<()>
-    where
-        F: FnMut(&[u8], &[u8]) -> io::Result<()>,
-    {
-        for row in &self.rows {
-            emit(&self.data[row.key.clone()], &self.data[row.value.clone()])?;
-        }
-        Ok(())
+    /// Consume the batch as HTTP wire-format bytes without copying its data.
+    pub fn into_bytes(self) -> Bytes {
+        Bytes::from(self.data)
     }
-}
-
-struct PackedScanRow {
-    key: Range<usize>,
-    value: Range<usize>,
 }
 
 struct PackedContentDfs {
@@ -648,6 +637,21 @@ mod tests {
     use tokio::sync::Barrier;
 
     use super::*;
+
+    #[test]
+    fn test_scan_batch_uses_http_wire_format() {
+        let mut batch = PackedScanBatch::default();
+        assert!(batch.is_empty());
+        batch.push(b"key", b"value").unwrap();
+        batch.push(b"", b"\x00\xff").unwrap();
+        let expected =
+            b"\x03\x00\x00\x00\x05\x00\x00\x00keyvalue\x00\x00\x00\x00\x02\x00\x00\x00\x00\xff";
+        assert_eq!(batch.memory_bytes(), expected.len());
+        let data_ptr = batch.data.as_ptr();
+        let bytes = batch.into_bytes();
+        assert_eq!(bytes.as_ref(), expected);
+        assert_eq!(bytes.as_ptr(), data_ptr);
+    }
 
     #[derive(Default)]
     struct FileLoadTracker {
@@ -789,9 +793,14 @@ mod tests {
     {
         let mut scan = pool.scan_range(reader, start, end)?;
         while let Some(batch) = scan.next_batch().await? {
-            batch
-                .for_each(&mut emit)
-                .map_err(|source| Error::Other(Box::new(source)))?;
+            let mut data = batch.into_bytes();
+            while !data.is_empty() {
+                let key_len = data.get_u32_le() as usize;
+                let value_len = data.get_u32_le() as usize;
+                let key = data.split_to(key_len);
+                let value = data.split_to(value_len);
+                emit(&key, &value).map_err(|source| Error::Other(Box::new(source)))?;
+            }
         }
         Ok(())
     }

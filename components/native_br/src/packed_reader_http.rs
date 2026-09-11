@@ -3,14 +3,12 @@
 use std::{
     convert::Infallible,
     error::Error,
-    fs,
-    io::{self, Write},
+    fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use bytes::Bytes;
 use hyper::{
     Body, Method, Request, Response, StatusCode,
     header::{CONTENT_TYPE, HeaderValue, TRAILER},
@@ -19,7 +17,7 @@ use hyper::{
 };
 use tokio::net::UnixListener;
 
-use crate::packed_reader::{PackedBackupReader, PackedScan, PackedScanBatch, PackedScanPool};
+use crate::packed_reader::{PackedBackupReader, PackedScan, PackedScanPool};
 
 type HttpResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -199,18 +197,11 @@ async fn handle_sample(
 async fn stream_scan(mut scan: PackedScan, mut sender: hyper::body::Sender) {
     loop {
         match scan.next_batch().await {
-            Ok(Some(batch)) => match encode_batch(&batch) {
-                Ok(data) => {
-                    if sender.send_data(data).await.is_err() {
-                        return;
-                    }
-                }
-                Err(error) => {
-                    drop(scan);
-                    send_failed_trailers(&mut sender, &error.to_string()).await;
+            Ok(Some(batch)) => {
+                if sender.send_data(batch.into_bytes()).await.is_err() {
                     return;
                 }
-            },
+            }
             Ok(None) => {
                 let mut trailers = hyper::HeaderMap::new();
                 trailers.insert(
@@ -239,12 +230,6 @@ async fn send_failed_trailers(sender: &mut hyper::body::Sender, error: &str) {
         .expect("percent-encoded scan error must be a valid header value");
     trailers.insert(SCAN_ERROR_TRAILER, error);
     let _ = sender.send_trailers(trailers).await;
-}
-
-fn encode_batch(batch: &PackedScanBatch) -> io::Result<Bytes> {
-    let mut output = Vec::new();
-    batch.for_each(|key, value| write_row(&mut output, key, value))?;
-    Ok(Bytes::from(output))
 }
 
 fn metrics_response() -> Response<Body> {
@@ -291,22 +276,6 @@ fn decode_range(start_key_hex: &str, end_key_hex: &str) -> HttpResult<(Vec<u8>, 
         .into());
     }
     Ok((start_key, end_key))
-}
-
-fn write_row(output: &mut impl Write, key: &[u8], value: &[u8]) -> io::Result<()> {
-    let key_len = u32::try_from(key.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "packed row key exceeds 4 GiB"))?;
-    let value_len = u32::try_from(value.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "packed row value exceeds 4 GiB")
-    })?;
-    write_u32(output, key_len)?;
-    write_u32(output, value_len)?;
-    output.write_all(key)?;
-    output.write_all(value)
-}
-
-fn write_u32(output: &mut impl Write, value: u32) -> io::Result<()> {
-    output.write_all(&value.to_le_bytes())
 }
 
 #[cfg(test)]
