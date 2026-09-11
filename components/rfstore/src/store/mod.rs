@@ -9,6 +9,7 @@ pub mod committed_log_recover;
 pub mod config;
 pub mod config_manager;
 pub mod engine;
+pub mod export_control;
 pub mod ingest;
 pub mod io_limiter;
 pub mod memory;

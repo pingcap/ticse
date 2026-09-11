@@ -120,6 +120,8 @@ message RegionExportState {
     repeated FileDependency dependency_objects = 4;
     uint64 end_segment_id = 5;
     uint64 estimated_entry_bytes_since_baseline = 6;
+    // Raft control lifecycle captured when this export state was created.
+    uint64 modified_index = 7;
 }
 
 // Opaque snapshot selected by its Raft log index.
@@ -161,6 +163,21 @@ message CommittedLogBackupMeta {
     uint64 cluster_id = 1;
     uint64 backup_ts = 2;
     repeated RegionExport regions = 3;
+}
+
+// Store RPC response. Every requested Region has a result, including failures.
+message CommittedLogBackupResponse {
+    repeated RegionExportResult results = 1;
+}
+
+message RegionExportResult {
+    uint64 region_id = 1;
+    reserved 3, 4;
+    oneof result {
+        RegionExport export = 2;
+        // Serialized errorpb.Error, interpreted by the requesting operation.
+        bytes error = 5;
+    }
 }
 
 // One backup Region and its captured export state.

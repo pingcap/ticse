@@ -108,6 +108,17 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .set_property(
+            export_control::EXPORT_CONTROL_KEY,
+            &export_control::ExportControl::default()
+                .transition(true, 0)
+                .encode(),
+        );
     fsm.peer.raft_group.raft.state = Follower;
     fsm.peer.raft_group.raft.leader_id = 2;
     let transport = MockTransport::new();
@@ -193,6 +204,36 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
             .unwrap()
             .unwrap()
             .has_baseline()
+    );
+    // Late results cannot cross Stop/Start, even with a farther exported index.
+    let mut late = higher;
+    late.exported_index += 100;
+    let control = fsm.peer.export_control().transition(false, 20);
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .set_property(export_control::EXPORT_CONTROL_KEY, &control.encode());
+    assert!(
+        !fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, late.clone())
+    );
+    let control = control.transition(true, 21);
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .set_property(export_control::EXPORT_CONTROL_KEY, &control.encode());
+    assert!(
+        !fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, late.clone())
+    );
+    late.modified_index = control.modified_index;
+    assert!(
+        fsm.peer
+            .broadcast_raft_log_export_state(&mut raft_ctx, late)
     );
     mark_shutdown();
 }
@@ -3267,6 +3308,13 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
 
     for (case_name, expect_skip_ids) in cases {
         let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        let control = export_control::ExportControl::default().transition(true, 4);
+        fsm.peer
+            .mut_store()
+            .shard_meta
+            .as_mut()
+            .unwrap()
+            .set_property(export_control::EXPORT_CONTROL_KEY, &control.encode());
         let region = fsm.peer.region().clone();
         let store_id = fsm.peer.peer.get_store_id();
         let entry_index = fsm.peer.get_store().snapshot_index() + 1;
@@ -3353,6 +3401,24 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
 
         match ctx.apply_msgs.msgs.pop() {
             Some(ApplyMsg::PendingSplit(pending_split)) => {
+                for properties in pending_split.cs.get_split().get_new_shards() {
+                    let inherited = export_control::ExportControl::decode(
+                        kvengine::get_shard_property(
+                            export_control::EXPORT_CONTROL_KEY,
+                            properties,
+                        )
+                        .as_deref(),
+                    );
+                    assert!(inherited.is_running());
+                    assert_eq!(
+                        inherited.modified_index,
+                        if properties.shard_id == region.id {
+                            4
+                        } else {
+                            0
+                        }
+                    );
+                }
                 assert_eq!(pending_split.cs.get_sequence(), entry_index, "{case_name}");
                 assert_eq!(
                     pending_split.skip_new_shard_ids.len(),

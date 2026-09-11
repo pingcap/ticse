@@ -1563,21 +1563,17 @@ impl RaftIdleWorker {
                 &mut self.ctx.raft_wb_entry_trackers,
                 &mut self.metrics,
             );
-            if let Some(scheduler) = &self.ctx.global.raft_log_export_scheduler {
-                for advance in self.ctx.pending_export_advances.drain(..) {
-                    if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance))
-                    {
-                        error!(
-                            "failed to schedule idle peer raft log export";
-                            "region_id" => advance.region_id,
-                            "peer_id" => advance.peer_id,
-                            "commit_index" => advance.commit_index,
-                            "err" => ?err,
-                        );
-                    }
+            let scheduler = &self.ctx.global.raft_log_export_scheduler;
+            for advance in self.ctx.pending_export_advances.drain(..) {
+                if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance)) {
+                    error!(
+                        "failed to schedule idle peer raft log export";
+                        "region_id" => advance.region_id,
+                        "peer_id" => advance.peer_id,
+                        "commit_index" => advance.commit_index,
+                        "err" => ?err,
+                    );
                 }
-            } else {
-                self.ctx.pending_export_advances.clear();
             }
             let process_duration = loop_start.saturating_elapsed();
             if self.ctx.global.trans_idle.need_flush() {

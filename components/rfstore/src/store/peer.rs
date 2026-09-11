@@ -1057,10 +1057,20 @@ impl Peer {
         }
     }
 
+    /// Current Raft control, independent of asynchronously published progress.
+    pub fn export_control(&self) -> super::export_control::ExportControl {
+        self.get_store()
+            .shard_meta
+            .as_ref()
+            .map(super::export_control::ExportControl::from_meta)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn schedule_export_advance(&self, ctx: &RaftContext) {
-        let Some(scheduler) = &ctx.global.raft_log_export_scheduler else {
+        if !self.export_control().is_running() {
             return;
-        };
+        }
+        let scheduler = &ctx.global.raft_log_export_scheduler;
         let advance = self.export_advance(self.durable_commit_index);
         if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance)) {
             error!(
@@ -2334,7 +2344,8 @@ impl Peer {
         ctx: &mut RaftContext,
         state: RegionExportState,
     ) -> Option<InstalledRaftLogExportState> {
-        if !export_state_is_valid(&state) {
+        let control = self.export_control();
+        if !control.accepts(&state) || !export_state_is_valid(&state) {
             return None;
         }
 
@@ -2354,6 +2365,7 @@ impl Peer {
                 false,
             )
         };
+        let current = current.filter(|state| control.accepts(state));
         let joined = if let Some(current) = &current {
             match join_export_states(current, &state) {
                 Ok(joined) => joined,
@@ -2632,8 +2644,7 @@ impl Peer {
             let commit_index = self.get_store().commit_index();
             let commit_advanced = commit_index > self.durable_commit_index;
             self.durable_commit_index = self.durable_commit_index.max(commit_index);
-            if self.is_leader() && commit_advanced && ctx.global.raft_log_export_scheduler.is_some()
-            {
+            if self.is_leader() && commit_advanced {
                 ctx.pending_export_advances
                     .push(self.export_advance(self.durable_commit_index));
             }
@@ -3117,6 +3128,16 @@ impl PreprocessRef<'_> {
         }
         let (reload_snap, prepare_type) = {
             let shard_meta = self.mut_shard_meta();
+            if super::export_control::prepare_export_control(&mut cs, shard_meta, entry.index) {
+                // Clear the opaque progress in the same persisted batch as control.
+                ctx.raft_wb.set_state(
+                    peer_id,
+                    shard_meta.id,
+                    shard_meta.range.keyspace_id,
+                    RAFT_LOG_EXPORT_STATE_KEY,
+                    &[],
+                );
+            }
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
             let new_sc_spec = shard_meta.get_storage_class_spec();
@@ -3232,10 +3253,18 @@ impl PreprocessRef<'_> {
         write_peer_state(ctx.raft_wb, peer_id, &new_region, PeerState::Normal, None);
         *self.preprocessed_region = Some(new_region);
 
+        // Restoring data preserves the target Region's control, not the source's
+        // lifecycle identity in a different Raft log space.
+        let control = super::export_control::ExportControl::from_meta(self.shard_meta());
         // Set raft term & index.
         let snap = cs.mut_restore_shard();
         snap.set_data_sequence(entry.index);
         let props = snap.mut_properties();
+        set_shard_property(
+            super::export_control::EXPORT_CONTROL_KEY,
+            props,
+            control.encode(),
+        );
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
 
@@ -3338,7 +3367,7 @@ impl PreprocessRef<'_> {
         let region_id = self.region_id();
         let shard_meta = self.mut_shard_meta();
         let properties_helper = PropertiesHelper::new_from_shard_meta(shard_meta);
-        let split = build_split_pb(
+        let mut split = build_split_pb(
             region_id,
             &regions,
             entry.term,
@@ -3347,6 +3376,18 @@ impl PreprocessRef<'_> {
             shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
+        let control = super::export_control::ExportControl::from_meta(shard_meta);
+        for properties in split.mut_new_shards().iter_mut() {
+            let mut inherited = control.clone();
+            if properties.shard_id != region_id {
+                inherited.modified_index = 0;
+            }
+            set_shard_property(
+                super::export_control::EXPORT_CONTROL_KEY,
+                properties,
+                inherited.encode(),
+            );
+        }
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
         let new_metas = shard_meta.apply_split(&split, entry.index, RAFT_INIT_LOG_INDEX);
         let mut cs = shard_meta.to_change_set();
@@ -3585,7 +3626,23 @@ impl PreprocessRef<'_> {
         let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
+        let control = super::export_control::ExportControl::from_meta(&new_meta).merge(
+            (new_meta.id, new_meta.ver),
+            &super::export_control::ExportControl::from_meta(&source_meta),
+            (source_meta.id, source_meta.ver),
+            entry.index,
+        );
+        if control != super::export_control::ExportControl::from_meta(&new_meta) {
+            ctx.raft_wb.set_state(
+                self.peer_id(),
+                new_meta.id,
+                new_meta.range.keyspace_id,
+                RAFT_LOG_EXPORT_STATE_KEY,
+                &[],
+            );
+        }
         new_meta.commit_merge(&source_meta, entry.index);
+        new_meta.set_property(super::export_control::EXPORT_CONTROL_KEY, &control.encode());
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
@@ -3727,7 +3784,7 @@ impl Peer {
         }
 
         let truncated_index = self.get_store().truncated_index();
-        let export_index = if ctx.cfg.enable_raft_log_export {
+        let export_index = if self.export_control().is_running() {
             load_ready_export_state(&ctx.global.engines.raft, self.peer_id(), truncated_index)
                 .map_or(truncated_index, |state| state.exported_index)
         } else {
@@ -5116,7 +5173,7 @@ impl Peer {
             return;
         }
 
-        if ctx.cfg.enable_raft_log_export
+        if self.export_control().is_running()
             && msg.get_context().starts_with(RAFT_LOG_EXPORT_STATE_PREFIX)
         {
             let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
@@ -5169,11 +5226,12 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let export_state = if ctx.cfg.enable_raft_log_export {
+        let control = self.export_control();
+        let export_state = if control.is_running() {
             load_export_state(&ctx.global.engines.raft, self.peer_id())
                 .ok()
                 .flatten()
-                .filter(export_state_is_valid)
+                .filter(|state| control.accepts(state) && export_state_is_valid(state))
                 .and_then(|state| match Self::encode_raft_log_export_state(&state) {
                     Ok(state) => Some(state),
                     Err(err) => {

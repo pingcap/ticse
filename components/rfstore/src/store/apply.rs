@@ -1228,7 +1228,7 @@ impl Applier {
                 });
             }
             CustomRaftLogType::EngineMeta => {
-                let cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
+                let mut cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
                 // Checking kind of change set is duplicated, but it ensures the consistency of
                 // online and recovery process.
                 // Besides, some change sets (e.g. restore shard) do not have the same version
@@ -1237,6 +1237,17 @@ impl Applier {
                     let current_ver = self.region.get_region_epoch().version;
                     if cs.shard_ver == current_ver {
                         if is_property_change_set(&cs) {
+                            if cs.property_key == super::export_control::EXPORT_CONTROL_KEY {
+                                let shard = engine.get_shard(self.region_id()).unwrap();
+                                let current = super::export_control::ExportControl::decode(
+                                    shard.get_property(&cs.property_key).as_deref(),
+                                );
+                                let requested = super::export_control::ExportControl::decode(Some(
+                                    &cs.property_value,
+                                ));
+                                cs.property_value =
+                                    current.apply_request(&requested, log_index).encode();
+                            }
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
                                 self.encryption_state = encryption_state_from_meta_bytes(
@@ -1888,12 +1899,36 @@ impl Applier {
             .remove(&source_id)
             .unwrap_or_else(|| panic!("{} source_id not exists {}", self.tag(), source_id));
         let region_ver = self.region.get_region_epoch().get_version();
+        let target_shard = ctx
+            .engine
+            .get_shard_with_ver(self.region_id(), region_ver)?;
+        let control = super::export_control::ExportControl::decode(
+            target_shard
+                .get_property(super::export_control::EXPORT_CONTROL_KEY)
+                .as_deref(),
+        )
+        .merge(
+            (self.region_id(), region_ver),
+            &super::export_control::ExportControl::decode(
+                kvengine::get_shard_property(
+                    super::export_control::EXPORT_CONTROL_KEY,
+                    source_tables.get_snapshot().get_properties(),
+                )
+                .as_deref(),
+            ),
+            (source_tables.shard_id, source_tables.shard_ver),
+            ctx.exec_log_index,
+        );
         ctx.engine.commit_merge(
             self.region_id(),
             region_ver,
             &source_tables,
             ctx.exec_log_index,
         )?;
+        ctx.engine
+            .get_shard(self.region_id())
+            .unwrap()
+            .set_property(super::export_control::EXPORT_CONTROL_KEY, &control.encode());
         let source = request.get_commit_merge().get_source().clone();
         let region = new_merged_region(&source, &self.region);
         RF_PEER_ADMIN_CMD_HISTOGRAM
@@ -4103,6 +4138,89 @@ mod tests {
 
     use super::*;
     use crate::store::tests::new_test_engines;
+
+    #[test]
+    fn test_export_control_applies_queued_requests_consistently() {
+        use crate::store::{
+            export_control::{
+                EXPORT_CONTROL_KEY, ExportControl, ExportMode, prepare_export_control,
+            },
+            peer_storage::{load_engine_meta, write_engine_meta},
+            recovery_log::recover_change_set,
+        };
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let mut meta = load_engine_meta(&engines.raft, 1, 1).unwrap();
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(meta.ver);
+        let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
+        ctx.exec_log_term = 1;
+
+        // Prepare every request before any apply, including Stop followed by Start.
+        let requests = [true, true, false, false, true]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, enabled)| {
+                let requested = ExportControl {
+                    modified_index: 9 + i as u64,
+                    current: if enabled {
+                        ExportMode::Running
+                    } else {
+                        ExportMode::default()
+                    },
+                };
+                let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+                cs.set_property_key(EXPORT_CONTROL_KEY.to_owned());
+                cs.set_property_value(requested.encode());
+                cs
+            })
+            .collect::<Vec<_>>();
+
+        for (cs, expected_index) in requests.iter().zip([9, 9, 11, 11, 13]) {
+            let requested = ExportControl::decode(Some(&cs.property_value));
+            ctx.exec_log_index = requested.modified_index + 1;
+            let mut applied = cs.clone();
+            prepare_export_control(&mut applied, &meta, ctx.exec_log_index);
+            applied.sequence = ctx.exec_log_index;
+            meta.apply_change_set(&applied);
+            let mut wb = rfengine::WriteBatch::new();
+            write_engine_meta(&mut wb, 1, &meta);
+            engines.raft.write(wb).unwrap();
+
+            // Online KV apply consumes the original request, not the resolved copy.
+            let mut builder = rlog::CustomBuilder::new();
+            builder.set_change_set(cs);
+            let req = builder.build();
+            let custom = rlog::CustomRaftLog::new_from_data(req.get_data());
+            applier
+                .exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)
+                .unwrap();
+            let shard = engines.kv.get_shard(1).unwrap();
+            let kv_control =
+                ExportControl::decode(shard.get_property(EXPORT_CONTROL_KEY).as_deref());
+            assert_eq!(kv_control, ExportControl::load(&engines.raft, 1));
+            assert_eq!(kv_control.is_running(), requested.is_running());
+            assert_eq!(kv_control.modified_index, expected_index);
+        }
+
+        // Recovery starts with metadata already preprocessed through the final Start.
+        for cs in requests {
+            let requested = ExportControl::decode(Some(&cs.property_value));
+            let mut entry = Entry::default();
+            entry.index = requested.modified_index + 1;
+            let mut builder = rlog::CustomBuilder::new();
+            builder.set_change_set(&cs);
+            let req = builder.build();
+            let custom = rlog::CustomRaftLog::new_from_data(req.get_data());
+            let recovered =
+                recover_change_set(&mut ctx, &entry, &meta, None, &custom, None).unwrap();
+            assert_eq!(
+                ExportControl::decode(Some(&recovered.property_value)),
+                ExportControl::from_meta(&meta)
+            );
+        }
+    }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);

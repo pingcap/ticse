@@ -36,7 +36,8 @@ use tikv_util::{
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
-        CasualMessage, PeerTag, ProposalContext, RegionIdVer,
+        CasualMessage, CommittedLogBackupResults, PeerTag, ProposalContext, RegionIdVer,
+        export_control::ExportControl,
         metrics::{
             NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER,
             NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
@@ -76,7 +77,10 @@ impl Display for ExportAdvance {
 
 pub(crate) enum RaftLogExportTask {
     Advance(ExportAdvance),
-    ExportCommittedLogs(Vec<ExportAdvance>, Callback<Result<()>>),
+    ExportCommittedLogs(
+        Vec<ExportAdvance>,
+        Callback<Result<CommittedLogBackupResults>>,
+    ),
     PublishFinished(PublishOutcome),
 }
 
@@ -297,6 +301,9 @@ pub(crate) fn load_export_state(
     let Some(data) = raft.get_state(peer_id, RAFT_LOG_EXPORT_STATE_KEY) else {
         return Ok(None);
     };
+    if data.is_empty() {
+        return Ok(None);
+    }
     let mut state = RegionExportState::new();
     state.merge_from_bytes(&data)?;
     Ok(Some(state))
@@ -308,10 +315,11 @@ pub fn load_ready_export_state(
     peer_id: u64,
     min_index: u64,
 ) -> Option<RegionExportState> {
+    let control = ExportControl::load(raft, peer_id);
     load_export_state(raft, peer_id)
         .ok()
         .flatten()
-        .filter(|state| export_state_is_ready(state, min_index))
+        .filter(|state| control.accepts(state) && export_state_is_ready(state, min_index))
 }
 
 pub(crate) type RaftLogExportScheduler = Scheduler<RaftLogExportTask>;
@@ -359,9 +367,11 @@ impl RegionExportProgress {
         peer_id: u64,
         region: &kvproto::metapb::Region,
         truncated_index: u64,
+        modified_index: u64,
     ) -> Result<Self> {
-        let loaded = load_export_state(raft, peer_id)?;
-        let state = match loaded {
+        let loaded = load_export_state(raft, peer_id)?
+            .filter(|state| state.modified_index == modified_index);
+        let mut state = match loaded {
             Some(state)
                 if export_state_is_valid(&state)
                     && (!state.has_baseline() || baseline_restores_region(&state, region)) =>
@@ -370,6 +380,7 @@ impl RegionExportProgress {
             }
             _ => invalid_state(truncated_index),
         };
+        state.modified_index = modified_index;
         let exported_index = state.exported_index;
         Ok(Self {
             region: ExportRegion::new(region),
@@ -406,7 +417,9 @@ impl RegionExportProgress {
     }
 
     fn stage_baseline(&mut self, baseline: RaftLogBaseline) {
+        let modified_index = self.base_state.modified_index;
         self.base_state = invalid_state(baseline.index);
+        self.base_state.modified_index = modified_index;
         self.base_state.set_baseline(baseline);
         self.exported_index = self.base_state.exported_index;
         self.dependencies.clear();
@@ -511,9 +524,11 @@ impl ProgressBuffer {
         region: &kvproto::metapb::Region,
         keyspace_id: u32,
         truncated_index: u64,
+        modified_index: u64,
     ) -> Result<()> {
         if let Some(buffered) = self.regions.get(&advance.region_id) {
             if buffered.keyspace_id == keyspace_id
+                && buffered.progress.base_state.modified_index == modified_index
                 && buffered
                     .progress
                     .matches(advance.peer_id, region, truncated_index)
@@ -533,7 +548,13 @@ impl ProgressBuffer {
                 self.remove_region(advance.region_id);
             }
         }
-        let progress = RegionExportProgress::load(raft, advance.peer_id, region, truncated_index)?;
+        let progress = RegionExportProgress::load(
+            raft,
+            advance.peer_id,
+            region,
+            truncated_index,
+            modified_index,
+        )?;
         self.regions.insert(
             advance.region_id,
             BufferedRegion::new(progress, keyspace_id),
@@ -594,7 +615,9 @@ impl ProgressBuffer {
     }
 
     fn remove_region(&mut self, region_id: u64) {
-        let buffered = self.regions.remove(&region_id).unwrap();
+        let Some(buffered) = self.regions.remove(&region_id) else {
+            return;
+        };
         self.estimated_size -= buffered.estimated_size;
     }
 
@@ -650,10 +673,23 @@ pub(crate) struct StagedSegmentState {
     states: HashMap<u64, RegionExportProgress>,
 }
 
-struct CompletedRegionExport {
+/// One Region's flushed state and the identity captured for its publication.
+pub(crate) struct CompletedRegionExport {
     region: ExportRegion,
     peer_id: u64,
     state: RegionExportState,
+}
+
+impl CompletedRegionExport {
+    fn backup_state(&self) -> rfenginepb::RegionExport {
+        let mut export = rfenginepb::RegionExport::new();
+        export.region_id = self.region.id;
+        export.epoch_version = self.region.epoch_version;
+        export.start_key = self.region.start_key.clone();
+        export.end_key = self.region.end_key.clone();
+        export.set_state(self.state.clone());
+        export
+    }
 }
 
 impl StagedSegmentState {
@@ -733,6 +769,11 @@ pub(crate) fn join_export_states(
     left: &RegionExportState,
     right: &RegionExportState,
 ) -> Result<RegionExportState> {
+    if left.modified_index != right.modified_index {
+        return Err(box_err!(
+            "cannot join export progress from different lifecycles"
+        ));
+    }
     let mut joined = match export_state_body_cmp(left, right)? {
         Ordering::Less => right.clone(),
         Ordering::Equal | Ordering::Greater => left.clone(),
@@ -844,32 +885,35 @@ impl RaftLogExportResources {
 }
 
 pub(crate) enum PublishOutcome {
-    Published,
+    Published(Vec<CompletedRegionExport>),
     Failed {
         staged_segment: StagedSegmentState,
         error: crate::Error,
     },
 }
 
+type ExportCallback = Callback<Result<CommittedLogBackupResults>>;
+
 struct PublishLifecycle {
-    callbacks: Vec<Callback<Result<()>>>,
-    // Advances can stage another buffer while this lifecycle publishes its frozen
-    // segment. These callbacks must wait for that buffer so ExportCommittedLogs
-    // covers every requested commit index.
-    next_export_callbacks: Vec<Callback<Result<()>>>,
+    callbacks: Vec<ExportCallback>,
+    // These callbacks belong to the next buffer and receive only its publish
+    // result. The caller decides whether that result satisfies its request.
+    next_export_callbacks: Vec<ExportCallback>,
     retry: Option<StagedSegmentState>,
 }
 
 fn finish_export_callbacks(
-    callbacks: impl IntoIterator<Item = Callback<Result<()>>>,
-    error: Option<&str>,
+    callbacks: impl IntoIterator<Item = ExportCallback>,
+    result: std::result::Result<&[CompletedRegionExport], &str>,
 ) {
     for callback in callbacks {
-        if let Some(error) = error {
-            callback(Err(box_err!("{}", error)));
-        } else {
-            callback(Ok(()));
-        }
+        callback(match result {
+            Ok(states) => Ok(states
+                .iter()
+                .map(|state| (state.region.id, Ok(state.backup_state())))
+                .collect()),
+            Err(error) => Err(box_err!("{}", error)),
+        });
     }
 }
 
@@ -992,12 +1036,18 @@ impl RaftLogExportRunner {
                 return Ok(());
             };
             let region = region_from_shard_meta(&shard_meta);
+            let control = ExportControl::from_meta(&shard_meta);
+            if !control.is_running() || control.modified_index > advance.commit_index {
+                self.progress_buffer.remove_region(advance.region_id);
+                return Ok(());
+            }
             self.progress_buffer.load(
                 &self.resources.raft,
                 advance,
                 &region,
                 shard_meta.range.keyspace_id,
                 truncated_index,
+                control.modified_index,
             )?;
             let progress = &self
                 .progress_buffer
@@ -1051,7 +1101,7 @@ impl RaftLogExportRunner {
             "err" => ?err);
     }
 
-    fn start_publish(&mut self, callbacks: Vec<Callback<Result<()>>>) {
+    fn start_publish(&mut self, callbacks: Vec<ExportCallback>) {
         let staged_segment = self.progress_buffer.freeze();
         self.publish = Some(PublishLifecycle {
             callbacks,
@@ -1086,8 +1136,8 @@ impl RaftLogExportRunner {
             .publish
             .take()
             .expect("raft log export publish lifecycle is missing");
-        match outcome {
-            PublishOutcome::Published => {}
+        let states = match outcome {
+            PublishOutcome::Published(states) => states,
             PublishOutcome::Failed {
                 staged_segment,
                 error,
@@ -1097,11 +1147,11 @@ impl RaftLogExportRunner {
                 let callbacks = std::mem::take(&mut publish.callbacks);
                 publish.retry = Some(staged_segment);
                 self.publish = Some(publish);
-                finish_export_callbacks(callbacks, Some(&error_message));
+                finish_export_callbacks(callbacks, Err(&error_message));
                 return;
             }
-        }
-        finish_export_callbacks(publish.callbacks, None);
+        };
+        finish_export_callbacks(publish.callbacks, Ok(&states));
 
         let next_export_callbacks = publish.next_export_callbacks;
         if next_export_callbacks.is_empty() {
@@ -1111,7 +1161,7 @@ impl RaftLogExportRunner {
             return;
         }
         if self.progress_buffer.is_empty() {
-            finish_export_callbacks(next_export_callbacks, None);
+            finish_export_callbacks(next_export_callbacks, Ok(&[]));
             return;
         }
         self.start_publish(next_export_callbacks);
@@ -1127,7 +1177,7 @@ impl RaftLogExportRunner {
     fn export_committed_logs(
         &mut self,
         advances: Vec<ExportAdvance>,
-        callback: Callback<Result<()>>,
+        callback: Callback<Result<CommittedLogBackupResults>>,
     ) {
         for advance in advances {
             self.advance_export(advance);
@@ -1139,7 +1189,7 @@ impl RaftLogExportRunner {
                 publish.next_export_callbacks.push(callback);
             }
         } else if self.progress_buffer.is_empty() {
-            callback(Ok(()));
+            callback(Ok(Vec::new()));
         } else {
             self.start_publish(vec![callback]);
         }
@@ -1263,19 +1313,23 @@ async fn install_published_states(
             progress.region.id,
             CasualMessage::RaftLogExportState {
                 peer_id: progress.peer_id,
-                state: progress.state,
+                state: progress.state.clone(),
                 callback: Box::new(move |applied| {
                     let _ = tx.send(applied);
                 }),
             },
         );
-        pending.push(rx);
+        pending.push((progress, rx));
     }
 
-    for result in pending {
+    let mut states = Vec::with_capacity(pending.len());
+    for (progress, result) in pending {
+        // The reply reports whether the incoming state won the join, not whether
+        // the flushed prefix is usable. Return the published state itself.
         let _ = result.await;
+        states.push(progress);
     }
-    PublishOutcome::Published
+    PublishOutcome::Published(states)
 }
 
 async fn publish_staged_segment(
@@ -1391,7 +1445,7 @@ mod tests {
     use crate::store::{
         RAFT_INIT_LOG_INDEX,
         peer_storage::{load_last_peer_state, write_engine_meta},
-        tests::new_test_engines,
+        tests::new_test_export_engines as new_test_engines,
     };
 
     fn test_router(raft: rfengine::RfEngine) -> RaftRouter {
@@ -1418,7 +1472,7 @@ mod tests {
 
     enum PublishEvent {
         PutStarted,
-        ExportFinished(Result<()>),
+        ExportFinished(Result<CommittedLogBackupResults>),
     }
 
     struct ControlledPutDfs {
@@ -1838,6 +1892,26 @@ mod tests {
     }
 
     #[test]
+    fn test_reenabled_progress_keeps_its_creation_index() {
+        let (engines, _dir) = new_test_engines();
+        let region = load_last_peer_state(&engines.raft, 1)
+            .unwrap()
+            .take_region();
+        let mut old = test_export_state(5, 12, 12, 1);
+        old.modified_index = 7;
+        apply_export_state(&engines.raft, 1, &region, &old).unwrap();
+        let mut progress = RegionExportProgress::load(&engines.raft, 1, &region, 5, 8).unwrap();
+        assert!(!progress.has_baseline());
+        assert_eq!(progress.exported_index, 5);
+        let mut baseline = RaftLogBaseline::new();
+        baseline.index = 10;
+        progress.stage_baseline(baseline);
+        let state = progress.export_state(0);
+        assert_eq!(state.modified_index, 8);
+        join_export_states(&old, &state).unwrap_err();
+    }
+
+    #[test]
     fn test_export_committed_logs_publishes_requested_advances() {
         let baseline_count = NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.get();
         let rfengine_write_count =
@@ -2011,7 +2085,9 @@ mod tests {
 
         put_permits.send(true).unwrap();
         match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            PublishEvent::ExportFinished(result) => result.unwrap(),
+            PublishEvent::ExportFinished(result) => {
+                result.unwrap();
+            }
             PublishEvent::PutStarted => panic!("unexpected additional publication"),
         }
         let state = load_export_state(&engines.raft, advance.peer_id)

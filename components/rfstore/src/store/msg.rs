@@ -292,7 +292,7 @@ pub enum StoreMsg {
     },
     ExportCommittedLogs {
         regions: Vec<super::CommittedLogBackupRegion>,
-        callback: Box<dyn FnOnce(crate::Result<Vec<rfenginepb::RegionExport>>) + Send>,
+        callback: Box<dyn FnOnce(crate::Result<super::CommittedLogBackupResults>) + Send>,
     },
     ApplyResult {
         region_id: u64,

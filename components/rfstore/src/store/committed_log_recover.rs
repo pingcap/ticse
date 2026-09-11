@@ -284,6 +284,10 @@ impl CommittedLogReplayRegion {
                 .map_err(committed_log_apply_error)?;
         }
         if let Some(mut change_set) = replayed_change_set {
+            if change_set.property_key == super::export_control::EXPORT_CONTROL_KEY {
+                self.meta
+                    .set_property(&change_set.property_key, &change_set.property_value);
+            }
             change_set.set_sequence(ctx.exec_log_index);
             self.replayed_change_sets.push(change_set);
         }

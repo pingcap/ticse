@@ -836,7 +836,6 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
-        conf.raft_store.enable_raft_log_export = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -871,6 +870,7 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
     client.split_keyspace(TARGET_KEYSPACE_ID);
     let source_key = i_to_keyspace_key(SOURCE_KEYSPACE_ID);
     client.put_kv(0..DATA_LEN, &source_key, random_value::<VALUE_SIZE>);
+    client.split(&source_key(DATA_LEN / 2));
     client.verify_data_with_ref_store();
     let mut expected = client.dump_ref_store();
     expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
@@ -881,10 +881,44 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
         Arc::new(SecurityManager::default()),
     )
     .unwrap();
+    // New Regions start stopped. Repeated controls acknowledge the same Regions.
+    br_cli
+        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .unwrap_err();
+    let enabled = br_cli
+        .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, true)
+        .unwrap();
+    assert_eq!(enabled.len(), 2);
+    assert_eq!(
+        br_cli
+            .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, true)
+            .unwrap(),
+        enabled
+    );
     let backup = br_cli
         .create_committed_log_backup(SOURCE_KEYSPACE_ID)
         .unwrap();
-    assert!(!backup.backup_name.is_empty());
+    let disabled = br_cli
+        .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, false)
+        .unwrap();
+    assert_eq!(disabled, enabled);
+    assert_eq!(
+        br_cli
+            .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, false)
+            .unwrap(),
+        disabled
+    );
+    br_cli
+        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .unwrap_err();
+    let reenabled = br_cli
+        .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, true)
+        .unwrap();
+    assert_eq!(reenabled, enabled);
+    br_cli
+        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .unwrap();
+    assert!(backup.backup_name.ends_with("_0000000000000001.meta"));
 
     block_on(br_cli.restore_committed_log_backup(
         1,

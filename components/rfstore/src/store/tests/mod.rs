@@ -48,6 +48,22 @@ fn cold_test_region() -> metapb::Region {
     region
 }
 
+/// Export tests opt in explicitly; ordinary Regions default to Stopped.
+pub(crate) fn new_test_export_engines() -> (Engines, TempDir) {
+    let (engines, dir) = new_test_engines();
+    let mut meta = peer_storage::load_engine_meta(&engines.raft, 1, 1).unwrap();
+    meta.set_property(
+        export_control::EXPORT_CONTROL_KEY,
+        &export_control::ExportControl::default()
+            .transition(true, 0)
+            .encode(),
+    );
+    let mut wb = rfengine::WriteBatch::new();
+    peer_storage::write_engine_meta(&mut wb, 1, &meta);
+    engines.raft.write(wb).unwrap();
+    (engines, dir)
+}
+
 fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
@@ -208,6 +224,7 @@ fn new_test_raft_ctx(
     let trans = MockTransport::new();
     let trans_idle = MockTransport::new();
     let schema_worker = LazyWorker::new("test-schema-worker");
+    let raft_log_export_worker = LazyWorker::new("test-raft-log-export-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
         cfg,
@@ -222,7 +239,7 @@ fn new_test_raft_ctx(
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
         read_scheduler,
-        raft_log_export_scheduler: None,
+        raft_log_export_scheduler: raft_log_export_worker.scheduler(),
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
         importer,

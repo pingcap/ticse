@@ -217,7 +217,7 @@ impl BackupWorker {
 
     fn is_err_retryable(e: &Error) -> bool {
         match e {
-            Error::Stopped => false,
+            Error::Stopped | Error::RangeRequestFailed(_) => false,
             Error::SharedError(e) => Self::is_err_retryable(e.0.as_ref()),
             _ => true,
         }
@@ -516,7 +516,7 @@ impl BackupRunner {
                 self.pd_client.as_ref(),
                 backup_ts,
             )
-            .map(|path| CompletedBackup::CommittedLog { path }),
+            .map(|path| CompletedBackup::CommittedLog { path, keyspace_id }),
         };
         self.handle_backup_result(backup_ts, res, batch);
     }
@@ -545,12 +545,11 @@ impl BackupRunner {
                             safe_ts,
                         }))
                     }
-                    CompletedBackup::CommittedLog { path } => {
+                    CompletedBackup::CommittedLog { path, keyspace_id } => {
                         info!("committed-log backup succeeded"; "path" => ?path);
                         self.last_committed_log_backup_ts = backup_ts;
                         BackupOutput::CommittedLog(Arc::new(CommittedLogBackupResult {
-                            backup_name: IncrementalBackupFile::from_backup_ts(backup_ts)
-                                .into_name(),
+                            backup_name: committed_log::backup_name(backup_ts, keyspace_id),
                         }))
                     }
                 };
@@ -704,6 +703,7 @@ enum CompletedBackup {
     },
     CommittedLog {
         path: String,
+        keyspace_id: u32,
     },
 }
 

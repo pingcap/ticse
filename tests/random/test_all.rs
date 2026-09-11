@@ -279,15 +279,23 @@ fn test_random_all_impl(options: RandomTestOptions) {
             ));
         }
         if enable_raft_log_export {
-            handles.push(spawn_committed_log_restore(
-                cluster.get_pd_client(),
-                runtime.block_on(cluster.new_keyspace_client()),
-                restore_config.clone(),
-                keyspace_manager.clone(),
-                s3fs.clone(),
-                switches.enable_cmek,
-                TIMEOUT,
-            ));
+            for _ in 0..env_param("COMMITTED_LOG_RESTORE_CONCURRENCY", 3) {
+                handles.push(spawn_committed_log_restore(
+                    cluster.get_pd_client(),
+                    runtime.block_on(cluster.new_keyspace_client()),
+                    cloud_worker::native_br::test_utils::NativeBrSvcClient::new(
+                        pd_client.get_cluster_id().unwrap(),
+                        cluster.tikv_worker_endpoints(),
+                        pd_client.get_security_mgr(),
+                    )
+                    .unwrap(),
+                    restore_config.clone(),
+                    keyspace_manager.clone(),
+                    s3fs.clone(),
+                    switches.enable_cmek,
+                    TIMEOUT,
+                ));
+            }
         }
         let load_data_task_timeout =
             Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 90));
@@ -562,7 +570,6 @@ fn prepare_cluster(
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
         conf.raft_store.notify_capacity = 4096; // Small capacity to trigger more eviction.
-        conf.raft_store.enable_raft_log_export = enable_raft_log_export;
 
         let mut lightweight_backup = true;
         if use_builtin_dfs {
@@ -728,6 +735,17 @@ fn prepare_cluster(
         Some(&mut rng),
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
+    if enable_raft_log_export {
+        for keyspace_id in &keyspaces {
+            block_on(native_br::committed_log::set_export_enabled(
+                pd_client.as_ref(),
+                *keyspace_id,
+                true,
+                Duration::from_secs(60),
+            ))
+            .unwrap();
+        }
+    }
     TABLE_COUNTER.store(
         initial_keyspace_count * INITIAL_TABLE_COUNT,
         Ordering::Relaxed,

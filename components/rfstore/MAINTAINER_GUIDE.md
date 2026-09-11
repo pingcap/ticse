@@ -488,8 +488,16 @@ Why persistence is split.
 - IO batching improves throughput and reduces sync overhead.
 - The `Persisted` callback synchronizes raft state transitions.
 
-Optional committed-log export.
-- `enable_raft_log_export` starts one store-level worker for single-replica PITR.
+Per-Region committed-log export.
+- One store-level worker serves Regions enabled through Raft. Control lives in
+  the `raft-log-export-control` shard property; missing control means Stopped.
+  Control requests capture Raft log `last_index` under the Peer lock before
+  proposal. Apply decides repeated-mode Nops and otherwise uses the requested
+  `modified_index`, clearing opaque progress in the same persisted batch.
+  Metadata preprocessing, KV apply, and recovery share this transition rule.
+  Progress captures this index at creation; join, backup, and GC require a
+  matching Running lifecycle. Split preserves mode and initializes new IDs at
+  index zero; a mixed-mode merge stops with context from both Raft inputs.
 - Only commit indexes confirmed by `Persisted` are exported; leader activation
   resends the last durable boundary so restart and leadership changes resume.
 - The worker-owned Region progress keeps the current baseline directly in
@@ -503,15 +511,21 @@ Optional committed-log export.
   committed-log backup explicitly publishes the current partial group.
 - A committed-log backup request names Regions by ID and range version;
   membership-only epoch changes do not invalidate it. `ExportCommittedLogs`
-  resolves every matching local Peer, captures one Raft commit index after the
-  coordinator obtained `backup_ts`, and exports through that captured index
-  before publishing the partial segment. If a publish is already active and
-  this operation stages another partial segment, its callback waits for that
-  segment to be published and accepted by its owning Peer as well. The response
-  validates the captured index and baseline against the requested Region. Backup
-  metadata stores the Region ID, range version, range, and export state together;
-  Region identity is not part of `RegionExportState`. It must not read a newer
-  commit index after export or require the Region log to become idle.
+  resolves every matching local Peer and rejects the request immediately with
+  per-Region errors if any Peer or commit index cannot be resolved. Otherwise,
+  it captures one Raft commit index after the coordinator obtained `backup_ts`
+  and prepares export through that captured index before publishing the partial
+  segment. A callback receives only the flushed states from the publish it
+  waits for, including any other Regions in that segment. If another buffer is
+  staged behind an active publish, its callbacks wait for the next publish and
+  do not inherit the active publish's states. Empty buffers return empty results.
+  The exporter never reloads progress after completion or validates backup
+  readiness. The StoreFsm backup callback checks the returned states against
+  the captured commit indexes and reports missing or unready Regions without
+  reloading progress. Backup metadata stores the Region
+  ID, range version, range, and export state together. Region identity is not
+  part of `RegionExportState`. It must not read a newer commit index after export
+  or require the Region log to become idle.
   Adding another completion condition requires explicit approval from a
   non-agent developer.
 - Region preparation runs serially on the export worker. Segment and data-file
@@ -539,7 +553,7 @@ Optional committed-log export.
   and immediately sends the updated state to the owning Peer for whole-group
   broadcast. Other advances never rebuild the same snapshot solely because the
   byte count remains over the limit.
-- `RegionExportState` is a CvRDT gossiped within its Raft group. Its state body
+- `RegionExportState` is a CvRDT gossiped within one Running lifecycle of its Raft group. Its state body
   contains no Region ID, epoch, or range; the Raft group, Peer, router, and
   persistence slot provide that namespace. A baseline is also opaque to the
   CvRDT except for its index. State bodies are ordered first by `exported_index`.

@@ -233,6 +233,9 @@ Two subtle safeguards exist:
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
+Committed-log manifest names include a 16-digit uppercase hexadecimal keyspace
+suffix before `.meta`, isolating concurrent backups of different keyspaces.
+
 ### Backup worker batching and delay
 
 The worker exists because callers need a cheap "instant backup" API.
@@ -399,7 +402,12 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   backup never requires Region logs to become idle. Membership-only epoch
   changes do not invalidate the request. Adding another completion condition
   requires explicit approval from a non-agent developer.
-- The coordinator retains completed range coverage. If a Store omits Regions,
+- Backup and export controls share `src/range_request.rs`. Operations log and
+  classify transport and per-Region failures, returning successful Regions or
+  a terminal error. Stores return a result or failure reason for every requested
+  Region. Stopped export fails backup without retrying the business operation.
+  The executor retains completed range coverage and propagates routing or
+  operation errors immediately. When an operation returns partial successes,
   it rescans PD and exports only current Regions overlapping the remaining
   gaps. A returned Region from a new topology replaces only previously collected
   states that overlap its range, so later retries remain limited to uncovered
@@ -1035,7 +1043,7 @@ Do not treat it as a contract for external tools.
 
 ```
 <dfs-prefix>/backup/<YYYYmmdd>/<HHMMSS>.meta
-<dfs-prefix>/committed_log_backup/<YYYYmmdd>/<HHMMSS>.meta
+<dfs-prefix>/committed_log_backup/<YYYYmmdd>/<HHMMSS>_<keyspace_id:016X>.meta
 <dfs-prefix>/store_backup/<store_id>/...   (rfengine data)
 <dfs-prefix>/archive/index/<YYYYmmdd>.idx
 <dfs-prefix>/archive/package/<YYYYmmdd>/<pkg>.pack

@@ -44,6 +44,8 @@ impl PdMetaWatchCacheError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Range request failed: {0}")]
+    RangeRequestFailed(String),
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
     #[error("Cluster topology error {0}")]
@@ -130,6 +132,18 @@ pub enum Error {
     Incompatible(String),
     #[error("Reject replay restore")]
     RejectReplayRestore,
+}
+
+impl Error {
+    /// Whether range collection failed terminally, including wrapped backup
+    /// results.
+    pub fn is_range_request_failed(&self) -> bool {
+        match self {
+            Self::RangeRequestFailed(_) => true,
+            Self::SharedError(err) => err.inner().is_range_request_failed(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

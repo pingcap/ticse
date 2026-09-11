@@ -253,8 +253,7 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
-        let mut raft_log_export_worker = None;
-        let raft_log_export_scheduler = if self.conf.value().enable_raft_log_export {
+        let (raft_log_export_worker, raft_log_export_scheduler) = {
             let cluster_id = pd_client.get_cluster_id()?;
             let mut worker = LazyWorker::new("raft-log-export-worker");
             let scheduler = worker.scheduler();
@@ -274,10 +273,7 @@ impl RaftBatchSystem {
                 self.router.clone(),
             );
             worker.start_with_timer(runner);
-            raft_log_export_worker = Some(worker);
-            Some(scheduler)
-        } else {
-            None
+            (Some(worker), scheduler)
         };
 
         let mut workers = Workers {
@@ -1167,7 +1163,7 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
-    pub(crate) raft_log_export_scheduler: Option<RaftLogExportScheduler>,
+    pub(crate) raft_log_export_scheduler: RaftLogExportScheduler,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1805,24 +1801,20 @@ impl<'a> StoreMsgHandler<'a> {
                 self.on_get_region_by_id(region_id, callback);
             }
             StoreMsg::ExportCommittedLogs { regions, callback } => {
-                let advances =
+                let scheduler = &self.ctx.global.raft_log_export_scheduler;
+                let (advances, errors) =
                     committed_log_export_advances(&self.ctx.global.engines.raft, &regions);
-                let Some(scheduler) = &self.ctx.global.raft_log_export_scheduler else {
-                    callback(load_committed_log_export_states(
-                        &self.ctx.global.engines.raft,
-                        &regions,
-                        &advances,
-                    ));
-                    return apply_region;
-                };
+                if !errors.is_empty() {
+                    callback(Ok(errors));
+                    return None;
+                }
                 let completion_advances = advances.clone();
-                let raft = self.ctx.global.engines.raft.clone();
-                let export_callback = Box::new(move |result: crate::Result<()>| {
-                    callback(result.and_then(|()| {
-                        load_committed_log_export_states(&raft, &regions, &completion_advances)
+                let callback = Box::new(move |result: crate::Result<CommittedLogBackupResults>| {
+                    callback(result.map(|results| {
+                        check_committed_log_backup_results(&completion_advances, results)
                     }));
                 });
-                let task = RaftLogExportTask::ExportCommittedLogs(advances, export_callback);
+                let task = RaftLogExportTask::ExportCommittedLogs(advances, callback);
                 if let Err(err) = scheduler.schedule_force(task) {
                     let message = err.to_string();
                     let RaftLogExportTask::ExportCommittedLogs(_, callback) = err.into_inner()

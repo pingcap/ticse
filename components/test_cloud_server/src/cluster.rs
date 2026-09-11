@@ -776,7 +776,7 @@ impl ServerCluster {
         skip_shards: Option<&HashSet<kvengine::IdVer>>,
     ) -> ClusterDataStats {
         let mut stats = ClusterDataStats::default();
-        for (node_id, server) in &self.servers {
+        for server in self.servers.values() {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
             let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
@@ -794,7 +794,8 @@ impl ServerCluster {
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
-                if self.confs[node_id].raft_store.enable_raft_log_export {
+                if rfstore::store::export_control::ExportControl::load(&raft, peer_id).is_running()
+                {
                     let export_fence = load_ready_export_state(&raft, peer_id, truncated_idx)
                         .map_or(truncated_idx, |state| state.exported_index);
                     stats

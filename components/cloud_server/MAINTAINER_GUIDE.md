@@ -1143,10 +1143,10 @@ Backup and WAL tracking notes.
   positions. An explicit committed-log backup supplies Region IDs and range
   versions;
   rfstore exports each matching Region through its current Raft commit index,
-  publishes the staged segment, then returns only matching positions that
-  reached their current commit index. The response pairs current Region
-  identity and range metadata with the group-scoped export state; the state
-  itself does not carry Region identity.
+  publishes the staged segment, then returns one success or failure reason per
+  requested Region. Successful positions match the request and cover its captured
+  commit index. The response pairs current Region identity and range metadata
+  with the group-scoped export state; the state itself does not carry Region identity.
 - WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.

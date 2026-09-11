@@ -64,7 +64,9 @@ use raftstore::{RegionInfo, RegionInfoAccessor, coprocessor::RegionInfoProvider}
 use rfengine::{
     Error, RAFT_TRUNCATED_STATE_KEY, RfEngine, WriteBatch, load_store_ident, raft_state_key,
 };
-use rfenginepb::CommittedLogBackupMeta;
+use rfenginepb::{
+    CommittedLogBackupResponse, RegionExportResult, RegionExportResult_oneof_result as ExportResult,
+};
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
@@ -3374,13 +3376,25 @@ impl StatusServer {
             )
             .await
             {
-                Ok(exports) => {
-                    let mut meta = CommittedLogBackupMeta::new();
-                    meta.set_regions(exports.into());
+                Ok(results) => {
+                    let mut response = CommittedLogBackupResponse::new();
+                    for (region_id, result) in results {
+                        let mut region_result = RegionExportResult::new();
+                        region_result.region_id = region_id;
+                        region_result.result = Some(match result {
+                            Ok(export) => ExportResult::Export(export),
+                            Err(error) => ExportResult::Error(
+                                kvproto::errorpb::Error::from(error)
+                                    .write_to_bytes()
+                                    .unwrap(),
+                            ),
+                        });
+                        response.results.push(region_result);
+                    }
                     info!("{}: committed-log backup finished", store_id;
-                    "region_count" => meta.regions.len());
+                    "region_count" => response.results.len());
                     Response::builder()
-                        .body(Body::from(meta.write_to_bytes().unwrap()))
+                        .body(Body::from(response.write_to_bytes().unwrap()))
                         .unwrap()
                 }
                 Err(err) => {
@@ -3392,6 +3406,36 @@ impl StatusServer {
                 }
             },
         )
+    }
+
+    async fn set_committed_log_export(
+        req: Request<Body>,
+        ctx: StatusContext,
+        enabled: bool,
+    ) -> hyper::Result<Response<Body>> {
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let request: CommittedLogBackupRequest = match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
+        };
+        if let Err(response) = Self::validate_backup_cluster_id(&ctx.rfengine, request.cluster_id) {
+            return Ok(response);
+        }
+        let results = rfstore::store::export_control::set_export_enabled(
+            &ctx.rfengine,
+            ctx.router.clone(),
+            &request.regions,
+            enabled,
+        )
+        .await;
+        let results: Vec<_> = results
+            .into_iter()
+            .map(|(id, result)| (id, result.map_err(|error| error.write_to_bytes().unwrap())))
+            .collect();
+        Ok(make_response(
+            StatusCode::OK,
+            serde_json::to_string(&results).unwrap(),
+        ))
     }
 
     async fn rfengine_track_wal_progress(
@@ -4525,6 +4569,12 @@ impl StatusServer {
                             }
                             (Method::POST, "/committed-log/backup") => {
                                 Self::backup_committed_log(req, ctx).await
+                            }
+                            (Method::POST, "/committed-log/enable") => {
+                                Self::set_committed_log_export(req, ctx, true).await
+                            }
+                            (Method::POST, "/committed-log/disable") => {
+                                Self::set_committed_log_export(req, ctx, false).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await

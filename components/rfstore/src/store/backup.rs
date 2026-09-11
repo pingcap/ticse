@@ -1,17 +1,15 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use kvproto::metapb;
+use kvproto::{metapb, raft_serverpb::RegionLocalState};
 use serde::{Deserialize, Serialize};
 use tikv_util::{box_err, future::paired_future_callback};
 
 use crate::{
-    RaftRouter, RaftStoreRouter, Result,
+    Error, RaftRouter, RaftStoreRouter, Result,
     store::{
         StoreMsg,
         peer_storage::{load_last_peer_state, load_peer_raft_state},
-        worker::{
-            ExportAdvance, baseline_restores_region, export_state_is_ready, load_export_state,
-        },
+        worker::{ExportAdvance, raft_log_export::export_state_is_ready},
     },
 };
 
@@ -51,35 +49,68 @@ pub struct CommittedLogBackupRequest {
     pub regions: Vec<CommittedLogBackupRegion>,
 }
 
-fn matching_peer(
+/// Published Region states or per-Region request-resolution failures.
+pub type CommittedLogBackupResults = Vec<(u64, Result<rfenginepb::RegionExport>)>;
+
+pub(super) fn matching_peer(
     raft: &rfengine::RfEngine,
     region_peers: &std::collections::HashMap<u64, u64>,
     requested: &CommittedLogBackupRegion,
-) -> Option<(u64, kvproto::raft_serverpb::RegionLocalState)> {
-    let peer_id = *region_peers.get(&requested.region_id)?;
-    let region_state = load_last_peer_state(raft, peer_id)?;
+) -> Result<(u64, RegionLocalState)> {
+    let peer_id = *region_peers
+        .get(&requested.region_id)
+        .ok_or_else(|| Error::RegionNotFound(requested.region_id, None))?;
+    let region_state = load_last_peer_state(raft, peer_id)
+        .ok_or_else(|| Error::RegionNotInitialized(requested.region_id))?;
     if region_state.state != kvproto::raft_serverpb::PeerState::Normal {
-        return None;
+        return Err(Error::RegionNotFound(requested.region_id, None));
     }
     let region = region_state.get_region();
-    if !requested.matches(region) || !region.peers.iter().any(|peer| peer.id == peer_id) {
-        return None;
+    if !requested.matches(region) {
+        return Err(Error::EpochNotMatch(
+            format!(
+                "requested {requested:?}, current region {} epoch {}",
+                region.id,
+                region.get_region_epoch().version
+            ),
+            vec![region.clone()],
+        ));
     }
-    Some((peer_id, region_state))
+    if !region.peers.iter().any(|peer| peer.id == peer_id) {
+        return Err(Error::RegionNotFound(region.id, None));
+    }
+    Ok((peer_id, region_state))
 }
 
-/// Resolves requested Regions to their current committed Raft log positions.
+/// Resolves requested Regions to their current committed Raft log positions,
+/// collecting failures so the caller can reject the request before scheduling.
 pub(crate) fn committed_log_export_advances(
     raft: &rfengine::RfEngine,
     requested_regions: &[CommittedLogBackupRegion],
-) -> Vec<ExportAdvance> {
+) -> (Vec<ExportAdvance>, CommittedLogBackupResults) {
     let region_peers = raft.get_region_peer_map();
     let mut advances = Vec::with_capacity(requested_regions.len());
+    let mut errors = Vec::new();
     for requested in requested_regions {
-        let Some((peer_id, _)) = matching_peer(raft, &region_peers, requested) else {
-            continue;
+        let peer_id = match matching_peer(raft, &region_peers, requested) {
+            Ok((peer_id, _)) => peer_id,
+            Err(err) => {
+                errors.push((requested.region_id, Err(err)));
+                continue;
+            }
         };
         let Some(raft_state) = load_peer_raft_state(raft, peer_id, requested.epoch_version) else {
+            errors.push((
+                requested.region_id,
+                Err(export_not_ready(
+                    requested.region_id,
+                    peer_id,
+                    format!(
+                        "no commit index captured for peer {peer_id} epoch {}",
+                        requested.epoch_version
+                    ),
+                )),
+            ));
             continue;
         };
         advances.push(ExportAdvance {
@@ -88,53 +119,73 @@ pub(crate) fn committed_log_export_advances(
             commit_index: raft_state.get_commit(),
         });
     }
-    advances
+    (advances, errors)
 }
 
-/// Returns requested Region states that still match their ID and range version
-/// and have reached the commit positions captured for this request.
-pub(crate) fn load_committed_log_export_states(
-    raft: &rfengine::RfEngine,
-    requested_regions: &[CommittedLogBackupRegion],
+/// Checks the publish result against the commit indexes captured for backup.
+/// Missing Regions and states that do not cover those indexes are not ready.
+pub(crate) fn check_committed_log_backup_results(
     advances: &[ExportAdvance],
-) -> Result<Vec<rfenginepb::RegionExport>> {
-    let region_peers = raft.get_region_peer_map();
-    let mut exports = Vec::with_capacity(requested_regions.len());
-    for requested in requested_regions {
-        let Some((peer_id, region_state)) = matching_peer(raft, &region_peers, requested) else {
+    results: CommittedLogBackupResults,
+) -> CommittedLogBackupResults {
+    let mut pending: std::collections::HashMap<_, _> = advances
+        .iter()
+        .map(|advance| (advance.region_id, advance))
+        .collect();
+    let mut checked = Vec::with_capacity(pending.len());
+    for (region_id, result) in results {
+        let Some(advance) = pending.remove(&region_id) else {
             continue;
         };
-        let region = region_state.get_region();
-        let Some(target_index) = advances
-            .iter()
-            .find(|advance| advance.region_id == requested.region_id && advance.peer_id == peer_id)
-            .map(|advance| advance.commit_index)
-        else {
-            continue;
-        };
-        let Some(state) = load_export_state(raft, peer_id)? else {
-            continue;
-        };
-        if export_state_is_ready(&state, target_index) && baseline_restores_region(&state, region) {
-            let mut export = rfenginepb::RegionExport::new();
-            export.region_id = region.id;
-            export.epoch_version = region.get_region_epoch().version;
-            export.start_key = region.start_key.clone();
-            export.end_key = region.end_key.clone();
-            export.set_state(state);
-            exports.push(export);
-        }
+        let result = result.and_then(|export| {
+            let state = export.get_state();
+            if !export_state_is_ready(state, advance.commit_index) {
+                return Err(export_not_ready(
+                    region_id,
+                    advance.peer_id,
+                    format!(
+                        "export state not ready: exported index {}, captured commit index {}, baseline index {:?}",
+                        state.exported_index,
+                        advance.commit_index,
+                        state.baseline.as_ref().map(|baseline| baseline.index),
+                    ),
+                ));
+            }
+            Ok(export)
+        });
+        checked.push((region_id, result));
     }
-    exports.sort_unstable_by_key(|export| export.region_id);
-    Ok(exports)
+    checked.extend(pending.into_iter().map(|(region_id, advance)| {
+        (
+            region_id,
+            Err(export_not_ready(
+                region_id,
+                advance.peer_id,
+                format!(
+                    "publish result missing for captured commit index {}",
+                    advance.commit_index
+                ),
+            )),
+        )
+    }));
+    checked
 }
 
-/// Exports requested Regions through their current commit indexes and returns
-/// the resulting durable positions from this Store.
+fn export_not_ready(region_id: u64, peer_id: u64, message: String) -> Error {
+    Error::ExportNotReady {
+        region_id,
+        peer_id,
+        message,
+    }
+}
+
+/// Exports the requested Regions and checks that the publish result covers
+/// their captured commit indexes, returning a state or an error for each
+/// Region.
 pub async fn collect_committed_log_export_states(
     router: RaftRouter,
     requested_regions: Vec<CommittedLogBackupRegion>,
-) -> Result<Vec<rfenginepb::RegionExport>> {
+) -> Result<CommittedLogBackupResults> {
     let (callback, future) = paired_future_callback();
     router.send_store_msg(StoreMsg::ExportCommittedLogs {
         regions: requested_regions,
@@ -152,54 +203,44 @@ pub async fn collect_committed_log_export_states(
 
 #[cfg(test)]
 mod tests {
-    use kvengine::ShardMeta;
-
     use super::*;
-    use crate::store::{
-        RAFT_INIT_LOG_INDEX, peer_storage::encode_snap_data, tests::new_test_engines,
-        worker::apply_export_state,
-    };
+    use crate::store::{RAFT_INIT_LOG_INDEX, tests::new_test_export_engines as new_test_engines};
 
-    fn export_state(region: &metapb::Region, index: u64) -> rfenginepb::RegionExportState {
-        let mut shard_meta = ShardMeta::default();
-        shard_meta.id = region.id;
-        shard_meta.ver = region.get_region_epoch().version;
-        shard_meta.data_sequence = index;
-        let mut baseline = rfenginepb::RaftLogBaseline::new();
-        baseline.index = index;
-        baseline.snapshot_data = encode_snap_data(region, &shard_meta.to_change_set()).to_vec();
-
-        let mut state = rfenginepb::RegionExportState::new();
-        state.exported_index = index;
-        state.set_baseline(baseline);
-        state
+    #[test]
+    fn test_reports_resolution_failures_for_requested_regions() {
+        let (engines, _dir) = new_test_engines();
+        let region_state = load_last_peer_state(&engines.raft, 1).unwrap();
+        let region = region_state.get_region();
+        let requested = CommittedLogBackupRegion::from_region(region);
+        let mut stale = requested.clone();
+        stale.epoch_version += 1;
+        let mut missing = requested.clone();
+        missing.region_id += 100;
+        let requests = vec![requested, stale, missing];
+        let (advances, errors) = committed_log_export_advances(&engines.raft, &requests);
+        assert_eq!(advances.len(), 1);
+        assert_eq!(advances[0].region_id, requests[0].region_id);
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].0, requests[1].region_id);
+        assert!(matches!(&errors[0].1, Err(Error::EpochNotMatch(..))));
+        assert_eq!(errors[1].0, requests[2].region_id);
+        assert!(matches!(&errors[1].1, Err(Error::RegionNotFound(..))));
     }
 
     #[test]
-    fn test_finish_requested_region_export() {
+    fn test_captures_requested_region_commit_index() {
         let (engines, _dir) = new_test_engines();
         let region_state = load_last_peer_state(&engines.raft, 1).unwrap();
         let region = region_state.get_region();
         let requested = CommittedLogBackupRegion::from_region(region);
         let requested_regions = vec![requested.clone()];
-        let advances = committed_log_export_advances(&engines.raft, &requested_regions);
+        let (advances, errors) = committed_log_export_advances(&engines.raft, &requested_regions);
+        assert!(errors.is_empty());
         assert_eq!(advances.len(), 1);
         let advance = advances[0];
         assert_eq!(advance.region_id, region.get_id());
         assert_eq!(advance.peer_id, 1);
         assert_eq!(advance.commit_index, RAFT_INIT_LOG_INDEX);
-
-        let state = export_state(region, RAFT_INIT_LOG_INDEX);
-        apply_export_state(&engines.raft, 1, region, &state).unwrap();
-
-        let exports =
-            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap();
-        assert_eq!(exports.len(), 1);
-        assert_eq!(exports[0].region_id, region.id);
-        assert_eq!(exports[0].epoch_version, region.get_region_epoch().version);
-        assert_eq!(exports[0].start_key, region.start_key);
-        assert_eq!(exports[0].end_key, region.end_key);
-        assert_eq!(exports[0].get_state(), &state);
 
         let mut changed_conf_region = region.clone();
         changed_conf_region.mut_region_epoch().conf_ver += 1;
@@ -208,27 +249,22 @@ mod tests {
         let mut stale_request = requested;
         stale_request.epoch_version += 1;
         let stale_regions = vec![stale_request];
-        assert!(committed_log_export_advances(&engines.raft, &stale_regions).is_empty());
-        assert!(
-            load_committed_log_export_states(&engines.raft, &stale_regions, &[])
-                .unwrap()
-                .is_empty()
-        );
+        let (advances, errors) = committed_log_export_advances(&engines.raft, &stale_regions);
+        assert!(advances.is_empty());
+        assert!(matches!(&errors[0].1, Err(Error::EpochNotMatch(..))));
     }
 
     #[test]
-    fn test_finish_uses_commit_index_captured_for_request() {
+    fn test_captured_commit_index_does_not_follow_later_commits() {
         let (engines, _dir) = new_test_engines();
         let region_state = load_last_peer_state(&engines.raft, 1).unwrap();
         let region = region_state.get_region();
         let requested = CommittedLogBackupRegion::from_region(region);
         let requested_regions = vec![requested];
-        let advances = committed_log_export_advances(&engines.raft, &requested_regions);
+        let (advances, errors) = committed_log_export_advances(&engines.raft, &requested_regions);
+        assert!(errors.is_empty());
         assert_eq!(advances.len(), 1);
         assert_eq!(advances[0].commit_index, RAFT_INIT_LOG_INDEX);
-
-        let state = export_state(region, RAFT_INIT_LOG_INDEX);
-        apply_export_state(&engines.raft, 1, region, &state).unwrap();
 
         let mut raft_state =
             load_peer_raft_state(&engines.raft, 1, region.get_region_epoch().get_version())
@@ -247,17 +283,11 @@ mod tests {
         );
         engines.raft.write(wb).unwrap();
 
-        let exports =
-            load_committed_log_export_states(&engines.raft, &requested_regions, &advances).unwrap();
-        assert_eq!(exports.len(), 1);
-        assert_eq!(exports[0].get_state(), &state);
+        assert_eq!(advances[0].commit_index, RAFT_INIT_LOG_INDEX);
 
-        let later_advances = committed_log_export_advances(&engines.raft, &requested_regions);
+        let (later_advances, errors) =
+            committed_log_export_advances(&engines.raft, &requested_regions);
+        assert!(errors.is_empty());
         assert_eq!(later_advances[0].commit_index, RAFT_INIT_LOG_INDEX + 1);
-        assert!(
-            load_committed_log_export_states(&engines.raft, &requested_regions, &later_advances,)
-                .unwrap()
-                .is_empty()
-        );
     }
 }

@@ -3605,7 +3605,7 @@ impl<'a> PeerMsgHandler<'a> {
         // export enabled, an absent or invalid state fences GC at the current
         // truncated index until a self-contained baseline has been published.
         let truncated_idx = self.peer.get_store().truncated_index();
-        let export_fence = if self.ctx.cfg.enable_raft_log_export {
+        let export_fence = if self.peer.export_control().is_running() {
             load_ready_export_state(&engines.raft, peer_id, truncated_idx)
                 .map_or(truncated_idx, |state| state.exported_index)
         } else {

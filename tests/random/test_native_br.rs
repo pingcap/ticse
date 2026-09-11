@@ -37,6 +37,7 @@ use test_cloud_server::{
 use test_pd_client::TestPdClient;
 use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
+use txn_types::Key;
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER,
@@ -88,6 +89,10 @@ pub(crate) fn create_periodic_committed_log_backups(
     timeout: Duration,
 ) -> Vec<(String, CommittedLogBackupMeta)> {
     let start = Instant::now();
+    let (keyspace_start, _) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    let keyspace_start = Key::from_raw_maybe_unbounded(&keyspace_start)
+        .map(Key::into_encoded)
+        .unwrap_or_default();
     let existing = loop {
         match runtime.block_on(list_committed_log_backup_names(dfs)) {
             Ok(names) => break names,
@@ -102,6 +107,14 @@ pub(crate) fn create_periodic_committed_log_backups(
             }
         }
     };
+    runtime
+        .block_on(committed_log::set_export_enabled(
+            pd_client.as_ref(),
+            keyspace_id,
+            true,
+            timeout,
+        ))
+        .unwrap();
     let mut backup_worker = backup_worker::BackupWorker::new_with_periodic_backup(
         backup_config,
         pd_client,
@@ -119,6 +132,14 @@ pub(crate) fn create_periodic_committed_log_backups(
                     continue;
                 }
                 if let Ok(meta) = committed_log::load_committed_log_backup_meta(dfs, name) {
+                    // Other workloads publish backups into the same directory.
+                    if meta
+                        .regions
+                        .first()
+                        .is_none_or(|r| r.start_key != keyspace_start)
+                    {
+                        continue;
+                    }
                     backups.insert(name.clone(), meta);
                 }
             }
@@ -151,6 +172,7 @@ pub(crate) fn create_periodic_committed_log_backups(
 pub(crate) fn spawn_committed_log_restore(
     pd_client: Arc<TestPdClient>,
     mut client: ClusterKeyspaceClient,
+    br_client: NativeBrSvcClient,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     dfs: Arc<dyn Dfs>,
@@ -164,6 +186,7 @@ pub(crate) fn spawn_committed_log_restore(
             .thread_name("committed-log-restore")
             .build()
             .unwrap();
+        let _runtime_guard = runtime.enter();
         let backup_config = BackupConfig {
             dfs: restore_config.dfs.clone(),
             security: restore_config.security.clone(),
@@ -211,6 +234,7 @@ pub(crate) fn spawn_committed_log_restore(
             if source_records == 0 {
                 continue;
             }
+            info!("committed-log restore workload start"; "keyspace_id" => keyspace_id);
             let source_key_bytes = source_ref_store
                 .iter()
                 .filter(|(_, value)| value.is_some())
@@ -224,6 +248,29 @@ pub(crate) fn spawn_committed_log_restore(
 
             let min_backup_count =
                 rng.gen_range(MIN_COMMITTED_LOG_BACKUPS..=MAX_COMMITTED_LOG_BACKUPS);
+            // Exercise control changes while topology changes and restarts continue.
+            // The keyspace lock keeps other backup callers out of the stopped window.
+            if crate::env_switch_opt("COMMITTED_LOG_EXPORT_TOGGLE", 0) {
+                for enabled in [true, false, true] {
+                    sleep(Duration::from_millis(rng.gen_range(0..=500)));
+                    let region_ids = br_client
+                        .set_committed_log_export_enabled(keyspace_id, enabled)
+                        .unwrap();
+                    assert!(!region_ids.is_empty());
+                    info!("random committed-log export control applied";
+                        "keyspace_id" => keyspace_id, "enabled" => enabled,
+                        "region_ids" => ?region_ids);
+                    if !enabled {
+                        let err = br_client
+                            .create_committed_log_backup(keyspace_id)
+                            .unwrap_err();
+                        assert!(err.to_string().contains("409 Conflict"), "{:?}", err);
+                        assert!(err.to_string().contains("Stopped"), "{:?}", err);
+                        info!("random stopped committed-log backup rejected";
+                            "keyspace_id" => keyspace_id, "error" => ?err);
+                    }
+                }
+            }
             let backups = create_periodic_committed_log_backups(
                 &runtime,
                 backup_config.clone(),

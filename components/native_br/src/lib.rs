@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod online_snapshot;
 pub mod packing;
 pub mod pd_meta;
+pub mod range_request;
 pub mod restore;
 pub mod restore_keyspace;
 pub mod rfengine_cache;

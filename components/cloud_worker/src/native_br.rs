@@ -1824,6 +1824,13 @@ pub mod v1x {
             let crate_err: Error = err.into();
             let ic = internal_code(&crate_err);
             match crate_err {
+                Error::NativeBackupRestoreError(err) if err.is_range_request_failed() => {
+                    Self::error_response(
+                        "RangeRequestFailed",
+                        StatusCode::CONFLICT,
+                        err.to_string(),
+                    )
+                }
                 Error::CheckError(msg) => Self::error_response(ic, StatusCode::BAD_REQUEST, msg),
                 Error::NotFound {
                     resource,
@@ -3146,6 +3153,20 @@ pub mod v1x {
                 ),
                 _ => method_not_allowed(&ctx),
             },
+            [
+                ..,
+                "cluster",
+                "committed_log_export",
+                action @ ("enable" | "disable"),
+            ] => match method {
+                Method::POST => (
+                    handle_set_committed_log_export(ctx, *action == "enable")
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_set_committed_log_export",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
             _ => not_found(&ctx),
         };
 
@@ -3548,6 +3569,21 @@ pub mod v1x {
         Ok(CreateCommittedLogBackupResponse {
             backup_name: backup.backup_name.clone(),
         })
+    }
+
+    async fn handle_set_committed_log_export(
+        cx: HttpRequestContext,
+        enabled: bool,
+    ) -> HttpResult<Vec<u64>> {
+        let req: CreateCommittedLogBackupRequest = cx.query_params()?;
+        let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
+        Ok(native_br::committed_log::set_export_enabled(
+            cx.br.context.pd_client.as_ref(),
+            req.keyspace_id,
+            enabled,
+            timeout,
+        )
+        .await?)
     }
 
     async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {
@@ -4474,6 +4510,21 @@ pub mod test_utils {
                         .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
                         .await
                 ))
+            })
+        }
+
+        /// Changes export control for every Region in the keyspace and waits
+        /// for apply. Returns the successfully requested Region IDs.
+        pub fn set_committed_log_export_enabled(
+            &self,
+            keyspace_id: u32,
+            enabled: bool,
+        ) -> HttpResult<Vec<u64>> {
+            futures::executor::block_on(async {
+                Ok(box_try!(self.inner.post(
+                    format!("api/v1/x/cluster/committed_log_export/{}?keyspace_id={keyspace_id}", if enabled { "enable" } else { "disable" }),
+                    &DummyRequest {},
+                ).await))
             })
         }
 

@@ -746,12 +746,6 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
-    /// Continuously export durable committed Raft entries for single-replica
-    /// PITR. The export worker and its Raft-log GC fence are disabled by
-    /// default.
-    #[online_config(skip)]
-    pub enable_raft_log_export: bool,
-
     /// Target object size for committed Raft log segments. A partial segment is
     /// published only when backup explicitly flushes the exporter.
     #[online_config(skip)]
@@ -939,7 +933,6 @@ impl Default for Config {
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
-            enable_raft_log_export: false,
             raft_log_export_segment_size: ReadableSize::mb(200),
             raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
             raft_log_export_max_bytes_per_baseline: None,
