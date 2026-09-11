@@ -2669,7 +2669,7 @@ enum PessimisticLockMode {
 /// records their first in-process observation, never the allocation itself.
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 fn trace_cdc_txn_command(cid: u64, cmd: &Command) {
-    use trace_event::cdc_trace::{record, CdcEventPayload, KeyIdentity, TxnCommandKind};
+    use trace_event::cdc_trace::{CdcEventPayload, KeyIdentity, TxnCommandKind, record};
 
     let region_id = cmd.ctx().get_region_id();
     let emit = |kind, key, start_ts, commit_ts| {
@@ -2730,7 +2730,12 @@ fn trace_cdc_txn_command(cid: u64, cmd: &Command) {
         Command::ResolveLock(c) => {
             for (lock_ts, commit_ts) in &c.txn_status {
                 if commit_ts.is_zero() {
-                    emit(TxnCommandKind::ResolveLockRollback, None, lock_ts.into_inner(), None);
+                    emit(
+                        TxnCommandKind::ResolveLockRollback,
+                        None,
+                        lock_ts.into_inner(),
+                        None,
+                    );
                 } else {
                     emit(
                         TxnCommandKind::ResolveLockCommit,
@@ -2766,15 +2771,8 @@ fn trace_cdc_txn_command(cid: u64, cmd: &Command) {
 /// command variants whose ingress event had no commit timestamp yet (for
 /// example 1PC or async-commit prewrites).
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
-fn trace_cdc_txn_commit_ts(
-    cid: u64,
-    tag: CommandKind,
-    start_ts: TimeStamp,
-    commit_ts: TimeStamp,
-) {
-    use trace_event::cdc_trace::{
-        record, CdcEventPayload, TxnCommandKind, NOT_APPLICABLE,
-    };
+fn trace_cdc_txn_commit_ts(cid: u64, tag: CommandKind, start_ts: TimeStamp, commit_ts: TimeStamp) {
+    use trace_event::cdc_trace::{CdcEventPayload, NOT_APPLICABLE, TxnCommandKind, record};
 
     let kind = match tag {
         CommandKind::prewrite => TxnCommandKind::Prewrite,
@@ -2803,7 +2801,7 @@ mod cdc_trace_tests {
 
     use kvproto::kvrpcpb::Context;
     use trace_event::cdc_trace::{
-        self, CdcEventPayload, KeyIdentity, TxnCommandKind, NOT_APPLICABLE,
+        self, CdcEventPayload, KeyIdentity, NOT_APPLICABLE, TxnCommandKind,
     };
     use txn_types::{Key, Mutation, TimeStamp};
 
@@ -2820,7 +2818,14 @@ mod cdc_trace_tests {
     }
 
     #[allow(clippy::type_complexity)]
-    fn take_txn_events() -> Vec<(u64, u64, TxnCommandKind, Option<KeyIdentity>, u64, Option<u64>)> {
+    fn take_txn_events() -> Vec<(
+        u64,
+        u64,
+        TxnCommandKind,
+        Option<KeyIdentity>,
+        u64,
+        Option<u64>,
+    )> {
         cdc_trace::drain_sorted()
             .into_iter()
             .map(|event| match event.payload {
@@ -2877,7 +2882,14 @@ mod cdc_trace_tests {
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0],
-            (8, 0, TxnCommandKind::Commit, key_identity(b"k"), 10, Some(20))
+            (
+                8,
+                0,
+                TxnCommandKind::Commit,
+                key_identity(b"k"),
+                10,
+                Some(20)
+            )
         );
         cdc_trace::set_cdc_trace_recorder(0);
     }
@@ -2934,7 +2946,14 @@ mod cdc_trace_tests {
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0],
-            (11, 0, TxnCommandKind::Rollback, key_identity(b"k"), 10, None)
+            (
+                11,
+                0,
+                TxnCommandKind::Rollback,
+                key_identity(b"k"),
+                10,
+                None
+            )
         );
         assert_eq!(
             events[1],
