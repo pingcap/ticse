@@ -492,6 +492,8 @@ fn test_cdc_stream_multiplexing() {
                 regions: vec![rid],
                 min_ts: TimeStamp::from(1),
                 current_ts: TimeStamp::from(1),
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_task_sequence: u64::MAX,
             })
             .unwrap();
         let (tx, rx) = mpsc::sync_channel(1);

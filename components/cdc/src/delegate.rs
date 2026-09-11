@@ -49,7 +49,8 @@ use tikv_util::{
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 use trace_event::cdc_trace::{
     ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
-    MultiBatchStage, NOT_APPLICABLE, record as record_cdc_trace,
+    MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState, MultiBatchStage,
+    NOT_APPLICABLE, record as record_cdc_trace,
 };
 use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
@@ -115,7 +116,7 @@ impl DownstreamId {
     }
 
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
-    const fn trace_id(self) -> u64 {
+    pub(crate) const fn trace_id(self) -> u64 {
         self.0 as u64
     }
 }
@@ -805,10 +806,32 @@ impl Delegate {
         min_ts: TimeStamp,
         current_ts: TimeStamp,
         advance: &mut Advance,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_task_sequence: u64,
     ) {
         let locks = match &self.lock_tracker {
             LockTracker::Prepared { locks, .. } => locks,
             _ => {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                for downstream in &self.downstreams {
+                    record_cdc_trace(CdcEventPayload::MinTs {
+                        task_sequence: trace_task_sequence,
+                        stage: MinTsStage::Blocked,
+                        pd_result: MinTsPdResult::NotApplicable,
+                        tracker_state: MinTsTrackerState::NotReady,
+                        blocked_reason: MinTsBlockedReason::ScanBlocked,
+                        region_id: self.region_id,
+                        downstream_id: downstream.id.trace_id(),
+                        conn_id: downstream.conn_id.into_inner() as u64,
+                        request_id: downstream.req_id.0,
+                        pd_current_ts: current_ts.into_inner(),
+                        cm_min_lock_ts: None,
+                        final_min_ts: min_ts.into_inner(),
+                        delegate_min_lock_ts: None,
+                        previous_advanced_to: downstream.advanced_to.into_inner(),
+                        computed_advanced_to: NOT_APPLICABLE,
+                        final_advanced_to: downstream.advanced_to.into_inner(),
+                    });
+                }
                 advance.blocked_on_scan += self.downstreams.len();
                 let now = Instant::now_coarse();
                 let elapsed = now.duration_since(self.created);
@@ -871,13 +894,51 @@ impl Delegate {
             }
 
             let lock_heap = downstream.lock_heap.as_ref().unwrap();
-            let min_lock = lock_heap.keys().next().cloned().unwrap_or(min_ts);
+            let delegate_min_lock = lock_heap.keys().next().copied();
+            let min_lock = delegate_min_lock.unwrap_or(min_ts);
             let advanced_to = std::cmp::min(min_lock, min_ts);
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let previous_advanced_to = downstream.advanced_to;
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let (stage, blocked_reason);
             if advanced_to > downstream.advanced_to {
                 downstream.advanced_to = advanced_to;
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    (stage, blocked_reason) =
+                        (MinTsStage::Advanced, MinTsBlockedReason::NotApplicable);
+                }
             } else {
                 advance.blocked_on_locks += 1;
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    (stage, blocked_reason) =
+                        if delegate_min_lock.is_some_and(|lock_ts| lock_ts < min_ts) {
+                            (MinTsStage::Blocked, MinTsBlockedReason::LockBlocked)
+                        } else {
+                            (MinTsStage::Blocked, MinTsBlockedReason::Unchanged)
+                        };
+                }
             }
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            record_cdc_trace(CdcEventPayload::MinTs {
+                task_sequence: trace_task_sequence,
+                stage,
+                pd_result: MinTsPdResult::NotApplicable,
+                tracker_state: MinTsTrackerState::Ready,
+                blocked_reason,
+                region_id: trace_region_id,
+                downstream_id: downstream.id.trace_id(),
+                conn_id: downstream.conn_id.into_inner() as u64,
+                request_id: downstream.req_id.0,
+                pd_current_ts: current_ts.into_inner(),
+                cm_min_lock_ts: None,
+                final_min_ts: min_ts.into_inner(),
+                delegate_min_lock_ts: delegate_min_lock.map(TimeStamp::into_inner),
+                previous_advanced_to: previous_advanced_to.into_inner(),
+                computed_advanced_to: advanced_to.into_inner(),
+                final_advanced_to: downstream.advanced_to.into_inner(),
+            });
             Some(downstream.advanced_to)
         };
 
@@ -2123,7 +2184,7 @@ mod tests {
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use trace_event::cdc_trace::{
         ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
-        drain_sorted, set_cdc_trace_recorder,
+        MinTsBlockedReason, MinTsStage, drain_sorted, set_cdc_trace_recorder,
     };
 
     use super::*;
@@ -3225,6 +3286,8 @@ mod tests {
             TimeStamp::from(100),
             TimeStamp::from(100),
             &mut Advance::default(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            NOT_APPLICABLE,
         );
         drain_sorted();
 
@@ -3318,6 +3381,8 @@ mod tests {
             TimeStamp::from(100),
             TimeStamp::from(100),
             &mut Advance::default(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            NOT_APPLICABLE,
         );
         delegate
             .sink_downstream_tidb(
@@ -3414,6 +3479,8 @@ mod tests {
             TimeStamp::from(100),
             TimeStamp::from(100),
             &mut Advance::default(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            NOT_APPLICABLE,
         );
         drain_sorted();
 
@@ -3457,6 +3524,182 @@ mod tests {
             .collect();
         assert_eq!(downstream_ids, expected_downstream_ids);
         assert_ne!(downstream_ids[0], downstream_ids[1]);
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_min_ts_scan_blocked() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let region_id = 70_001;
+        let mut delegate = Delegate::new(
+            region_id,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            RequestId(70_002),
+            ConnId::new(),
+            false,
+            ObservedRange::default(),
+        );
+        let downstream_id = downstream.id.trace_id();
+        post_init_downstream(&downstream.get_state());
+        delegate.add_downstream(downstream);
+
+        delegate.on_min_ts(
+            TimeStamp::from(100),
+            TimeStamp::from(120),
+            &mut Advance::default(),
+            70_003,
+        );
+
+        assert!(drain_sorted().into_iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                stage: MinTsStage::Blocked,
+                blocked_reason: MinTsBlockedReason::ScanBlocked,
+                region_id: 70_001,
+                downstream_id: event_downstream_id,
+                final_min_ts: 100,
+                ..
+            } if event_downstream_id == downstream_id
+        )));
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_min_ts_lock_blocked_unchanged_and_advanced() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let region_id = 70_010;
+        let request_id = RequestId(70_011);
+        let conn_id = ConnId::new();
+        let mut delegate = Delegate::new(
+            region_id,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        assert!(delegate.init_lock_tracker());
+        let mut locks = BTreeMap::new();
+        locks.insert(
+            Key::from_raw(b"todo7-lock-block"),
+            MiniLock::from_ts(TimeStamp::from(70)),
+        );
+        let mut region = Region::default();
+        region.set_id(region_id);
+        delegate.finish_scan_locks(region, locks).unwrap();
+        let downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            request_id,
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        let downstream_id = downstream.id.trace_id();
+        on_init_downstream(&downstream.get_state());
+        post_init_downstream(&downstream.get_state());
+        delegate.add_downstream(downstream);
+        drain_sorted();
+
+        for task_sequence in [70_020, 70_021] {
+            delegate.on_min_ts(
+                TimeStamp::from(100),
+                TimeStamp::from(120),
+                &mut Advance::default(),
+                task_sequence,
+            );
+        }
+        delegate.downstreams[0].lock_heap.as_mut().unwrap().clear();
+        for task_sequence in [70_022, 70_023] {
+            delegate.on_min_ts(
+                TimeStamp::from(100),
+                TimeStamp::from(120),
+                &mut Advance::default(),
+                task_sequence,
+            );
+        }
+
+        let outcomes: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::MinTs {
+                    task_sequence,
+                    stage,
+                    tracker_state: MinTsTrackerState::Ready,
+                    blocked_reason,
+                    region_id: 70_010,
+                    downstream_id: event_downstream_id,
+                    conn_id: event_conn_id,
+                    request_id: 70_011,
+                    final_min_ts: 100,
+                    delegate_min_lock_ts,
+                    previous_advanced_to,
+                    computed_advanced_to,
+                    final_advanced_to,
+                    ..
+                } if event_downstream_id == downstream_id
+                    && event_conn_id == conn_id.into_inner() as u64 =>
+                {
+                    Some((
+                        task_sequence,
+                        stage,
+                        blocked_reason,
+                        delegate_min_lock_ts,
+                        previous_advanced_to,
+                        computed_advanced_to,
+                        final_advanced_to,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                (
+                    70_020,
+                    MinTsStage::Advanced,
+                    MinTsBlockedReason::NotApplicable,
+                    Some(70),
+                    0,
+                    70,
+                    70,
+                ),
+                (
+                    70_021,
+                    MinTsStage::Blocked,
+                    MinTsBlockedReason::LockBlocked,
+                    Some(70),
+                    70,
+                    70,
+                    70,
+                ),
+                (
+                    70_022,
+                    MinTsStage::Advanced,
+                    MinTsBlockedReason::NotApplicable,
+                    None,
+                    70,
+                    100,
+                    100,
+                ),
+                (
+                    70_023,
+                    MinTsStage::Blocked,
+                    MinTsBlockedReason::Unchanged,
+                    None,
+                    100,
+                    100,
+                    100,
+                ),
+            ]
+        );
         set_cdc_trace_recorder(0);
     }
 }

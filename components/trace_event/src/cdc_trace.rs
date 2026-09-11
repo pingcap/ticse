@@ -154,6 +154,20 @@ pub enum MinTsStage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinTsPdResult {
+    NotApplicable,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinTsTrackerState {
+    NotApplicable,
+    NotReady,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MinTsBlockedReason {
     /// Not blocked (`Advanced`, or stages where blocking does not apply).
     NotApplicable,
@@ -163,6 +177,12 @@ pub enum MinTsBlockedReason {
     LockBlocked,
     /// The computed value does not exceed the current watermark.
     Unchanged,
+    /// Leadership resolution returned no Region, so no task was enqueued.
+    NoRegions,
+    /// The endpoint worker queue had reached its pending-task limit.
+    SchedulerFull,
+    /// The endpoint worker had stopped accepting tasks.
+    SchedulerStopped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,9 +286,15 @@ pub enum CdcEventPayload {
     MinTs {
         task_sequence: u64,
         stage: MinTsStage,
+        pd_result: MinTsPdResult,
+        tracker_state: MinTsTrackerState,
         blocked_reason: MinTsBlockedReason,
         region_id: u64,
         downstream_id: u64,
+        /// Stable connection identity also used by downstream sink records.
+        conn_id: u64,
+        /// Stable request identity also used by downstream sink records.
+        request_id: u64,
         /// `current_ts` returned by PD `GetMinTS`.
         pd_current_ts: u64,
         /// CM `global_min_lock_ts` sampled before clamping; `None` means the
@@ -283,6 +309,7 @@ pub enum CdcEventPayload {
         /// never advanced (the code's own initial value).
         previous_advanced_to: u64,
         computed_advanced_to: u64,
+        final_advanced_to: u64,
     },
     /// One committed/resolved chunk handed to a downstream sink, recorded
     /// immediately after the synchronous send call. Never per row.
@@ -556,10 +583,10 @@ mod tests {
     #[test]
     fn test_cdc_trace_event_is_bounded() {
         assert!(std::mem::size_of::<CdcTraceEvent>() <= 128);
-        assert_eq!(std::mem::size_of::<CdcTraceEvent>(), 104);
+        assert_eq!(std::mem::size_of::<CdcTraceEvent>(), 128);
         assert_eq!(std::mem::size_of::<KeyIdentity>(), 24);
         // No variant may own variable-sized data.
-        assert_eq!(std::mem::size_of::<CdcEventPayload>(), 96);
+        assert_eq!(std::mem::size_of::<CdcEventPayload>(), 120);
     }
 
     #[test]

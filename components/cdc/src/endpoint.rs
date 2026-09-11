@@ -59,7 +59,8 @@ use tikv_util::{
 use tokio::runtime::{Builder, Runtime};
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 use trace_event::cdc_trace::{
-    CdcEventPayload, MultiBatchStage, NOT_APPLICABLE, record as record_cdc_trace,
+    CdcEventPayload, MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState,
+    MultiBatchStage, NOT_APPLICABLE, record as record_cdc_trace,
 };
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
@@ -372,6 +373,88 @@ impl MultiBatchTraceMeta {
 }
 
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+#[derive(Clone, Copy)]
+struct MinTsTraceMeta {
+    task_sequence: u64,
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+impl MinTsTraceMeta {
+    fn record_pd_result(
+        pd_result: MinTsPdResult,
+        pd_current_ts: TimeStamp,
+        cm_min_lock_ts: Option<TimeStamp>,
+        final_min_ts: TimeStamp,
+    ) -> Self {
+        let task_sequence = record_cdc_trace(CdcEventPayload::MinTs {
+            task_sequence: NOT_APPLICABLE,
+            stage: MinTsStage::PdResult,
+            pd_result,
+            tracker_state: MinTsTrackerState::NotApplicable,
+            blocked_reason: MinTsBlockedReason::NotApplicable,
+            region_id: NOT_APPLICABLE,
+            downstream_id: NOT_APPLICABLE,
+            conn_id: NOT_APPLICABLE,
+            request_id: NOT_APPLICABLE,
+            pd_current_ts: pd_current_ts.into_inner(),
+            cm_min_lock_ts: cm_min_lock_ts.map(TimeStamp::into_inner),
+            final_min_ts: final_min_ts.into_inner(),
+            delegate_min_lock_ts: None,
+            previous_advanced_to: NOT_APPLICABLE,
+            computed_advanced_to: NOT_APPLICABLE,
+            final_advanced_to: NOT_APPLICABLE,
+        })
+        .unwrap_or(NOT_APPLICABLE);
+        MinTsTraceMeta { task_sequence }
+    }
+
+    fn record_task(self, stage: MinTsStage, blocked_reason: MinTsBlockedReason) {
+        record_cdc_trace(CdcEventPayload::MinTs {
+            task_sequence: self.task_sequence,
+            stage,
+            pd_result: MinTsPdResult::NotApplicable,
+            tracker_state: MinTsTrackerState::NotApplicable,
+            blocked_reason,
+            region_id: NOT_APPLICABLE,
+            downstream_id: NOT_APPLICABLE,
+            conn_id: NOT_APPLICABLE,
+            request_id: NOT_APPLICABLE,
+            pd_current_ts: NOT_APPLICABLE,
+            cm_min_lock_ts: None,
+            final_min_ts: NOT_APPLICABLE,
+            delegate_min_lock_ts: None,
+            previous_advanced_to: NOT_APPLICABLE,
+            computed_advanced_to: NOT_APPLICABLE,
+            final_advanced_to: NOT_APPLICABLE,
+        });
+    }
+}
+
+fn handle_min_ts_schedule_result(
+    result: Result<(), ScheduleError<Task>>,
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_meta: MinTsTraceMeta,
+) {
+    match result {
+        Ok(()) => {
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_meta.record_task(MinTsStage::Enqueued, MinTsBlockedReason::NotApplicable);
+        }
+        Err(ScheduleError::Stopped(_)) => {
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_meta.record_task(
+                MinTsStage::EnqueueFailed,
+                MinTsBlockedReason::SchedulerStopped,
+            );
+        }
+        Err(err @ ScheduleError::Full(_)) => {
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_meta.record_task(MinTsStage::EnqueueFailed, MinTsBlockedReason::SchedulerFull);
+            panic!("cdc failed to schedule min ts event, error: {:?}", err);
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 pub(crate) fn trace_observe_id(observe_id: ObserveId) -> u64 {
     let mut hasher = DefaultHasher::new();
     observe_id.hash(&mut hasher);
@@ -398,6 +481,8 @@ pub enum Task {
         regions: Vec<u64>,
         min_ts: TimeStamp,
         current_ts: TimeStamp,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        trace_task_sequence: u64,
     },
     FinishScanLocks {
         observe_id: ObserveId,
@@ -469,12 +554,17 @@ impl fmt::Debug for Task {
             Task::MinTs {
                 ref min_ts,
                 ref current_ts,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_task_sequence,
                 ..
-            } => de
-                .field("type", &"mit_ts")
-                .field("current_ts", current_ts)
-                .field("min_ts", min_ts)
-                .finish(),
+            } => {
+                de.field("type", &"mit_ts")
+                    .field("current_ts", current_ts)
+                    .field("min_ts", min_ts);
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                de.field("trace_task_sequence", trace_task_sequence);
+                de.finish()
+            }
             Task::FinishScanLocks {
                 ref observe_id,
                 ref region,
@@ -1384,14 +1474,26 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         }
     }
 
-    fn on_min_ts(&mut self, regions: Vec<u64>, min_ts: TimeStamp, current_ts: TimeStamp) {
+    fn on_min_ts(
+        &mut self,
+        regions: Vec<u64>,
+        min_ts: TimeStamp,
+        current_ts: TimeStamp,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_task_sequence: u64,
+    ) {
         self.current_ts = current_ts;
         self.min_resolved_ts = current_ts;
 
         let mut advance = Advance::default();
         for region_id in regions {
             if let Some(d) = self.capture_regions.get_mut(&region_id) {
-                d.on_min_ts(min_ts, current_ts, &mut advance);
+                d.on_min_ts(
+                    min_ts,
+                    current_ts,
+                    &mut advance,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_task_sequence,
+                );
             }
         }
 
@@ -1425,7 +1527,14 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = pd_client.get_min_tso().await.unwrap_or_else(|err| {
+            let min_ts_pd_result = pd_client.get_min_tso().await;
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let trace_pd_result = if min_ts_pd_result.is_ok() {
+                MinTsPdResult::Success
+            } else {
+                MinTsPdResult::Error
+            };
+            let min_ts_pd = min_ts_pd_result.unwrap_or_else(|err| {
                 warn!("cdc get min tso failed"; "error" => ?err);
                 TimeStamp::zero()
             });
@@ -1436,11 +1545,19 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             // Note: This step must be done before scheduling `Task::MinTs` task, and the
             // resolver must be checked in or after `Task::MinTs`' execution.
             cm.update_max_ts(min_ts, "cdc").unwrap();
-            if let Some(min_mem_lock_ts) = cm.global_min_lock_ts() {
+            let min_mem_lock_ts = cm.global_min_lock_ts();
+            if let Some(min_mem_lock_ts) = min_mem_lock_ts {
                 if min_mem_lock_ts < min_ts {
                     min_ts = min_mem_lock_ts;
                 }
             }
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let trace_meta = MinTsTraceMeta::record_pd_result(
+                trace_pd_result,
+                min_ts_pd,
+                min_mem_lock_ts,
+                min_ts,
+            );
 
             let slow_timer = SlowTimer::default();
             defer!({
@@ -1474,17 +1591,22 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 resolve_by_raft(regions, min_ts, cdc_handle).await
             };
             leader_resolver_tx.send(leader_resolver).unwrap();
-            if !regions.is_empty() {
-                match scheduler.schedule(Task::MinTs {
+            if regions.is_empty() {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_meta.record_task(MinTsStage::Blocked, MinTsBlockedReason::NoRegions);
+            } else {
+                let schedule_result = scheduler.schedule(Task::MinTs {
                     regions,
                     min_ts,
                     current_ts: min_ts_pd,
-                }) {
-                    Ok(_) | Err(ScheduleError::Stopped(_)) => (),
-                    // Must schedule `MinTS` event otherwise resolved ts can not
-                    // advance normally.
-                    Err(err) => panic!("cdc failed to schedule min ts event, error: {:?}", err),
-                }
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_task_sequence: trace_meta.task_sequence,
+                });
+                handle_min_ts_schedule_result(
+                    schedule_result,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_meta,
+                );
             }
         };
         self.tso_worker.spawn(fut);
@@ -1507,7 +1629,22 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 regions,
                 min_ts,
                 current_ts,
-            } => self.on_min_ts(regions, min_ts, current_ts),
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_task_sequence,
+            } => {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                MinTsTraceMeta {
+                    task_sequence: trace_task_sequence,
+                }
+                .record_task(MinTsStage::Dequeued, MinTsBlockedReason::NotApplicable);
+                self.on_min_ts(
+                    regions,
+                    min_ts,
+                    current_ts,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_task_sequence,
+                )
+            }
             Task::Register {
                 request,
                 downstream,
@@ -1674,6 +1811,8 @@ impl TxnExtraScheduler for CdcTxnExtraScheduler {
 
 #[cfg(test)]
 pub mod tests {
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use std::panic::AssertUnwindSafe;
     use std::{
         ops::{Deref, DerefMut},
         sync::{Arc, Mutex},
@@ -1688,6 +1827,7 @@ pub mod tests {
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use kvproto::{
         kvrpcpb::ExtraOp as TxnExtraOp,
+        metapb::RegionEpoch,
         raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, Request},
     };
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
@@ -1708,7 +1848,8 @@ pub mod tests {
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use trace_event::cdc_trace::{
         ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
-        MultiBatchStage, NOT_APPLICABLE, drain_sorted, set_cdc_trace_recorder,
+        MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState, MultiBatchStage,
+        NOT_APPLICABLE, drain_sorted, set_cdc_trace_recorder,
     };
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use txn_types::{Lock, LockType, Write, WriteType};
@@ -1892,6 +2033,21 @@ pub mod tests {
             leader_resolver: Some(leader_resolver),
             kv_engine,
         }
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    fn run_min_ts_round_without_regions(suite: &mut TestEndpointSuite) {
+        let leader_resolver = suite.leader_resolver.take().unwrap();
+        suite.run(Task::RegisterMinTsEvent {
+            leader_resolver,
+            event_time: Instant::now(),
+        });
+        let scheduled = suite
+            .task_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(scheduled, Task::RegisterMinTsEvent { .. }));
     }
 
     #[test]
@@ -2659,6 +2815,311 @@ pub mod tests {
         assert!(end_ts.into_inner() > start_ts.next().into_inner()); // may trigger more than once.
     }
 
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_min_ts_pd_zero_has_no_enqueue_without_regions() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let pd_client = Arc::new(TestPdClient::new(0, true));
+        pd_client.set_group_tso(0, 0);
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::ZERO),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint_with_pd_client(&cfg, None, ApiVersion::V2, pd_client);
+        run_min_ts_round_without_regions(&mut suite);
+
+        let events = drain_sorted();
+        let pd_result = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.payload,
+                    CdcEventPayload::MinTs {
+                        stage: MinTsStage::PdResult,
+                        pd_result: MinTsPdResult::Success,
+                        tracker_state: MinTsTrackerState::NotApplicable,
+                        blocked_reason: MinTsBlockedReason::NotApplicable,
+                        pd_current_ts: 0,
+                        cm_min_lock_ts: None,
+                        final_min_ts: 0,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                stage: MinTsStage::Enqueued,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                task_sequence,
+                stage: MinTsStage::Blocked,
+                blocked_reason: MinTsBlockedReason::NoRegions,
+                ..
+            } if task_sequence == pd_result.sequence
+        )));
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_min_ts_pd_error_records_zero() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let pd_client = Arc::new(TestPdClient::new(0, true));
+        pd_client.trigger_tso_failure();
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::ZERO),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint_with_pd_client(&cfg, None, ApiVersion::V2, pd_client);
+        run_min_ts_round_without_regions(&mut suite);
+
+        assert!(drain_sorted().into_iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                stage: MinTsStage::PdResult,
+                pd_result: MinTsPdResult::Error,
+                pd_current_ts: 0,
+                cm_min_lock_ts: None,
+                final_min_ts: 0,
+                ..
+            }
+        )));
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_min_ts_cm_clamp_follows_max_ts_update() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let pd_client = Arc::new(TestPdClient::new(0, true));
+        pd_client.set_group_tso(0, 100);
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::ZERO),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint_with_pd_client(&cfg, None, ApiVersion::V2, pd_client);
+        let key = Key::from_raw(b"todo7-cm-clamp");
+        let lock_guard = block_on(suite.concurrency_manager.lock_key(&key));
+        lock_guard.with_lock(|lock| {
+            *lock = Some(Lock::new(
+                LockType::Put,
+                key.to_raw().unwrap(),
+                TimeStamp::from(50),
+                0,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::from(50),
+            ));
+        });
+        run_min_ts_round_without_regions(&mut suite);
+
+        assert_eq!(suite.concurrency_manager.max_ts(), TimeStamp::from(100));
+        assert!(drain_sorted().into_iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                stage: MinTsStage::PdResult,
+                pd_result: MinTsPdResult::Success,
+                pd_current_ts: 100,
+                cm_min_lock_ts: Some(50),
+                final_min_ts: 50,
+                ..
+            }
+        )));
+        drop(lock_guard);
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_min_ts_scheduler_stopped_and_full() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(8192);
+        let stopped_meta = MinTsTraceMeta::record_pd_result(
+            MinTsPdResult::Success,
+            TimeStamp::from(200),
+            None,
+            TimeStamp::from(200),
+        );
+        let (stopped_scheduler, stopped_rx) = dummy_scheduler();
+        drop(stopped_rx);
+        let stopped_result = stopped_scheduler.schedule(Task::MinTs {
+            regions: vec![70_101],
+            min_ts: TimeStamp::from(200),
+            current_ts: TimeStamp::from(200),
+            trace_task_sequence: stopped_meta.task_sequence,
+        });
+        handle_min_ts_schedule_result(stopped_result, stopped_meta);
+
+        let full_meta = MinTsTraceMeta::record_pd_result(
+            MinTsPdResult::Success,
+            TimeStamp::from(300),
+            None,
+            TimeStamp::from(300),
+        );
+        let (full_scheduler, _full_rx) = dummy_scheduler();
+        for region_id in 71_000..72_000 {
+            full_scheduler
+                .schedule(Task::MinTs {
+                    regions: vec![region_id],
+                    min_ts: TimeStamp::from(300),
+                    current_ts: TimeStamp::from(300),
+                    trace_task_sequence: NOT_APPLICABLE,
+                })
+                .unwrap();
+        }
+        let full_result = full_scheduler.schedule(Task::MinTs {
+            regions: vec![72_000],
+            min_ts: TimeStamp::from(300),
+            current_ts: TimeStamp::from(300),
+            trace_task_sequence: full_meta.task_sequence,
+        });
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                handle_min_ts_schedule_result(full_result, full_meta);
+            }))
+            .is_err()
+        );
+
+        let events = drain_sorted();
+        assert!(events.iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                task_sequence,
+                stage: MinTsStage::EnqueueFailed,
+                blocked_reason: MinTsBlockedReason::SchedulerStopped,
+                ..
+            } if task_sequence == stopped_meta.task_sequence
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                task_sequence,
+                stage: MinTsStage::EnqueueFailed,
+                blocked_reason: MinTsBlockedReason::SchedulerFull,
+                ..
+            } if task_sequence == full_meta.task_sequence
+        )));
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_min_ts_correlates_pd_task_and_downstream_advance() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V2);
+        let region_id = 70_201;
+        let request_id = RequestId(70_202);
+        let conn_id = ConnId::new();
+        let (sink, _sink_rx) = channel::channel(conn_id, 1, Arc::new(MemoryQuota::new(usize::MAX)));
+        suite.run(Task::OpenConn {
+            conn: Conn::new(conn_id, sink, String::new()),
+        });
+        let mut delegate = Delegate::new(
+            region_id,
+            suite.sink_memory_quota.clone(),
+            Default::default(),
+        );
+        assert!(delegate.init_lock_tracker());
+        let mut region = Region::default();
+        region.set_id(region_id);
+        delegate.finish_scan_locks(region, BTreeMap::new()).unwrap();
+        let downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            request_id,
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        let downstream_id = downstream.id.trace_id();
+        on_init_downstream(&downstream.get_state());
+        post_init_downstream(&downstream.get_state());
+        delegate.subscribe(downstream).unwrap();
+        suite.capture_regions.insert(region_id, delegate);
+        drain_sorted();
+
+        let trace_meta = MinTsTraceMeta::record_pd_result(
+            MinTsPdResult::Success,
+            TimeStamp::from(500),
+            None,
+            TimeStamp::from(500),
+        );
+        let schedule_result = suite.scheduler.schedule(Task::MinTs {
+            regions: vec![region_id],
+            min_ts: TimeStamp::from(500),
+            current_ts: TimeStamp::from(500),
+            trace_task_sequence: trace_meta.task_sequence,
+        });
+        handle_min_ts_schedule_result(schedule_result, trace_meta);
+        let task = suite
+            .task_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        suite.run(task);
+
+        let events = drain_sorted();
+        let stages: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::MinTs {
+                    task_sequence: NOT_APPLICABLE,
+                    stage: MinTsStage::PdResult,
+                    ..
+                } if event.sequence == trace_meta.task_sequence => Some(MinTsStage::PdResult),
+                CdcEventPayload::MinTs {
+                    task_sequence,
+                    stage,
+                    ..
+                } if task_sequence == trace_meta.task_sequence => Some(stage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            vec![
+                MinTsStage::PdResult,
+                MinTsStage::Enqueued,
+                MinTsStage::Dequeued,
+                MinTsStage::Advanced,
+            ]
+        );
+        assert!(events.iter().any(|event| matches!(
+            event.payload,
+            CdcEventPayload::MinTs {
+                task_sequence,
+                stage: MinTsStage::Advanced,
+                tracker_state: MinTsTrackerState::Ready,
+                blocked_reason: MinTsBlockedReason::NotApplicable,
+                region_id: 70_201,
+                downstream_id: event_downstream_id,
+                conn_id: event_conn_id,
+                request_id: 70_202,
+                pd_current_ts: 500,
+                final_min_ts: 500,
+                delegate_min_lock_ts: None,
+                previous_advanced_to: 0,
+                computed_advanced_to: 500,
+                final_advanced_to: 500,
+                ..
+            } if task_sequence == trace_meta.task_sequence
+                && event_downstream_id == downstream_id
+                && event_conn_id == conn_id.into_inner() as u64
+        )));
+        set_cdc_trace_recorder(0);
+    }
+
     #[test]
     #[ignore = "we do not support feature gate anymore"]
     fn test_feature_gate() {
@@ -2707,6 +3168,8 @@ pub mod tests {
             regions: vec![1],
             min_ts: TimeStamp::from(1),
             current_ts: TimeStamp::zero(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -2746,6 +3209,8 @@ pub mod tests {
             regions: vec![1, 2],
             min_ts: TimeStamp::from(2),
             current_ts: TimeStamp::zero(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -2796,6 +3261,8 @@ pub mod tests {
             regions: vec![1, 2, 3],
             min_ts: TimeStamp::from(3),
             current_ts: TimeStamp::zero(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -3034,6 +3501,8 @@ pub mod tests {
             regions: vec![1],
             min_ts: TimeStamp::from(1),
             current_ts: TimeStamp::zero(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
         // conn a must receive a resolved ts that only contains region 1.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1], 1);
@@ -3048,6 +3517,8 @@ pub mod tests {
             regions: vec![1, 2],
             min_ts: TimeStamp::from(2),
             current_ts: TimeStamp::zero(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
         // conn a must receive a resolved ts that contains region 1 and region 2.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1, 2], 2);
@@ -3062,6 +3533,8 @@ pub mod tests {
             regions: vec![1, 2, 3],
             min_ts: TimeStamp::from(3),
             current_ts: TimeStamp::zero(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
         // conn a must receive a resolved ts that contains region 1 and region 2.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1, 2], 3);
@@ -3072,6 +3545,8 @@ pub mod tests {
             regions: vec![1, 3],
             min_ts: TimeStamp::from(4),
             current_ts: TimeStamp::zero(),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
         // conn a must receive a resolved ts that only contains region 1.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1], 4);
@@ -3389,6 +3864,8 @@ pub mod tests {
             regions,
             min_ts: TimeStamp::compose(0, 4096),
             current_ts: TimeStamp::compose(0, 4096),
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence: NOT_APPLICABLE,
         });
 
         // There should be at least 3 resolved ts events.
