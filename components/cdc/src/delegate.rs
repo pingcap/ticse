@@ -863,7 +863,7 @@ impl Delegate {
                     stage: MinTsStage::Blocked,
                     pd_result: MinTsPdResult::NotApplicable,
                     tracker_state: MinTsTrackerState::NotReady,
-                    blocked_reason: MinTsBlockedReason::ScanBlocked,
+                    blocked_reason: MinTsBlockedReason::DownstreamNotReady,
                     region_id: trace_region_id,
                     downstream_id: downstream.id.trace_id(),
                     conn_id: downstream.conn_id.into_inner() as u64,
@@ -873,7 +873,7 @@ impl Delegate {
                     final_min_ts: min_ts.into_inner(),
                     delegate_min_lock_ts: None,
                     previous_advanced_to: downstream.advanced_to.into_inner(),
-                    computed_advanced_to: downstream.advanced_to.into_inner(),
+                    computed_advanced_to: NOT_APPLICABLE,
                     final_advanced_to: downstream.advanced_to.into_inner(),
                 });
                 advance.blocked_on_scan += 1;
@@ -3634,7 +3634,7 @@ mod tests {
                 stage: MinTsStage::Blocked,
                 pd_result: MinTsPdResult::NotApplicable,
                 tracker_state: MinTsTrackerState::NotReady,
-                blocked_reason: MinTsBlockedReason::ScanBlocked,
+                blocked_reason: MinTsBlockedReason::DownstreamNotReady,
                 region_id: 70_030,
                 downstream_id: event_downstream_id,
                 conn_id: event_conn_id,
@@ -3644,7 +3644,7 @@ mod tests {
                 final_min_ts: 100,
                 delegate_min_lock_ts: None,
                 previous_advanced_to: 0,
-                computed_advanced_to: 0,
+                computed_advanced_to: NOT_APPLICABLE,
                 final_advanced_to: 0,
             } if event_task_sequence == task_sequence
                 && event_downstream_id == downstream_id

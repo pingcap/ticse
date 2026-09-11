@@ -173,6 +173,8 @@ pub enum MinTsBlockedReason {
     NotApplicable,
     /// The delegate lock tracker is not Prepared yet (scan not finished).
     ScanBlocked,
+    /// The delegate is Prepared, but this downstream is not ready to advance.
+    DownstreamNotReady,
     /// An effective delegate lock clamps the watermark.
     LockBlocked,
     /// The computed value does not exceed the current watermark.
