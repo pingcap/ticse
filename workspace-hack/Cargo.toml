@@ -23,6 +23,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
 concurrent-queue = { version = "2" }
+crossbeam-channel = { version = "0.5" }
+crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
@@ -118,6 +120,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
 concurrent-queue = { version = "2" }
+crossbeam-channel = { version = "0.5" }
+crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }

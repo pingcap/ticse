@@ -12702,6 +12702,8 @@ dependencies = [
  "clap 2.34.0",
  "clap 3.2.22",
  "concurrent-queue",
+ "crossbeam-channel",
+ "crossbeam-deque",
  "crossbeam-queue",
  "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "data-encoding",
