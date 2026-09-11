@@ -1,5 +1,17 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+//! The full correlation proof, including the CM-clamp assertion, requires:
+//!
+//! ```text
+//! cargo test -p cdc --test integrations --features 'failpoints debug-trace-cdc' test_cdc_ordering_trace -- --nocapture --test-threads=1
+//! ```
+//!
+//! The debug-only command runs a reduced proof without the clamp assertion:
+//!
+//! ```text
+//! cargo test -p cdc --test integrations --features debug-trace-cdc test_cdc_ordering_trace -- --nocapture --test-threads=1
+//! ```
+
 use std::{sync::Mutex, time::Instant};
 
 use futures::executor::block_on;
