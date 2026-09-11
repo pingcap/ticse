@@ -6,6 +6,8 @@
 #![test_runner(test_util::run_tests)]
 
 mod test_cdc;
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+mod test_cdc_ordering_trace;
 mod test_flow_control;
 mod test_keyspace_group_tso;
 mod test_txn_file;

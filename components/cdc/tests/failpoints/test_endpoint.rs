@@ -15,6 +15,8 @@ use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use test_raftstore::*;
 use tikv_util::{debug, worker::Scheduler};
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use trace_event::cdc_trace::{self, CdcEventPayload, MultiBatchStage};
 use txn_types::{Key, TimeStamp};
 
 use crate::{
@@ -415,6 +417,70 @@ fn test_cdc_observed_before_incremental_scan_snapshot() {
     drop(event_feed_0);
     drop(event_feed);
     suite.stop();
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+#[test]
+fn test_cdc_ordering_trace_distinguishes_delayed_multi_batch() {
+    cdc_trace::set_cdc_trace_recorder(4096);
+    let mut suite = TestSuite::new(1, ApiVersion::V2);
+    let region = get_ready_region(&mut suite, b"xkey0");
+    let region_id = region.id;
+    let req = suite.new_changedata_request(region_id);
+    let (mut req_tx, _event_feed, receive_event) =
+        new_event_feed(suite.get_region_cdc_client(region_id));
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_ordering_trace_distinguishes_delayed_multi_batch initial subscribe",
+    );
+    cdc_trace::drain_sorted();
+
+    fail::cfg("cdc_before_handle_multi_batch", "pause").unwrap();
+    let key = b"xkey-delayed-multi-batch".to_vec();
+    let start_ts = get_tso(&suite.cluster.pd_client());
+    suite.must_kv_prewrite(
+        region_id,
+        vec![new_mutation(Op::Put, &key, b"value")],
+        key,
+        start_ts.into(),
+    );
+
+    let delayed = cdc_trace::drain_sorted();
+    let task_sequence = delayed
+        .iter()
+        .find_map(|event| match event.payload {
+            CdcEventPayload::MultiBatch {
+                stage: MultiBatchStage::Enqueued,
+                task_sequence,
+                ..
+            } => Some(task_sequence),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing enqueued MultiBatch in {delayed:#?}"));
+    assert!(!delayed.iter().any(|event| {
+        matches!(event.payload, CdcEventPayload::MultiBatch { stage: MultiBatchStage::Dequeued, task_sequence: event_task, .. } if event_task == task_sequence)
+    }));
+
+    fail::remove("cdc_before_handle_multi_batch");
+    let wait_started = Instant::now();
+    loop {
+        let events = cdc_trace::drain_sorted();
+        if events.iter().any(|event| {
+            matches!(event.payload, CdcEventPayload::MultiBatch { stage: MultiBatchStage::Dequeued, task_sequence: event_task, .. } if event_task == task_sequence)
+        }) {
+            break;
+        }
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(60),
+            "timed out waiting for delayed MultiBatch {task_sequence} to dequeue"
+        );
+        thread::yield_now();
+    }
+
+    suite.stop();
+    cdc_trace::set_cdc_trace_recorder(0);
 }
 
 #[test]
